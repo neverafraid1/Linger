@@ -1,0 +1,145 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/emby-core",
+    "crates/emby-dto",
+    "crates/emby-db",
+    "crates/emby-media",
+    "crates/emby-scanner",
+    "crates/emby-metadata",
+    "crates/emby-api",
+    "crates/emby-server",
+    "tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "SSPL-1.0"
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+
+# Web framework
+axum = { version = "0.8", features = ["multipart", "ws"] }
+tower = { version = "0.5", features = ["full"] }
+tower-http = { version = "0.7", features = ["catch-panic", "compression-gzip", "cors", "trace", "fs"] }
+hyper = { version = "1", features = ["full"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_with = { version = "3", features = ["chrono"] }
+unicode-normalization = "0.1"
+
+# Database
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Logging & tracing
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "local-time"] }
+tracing-appender = "0.2"
+
+# UUID & time
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# HTTP client (for direct STRM relay and metadata scraping)
+reqwest = { version = "0.13", features = ["json", "query", "stream", "form", "rustls", "cookies"], default-features = false }
+
+# Concurrent data structures
+dashmap = "6"
+
+# Shared cache
+redis = { version = "1.5", default-features = false, features = ["connection-manager", "tokio-comp"] }
+sha2 = "0.11"
+hex = "0.4"
+
+# Password hashing
+argon2 = "0.5"
+
+# Configuration
+dotenvy = "0.15"
+config = "0.15"
+
+# File system watching
+notify = { version = "8", features = ["serde"] }
+
+# XML parsing (for NFO files)
+quick-xml = { version = "0.41", features = ["serialize"] }
+
+# Image processing
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+mimalloc = { version = "0.1", default-features = false }
+libc = "0.2"
+
+# Async trait
+async-trait = "0.1"
+
+# Bytes
+bytes = "1"
+
+# Futures
+futures = "0.3"
+futures-util = "0.3"
+async-stream = "0.3"
+
+# Random
+rand = "0.10"
+
+# Base64
+base64 = "0.23"
+
+# Compression
+flate2 = "1"
+tar = "0.4"
+
+# Regex
+regex = "1"
+
+# Once cell
+once_cell = "1"
+
+# Testing
+proptest = "1"
+testcontainers = "0.27"
+testcontainers-modules = { version = "0.15", features = ["postgres"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+# Fast optimized profile for local NAS evaluation builds (multi-core thin LTO).
+[profile.bench-local]
+inherits = "release"
+lto = "thin"
+codegen-units = 4
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+# Keep application crates easy to debug while avoiding multi-second image
+# decoding and resizing on the server's normal debug image.
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-core]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3

@@ -1,0 +1,34 @@
+//! 集成测试入口
+//!
+//! 所有测试都需要运行中的 PostgreSQL，默认标记为 `#[ignore]`。
+//! 运行方式：
+//!
+//! ```sh
+//! DATABASE_URL=postgres://linger:password@localhost:5432/linger_test \
+//!   cargo test --package emby-integration-tests -- --include-ignored
+//!
+//! # 只运行某个测试：
+//! DATABASE_URL=... cargo test --package emby-integration-tests \
+//!   test_system_info_public_no_auth -- --include-ignored
+//! ```
+
+mod common;
+
+// 系统端点
+mod system_test;
+// 认证流程
+mod auth_test;
+// Items / UserLibrary
+mod image_integrity_test;
+mod items_test;
+mod media_versions_test;
+mod person_credits_test;
+// Sessions / Playstate / Auth Keys
+mod sessions_test;
+// Library / VirtualFolders / Browse / Views
+mod library_test;
+// Branding / Localization / Encoding / Devices / Collections / Playlists /
+// DisplayPreferences / MediaInfo / Images / Streaming / Metadata / misc
+mod misc_test;
+// Compression / STRM sidecars / resilience
+mod resilience_test;

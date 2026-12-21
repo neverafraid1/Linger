@@ -1,0 +1,552 @@
+//! Repository for users table.
+
+use emby_core::error::AppResult;
+use serde_json::Value as JsonValue;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::models::UserRow;
+
+const SELECT_COLS: &str = "id, name, password_hash, policy, configuration, is_disabled, created_at, last_login_at, last_activity_at";
+
+pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<UserRow>> {
+    let row = sqlx::query_as::<_, UserRow>(trusted_sql!(
+        "SELECT {SELECT_COLS} FROM users WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Returns only the fields needed when rendering a batch of related records.
+/// Avoid loading password hashes and policy JSON for session-list display.
+pub async fn get_names_by_ids(pool: &PgPool, ids: &[Uuid]) -> AppResult<Vec<(Uuid, String)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM users WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+pub async fn get_by_name(pool: &PgPool, name: &str) -> AppResult<Option<UserRow>> {
+    let row = sqlx::query_as::<_, UserRow>(trusted_sql!(
+        "SELECT {SELECT_COLS} FROM users WHERE LOWER(name) = LOWER($1)"
+    ))
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn get_all(pool: &PgPool) -> AppResult<Vec<UserRow>> {
+    let rows = sqlx::query_as::<_, UserRow>(trusted_sql!(
+        "SELECT {SELECT_COLS} FROM users ORDER BY name"
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn get_public(pool: &PgPool) -> AppResult<Vec<UserRow>> {
+    let rows = sqlx::query_as::<_, UserRow>(trusted_sql!(
+        "SELECT {SELECT_COLS} FROM users \
+         WHERE is_disabled = FALSE \
+           AND COALESCE(policy->'IsHidden', 'false'::jsonb) <> 'true'::jsonb \
+         ORDER BY name"
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn name_exists(pool: &PgPool, name: &str) -> AppResult<bool> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE LOWER(name) = LOWER($1)")
+        .bind(name)
+        .fetch_one(pool)
+        .await?;
+    Ok(count > 0)
+}
+
+pub async fn insert(
+    pool: &PgPool,
+    name: &str,
+    password_hash: &str,
+    policy: &JsonValue,
+    configuration: &JsonValue,
+) -> AppResult<Uuid> {
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO users (name, password_hash, policy, configuration, is_disabled)
+           VALUES (
+               $1, $2, $3, $4,
+               CASE
+                   WHEN jsonb_typeof($3->'IsDisabled') = 'boolean'
+                   THEN ($3->>'IsDisabled')::boolean
+                   ELSE FALSE
+               END
+           )
+           RETURNING id"#,
+    )
+    .bind(name)
+    .bind(password_hash)
+    .bind(policy)
+    .bind(configuration)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Atomically create a user and optionally copy `user_item_data` playstate
+/// from another user in a single transaction.
+pub async fn create_with_optional_playstate_copy(
+    pool: &PgPool,
+    name: &str,
+    password_hash: &str,
+    policy: &JsonValue,
+    configuration: &JsonValue,
+    copy_playstate_from: Option<Uuid>,
+) -> AppResult<Uuid> {
+    let mut tx = pool.begin().await?;
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO users (name, password_hash, policy, configuration, is_disabled)
+           VALUES (
+               $1, $2, $3, $4,
+               CASE
+                   WHEN jsonb_typeof($3->'IsDisabled') = 'boolean'
+                   THEN ($3->>'IsDisabled')::boolean
+                   ELSE FALSE
+               END
+           )
+           RETURNING id"#,
+    )
+    .bind(name)
+    .bind(password_hash)
+    .bind(policy)
+    .bind(configuration)
+    .fetch_one(&mut *tx)
+    .await?;
+    if let Some(source_user_id) = copy_playstate_from {
+        sqlx::query(
+            r#"INSERT INTO user_item_data (
+                    user_id, item_id, playback_position_ticks, play_count,
+                    is_favorite, played, last_played_date, rating, hide_from_resume
+                )
+                SELECT $2, item_id, playback_position_ticks, play_count,
+                       is_favorite, played, last_played_date, rating, hide_from_resume
+                FROM user_item_data
+                WHERE user_id = $1"#,
+        )
+        .bind(source_user_id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> AppResult<()> {
+    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+        .bind(id)
+        .bind(password_hash)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn update_policy(pool: &PgPool, id: Uuid, policy: &JsonValue) -> AppResult<()> {
+    sqlx::query(
+        r#"UPDATE users
+           SET policy = $2,
+               is_disabled = CASE
+                   WHEN jsonb_typeof($2->'IsDisabled') = 'boolean'
+                   THEN ($2->>'IsDisabled')::boolean
+                   ELSE is_disabled
+               END
+           WHERE id = $1"#,
+    )
+    .bind(id)
+    .bind(policy)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Atomically persist policy/disabled state and revoke any sessions that are
+/// no longer allowed under the updated policy.
+pub async fn update_policy_and_revoke_sessions(
+    pool: &PgPool,
+    id: Uuid,
+    policy: &JsonValue,
+    revoke_all_tokens: bool,
+    enabled_devices: Option<&[String]>,
+) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"UPDATE users
+           SET policy = $2,
+               is_disabled = CASE
+                   WHEN jsonb_typeof($2->'IsDisabled') = 'boolean'
+                   THEN ($2->>'IsDisabled')::boolean
+                   ELSE is_disabled
+               END
+           WHERE id = $1"#,
+    )
+    .bind(id)
+    .bind(policy)
+    .execute(&mut *tx)
+    .await?;
+
+    if revoke_all_tokens {
+        sqlx::query(
+            r#"DELETE FROM session_access_tokens AS tokens
+               USING sessions
+               WHERE tokens.session_id = sessions.id
+                 AND sessions.user_id = $1"#,
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    } else if let Some(allowed_devices) = enabled_devices {
+        sqlx::query(
+            r#"DELETE FROM session_access_tokens AS tokens
+               USING sessions
+               WHERE tokens.session_id = sessions.id
+                 AND sessions.user_id = $1
+                 AND NOT (sessions.device_id = ANY($2))"#,
+        )
+        .bind(id)
+        .bind(allowed_devices)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn update_configuration(
+    pool: &PgPool,
+    id: Uuid,
+    configuration: &JsonValue,
+) -> AppResult<()> {
+    sqlx::query("UPDATE users SET configuration = $2 WHERE id = $1")
+        .bind(id)
+        .bind(configuration)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Atomically read, mutate, and persist a user's `configuration` JSONB under a
+/// `FOR UPDATE` row lock so concurrent settings/preference writers cannot
+/// clobber each other's fields. Returns `Ok(false)` if the user does not exist.
+pub async fn update_configuration_with<F>(pool: &PgPool, id: Uuid, mutate: F) -> AppResult<bool>
+where
+    F: FnOnce(&mut JsonValue),
+{
+    let mut tx = pool.begin().await?;
+    let Some(mut configuration): Option<JsonValue> =
+        sqlx::query_scalar("SELECT configuration FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    mutate(&mut configuration);
+    sqlx::query("UPDATE users SET configuration = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&configuration)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Atomically update a user's optional display name and configuration under a
+/// `FOR UPDATE` row lock. Returns `Ok(false)` if the user does not exist.
+pub async fn update_name_and_configuration_with<F>(
+    pool: &PgPool,
+    id: Uuid,
+    name: Option<&str>,
+    mutate: F,
+) -> AppResult<bool>
+where
+    F: FnOnce(&mut JsonValue),
+{
+    let mut tx = pool.begin().await?;
+    let Some(mut configuration): Option<JsonValue> =
+        sqlx::query_scalar("SELECT configuration FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    mutate(&mut configuration);
+    sqlx::query("UPDATE users SET name = COALESCE($2, name), configuration = $3 WHERE id = $1")
+        .bind(id)
+        .bind(name)
+        .bind(&configuration)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Atomically update a user's optional display name and configuration in one statement.
+pub async fn update_name_and_configuration(
+    pool: &PgPool,
+    id: Uuid,
+    name: Option<&str>,
+    configuration: &JsonValue,
+) -> AppResult<()> {
+    sqlx::query("UPDATE users SET name = COALESCE($2, name), configuration = $3 WHERE id = $1")
+        .bind(id)
+        .bind(name)
+        .bind(configuration)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn update_name(pool: &PgPool, id: Uuid, name: &str) -> AppResult<()> {
+    sqlx::query("UPDATE users SET name = $2 WHERE id = $1")
+        .bind(id)
+        .bind(name)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_disabled(pool: &PgPool, id: Uuid, disabled: bool) -> AppResult<()> {
+    sqlx::query("UPDATE users SET is_disabled = $2 WHERE id = $1")
+        .bind(id)
+        .bind(disabled)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn touch_login(pool: &PgPool, id: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE users SET last_login_at = NOW(), last_activity_at = NOW() WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn touch_activity(pool: &PgPool, id: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE users SET last_activity_at = NOW() WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Atomically delete a user and its polymorphic `images` rows, returning the
+/// removed image paths for post-commit unreferenced file cleanup.
+pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
+    let mut tx = pool.begin().await?;
+    let removed_images: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM images WHERE owner_type = 'User' AND owner_id = $1 RETURNING path",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(removed_images)
+}
+
+pub async fn count(pool: &PgPool) -> AppResult<i64> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(pool)
+        .await?;
+    Ok(n)
+}
+
+const INITIAL_ADMIN_LOCK_ID: i64 = 5_274_103_641_991;
+
+pub enum InitialAdminCreateResult {
+    Created(Uuid),
+    AlreadyInitialized,
+    DuplicateUsername,
+}
+
+pub async fn get_name_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<String>> {
+    let name = sqlx::query_scalar::<_, String>("SELECT name FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(name)
+}
+
+/// Read, evaluate, and update the persisted `forgot_password_pin` JSON payload
+/// under a transaction-scoped advisory lock so concurrent requests cannot race.
+pub async fn update_password_reset_pin_state<F>(pool: &PgPool, updater: F) -> AppResult<String>
+where
+    F: FnOnce(Option<String>) -> AppResult<String>,
+{
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('forgot_password_pin'))")
+        .execute(&mut *tx)
+        .await?;
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM server_settings WHERE key = 'forgot_password_pin' FOR UPDATE",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let encoded = updater(existing)?;
+    sqlx::query(
+        r#"INSERT INTO server_settings (key, value, updated_at)
+           VALUES ('forgot_password_pin', $1, NOW())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()"#,
+    )
+    .bind(&encoded)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(encoded)
+}
+
+pub enum PasswordResetRedeemDecision {
+    InvalidDelete,
+    FailedUpdate(String),
+    ClearPasswords(Vec<Uuid>),
+}
+
+pub enum PasswordResetRedeemResult {
+    NoActivePin,
+    DeletedInvalidOrExhausted,
+    FailedAttemptRecorded,
+    ResetUsers(Vec<String>),
+}
+
+/// Atomically evaluate a password-reset PIN submission under the advisory lock,
+/// either clearing the target users' passwords or recording/deleting failed attempts.
+pub async fn redeem_password_reset_pin_state<F>(
+    pool: &PgPool,
+    evaluator: F,
+) -> AppResult<PasswordResetRedeemResult>
+where
+    F: FnOnce(String) -> AppResult<PasswordResetRedeemDecision>,
+{
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('forgot_password_pin'))")
+        .execute(&mut *tx)
+        .await?;
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM server_settings WHERE key = 'forgot_password_pin' FOR UPDATE",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(raw) = raw else {
+        tx.rollback().await?;
+        return Ok(PasswordResetRedeemResult::NoActivePin);
+    };
+
+    match evaluator(raw)? {
+        PasswordResetRedeemDecision::InvalidDelete => {
+            sqlx::query("DELETE FROM server_settings WHERE key = 'forgot_password_pin'")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(PasswordResetRedeemResult::DeletedInvalidOrExhausted)
+        }
+        PasswordResetRedeemDecision::FailedUpdate(encoded) => {
+            sqlx::query(
+                "UPDATE server_settings SET value = $1, updated_at = NOW() WHERE key = 'forgot_password_pin'",
+            )
+            .bind(encoded)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(PasswordResetRedeemResult::FailedAttemptRecorded)
+        }
+        PasswordResetRedeemDecision::ClearPasswords(user_ids) => {
+            let empty_password_hash = String::new();
+            let mut reset_targets = Vec::new();
+            for user_id in user_ids {
+                if let Some((uid, user_name)) =
+                    sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM users WHERE id = $1")
+                        .bind(user_id)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                {
+                    reset_targets.push((uid, user_name));
+                }
+            }
+            for (uid, _) in &reset_targets {
+                sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+                    .bind(uid)
+                    .bind(&empty_password_hash)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("DELETE FROM server_settings WHERE key = 'forgot_password_pin'")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(PasswordResetRedeemResult::ResetUsers(
+                reset_targets.into_iter().map(|(_, name)| name).collect(),
+            ))
+        }
+    }
+}
+
+pub async fn exists_any(pool: &PgPool) -> AppResult<bool> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users)")
+        .fetch_one(pool)
+        .await?;
+    Ok(exists)
+}
+
+/// Atomically create the first administrator account under a transaction-scoped
+/// advisory lock so concurrent first-run setup calls cannot create two admins.
+pub async fn create_initial_admin(
+    pool: &PgPool,
+    username: &str,
+    password_hash: &str,
+    policy: &JsonValue,
+    configuration: &JsonValue,
+) -> AppResult<InitialAdminCreateResult> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(INITIAL_ADMIN_LOCK_ID)
+        .execute(&mut *transaction)
+        .await?;
+    let has_existing_user: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users)")
+        .fetch_one(&mut *transaction)
+        .await?;
+    if has_existing_user {
+        return Ok(InitialAdminCreateResult::AlreadyInitialized);
+    }
+    let duplicate_name: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE LOWER(name) = LOWER($1))")
+            .bind(username)
+            .fetch_one(&mut *transaction)
+            .await?;
+    if duplicate_name {
+        return Ok(InitialAdminCreateResult::DuplicateUsername);
+    }
+    let user_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (name, password_hash, policy, configuration) VALUES ($1, $2, $3, $4) RETURNING id",
+    )
+    .bind(username)
+    .bind(password_hash)
+    .bind(policy)
+    .bind(configuration)
+    .fetch_one(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(InitialAdminCreateResult::Created(user_id))
+}

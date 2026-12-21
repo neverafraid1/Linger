@@ -1,0 +1,924 @@
+//! Filesystem watcher — detects media library changes in real time.
+//!
+//! Strategy:
+//! 1. Primary: use `notify` crate (inotify on Linux, FSEvents on macOS)
+//!    for kernel-level filesystem events.
+//! 2. Fallback: periodic polling with inode+mtime comparison for
+//!    network filesystems (NFS, SMB) where inotify doesn't work.
+//!
+//! Events are debounced to avoid triggering multiple scans during
+//! batch file operations (e.g., copying a large library).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use emby_core::error::AppResult;
+use emby_core::state::{FsEvent, FsEventKind};
+use notify::{Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tracing::{debug, error, info, warn};
+use uuid::Uuid;
+
+const MAX_POLL_CHANGE_EVENTS: usize = 4096;
+/// Guard against a detached FUSE/CD2 mount that appears as an empty directory
+/// without returning an I/O error. When a previously populated root suddenly
+/// reports zero entries, preserve the previous snapshot instead of emitting
+/// mass deletion events.
+const POLL_EMPTY_PROTECT_MIN_ITEMS: usize = 50;
+
+/// Configuration for the filesystem watcher.
+#[derive(Debug, Clone)]
+pub struct WatcherConfig {
+    /// Debounce window in seconds (events within this window are merged)
+    pub debounce_secs: u64,
+    /// Polling interval for network filesystems (seconds)
+    pub poll_interval_secs: u64,
+    /// Bounded channel buffer size (prevents memory growth during event storms)
+    pub channel_buffer: usize,
+}
+
+impl Default for WatcherConfig {
+    fn default() -> Self {
+        Self {
+            debounce_secs: 5,
+            poll_interval_secs: 300,
+            channel_buffer: 1000,
+        }
+    }
+}
+
+/// Manages filesystem watchers for all registered library paths.
+pub struct FsWatcherManager {
+    config: WatcherConfig,
+    /// Sender for scan trigger events (consumed by the scanner)
+    event_tx: mpsc::Sender<FsEvent>,
+    /// Active native watchers: library_id → watcher
+    watchers: HashMap<Uuid, RecommendedWatcher>,
+    /// Polling fallbacks must be aborted when a library is removed or reconfigured.
+    polling_tasks: HashMap<Uuid, Vec<tokio::task::JoinHandle<()>>>,
+    /// A full refresh marker is queued once per library if the bounded raw
+    /// event channel overflows. This preserves correctness without retaining
+    /// a task or an event for every changed path.
+    overflowed_libraries: Arc<Mutex<HashSet<Uuid>>>,
+}
+
+impl FsWatcherManager {
+    pub fn new(config: WatcherConfig, event_tx: mpsc::Sender<FsEvent>) -> Self {
+        Self {
+            config,
+            event_tx,
+            watchers: HashMap::new(),
+            polling_tasks: HashMap::new(),
+            overflowed_libraries: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    /// Register a library path for watching.
+    /// Falls back to polling if native watching fails (e.g., NFS mount).
+    pub fn watch_library(&mut self, library_id: Uuid, paths: &[PathBuf]) {
+        self.stop_library_watchers(library_id);
+        let tx = self.event_tx.clone();
+        let lib_id = library_id;
+        let overflowed_libraries = Arc::clone(&self.overflowed_libraries);
+        let runtime = tokio::runtime::Handle::current();
+
+        let mut watcher =
+            match notify::recommended_watcher(move |res: notify::Result<NotifyEvent>| match res {
+                Ok(event) => {
+                    let Some(kind) = map_event_kind(&event.kind) else {
+                        return;
+                    };
+                    for path in event.paths {
+                        let fs_event = FsEvent {
+                            library_id: Some(lib_id),
+                            path: path.clone(),
+                            kind: kind.clone(),
+                        };
+                        enqueue_event_with_overflow_refresh(
+                            &tx,
+                            &overflowed_libraries,
+                            &runtime,
+                            lib_id,
+                            fs_event,
+                        );
+                    }
+                }
+                Err(e) => {
+                    error!("FS watcher error for library {lib_id}: {e}");
+                }
+            }) {
+                Ok(w) => w,
+                Err(e) => {
+                    warn!(
+                        "Cannot create native watcher for library {library_id}: {e}. \
+                     Falling back to polling."
+                    );
+                    self.start_polling(library_id, paths);
+                    return;
+                }
+            };
+
+        let mut registered = false;
+        for path in paths {
+            if !path.exists() {
+                warn!("Library path does not exist: {}", path.display());
+                // Keep watching for the mount or directory to appear later.
+                // Without this fallback a path missing during startup remains
+                // invisible until the server or library configuration changes.
+                self.start_polling_path(library_id, path);
+                continue;
+            }
+            match watcher.watch(path, RecursiveMode::Recursive) {
+                Ok(_) => {
+                    info!("Watching library {library_id} path: {}", path.display());
+                    registered = true;
+                }
+                Err(e) => {
+                    warn!(
+                        "Cannot watch {} for library {library_id}: {e}. Falling back to polling.",
+                        path.display()
+                    );
+                    self.start_polling_path(library_id, path);
+                }
+            }
+        }
+
+        if registered {
+            self.watchers.insert(library_id, watcher);
+        }
+    }
+
+    /// Unregister a library's watcher.
+    pub fn unwatch_library(&mut self, library_id: Uuid) {
+        self.stop_library_watchers(library_id);
+        info!("Stopped watching library {library_id}");
+    }
+
+    fn stop_library_watchers(&mut self, library_id: Uuid) {
+        self.watchers.remove(&library_id);
+        if let Ok(mut overflowed_libraries) = self.overflowed_libraries.lock() {
+            overflowed_libraries.remove(&library_id);
+        }
+        if let Some(tasks) = self.polling_tasks.remove(&library_id) {
+            for task in tasks {
+                task.abort();
+            }
+        }
+    }
+
+    /// Trigger a manual refresh for a specific path.
+    /// Used by `POST /Library/Media/Updated` and `POST /Library/Refresh`.
+    pub async fn trigger_manual_refresh(
+        &self,
+        library_id: Option<Uuid>,
+        path: PathBuf,
+    ) -> Result<(), mpsc::error::SendError<FsEvent>> {
+        let event = FsEvent {
+            library_id,
+            path,
+            kind: FsEventKind::ManualRefresh,
+        };
+        self.event_tx.send(event).await
+    }
+
+    /// Start polling mode for a library (all paths).
+    fn start_polling(&mut self, library_id: Uuid, paths: &[PathBuf]) {
+        for path in paths {
+            self.start_polling_path(library_id, path);
+        }
+    }
+
+    /// Start polling mode for a single path.
+    fn start_polling_path(&mut self, library_id: Uuid, path: &Path) {
+        if self.config.poll_interval_secs == 0 {
+            info!(
+                "Polling fallback disabled (FS_WATCHER_POLL_INTERVAL_SECS=0); skipping poll for library {library_id} path {}",
+                path.display()
+            );
+            return;
+        }
+        let path = path.to_path_buf();
+        let tx = self.event_tx.clone();
+        let overflowed_libraries = Arc::clone(&self.overflowed_libraries);
+        let runtime = tokio::runtime::Handle::current();
+        let interval = Duration::from_secs(self.config.poll_interval_secs);
+
+        let task = tokio::spawn(async move {
+            info!(
+                "Polling library {library_id} path {} every {}s",
+                path.display(),
+                interval.as_secs()
+            );
+
+            let mut known_state: HashMap<PathBuf, FileFingerprint> = HashMap::new();
+
+            // Establish a baseline immediately. Otherwise the first poll reports
+            // every existing file as newly created and floods the scan queue.
+            if let Err(error) = establish_poll_baseline(&path, &mut known_state).await {
+                warn!("Initial poll error for {}: {error}", path.display());
+            }
+
+            loop {
+                tokio::time::sleep(interval).await;
+
+                match poll_directory(&path, &mut known_state).await {
+                    Ok(changes) => {
+                        for (changed_path, kind) in changes {
+                            let event = FsEvent {
+                                library_id: Some(library_id),
+                                path: changed_path,
+                                kind,
+                            };
+                            enqueue_event_with_overflow_refresh(
+                                &tx,
+                                &overflowed_libraries,
+                                &runtime,
+                                library_id,
+                                event,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Poll error for {}: {e}", path.display());
+                    }
+                }
+            }
+        });
+        self.polling_tasks.entry(library_id).or_default().push(task);
+    }
+}
+
+fn enqueue_event_with_overflow_refresh(
+    tx: &mpsc::Sender<FsEvent>,
+    overflowed_libraries: &Arc<Mutex<HashSet<Uuid>>>,
+    runtime: &tokio::runtime::Handle,
+    library_id: Uuid,
+    event: FsEvent,
+) {
+    match tx.try_send(event) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            debug!(library_id = %library_id, "FS event channel closed");
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            let should_schedule = overflowed_libraries
+                .lock()
+                .map(|mut libraries| libraries.insert(library_id))
+                .unwrap_or(false);
+            if !should_schedule {
+                return;
+            }
+            let tx = tx.clone();
+            let overflowed_libraries = Arc::clone(overflowed_libraries);
+            runtime.spawn(async move {
+                // This waits behind the existing bounded queue rather than
+                // blocking a notify callback or polling loop. Once accepted,
+                // the full scan subsumes every event dropped during overflow.
+                if tx.send(full_refresh_event(Some(library_id))).await.is_err() {
+                    debug!(library_id = %library_id, "Cannot enqueue filesystem overflow refresh");
+                }
+                if let Ok(mut libraries) = overflowed_libraries.lock() {
+                    libraries.remove(&library_id);
+                }
+            });
+        }
+    }
+}
+
+impl Drop for FsWatcherManager {
+    fn drop(&mut self) {
+        for tasks in self.polling_tasks.values_mut() {
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
+    }
+}
+
+/// Poll a directory for changes using inode + mtime comparison.
+async fn poll_directory(
+    dir: &Path,
+    known: &mut HashMap<PathBuf, FileFingerprint>,
+) -> AppResult<Vec<(PathBuf, FsEventKind)>> {
+    poll_directory_with_changes(dir, known, true).await
+}
+
+async fn establish_poll_baseline(
+    dir: &Path,
+    known: &mut HashMap<PathBuf, FileFingerprint>,
+) -> AppResult<()> {
+    poll_directory_with_changes(dir, known, false)
+        .await
+        .map(drop)
+}
+
+async fn poll_directory_with_changes(
+    dir: &Path,
+    known: &mut HashMap<PathBuf, FileFingerprint>,
+    emit_changes: bool,
+) -> AppResult<Vec<(PathBuf, FsEventKind)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut changes = Vec::new();
+    let mut current: HashMap<PathBuf, FileFingerprint> = HashMap::new();
+    let mut visited_directories: HashSet<(u64, u64)> = HashSet::new();
+
+    // Build the new snapshot completely before comparing it with the previous
+    // one. A transient mount/read error must not look like mass deletion.
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let directory_metadata = tokio::fs::metadata(&d).await?;
+        if !visited_directories.insert((directory_metadata.dev(), directory_metadata.ino())) {
+            continue;
+        }
+        let mut rd = tokio::fs::read_dir(&d).await?;
+        loop {
+            let Some(entry) = rd.next_entry().await? else {
+                break;
+            };
+            let path = entry.path();
+            let file_type = entry.file_type().await?;
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+
+            // Match the scanner's symlink semantics: a link may be a media
+            // file, but it must never turn a library poll into a traversal of
+            // a linked directory outside the configured root.
+            let meta = if file_type.is_symlink() {
+                match tokio::fs::metadata(&path).await {
+                    Ok(target) if !target.is_dir() => target,
+                    Ok(_) | Err(_) => tokio::fs::symlink_metadata(&path).await?,
+                }
+            } else {
+                tokio::fs::metadata(&path).await?
+            };
+            current.insert(path, FileFingerprint::from_metadata(&meta));
+        }
+    }
+
+    if emit_changes {
+        if known.len() >= POLL_EMPTY_PROTECT_MIN_ITEMS && current.is_empty() {
+            warn!(
+                path = %dir.display(),
+                previous_items = known.len(),
+                "Polling saw an empty directory for a previously populated library root; preserving snapshot to protect against detached mount"
+            );
+            return Err(emby_core::error::AppError::IoError(std::io::Error::other(
+                format!(
+                    "Library root {} unexpectedly became empty (had {} tracked files); refusing mass delete",
+                    dir.display(),
+                    known.len()
+                ),
+            )));
+        }
+        let mut overflowed = false;
+        // Detect new and modified files. Large bursts become one full refresh
+        // before they can allocate an event per item in a very large library.
+        for (path, fingerprint) in &current {
+            match known.get(path) {
+                None => record_poll_change(
+                    &mut changes,
+                    &mut overflowed,
+                    dir,
+                    path.clone(),
+                    FsEventKind::Created,
+                ),
+                Some(previous) if previous != fingerprint => record_poll_change(
+                    &mut changes,
+                    &mut overflowed,
+                    dir,
+                    path.clone(),
+                    FsEventKind::Modified,
+                ),
+                _ => {}
+            }
+        }
+
+        // Detect deleted files.
+        for path in known.keys() {
+            if !current.contains_key(path) {
+                record_poll_change(
+                    &mut changes,
+                    &mut overflowed,
+                    dir,
+                    path.clone(),
+                    FsEventKind::Deleted,
+                );
+            }
+        }
+    }
+
+    *known = current;
+    Ok(changes)
+}
+
+fn record_poll_change(
+    changes: &mut Vec<(PathBuf, FsEventKind)>,
+    overflowed: &mut bool,
+    root: &Path,
+    path: PathBuf,
+    kind: FsEventKind,
+) {
+    if *overflowed {
+        return;
+    }
+    if changes.len() >= MAX_POLL_CHANGE_EVENTS {
+        changes.clear();
+        changes.push((root.to_path_buf(), FsEventKind::ManualRefresh));
+        *overflowed = true;
+        return;
+    }
+    changes.push((path, kind));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    device: u64,
+    inode: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+    size: u64,
+}
+
+impl FileFingerprint {
+    #[cfg(unix)]
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            modified_seconds: metadata.mtime(),
+            modified_nanoseconds: metadata.mtime_nsec(),
+            size: metadata.len(),
+        }
+    }
+}
+
+/// Map notify event kinds to our internal FsEventKind.
+fn map_event_kind(kind: &EventKind) -> Option<FsEventKind> {
+    match kind {
+        EventKind::Create(_) => Some(FsEventKind::Created),
+        EventKind::Modify(_) => Some(FsEventKind::Modified),
+        EventKind::Remove(_) => Some(FsEventKind::Deleted),
+        // Reading or playing a media file must not trigger a library rescan.
+        EventKind::Access(_) => None,
+        _ => Some(FsEventKind::Modified),
+    }
+}
+
+/// Debounce loop — merges rapid events into single scan triggers.
+///
+/// Run this as a background task. It reads from `raw_rx` and writes
+/// debounced events to `debounced_tx`. An event is emitted only after its
+/// path has been quiet for the complete debounce window; this prevents an
+/// in-progress large copy from repeatedly starting probe/scrape work.
+pub async fn run_debounce_loop(
+    mut raw_rx: mpsc::Receiver<FsEvent>,
+    debounced_tx: mpsc::Sender<FsEvent>,
+    debounce_duration: Duration,
+    max_pending_events: usize,
+) {
+    struct PendingFsEvent {
+        event: FsEvent,
+        due_at: Instant,
+    }
+
+    let debounce_duration = debounce_duration.max(Duration::from_millis(1));
+    let max_pending_events = max_pending_events.max(1);
+    // pending: (library, path) → latest event and its quiet-period deadline
+    let mut pending: HashMap<(Option<Uuid>, PathBuf), PendingFsEvent> = HashMap::new();
+    // A raw channel can be bounded while its consumer still accumulates every
+    // distinct pathname during one debounce interval. When a burst exceeds
+    // this limit, retain just one full-refresh marker per library instead of
+    // risking unbounded memory use or dropping a media change silently.
+    let mut overflowed_libraries: HashMap<Option<Uuid>, Instant> = HashMap::new();
+
+    loop {
+        let next_due_at = pending.values().map(|event| event.due_at).min();
+        tokio::select! {
+            event = raw_rx.recv() => {
+                match event {
+                    Some(event) => {
+                        if matches!(&event.kind, FsEventKind::RunScheduledTask { .. }) {
+                            if debounced_tx.send(event).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        let library_id = event.library_id;
+                        let due_at = Instant::now() + debounce_duration;
+                        if let Some(overflow_due_at) = overflowed_libraries.get_mut(&library_id) {
+                            *overflow_due_at = due_at;
+                            continue;
+                        }
+                        let key = (library_id, event.path.clone());
+                        if !pending.contains_key(&key) && pending.len() >= max_pending_events {
+                            pending.retain(|(pending_library_id, _), _| *pending_library_id != library_id);
+                            overflowed_libraries.insert(library_id, due_at);
+                            continue;
+                        }
+                        // The same path may belong to multiple libraries. A new
+                        // event resets only that path's quiet-period deadline.
+                        pending.insert(key, PendingFsEvent {
+                            event,
+                            due_at,
+                        });
+                    }
+                    None => {
+                        for pending_event in pending.into_values() {
+                            if debounced_tx.send(pending_event.event).await.is_err() {
+                                break;
+                            }
+                        }
+                        for library_id in overflowed_libraries.into_keys() {
+                            if debounced_tx.send(full_refresh_event(library_id)).await.is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            _ = async {
+                let overflow_due_at = overflowed_libraries.values().copied().min();
+                let due_at = match (next_due_at, overflow_due_at) {
+                    (Some(pending_due_at), Some(overflow_due_at)) => pending_due_at.min(overflow_due_at),
+                    (Some(due_at), None) | (None, Some(due_at)) => due_at,
+                    (None, None) => return,
+                };
+                {
+                    tokio::time::sleep_until(due_at).await;
+                }
+            }, if next_due_at.is_some() || !overflowed_libraries.is_empty() => {
+                let now = Instant::now();
+                let due: Vec<_> = pending
+                    .iter()
+                    .filter_map(|(key, event)| (event.due_at <= now).then_some(key.clone()))
+                    .collect();
+                for key in due {
+                    let Some(event) = pending.remove(&key).map(|pending_event| pending_event.event) else {
+                        continue;
+                    };
+                        if debounced_tx.send(event).await.is_err() {
+                            // Receiver dropped — exit loop
+                            return;
+                    }
+                }
+                let overflow_due: Vec<_> = overflowed_libraries
+                    .iter()
+                    .filter_map(|(library_id, due_at)| (*due_at <= now).then_some(*library_id))
+                    .collect();
+                for library_id in overflow_due {
+                    overflowed_libraries.remove(&library_id);
+                    if debounced_tx.send(full_refresh_event(library_id)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn full_refresh_event(library_id: Option<Uuid>) -> FsEvent {
+    FsEvent {
+        library_id,
+        path: PathBuf::from("/"),
+        kind: FsEventKind::ManualRefresh,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_events_do_not_schedule_scans() {
+        assert!(map_event_kind(&EventKind::Access(notify::event::AccessKind::Any)).is_none());
+    }
+
+    #[tokio::test]
+    async fn debounce_flushes_pending_event_when_input_closes() {
+        let (raw_tx, raw_rx) = mpsc::channel(2);
+        let (debounced_tx, mut debounced_rx) = mpsc::channel(2);
+        let library_id = Uuid::new_v4();
+        raw_tx
+            .send(FsEvent {
+                library_id: Some(library_id),
+                path: PathBuf::from("/media/movie.mkv"),
+                kind: FsEventKind::Created,
+            })
+            .await
+            .unwrap();
+        drop(raw_tx);
+
+        run_debounce_loop(raw_rx, debounced_tx, Duration::from_secs(60), 2).await;
+        let event = debounced_rx.recv().await.unwrap();
+        assert_eq!(event.library_id, Some(library_id));
+        assert_eq!(event.path, PathBuf::from("/media/movie.mkv"));
+        assert!(debounced_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn debounce_waits_for_the_latest_event_for_a_path() {
+        let (raw_tx, raw_rx) = mpsc::channel(4);
+        let (debounced_tx, mut debounced_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_debounce_loop(
+            raw_rx,
+            debounced_tx,
+            Duration::from_millis(80),
+            4,
+        ));
+        let path = PathBuf::from("/media/movie.mkv");
+
+        raw_tx
+            .send(FsEvent {
+                library_id: None,
+                path: path.clone(),
+                kind: FsEventKind::Created,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        raw_tx
+            .send(FsEvent {
+                library_id: None,
+                path: path.clone(),
+                kind: FsEventKind::Modified,
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), debounced_rx.recv())
+                .await
+                .is_err()
+        );
+        let event = tokio::time::timeout(Duration::from_millis(100), debounced_rx.recv())
+            .await
+            .expect("the quiet period should eventually elapse")
+            .expect("the debounced event should be delivered");
+        assert_eq!(event.path, path);
+        assert!(matches!(event.kind, FsEventKind::Modified));
+
+        drop(raw_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn debounce_overflow_coalesces_a_library_to_one_full_refresh() {
+        let (raw_tx, raw_rx) = mpsc::channel(8);
+        let (debounced_tx, mut debounced_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_debounce_loop(
+            raw_rx,
+            debounced_tx,
+            Duration::from_millis(20),
+            1,
+        ));
+        let library_id = Uuid::new_v4();
+        for path in ["/media/one.mkv", "/media/two.mkv", "/media/three.mkv"] {
+            raw_tx
+                .send(FsEvent {
+                    library_id: Some(library_id),
+                    path: PathBuf::from(path),
+                    kind: FsEventKind::Deleted,
+                })
+                .await
+                .unwrap();
+        }
+
+        let event = tokio::time::timeout(Duration::from_millis(100), debounced_rx.recv())
+            .await
+            .expect("overflow should schedule one refresh")
+            .expect("refresh event should be delivered");
+        assert_eq!(event.library_id, Some(library_id));
+        assert_eq!(event.path, PathBuf::from("/"));
+        assert!(matches!(event.kind, FsEventKind::ManualRefresh));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), debounced_rx.recv())
+                .await
+                .is_err()
+        );
+
+        drop(raw_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_queue_overflow_schedules_one_full_refresh() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let library_id = Uuid::new_v4();
+        let overflowed = Arc::new(Mutex::new(HashSet::new()));
+        tx.try_send(FsEvent {
+            library_id: Some(library_id),
+            path: PathBuf::from("/media/queued.mkv"),
+            kind: FsEventKind::Created,
+        })
+        .unwrap();
+        enqueue_event_with_overflow_refresh(
+            &tx,
+            &overflowed,
+            &tokio::runtime::Handle::current(),
+            library_id,
+            FsEvent {
+                library_id: Some(library_id),
+                path: PathBuf::from("/media/dropped.mkv"),
+                kind: FsEventKind::Deleted,
+            },
+        );
+        assert!(overflowed.lock().unwrap().contains(&library_id));
+
+        let _ = rx.recv().await;
+        let refresh = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("overflow fallback should be queued")
+            .expect("refresh event should arrive");
+        assert_eq!(refresh.library_id, Some(library_id));
+        assert!(matches!(refresh.kind, FsEventKind::ManualRefresh));
+        tokio::task::yield_now().await;
+        assert!(!overflowed.lock().unwrap().contains(&library_id));
+    }
+
+    #[tokio::test]
+    async fn failed_poll_preserves_previous_snapshot() {
+        let missing =
+            std::env::temp_dir().join(format!("linger-watcher-missing-{}", Uuid::new_v4()));
+        let previous_path = PathBuf::from("/media/previous.mkv");
+        let fingerprint = FileFingerprint {
+            device: 1,
+            inode: 2,
+            modified_seconds: 3,
+            modified_nanoseconds: 4,
+            size: 5,
+        };
+        let mut known = HashMap::from([(previous_path.clone(), fingerprint)]);
+
+        assert!(poll_directory(&missing, &mut known).await.is_err());
+        assert_eq!(known.get(&previous_path), Some(&fingerprint));
+    }
+
+    #[tokio::test]
+    async fn initial_poll_builds_a_baseline_without_item_events() {
+        let root = std::env::temp_dir().join(format!("linger-watcher-baseline-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::write(root.join("existing.mkv"), b"media")
+            .await
+            .unwrap();
+        let mut known = HashMap::new();
+
+        establish_poll_baseline(&root, &mut known).await.unwrap();
+
+        assert_eq!(known.len(), 1);
+        assert!(poll_directory(&root, &mut known).await.unwrap().is_empty());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn large_poll_bursts_collapse_to_one_full_refresh() {
+        let root = Path::new("/media/library");
+        let mut changes = (0..MAX_POLL_CHANGE_EVENTS)
+            .map(|index| {
+                (
+                    root.join(format!("movie-{index}.mkv")),
+                    FsEventKind::Created,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut overflowed = false;
+
+        record_poll_change(
+            &mut changes,
+            &mut overflowed,
+            root,
+            root.join("one-more.mkv"),
+            FsEventKind::Created,
+        );
+
+        assert!(overflowed);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].0, root);
+        assert!(matches!(changes[0].1, FsEventKind::ManualRefresh));
+    }
+
+    #[test]
+    fn polling_fingerprint_detects_same_second_rewrites() {
+        let original = FileFingerprint {
+            device: 1,
+            inode: 2,
+            modified_seconds: 3,
+            modified_nanoseconds: 4,
+            size: 5,
+        };
+        assert_ne!(
+            original,
+            FileFingerprint {
+                modified_nanoseconds: 6,
+                ..original
+            }
+        );
+        assert_ne!(
+            original,
+            FileFingerprint {
+                size: 7,
+                ..original
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_does_not_follow_directory_symlinks_outside_library_root() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("linger-watcher-symlink-{}", Uuid::new_v4()));
+        let root = base.join("library");
+        let external = base.join("external");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::create_dir_all(&external).await.unwrap();
+        tokio::fs::write(external.join("outside.mkv"), b"media")
+            .await
+            .unwrap();
+        symlink(&external, root.join("linked-directory")).unwrap();
+
+        let mut known = HashMap::new();
+        let changes = poll_directory(&root, &mut known).await.unwrap();
+
+        assert!(
+            changes
+                .iter()
+                .any(|(path, _)| path == &root.join("linked-directory"))
+        );
+        assert!(
+            changes
+                .iter()
+                .all(|(path, _)| path != &root.join("linked-directory/outside.mkv"))
+        );
+
+        tokio::fs::remove_dir_all(base).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_library_path_uses_polling_until_it_appears() {
+        let (event_tx, _event_rx) = mpsc::channel(2);
+        let mut manager = FsWatcherManager::new(
+            WatcherConfig {
+                poll_interval_secs: 60,
+                ..WatcherConfig::default()
+            },
+            event_tx,
+        );
+        let library_id = Uuid::new_v4();
+        let missing = std::env::temp_dir().join(format!("linger-watcher-late-{library_id}"));
+
+        manager.watch_library(library_id, &[missing]);
+
+        assert_eq!(
+            manager.polling_tasks.get(&library_id).map(Vec::len),
+            Some(1)
+        );
+        manager.unwatch_library(library_id);
+    }
+
+    #[tokio::test]
+    async fn polling_fallback_can_be_disabled_via_zero_interval() {
+        let (event_tx, _event_rx) = mpsc::channel(2);
+        let mut manager = FsWatcherManager::new(
+            WatcherConfig {
+                poll_interval_secs: 0,
+                ..WatcherConfig::default()
+            },
+            event_tx,
+        );
+        let library_id = Uuid::new_v4();
+        let missing = std::env::temp_dir().join(format!("linger-watcher-nopoll-{library_id}"));
+
+        manager.watch_library(library_id, &[missing]);
+
+        assert!(manager.polling_tasks.get(&library_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_mount_root_preserves_previous_poll_snapshot() {
+        let root = std::env::temp_dir().join(format!("linger-watcher-empty-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let fingerprint = FileFingerprint {
+            device: 1,
+            inode: 2,
+            modified_seconds: 3,
+            modified_nanoseconds: 4,
+            size: 5,
+        };
+        let mut known: HashMap<PathBuf, FileFingerprint> = (0..POLL_EMPTY_PROTECT_MIN_ITEMS)
+            .map(|i| (root.join(format!("movie-{i}.mkv")), fingerprint))
+            .collect();
+
+        let err = poll_directory(&root, &mut known).await.unwrap_err();
+        assert!(err.to_string().contains("unexpectedly became empty"));
+        assert_eq!(known.len(), POLL_EMPTY_PROTECT_MIN_ITEMS);
+
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+}

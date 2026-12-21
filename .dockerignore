@@ -1,0 +1,26 @@
+# Keep local state, generated output, and media out of the Docker build context.
+.git
+.github
+.vscode
+.compare-run
+target
+web
+emby-web
+admin-ui/node_modules
+admin-ui/dist
+cloudflare/license-service/node_modules
+cloudflare/license-service/.wrangler
+cloudflare/license-service/.dev.vars
+cloudflare/license-service/.secrets
+.env
+*.env.local
+data
+cache
+transcodes
+test-media
+*.mkv
+*.mp4
+*.strm
+*.log
+screenlog.0
+.DS_Store

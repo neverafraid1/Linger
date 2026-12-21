@@ -1,0 +1,1194 @@
+use std::collections::HashSet;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+use super::*;
+use crate::media_parser::*;
+use crate::metadata_queue::*;
+use crate::mount_guard::*;
+use crate::scanner_service::*;
+use crate::workers::*;
+
+#[test]
+fn orphaned_image_prune_keeps_references_and_rendered_variants() {
+    let cache_dir = cache_test_path("image-prune");
+    let images = cache_dir.join("images");
+    let blobs = images.join("blobs").join("aa");
+    let rendered = images.join("rendered");
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::create_dir_all(&rendered).unwrap();
+    let referenced = blobs.join("referenced.jpg");
+    let orphaned = blobs.join("orphaned.jpg");
+    let in_flight = blobs.join(".pending.tmp");
+    let rendered_variant = rendered.join("variant.jpg");
+    std::fs::write(&referenced, b"keep").unwrap();
+    std::fs::write(&orphaned, b"remove").unwrap();
+    std::fs::write(&in_flight, b"in flight").unwrap();
+    std::fs::write(&rendered_variant, b"separate policy").unwrap();
+
+    let live = HashSet::from([referenced.clone()]);
+    let result = prune_orphaned_image_cache(&cache_dir, &live, Duration::ZERO).unwrap();
+
+    assert_eq!(result, (1, 6));
+    assert!(referenced.exists());
+    assert!(!orphaned.exists());
+    assert!(in_flight.exists());
+    assert!(rendered_variant.exists());
+    std::fs::remove_dir_all(cache_dir).unwrap();
+}
+
+#[tokio::test]
+async fn global_scan_request_coalesces_pending_library_scans() {
+    let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
+    let first = uuid::Uuid::new_v4();
+    let second = uuid::Uuid::new_v4();
+
+    queue_scan_request(&pending, Some(first), None).await;
+    queue_scan_request(&pending, Some(first), None).await;
+    queue_scan_request(&pending, Some(second), None).await;
+    queue_scan_request(&pending, None, Some("RefreshLibrary".into())).await;
+    queue_scan_request(&pending, Some(first), None).await;
+
+    let request = take_scan_request(&pending).await.unwrap();
+    assert_eq!(request.library_id, None);
+    assert!(request.task_keys.contains("RefreshLibrary"));
+    assert!(take_scan_request(&pending).await.is_none());
+}
+
+#[tokio::test]
+async fn synchronous_import_scan_survives_a_global_refresh() {
+    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let library_id = uuid::Uuid::new_v4();
+    let (completion, receiver) = tokio::sync::oneshot::channel();
+
+    queue_synchronous_scan_request(
+        &pending,
+        LibraryScanRequest {
+            library_id,
+            skip_enrichment: true,
+            completion,
+        },
+    )
+    .await;
+    queue_scan_request(&pending, None, Some("RefreshLibrary".into())).await;
+
+    let global = take_scan_request(&pending).await.unwrap();
+    assert_eq!(global.library_id, None);
+    assert!(!global.skip_enrichment);
+    assert!(global.completions.is_empty());
+
+    let import = take_scan_request(&pending).await.unwrap();
+    assert_eq!(import.library_id, Some(library_id));
+    assert!(import.skip_enrichment);
+    assert_eq!(import.completions.len(), 1);
+    import
+        .completions
+        .into_iter()
+        .next()
+        .unwrap()
+        .send(Ok(()))
+        .unwrap();
+    assert_eq!(receiver.await.unwrap(), Ok(()));
+}
+
+#[tokio::test]
+async fn normal_scan_stays_separate_from_index_only_import_scan() {
+    for import_first in [true, false] {
+        let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+        let library_id = uuid::Uuid::new_v4();
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        let import = LibraryScanRequest {
+            library_id,
+            skip_enrichment: true,
+            completion,
+        };
+
+        if import_first {
+            queue_synchronous_scan_request(&pending, import).await;
+            queue_scan_request(&pending, Some(library_id), None).await;
+        } else {
+            queue_scan_request(&pending, Some(library_id), None).await;
+            queue_synchronous_scan_request(&pending, import).await;
+        }
+
+        let import = take_scan_request(&pending).await.unwrap();
+        assert_eq!(import.library_id, Some(library_id));
+        assert!(import.skip_enrichment);
+        assert_eq!(import.completions.len(), 1);
+
+        let regular = take_scan_request(&pending).await.unwrap();
+        assert_eq!(regular.library_id, Some(library_id));
+        assert!(!regular.skip_enrichment);
+        assert!(regular.completions.is_empty());
+        assert!(take_scan_request(&pending).await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn incremental_scan_requests_merge_paths_until_a_full_refresh_arrives() {
+    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let library_id = uuid::Uuid::new_v4();
+    let first_path = PathBuf::from("/media/tv/Show/Season 01/Episode 01.mkv");
+    let second_path = PathBuf::from("/media/tv/Show/Season 01/poster.jpg");
+
+    queue_incremental_scan_request(&pending, library_id, first_path.clone()).await;
+    queue_incremental_scan_request(&pending, library_id, second_path.clone()).await;
+    let request = take_scan_request(&pending).await.unwrap();
+    assert_eq!(request.library_id, Some(library_id));
+    assert_eq!(
+        request.incremental_paths.unwrap(),
+        std::collections::HashSet::from([first_path, second_path])
+    );
+
+    queue_incremental_scan_request(
+        &pending,
+        library_id,
+        PathBuf::from("/media/tv/Show/Season 01/Episode 02.mkv"),
+    )
+    .await;
+    queue_scan_request(&pending, Some(library_id), None).await;
+    let request = take_scan_request(&pending).await.unwrap();
+    assert_eq!(request.library_id, Some(library_id));
+    assert!(request.incremental_paths.is_none());
+}
+
+#[test]
+fn incremental_scan_paths_use_containing_directories_and_collapse_nested_work() {
+    let roots = vec![PathBuf::from("/media/tv"), PathBuf::from("/media/movies")];
+    let changes = std::collections::HashSet::from([
+        PathBuf::from("/media/tv/Example Show/Season 01/Episode 01.mkv"),
+        PathBuf::from("/media/tv/Example Show/Season 01/poster.jpg"),
+        PathBuf::from("/media/tv/Example Show/Season 02/Episode 01.mkv"),
+        PathBuf::from("/media/movies/Example Movie/Example Movie.mkv"),
+        PathBuf::from("/elsewhere/ignored.mkv"),
+    ]);
+
+    assert_eq!(
+        incremental_scan_paths(&roots, &changes),
+        vec![
+            PathBuf::from("/media/movies/Example Movie"),
+            PathBuf::from("/media/tv/Example Show/Season 01"),
+            PathBuf::from("/media/tv/Example Show/Season 02"),
+        ]
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn incremental_scan_paths_accepts_private_var_watcher_events() {
+    let configured_root = PathBuf::from("/var");
+    let canonical_root = std::fs::canonicalize(&configured_root).unwrap();
+    if canonical_root == configured_root {
+        return;
+    }
+    let changed_path = canonical_root
+        .join("linger-watcher-alias")
+        .join("Episode 01.mkv");
+    let changes = std::collections::HashSet::from([changed_path]);
+
+    assert_eq!(
+        incremental_scan_paths(&[configured_root], &changes),
+        vec![PathBuf::from("/var/linger-watcher-alias")]
+    );
+}
+
+#[test]
+fn parses_episode_filename_with_year() {
+    let parsed = parse_episode_name(
+        "DOTA： Dragon's Blood.2021.S01E02.1080p.WEB-DL.DV.HDR.H.264.24fps-PALEALE",
+    )
+    .expect("episode filename should parse");
+
+    assert_eq!(parsed.series_name, "DOTA： Dragon's Blood");
+    assert_eq!(parsed.year, Some(2021));
+    assert_eq!(parsed.season_number, Some(1));
+    assert_eq!(parsed.episode_number, Some(2));
+    assert_eq!(parsed.episode_title, None);
+}
+
+#[test]
+fn parses_episode_filename_with_title_tail() {
+    let parsed = parse_episode_name("Example Show S02E07 The Test").unwrap();
+
+    assert_eq!(parsed.series_name, "Example Show");
+    assert_eq!(parsed.year, None);
+    assert_eq!(parsed.season_number, Some(2));
+    assert_eq!(parsed.episode_number, Some(7));
+    assert_eq!(parsed.episode_title.as_deref(), Some("The Test"));
+}
+
+#[test]
+fn preserves_decimal_dots_in_media_titles_and_release_signatures() {
+    let parsed = parse_episode_name("0.5的男人.S01E01.1080p.WEB-DL").unwrap();
+    assert_eq!(parsed.series_name, "0.5的男人");
+    assert_eq!(parsed.season_number, Some(1));
+    assert_eq!(parsed.episode_number, Some(1));
+
+    assert_eq!(normalize_media_title("0.5的男人"), "0.5的男人");
+    assert_eq!(
+        normalize_media_title("99.9.刑事专业律师"),
+        "99.9 刑事专业律师"
+    );
+    assert_eq!(normalize_media_title("The.Matrix"), "The Matrix");
+    assert_eq!(
+        movie_release_signature("0.5的男人.2023.1080p.WEB-DL"),
+        ("0.5的男人".to_string(), Some(2023))
+    );
+    assert_eq!(
+        replace_separator_dots("1917.2019.2160p.WEB-DL"),
+        "1917 2019 2160p WEB-DL"
+    );
+    assert_eq!(
+        movie_release_signature("2.0 (2018) 2160p"),
+        ("2.0".to_string(), Some(2018))
+    );
+}
+
+#[test]
+fn parses_episode_filename_with_ep_marker_and_trailing_year() {
+    let parsed =
+        parse_episode_name("All.Creatures.Great.and.Small.S01EP05.2020.1080p.BluRay.x264.DTS-ADE")
+            .expect("SxxEPxx episode filename should parse");
+
+    assert_eq!(parsed.series_name, "All Creatures Great and Small");
+    assert_eq!(parsed.year, Some(2020));
+    assert_eq!(parsed.season_number, Some(1));
+    assert_eq!(parsed.episode_number, Some(5));
+    assert_eq!(parsed.episode_title, None);
+}
+
+#[test]
+fn derives_series_name_from_parent_for_bare_episode_filename() {
+    let parsed = parse_episode_name_for_path(
+        "S01E02",
+        Path::new("/media/tv/Sex Education (2019)/Season 1/S01E02.strm"),
+        &[],
+    );
+    assert_eq!(parsed.series_name, "Sex Education");
+    assert_eq!(parsed.year, Some(2019));
+    assert_eq!(parsed.season_number, Some(1));
+    assert_eq!(parsed.episode_number, Some(2));
+}
+
+#[test]
+fn season_directory_is_the_stable_series_identity() {
+    let parsed = parse_episode_name_for_path(
+        "Invincible.S03E01.Youre.Not.Laughing.Now.1080p.WEB-DL",
+        Path::new(
+            "/media/tv/无敌少侠 (2021)/Season 3/Invincible.S03E01.Youre.Not.Laughing.Now.strm",
+        ),
+        &[],
+    );
+
+    assert_eq!(parsed.series_name, "无敌少侠");
+    assert_eq!(parsed.series_search_name, "Invincible");
+    assert_eq!(parsed.year, Some(2021));
+    assert_eq!(parsed.season_number, Some(3));
+    assert_eq!(parsed.episode_number, Some(1));
+}
+
+#[test]
+fn scan_cache_distinguishes_same_title_series_by_year() {
+    let older = parse_episode_name_for_path(
+        "Romance.S01E01.1991.WEB-DL",
+        Path::new("/media/tv/东京爱情故事 (1991)/Season 1/episode.strm"),
+        &[],
+    );
+    let newer = parse_episode_name_for_path(
+        "Romance.S01E01.2020.WEB-DL",
+        Path::new("/media/tv/东京爱情故事 (2020)/Season 1/episode.strm"),
+        &[],
+    );
+
+    assert_ne!(series_scan_key(&older), series_scan_key(&newer));
+}
+
+#[test]
+fn flat_and_release_bundle_layouts_use_the_show_directory() {
+    let library_paths = [PathBuf::from("/media/tv")];
+    let flat = parse_episode_name_for_path(
+        "Breaking.the.Shadows.S01E01.2025.2160p.WEB-DL",
+        Path::new("/media/tv/乌云之上 (2025)/Breaking.the.Shadows.S01E01.2025.2160p.strm"),
+        &library_paths,
+    );
+    assert_eq!(flat.series_name, "乌云之上");
+    assert_eq!(flat.series_search_name, "Breaking the Shadows");
+    assert_eq!(flat.year, Some(2025));
+
+    let bundled = parse_episode_name_for_path(
+        "The.Mandalorian.S03E02.2160p.WEB-DL",
+        Path::new(
+            "/media/tv/曼达洛人 (2019)/The.Mandalorian.S03.2160p.WEB-DL/The.Mandalorian.S03E02.strm",
+        ),
+        &library_paths,
+    );
+    assert_eq!(bundled.series_name, "曼达洛人");
+    assert_eq!(bundled.series_search_name, "The Mandalorian");
+    assert_eq!(bundled.year, Some(2019));
+    assert_eq!(bundled.season_number, Some(3));
+
+    let loose = parse_episode_name_for_path(
+        "Loose.Show.S01E03.2024.WEB-DL",
+        Path::new("/media/tv/Loose.Show.S01E03.2024.WEB-DL.strm"),
+        &library_paths,
+    );
+    assert_eq!(loose.series_name, "Loose Show");
+}
+
+#[test]
+fn parses_wide_and_separated_episode_coordinates_without_truncation() {
+    let high_season = parse_episode_name("百家讲坛：专题集 - S425E01").unwrap();
+    assert_eq!(high_season.series_name, "百家讲坛：专题集");
+    assert_eq!(high_season.season_number, Some(425));
+    assert_eq!(high_season.episode_number, Some(1));
+
+    let high_episode = parse_episode_name("海贼王 One Piece 1999 S22E1091").unwrap();
+    assert_eq!(high_episode.season_number, Some(22));
+    assert_eq!(high_episode.episode_number, Some(1091));
+
+    let separated =
+        parse_episode_name("DOTA.Dragons.Blood.S02.E05.2022.1080p.NF.WEB-DL.x264.DDP5.1-ADWeb")
+            .unwrap();
+    assert_eq!(separated.series_name, "DOTA Dragons Blood");
+    assert_eq!(separated.season_number, Some(2));
+    assert_eq!(separated.episode_number, Some(5));
+    assert_eq!(separated.year, Some(2022));
+}
+
+#[test]
+fn derives_episode_coordinates_from_season_directory_conventions() {
+    let cases = [
+        (
+            "S03E08.1080p.VINEnc",
+            "/media/tv/DOTA：龙之血 (2021)/Season 3/S03E08.1080p.VINEnc.strm",
+            "DOTA：龙之血",
+            Some(2021),
+            3,
+            8,
+        ),
+        (
+            "Pleasant Goat and Big Big Wolf 2005 E044 WEB-DL 720p H264 AAC-Pomelo",
+            "/media/tv/喜羊羊与灰太狼 (2005)/Season 1/Pleasant.strm",
+            "喜羊羊与灰太狼",
+            Some(2005),
+            1,
+            44,
+        ),
+        (
+            "龙珠Z Dragon Ball Z BDRip 1080P EP053_chs_cht",
+            "/media/tv/龙珠Z (1989)/Season 1/Dragon Ball Z.strm",
+            "龙珠Z",
+            Some(1989),
+            1,
+            53,
+        ),
+        (
+            "[SubsPlease] One Piece - 1110 (1080p) [B66CAB32]",
+            "/media/tv/航海王 (1999)/Season 1/One Piece.strm",
+            "航海王",
+            Some(1999),
+            1,
+            1110,
+        ),
+        (
+            "[VCB-Studio] Emiya-san Chi no Kyou no Gohan [01][Ma10p_1080p]",
+            "/media/tv/卫宫家今天的饭 (2017)/Season 1/Emiya.strm",
+            "卫宫家今天的饭",
+            Some(2017),
+            1,
+            1,
+        ),
+        (
+            "05「人人本着正义之名」",
+            "/media/tv/末日时在做什么？有没有空？可以来拯救吗？ (2017)/Season 1/05.strm",
+            "末日时在做什么？有没有空？可以来拯救吗？",
+            Some(2017),
+            1,
+            5,
+        ),
+        (
+            "不白吃的食神之旅 第8集 何嬢的毛血旺-帧绮映画 4K",
+            "/media/tv/不白吃的食神之旅 (2021)/Season 1/episode.strm",
+            "不白吃的食神之旅",
+            Some(2021),
+            1,
+            8,
+        ),
+        (
+            "S06E12.1080p.WEB-DL.H265.AAC",
+            "/media/tv/贝肯熊（2006）{tmdb-7011}/Season06/episode.strm",
+            "贝肯熊",
+            Some(2006),
+            6,
+            12,
+        ),
+    ];
+
+    for (stem, path, series, year, season, episode) in cases {
+        let parsed = parse_episode_name_for_path(stem, Path::new(path), &[]);
+        assert_eq!(parsed.series_name, series, "stem: {stem}");
+        assert_eq!(parsed.year, year, "stem: {stem}");
+        assert_eq!(parsed.season_number, Some(season), "stem: {stem}");
+        assert_eq!(parsed.episode_number, Some(episode), "stem: {stem}");
+    }
+}
+
+#[test]
+fn date_encoded_episode_does_not_become_a_truncated_index() {
+    let stem = "爸爸去哪儿.第3季.Dad.Where.Are.We.Going.S03E20151009.2015.1080p";
+    let parsed = parse_episode_name_for_path(
+        stem,
+        Path::new("/media/tv/爸爸去哪儿 (2013)/Season 3/episode.strm"),
+        &[],
+    );
+
+    assert_eq!(parsed.series_name, "爸爸去哪儿");
+    assert_eq!(parsed.year, Some(2013));
+    assert_eq!(parsed.season_number, Some(3));
+    assert_eq!(parsed.episode_number, None);
+}
+
+#[test]
+fn strm_target_protocol_keeps_remote_semantics() {
+    assert_eq!(
+        media_protocol_for_strm_target("http://192.168.1.10:19798/movie.mkv"),
+        ("Http", true)
+    );
+    assert_eq!(
+        media_protocol_for_strm_target("rtsp://camera.example/stream"),
+        ("Rtsp", true)
+    );
+    assert_eq!(
+        media_protocol_for_strm_target("file:///mnt/media/movie.mkv"),
+        ("Http", true)
+    );
+    assert_eq!(
+        media_protocol_for_strm_target("/mnt/media/movie.mkv"),
+        ("File", false)
+    );
+}
+
+#[test]
+fn url_escaped_strm_filename_is_decoded_for_title_parsing_only() {
+    let raw = "%E6%B3%95%E5%9B%BD%E8%B4%A9%E6%AF%92%E7%BD%91%20%281971%29";
+
+    assert_eq!(strm_display_file_stem(raw, true), "法国贩毒网 (1971)");
+    assert_eq!(strm_display_file_stem(raw, false), raw);
+    assert_eq!(
+        parse_media_name(&strm_display_file_stem(raw, true)),
+        ("法国贩毒网".into(), Some(1971))
+    );
+}
+
+#[test]
+fn movie_folder_context_groups_year_named_movie_directories() {
+    let library_root = PathBuf::from("/media/movies");
+    let movie_path = PathBuf::from("/media/movies/Train to Busan (2016)/Train to Busan 2160p.strm");
+    let context = movie_folder_context(
+        &movie_path,
+        std::slice::from_ref(&library_root),
+        "Train to Busan 2160p",
+    )
+    .expect("year-named movie folder should create a source group");
+
+    assert_eq!(context.name, "Train to Busan");
+    assert_eq!(context.year, Some(2016));
+    assert_eq!(context.source_group, "/media/movies/Train to Busan (2016)");
+    assert!(
+        movie_folder_context(
+            &library_root.join("Loose Movie (2016).strm"),
+            std::slice::from_ref(&library_root),
+            "Loose Movie (2016)",
+        )
+        .is_none()
+    );
+    assert!(
+        movie_folder_context(
+            &library_root.join("Unstructured").join("movie.strm"),
+            std::slice::from_ref(&library_root),
+            "movie",
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn movie_folder_context_rejects_a_different_release_in_the_same_directory() {
+    let library_root = PathBuf::from("/media/movies");
+    let movie_path = library_root
+        .join("Evan Almighty (2007)")
+        .join("Bruce.Almighty.2003.BluRay.1080p.mkv");
+
+    assert!(
+        movie_folder_context(
+            &movie_path,
+            std::slice::from_ref(&library_root),
+            "Bruce.Almighty.2003.BluRay.1080p",
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn movie_folder_context_uses_single_stream_bdmv_package_identity() {
+    let library_root = PathBuf::from("/media/movies");
+    let movie_path = library_root
+        .join("Elemental（2023）{tmdb-976573}")
+        .join("BDMV")
+        .join("STREAM")
+        .join("00800.strm");
+
+    let context = movie_folder_context(&movie_path, std::slice::from_ref(&library_root), "00800")
+        .expect("single-stream BDMV should inherit its package identity");
+
+    assert_eq!(context.name, "Elemental");
+    assert_eq!(context.year, Some(2023));
+    assert_eq!(
+        context.source_group,
+        "/media/movies/Elemental（2023）{tmdb-976573}"
+    );
+}
+
+#[test]
+fn missing_configured_primary_image_is_requeued() {
+    let options = serde_json::json!({
+        "TypeOptions": [{
+            "Type": "Movie",
+            "ImageFetcherOrder": ["TheMovieDb"],
+            "ImageFetchers": ["TheMovieDb"],
+            "ImageOptions": [{"Type": "Primary", "Limit": 1}]
+        }]
+    });
+
+    assert!(item_needs_image_scrape(
+        "Movie",
+        &serde_json::json!({}),
+        &options,
+        &[],
+    ));
+    assert!(!item_needs_image_scrape(
+        "Movie",
+        &serde_json::json!({"Primary": "existing-tag"}),
+        &options,
+        &[],
+    ));
+}
+
+#[test]
+fn missing_default_primary_image_is_requeued() {
+    // This is the exact default shape returned by Emby's
+    // /Libraries/AvailableOptions endpoint.
+    let options = serde_json::json!({
+        "TypeOptions": [{
+            "Type": "Movie",
+            "ImageFetcherOrder": [],
+            "ImageFetchers": ["TheMovieDb"],
+            "ImageOptions": []
+        }]
+    });
+
+    assert!(item_needs_image_scrape(
+        "Movie",
+        &serde_json::json!({}),
+        &options,
+        &[],
+    ));
+}
+
+#[test]
+fn disabled_primary_image_is_not_requeued() {
+    let options = serde_json::json!({
+        "TypeOptions": [{
+            "Type": "Movie",
+            "ImageFetcherOrder": ["TheMovieDb"],
+            "ImageOptions": [{"Type": "Primary", "Limit": 0}]
+        }]
+    });
+
+    assert!(!item_needs_image_scrape(
+        "Movie",
+        &serde_json::json!({}),
+        &options,
+        &[],
+    ));
+}
+
+#[test]
+fn explicit_empty_image_fetchers_do_not_requeue_remote_artwork() {
+    let options = serde_json::json!({
+        "TypeOptions": [{
+            "Type": "Movie",
+            "ImageFetchers": [],
+            "ImageFetcherOrder": [],
+            "ImageOptions": []
+        }]
+    });
+
+    let scrape_options = scrape_options_for_item(&options, "Movie");
+    assert!(scrape_options.image_fetchers_configured);
+    assert!(scrape_options.image_fetcher_order.is_empty());
+    assert!(!item_needs_image_scrape(
+        "Movie",
+        &serde_json::json!({}),
+        &options,
+        &[],
+    ));
+}
+
+#[test]
+fn post_scan_automation_defaults_and_limits_are_stable() {
+    let options = serde_json::json!({});
+    assert!(library_option_bool(
+        &options,
+        "LingerExtractMediaInfoDuringLibraryScan",
+        true,
+    ));
+    assert!(library_option_bool(
+        &options,
+        "LingerRefreshMetadataDuringLibraryScan",
+        true,
+    ));
+    assert_eq!(library_post_scan_task_concurrency(&options), 2);
+
+    assert_eq!(
+        library_post_scan_task_concurrency(&serde_json::json!({
+            "LingerPostScanTaskConcurrency": 0
+        })),
+        1,
+    );
+    assert_eq!(
+        library_post_scan_task_concurrency(&serde_json::json!({
+            "LingerPostScanTaskConcurrency": 99
+        })),
+        16,
+    );
+}
+
+#[test]
+fn large_library_change_omits_item_ids_but_small_changes_remain_precise() {
+    let id = 42_i64;
+    assert_eq!(library_changed_item_ids(&[id], 1), vec![id.to_string()]);
+    assert!(library_changed_item_ids(&[id], MAX_LIBRARY_CHANGED_ITEM_IDS + 1).is_empty());
+}
+
+#[test]
+fn empty_local_metadata_order_keeps_emby_nfo_default_enabled() {
+    assert!(scrape_options_for_item(&serde_json::json!({}), "Movie").read_local_metadata);
+    assert!(
+        !scrape_options_for_item(
+            &serde_json::json!({
+                "DisabledLocalMetadataReaders": ["Nfo"],
+                "LocalMetadataReaderOrder": []
+            }),
+            "Movie",
+        )
+        .read_local_metadata
+    );
+}
+
+#[test]
+fn movie_missing_tvdb_id_is_requeued_when_tvdb_is_enabled() {
+    let options = serde_json::json!({
+        "TypeOptions": [{
+            "Type": "Movie",
+            "MetadataFetchers": ["TheMovieDb", "TheTvDb"]
+        }]
+    });
+    assert!(item_needs_tvdb_crosswalk(
+        "Movie",
+        &serde_json::json!({ "Tmdb": "396535", "Imdb": "tt5700672" }),
+        &options,
+        true,
+    ));
+    assert!(!item_needs_tvdb_crosswalk(
+        "Movie",
+        &serde_json::json!({ "Tmdb": "396535", "Tvdb": "966" }),
+        &options,
+        true,
+    ));
+    assert!(!item_needs_tvdb_crosswalk(
+        "Movie",
+        &serde_json::json!({ "Tmdb": "396535" }),
+        &serde_json::json!({
+            "TypeOptions": [{ "Type": "Movie", "MetadataFetchers": ["TheMovieDb"] }]
+        }),
+        true,
+    ));
+}
+
+#[test]
+fn hierarchy_metadata_items_are_identified_before_episode_work() {
+    let item = |item_type: &str| QueuedMetadataItem {
+        id: uuid::Uuid::new_v4(),
+        name: item_type.into(),
+        year: None,
+        item_type: item_type.into(),
+        media_path: None,
+        media_read_path: None,
+        nfo_path: None,
+        image_paths: Vec::new(),
+        force_title_search: false,
+    };
+
+    assert!(is_tv_hierarchy_metadata_item(&item("Series")));
+    assert!(is_tv_hierarchy_metadata_item(&item("Season")));
+    assert!(!is_tv_hierarchy_metadata_item(&item("Episode")));
+    assert!(!is_tv_hierarchy_metadata_item(&item("Movie")));
+}
+
+#[tokio::test]
+async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() {
+    let id = uuid::Uuid::new_v4();
+    let mut queue = MetadataWorkQueue::new(false).unwrap();
+
+    queue_metadata_item(&mut queue, id, "Example", Some(2024), "Movie")
+        .await
+        .unwrap();
+    queue_metadata_item_with_local(
+        &mut queue,
+        id,
+        "Ignored duplicate",
+        None,
+        "Movie",
+        Some(PathBuf::from("/media/example.mkv")),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(queue.media_items.len(), 1);
+    assert_eq!(queue.media_indices.get(&id), Some(&0));
+    assert_eq!(queue.media_items[0].name, "Example");
+    assert_eq!(
+        queue.media_items[0].media_path,
+        Some(PathBuf::from("/media/example.mkv"))
+    );
+}
+
+#[tokio::test]
+async fn metadata_queue_spills_large_media_batches_to_anonymous_storage() {
+    let mut queue = MetadataWorkQueue::new(true).unwrap();
+    for index in 0..=MAX_IN_MEMORY_METADATA_ITEMS {
+        queue_metadata_item(
+            &mut queue,
+            uuid::Uuid::from_u128(index as u128 + 1),
+            format!("Movie {index}"),
+            None,
+            "Movie",
+        )
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(queue.spooled_items, MAX_IN_MEMORY_METADATA_ITEMS);
+    assert_eq!(queue.media_items.len(), 1);
+    let work = queue.finish().await.unwrap();
+    assert_eq!(work.captured_ids.as_ref().map(Vec::len), Some(2_049));
+
+    let mut lines = BufReader::new(work.spool.unwrap()).lines();
+    let first: QueuedMetadataItem =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(first.name, "Movie 0");
+}
+
+#[test]
+fn remote_strm_media_info_is_deferred_until_playback() {
+    assert!(!media_info_requires_background_probe(
+        &serde_json::json!([]),
+        &serde_json::json!({ "StrmTarget": "https://example.invalid/video.mkv" }),
+    ));
+    assert!(media_info_requires_background_probe(
+        &serde_json::json!([]),
+        &serde_json::json!({ "StrmTarget": "/media/video.mkv" }),
+    ));
+    assert!(!media_info_requires_background_probe(
+        &serde_json::json!([{"Codec": "h264"}]),
+        &serde_json::json!({}),
+    ));
+}
+
+#[test]
+fn global_scan_probe_guard_overrides_library_option_for_cloud_mounts() {
+    let default_opts = serde_json::json!({});
+    let explicit_on = serde_json::json!({ "LingerExtractMediaInfoDuringLibraryScan": true });
+    let explicit_off = serde_json::json!({ "LingerExtractMediaInfoDuringLibraryScan": false });
+
+    assert!(should_extract_media_info_during_scan(
+        false,
+        true,
+        &default_opts
+    ));
+    assert!(!should_extract_media_info_during_scan(
+        false,
+        true,
+        &explicit_off
+    ));
+    assert!(!should_extract_media_info_during_scan(
+        false,
+        false,
+        &default_opts
+    ));
+    assert!(!should_extract_media_info_during_scan(
+        false,
+        false,
+        &explicit_on
+    ));
+    assert!(!should_extract_media_info_during_scan(
+        true,
+        true,
+        &explicit_on
+    ));
+}
+
+#[test]
+fn reconcile_delete_protection_blocks_detached_empty_mounts_and_mass_deletes() {
+    // Small libraries below min_items remain freely deletable (preserves test & small-library UX).
+    assert!(evaluate_reconcile_delete_protection(10, 0, 10, 50, 20, false).is_ok());
+    // Populated library scanning 0 files is blocked immediately.
+    assert!(evaluate_reconcile_delete_protection(500, 0, 500, 50, 20, false).is_err());
+    // Normal incremental removals within ratio pass.
+    assert!(evaluate_reconcile_delete_protection(1000, 950, 50, 50, 20, false).is_ok());
+    assert!(evaluate_reconcile_delete_protection(1000, 800, 200, 50, 20, false).is_ok());
+    // Removing more than 20% trips the fuse.
+    assert!(evaluate_reconcile_delete_protection(1000, 799, 201, 50, 20, false).is_err());
+    // Explicit override allows intentional bulk purge.
+    assert!(evaluate_reconcile_delete_protection(1000, 0, 1000, 50, 20, true).is_ok());
+    assert!(evaluate_reconcile_delete_protection(1000, 100, 900, 50, 100, false).is_ok());
+}
+
+#[tokio::test]
+async fn mount_health_check_validates_roots_and_optional_sentinel() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path().to_path_buf();
+
+    assert!(
+        check_library_mount_health(std::slice::from_ref(&root), None)
+            .await
+            .is_ok()
+    );
+    assert!(
+        check_library_mount_health(std::slice::from_ref(&root), Some(".linger-mount-ok"))
+            .await
+            .is_err()
+    );
+    assert!(
+        check_library_mount_health(std::slice::from_ref(&root), Some("../escape"))
+            .await
+            .is_err()
+    );
+
+    std::fs::write(root.join(".linger-mount-ok"), b"ok").unwrap();
+    assert!(
+        check_library_mount_health(std::slice::from_ref(&root), Some(".linger-mount-ok"))
+            .await
+            .is_ok()
+    );
+
+    let missing = root.join("missing-mount");
+    assert!(check_library_mount_health(&[missing], None).await.is_err());
+}
+
+#[test]
+fn log_retention_resolution_fails_closed_on_db_or_parse_error() {
+    use crate::workers::{DEFAULT_LOG_RETENTION_DAYS, resolve_log_retention_days};
+
+    assert_eq!(
+        resolve_log_retention_days(Ok::<Option<String>, &str>(None)),
+        Some(DEFAULT_LOG_RETENTION_DAYS)
+    );
+    assert_eq!(
+        resolve_log_retention_days(Ok::<Option<String>, &str>(Some("90".into()))),
+        Some(90)
+    );
+    assert_eq!(
+        resolve_log_retention_days(Ok::<Option<String>, &str>(Some("not-a-number".into()))),
+        None
+    );
+    assert_eq!(
+        resolve_log_retention_days(Err("connection pool timed out")),
+        None
+    );
+}
+
+fn server_test_config(database_url: String, data_dir: PathBuf) -> AppConfig {
+    AppConfig {
+        database_url,
+        database_max_connections: 8,
+        redis_url: None,
+        redis_key_prefix: "linger:server-test".into(),
+        server_host: "127.0.0.1".into(),
+        server_port: 0,
+        ffmpeg_path: PathBuf::from("/usr/bin/ffmpeg"),
+        ffprobe_path: PathBuf::from("/usr/bin/ffprobe"),
+        transcode_dir: data_dir.join("transcodes"),
+        cache_dir: data_dir.join("cache"),
+        config_dir: data_dir.join("config"),
+        data_dir,
+        io_semaphore_limit: 8,
+        probe_semaphore_limit: 2,
+        background_work_budget: 2,
+        discovery_enabled: false,
+        discovery_bind_addr: "127.0.0.1:0".into(),
+        discovery_advertise_url: None,
+        max_concurrent_transcodes: 2,
+        hardware_acceleration: "none".into(),
+        fs_watcher_debounce_secs: 5,
+        fs_watcher_poll_interval_secs: 0,
+        fs_watcher_channel_buffer: 64,
+        scan_extract_media_info: false,
+        scan_delete_protect_min_items: 50,
+        scan_delete_protect_max_ratio_percent: 20,
+        tmdb_api_key: None,
+        tvdb_api_key: None,
+        fanart_api_key: None,
+        opensubtitles_api_key: None,
+        opensubtitles_username: None,
+        opensubtitles_password: None,
+        server_id: uuid::Uuid::new_v4().simple().to_string(),
+        server_name: "Linger Resilience Test".into(),
+        web_dir: None,
+    }
+}
+
+/// Fault-injection test: simulate a CloudDrive2/FUSE mount suddenly appearing
+/// empty during a full library scan and verify the delete-protection fuse keeps
+/// every indexed database item intact.
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn mount_loss_during_full_scan_preserves_existing_library_items() {
+    let database_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+    let pool = create_pool(&database_url, 4).await.unwrap();
+    run_migrations(&pool).await.unwrap();
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let media_root = temp_dir.path().join("movies");
+    std::fs::create_dir_all(&media_root).unwrap();
+    for idx in 0..55 {
+        std::fs::write(
+            media_root.join(format!("Mount Guard Movie {idx:03} (2024).mkv")),
+            b"fake-video",
+        )
+        .unwrap();
+    }
+
+    let config = server_test_config(database_url, temp_dir.path().join("data"));
+    let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
+    let (state, _activity_rx, _progress_rx) =
+        AppState::new(pool.clone(), config, fs_event_tx, None);
+
+    let library_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("mount-loss-lib-{suffix}"),
+        "movies",
+        &serde_json::json!([media_root.to_string_lossy()]),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+
+    // 1. Initial scan indexes all 55 movies.
+    run_library_scan(&state, Some(library_id), None, true, false)
+        .await
+        .unwrap();
+    let initial_count = emby_db::repo::items::query_items(
+        &pool,
+        &emby_db::repo::items::ItemQuery {
+            library_id: Some(library_id),
+            item_type: Some("Movie".into()),
+            limit: Some(0),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .total_count;
+    assert_eq!(initial_count, 55);
+
+    // 2. Simulate detached/empty cloud mount: remove all files from the root.
+    for entry in std::fs::read_dir(&media_root).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+
+    // 3. Re-run full scan: mount-loss delete protection must preserve all 55 items.
+    run_library_scan(&state, Some(library_id), None, true, false)
+        .await
+        .unwrap();
+    let after_loss_count = emby_db::repo::items::query_items(
+        &pool,
+        &emby_db::repo::items::ItemQuery {
+            library_id: Some(library_id),
+            item_type: Some("Movie".into()),
+            limit: Some(0),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .total_count;
+    assert_eq!(after_loss_count, 55);
+
+    emby_db::repo::libraries::delete(&pool, library_id)
+        .await
+        .unwrap();
+}
+
+/// Fault-injection test: queue session activity and playback progress updates
+/// and immediately signal graceful shutdown before the periodic flush timers
+/// fire, verifying PostgreSQL receives both updates before worker exit.
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
+    let database_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+    let pool = create_pool(&database_url, 4).await.unwrap();
+    run_migrations(&pool).await.unwrap();
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config = server_test_config(database_url, temp_dir.path().join("data"));
+    let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
+    let (state, activity_rx, progress_rx) = AppState::new(pool.clone(), config, fs_event_tx, None);
+
+    let user_id = emby_db::repo::users::insert(
+        &pool,
+        &format!("shutdown-user-{suffix}"),
+        "",
+        &serde_json::json!({ "IsAdministrator": true }),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let library_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("shutdown-lib-{suffix}"),
+        "movies",
+        &serde_json::json!([]),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let item_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Shutdown Flush Movie".into(),
+            original_title: None,
+            sort_name: Some("shutdown flush movie".into()),
+            item_type: "Movie".into(),
+            parent_id: None,
+            series_id: None,
+            season_id: None,
+            index_number: None,
+            parent_index_number: None,
+            production_year: Some(2025),
+            community_rating: None,
+            official_rating: None,
+            date_created: chrono::Utc::now(),
+            date_modified: None,
+            premiere_date: None,
+            end_date: None,
+            run_time_ticks: Some(72_000_000_000),
+            is_folder: false,
+            is_synthetic: false,
+            path: Some(format!("/media/shutdown-{suffix}.mkv")),
+            source_group: None,
+            library_id,
+            overview: None,
+            tagline: None,
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            average_frame_rate: None,
+            container: Some("mkv".into()),
+            size: Some(1_000_000),
+            media_sources: serde_json::json!([]),
+            media_streams: serde_json::json!([]),
+            provider_ids: serde_json::json!({}),
+            image_tags: serde_json::json!({}),
+            backdrop_image_tags: serde_json::json!([]),
+            people: serde_json::json!([]),
+            genres: serde_json::json!([]),
+            studios: serde_json::json!([]),
+            tags: serde_json::json!([]),
+            chapters: serde_json::json!([]),
+            external_urls: serde_json::json!([]),
+            remote_trailers: serde_json::json!([]),
+            locked_fields: serde_json::json!([]),
+            extra_data: serde_json::json!({}),
+        },
+    )
+    .await
+    .unwrap();
+
+    let session_id = format!("shutdown-sess-{suffix}");
+    let token = format!("shutdown-tok-{suffix}");
+    emby_db::repo::sessions::upsert_with_access_token(
+        &pool,
+        &session_id,
+        Some(user_id),
+        &format!("dev-{suffix}"),
+        Some("LingerTest"),
+        Some("TestDevice"),
+        Some("1.0"),
+        Some("127.0.0.1"),
+        None,
+        &serde_json::json!({}),
+        &token,
+    )
+    .await
+    .unwrap();
+    emby_db::repo::sessions::update_now_playing_position(&pool, &session_id, item_id, Some(0))
+        .await
+        .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let activity_handle = start_activity_updater(activity_rx, pool.clone(), shutdown_rx.clone());
+    let progress_handle = start_playback_progress_updater(progress_rx, state.clone(), shutdown_rx);
+
+    let expected_ticks = 123_456_789_i64;
+    state.activity_tx.send(session_id.clone()).await.unwrap();
+    state
+        .playback_progress_tx
+        .send(emby_core::state::PlaybackProgressUpdate {
+            session_id: session_id.clone(),
+            user_id,
+            item_id,
+            position_ticks: expected_ticks,
+            run_time_ticks: Some(72_000_000_000),
+            played_to_completion: Some(false),
+            reported_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    // Immediately request shutdown well before the 1s/30s flush intervals.
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        activity_handle.await.unwrap();
+        progress_handle.await.unwrap();
+    })
+    .await
+    .expect("workers should flush and stop cleanly on shutdown");
+
+    let session = emby_db::repo::sessions::get_by_id(&pool, &session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.now_playing_position_ticks, Some(expected_ticks));
+
+    let playstate = emby_db::repo::playstate::get(&pool, user_id, item_id)
+        .await
+        .unwrap()
+        .expect("resume playstate should be persisted during shutdown flush");
+    assert_eq!(playstate.playback_position_ticks, expected_ticks);
+
+    emby_db::repo::libraries::delete(&pool, library_id)
+        .await
+        .unwrap();
+    emby_db::repo::users::delete(&pool, user_id).await.unwrap();
+}

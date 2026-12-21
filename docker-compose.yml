@@ -1,0 +1,61 @@
+name: linger
+
+services:
+  app:
+    container_name: linger
+    image: ghcr.io/neverafraid1/linger:latest
+    ports:
+      # HOST_PORT is the bridge-mode host port; SERVER_PORT is the independent
+      # Linger process/container listen port used by host networking as well.
+      - "${HOST_PORT:-8096}:${SERVER_PORT:-8096}"
+    environment:
+      SERVER_PORT: ${SERVER_PORT:-8096}
+      DATABASE_URL: postgres://linger:${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}@db:5432/linger
+      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-20}
+      REDIS_URL: ${REDIS_URL:-}
+      SCAN_EXTRACT_MEDIA_INFO: ${SCAN_EXTRACT_MEDIA_INFO:-true}
+      MAX_CONCURRENT_TRANSCODES: ${MAX_CONCURRENT_TRANSCODES:-5}
+      HARDWARE_ACCELERATION: ${HARDWARE_ACCELERATION:-none}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ${MEDIA_PATH:-./media}:/media:ro
+      - linger-data:/data
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  db:
+    container_name: linger-db
+    image: postgres:18-trixie
+    environment:
+      POSTGRES_USER: linger
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: linger
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - linger-postgres18-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U linger -d linger"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    profiles: ["with-redis"]
+    container_name: linger-redis
+    image: redis:8-alpine
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+    command: redis-server --save "" --appendonly no --maxmemory ${REDIS_MAXMEMORY:-1gb} --maxmemory-policy allkeys-lru
+    restart: unless-stopped
+
+volumes:
+  linger-data:
+  linger-postgres18-data:

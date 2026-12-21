@@ -1,0 +1,405 @@
+name: Publish release image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Git tag to build and publish
+        required: true
+        type: string
+      publish_latest:
+        description: Also update the latest image tag
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-image-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/linger
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  PACKAGE_DESCRIPTION: "Linger 是使用 Rust 编写、兼容 Emby 客户端的视频媒体服务器，支持电影、剧集、本地视频和 STRM 媒体库。"
+
+jobs:
+  verify:
+    name: Require verified Rust workspace
+    runs-on: ubuntu-24.04
+    permissions:
+      checks: read
+      contents: read
+
+    steps:
+      - name: Require successful CI verification for the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing_attempts=0
+          for attempt in $(seq 1 120); do
+            state="$(
+              gh api \
+                -H 'Accept: application/vnd.github+json' \
+                "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_TAG}/check-runs?per_page=100" \
+                --jq '
+                  def latest($name):
+                    [.check_runs[] | select(.name == $name)] | sort_by(.started_at) | last;
+                  [
+                    latest("Format, lint, and test"),
+                    latest("Build admin UI"),
+                    latest("Validate container build graph")
+                  ] | map(if . == null then "missing" else "\(.status):\(.conclusion // "")" end) | join(",")'
+            )"
+            case "$state" in
+              completed:success,completed:success,completed:success)
+                echo "Repository verification passed for ${RELEASE_TAG}."
+                exit 0
+                ;;
+              *completed:failure*|*completed:cancelled*|*completed:timed_out*|*completed:action_required*)
+                echo "::error::Repository verification for ${RELEASE_TAG} failed: ${state}."
+                exit 1
+                ;;
+              *queued:*|*in_progress:*|*pending:*|*waiting:*|*requested:*)
+                missing_attempts=0
+                ;;
+              *missing*)
+                missing_attempts=$((missing_attempts + 1))
+                if (( missing_attempts >= 6 )); then
+                  echo "::error::Required verification checks are missing for ${RELEASE_TAG}: ${state}."
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "::error::Unexpected Rust verification state: ${state}."
+                exit 1
+                ;;
+            esac
+            echo "Waiting for Rust verification (${attempt}/120, ${state:-not visible yet})..."
+            sleep 10
+          done
+          echo "::error::Timed out waiting for Rust verification of ${RELEASE_TAG}."
+          exit 1
+
+  resolve_ffmpeg:
+    name: Resolve latest upstream FFmpeg release
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+
+    steps:
+      - name: Select latest stable FFmpeg tag
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          resolve_version() {
+            local remote="$1"
+            timeout 20 git ls-remote --refs --tags "$remote" 'refs/tags/n*' \
+              | awk -F/ '{ tag = $3; if (tag ~ /^n[0-9]+(\.[0-9]+){1,2}$/) { sub(/^n/, "", tag); print tag } }' \
+              | sort -V \
+              | tail -n 1
+          }
+
+          # Prefer FFmpeg's canonical Git server. GitHub mirrors the same tags
+          # and covers routes where git.ffmpeg.org is unreachable or throttled.
+          # If neither endpoint responds, retain the version used by the last
+          # successful release instead of blocking an unrelated Linger release.
+          fallback_version="9.0"
+          version="$(resolve_version https://git.ffmpeg.org/ffmpeg.git || true)"
+          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
+            version="$(resolve_version https://github.com/FFmpeg/FFmpeg.git || true)"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
+            version="$fallback_version"
+            echo "::warning::FFmpeg tag lookup unavailable; reusing FFmpeg $version"
+          fi
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Publishing with FFmpeg $version"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: [resolve_ffmpeg, verify]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Free disk space on GitHub-hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -h /
+
+      - name: Check out release source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Record immutable source revision
+        id: source
+        shell: bash
+        run: echo "revision=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Select reusable FFmpeg payload
+        id: ffmpeg
+        env:
+          ARCH: ${{ matrix.arch }}
+          FFMPEG_VERSION: ${{ needs.resolve_ffmpeg.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache_image="${REGISTRY}/${IMAGE_NAME}:ffmpeg-${FFMPEG_VERSION}-${ARCH}"
+          if docker pull --platform "$PLATFORM" "$cache_image" >/dev/null 2>&1; then
+            cached_version="$(
+              docker image inspect \
+                --format '{{ index .Config.Labels "io.linger.ffmpeg.version" }}' \
+                "$cache_image" 2>/dev/null || true
+            )"
+            if [[ "$cached_version" == "$FFMPEG_VERSION" ]]; then
+              echo "Reusing dedicated FFmpeg ${FFMPEG_VERSION} payload: ${cache_image}"
+              echo "source=${cache_image}" >> "$GITHUB_OUTPUT"
+              echo "needs_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::Ignoring FFmpeg payload with unexpected version ${cached_version:-missing}: ${cache_image}"
+          fi
+
+          previous_image="${REGISTRY}/${IMAGE_NAME}:latest"
+          if docker pull --platform "$PLATFORM" "$previous_image" >/dev/null 2>&1; then
+            previous_version="$(
+              docker image inspect \
+                --format '{{ index .Config.Labels "io.linger.ffmpeg.version" }}' \
+                "$previous_image" 2>/dev/null || true
+            )"
+            if [[ "$previous_version" == "$FFMPEG_VERSION" ]]; then
+              echo "Reusing FFmpeg ${FFMPEG_VERSION} from ${previous_image}"
+              echo "source=${previous_image}" >> "$GITHUB_OUTPUT"
+              echo "needs_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "No reusable FFmpeg ${FFMPEG_VERSION} payload; building it once."
+          echo "source=${cache_image}" >> "$GITHUB_OUTPUT"
+          echo "needs_build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build and publish FFmpeg payload
+        if: steps.ffmpeg.outputs.needs_build == 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: docker/Dockerfile.ffmpeg
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ steps.ffmpeg.outputs.source }}
+          build-args: |
+            FFMPEG_VERSION=${{ needs.resolve_ffmpeg.outputs.version }}
+
+      - name: Derive platform image metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ env.RELEASE_TAG }}-${{ matrix.arch }}
+
+      - name: Verify final image consumes the reusable FFmpeg payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eq 'ffmpeg-builder|FFmpeg/archive|make -j' docker/Dockerfile; then
+            echo '::error::The application Dockerfile must never contain the FFmpeg source build.'
+            exit 1
+          fi
+          runtime_references="$(grep -Ec '^COPY[[:space:]]+--from=ffmpeg-runtime[[:space:]]' docker/Dockerfile || true)"
+          if [[ "$runtime_references" -lt 2 ]]; then
+            echo '::error::The final image must consume the reusable ffmpeg-runtime payload.'
+            exit 1
+          fi
+
+      - name: Build and push native platform image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-contexts: |
+            ffmpeg-runtime=docker-image://${{ steps.ffmpeg.outputs.source }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            org.opencontainers.image.description=${{ env.PACKAGE_DESCRIPTION }}
+            org.opencontainers.image.licenses=SSPL-1.0
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            io.linger.ffmpeg.version=${{ needs.resolve_ffmpeg.outputs.version }}
+          build-args: |
+            BUILD_MODE=release
+            LINGER_VERSION=${{ env.RELEASE_TAG }}
+            LINGER_GIT_REVISION=${{ steps.source.outputs.revision }}
+          # Use GitHub Actions Cache instead of a private GHCR cache package to
+          # stay within the free 10 GiB LRU-evicted Actions cache tier and avoid
+          # private Packages storage charges.
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-${{ matrix.arch }},mode=max
+
+      - name: Verify published release artifacts
+        env:
+          EXPECTED_FFMPEG_VERSION: ${{ needs.resolve_ffmpeg.outputs.version }}
+          PUBLISHED_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "$PUBLISHED_IMAGE"
+
+          ffmpeg_version="$(docker run --rm --entrypoint /usr/local/bin/ffmpeg "$PUBLISHED_IMAGE" -version | head -n 1)"
+          ffprobe_version="$(docker run --rm --entrypoint /usr/local/bin/ffprobe "$PUBLISHED_IMAGE" -version | head -n 1)"
+          echo "$ffmpeg_version"
+          echo "$ffprobe_version"
+          grep -Fq "ffmpeg version ${EXPECTED_FFMPEG_VERSION}" <<< "$ffmpeg_version"
+          grep -Fq "ffprobe version ${EXPECTED_FFMPEG_VERSION}" <<< "$ffprobe_version"
+
+          # Catch accidental reintroduction of a second full FFmpeg package or
+          # a metadata-only ownership layer that duplicates the server binary.
+          image_size="$(docker image inspect --format '{{.Size}}' "$PUBLISHED_IMAGE")"
+          # Full NVENC/QSV/Intel/AMD VAAPI support includes Mesa's runtime
+          # driver stack. Keep headroom for those supported paths while still
+          # rejecting the previous accidental 800+ MiB runtime images.
+          maximum_size=$((700 * 1024 * 1024))
+          echo "Uncompressed runtime image size: ${image_size} bytes"
+          if (( image_size > maximum_size )); then
+            echo "::error::Runtime image exceeds ${maximum_size} bytes."
+            exit 1
+          fi
+
+          docker run --rm --entrypoint /bin/sh "$PUBLISHED_IMAGE" -ec '
+            test ! -e /usr/bin/ffmpeg
+            filters="$(/usr/local/bin/ffmpeg -hide_banner -filters 2>/dev/null)"
+            encoders="$(/usr/local/bin/ffmpeg -hide_banner -encoders 2>/dev/null)"
+            for filter in scale subtitles tonemap zscale; do
+              printf "%s\n" "$filters" | grep -Eq "[[:space:]]${filter}[[:space:]]"
+            done
+            for encoder in libaom-av1 libx264 libx265 libvpx-vp9 libopus; do
+              printf "%s\n" "$encoders" | grep -Eq "[[:space:]]${encoder}[[:space:]]"
+            done
+          '
+
+          verify_dir="$(mktemp -d)"
+          container_id="$(docker create "$PUBLISHED_IMAGE")"
+          trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true; rm -rf "$verify_dir"' EXIT
+
+          docker cp "${container_id}:/app/linger-server" "${verify_dir}/linger-server"
+          binary_description="$(file "${verify_dir}/linger-server")"
+          echo "$binary_description"
+          if grep -q 'not stripped' <<< "$binary_description" \
+            || ! grep -qw 'stripped' <<< "$binary_description"; then
+            echo '::error::Published server binary still contains symbols or debug information.'
+            exit 1
+          fi
+          if readelf --dynamic "${verify_dir}/linger-server" \
+            | grep -Eq 'Shared library: \[lib(avdevice|avfilter|swscale|swresample)'; then
+            echo '::error::Server directly links an unused FFmpeg feature library.'
+            exit 1
+          fi
+
+          docker run --rm --entrypoint /bin/sh "$PUBLISHED_IMAGE" -ec '
+            test -f /usr/share/doc/linger/LICENSE
+            grep -q "Server Side Public License" /usr/share/doc/linger/LICENSE
+            test ! -e /usr/share/doc/linger/README.md
+            test ! -e /usr/share/doc/linger/docker-compose.yml
+            for path in /usr/local/cargo /app/target /app/crates /app/admin-ui; do
+              if [ -e "$path" ]; then
+                echo "Unexpected build or source path in published image: $path" >&2
+                exit 1
+              fi
+            done
+            unexpected_files="$(find /app /usr/share/doc/linger -type f \
+              \( -name "*.rs" -o -name "*.rlib" -o -name "*.rmeta" \
+                 -o -name "*.ts" -o -name "*.tsx" -o -name "*.map" \) -print)"
+            if [ -n "$unexpected_files" ]; then
+              echo "Unexpected source or build artifacts in published image:" >&2
+              echo "$unexpected_files" >&2
+              exit 1
+            fi
+          '
+
+  manifest:
+    name: Assemble multi-platform image
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive release image metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }}
+            type=semver,pattern={{major}},value=${{ env.RELEASE_TAG }},enable=${{ !startsWith(env.RELEASE_TAG, 'v0.') && !startsWith(env.RELEASE_TAG, '0.') }}
+            type=raw,value=latest,enable=${{ (github.event_name == 'release' && github.event.release.prerelease == false && github.event.release.draft == false) || (github.event_name == 'workflow_dispatch' && inputs.publish_latest == true) }}
+
+      - name: Create multi-platform manifests
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        shell: bash
+        run: |
+          image="${REGISTRY}/${IMAGE_NAME}"
+          sources=(
+            "${image}:${RELEASE_TAG}-amd64"
+            "${image}:${RELEASE_TAG}-arm64"
+          )
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker buildx imagetools create \
+              --annotation "index:org.opencontainers.image.description=${PACKAGE_DESCRIPTION}" \
+              --annotation "index:org.opencontainers.image.licenses=SSPL-1.0" \
+              --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --tag "$tag" \
+              "${sources[@]}"
+          done <<< "$TAGS"

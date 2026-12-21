@@ -1,0 +1,53 @@
+[package]
+name = "emby-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+emby-core = { path = "../emby-core" }
+emby-dto = { path = "../emby-dto" }
+emby-db = { path = "../emby-db" }
+emby-media = { path = "../emby-media" }
+emby-scanner = { path = "../emby-scanner" }
+emby-metadata = { path = "../emby-metadata" }
+axum = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+hyper = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+futures-util = { workspace = true }
+async-stream = { workspace = true }
+reqwest = { workspace = true }
+image = { workspace = true }
+libc = { workspace = true }
+base64 = { workspace = true }
+flate2 = { workspace = true }
+tar = { workspace = true }
+regex = { workspace = true }
+quick-xml = { workspace = true }
+argon2 = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+dashmap = { workspace = true }
+urlencoding = "2"
+
+[build-dependencies]
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio = { workspace = true }
+axum-test = "21"
+serde_urlencoded = "0.7"
+tempfile = "3"

@@ -1,0 +1,24 @@
+[package]
+name = "emby-integration-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Single integration test binary — all test modules live under tests/
+[[test]]
+name = "integration"
+path = "integration.rs"
+
+[dependencies]
+emby-api = { path = "../crates/emby-api" }
+emby-core = { path = "../crates/emby-core" }
+emby-db = { path = "../crates/emby-db" }
+emby-media = { path = "../crates/emby-media" }
+axum = { workspace = true }
+chrono = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true }

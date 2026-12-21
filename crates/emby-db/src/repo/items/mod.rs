@@ -1,0 +1,205 @@
+//! Repository for canonical metadata entities, local presentation groups, and
+//! their playable media versions.
+//!
+//! NOTE: Uses `sqlx::query_as` (runtime type checking) rather than `sqlx::query_as!` macros
+//! to avoid requiring a live database connection at compile time.
+
+mod counts;
+mod hierarchy;
+mod lookup;
+mod query;
+mod sort;
+mod versions;
+mod write;
+
+#[cfg(test)]
+mod tests;
+
+pub use counts::{
+    count_by_type, count_by_type_for_user, count_by_type_for_user_in_libraries,
+    refresh_library_item_counts,
+};
+pub use hierarchy::{
+    TvFolderCountRow, get_library_root_entity_counts, get_next_up_for_series, get_next_up_global,
+    get_series_backdrop_tags, get_series_child_people, get_tv_folder_avg_runtimes,
+    get_tv_folder_child_paths, get_tv_folder_counts,
+};
+pub use lookup::{
+    MarkerEpisodeRow, MarkerSeriesRow, ScannerMediaItemRow, count_library_physical_versions,
+    entity_id_for_version, existing_version_ids, find_synthetic_season_by_number,
+    find_synthetic_series_by_name_and_year, get_ancestors, get_by_entity_ids,
+    get_by_entity_media_source_id, get_by_id, get_by_ids, get_by_path, get_by_path_in_library,
+    get_by_presentation_ids, get_by_presentation_media_source_id, get_by_public_id,
+    get_by_public_ids, get_by_strm_target, get_episode_ids_by_seasons, get_episode_ids_by_series,
+    get_item_tree_ids, get_item_tree_paths, get_provider_ids_for_version,
+    get_recursive_refresh_version_ids, get_scanner_items_by_paths, get_similar_items,
+    list_episode_intros, list_library_physical_paths_after, list_marker_episodes,
+    list_marker_series, list_orphaned_synthetic_seasons, list_orphaned_synthetic_series,
+    movie_version_ids_by_provider, version_ids_by_paths,
+};
+pub use query::{ItemQuery, PagedResult, query_items};
+pub use sort::{SortClause, SortDirection, SortKey, SortSpec};
+pub use versions::{
+    MergeVersionsResult, canonical_hierarchy_version_id, merge_versions_into_primary,
+};
+pub use write::{
+    DeletedMediaCleanup, MediaItemInsert, MediaItemUpdate, add_entity_tags_for_version, delete,
+    delete_by_library, delete_many, insert, prepare_metadata_refresh_reset,
+    remove_entity_tags_for_version, reset_metadata_fields_for_versions,
+    reset_provider_identity_for_version, set_item_public, update_chapters,
+    update_chapters_and_extra_data, update_media_info, update_media_sources,
+    update_media_sources_and_streams, update_metadata, update_scanned_display_name,
+    update_strm_target, update_tv_episode_structure,
+};
+
+pub(super) const MEDIA_ITEM_FROM: &str = r#"
+    media_versions version
+    JOIN media_entities media_items ON media_items.id = version.entity_id
+"#;
+
+pub(super) const ENTITY_SEARCH_TEXT_SQL: &str = r#"
+COALESCE(search_entity.name, '') || E'\n' ||
+COALESCE(search_entity.original_title, '') || E'\n' ||
+COALESCE(search_entity.sort_name, '') || E'\n' ||
+COALESCE(search_entity.extra_data->>'SeriesName', '') || E'\n' ||
+COALESCE(search_entity.extra_data->>'SeasonName', '') || E'\n' ||
+COALESCE(search_entity.extra_data->>'ParsedName', '')
+"#;
+
+pub(super) const SELECT_COLS: &str = r#"
+    version.id, version.public_id, version.entity_id, version.presentation_id,
+    media_items.guid, media_items.etag,
+    media_items.name, media_items.original_title, media_items.sort_name,
+    media_items.type as "type",
+    media_items.parent_id,
+    CASE WHEN media_items.parent_id IS NOT NULL THEN
+        (SELECT parent.public_id FROM media_versions parent WHERE parent.id = media_items.parent_id)
+    END AS parent_public_id,
+    media_items.series_id,
+    CASE WHEN media_items.series_id IS NOT NULL THEN
+        (SELECT series.public_id FROM media_versions series WHERE series.id = media_items.series_id)
+    END AS series_public_id,
+    media_items.season_id,
+    CASE WHEN media_items.season_id IS NOT NULL THEN
+        (SELECT season.public_id FROM media_versions season WHERE season.id = media_items.season_id)
+    END AS season_public_id,
+    media_items.index_number, media_items.parent_index_number,
+    media_items.production_year, media_items.community_rating, media_items.official_rating,
+    media_items.date_created, GREATEST(media_items.date_modified, version.date_modified) AS date_modified,
+    media_items.premiere_date, media_items.end_date,
+    version.run_time_ticks, media_items.is_folder, version.path, media_items.library_id,
+    CASE WHEN media_items.library_id IS NOT NULL THEN
+        (SELECT public_id FROM libraries library WHERE library.id = media_items.library_id)
+    END AS library_public_id,
+    media_items.overview, media_items.tagline,
+    version.video_codec, version.audio_codec, version.width, version.height, version.average_frame_rate,
+    version.container, version.size,
+    CASE
+        WHEN jsonb_typeof(version.media_sources) <> 'array' OR jsonb_array_length(version.media_sources) = 0 THEN NULL
+        WHEN NULLIF(version.media_sources->0->>'RunTimeTicks', '') IS NOT NULL THEN (version.media_sources->0->>'RunTimeTicks')::BIGINT
+        WHEN jsonb_array_length(version.media_sources) = 1 THEN NULL
+        ELSE (
+            SELECT NULLIF(source.value->>'RunTimeTicks', '')::BIGINT
+            FROM jsonb_array_elements(version.media_sources) AS source(value)
+            WHERE NULLIF(source.value->>'RunTimeTicks', '') IS NOT NULL
+            LIMIT 1
+        )
+    END AS media_source_run_time_ticks,
+    version.media_sources, version.media_streams, media_items.provider_ids, media_items.image_tags,
+    media_items.backdrop_image_tags, media_items.people, media_items.genres, media_items.studios,
+    media_items.tags, version.chapters, media_items.external_urls, media_items.remote_trailers,
+    media_items.locked_fields,
+    COALESCE(media_items.extra_data, '{}'::jsonb) || COALESCE(version.extra_data, '{}'::jsonb) AS extra_data
+"#;
+
+/// Full entity/version projection used whenever a query is decoded into a
+/// [`MediaItemRow`]. Keeping it in one place prevents storage migrations from
+/// turning less common API paths into runtime decoding failures.
+pub fn media_item_select_cols() -> &'static str {
+    SELECT_COLS
+}
+
+/// Numeric value Emby assigns to an item's `OfficialRating` when evaluating
+/// `UserPolicy.MaxParentalRating`. Empty ratings are unrated and therefore
+/// allowed by a non-negative policy limit; an unrecognized rating is kept out
+/// of restricted browse results rather than silently bypassing the policy.
+pub const PARENTAL_RATING_VALUE_SQL: &str = r#"
+CASE
+    WHEN media_items.official_rating IS NULL OR BTRIM(media_items.official_rating) = '' THEN 0
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('TV-Y', 'APPROVED', 'G', 'E', 'EC', 'TV-G') THEN 1
+    WHEN UPPER(BTRIM(media_items.official_rating)) = 'TV-Y7' THEN 3
+    WHEN UPPER(BTRIM(media_items.official_rating)) = 'TV-Y7-FV' THEN 4
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('PG', 'TV-PG') THEN 5
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('PG-13', 'T') THEN 7
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('TV-14', 'US:TV-14', 'BR-14', 'BR-16', 'DK-15', 'ES-16', 'GB-15') THEN 8
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('R', 'M', 'TV-MA', 'BR-18', 'FR-16') THEN 9
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('NC-17', 'RU-18+') THEN 10
+    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('AO', 'RP', 'UR', 'X', 'XXX') THEN 15
+    WHEN BTRIM(media_items.official_rating) ~ '^[0-9]+$' THEN BTRIM(media_items.official_rating)::INTEGER
+    ELSE 1000
+END
+"#;
+
+/// Builds the SQL used for Emby's inherited official-rating check. Seasons and
+/// episodes commonly have no own rating, so Emby falls back to their series
+/// rating before applying the user's browse limit.
+pub fn inherited_parental_rating_value_sql(item_alias: &str) -> String {
+    let effective_rating = format!(
+        "COALESCE({item_alias}.official_rating, (SELECT series_entity.official_rating \
+         FROM media_versions series_version \
+         JOIN media_entities series_entity ON series_entity.id = series_version.entity_id \
+         WHERE series_version.id = {item_alias}.series_id AND series_entity.type = 'Series'))"
+    );
+    PARENTAL_RATING_VALUE_SQL.replace("media_items.official_rating", &effective_rating)
+}
+
+/// Return the item's own official rating, falling back to the containing
+/// series. Emby applies this inheritance to `HasParentalRating`, including
+/// seasons and episodes whose own metadata deliberately omits the rating.
+pub(super) fn inherited_official_rating_sql(item_alias: &str) -> String {
+    format!(
+        "COALESCE(NULLIF(BTRIM({item_alias}.official_rating), ''), \
+         (SELECT NULLIF(BTRIM(series_entity.official_rating), '') \
+          FROM media_versions series_version \
+          JOIN media_entities series_entity ON series_entity.id = series_version.entity_id \
+          WHERE series_version.id = {item_alias}.series_id AND series_entity.type = 'Series'))"
+    )
+}
+
+/// In-memory counterpart of [`PARENTAL_RATING_VALUE_SQL`] for routes that
+/// assemble a user-specific list outside `query_items`.
+pub fn parental_rating_value(official_rating: Option<&str>) -> i32 {
+    let value = official_rating.map(str::trim).unwrap_or("");
+    if value.is_empty() {
+        return 0;
+    }
+
+    match value.to_ascii_uppercase().as_str() {
+        "TV-Y" | "APPROVED" | "G" | "E" | "EC" | "TV-G" => 1,
+        "TV-Y7" => 3,
+        "TV-Y7-FV" => 4,
+        "PG" | "TV-PG" => 5,
+        "PG-13" | "T" => 7,
+        "TV-14" | "US:TV-14" | "BR-14" | "BR-16" | "DK-15" | "ES-16" | "GB-15" => 8,
+        "R" | "M" | "TV-MA" | "BR-18" | "FR-16" => 9,
+        "NC-17" | "RU-18+" => 10,
+        "AO" | "RP" | "UR" | "X" | "XXX" => 15,
+        _ => value.parse::<i32>().unwrap_or(1000),
+    }
+}
+
+pub fn matches_parental_rating_limit(official_rating: Option<&str>, limit: Option<i32>) -> bool {
+    match limit {
+        None => true,
+        Some(value) if value < 0 => false,
+        Some(value) => parental_rating_value(official_rating) <= value,
+    }
+}
+
+pub fn matches_inherited_parental_rating_limit(
+    official_rating: Option<&str>,
+    inherited_rating: Option<&str>,
+    limit: Option<i32>,
+) -> bool {
+    matches_parental_rating_limit(official_rating.or(inherited_rating), limit)
+}

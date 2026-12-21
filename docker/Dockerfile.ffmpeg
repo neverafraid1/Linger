@@ -1,0 +1,125 @@
+# syntax=docker/dockerfile:1.7
+
+# FFmpeg is deliberately isolated from the Linger application build. Release
+# jobs invoke this file only when the selected upstream version has no existing
+# per-architecture runtime payload.
+FROM debian:trixie-slim AS ffmpeg-builder
+
+# Intel oneVPL/MFX is only available in Debian's x86_64 archive. Other
+# hardware paths (NVENC, VAAPI and Vulkan) remain usable on ARM64.
+ARG TARGETARCH
+
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    curl \
+    git \
+    make \
+    gcc \
+    g++ \
+    pkg-config \
+    nasm \
+    yasm \
+    libaom-dev \
+    libass-dev \
+    libdav1d-dev \
+    libfontconfig-dev \
+    libfreetype-dev \
+    libfribidi-dev \
+    liblcms2-dev \
+    glslang-dev \
+    libmp3lame-dev \
+    libdrm-dev \
+    libffmpeg-nvenc-dev \
+    libopenjp2-7-dev \
+    libopus-dev \
+    libtheora-dev \
+    libva-dev \
+    libvorbis-dev \
+    libvulkan-dev \
+    libvpx-dev \
+    libwebp-dev \
+    libx264-dev \
+    libx265-dev \
+    libxxhash-dev \
+    libzimg-dev \
+    libzmq3-dev \
+    libshaderc-dev \
+    meson \
+    ninja-build \
+    python3 \
+    && if [ "$TARGETARCH" = "amd64" ]; then \
+         apt-get install -y --no-install-recommends \
+           libmfx-gen-dev \
+           libvpl-dev; \
+       fi \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG LIBPLACEBO_VERSION=7.351.0
+ARG FFMPEG_VERSION=9.0
+WORKDIR /src
+ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
+
+# libplacebo's GL loader is a required git submodule; GitHub source archives
+# intentionally omit submodule contents.
+RUN test -n "$LIBPLACEBO_VERSION" \
+    && git clone --depth 1 --branch "v${LIBPLACEBO_VERSION}" --recurse-submodules \
+        https://github.com/haasn/libplacebo.git libplacebo \
+    && meson setup libplacebo/build libplacebo \
+        --prefix=/opt/ffmpeg \
+        --libdir=lib \
+        --buildtype=release \
+        -Ddemos=false \
+        -Dtests=false \
+    && meson compile -C libplacebo/build \
+    && meson install -C libplacebo/build \
+    && test -n "$FFMPEG_VERSION" \
+    && curl --fail --location --retry 5 --retry-all-errors \
+        "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n${FFMPEG_VERSION}.tar.gz" \
+        --output ffmpeg.tar.gz \
+    && tar --extract --gzip --file ffmpeg.tar.gz \
+    && cd "FFmpeg-n${FFMPEG_VERSION}" \
+    && if [ "$TARGETARCH" = "amd64" ]; then \
+         ffmpeg_intel_flags='--enable-libvpl'; \
+       else \
+         ffmpeg_intel_flags=''; \
+       fi \
+    && ./configure \
+        --prefix=/opt/ffmpeg \
+        --disable-debug \
+        --disable-doc \
+        --disable-ffplay \
+        --disable-static \
+        --enable-shared \
+        --enable-gpl \
+        --enable-version3 \
+        --enable-libaom \
+        --enable-libass \
+        --enable-libdav1d \
+        --enable-libfontconfig \
+        --enable-libfreetype \
+        --enable-libfribidi \
+        --enable-libmp3lame \
+        --enable-libplacebo \
+        --enable-libopenjpeg \
+        --enable-libopus \
+        --enable-libtheora \
+        --enable-libvorbis \
+        --enable-libvpx \
+        --enable-libwebp \
+        --enable-libx264 \
+        --enable-libx265 \
+        --enable-libzimg \
+        --enable-libzmq \
+        --enable-nvenc \
+        --enable-vaapi \
+        --enable-vulkan \
+        $ffmpeg_intel_flags \
+    && make -j"$(nproc)" \
+    && make install
+
+FROM scratch
+
+ARG FFMPEG_VERSION=9.0
+LABEL io.linger.ffmpeg.version="${FFMPEG_VERSION}"
+
+COPY --from=ffmpeg-builder /opt/ffmpeg /opt/ffmpeg

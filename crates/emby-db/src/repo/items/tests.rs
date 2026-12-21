@@ -1,0 +1,253 @@
+use super::query::{
+    ItemQuery, MAX_ITEM_QUERY_LIMIT, compact_library_total_type, effective_item_query_limit,
+    escaped_substring_pattern, item_query_can_include_series, should_page_before_projection,
+};
+use super::write::normalized_community_rating;
+use super::{
+    inherited_official_rating_sql, inherited_parental_rating_value_sql,
+    matches_inherited_parental_rating_limit, matches_parental_rating_limit, parental_rating_value,
+};
+use uuid::Uuid;
+
+#[test]
+fn search_patterns_treat_sql_wildcards_as_literal_text() {
+    assert_eq!(escaped_substring_pattern(r"100%_A\B"), r"%100\%\_a\\b%");
+}
+
+#[test]
+fn item_query_omits_limit_when_the_client_did_not_page() {
+    let mut query = ItemQuery {
+        limit: Some(12_000),
+        ..Default::default()
+    };
+    assert_eq!(effective_item_query_limit(&query), Some(12_000));
+
+    query.limit = Some(i64::MAX);
+    assert_eq!(
+        effective_item_query_limit(&query),
+        Some(MAX_ITEM_QUERY_LIMIT)
+    );
+    query.limit = Some(-1);
+    assert_eq!(effective_item_query_limit(&query), Some(0));
+    query.limit = None;
+    assert_eq!(effective_item_query_limit(&query), None);
+}
+
+#[test]
+fn compact_library_total_is_only_used_for_unfiltered_grouped_browses() {
+    let mut query = ItemQuery {
+        library_id: Some(Uuid::nil()),
+        item_type: Some("Movie".into()),
+        is_folder: Some(false),
+        collapse_media_versions: true,
+        ..Default::default()
+    };
+    assert_eq!(compact_library_total_type(&query), Some("Movie"));
+
+    // UserId alone only controls DTO user data. It does not alter the
+    // media result set unless one of the state filters below is present.
+    query.user_id = Some(Uuid::new_v4());
+    assert_eq!(compact_library_total_type(&query), Some("Movie"));
+
+    query.name_contains = Some("iron man".into());
+    assert_eq!(compact_library_total_type(&query), None);
+
+    query.name_contains = None;
+    query.name_less_than = Some("A".into());
+    assert_eq!(compact_library_total_type(&query), None);
+
+    query.name_less_than = None;
+    query.max_premiere_date = Some(chrono::Utc::now());
+    assert_eq!(compact_library_total_type(&query), None);
+
+    query.max_premiere_date = None;
+    query.audio_codecs = Some(vec!["aac".into()]);
+    assert_eq!(compact_library_total_type(&query), None);
+
+    query.audio_codecs = None;
+    query.subtitle_codecs = Some(vec!["subrip".into()]);
+    assert_eq!(compact_library_total_type(&query), None);
+
+    query.subtitle_codecs = None;
+    query.item_type = Some("Video".into());
+    assert_eq!(compact_library_total_type(&query), None);
+}
+
+#[test]
+fn pages_before_full_projection_only_for_deterministic_video_browses() {
+    let mut query = ItemQuery {
+        item_type: Some("Episode".into()),
+        collapse_media_versions: true,
+        ..Default::default()
+    };
+    assert!(should_page_before_projection(&query, true));
+
+    query.item_type = Some("Movie".into());
+    assert!(should_page_before_projection(&query, true));
+
+    query.sort_by = Some("Random".into());
+    assert!(!should_page_before_projection(&query, true));
+
+    query.sort_by = Some("Random,SortName".into());
+    assert!(!should_page_before_projection(&query, true));
+
+    query.sort_by = None;
+    query.item_type = Some("Series".into());
+    assert!(should_page_before_projection(&query, true));
+    assert!(!should_page_before_projection(&query, false));
+}
+
+#[test]
+fn person_filter_skips_series_child_lookup_for_episode_only_requests() {
+    let mut query = ItemQuery {
+        item_types: Some(vec!["Episode".into()]),
+        ..Default::default()
+    };
+    assert!(!item_query_can_include_series(&query));
+
+    query.item_types = Some(vec!["Series".into(), "Episode".into()]);
+    assert!(item_query_can_include_series(&query));
+}
+
+#[test]
+fn entity_primary_version_fast_path_guards_version_filters_and_sorts() {
+    use super::query::{
+        can_use_entity_primary_version_fast_path, item_query_excludes_episodes,
+        item_query_has_no_file_paths, item_query_is_catalog_only,
+    };
+
+    let mut query = ItemQuery {
+        item_types: Some(vec!["Movie".into(), "Series".into()]),
+        sort_by: Some("DateCreated".into()),
+        collapse_media_versions: true,
+        ..Default::default()
+    };
+    assert!(can_use_entity_primary_version_fast_path(&query, true));
+    assert!(!can_use_entity_primary_version_fast_path(&query, false));
+    assert!(item_query_is_catalog_only(&query));
+    assert!(item_query_excludes_episodes(&query));
+    assert!(!item_query_has_no_file_paths(&query));
+
+    query.name_contains = Some("三体".into());
+    assert!(can_use_entity_primary_version_fast_path(&query, true));
+
+    query.sort_by = Some("Runtime".into());
+    assert!(!can_use_entity_primary_version_fast_path(&query, true));
+
+    query.sort_by = Some("Runtime,SortName".into());
+    assert!(!can_use_entity_primary_version_fast_path(&query, true));
+
+    query.sort_by = Some("DatePlayed,SortName".into());
+    assert!(!can_use_entity_primary_version_fast_path(&query, true));
+
+    query.sort_by = Some("DateLastContentAdded,SortName".into());
+    assert!(can_use_entity_primary_version_fast_path(&query, true));
+
+    query.sort_by = Some("DateCreated,SortName".into());
+    query.audio_codecs = Some(vec!["aac".into()]);
+    assert!(!can_use_entity_primary_version_fast_path(&query, true));
+
+    query.audio_codecs = None;
+    query.subtitle_codecs = Some(vec!["ass".into()]);
+    assert!(!can_use_entity_primary_version_fast_path(&query, true));
+
+    query.subtitle_codecs = None;
+    query.is_hd = Some(true);
+    assert!(!can_use_entity_primary_version_fast_path(&query, true));
+
+    query.is_hd = None;
+    query.item_types = Some(vec!["Series".into()]);
+    assert!(item_query_has_no_file_paths(&query));
+    assert!(item_query_is_catalog_only(&query));
+    assert!(item_query_excludes_episodes(&query));
+
+    query.item_types = Some(vec!["Video".into()]);
+    assert!(!can_use_entity_primary_version_fast_path(&query, true));
+}
+
+#[test]
+fn keeps_emby_scale_community_ratings() {
+    assert_eq!(normalized_community_rating(Some(0.0)), Some(0.0));
+    assert_eq!(normalized_community_rating(Some(7.5)), Some(7.5));
+    assert_eq!(normalized_community_rating(Some(10.0)), Some(10.0));
+}
+
+#[test]
+fn drops_non_emby_scale_community_ratings() {
+    assert_eq!(normalized_community_rating(Some(-0.1)), None);
+    assert_eq!(normalized_community_rating(Some(77776.0)), None);
+    assert_eq!(normalized_community_rating(Some(f32::NAN)), None);
+}
+
+#[test]
+fn parental_rating_values_match_reference_emby_samples() {
+    for (rating, expected) in [
+        ("TV-Y", 1),
+        ("TV-Y7", 3),
+        ("TV-Y7-FV", 4),
+        ("PG", 5),
+        ("PG-13", 7),
+        ("TV-14", 8),
+        ("US:TV-14", 8),
+        ("GB-15", 8),
+        ("FR-16", 9),
+        ("TV-MA", 9),
+        ("NC-17", 10),
+        ("RU-18+", 10),
+        ("UR", 15),
+        ("17", 17),
+    ] {
+        assert_eq!(parental_rating_value(Some(rating)), expected, "{rating}");
+    }
+    assert_eq!(parental_rating_value(None), 0);
+    assert_eq!(parental_rating_value(Some("unrecognized")), 1000);
+}
+
+#[test]
+fn parental_rating_limit_keeps_unrated_items_but_denies_negative_limit() {
+    assert!(matches_parental_rating_limit(None, None));
+    assert!(matches_parental_rating_limit(None, Some(0)));
+    assert!(!matches_parental_rating_limit(Some("TV-MA"), Some(0)));
+    assert!(matches_parental_rating_limit(Some("TV-MA"), Some(9)));
+    assert!(!matches_parental_rating_limit(None, Some(-1)));
+}
+
+#[test]
+fn child_items_inherit_their_series_rating_for_parental_checks() {
+    assert!(!matches_inherited_parental_rating_limit(
+        None,
+        Some("16"),
+        Some(0)
+    ));
+    assert!(matches_inherited_parental_rating_limit(
+        None,
+        Some("16"),
+        Some(16)
+    ));
+    assert!(matches_inherited_parental_rating_limit(
+        Some("TV-Y"),
+        Some("TV-MA"),
+        Some(1)
+    ));
+    let sql = inherited_parental_rating_value_sql("episode");
+    assert!(sql.contains("episode.series_id"));
+    assert!(sql.contains("series_entity.type = 'Series'"));
+
+    let official_rating_sql = inherited_official_rating_sql("episode");
+    assert!(official_rating_sql.contains("episode.series_id"));
+    assert!(official_rating_sql.contains("NULLIF(BTRIM(episode.official_rating), '')"));
+    assert!(official_rating_sql.contains("series_entity.type = 'Series'"));
+}
+
+#[test]
+fn derived_total_from_page_skips_count_only_when_exact() {
+    use super::query::derived_total_from_page;
+
+    assert_eq!(derived_total_from_page(0, None, 3), Some(3));
+    assert_eq!(derived_total_from_page(0, Some(50), 12), Some(12));
+    assert_eq!(derived_total_from_page(0, Some(50), 50), None);
+    assert_eq!(derived_total_from_page(0, Some(0), 0), None);
+    assert_eq!(derived_total_from_page(50, Some(50), 12), Some(62));
+    assert_eq!(derived_total_from_page(50, Some(50), 0), None);
+    assert_eq!(derived_total_from_page(50, None, 12), None);
+}

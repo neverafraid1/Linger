@@ -1,0 +1,36 @@
+# 开发环境：启动 PostgreSQL 和 Redis，应用在本地运行
+services:
+  db:
+    image: pgvector/pgvector:pg18-trixie
+    container_name: linger-db-dev
+    environment:
+      POSTGRES_USER: linger
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: linger
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg18-dev-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U linger -d linger"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine
+    container_name: linger-redis-dev
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pg18-dev-data:
+    driver: local

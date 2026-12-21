@@ -1,0 +1,232 @@
+//! MetadataProvider trait — the plugin interface for all metadata sources.
+//!
+//! Implement this trait to add a new metadata provider (TMDB, TVDB, Douban, etc.).
+//! Providers are registered in AppState and called by the scraping engine.
+
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use emby_core::error::AppResult;
+use reqwest::Client;
+
+/// Reuse connection pools across scans and short-lived manual refresh
+/// providers. Metadata-provider credentials remain on individual requests;
+/// the cache stores only the proxy/timeout transport configuration.
+pub(crate) fn shared_http_client(
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> Result<Client, reqwest::Error> {
+    static CLIENTS: OnceLock<RwLock<HashMap<(String, u64), Client>>> = OnceLock::new();
+
+    let proxy = proxy_url.map(str::trim).filter(|value| !value.is_empty());
+    let key = (
+        proxy.unwrap_or_default().to_string(),
+        timeout.as_secs().max(1),
+    );
+    let clients = CLIENTS.get_or_init(|| RwLock::new(HashMap::new()));
+    {
+        let read_guard = clients
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(client) = read_guard.get(&key) {
+            return Ok(client.clone());
+        }
+    }
+
+    let mut builder = Client::builder().timeout(timeout);
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+    }
+    let client = builder.build()?;
+    let mut write_guard = clients
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = write_guard.get(&key) {
+        return Ok(existing.clone());
+    }
+    if write_guard.len() >= 16 {
+        write_guard.clear();
+    }
+    write_guard.insert(key, client.clone());
+    Ok(client)
+}
+
+/// The type of media being scraped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaType {
+    Movie,
+    Series,
+    Season,
+    Episode,
+    Person,
+}
+
+/// Query parameters for searching metadata.
+#[derive(Debug, Clone, Default)]
+pub struct MetadataSearchQuery {
+    pub name: String,
+    pub original_name: Option<String>,
+    pub year: Option<i32>,
+    pub media_type: Option<MediaType>,
+    /// External IDs to match (e.g. {"Imdb": "tt0468569"})
+    pub provider_ids: HashMap<String, String>,
+
+    pub language: Option<String>,
+}
+
+/// A search result from a metadata provider.
+#[derive(Debug, Clone)]
+pub struct MetadataSearchResult {
+    pub provider_name: String,
+    pub external_id: String,
+    pub name: String,
+    pub original_name: Option<String>,
+    pub year: Option<i32>,
+    pub premiere_date: Option<String>,
+    pub overview: Option<String>,
+    pub image_url: Option<String>,
+    pub provider_ids: HashMap<String, String>,
+}
+
+/// Full metadata result from a provider.
+#[derive(Debug, Clone, Default)]
+pub struct MetadataResult {
+    /// Provider name (e.g. "TheMovieDb", "TheTvDb", "Douban")
+    pub provider_name: String,
+    /// Provider priority (lower = higher priority)
+    pub priority: u32,
+
+    // Core fields
+    pub title: Option<String>,
+    pub original_title: Option<String>,
+    pub sort_title: Option<String>,
+    pub overview: Option<String>,
+    pub tagline: Option<String>,
+    pub year: Option<i32>,
+    pub premiere_date: Option<String>,
+    pub end_date: Option<String>,
+    pub status: Option<String>,
+    pub runtime_minutes: Option<i32>,
+
+    // Ratings
+    pub community_rating: Option<f32>,
+    pub critic_rating: Option<f32>,
+    pub official_rating: Option<String>,
+
+    // Classification
+    pub genres: Vec<String>,
+    pub tags: Vec<String>,
+    pub studios: Vec<String>,
+    pub production_locations: Vec<String>,
+
+    // People
+    pub directors: Vec<PersonInfo>,
+    pub writers: Vec<PersonInfo>,
+    pub actors: Vec<PersonInfo>,
+
+    // External IDs
+    pub provider_ids: HashMap<String, String>,
+
+    /// A provider-specific primary image URL. Used by canonical person
+    /// materialization; title artwork continues to use `get_images`.
+    pub primary_image_url: Option<String>,
+
+    // Series-specific
+    pub season_count: Option<i32>,
+    pub episode_count: Option<i32>,
+
+    // Season-specific
+    pub season_number: Option<i32>,
+
+    // Episode-specific
+    pub episode_number: Option<i32>,
+    pub series_name: Option<String>,
+}
+
+/// A remote episode discovered while loading a complete series catalogue.
+///
+/// This is deliberately separate from [`MetadataResult`]: a library scan
+/// persists only media files, while Emby's Missing and Upcoming endpoints also
+/// need episodes which have no local file yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpisodeCatalogEntry {
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    /// Provider date in `YYYY-MM-DD` form.
+    pub premiere_date: Option<String>,
+    pub production_year: Option<i32>,
+}
+
+/// A person (actor, director, etc.) from metadata.
+#[derive(Debug, Clone, Default)]
+pub struct PersonInfo {
+    pub name: String,
+    pub role: Option<String>,
+    pub order: Option<i32>,
+    pub image_url: Option<String>,
+    pub provider_ids: HashMap<String, String>,
+}
+
+/// Remote image information from a provider.
+#[derive(Debug, Clone)]
+pub struct RemoteImageResult {
+    pub url: String,
+    pub thumbnail_url: Option<String>,
+    pub image_type: String, // "Primary", "Backdrop", "Logo", etc.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub language: Option<String>,
+    pub provider_name: String,
+    pub rating: Option<f64>,
+    pub vote_count: Option<u32>,
+}
+
+/// The core trait that all metadata providers must implement.
+#[async_trait]
+pub trait MetadataProvider: Send + Sync {
+    /// Provider display name (e.g. "TheMovieDb")
+    fn name(&self) -> &str;
+
+    /// Provider priority — lower number = higher priority in merge chain.
+    /// NFO = 0, manual edit = 1, TMDB = 2, TVDB = 3, Douban = 10
+    fn priority(&self) -> u32;
+
+    /// Whether this provider supports the given media type.
+    fn supports(&self, media_type: MediaType) -> bool;
+
+    /// Search for matching items by name/year.
+    async fn search(&self, query: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>>;
+
+    /// Fetch full metadata for a specific external ID.
+    async fn get_metadata(
+        &self,
+        external_id: &str,
+        media_type: MediaType,
+        language: Option<&str>,
+    ) -> AppResult<MetadataResult>;
+
+    /// Fetch available images for a specific external ID.
+    async fn get_images(
+        &self,
+        external_id: &str,
+        media_type: MediaType,
+    ) -> AppResult<Vec<RemoteImageResult>>;
+
+    /// Load a full remote episode catalogue for a series.
+    ///
+    /// Most providers do not expose episode catalogues, so the default keeps
+    /// those providers out of the Missing/Upcoming persistence path. Series
+    /// providers that do support it return all numbered episodes, including
+    /// specials when their remote service provides them.
+    async fn get_episode_catalog(
+        &self,
+        _external_id: &str,
+        _language: Option<&str>,
+    ) -> AppResult<Vec<EpisodeCatalogEntry>> {
+        Ok(Vec::new())
+    }
+}

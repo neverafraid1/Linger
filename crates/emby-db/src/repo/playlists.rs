@@ -1,0 +1,272 @@
+//! Repository for playlists and playlist_items tables.
+
+use emby_core::error::AppResult;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::models::{PlaylistItemRow, PlaylistRow};
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct VisiblePlaylistItemPageRow {
+    pub entry_id: i64,
+    pub item_id: Uuid,
+    pub total_record_count: i64,
+}
+
+pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<PlaylistRow>> {
+    let row = sqlx::query_as::<_, PlaylistRow>(
+        "SELECT id, public_id, name, user_id, media_type, created_at FROM playlists WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn get_by_user(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<PlaylistRow>> {
+    let rows = sqlx::query_as::<_, PlaylistRow>(
+        "SELECT id, public_id, name, user_id, media_type, created_at FROM playlists WHERE user_id = $1 ORDER BY name",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn insert(
+    pool: &PgPool,
+    name: &str,
+    user_id: Uuid,
+    media_type: Option<&str>,
+) -> AppResult<Uuid> {
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO playlists (name, user_id, media_type) VALUES ($1,$2,$3) RETURNING id",
+    )
+    .bind(name)
+    .bind(user_id)
+    .bind(media_type)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+pub async fn insert_with_items(
+    pool: &PgPool,
+    name: &str,
+    user_id: Uuid,
+    media_type: Option<&str>,
+    item_ids: &[Uuid],
+) -> AppResult<(Uuid, i32)> {
+    if item_ids.is_empty() {
+        let id = insert(pool, name, user_id, media_type).await?;
+        return Ok((id, 0));
+    }
+    let mut transaction = pool.begin().await?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO playlists (name, user_id, media_type) VALUES ($1,$2,$3) RETURNING id",
+    )
+    .bind(name)
+    .bind(user_id)
+    .bind(media_type)
+    .fetch_one(&mut *transaction)
+    .await?;
+    let item_count = i32::try_from(item_ids.len()).unwrap_or(i32::MAX);
+    let entry_ids: Vec<i64> = (0..item_ids.len())
+        .map(|index| {
+            i64::try_from(index)
+                .unwrap_or(i64::MAX - 1)
+                .saturating_add(1)
+        })
+        .collect();
+    let sort_orders: Vec<i32> = (0..item_ids.len())
+        .map(|index| i32::try_from(index).unwrap_or(i32::MAX))
+        .collect();
+    sqlx::query(
+        r#"INSERT INTO playlist_items (playlist_id, entry_id, item_id, sort_order)
+           SELECT $1, entry_id, item_id, sort_order
+           FROM UNNEST($2::bigint[], $3::uuid[], $4::integer[])
+                AS entries(entry_id, item_id, sort_order)"#,
+    )
+    .bind(id)
+    .bind(&entry_ids)
+    .bind(item_ids)
+    .bind(&sort_orders)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok((id, item_count))
+}
+
+pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
+    sqlx::query("DELETE FROM playlists WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn get_items(pool: &PgPool, playlist_id: Uuid) -> AppResult<Vec<PlaylistItemRow>> {
+    let rows = sqlx::query_as::<_, PlaylistItemRow>(
+        "SELECT playlist_id, entry_id, item_id, sort_order FROM playlist_items WHERE playlist_id = $1 ORDER BY sort_order, entry_id",
+    )
+    .bind(playlist_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Return one visible playlist page with the total after library access has
+/// been applied.  Building DTOs for every playlist entry before pagination is
+/// prohibitively expensive for large user playlists.
+pub async fn get_visible_items_page(
+    pool: &PgPool,
+    playlist_id: Uuid,
+    visible_library_ids: &[Uuid],
+    start_index: i64,
+    limit: i64,
+) -> AppResult<Vec<VisiblePlaylistItemPageRow>> {
+    if visible_library_ids.is_empty() || limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query_as::<_, VisiblePlaylistItemPageRow>(
+        r#"SELECT entry.entry_id,
+                  entry.item_id,
+                  COUNT(*) OVER () AS total_record_count
+           FROM playlist_items entry
+           JOIN media_versions version ON version.id = entry.item_id
+           WHERE entry.playlist_id = $1
+             AND version.library_id = ANY($2)
+           ORDER BY entry.sort_order, entry.entry_id
+           OFFSET $3
+           LIMIT $4"#,
+    )
+    .bind(playlist_id)
+    .bind(visible_library_ids)
+    .bind(start_index.max(0))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn get_visible_item_count(
+    pool: &PgPool,
+    playlist_id: Uuid,
+    visible_library_ids: &[Uuid],
+) -> AppResult<i64> {
+    if visible_library_ids.is_empty() {
+        return Ok(0);
+    }
+    let count = sqlx::query_scalar(
+        r#"SELECT COUNT(*)
+           FROM playlist_items entry
+           JOIN media_versions version ON version.id = entry.item_id
+           WHERE entry.playlist_id = $1
+             AND version.library_id = ANY($2)"#,
+    )
+    .bind(playlist_id)
+    .bind(visible_library_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+pub async fn add_items(pool: &PgPool, playlist_id: Uuid, item_ids: &[Uuid]) -> AppResult<i32> {
+    if item_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut transaction = pool.begin().await?;
+    // Serialize additions per playlist so concurrent requests cannot assign
+    // the same per-playlist entry id.
+    sqlx::query("SELECT id FROM playlists WHERE id = $1 FOR UPDATE")
+        .bind(playlist_id)
+        .execute(&mut *transaction)
+        .await?;
+    let max_order: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(sort_order), -1) FROM playlist_items WHERE playlist_id = $1",
+    )
+    .bind(playlist_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+    let max_entry_id: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(entry_id), 0) FROM playlist_items WHERE playlist_id = $1",
+    )
+    .bind(playlist_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+
+    let entry_ids: Vec<i64> = (0..item_ids.len())
+        .map(|index| {
+            let offset = i64::try_from(index).unwrap_or(i64::MAX - 1);
+            max_entry_id.saturating_add(1).saturating_add(offset)
+        })
+        .collect();
+    let sort_orders: Vec<i32> = (0..item_ids.len())
+        .map(|index| {
+            let offset = i32::try_from(index).unwrap_or(i32::MAX);
+            max_order.saturating_add(1).saturating_add(offset)
+        })
+        .collect();
+    sqlx::query(
+        r#"INSERT INTO playlist_items (playlist_id, entry_id, item_id, sort_order)
+           SELECT $1, entry_id, item_id, sort_order
+           FROM UNNEST($2::bigint[], $3::uuid[], $4::integer[])
+                AS entries(entry_id, item_id, sort_order)"#,
+    )
+    .bind(playlist_id)
+    .bind(&entry_ids)
+    .bind(item_ids)
+    .bind(&sort_orders)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(i32::try_from(item_ids.len()).unwrap_or(i32::MAX))
+}
+
+pub async fn remove_entries(pool: &PgPool, playlist_id: Uuid, entry_ids: &[i64]) -> AppResult<()> {
+    sqlx::query("DELETE FROM playlist_items WHERE playlist_id = $1 AND entry_id = ANY($2)")
+        .bind(playlist_id)
+        .bind(entry_ids)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Reorder playlist entries by providing their numeric PlaylistItemIds.
+pub async fn reorder_entries(
+    pool: &PgPool,
+    playlist_id: Uuid,
+    ordered_entry_ids: &[i64],
+) -> AppResult<()> {
+    if ordered_entry_ids.is_empty() {
+        return Ok(());
+    }
+    let sort_orders: Vec<i32> = (0..ordered_entry_ids.len())
+        .map(|index| i32::try_from(index).unwrap_or(i32::MAX))
+        .collect();
+    // Repeated entry IDs were historically processed in order; DISTINCT ON
+    // keeps the final position from that sequence while still issuing one
+    // update statement.
+    sqlx::query(
+        r#"WITH ordered AS (
+               SELECT entry_id, sort_order, ordinal
+               FROM UNNEST($2::bigint[], $3::integer[]) WITH ORDINALITY
+                    AS entries(entry_id, sort_order, ordinal)
+           ), final_positions AS (
+               SELECT DISTINCT ON (entry_id) entry_id, sort_order
+               FROM ordered
+               ORDER BY entry_id, ordinal DESC
+           )
+           UPDATE playlist_items item
+           SET sort_order = final_positions.sort_order
+           FROM final_positions
+           WHERE item.playlist_id = $1
+             AND item.entry_id = final_positions.entry_id"#,
+    )
+    .bind(playlist_id)
+    .bind(ordered_entry_ids)
+    .bind(&sort_orders)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

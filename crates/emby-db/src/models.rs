@@ -1,0 +1,270 @@
+//! Database row models — map directly to PostgreSQL table columns.
+//! These are distinct from DTOs: they reflect the DB schema, not the API contract.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value as JsonValue;
+use sqlx::FromRow;
+use uuid::Uuid;
+
+// ============================================================
+// Media item projection
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct MediaItemRow {
+    /// Externally addressable playable/version record.
+    pub id: Uuid,
+    pub public_id: i64,
+    /// Canonical work that owns this version's shared metadata.
+    pub entity_id: Uuid,
+    /// Scanner-local presentation group. Distinct directories may retain
+    /// separate presentation records while one canonical `entity_id` remains
+    /// the single client-visible movie with selectable versions.
+    pub presentation_id: Uuid,
+    pub guid: Option<String>,
+    pub etag: Option<String>,
+    pub name: String,
+    pub original_title: Option<String>,
+    pub sort_name: Option<String>,
+    pub r#type: String,
+    pub parent_id: Option<Uuid>,
+    pub parent_public_id: Option<i64>,
+    pub series_id: Option<Uuid>,
+    pub series_public_id: Option<i64>,
+    pub season_id: Option<Uuid>,
+    pub season_public_id: Option<i64>,
+    pub index_number: Option<i32>,
+    pub parent_index_number: Option<i32>,
+    pub production_year: Option<i32>,
+    pub community_rating: Option<f32>,
+    pub official_rating: Option<String>,
+    pub date_created: DateTime<Utc>,
+    pub date_modified: Option<DateTime<Utc>>,
+    pub premiere_date: Option<DateTime<Utc>>,
+    pub end_date: Option<DateTime<Utc>>,
+    pub run_time_ticks: Option<i64>,
+    pub is_folder: bool,
+    pub path: Option<String>,
+    pub library_id: Uuid,
+    pub library_public_id: Option<i64>,
+    pub overview: Option<String>,
+    pub tagline: Option<String>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub average_frame_rate: Option<f32>,
+    pub container: Option<String>,
+    pub size: Option<i64>,
+    /// The first source-level runtime is Emby's canonical display/runtime
+    /// value when it is present; `run_time_ticks` remains the version fallback.
+    pub media_source_run_time_ticks: Option<i64>,
+    // JSONB columns
+    pub media_sources: JsonValue,
+    pub media_streams: JsonValue,
+    pub provider_ids: JsonValue,
+    pub image_tags: JsonValue,
+    pub backdrop_image_tags: JsonValue,
+    pub people: JsonValue,
+    pub genres: JsonValue,
+    pub studios: JsonValue,
+    pub tags: JsonValue,
+    pub chapters: JsonValue,
+    pub external_urls: JsonValue,
+    pub remote_trailers: JsonValue,
+    pub locked_fields: JsonValue,
+    pub extra_data: JsonValue,
+}
+
+// ============================================================
+// users
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserRow {
+    pub id: Uuid,
+    pub name: String,
+    pub password_hash: String,
+    pub policy: JsonValue,
+    pub configuration: JsonValue,
+    pub is_disabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub last_login_at: Option<DateTime<Utc>>,
+    pub last_activity_at: Option<DateTime<Utc>>,
+}
+
+// ============================================================
+// user_item_data
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserItemDataRow {
+    pub user_id: Uuid,
+    pub item_id: Uuid,
+    pub playback_position_ticks: i64,
+    pub play_count: i32,
+    pub is_favorite: bool,
+    pub played: bool,
+    pub last_played_date: Option<DateTime<Utc>>,
+    pub rating: Option<f32>,
+    /// Internal Emby state. This deliberately is not serialized in
+    /// `UserItemDataDto`; it only controls membership in the Resume query.
+    pub hide_from_resume: bool,
+}
+
+// ============================================================
+// libraries
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct LibraryRow {
+    pub id: Uuid,
+    pub public_id: i64,
+    pub name: String,
+    pub r#type: String,
+    pub paths: JsonValue,
+    pub options: JsonValue,
+    pub created_at: DateTime<Utc>,
+    pub last_scan_at: Option<DateTime<Utc>>,
+}
+
+// ============================================================
+// sessions
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct SessionRow {
+    pub id: String,
+    pub user_id: Option<Uuid>,
+    pub device_id: String,
+    pub device_name: Option<String>,
+    pub client_name: Option<String>,
+    pub client_version: Option<String>,
+    pub app_version: Option<String>,
+    pub remote_end_point: Option<String>,
+    pub last_activity_date: DateTime<Utc>,
+    pub now_playing_item_id: Option<Uuid>,
+    pub now_playing_position_ticks: Option<i64>,
+    pub is_active: bool,
+    pub capabilities: JsonValue,
+    pub created_at: DateTime<Utc>,
+}
+
+// ============================================================
+// devices
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct DeviceRow {
+    pub internal_id: i64,
+    pub id: String,
+    pub name: Option<String>,
+    pub custom_name: Option<String>,
+    pub app_name: Option<String>,
+    pub app_version: Option<String>,
+    pub last_user_id: Option<Uuid>,
+    pub last_user_name: Option<String>,
+    pub date_last_activity: Option<DateTime<Utc>>,
+    pub is_disabled: bool,
+    pub options: JsonValue,
+}
+
+// ============================================================
+// playlists
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct PlaylistRow {
+    pub id: Uuid,
+    pub public_id: i64,
+    pub name: String,
+    pub user_id: Uuid,
+    pub media_type: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct PlaylistItemRow {
+    pub playlist_id: Uuid,
+    pub entry_id: i64,
+    pub item_id: Uuid,
+    pub sort_order: i32,
+}
+
+// ============================================================
+// collections
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct CollectionRow {
+    pub id: Uuid,
+    pub public_id: i64,
+    pub name: String,
+    pub user_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub overview: Option<String>,
+    pub provider_ids: JsonValue,
+    pub is_locked: bool,
+    pub date_modified: DateTime<Utc>,
+    pub default_name: String,
+    pub default_is_locked: bool,
+}
+
+// ============================================================
+// images
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ImageRow {
+    pub id: Uuid,
+    #[sqlx(rename = "owner_id")]
+    pub item_id: Uuid,
+    #[sqlx(default)]
+    pub owner_type: Option<String>,
+    pub image_type: String,
+    pub image_index: i32,
+    pub path: String,
+    pub tag: String,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub size: Option<i64>,
+    pub format: Option<String>,
+}
+
+// ============================================================
+// activity_log
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ActivityLogRow {
+    pub id: i64,
+    pub name: String,
+    pub r#type: String,
+    pub user_id: Option<Uuid>,
+    pub activity_user_id: Option<i64>,
+    pub item_id: Option<Uuid>,
+    pub item_public_id: Option<i64>,
+    pub date: DateTime<Utc>,
+    pub severity: String,
+    pub short_overview: Option<String>,
+    pub overview: Option<String>,
+}
+
+// ============================================================
+// api_keys
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ApiKeyRow {
+    pub id: i64,
+    pub key: String,
+    pub name: String,
+    pub user_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub app_version: String,
+    pub reported_device_id: Option<String>,
+    pub device_id: Option<i64>,
+    pub device_name: Option<String>,
+    pub ip_address: String,
+}

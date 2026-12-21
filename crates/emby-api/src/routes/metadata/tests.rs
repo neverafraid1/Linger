@@ -1,0 +1,320 @@
+use super::*;
+
+#[test]
+fn person_remote_search_omits_movie_only_fields() {
+    let result = MetadataSearchResult {
+        name: "Example Person".into(),
+        provider_name: "TheMovieDb".into(),
+        external_id: "42".into(),
+        original_name: None,
+        image_url: Some("https://images.example/person.jpg".into()),
+        year: Some(1980),
+        premiere_date: Some("1980-01-01".into()),
+        overview: None,
+        provider_ids: std::collections::HashMap::from([("Tmdb".into(), "42".into())]),
+    };
+
+    let item = remote_search_result_json(result, "Person");
+
+    assert_eq!(item["Name"], "Example Person");
+    assert_eq!(item["SearchProviderName"], "TheMovieDb");
+    assert_eq!(item["ProviderIds"]["Tmdb"], "42");
+    assert!(item.get("ProductionYear").is_none());
+    assert!(item.get("PremiereDate").is_none());
+}
+
+#[test]
+fn series_refresh_defaults_to_recursive_without_overriding_explicit_choice() {
+    assert!(refresh_is_recursive(None, "Series"));
+    assert!(!refresh_is_recursive(None, "Season"));
+    assert!(!refresh_is_recursive(None, "Episode"));
+    assert!(!refresh_is_recursive(Some(false), "Series"));
+    assert!(refresh_is_recursive(Some(true), "Episode"));
+}
+
+#[test]
+fn box_set_remote_search_matches_emby_result_shape() {
+    let result = MetadataSearchResult {
+        name: "Example Collection".into(),
+        provider_name: "TheMovieDb".into(),
+        external_id: "1241".into(),
+        original_name: None,
+        image_url: Some("https://images.example/collection.jpg".into()),
+        year: None,
+        premiere_date: None,
+        overview: Some("Example overview".into()),
+        provider_ids: std::collections::HashMap::from([("Tmdb".into(), "1241".into())]),
+    };
+
+    let item = remote_search_result_json(result, "BoxSet");
+
+    assert_eq!(
+        item.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec![
+            "Artists",
+            "ImageUrl",
+            "Name",
+            "ProviderIds",
+            "SearchProviderName"
+        ]
+    );
+    assert_eq!(item["ProviderIds"]["Tmdb"], "1241");
+}
+
+#[test]
+fn series_search_result_is_scoped_to_the_selected_episode() {
+    let ids = json!({
+        "Tmdb": "79277",
+        "Tvdb": "273361",
+        "Imdb": "tt1368471"
+    });
+
+    assert_eq!(
+        series_search_ids_for_child_fields("Episode", Some(1), Some(1), &ids),
+        json!({
+            "Tmdb": "79277:1:1",
+            "TmdbSeries": "79277",
+            "Tvdb": "273361:1:1"
+        })
+    );
+}
+
+#[test]
+fn series_search_result_is_scoped_to_the_selected_season() {
+    assert_eq!(
+        series_search_ids_for_child_fields(
+            "Season",
+            None,
+            Some(2),
+            &json!({ "Tmdb": "79277", "Tvdb": "273361" }),
+        ),
+        json!({
+            "Tmdb": "79277:2",
+            "TmdbSeries": "79277",
+            "Tvdb": "273361:2"
+        })
+    );
+}
+
+#[test]
+fn remote_image_provider_order_uses_library_priority_and_public_names() {
+    let configured = vec![
+        "FanArt".into(),
+        "TheMovieDb".into(),
+        "TheTVDB".into(),
+        "Image Capture".into(),
+    ];
+    let names: Vec<_> = remote_image_provider_order(&configured, false)
+        .into_iter()
+        .map(RemoteImageProvider::name)
+        .collect();
+    assert_eq!(names, ["FanArt", "TheMovieDb", "TheTVDB"]);
+}
+
+#[test]
+fn remote_image_provider_order_defaults_to_emby_provider_order() {
+    let names: Vec<_> = remote_image_provider_order(&[], true)
+        .into_iter()
+        .map(RemoteImageProvider::name)
+        .collect();
+    assert_eq!(names, ["FanArt", "TheMovieDb", "TheTVDB"]);
+}
+
+#[test]
+fn explicit_empty_remote_image_fetchers_do_not_fall_back_to_defaults() {
+    assert!(remote_image_provider_order(&[], false).is_empty());
+}
+
+#[test]
+fn remote_image_provider_descriptors_match_emby_capabilities() {
+    let providers = [
+        RemoteImageProvider::FanArt,
+        RemoteImageProvider::TheMovieDb,
+        RemoteImageProvider::TheTvDb,
+    ];
+    assert_eq!(
+        remote_image_provider_descriptors(&providers, "Movie"),
+        vec![
+            json!({
+                "Name": "FanArt",
+                "SupportedImages": ["Primary", "Thumb", "Art", "Logo", "Disc", "Banner", "Backdrop"],
+            }),
+            json!({
+                "Name": "TheMovieDb",
+                "SupportedImages": ["Primary", "Backdrop", "Logo"],
+            }),
+            json!({
+                "Name": "TheTVDB",
+                "SupportedImages": ["Primary", "Banner", "Backdrop", "Logo", "Art"],
+            }),
+        ]
+    );
+
+    assert_eq!(
+        remote_image_provider_descriptors(&providers, "Episode"),
+        vec![
+            json!({
+                "Name": "TheMovieDb",
+                "SupportedImages": ["Primary"],
+            }),
+            json!({
+                "Name": "TheTVDB",
+                "SupportedImages": ["Primary"],
+            }),
+        ]
+    );
+}
+
+#[test]
+fn remote_image_info_omits_absent_fields_and_reports_the_provider_rating_type() {
+    let tmdb = emby_metadata::provider::RemoteImageResult {
+        url: "https://images.example/primary.jpg".into(),
+        thumbnail_url: None,
+        image_type: "Primary".into(),
+        width: None,
+        height: None,
+        language: None,
+        provider_name: "TheMovieDb".into(),
+        rating: None,
+        vote_count: None,
+    };
+    let fanart = emby_metadata::provider::RemoteImageResult {
+        provider_name: "FanArt".into(),
+        ..tmdb.clone()
+    };
+
+    let tmdb_json = remote_image_info_json(&tmdb);
+    assert_eq!(tmdb_json["RatingType"], "Score");
+    assert!(tmdb_json.get("Language").is_none());
+    assert!(tmdb_json.get("ThumbnailUrl").is_none());
+    assert_eq!(remote_image_info_json(&fanart)["RatingType"], "Likes");
+}
+
+#[test]
+fn metadata_writer_errors_keep_reference_emby_text_and_statuses() {
+    match metadata_guid_error() {
+        AppError::PlainText { status, message } => {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(message, "Unrecognized Guid format.");
+        }
+        other => panic!("expected plain-text GUID error, got {other:?}"),
+    }
+    match metadata_object_reference_error() {
+        AppError::PlainText { status, message } => {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                message,
+                "Object reference not set to an instance of an object."
+            );
+        }
+        other => panic!("expected plain-text missing-item error, got {other:?}"),
+    }
+    match metadata_requested_item_not_found_error() {
+        AppError::PlainText { status, message } => {
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(message, "找不到所请求的项目。可能已从服务器中删除了。");
+        }
+        other => panic!("expected plain-text requested-item error, got {other:?}"),
+    }
+}
+
+#[test]
+fn empty_local_metadata_order_keeps_emby_nfo_default_enabled() {
+    let defaults = json!({ "DisabledLocalMetadataReaders": [] });
+    assert!(scrape_options_from_library_options(&defaults, "Movie").read_local_metadata);
+
+    let explicitly_disabled = json!({
+        "DisabledLocalMetadataReaders": ["Nfo"],
+        "LocalMetadataReaderOrder": []
+    });
+    assert!(
+        !scrape_options_from_library_options(&explicitly_disabled, "Movie").read_local_metadata
+    );
+
+    let different_reader_only = json!({ "LocalMetadataReaderOrder": ["Other"] });
+    assert!(
+        !scrape_options_from_library_options(&different_reader_only, "Movie").read_local_metadata
+    );
+}
+
+#[test]
+fn explicit_empty_fetchers_remain_disabled_for_manual_metadata_actions() {
+    let options = json!({
+        "TypeOptions": [{
+            "Type": "Movie",
+            "MetadataFetchers": [],
+            "MetadataFetcherOrder": [],
+            "ImageFetchers": [],
+            "ImageFetcherOrder": []
+        }]
+    });
+    let scrape_options = scrape_options_from_library_options(&options, "Movie");
+
+    assert!(scrape_options.metadata_fetchers_configured);
+    assert!(scrape_options.metadata_fetcher_order.is_empty());
+    assert!(scrape_options.image_fetchers_configured);
+    assert!(scrape_options.image_fetcher_order.is_empty());
+    assert!(
+        remote_image_provider_order(
+            &scrape_options.image_fetcher_order,
+            !scrape_options.image_fetchers_configured,
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn configured_source_priority_follows_library_metadata_order() {
+    let configured = vec!["TheTVDB".into(), "TheMovieDb".into()];
+    assert_eq!(configured_source_priority("TheTvDb", &configured, 3), 2);
+    assert_eq!(configured_source_priority("TheMovieDb", &configured, 2), 3);
+    assert_eq!(configured_source_priority("FanArt", &configured, 4), 4);
+}
+
+#[test]
+fn series_external_ids_only_expose_episode_groups_with_a_tmdb_id() {
+    let without_tmdb = std::collections::HashMap::new();
+    let no_group = external_id_infos_for_item("Series", &without_tmdb);
+    assert!(no_group.iter().all(|info| info["Key"] != "TmdbEg"));
+
+    let with_tmdb = std::collections::HashMap::from([("Tmdb".into(), "301175".into())]);
+    let group = external_id_infos_for_item("Series", &with_tmdb)
+        .into_iter()
+        .find(|info| info["Key"] == "TmdbEg")
+        .expect("series with a TMDB ID should expose the episode group provider");
+    assert_eq!(
+        group["UrlFormatString"],
+        "https://www.themoviedb.org/tv/301175/episode_group/{0}"
+    );
+}
+
+#[test]
+fn parental_rating_options_match_emby_order_and_values() {
+    assert_eq!(
+        parental_rating_options(),
+        json!([
+            { "Name": "TV-Y", "Value": 1 },
+            { "Name": "APPROVED", "Value": 1 },
+            { "Name": "G", "Value": 1 },
+            { "Name": "E", "Value": 1 },
+            { "Name": "EC", "Value": 1 },
+            { "Name": "TV-G", "Value": 1 },
+            { "Name": "TV-Y7", "Value": 3 },
+            { "Name": "TV-Y7-FV", "Value": 4 },
+            { "Name": "PG", "Value": 5 },
+            { "Name": "TV-PG", "Value": 5 },
+            { "Name": "PG-13", "Value": 7 },
+            { "Name": "T", "Value": 7 },
+            { "Name": "TV-14", "Value": 8 },
+            { "Name": "R", "Value": 9 },
+            { "Name": "M", "Value": 9 },
+            { "Name": "TV-MA", "Value": 9 },
+            { "Name": "NC-17", "Value": 10 },
+            { "Name": "AO", "Value": 15 },
+            { "Name": "RP", "Value": 15 },
+            { "Name": "UR", "Value": 15 },
+            { "Name": "X", "Value": 15 },
+            { "Name": "XXX", "Value": 15 },
+        ])
+    );
+}

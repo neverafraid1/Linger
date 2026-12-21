@@ -1,0 +1,1012 @@
+//! Extended application state for emby-api, wrapping AppState with TranscodeManager.
+
+use bytes::Bytes;
+use dashmap::DashMap;
+use emby_core::{
+    concurrency::{InflightClaimSet, InflightGuard, KeyedAsyncLocks},
+    error::{AppError, AppResult},
+    state::AppState,
+};
+use emby_media::{strm::StrmRelayHandler, transcode::TranscodeManager};
+use serde_json::Value;
+use std::time::{Duration, Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex as StdMutex},
+};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
+use tracing_subscriber::{EnvFilter, Registry, reload};
+use uuid::Uuid;
+
+const ACTIVE_SESSION_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
+const SESSION_CAPABILITY_CACHE_LIMIT: usize = 4096;
+const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
+// Detail JSON can be tens of KiB for a title with streams, chapters and cast.
+// Keep the process-local hot layer explicitly bounded instead of allowing an
+// active multi-user server to turn a short Redis TTL into unbounded RSS.
+const LOCAL_ITEM_DETAIL_CACHE_LIMIT: usize = 1024;
+
+#[derive(Clone)]
+struct LocalItemDetailCacheEntry {
+    value: LocalItemDetailCacheValue,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+enum LocalItemDetailCacheValue {
+    Json(Value),
+    Encoded(Bytes),
+}
+
+/// A small, bounded set of image decode lanes with newest-first dispatch per
+/// user and round-robin fairness between users. This keeps a fast scroll
+/// responsive without permitting one client to starve everyone else's artwork
+/// requests or allowing an unbounded number of full-size decodes in memory.
+struct ImageRenderScheduler {
+    queue: StdMutex<ImageRenderQueue>,
+    max_concurrent: usize,
+}
+
+#[derive(Default)]
+struct ImageRenderQueue {
+    active: usize,
+    pending: HashMap<Uuid, VecDeque<oneshot::Sender<ImageRenderPermit>>>,
+    users: VecDeque<Uuid>,
+}
+
+pub(crate) struct ImageRenderPermit {
+    scheduler: Arc<ImageRenderScheduler>,
+    armed: bool,
+}
+
+impl Drop for ImageRenderPermit {
+    fn drop(&mut self) {
+        if self.armed {
+            self.scheduler.release();
+        }
+    }
+}
+
+impl ImageRenderScheduler {
+    async fn acquire(self: &Arc<Self>, user_id: Uuid) -> AppResult<ImageRenderPermit> {
+        let receiver = {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queue.active < self.max_concurrent {
+                queue.active += 1;
+                None
+            } else {
+                let pending = queue.pending.entry(user_id).or_default();
+                if pending.len() >= 16 {
+                    pending.retain(|sender| !sender.is_closed());
+                }
+                let (sender, receiver) = oneshot::channel();
+                let was_empty = pending.is_empty();
+                pending.push_back(sender);
+                if was_empty && !queue.users.contains(&user_id) {
+                    queue.users.push_back(user_id);
+                }
+                Some(receiver)
+            }
+        };
+        if let Some(receiver) = receiver {
+            // Ownership of the active slot is transferred inside the oneshot
+            // channel as an armed `ImageRenderPermit`. If this future is
+            // cancelled after `send` and before `acquire` polls again, dropping
+            // `receiver` automatically drops the queued permit and calls
+            // `release()`, preventing permanent lane leaks.
+            return receiver.await.map_err(|_| {
+                AppError::InternalError("Image render scheduler stopped unexpectedly".into())
+            });
+        }
+        Ok(ImageRenderPermit {
+            scheduler: Arc::clone(self),
+            armed: true,
+        })
+    }
+
+    fn release(self: &Arc<Self>) {
+        loop {
+            let next = {
+                let mut queue = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut candidate = None;
+                while let Some(user_id) = queue.users.pop_front() {
+                    let Some(pending) = queue.pending.get_mut(&user_id) else {
+                        continue;
+                    };
+                    // Latest request wins for this user; users themselves take
+                    // turns through the outer deque.
+                    let sender = pending.pop_back();
+                    if pending.is_empty() {
+                        queue.pending.remove(&user_id);
+                    } else {
+                        queue.users.push_back(user_id);
+                    }
+                    if let Some(sender) = sender
+                        && !sender.is_closed()
+                    {
+                        candidate = Some(sender);
+                        break;
+                    }
+                }
+                match candidate {
+                    Some(sender) => sender,
+                    None => {
+                        queue.active = queue.active.saturating_sub(1);
+                        return;
+                    }
+                }
+            };
+
+            let permit = ImageRenderPermit {
+                scheduler: Arc::clone(self),
+                armed: true,
+            };
+            match next.send(permit) {
+                Ok(()) => return,
+                Err(mut returned_permit) => {
+                    // The waiter disconnected in the narrow window after
+                    // `is_closed()`. Disarm before dropping so `Arc` refcount
+                    // is released cleanly without recursive `release()`, then
+                    // continue trying the next queued waiter.
+                    returned_permit.armed = false;
+                }
+            }
+        }
+    }
+}
+
+pub type LogFilterHandle = reload::Handle<EnvFilter, Registry>;
+
+pub fn normalize_log_level(value: &str) -> Result<&'static str, &'static str> {
+    match value.trim().to_ascii_uppercase().as_str() {
+        "ERROR" => Ok("error"),
+        "WARN" | "WARNING" => Ok("warn"),
+        "INFO" => Ok("info"),
+        "DEBUG" => Ok("debug"),
+        "TRACE" => Ok("trace"),
+        _ => Err("LogLevel must be ERROR, WARN, INFO, DEBUG, or TRACE"),
+    }
+}
+
+#[derive(Default)]
+struct ActiveSessionSnapshot {
+    refreshed_at: Option<Instant>,
+    sessions: Vec<emby_db::models::SessionRow>,
+}
+
+#[derive(Debug, Clone)]
+struct PlaybackRuntimeCacheEntry {
+    item_id: Uuid,
+    run_time_ticks: Option<i64>,
+    cached_at: Instant,
+}
+
+struct CachedHttpClient {
+    proxy: Option<String>,
+    client: reqwest::Client,
+}
+
+/// Process action requested by an authenticated system-management endpoint.
+///
+/// The API layer only asks for an action. The server binary owns the actual
+/// signal handling and, on Unix, process replacement for a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerControl {
+    #[default]
+    None,
+    Shutdown,
+    Restart,
+}
+
+/// A full library scan requested by an API operation that must not detach
+/// from its HTTP lifecycle. The server binary owns the scanner, while the API
+/// awaits this completion channel before importing source metadata.
+#[derive(Debug)]
+pub struct LibraryScanRequest {
+    pub library_id: Uuid,
+    pub skip_enrichment: bool,
+    pub completion: oneshot::Sender<Result<(), String>>,
+}
+
+/// Progress for the administrator-triggered full backup or restore operation.
+/// Both operations are deliberately serialized: a database dump must describe
+/// one coherent server state, and a restore must not race a new backup.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BackupStatus {
+    pub running: bool,
+    pub operation: Option<String>,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub backup_name: Option<String>,
+    pub message: Option<String>,
+}
+
+impl Default for BackupStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            operation: None,
+            started_at: None,
+            completed_at: None,
+            backup_name: None,
+            message: None,
+        }
+    }
+}
+
+/// Extended state used by all emby-api route handlers.
+/// Wraps the core AppState and adds the TranscodeManager.
+#[derive(Clone)]
+pub struct ApiState {
+    /// Core application state (DB, config, sessions, etc.)
+    pub inner: AppState,
+    /// Transcode manager for FFmpeg operations
+    pub transcode_manager: Arc<TranscodeManager>,
+    /// Process-wide HTTP client for remote STRM relay.  Reqwest clients own
+    /// their connection pool, so rebuilding one per Range request prevents
+    /// keep-alive and TLS reuse during seeking.
+    pub strm_relay: StrmRelayHandler,
+    /// Optional process-control channel installed by the server binary.
+    /// Test routers and embedded callers deliberately leave this unset.
+    server_control_tx: Option<watch::Sender<ServerControl>>,
+    /// Runtime-reloadable tracing filter installed by the server binary.
+    log_filter: Option<LogFilterHandle>,
+    /// Optional bridge to the server-owned, serialized library scanner.
+    /// Embedded/test routers can omit it and receive a clear validation error
+    /// from operations that require a synchronous scan.
+    library_scan_tx: Option<mpsc::Sender<LibraryScanRequest>>,
+    /// The WebSocket keepalive loop is shared by every connected client.
+    /// Keep its active-session view briefly cached so each client does not
+    /// independently execute the same full session query.
+    active_session_snapshot: Arc<RwLock<ActiveSessionSnapshot>>,
+    /// Coalesces concurrent on-demand probes for the same media item.
+    media_info_probe_locks: Arc<KeyedAsyncLocks<String>>,
+    /// Items that have already been handed to the background probe queue.
+    /// RAII guards automatically release claims on cancellation or panic.
+    media_info_probe_pending: Arc<InflightClaimSet<Uuid>>,
+    /// Administrator actions acknowledge before their scraper/download worker
+    /// completes. RAII guards keep one worker per target without leaking claims.
+    metadata_refresh_pending: Arc<InflightClaimSet<Uuid>>,
+    remote_image_download_pending: Arc<InflightClaimSet<String>>,
+    /// Collapses cache misses for the same rendered artwork variant.
+    rendered_image_locks: Arc<KeyedAsyncLocks<String>>,
+    /// Collapses concurrent expensive shared media-read cache misses, such as
+    /// the title-prefix index built during a burst of client logins.
+    media_read_cache_locks: Arc<KeyedAsyncLocks<String>>,
+    /// A small first-level cache for hot item detail payloads. Redis remains
+    /// the shared cache; this avoids a network round-trip and JSON decode on
+    /// clients reopening the same title during one process lifetime.
+    item_detail_local_cache: Arc<DashMap<String, LocalItemDetailCacheEntry>>,
+    /// Collapses concurrent extraction requests for the same cached subtitle
+    /// or attachment. This avoids launching multiple FFmpeg processes for a
+    /// single cache miss.
+    media_extraction_locks: Arc<KeyedAsyncLocks<String>>,
+    /// Coalesces repeated admin requests to download the same artwork before
+    /// they race to overwrite one image row and cache file.
+    remote_image_download_locks: Arc<KeyedAsyncLocks<String>>,
+    /// Serializes updates to a session's capability JSON. Playback reports
+    /// carry a partial player state, so concurrent read-modify-write updates
+    /// must not discard queue or remote-control fields.
+    session_runtime_locks: Arc<KeyedAsyncLocks<String>>,
+    /// A session's capabilities change rarely, while playback clients can
+    /// repeat identical state on every heartbeat. Keep the current JSON in
+    /// a sharded map so concurrent sessions do not serialize on one mutex.
+    session_capabilities: Arc<DashMap<String, Value>>,
+    /// Bounded per-session cache of the active item's runtime ticks so high-
+    /// frequency playback heartbeats do not re-query PostgreSQL for duration.
+    playback_runtimes: Arc<DashMap<String, PlaybackRuntimeCacheEntry>>,
+    /// Gives newly visible artwork priority within one user's scrolling burst
+    /// while preserving a small bounded set of decode lanes for the whole
+    /// server.
+    image_render_scheduler: Arc<ImageRenderScheduler>,
+    /// Remote artwork is an administrative/background path. Bound network
+    /// reads and cache writes so a bulk metadata action cannot crowd out
+    /// playback-facing work or create an unbounded upstream burst.
+    remote_image_download_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Limits auxiliary FFmpeg work (subtitle and attachment extraction) so
+    /// bursts of metadata requests cannot compete with active playback.
+    media_extraction_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Manual refresh is an asynchronous administrative operation. Keep the
+    /// number of whole refresh trees bounded across requests, not just the
+    /// per-series fan-out within one request.
+    metadata_refresh_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Bounds CPU-bound Argon2 work so authentication bursts do not occupy
+    /// every Tokio worker that serves media APIs.
+    password_verification_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Bounds CPU-heavy JSON decoding used to materialize large item pages.
+    /// Wide `Fields=MediaStreams` queries can otherwise keep every async
+    /// worker busy during a concurrent library browse.
+    item_dto_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Reuses the connection pool for remote artwork and rebuilds it only
+    /// when an administrator changes the configured HTTP proxy.
+    image_http_client: Arc<RwLock<Option<CachedHttpClient>>>,
+    /// FFmpeg's encoder inventory is fixed for the lifetime of the container.
+    /// Cache it after the first administrator opens the encoding page instead
+    /// of spawning FFmpeg for each codec definition request.
+    pub(crate) video_codec_info: Arc<tokio::sync::OnceCell<Vec<Value>>>,
+    /// A complete Emby migration can scan many files and download many cached
+    /// images. Only one request may perform that work at a time.
+    emby_migration_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Full archive generation and recovery are filesystem and database-wide
+    /// operations and therefore run one at a time.
+    pub(crate) backup_operation: Arc<StdMutex<BackupStatus>>,
+}
+
+impl ApiState {
+    pub fn new(inner: AppState, transcode_manager: Arc<TranscodeManager>) -> Self {
+        Self {
+            inner,
+            transcode_manager,
+            strm_relay: StrmRelayHandler::new(),
+            server_control_tx: None,
+            log_filter: None,
+            library_scan_tx: None,
+            active_session_snapshot: Arc::new(RwLock::new(ActiveSessionSnapshot::default())),
+            media_info_probe_locks: Arc::new(KeyedAsyncLocks::default()),
+            media_info_probe_pending: Arc::new(InflightClaimSet::new()),
+            metadata_refresh_pending: Arc::new(InflightClaimSet::new()),
+            remote_image_download_pending: Arc::new(InflightClaimSet::new()),
+            rendered_image_locks: Arc::new(KeyedAsyncLocks::default()),
+            media_read_cache_locks: Arc::new(KeyedAsyncLocks::default()),
+            item_detail_local_cache: Arc::new(DashMap::new()),
+            media_extraction_locks: Arc::new(KeyedAsyncLocks::default()),
+            remote_image_download_locks: Arc::new(KeyedAsyncLocks::default()),
+            session_runtime_locks: Arc::new(KeyedAsyncLocks::default()),
+            session_capabilities: Arc::new(DashMap::new()),
+            playback_runtimes: Arc::new(DashMap::new()),
+            // Decoding a poster allocates its full source bitmap. Two bounded
+            // lanes prevent a fast scroll across uncached artwork from making
+            // the process retain a large allocator arena per concurrent decode,
+            // while avoiding serializing every cold poster request.
+            image_render_scheduler: Arc::new(ImageRenderScheduler {
+                queue: StdMutex::new(ImageRenderQueue::default()),
+                max_concurrent: std::thread::available_parallelism()
+                    .map(|parallelism| parallelism.get().clamp(1, 2))
+                    .unwrap_or(1),
+            }),
+            remote_image_download_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            media_extraction_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|parallelism| parallelism.get().clamp(1, 4))
+                    .unwrap_or(1),
+            )),
+            metadata_refresh_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            password_verification_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|parallelism| parallelism.get().clamp(1, 4))
+                    .unwrap_or(1),
+            )),
+            item_dto_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|parallelism| parallelism.get().clamp(2, 8))
+                    .unwrap_or(2),
+            )),
+            image_http_client: Arc::new(RwLock::new(None)),
+            video_codec_info: Arc::new(tokio::sync::OnceCell::new()),
+            emby_migration_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
+        }
+    }
+
+    pub fn with_server_control(mut self, tx: watch::Sender<ServerControl>) -> Self {
+        self.server_control_tx = Some(tx);
+        self
+    }
+
+    pub fn with_log_filter(mut self, log_filter: LogFilterHandle) -> Self {
+        self.log_filter = Some(log_filter);
+        self
+    }
+
+    pub fn with_library_scan_sender(mut self, tx: mpsc::Sender<LibraryScanRequest>) -> Self {
+        self.library_scan_tx = Some(tx);
+        self
+    }
+
+    pub(crate) fn try_begin_emby_migration(&self) -> AppResult<tokio::sync::OwnedSemaphorePermit> {
+        self.emby_migration_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AppError::ValidationError("An Emby migration is already running".into()))
+    }
+
+    pub(crate) async fn scan_library_and_wait(&self, library_id: Uuid) -> AppResult<()> {
+        let Some(tx) = &self.library_scan_tx else {
+            return Err(AppError::InternalError(
+                "Synchronous library scanning is unavailable".into(),
+            ));
+        };
+        let (completion, receiver) = oneshot::channel();
+        tx.send(LibraryScanRequest {
+            library_id,
+            skip_enrichment: true,
+            completion,
+        })
+        .await
+        .map_err(|_| AppError::InternalError("Library scan worker is unavailable".into()))?;
+        receiver
+            .await
+            .map_err(|_| AppError::InternalError("Library scan worker stopped".into()))?
+            .map_err(AppError::InternalError)
+    }
+
+    pub fn validate_log_level(&self, value: &str) -> Result<&'static str, String> {
+        let level = normalize_log_level(value).map_err(str::to_string)?;
+        if self.log_filter.is_none() {
+            return Err("Runtime log filtering is unavailable".into());
+        }
+        Ok(level)
+    }
+
+    pub fn set_log_level(&self, value: &str) -> Result<&'static str, String> {
+        let level = self.validate_log_level(value)?;
+        let Some(filter) = &self.log_filter else {
+            return Err("Runtime log filtering is unavailable".into());
+        };
+        filter
+            .reload(EnvFilter::new(level))
+            .map_err(|error| format!("Cannot update log level: {error}"))?;
+        Ok(level)
+    }
+
+    pub fn can_control_server(&self) -> bool {
+        self.server_control_tx.is_some()
+    }
+
+    /// Requests a process action from the hosting server.
+    ///
+    /// The watch sender remains valid even if no web handler is currently
+    /// awaiting a request, so a successfully installed channel is enough to
+    /// accept the command exactly once for the current server lifecycle.
+    pub fn request_server_control(&self, action: ServerControl) -> bool {
+        let Some(tx) = &self.server_control_tx else {
+            return false;
+        };
+        tx.send_replace(action);
+        true
+    }
+
+    pub async fn active_sessions_snapshot(&self) -> AppResult<Vec<emby_db::models::SessionRow>> {
+        {
+            let snapshot = self.active_session_snapshot.read().await;
+            if snapshot
+                .refreshed_at
+                .is_some_and(|refreshed_at| refreshed_at.elapsed() < ACTIVE_SESSION_SNAPSHOT_TTL)
+            {
+                return Ok(snapshot.sessions.clone());
+            }
+        }
+
+        let mut snapshot = self.active_session_snapshot.write().await;
+        if snapshot
+            .refreshed_at
+            .is_some_and(|refreshed_at| refreshed_at.elapsed() < ACTIVE_SESSION_SNAPSHOT_TTL)
+        {
+            return Ok(snapshot.sessions.clone());
+        }
+
+        let sessions = emby_db::repo::sessions::get_active(&self.db).await?;
+        snapshot.sessions = sessions.clone();
+        snapshot.refreshed_at = Some(Instant::now());
+        Ok(sessions)
+    }
+
+    pub(crate) async fn media_info_probe_lock(&self, item_id: Uuid) -> Arc<Mutex<()>> {
+        self.media_info_probe_locks.lock_for(item_id.to_string())
+    }
+
+    pub(crate) fn try_claim_media_info_probe(&self, item_id: Uuid) -> Option<InflightGuard<Uuid>> {
+        self.media_info_probe_pending.try_claim(item_id)
+    }
+
+    pub(crate) fn try_claim_metadata_refresh(&self, item_id: Uuid) -> Option<InflightGuard<Uuid>> {
+        self.metadata_refresh_pending.try_claim(item_id)
+    }
+
+    pub(crate) fn try_claim_remote_image_download(
+        &self,
+        key: String,
+    ) -> Option<InflightGuard<String>> {
+        self.remote_image_download_pending.try_claim(key)
+    }
+
+    pub(crate) async fn rendered_image_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
+        self.rendered_image_locks.lock_for(cache_key)
+    }
+
+    pub(crate) async fn media_read_cache_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
+        self.media_read_cache_locks.lock_for(cache_key)
+    }
+
+    pub(crate) fn cached_item_detail_locally(&self, cache_key: &str) -> Option<Value> {
+        let now = Instant::now();
+        let entry = self.item_detail_local_cache.get(cache_key)?;
+        if entry.expires_at > now {
+            return match &entry.value {
+                LocalItemDetailCacheValue::Json(value) => Some(value.clone()),
+                LocalItemDetailCacheValue::Encoded(_) => None,
+            };
+        }
+        drop(entry);
+        self.item_detail_local_cache
+            .remove_if(cache_key, |_, entry| entry.expires_at <= now);
+        None
+    }
+
+    pub(crate) fn cache_item_detail_locally(&self, cache_key: String, value: Value, ttl: Duration) {
+        self.insert_local_item_detail_cache(cache_key, LocalItemDetailCacheValue::Json(value), ttl);
+    }
+
+    pub(crate) fn cached_item_detail_response_locally(&self, cache_key: &str) -> Option<Bytes> {
+        let now = Instant::now();
+        let entry = self.item_detail_local_cache.get(cache_key)?;
+        if entry.expires_at > now {
+            return match &entry.value {
+                LocalItemDetailCacheValue::Encoded(value) => Some(value.clone()),
+                LocalItemDetailCacheValue::Json(_) => None,
+            };
+        }
+        drop(entry);
+        self.item_detail_local_cache
+            .remove_if(cache_key, |_, entry| entry.expires_at <= now);
+        None
+    }
+
+    pub(crate) fn cache_item_detail_response_locally(
+        &self,
+        cache_key: String,
+        value: Bytes,
+        ttl: Duration,
+    ) {
+        self.insert_local_item_detail_cache(
+            cache_key,
+            LocalItemDetailCacheValue::Encoded(value),
+            ttl,
+        );
+    }
+
+    fn insert_local_item_detail_cache(
+        &self,
+        cache_key: String,
+        value: LocalItemDetailCacheValue,
+        ttl: Duration,
+    ) {
+        if !self.item_detail_local_cache.contains_key(&cache_key)
+            && self.item_detail_local_cache.len() >= LOCAL_ITEM_DETAIL_CACHE_LIMIT
+        {
+            let now = Instant::now();
+            self.item_detail_local_cache
+                .retain(|_, entry| entry.expires_at > now);
+            if self.item_detail_local_cache.len() >= LOCAL_ITEM_DETAIL_CACHE_LIMIT
+                && let Some(key) = self
+                    .item_detail_local_cache
+                    .iter()
+                    .min_by_key(|entry| entry.expires_at)
+                    .map(|entry| entry.key().clone())
+            {
+                self.item_detail_local_cache.remove(&key);
+            }
+        }
+        self.item_detail_local_cache.insert(
+            cache_key,
+            LocalItemDetailCacheEntry {
+                value,
+                expires_at: Instant::now() + ttl,
+            },
+        );
+    }
+
+    /// Keep the bounded first-level detail cache coherent with the existing
+    /// Redis invalidation protocol used by scans and metadata updates.
+    pub async fn invalidate_media_read_cache(&self) {
+        self.item_detail_local_cache.clear();
+        self.inner.invalidate_media_read_cache().await;
+    }
+
+    pub async fn invalidate_user_media_read_cache(&self, user_id: Uuid) {
+        let user_prefix = format!("item-detail:local:user:{user_id}:");
+        self.item_detail_local_cache
+            .retain(|key, _| !key.starts_with(&user_prefix));
+        self.inner.invalidate_user_media_read_cache(user_id).await;
+    }
+
+    pub async fn invalidate_user_authorization_cache(&self, user_id: Uuid) {
+        self.inner
+            .invalidate_user_authorization_cache(user_id)
+            .await;
+        let user_prefix = format!("item-detail:local:user:{user_id}:");
+        self.item_detail_local_cache
+            .retain(|key, _| !key.starts_with(&user_prefix));
+    }
+
+    pub async fn invalidate_all_visible_library_ids(&self) {
+        self.item_detail_local_cache.clear();
+        self.inner.invalidate_all_visible_library_ids().await;
+    }
+
+    pub(crate) async fn media_extraction_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
+        self.media_extraction_locks.lock_for(cache_key)
+    }
+
+    pub(crate) async fn remote_image_download_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
+        self.remote_image_download_locks.lock_for(cache_key)
+    }
+
+    pub(crate) async fn acquire_metadata_refresh_permit(
+        &self,
+    ) -> AppResult<tokio::sync::OwnedSemaphorePermit> {
+        self.metadata_refresh_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AppError::InternalError("Metadata refresh queue is unavailable".into()))
+    }
+
+    pub(crate) async fn session_runtime_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        self.session_runtime_locks.lock_for(session_id.to_string())
+    }
+
+    pub(crate) async fn cached_session_capabilities(&self, session_id: &str) -> Option<Value> {
+        self.session_capabilities
+            .get(session_id)
+            .map(|entry| entry.value().clone())
+    }
+
+    pub(crate) async fn cache_session_capabilities(&self, session_id: &str, capabilities: Value) {
+        // Session rows are retained for history, but this is only a hot
+        // playback cache. Bound it so a long-running server does not retain
+        // capability JSON for every historical device indefinitely.
+        if !self.session_capabilities.contains_key(session_id)
+            && self.session_capabilities.len() >= SESSION_CAPABILITY_CACHE_LIMIT
+        {
+            self.session_capabilities.clear();
+        }
+        self.session_capabilities
+            .insert(session_id.to_string(), capabilities);
+    }
+
+    pub(crate) async fn cache_playback_runtime(
+        &self,
+        session_id: &str,
+        item_id: Uuid,
+        run_time_ticks: Option<i64>,
+    ) {
+        if !self.playback_runtimes.contains_key(session_id)
+            && self.playback_runtimes.len() >= PLAYBACK_ACTIVITY_CACHE_LIMIT
+            && let Some(oldest) = self
+                .playback_runtimes
+                .iter()
+                .min_by_key(|entry| entry.value().cached_at)
+                .map(|entry| entry.key().clone())
+        {
+            self.playback_runtimes.remove(&oldest);
+        }
+        self.playback_runtimes.insert(
+            session_id.to_string(),
+            PlaybackRuntimeCacheEntry {
+                item_id,
+                run_time_ticks,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    pub(crate) async fn cached_playback_runtime(
+        &self,
+        session_id: &str,
+        item_id: Uuid,
+    ) -> Option<i64> {
+        self.playback_runtimes
+            .get(session_id)
+            .filter(|entry| entry.item_id == item_id)
+            .and_then(|entry| entry.run_time_ticks)
+    }
+
+    pub(crate) async fn clear_playback_runtime(&self, session_id: &str) {
+        self.playback_runtimes.remove(session_id);
+    }
+
+    pub(crate) async fn acquire_image_render_permit(&self) -> AppResult<ImageRenderPermit> {
+        self.image_render_scheduler.acquire(Uuid::nil()).await
+    }
+
+    pub(crate) async fn acquire_image_render_permit_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> AppResult<ImageRenderPermit> {
+        self.image_render_scheduler.acquire(user_id).await
+    }
+
+    pub(crate) async fn acquire_remote_image_download_permit(
+        &self,
+    ) -> AppResult<tokio::sync::SemaphorePermit<'_>> {
+        self.remote_image_download_semaphore
+            .acquire()
+            .await
+            .map_err(|_| AppError::InternalError("Remote image download semaphore closed".into()))
+    }
+
+    pub(crate) async fn acquire_media_extraction_permit(
+        &self,
+    ) -> AppResult<tokio::sync::SemaphorePermit<'_>> {
+        self.media_extraction_semaphore
+            .acquire()
+            .await
+            .map_err(|_| AppError::InternalError("Media extraction semaphore closed".into()))
+    }
+
+    pub(crate) async fn acquire_password_verification_permit(
+        &self,
+    ) -> AppResult<tokio::sync::SemaphorePermit<'_>> {
+        self.password_verification_semaphore
+            .acquire()
+            .await
+            .map_err(|_| AppError::InternalError("Password verification semaphore closed".into()))
+    }
+
+    pub(crate) async fn acquire_item_dto_permit(
+        &self,
+    ) -> AppResult<tokio::sync::SemaphorePermit<'_>> {
+        self.item_dto_semaphore
+            .acquire()
+            .await
+            .map_err(|_| AppError::InternalError("Item DTO semaphore closed".into()))
+    }
+
+    pub(crate) async fn image_http_client(&self) -> AppResult<reqwest::Client> {
+        let proxy = self
+            .runtime_config
+            .read()
+            .await
+            .http_proxy
+            .clone()
+            .filter(|proxy| !proxy.is_empty());
+        {
+            let cached = self.image_http_client.read().await;
+            if let Some(client) = cached.as_ref().filter(|client| client.proxy == proxy) {
+                return Ok(client.client.clone());
+            }
+        }
+
+        let mut cached = self.image_http_client.write().await;
+        if let Some(client) = cached.as_ref().filter(|client| client.proxy == proxy) {
+            return Ok(client.client.clone());
+        }
+
+        // Redirects are followed by the image route only after every target
+        // has passed the same SSRF checks as the original URL.
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(proxy_url) = proxy.as_deref() {
+            let proxy_config = reqwest::Proxy::all(proxy_url).map_err(|error| {
+                AppError::ValidationError(format!("Invalid proxy URL: {error}"))
+            })?;
+            builder = builder.proxy(proxy_config);
+        }
+        let client = builder.build().map_err(|error| {
+            AppError::InternalError(format!("Build HTTP client failed: {error}"))
+        })?;
+        *cached = Some(CachedHttpClient {
+            proxy,
+            client: client.clone(),
+        });
+        Ok(client)
+    }
+}
+
+impl std::ops::Deref for ApiState {
+    type Target = AppState;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ImageRenderQueue, ImageRenderScheduler, KeyedAsyncLocks, normalize_log_level};
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, oneshot};
+    use uuid::Uuid;
+
+    #[test]
+    fn normalizes_supported_log_levels() {
+        assert_eq!(normalize_log_level("debug"), Ok("debug"));
+        assert_eq!(normalize_log_level(" WARNING "), Ok("warn"));
+        assert!(normalize_log_level("verbose").is_err());
+    }
+
+    #[tokio::test]
+    async fn media_info_probe_locks_are_shared_and_released() {
+        let locks = KeyedAsyncLocks::default();
+        let item_id = Uuid::new_v4();
+        let first = locks.lock_for(item_id.to_string());
+        let second = locks.lock_for(item_id.to_string());
+        assert!(Arc::ptr_eq(&first, &second));
+
+        drop(first);
+        drop(second);
+        let replacement = locks.lock_for(item_id.to_string());
+        assert_eq!(Arc::strong_count(&replacement), 1);
+    }
+
+    #[tokio::test]
+    async fn keyed_locks_serialize_same_cache_miss() {
+        let locks = Arc::new(KeyedAsyncLocks::<String>::default());
+        let first = locks.lock_for("poster-variant".into());
+        let first_guard = first.lock().await;
+        let second = locks.lock_for("poster-variant".into());
+        let (entered_tx, mut entered_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _second_guard = second.lock().await;
+            let _ = entered_tx.send(());
+        });
+        tokio::task::yield_now().await;
+        assert!(entered_rx.try_recv().is_err());
+
+        drop(first_guard);
+        assert!(entered_rx.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn image_render_scheduler_prefers_latest_request_without_starving_other_users() {
+        let scheduler = Arc::new(ImageRenderScheduler {
+            queue: std::sync::Mutex::new(ImageRenderQueue::default()),
+            max_concurrent: 1,
+        });
+        let first_user = Uuid::new_v4();
+        let second_user = Uuid::new_v4();
+        let active = scheduler.acquire(first_user).await.unwrap();
+        let (order_tx, mut order_rx) = mpsc::unbounded_channel();
+
+        for (user_id, label) in [
+            (first_user, "oldest"),
+            (second_user, "other-user"),
+            (first_user, "latest"),
+        ] {
+            let scheduler = Arc::clone(&scheduler);
+            let order_tx = order_tx.clone();
+            tokio::spawn(async move {
+                let _permit = scheduler.acquire(user_id).await.unwrap();
+                let _ = order_tx.send(label);
+            });
+            tokio::task::yield_now().await;
+        }
+        drop(order_tx);
+        drop(active);
+
+        let mut order = Vec::new();
+        for _ in 0..3 {
+            order.push(
+                tokio::time::timeout(std::time::Duration::from_secs(1), order_rx.recv())
+                    .await
+                    .expect("scheduler should wake a waiting request")
+                    .expect("sender should remain available"),
+            );
+        }
+        assert_eq!(order, ["latest", "other-user", "oldest"]);
+    }
+
+    #[tokio::test]
+    async fn image_render_scheduler_never_discards_a_queued_request() {
+        let scheduler = Arc::new(ImageRenderScheduler {
+            queue: std::sync::Mutex::new(ImageRenderQueue::default()),
+            max_concurrent: 1,
+        });
+        let user_id = Uuid::new_v4();
+        let active = scheduler.acquire(user_id).await.unwrap();
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+
+        for label in 0..17 {
+            let scheduler = Arc::clone(&scheduler);
+            let done_tx = done_tx.clone();
+            tokio::spawn(async move {
+                let _permit = scheduler.acquire(user_id).await.unwrap();
+                let _ = done_tx.send(label);
+            });
+            tokio::task::yield_now().await;
+        }
+        drop(done_tx);
+        drop(active);
+
+        let mut completed = Vec::new();
+        while completed.len() < 17 {
+            completed.push(
+                tokio::time::timeout(std::time::Duration::from_secs(1), done_rx.recv())
+                    .await
+                    .expect("scheduler should wake every queued request")
+                    .expect("request sender should remain available"),
+            );
+        }
+        completed.sort_unstable();
+        assert_eq!(completed, (0..17).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn image_render_scheduler_allows_its_bounded_parallelism() {
+        let scheduler = Arc::new(ImageRenderScheduler {
+            queue: std::sync::Mutex::new(ImageRenderQueue::default()),
+            max_concurrent: 2,
+        });
+        let first = scheduler.acquire(Uuid::new_v4()).await.unwrap();
+        let second = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            scheduler.acquire(Uuid::new_v4()),
+        )
+        .await
+        .expect("second lane should be admitted immediately")
+        .unwrap();
+
+        let waiting_scheduler = Arc::clone(&scheduler);
+        let (entered_tx, mut entered_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _third = waiting_scheduler.acquire(Uuid::new_v4()).await.unwrap();
+            let _ = entered_tx.send(());
+        });
+        tokio::task::yield_now().await;
+        assert!(entered_rx.try_recv().is_err());
+
+        drop(first);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), entered_rx)
+                .await
+                .expect("queued request should enter after a lane is released")
+                .is_ok()
+        );
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn image_render_scheduler_recovers_slot_when_granted_waiter_is_cancelled_before_polling()
+    {
+        let scheduler = Arc::new(ImageRenderScheduler {
+            queue: std::sync::Mutex::new(ImageRenderQueue::default()),
+            max_concurrent: 1,
+        });
+        let user_id = Uuid::new_v4();
+
+        // Hold the sole lane.
+        let active = scheduler.acquire(user_id).await.unwrap();
+
+        // Poll a queued future once so its oneshot sender is registered, then
+        // never poll it again. Dropping `active` transfers the armed permit
+        // into `doomed_waiter`'s oneshot channel; dropping `doomed_waiter`
+        // afterwards must automatically release the lane.
+        let mut doomed_waiter = Box::pin(scheduler.acquire(user_id));
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(noop_waker);
+        assert!(doomed_waiter.as_mut().poll(&mut cx).is_pending());
+
+        // Also register a burst of waiters that disconnect before `release()`.
+        for _ in 0..32 {
+            let mut cancelled = Box::pin(scheduler.acquire(user_id));
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+            drop(cancelled);
+        }
+
+        drop(active);
+        // `doomed_waiter` now holds the granted permit unread inside its channel.
+        drop(doomed_waiter);
+
+        // If the slot leaked, this acquire would hang forever.
+        let next = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            scheduler.acquire(user_id),
+        )
+        .await
+        .expect("cancelled waiter must not leak the render slot")
+        .unwrap();
+        drop(next);
+
+        let queue = scheduler.queue.lock().unwrap();
+        assert_eq!(queue.active, 0);
+        assert!(queue.pending.is_empty());
+    }
+}

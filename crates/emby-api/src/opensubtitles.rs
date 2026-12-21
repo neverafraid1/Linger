@@ -1,0 +1,836 @@
+use base64::Engine;
+use emby_core::error::{AppError, AppResult};
+use flate2::read::GzDecoder;
+use futures_util::StreamExt;
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::Read;
+
+const API_BASE: &str = "https://api.opensubtitles.com/api/v1";
+const XMLRPC_API: &str = "https://api.opensubtitles.org/xml-rpc";
+const MAX_XMLRPC_SUBTITLE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
+
+fn opensubtitles_error(message: impl Into<String>) -> AppError {
+    AppError::InternalError(message.into())
+}
+
+fn opensubtitles_user_agent() -> String {
+    format!("Linger {}", emby_core::linger_version())
+}
+
+async fn response_bytes_limited(
+    response: reqwest::Response,
+    limit: usize,
+) -> AppResult<bytes::Bytes> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(opensubtitles_error(format!(
+            "OpenSubtitles response exceeds the {limit}-byte limit"
+        )));
+    }
+    let mut body = bytes::BytesMut::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            opensubtitles_error(format!("OpenSubtitles response read failed: {error}"))
+        })?;
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(opensubtitles_error(format!(
+                "OpenSubtitles response exceeds the {limit}-byte limit"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
+async fn response_text_limited(response: reqwest::Response, limit: usize) -> AppResult<String> {
+    let body = response_bytes_limited(response, limit).await?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenSubtitlesConfig {
+    pub api_key: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub http_proxy: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenSubtitlesSearch {
+    pub query: Option<String>,
+    pub languages: Option<String>,
+    pub imdb_id: Option<String>,
+    pub tmdb_id: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedSubtitle {
+    pub data: bytes::Bytes,
+    pub file_name: String,
+    pub format: String,
+}
+
+pub struct OpenSubtitlesClient {
+    http: reqwest::Client,
+    config: OpenSubtitlesConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginResponse {
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchResponse {
+    data: Vec<SubtitleData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubtitleData {
+    id: String,
+    attributes: SubtitleAttributes,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubtitleAttributes {
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    download_count: Option<i64>,
+    #[serde(default)]
+    hearing_impaired: Option<bool>,
+    #[serde(default)]
+    hd: Option<bool>,
+    #[serde(default)]
+    fps: Option<f64>,
+    #[serde(default)]
+    ratings: Option<f64>,
+    #[serde(default)]
+    release: Option<String>,
+    #[serde(default)]
+    uploader: Option<Value>,
+    #[serde(default)]
+    files: Vec<SubtitleFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubtitleFile {
+    file_id: i64,
+    #[serde(default)]
+    file_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadResponse {
+    link: String,
+    #[serde(default)]
+    file_name: Option<String>,
+}
+
+impl OpenSubtitlesClient {
+    pub fn new(config: OpenSubtitlesConfig) -> AppResult<Self> {
+        let mut builder = reqwest::Client::builder();
+        if let Some(proxy) = config.http_proxy.as_deref().filter(|p| !p.is_empty()) {
+            builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|e| {
+                AppError::InternalError(format!("Invalid HTTP proxy for OpenSubtitles: {e}"))
+            })?);
+        }
+        let http = builder.build().map_err(|e| {
+            AppError::InternalError(format!("Cannot create OpenSubtitles HTTP client: {e}"))
+        })?;
+        Ok(Self { http, config })
+    }
+
+    pub async fn search(&self, search: OpenSubtitlesSearch) -> AppResult<Vec<Value>> {
+        if self.config.api_key.is_empty() {
+            return self.search_xmlrpc(search).await;
+        }
+
+        let mut req = self
+            .http
+            .get(format!("{API_BASE}/subtitles"))
+            .headers(self.base_headers(None)?);
+
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(v) = search.episode_number {
+            params.push(("episode_number", v.to_string()));
+        }
+        if let Some(v) = search.imdb_id.filter(|v| !v.is_empty()) {
+            params.push(("imdb_id", normalize_imdb_id(&v)));
+        }
+        if let Some(v) = search.languages.filter(|v| !v.is_empty()) {
+            params.push(("languages", v));
+        }
+        if let Some(v) = search.query.filter(|v| !v.is_empty()) {
+            params.push(("query", v));
+        }
+        if let Some(v) = search.season_number {
+            params.push(("season_number", v.to_string()));
+        }
+        if let Some(v) = search.tmdb_id.filter(|v| !v.is_empty()) {
+            params.push(("tmdb_id", v));
+        }
+        req = req.query(&params);
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| opensubtitles_error(format!("OpenSubtitles search failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = response_text_limited(resp, MAX_ERROR_RESPONSE_BYTES)
+                .await
+                .unwrap_or_else(|_| "<response body omitted>".into());
+            return Err(opensubtitles_error(format!(
+                "OpenSubtitles search returned {status}: {text}"
+            )));
+        }
+
+        let bytes = response_bytes_limited(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        let parsed: SearchResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            opensubtitles_error(format!("OpenSubtitles search response invalid: {e}"))
+        })?;
+
+        Ok(parsed
+            .data
+            .into_iter()
+            .flat_map(remote_subtitle_infos)
+            .collect())
+    }
+
+    pub async fn download(&self, subtitle_id: &str) -> AppResult<DownloadedSubtitle> {
+        if self.config.api_key.is_empty() {
+            return self.download_xmlrpc(subtitle_id).await;
+        }
+
+        let file_id: i64 = subtitle_id
+            .strip_prefix("opensubtitles:")
+            .unwrap_or(subtitle_id)
+            .parse()
+            .map_err(|_| AppError::ValidationError("Invalid OpenSubtitles subtitle id".into()))?;
+
+        let token = self.login_token().await?;
+        let resp = self
+            .http
+            .post(format!("{API_BASE}/download"))
+            .headers(self.base_headers(token.as_deref())?)
+            .json(&json!({ "file_id": file_id }))
+            .send()
+            .await
+            .map_err(|e| opensubtitles_error(format!("OpenSubtitles download failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = response_text_limited(resp, MAX_ERROR_RESPONSE_BYTES)
+                .await
+                .unwrap_or_else(|_| "<response body omitted>".into());
+            return Err(opensubtitles_error(format!(
+                "OpenSubtitles download returned {status}: {text}"
+            )));
+        }
+
+        let bytes = response_bytes_limited(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        let dl: DownloadResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            opensubtitles_error(format!("OpenSubtitles download response invalid: {e}"))
+        })?;
+        let response = self.http.get(&dl.link).send().await.map_err(|e| {
+            opensubtitles_error(format!("OpenSubtitles subtitle file fetch failed: {e}"))
+        })?;
+        if !response.status().is_success() {
+            return Err(opensubtitles_error(format!(
+                "OpenSubtitles subtitle file returned {}",
+                response.status()
+            )));
+        }
+        let data = response_bytes_limited(response, MAX_PROVIDER_RESPONSE_BYTES).await?;
+
+        let file_name = dl
+            .file_name
+            .unwrap_or_else(|| format!("opensubtitles-{file_id}.srt"));
+        let format = file_name.rsplit('.').next().unwrap_or("srt").to_lowercase();
+        Ok(DownloadedSubtitle {
+            data,
+            file_name,
+            format,
+        })
+    }
+
+    async fn download_xmlrpc(&self, subtitle_id: &str) -> AppResult<DownloadedSubtitle> {
+        let Some(username) = self.config.username.as_deref().filter(|v| !v.is_empty()) else {
+            return Err(AppError::ValidationError(
+                "OpenSubtitles username is not configured".into(),
+            ));
+        };
+        let Some(password) = self.config.password.as_deref().filter(|v| !v.is_empty()) else {
+            return Err(AppError::ValidationError(
+                "OpenSubtitles password is not configured".into(),
+            ));
+        };
+        let file_id = subtitle_id
+            .strip_prefix("opensubtitles-xmlrpc:")
+            .unwrap_or(subtitle_id);
+
+        let login_body = xmlrpc_call(
+            "LogIn",
+            &[
+                username.to_string(),
+                password.to_string(),
+                "eng".to_string(),
+                opensubtitles_user_agent(),
+            ],
+        );
+        let login_resp = self
+            .http
+            .post(XMLRPC_API)
+            .header(reqwest::header::CONTENT_TYPE, "text/xml")
+            .body(login_body)
+            .send()
+            .await
+            .map_err(|e| opensubtitles_error(format!("OpenSubtitles XML-RPC login failed: {e}")))?;
+        let login_text = response_text_limited(login_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        let login_values = parse_xmlrpc_fields(login_text, &["token", "status"]).await?;
+        let token = login_values.get("token").cloned().ok_or_else(|| {
+            opensubtitles_error(format!(
+                "OpenSubtitles XML-RPC login response invalid: {}",
+                login_values
+                    .get("status")
+                    .cloned()
+                    .unwrap_or_else(|| "missing token".into())
+            ))
+        })?;
+        let status = login_values.get("status").cloned().unwrap_or_default();
+        if !status.starts_with("200") {
+            return Err(opensubtitles_error(format!(
+                "OpenSubtitles XML-RPC login returned {status}"
+            )));
+        }
+
+        let download_body = xmlrpc_download_call(&token, file_id);
+        let download_resp = self
+            .http
+            .post(XMLRPC_API)
+            .header(reqwest::header::CONTENT_TYPE, "text/xml")
+            .body(download_body)
+            .send()
+            .await
+            .map_err(|e| {
+                opensubtitles_error(format!("OpenSubtitles XML-RPC download failed: {e}"))
+            })?;
+        let download_text =
+            response_text_limited(download_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        let download_values = parse_xmlrpc_fields(download_text, &["status", "data"]).await?;
+        let status = download_values.get("status").cloned().unwrap_or_default();
+        if !status.starts_with("200") {
+            return Err(opensubtitles_error(format!(
+                "OpenSubtitles XML-RPC download returned {status}"
+            )));
+        }
+        let encoded = download_values.get("data").cloned().ok_or_else(|| {
+            opensubtitles_error("OpenSubtitles XML-RPC download response missing subtitle data")
+        })?;
+        let decoded = decode_xmlrpc_subtitle(encoded).await?;
+        let file_name = format!("opensubtitles-{file_id}.srt");
+        Ok(DownloadedSubtitle {
+            data: bytes::Bytes::from(decoded),
+            file_name,
+            format: "srt".into(),
+        })
+    }
+
+    async fn search_xmlrpc(&self, search: OpenSubtitlesSearch) -> AppResult<Vec<Value>> {
+        let Some(username) = self.config.username.as_deref().filter(|v| !v.is_empty()) else {
+            return Err(AppError::ValidationError(
+                "OpenSubtitles username is not configured".into(),
+            ));
+        };
+        let Some(password) = self.config.password.as_deref().filter(|v| !v.is_empty()) else {
+            return Err(AppError::ValidationError(
+                "OpenSubtitles password is not configured".into(),
+            ));
+        };
+
+        let login_body = xmlrpc_call(
+            "LogIn",
+            &[
+                username.to_string(),
+                password.to_string(),
+                "eng".to_string(),
+                opensubtitles_user_agent(),
+            ],
+        );
+        let login_resp = self
+            .http
+            .post(XMLRPC_API)
+            .header(reqwest::header::CONTENT_TYPE, "text/xml")
+            .body(login_body)
+            .send()
+            .await
+            .map_err(|e| opensubtitles_error(format!("OpenSubtitles XML-RPC login failed: {e}")))?;
+        let login_text = response_text_limited(login_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        let login_values = parse_xmlrpc_fields(login_text, &["token", "status"]).await?;
+        let token = login_values.get("token").cloned().ok_or_else(|| {
+            opensubtitles_error(format!(
+                "OpenSubtitles XML-RPC login response invalid: {}",
+                login_values
+                    .get("status")
+                    .cloned()
+                    .unwrap_or_else(|| "missing token".into())
+            ))
+        })?;
+        let status = login_values.get("status").cloned().unwrap_or_default();
+        if !status.starts_with("200") {
+            return Err(opensubtitles_error(format!(
+                "OpenSubtitles XML-RPC login returned {status}"
+            )));
+        }
+
+        let mut criteria = Vec::new();
+        if let Some(language) = search.languages.filter(|v| !v.is_empty()) {
+            criteria.push(("sublanguageid", opensubtitles_xmlrpc_language(&language)));
+        }
+        if let Some(imdb_id) = search.imdb_id.filter(|v| !v.is_empty()) {
+            criteria.push(("imdbid", normalize_imdb_id(&imdb_id)));
+        }
+        if let Some(query) = search.query.filter(|v| !v.is_empty()) {
+            criteria.push(("query", query));
+        }
+        if let Some(season) = search.season_number {
+            criteria.push(("season", season.to_string()));
+        }
+        if let Some(episode) = search.episode_number {
+            criteria.push(("episode", episode.to_string()));
+        }
+        let search_body = xmlrpc_search_call(&token, &criteria);
+        let search_resp = self
+            .http
+            .post(XMLRPC_API)
+            .header(reqwest::header::CONTENT_TYPE, "text/xml")
+            .body(search_body)
+            .send()
+            .await
+            .map_err(|e| {
+                opensubtitles_error(format!("OpenSubtitles XML-RPC search failed: {e}"))
+            })?;
+        let search_text = response_text_limited(search_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        let (status, subtitles) = parse_xmlrpc_search(search_text).await?;
+        if !status.starts_with("200") {
+            return Err(opensubtitles_error(format!(
+                "OpenSubtitles XML-RPC search returned {status}"
+            )));
+        }
+
+        Ok(subtitles)
+    }
+
+    async fn login_token(&self) -> AppResult<Option<String>> {
+        let Some(username) = self.config.username.as_deref().filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(password) = self.config.password.as_deref().filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+
+        let resp = self
+            .http
+            .post(format!("{API_BASE}/login"))
+            .headers(self.base_headers(None)?)
+            .json(&json!({ "username": username, "password": password }))
+            .send()
+            .await
+            .map_err(|e| opensubtitles_error(format!("OpenSubtitles login failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = response_text_limited(resp, MAX_ERROR_RESPONSE_BYTES)
+                .await
+                .unwrap_or_else(|_| "<response body omitted>".into());
+            return Err(opensubtitles_error(format!(
+                "OpenSubtitles login returned {status}: {text}"
+            )));
+        }
+        let bytes = response_bytes_limited(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        let parsed: LoginResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            opensubtitles_error(format!("OpenSubtitles login response invalid: {e}"))
+        })?;
+        Ok(parsed.token)
+    }
+
+    fn base_headers(&self, bearer: Option<&str>) -> AppResult<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Api-Key",
+            HeaderValue::from_str(&self.config.api_key)
+                .map_err(|_| AppError::ValidationError("Invalid OpenSubtitles API key".into()))?,
+        );
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_str(&opensubtitles_user_agent()).map_err(|_| {
+                AppError::ValidationError("Invalid Linger version for User-Agent".into())
+            })?,
+        );
+        if let Some(token) = bearer {
+            let value = format!("Bearer {token}");
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&value).map_err(|_| {
+                    AppError::ValidationError("Invalid OpenSubtitles auth token".into())
+                })?,
+            );
+        }
+        Ok(headers)
+    }
+}
+
+fn remote_subtitle_infos(data: SubtitleData) -> Vec<Value> {
+    data.attributes.files.into_iter().map(|file| {
+        let file_name = file.file_name.unwrap_or_else(|| format!("opensubtitles-{}.srt", file.file_id));
+        json!({
+            "Id": format!("opensubtitles:{}", file.file_id),
+            "ProviderName": "Open Subtitles",
+            "Name": file_name,
+            "Format": file_name.rsplit('.').next().unwrap_or("srt").to_lowercase(),
+            "Language": data.attributes.language,
+            "Author": data.attributes.uploader.as_ref().and_then(|u| u.get("name")).and_then(|v| v.as_str()),
+            "Comment": data.attributes.release,
+            "CommunityRating": data.attributes.ratings,
+            "DownloadCount": data.attributes.download_count,
+            "IsHashMatch": false,
+            "IsPerfectMatch": false,
+            "IsForced": false,
+            "IsHearingImpaired": data.attributes.hearing_impaired.unwrap_or(false),
+            "IsHD": data.attributes.hd.unwrap_or(false),
+            "MatchedBy": "OpenSubtitles",
+            "ProviderIds": {
+                "OpenSubtitles": data.id
+            },
+            "ThreeLetterISOLanguageName": data.attributes.language,
+            "Fps": data.attributes.fps,
+        })
+    }).collect()
+}
+
+fn normalize_imdb_id(value: &str) -> String {
+    value.strip_prefix("tt").unwrap_or(value).to_string()
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn xmlrpc_call(method: &str, params: &[String]) -> String {
+    let params_xml = params
+        .iter()
+        .map(|value| {
+            format!(
+                "<param><value><string>{}</string></value></param>",
+                xml_escape(value)
+            )
+        })
+        .collect::<String>();
+    format!(
+        r#"<?xml version="1.0"?><methodCall><methodName>{}</methodName><params>{}</params></methodCall>"#,
+        method, params_xml
+    )
+}
+
+fn xmlrpc_search_call(token: &str, criteria: &[(&str, String)]) -> String {
+    let criteria_xml = criteria
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "<member><name>{}</name><value><string>{}</string></value></member>",
+                name,
+                xml_escape(value)
+            )
+        })
+        .collect::<String>();
+    format!(
+        r#"<?xml version="1.0"?><methodCall><methodName>SearchSubtitles</methodName><params><param><value><string>{}</string></value></param><param><value><array><data><value><struct>{}</struct></value></data></array></value></param></params></methodCall>"#,
+        xml_escape(token),
+        criteria_xml
+    )
+}
+
+fn xmlrpc_download_call(token: &str, file_id: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?><methodCall><methodName>DownloadSubtitles</methodName><params><param><value><string>{}</string></value></param><param><value><array><data><value><string>{}</string></value></data></array></value></param></params></methodCall>"#,
+        xml_escape(token),
+        xml_escape(file_id)
+    )
+}
+
+async fn parse_xmlrpc_fields(xml: String, fields: &[&str]) -> AppResult<HashMap<String, String>> {
+    let fields: Vec<String> = fields.iter().map(|field| (*field).to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        fields
+            .into_iter()
+            .filter_map(|field| xmlrpc_struct_value(&xml, &field).map(|value| (field, value)))
+            .collect()
+    })
+    .await
+    .map_err(|error| opensubtitles_error(format!("OpenSubtitles XML-RPC parse failed: {error}")))
+}
+
+async fn parse_xmlrpc_search(xml: String) -> AppResult<(String, Vec<Value>)> {
+    tokio::task::spawn_blocking(move || {
+        (
+            xmlrpc_struct_value(&xml, "status").unwrap_or_default(),
+            xmlrpc_subtitles(&xml),
+        )
+    })
+    .await
+    .map_err(|error| opensubtitles_error(format!("OpenSubtitles XML-RPC parse failed: {error}")))
+}
+
+async fn decode_xmlrpc_subtitle(encoded: String) -> AppResult<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let compressed = base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(|error| {
+                opensubtitles_error(format!(
+                    "OpenSubtitles subtitle base64 decode failed: {error}"
+                ))
+            })?;
+        let mut decoder = GzDecoder::new(compressed.as_slice()).take(MAX_XMLRPC_SUBTITLE_BYTES + 1);
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).map_err(|error| {
+            opensubtitles_error(format!(
+                "OpenSubtitles subtitle gzip decode failed: {error}"
+            ))
+        })?;
+        if decoded.len() as u64 > MAX_XMLRPC_SUBTITLE_BYTES {
+            return Err(opensubtitles_error(
+                "OpenSubtitles subtitle exceeds 16 MiB limit",
+            ));
+        }
+        Ok(decoded)
+    })
+    .await
+    .map_err(|error| {
+        opensubtitles_error(format!("OpenSubtitles subtitle decode failed: {error}"))
+    })?
+}
+
+fn xmlrpc_struct_value(xml: &str, target: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut current_name: Option<String> = None;
+    let mut capture_name = false;
+    let mut capture_value = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.name().as_ref() == b"name" => {
+                capture_name = true;
+            }
+            Ok(Event::Start(e))
+                if matches!(
+                    e.name().as_ref(),
+                    b"string" | b"int" | b"i4" | b"double" | b"boolean"
+                ) =>
+            {
+                capture_value = current_name.as_deref() == Some(target);
+            }
+            Ok(Event::Text(e)) if capture_name => {
+                current_name = Some(e.xml10_content().ok()?.into_owned());
+                capture_name = false;
+            }
+            Ok(Event::Text(e)) if capture_value => {
+                return e.xml10_content().ok().map(|v| v.into_owned());
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == b"member" => {
+                current_name = None;
+                capture_value = false;
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => {
+                tracing::warn!(target, %error, "Failed to parse OpenSubtitles XML-RPC member");
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn xmlrpc_subtitles(xml: &str) -> Vec<Value> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut in_result_data = false;
+    let mut in_subtitle = false;
+    let mut capture_name = false;
+    let mut capture_value = false;
+    let mut current_name: Option<String> = None;
+    let mut current = serde_json::Map::new();
+    let mut results = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.name().as_ref() == b"name" => {
+                capture_name = true;
+            }
+            Ok(Event::Start(e))
+                if matches!(
+                    e.name().as_ref(),
+                    b"string" | b"int" | b"i4" | b"double" | b"boolean"
+                ) =>
+            {
+                capture_value = in_subtitle && current_name.is_some();
+            }
+            Ok(Event::Start(e)) if e.name().as_ref() == b"struct" && in_result_data => {
+                in_subtitle = true;
+                current = serde_json::Map::new();
+            }
+            Ok(Event::Text(e)) if capture_name => {
+                let name = match e.xml10_content() {
+                    Ok(v) => v.into_owned(),
+                    Err(error) => {
+                        tracing::warn!(%error, "Failed to decode OpenSubtitles XML-RPC member name");
+                        String::new()
+                    }
+                };
+                if name == "data" {
+                    in_result_data = true;
+                }
+                current_name = Some(name);
+                capture_name = false;
+            }
+            Ok(Event::Text(e)) if capture_value => {
+                if let Some(name) = current_name.as_deref() {
+                    match e.xml10_content() {
+                        Ok(value) => {
+                            current.insert(name.to_string(), Value::String(value.into_owned()));
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                field = name,
+                                %error,
+                                "Failed to decode OpenSubtitles XML-RPC member value"
+                            );
+                        }
+                    }
+                }
+                capture_value = false;
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == b"member" => {
+                current_name = None;
+                capture_value = false;
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == b"struct" && in_subtitle => {
+                if let Some(value) = xmlrpc_subtitle_info(&current) {
+                    results.push(value);
+                }
+                in_subtitle = false;
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => {
+                tracing::warn!(
+                    parsed_results = results.len(),
+                    %error,
+                    "Failed to parse OpenSubtitles XML-RPC subtitle response"
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    results
+}
+
+fn xmlrpc_subtitle_info(raw: &serde_json::Map<String, Value>) -> Option<Value> {
+    let subtitle_id = raw
+        .get("IDSubtitleFile")
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("IDSubtitle").and_then(Value::as_str))?;
+    let file_name = raw
+        .get("SubFileName")
+        .and_then(Value::as_str)
+        .unwrap_or("subtitle.srt");
+    let language = raw.get("SubLanguageID").and_then(Value::as_str);
+    Some(json!({
+        "Id": format!("opensubtitles-xmlrpc:{subtitle_id}"),
+        "ProviderName": "Open Subtitles",
+        "Name": file_name,
+        "Format": file_name.rsplit('.').next().unwrap_or("srt").to_lowercase(),
+        "Language": language,
+        "Author": raw.get("UserNickName").and_then(Value::as_str),
+        "Comment": raw.get("MovieReleaseName").and_then(Value::as_str),
+        "CommunityRating": raw.get("SubRating").and_then(Value::as_str).and_then(|v| v.parse::<f64>().ok()),
+        "DownloadCount": raw.get("SubDownloadsCnt").and_then(Value::as_str).and_then(|v| v.parse::<i64>().ok()),
+        "IsHashMatch": raw.get("MatchedBy").and_then(Value::as_str) == Some("moviehash"),
+        "IsPerfectMatch": raw.get("MatchedBy").and_then(Value::as_str) == Some("moviehash"),
+        "IsForced": false,
+        "IsHearingImpaired": raw.get("SubHearingImpaired").and_then(Value::as_str) == Some("1"),
+        "MatchedBy": raw.get("MatchedBy").and_then(Value::as_str).unwrap_or("OpenSubtitles"),
+        "ProviderIds": {
+            "OpenSubtitles": subtitle_id
+        },
+        "ThreeLetterISOLanguageName": language,
+        "Fps": raw.get("MovieFPS").and_then(Value::as_str).and_then(|v| v.parse::<f64>().ok()),
+    }))
+}
+
+fn opensubtitles_xmlrpc_language(language: &str) -> String {
+    match language.to_lowercase().as_str() {
+        "zh-cn" | "chi" | "zho" | "chs" => "chi".into(),
+        "zh-tw" | "zht" | "cht" => "zht".into(),
+        "en" | "eng" => "eng".into(),
+        "ja" | "jpn" => "jpn".into(),
+        "ko" | "kor" => "kor".into(),
+        "fr" | "fre" | "fra" => "fre".into(),
+        "de" | "ger" | "deu" => "ger".into(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_xmlrpc_subtitle, parse_xmlrpc_fields, parse_xmlrpc_search};
+    use base64::Engine;
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn xmlrpc_helpers_parse_and_decode_off_the_request_task() {
+        let fields = parse_xmlrpc_fields(
+            "<member><name>status</name><value><string>200 OK</string></value></member>".into(),
+            &["status", "token"],
+        )
+        .await
+        .expect("XML-RPC fields should parse");
+        assert_eq!(fields.get("status").map(String::as_str), Some("200 OK"));
+        assert!(!fields.contains_key("token"));
+
+        let (status, subtitles) = parse_xmlrpc_search(
+            "<member><name>status</name><value><string>200 OK</string></value></member>".into(),
+        )
+        .await
+        .expect("XML-RPC response should parse");
+        assert_eq!(status, "200 OK");
+        assert!(subtitles.is_empty());
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"subtitle payload").unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap());
+        assert_eq!(
+            decode_xmlrpc_subtitle(encoded).await.unwrap(),
+            b"subtitle payload"
+        );
+    }
+}

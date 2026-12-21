@@ -1,0 +1,51 @@
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use std::str::FromStr;
+use std::time::Duration;
+
+/// 创建 PostgreSQL 连接池。迁移由 [`run_migrations`] 显式执行。
+///
+/// Linger 作为单进程常驻 Rust 服务，直接通过 `sqlx::PgPool` 维护持久化连接池即可
+/// （无需额外 PgBouncer 代理，避免破坏服务端 prepared statement 缓存与增加网络跳数）。
+/// 调大单连接 prepared statement 缓存至 256 并关闭 `test_before_acquire`，避免每次
+/// 借用连接前多做一次 Ping 往返。
+pub async fn create_pool(database_url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
+    let connect_options = PgConnectOptions::from_str(database_url)?
+        .application_name("linger")
+        .statement_cache_capacity(256);
+
+    let pool = PgPoolOptions::new()
+        .max_connections(max_connections)
+        .min_connections(2)
+        .acquire_timeout(Duration::from_secs(30))
+        .idle_timeout(Duration::from_secs(300))
+        .max_lifetime(Duration::from_secs(1800))
+        .test_before_acquire(false)
+        .connect_with(connect_options)
+        .await?;
+
+    Ok(pool)
+}
+
+/// 运行所有待执行的数据库迁移
+/// 迁移文件位于 workspace 根目录的 migrations/ 目录
+/// 注意：此函数在运行时执行，不需要编译时数据库连接
+pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    // Production images place migrations beside the process working directory,
+    // while workspace test packages run with their own package directory as cwd.
+    let runtime_path = std::path::Path::new("./migrations");
+    let workspace_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+    let migration_path = if runtime_path.is_dir() {
+        runtime_path
+    } else {
+        workspace_path.as_path()
+    };
+    let migrator = sqlx::migrate::Migrator::new(migration_path).await?;
+    migrator.run(pool).await
+}
+
+/// 检查数据库连接是否正常
+pub async fn health_check(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT 1").execute(pool).await?;
+    Ok(())
+}

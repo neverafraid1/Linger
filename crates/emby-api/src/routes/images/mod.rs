@@ -1,0 +1,262 @@
+//! ImageService route handlers.
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Extension, Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{Engine as _, engine::general_purpose};
+use emby_core::error::{AppError, AppResult};
+use futures_util::StreamExt;
+use image::{GenericImageView, imageops::FilterType};
+use serde::{Deserialize, Deserializer, de::Error as _};
+use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::{
+    io::Read,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::{Path as FsPath, PathBuf},
+};
+use tokio_util::io::ReaderStream;
+use uuid::Uuid;
+
+use crate::middleware::auth::AuthenticatedUser;
+use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::routes::access::can_access_library;
+use crate::routes::items::find_person_record_for_user;
+use crate::state::ApiState;
+
+// Match Emby's cache directive.  Artwork URLs include an image tag, and
+// conditional requests use the ETag below when a client revalidates.
+// Every image URL emitted by Linger carries the content tag.  A changed image
+// gets a new tag, so the old representation is safe to cache without asking
+// the server again while a client scrolls back through a library.
+pub(super) const IMAGE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+/// A remote metadata image should be far smaller than a video asset. Bound
+/// administrator URL imports so a bad upstream cannot allocate unbounded RAM.
+pub(super) const MAX_REMOTE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_STORED_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_RENDER_DIMENSION: u32 = 8192;
+// Posters are decoded at their source resolution before they can be resized.
+// Keep one deliberately generous lane, but never let a quick media-library
+// scroll retain multiple 256 MiB allocator arenas in the server process.
+pub(super) const MAX_IMAGE_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
+pub(super) const MAX_REMOTE_IMAGE_REDIRECTS: usize = 5;
+
+mod person;
+mod remote;
+mod render;
+mod serve;
+mod store;
+
+#[cfg(test)]
+mod tests;
+
+use person::*;
+use remote::*;
+use render::*;
+use serve::*;
+use store::*;
+
+pub(crate) use person::serve_person_image;
+pub(crate) use remote::{read_remote_image_bytes, send_remote_image_request};
+pub use render::{LibraryImageInfo, library_image_metadata, library_primary_image_tags};
+pub(crate) use render::{
+    format_to_mime, not_modified_image_response, quoted_etag, read_image_source_for_render,
+    render_cached_stored_image,
+};
+pub(crate) use store::{image_http_client, remove_unreferenced_image_paths, save_image_bytes};
+
+pub fn router() -> Router<ApiState> {
+    Router::new()
+        .route("/Items/{id}/Images", get(list_item_images))
+        .route(
+            "/Items/{id}/Images/{image_type}",
+            get(get_item_image)
+                .head(head_item_image)
+                .post(upload_image)
+                .delete(delete_image),
+        )
+        .route(
+            "/Items/{id}/Images/{image_type}/Delete",
+            post(delete_image_post),
+        )
+        .route(
+            "/Items/{id}/Images/{image_type}/{index}",
+            get(get_item_image_by_index)
+                .head(head_item_image_by_index)
+                .post(upload_image_by_index)
+                .delete(delete_image_by_index),
+        )
+        .route(
+            "/Items/{id}/Images/{image_type}/{index}/Delete",
+            post(delete_image_by_index_post),
+        )
+        .route(
+            "/Items/{id}/Images/{image_type}/{index}/Index",
+            post(update_image_index),
+        )
+        .route(
+            "/Items/{id}/Images/{image_type}/{index}/Url",
+            post(update_image_from_url),
+        )
+        .route(
+            "/Items/{id}/Images/{image_type}/{index}/{tag}/{format}/{max_width}/{max_height}/{percent_played}/{unplayed_count}",
+            get(get_item_image_with_params).head(head_item_image_with_params),
+        )
+        .route(
+            "/Items/{id}/Images/{image_type}/{index}/{tag}/{format}/{max_width}/{max_height}/{percent_played}/{unplayed_count}/{played_percentage}",
+            get(get_item_image_with_played_percentage).head(head_item_image_with_played_percentage),
+        )
+        // 用户图片由 users.rs 处理，这里不重复注册
+        .route("/Images/Remote", get(get_remote_image))
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ImageQuery {
+    pub(super) max_width: Option<u32>,
+    pub(super) max_height: Option<u32>,
+    pub(super) width: Option<u32>,
+    pub(super) height: Option<u32>,
+    pub(super) quality: Option<u32>,
+    pub(super) tag: Option<String>,
+    pub(super) format: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ImageQuery {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let values = std::collections::HashMap::<String, String>::deserialize(deserializer)?;
+        let mut query = Self::default();
+        for (key, value) in values {
+            let value = value.trim();
+            let integer = || {
+                if value.is_empty() {
+                    Ok(None)
+                } else {
+                    value.parse::<u32>().map(Some).map_err(D::Error::custom)
+                }
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "maxwidth" => query.max_width = integer()?,
+                "maxheight" => query.max_height = integer()?,
+                "width" => query.width = integer()?,
+                "height" => query.height = integer()?,
+                "quality" => query.quality = integer()?,
+                "tag" => query.tag = (!value.is_empty()).then(|| value.to_string()),
+                "format" => query.format = (!value.is_empty()).then(|| value.to_string()),
+                _ => {}
+            }
+        }
+        Ok(query)
+    }
+}
+
+impl ImageQuery {
+    pub(crate) fn needs_render(&self) -> bool {
+        self.max_width.is_some()
+            || self.max_height.is_some()
+            || self.width.is_some()
+            || self.height.is_some()
+            || self.quality.is_some()
+            || image_format_is_supported(self.format.as_deref())
+    }
+
+    pub(crate) fn normalized(mut self) -> Self {
+        self.max_width = bounded_image_dimension(self.max_width);
+        self.max_height = bounded_image_dimension(self.max_height);
+        self.width = bounded_image_dimension(self.width);
+        self.height = bounded_image_dimension(self.height);
+        self.quality = self.quality.filter(|value| *value > 0);
+        if !image_format_is_supported(self.format.as_deref()) {
+            self.format = None;
+        }
+        self
+    }
+
+    pub(super) fn with_path_options(
+        mut self,
+        format: String,
+        max_width: String,
+        max_height: String,
+    ) -> Self {
+        if !format.is_empty() {
+            self.format = Some(format);
+        }
+        if let Some(value) = parse_image_dimension(&max_width) {
+            self.max_width = Some(value);
+        }
+        if let Some(value) = parse_image_dimension(&max_height) {
+            self.max_height = Some(value);
+        }
+        self
+    }
+}
+
+pub(super) fn bounded_image_dimension(value: Option<u32>) -> Option<u32> {
+    value
+        .filter(|value| *value > 0)
+        .map(|value| value.min(MAX_RENDER_DIMENSION))
+}
+
+pub(super) fn image_format_is_supported(value: Option<&str>) -> bool {
+    matches!(
+        value
+            .map(str::trim)
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref(),
+        Some("jpg" | "jpeg" | "png" | "webp")
+    )
+}
+
+pub(super) fn parse_image_dimension(value: &str) -> Option<u32> {
+    value.parse::<u32>().ok().filter(|value| *value > 0)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub(super) struct ImageDeleteQuery {
+    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
+    pub(super) index: Option<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct ImageIndexQuery {
+    pub(super) new_index: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct ImageUrlQuery {
+    pub(super) url: String,
+}
+
+/// The API addresses media through a version Item ID, while artwork belongs to
+/// its canonical entity. Non-media owners keep their own storage identity.
+#[derive(Clone, Copy)]
+pub(super) struct ImageOwner {
+    pub(super) storage_type: &'static str,
+    pub(super) storage_id: Uuid,
+    pub(super) item_id: Option<Uuid>,
+}
+
+impl ImageOwner {
+    pub(super) fn is_item(self) -> bool {
+        self.item_id.is_some()
+    }
+
+    pub(super) fn response_type(self) -> &'static str {
+        if self.is_item() {
+            "Item"
+        } else {
+            self.storage_type
+        }
+    }
+}

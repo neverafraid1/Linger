@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1.7
+
+# Isolated Rust development and evaluation toolchain image.
+# Installs latest stable Rust via rustup on debian:trixie-slim to avoid large
+# monolithic image-layer pulls and keep host NAS untouched.
+FROM debian:trixie-slim
+
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    pkg-config \
+    libclang-dev \
+    clang \
+    mold \
+    nasm \
+    cmake \
+    make \
+    libavcodec-dev \
+    libavformat-dev \
+    libavutil-dev \
+    ffmpeg \
+    postgresql-client \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy \
+    && rustc --version && cargo --version
+
+WORKDIR /workspace

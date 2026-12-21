@@ -1,0 +1,39 @@
+[package]
+name = "linger-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "linger-server"
+path = "src/main.rs"
+
+[dependencies]
+emby-core = { path = "../emby-core" }
+emby-dto = { path = "../emby-dto" }
+emby-db = { path = "../emby-db" }
+emby-media = { path = "../emby-media" }
+emby-scanner = { path = "../emby-scanner" }
+emby-metadata = { path = "../emby-metadata" }
+emby-api = { path = "../emby-api" }
+tokio = { workspace = true }
+axum = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tracing-appender = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+dotenvy = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+argon2 = { workspace = true }
+anyhow = { workspace = true }
+regex = { workspace = true }
+async-trait = { workspace = true }
+futures-util = { workspace = true }
+mimalloc = { workspace = true }
+tempfile = "3"
+butu-markers = "0.1"
+rusty-chromaprint = "0.3"
+urlencoding = "2"

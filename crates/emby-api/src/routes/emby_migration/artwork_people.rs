@@ -1,0 +1,651 @@
+use super::*;
+
+pub(super) async fn import_item_artwork(
+    state: &ApiState,
+    source: &SourceEmby,
+    source_item: &Value,
+    target_id: Uuid,
+    imported_images: &Arc<ImportedImageCache>,
+) -> AppResult<()> {
+    let Some(entity_id) = items::entity_id_for_version(&state.db, target_id).await? else {
+        // Emby can expose stale library records whose media item was removed
+        // before its artwork phase. There is nothing safe to attach artwork
+        // to, so treat it as an expected source-side omission.
+        tracing::debug!(item_id = %target_id, "Skipping artwork for Emby item without an entity");
+        return Ok(());
+    };
+    import_artwork(
+        state,
+        source,
+        source_item,
+        "Item",
+        target_id,
+        "Entity",
+        entity_id,
+        imported_images,
+    )
+    .await
+}
+
+pub(super) async fn import_owner_artwork(
+    state: &ApiState,
+    source: &SourceEmby,
+    source_item: &Value,
+    owner_type: &'static str,
+    owner_id: Uuid,
+    imported_images: &Arc<ImportedImageCache>,
+) -> AppResult<()> {
+    import_artwork(
+        state,
+        source,
+        source_item,
+        owner_type,
+        owner_id,
+        owner_type,
+        owner_id,
+        imported_images,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn import_artwork(
+    state: &ApiState,
+    source: &SourceEmby,
+    source_item: &Value,
+    owner_type: &'static str,
+    owner_id: Uuid,
+    identity_type: &'static str,
+    identity_id: Uuid,
+    imported_images: &Arc<ImportedImageCache>,
+) -> AppResult<()> {
+    let source_id = string_field(source_item, "Id")
+        .ok_or_else(|| AppError::ValidationError("Source item has no Id".into()))?;
+    let mut first_error = None;
+    for (image_type, index) in image_descriptors(source_item) {
+        let key = (
+            identity_type.to_owned(),
+            identity_id,
+            image_type.clone(),
+            index,
+        );
+        let image_lock = imported_images.lock_for(key.clone()).await;
+        let _image_guard = image_lock.lock().await;
+        if imported_images.completed.lock().await.contains(&key) {
+            continue;
+        }
+        let result = async {
+            if let Some(image) = source
+                .image("Items", &source_id, &image_type, index)
+                .await?
+            {
+                images::save_image_bytes(
+                    state,
+                    owner_type,
+                    owner_id,
+                    &image_type,
+                    index,
+                    &image.bytes,
+                    image.content_type.as_deref(),
+                )
+                .await?;
+            }
+            Ok::<(), AppError>(())
+        }
+        .await;
+        if let Err(error) = result {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+            continue;
+        }
+        // Mark a missing image as completed too: the source explicitly
+        // advertised the tag but returned 404, and retrying it for every
+        // physical version would only multiply the same failed request.
+        imported_images.completed.lock().await.insert(key);
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn image_descriptors(item: &Value) -> Vec<(String, i32)> {
+    let mut descriptors = Vec::new();
+    if let Some(tags) = item.get("ImageTags").and_then(Value::as_object) {
+        descriptors.extend(
+            tags.iter()
+                .filter(|(_, tag)| tag.as_str().is_some_and(|value| !value.is_empty()))
+                .map(|(image_type, _)| (image_type.clone(), 0)),
+        );
+    }
+    if let Some(backdrops) = item.get("BackdropImageTags").and_then(Value::as_array) {
+        for (index, tag) in backdrops.iter().enumerate() {
+            if tag.as_str().is_some_and(|value| !value.is_empty())
+                && let Ok(index) = i32::try_from(index)
+            {
+                descriptors.push(("Backdrop".into(), index));
+            }
+        }
+    }
+    if let Some(chapters) = item.get("Chapters").and_then(Value::as_array) {
+        for (index, chapter) in chapters.iter().enumerate() {
+            if chapter
+                .get("ImageTag")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+                && let Ok(index) = i32::try_from(index)
+            {
+                descriptors.push(("Chapter".into(), index));
+            }
+        }
+    }
+    descriptors.sort();
+    descriptors.dedup();
+    descriptors
+}
+
+pub(super) async fn import_library_artwork(
+    state: &ApiState,
+    source: &SourceEmby,
+    source_library: &SourceLibrary,
+    library_id: Uuid,
+) -> AppResult<()> {
+    if let Some(image) = source
+        .image(
+            "Items",
+            source_library
+                .primary_image_item_id
+                .as_deref()
+                .unwrap_or(&source_library.item_id),
+            "Primary",
+            0,
+        )
+        .await?
+    {
+        images::save_image_bytes(
+            state,
+            "Library",
+            library_id,
+            "Primary",
+            0,
+            &image.bytes,
+            image.content_type.as_deref(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn prepare_people(
+    state: &ApiState,
+    source: &SourceEmby,
+    source_items: &[Value],
+    source_server_id: &str,
+    cache: &mut PersonImportCache,
+) -> AppResult<()> {
+    let mut source_people = HashMap::<String, Value>::new();
+    for item in source_items {
+        for person in item
+            .get("People")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = string_field(person, "Id") {
+                source_people.entry(id).or_insert_with(|| person.clone());
+            }
+        }
+    }
+    let missing: Vec<String> = source_people
+        .keys()
+        .filter(|id| !cache.completed.contains(*id))
+        .cloned()
+        .collect();
+    for ids in missing.chunks(PERSON_BATCH_SIZE) {
+        // Do not silently turn a transient source error into permanently
+        // incomplete actor records. The caller can continue importing media,
+        // while a later batch or rerun gets a clean chance to retry people.
+        let details = source.people_by_ids(ids).await?;
+        let details_by_id: HashMap<String, Value> = details
+            .into_iter()
+            .filter_map(|value| string_field(&value, "Id").map(|id| (id, value)))
+            .collect();
+        let mut staged = Vec::new();
+        for source_id in ids {
+            let fallback = source_people.get(source_id);
+            let detail = details_by_id.get(source_id).or(fallback);
+            let Some(detail) = detail else {
+                cache.completed.insert(source_id.clone());
+                continue;
+            };
+            let name = string_field(detail, "Name")
+                .or_else(|| fallback.and_then(|value| string_field(value, "Name")))
+                .unwrap_or_else(|| "Unknown".into());
+            let provider_ids = detail
+                .get("ProviderIds")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let identity = person_identity(&provider_ids, source_server_id, source_id, &name);
+            staged.push((
+                source_id.clone(),
+                name.clone(),
+                provider_ids.clone(),
+                identity.clone(),
+                detail.clone(),
+            ));
+        }
+        let stubs = staged
+            .iter()
+            .map(|(_, name, provider_ids, identity, _)| PersonStub {
+                identity_key: identity.clone(),
+                name: name.clone(),
+                provider_ids: provider_ids.clone(),
+                image_url: None,
+            })
+            .collect::<Vec<_>>();
+        let rows = people::upsert_stubs(&state.db, &stubs).await?;
+        let rows = rows
+            .into_iter()
+            .map(|row| (row.identity_key.clone(), row))
+            .collect::<HashMap<_, _>>();
+        for (source_id, _, _, identity, _) in &staged {
+            cache.identities.insert(source_id.clone(), identity.clone());
+            if let Some(row) = rows.get(identity) {
+                cache.public_ids.insert(source_id.clone(), row.public_id);
+            }
+        }
+        let completed = futures_util::stream::iter(staged.into_iter().map(
+            |(source_id, name, provider_ids, identity, detail)| {
+                let state = state.clone();
+                let source = source.clone();
+                let row = rows.get(&identity).cloned();
+                async move {
+                    let overview = string_field(&detail, "Overview")
+                        .or_else(|| row.as_ref().and_then(|row| row.overview.clone()));
+                    let external_urls = detail
+                        .get("ExternalUrls")
+                        .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+                        .cloned()
+                        .or_else(|| row.as_ref().map(|row| row.external_urls.clone()))
+                        .unwrap_or_else(|| json!([]));
+                    let mut image_path = None;
+                    let mut image_tag = None;
+                    let has_primary_image = detail
+                        .get("ImageTags")
+                        .and_then(|value| value.get("Primary"))
+                        .and_then(Value::as_str)
+                        .or_else(|| detail.get("PrimaryImageTag").and_then(Value::as_str))
+                        .is_some_and(|tag| !tag.is_empty());
+                    let reusable_local_image = if let Some(row) = &row
+                        && let (Some(path), Some(tag)) =
+                            (row.image_path.as_deref(), row.primary_image_tag.as_deref())
+                    {
+                        match crate::media_io::probe_local_file(Path::new(path)).await {
+                            crate::media_io::LocalFileProbe::File(_) => {
+                                Some((path.to_owned(), tag.to_owned()))
+                            }
+                            crate::media_io::LocalFileProbe::Missing => {
+                                if let Err(error) = people::clear_missing_local_image(
+                                    &state.db,
+                                    &identity,
+                                    path,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(person = %name, %error, "Cannot clear missing person image reference");
+                                }
+                                None
+                            }
+                            crate::media_io::LocalFileProbe::Unavailable(error) => {
+                                tracing::warn!(
+                                    person = %name,
+                                    path,
+                                    kind = ?error.kind(),
+                                    %error,
+                                    "Person local image path temporarily unavailable during Emby import; preserving database reference"
+                                );
+                                return Err(AppError::IoError(error));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((path, tag)) = reusable_local_image {
+                        // People are canonical across libraries. Reuse artwork
+                        // imported by an earlier title instead of downloading
+                        // the same actor image for every migration run.
+                        image_path = Some(path);
+                        image_tag = Some(tag);
+                    } else if has_primary_image && let Some(row) = &row {
+                        match source.image("Items", &source_id, "Primary", 0).await {
+                            Ok(Some(image)) => {
+                                match save_person_image(&state, row.id, &image).await {
+                                    Ok(saved) => {
+                                        image_path = Some(saved.0);
+                                        image_tag = Some(saved.1);
+                                    }
+                                    Err(error) => tracing::warn!(
+                                        person = %name,
+                                        %error,
+                                        "Cannot store imported person image"
+                                    ),
+                                }
+                            }
+                            Ok(None) => {}
+                            // Older Emby databases can advertise a person
+                            // image in one query while the image route itself
+                            // crashes with HTTP 500 for the stale record. The
+                            // biography and credits are still valid, so keep
+                            // importing the person and let a later run retry
+                            // the optional artwork without flooding WARN logs.
+                            Err(error) => tracing::debug!(
+                                person = %name,
+                                source_person_id = %source_id,
+                                %error,
+                                "Source Emby person image is unavailable"
+                            ),
+                        }
+                    }
+                    let premiere_date = date_field(&detail, "PremiereDate")
+                        .or_else(|| row.as_ref().and_then(|row| row.premiere_date));
+                    let production_locations = detail
+                        .get("ProductionLocations")
+                        .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+                        .cloned()
+                        .or_else(|| row.as_ref().map(|row| row.production_locations.clone()))
+                        .unwrap_or_else(|| json!([]));
+                    people::complete_metadata_refresh(
+                        &state.db,
+                        &identity,
+                        &name,
+                        overview.as_deref(),
+                        &provider_ids,
+                        &external_urls,
+                        premiere_date,
+                        &production_locations,
+                        None,
+                        image_path.as_deref(),
+                        image_tag.as_deref(),
+                    )
+                    .await?;
+                    if let (Some(row), Some(new_path)) = (&row, image_path.as_deref())
+                        && row
+                            .image_path
+                            .as_deref()
+                            .is_some_and(|old_path| old_path != new_path)
+                        && let Some(old_path) = row.image_path.clone()
+                    {
+                        images::remove_unreferenced_image_paths(&state, &[old_path]).await;
+                    }
+                    Ok::<String, AppError>(source_id)
+                }
+            },
+        ))
+        .buffer_unordered(IMPORT_IMAGE_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        let mut first_error = None;
+        for result in completed {
+            match result {
+                Ok(source_id) => {
+                    cache.completed.insert(source_id);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Emby import person sync failed");
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn normalized_people(
+    item: &Value,
+    source_server_id: &str,
+    cache: &PersonImportCache,
+) -> Value {
+    let people = item
+        .get("People")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, person)| {
+            let name = string_field(person, "Name")?;
+            let source_id = string_field(person, "Id");
+            // A failed details request may hide the provider ID that makes an
+            // actor globally canonical. Do not persist a synthetic duplicate
+            // in that case; omit the credit for this run and let a retry add
+            // it once the source can resolve the person.
+            let identity = match source_id.as_deref() {
+                Some(id) => cache.identities.get(id).cloned()?,
+                None => person_identity(&json!({}), source_server_id, "", &name),
+            };
+            let mut credit = json!({
+                "Id": identity,
+                "Name": name,
+                "Role": string_field(person, "Role").unwrap_or_default(),
+                "Type": string_field(person, "Type").unwrap_or_default(),
+                "SortOrder": i32_field(person, "SortOrder").unwrap_or(index as i32),
+            });
+            if let Some(public_id) = source_id.as_deref().and_then(|id| cache.public_ids.get(id)) {
+                credit["PublicId"] = json!(public_id.to_string());
+            }
+            Some(credit)
+        })
+        .collect();
+    Value::Array(people)
+}
+
+pub(super) fn person_identity(
+    provider_ids: &Value,
+    source_server_id: &str,
+    source_id: &str,
+    name: &str,
+) -> String {
+    provider_id(provider_ids, "Tmdb")
+        .map(|id| format!("tmdb-person-{id}"))
+        .or_else(|| {
+            provider_id(provider_ids, "TvdbPerson")
+                .or_else(|| provider_id(provider_ids, "Tvdb"))
+                .map(|id| format!("tvdb-person-{id}"))
+        })
+        .unwrap_or_else(|| {
+            let source_key = if source_id.is_empty() {
+                name
+            } else {
+                source_id
+            };
+            format!(
+                "emby-person-{}",
+                stable_identity(&format!("{source_server_id}:{source_key}"))
+            )
+        })
+}
+
+pub(super) fn provider_id<'a>(provider_ids: &'a Value, provider: &str) -> Option<&'a str> {
+    provider_ids.as_object()?.iter().find_map(|(key, value)| {
+        key.eq_ignore_ascii_case(provider)
+            .then(|| value.as_str())
+            .flatten()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+}
+
+pub(super) async fn save_person_image(
+    state: &ApiState,
+    _person_id: Uuid,
+    image: &DownloadedImage,
+) -> AppResult<(String, String)> {
+    let stored = emby_metadata::images::store_image_blob(
+        &state.config.cache_dir,
+        &image.bytes,
+        image.content_type.as_deref(),
+        None,
+    )
+    .await?;
+    Ok((stored.path.to_string_lossy().into_owned(), stored.tag))
+}
+
+pub(super) enum UserImportOutcome {
+    Imported,
+    Skipped,
+}
+
+pub(super) async fn import_user(
+    state: &ApiState,
+    source: &SourceEmby,
+    source_user: &SourceUser,
+    source_server_id: &str,
+    source_library_targets: &HashMap<String, Uuid>,
+) -> AppResult<UserImportOutcome> {
+    if emby_db::repo::users::name_exists(&state.db, &source_user.name).await? {
+        return Ok(UserImportOutcome::Skipped);
+    }
+    let mut policy = users::effective_user_policy(&source_user.policy);
+    rewrite_user_library_policy(&mut policy, source_library_targets);
+    if let Some(policy) = policy.as_object_mut() {
+        // Authentication providers are server-local implementations. Copying
+        // Emby's provider identifier would make the imported account advertise
+        // a provider Linger cannot execute.
+        policy.remove("AuthenticationProviderId");
+        policy.insert("IsDisabled".into(), json!(true));
+    }
+    let mut configuration = users::effective_user_configuration(&source_user.configuration);
+    rewrite_user_library_configuration(&mut configuration, source_library_targets);
+    if let Some(configuration) = configuration.as_object_mut() {
+        configuration.insert(
+            "LingerEmbyImport".into(),
+            json!({ "ServerId": source_server_id, "UserId": source_user.id }),
+        );
+    }
+    let random_password = Uuid::new_v4().to_string();
+    let password_hash =
+        tokio::task::spawn_blocking(move || users::password_hash_for(&random_password))
+            .await
+            .map_err(|error| {
+                AppError::InternalError(format!("Imported user password task failed: {error}"))
+            })??;
+    let user_id = emby_db::repo::users::insert(
+        &state.db,
+        &source_user.name,
+        &password_hash,
+        &policy,
+        &configuration,
+    )
+    .await?;
+    if source_user.primary_image_tag.is_some()
+        && let Err(error) = import_user_image(state, source, source_user, user_id).await
+    {
+        // The account itself is valid and intentionally disabled. Do not turn
+        // a transient avatar failure into a partially-created import that a
+        // retry can only see as a name conflict.
+        tracing::warn!(user = %source_user.name, %error, "Cannot import Emby user image");
+    }
+    Ok(UserImportOutcome::Imported)
+}
+
+pub(super) async fn import_user_image(
+    state: &ApiState,
+    source: &SourceEmby,
+    source_user: &SourceUser,
+    user_id: Uuid,
+) -> AppResult<()> {
+    let Some(image) = source.image("Users", &source_user.id, "Primary", 0).await? else {
+        return Ok(());
+    };
+    images::save_image_bytes(
+        state,
+        "User",
+        user_id,
+        "Primary",
+        0,
+        &image.bytes,
+        image.content_type.as_deref(),
+    )
+    .await
+}
+
+pub(super) fn rewrite_user_library_policy(policy: &mut Value, mappings: &HashMap<String, Uuid>) {
+    let Some(policy) = policy.as_object_mut() else {
+        return;
+    };
+    for key in ["EnabledFolders", "EnableContentDeletionFromFolders"] {
+        let mapped = policy
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|source_id| mappings.get(source_id))
+            .map(|library_id| Value::String(library_id.simple().to_string()))
+            .collect::<Vec<_>>();
+        policy.insert(key.into(), Value::Array(mapped));
+    }
+}
+
+pub(super) fn rewrite_user_library_configuration(
+    configuration: &mut Value,
+    mappings: &HashMap<String, Uuid>,
+) {
+    let Some(configuration) = configuration.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "OrderedViews",
+        "LingerLibraryDisplayOrder",
+        "LatestItemsExcludes",
+        "MyMediaExcludes",
+    ] {
+        let mapped = configuration
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|source_id| mappings.get(source_id))
+            .map(|library_id| Value::String(library_id.simple().to_string()))
+            .collect::<Vec<_>>();
+        configuration.insert(key.into(), Value::Array(mapped));
+    }
+}
+
+pub(super) fn i64_field(value: &Value, key: &str) -> Option<i64> {
+    value
+        .get(key)
+        .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
+}
+
+pub(super) fn i32_field(value: &Value, key: &str) -> Option<i32> {
+    i64_field(value, key).and_then(|value| i32::try_from(value).ok())
+}
+
+pub(super) fn f32_field(value: &Value, key: &str) -> Option<f32> {
+    value.get(key).and_then(|value| {
+        value
+            .as_f64()
+            .map(|value| value as f32)
+            .or_else(|| value.as_str()?.parse().ok())
+    })
+}
+
+pub(super) fn date_field(value: &Value, key: &str) -> Option<DateTime<Utc>> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.with_timezone(&Utc))
+}
+
+pub(super) fn stable_identity(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    hex::encode(&digest[..12])
+}

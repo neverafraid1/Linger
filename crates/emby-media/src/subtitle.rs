@@ -1,0 +1,554 @@
+//! Subtitle format conversion utilities.
+//!
+//! Supports conversion between SRT, ASS/SSA, and WebVTT formats.
+//! All conversions preserve timestamps and text content.
+
+use emby_core::error::{AppError, AppResult};
+
+/// Supported subtitle formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleFormat {
+    Srt,
+    Ass,
+    Vtt,
+}
+
+impl SubtitleFormat {
+    /// Detect format from file extension.
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.to_lowercase().as_str() {
+            "srt" => Some(Self::Srt),
+            "ass" | "ssa" => Some(Self::Ass),
+            "vtt" => Some(Self::Vtt),
+            _ => None,
+        }
+    }
+
+    pub fn mime_type(&self) -> &'static str {
+        match self {
+            Self::Srt => "text/plain",
+            Self::Ass => "text/plain",
+            Self::Vtt => "text/vtt",
+        }
+    }
+}
+
+/// A single subtitle cue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleCue {
+    /// Cue index (1-based for SRT)
+    pub index: usize,
+    /// Start time in milliseconds
+    pub start_ms: u64,
+    /// End time in milliseconds
+    pub end_ms: u64,
+    /// Text content (may contain HTML-like tags)
+    pub text: String,
+}
+
+/// Convert subtitle content from one format to another.
+pub fn convert(content: &str, from: SubtitleFormat, to: SubtitleFormat) -> AppResult<String> {
+    if from == to {
+        return Ok(content.to_string());
+    }
+
+    // Parse to intermediate representation
+    let cues = match from {
+        SubtitleFormat::Srt => parse_srt(content)?,
+        SubtitleFormat::Ass => parse_ass(content)?,
+        SubtitleFormat::Vtt => parse_vtt(content)?,
+    };
+
+    // Render to target format
+    let output = match to {
+        SubtitleFormat::Srt => render_srt(&cues),
+        SubtitleFormat::Ass => render_ass(&cues),
+        SubtitleFormat::Vtt => render_vtt(&cues),
+    };
+
+    Ok(output)
+}
+
+// ============================================================
+// SRT
+// ============================================================
+
+fn parse_srt(content: &str) -> AppResult<Vec<SubtitleCue>> {
+    let mut cues = Vec::new();
+    let mut lines = content.lines().peekable();
+
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        // Index line
+        let index: usize = match line.parse() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+
+        // Timestamp line
+        let ts_line = match lines.next() {
+            Some(l) => l.trim().to_string(),
+            None => break,
+        };
+
+        let (start_ms, end_ms) = parse_srt_timestamp(&ts_line).map_err(|e| {
+            AppError::ValidationError(format!("Invalid SRT timestamp '{ts_line}': {e}"))
+        })?;
+
+        // Text lines (until blank line)
+        let mut text_lines = Vec::new();
+        while let Some(text_line) = lines.peek() {
+            if text_line.trim().is_empty() {
+                lines.next();
+                break;
+            }
+            text_lines.push(lines.next().unwrap().to_string());
+        }
+
+        cues.push(SubtitleCue {
+            index,
+            start_ms,
+            end_ms,
+            text: text_lines.join("\n"),
+        });
+    }
+
+    Ok(cues)
+}
+
+fn parse_srt_timestamp(s: &str) -> Result<(u64, u64), String> {
+    let parts: Vec<&str> = s.split(" --> ").collect();
+    if parts.len() != 2 {
+        return Err(format!("Expected 'start --> end', got: {s}"));
+    }
+    Ok((
+        srt_ts_to_ms(parts[0].trim())?,
+        srt_ts_to_ms(parts[1].trim())?,
+    ))
+}
+
+fn srt_ts_to_ms(s: &str) -> Result<u64, String> {
+    // Format: HH:MM:SS,mmm
+    let s = s.replace(',', ".");
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!("Invalid timestamp: {s}"));
+    }
+    let h: u64 = parts[0]
+        .parse()
+        .map_err(|_| format!("Bad hours: {}", parts[0]))?;
+    let m: u64 = parts[1]
+        .parse()
+        .map_err(|_| format!("Bad minutes: {}", parts[1]))?;
+    let (seconds, fraction) = parts[2]
+        .split_once('.')
+        .map_or((parts[2], None), |(seconds, fraction)| {
+            (seconds, Some(fraction))
+        });
+    let sec: u64 = seconds
+        .parse()
+        .map_err(|_| format!("Bad seconds: {seconds}"))?;
+    let ms = fraction
+        .map(fraction_to_milliseconds)
+        .transpose()?
+        .unwrap_or(0);
+    checked_timestamp_ms(h, m, sec, ms, &s)
+}
+
+fn ms_to_srt_ts(ms: u64) -> String {
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1_000;
+    let millis = ms % 1_000;
+    format!("{h:02}:{m:02}:{s:02},{millis:03}")
+}
+
+fn render_srt(cues: &[SubtitleCue]) -> String {
+    cues.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            format!(
+                "{}\n{} --> {}\n{}\n",
+                i + 1,
+                ms_to_srt_ts(c.start_ms),
+                ms_to_srt_ts(c.end_ms),
+                c.text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ============================================================
+// WebVTT
+// ============================================================
+
+fn parse_vtt(content: &str) -> AppResult<Vec<SubtitleCue>> {
+    let normalized = content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(content)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut lines = normalized.lines().peekable();
+
+    if lines
+        .peek()
+        .is_some_and(|line| line.trim_start().starts_with("WEBVTT"))
+    {
+        lines.next();
+        // WebVTT header metadata ends at the first blank line.
+        while lines.peek().is_some_and(|line| !line.trim().is_empty()) {
+            lines.next();
+        }
+    }
+
+    let mut cues = Vec::new();
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if is_vtt_metadata_block(line) {
+            while lines.peek().is_some_and(|line| !line.trim().is_empty()) {
+                lines.next();
+            }
+            continue;
+        }
+
+        // A cue identifier is optional. If this line is not timing information,
+        // the following line must be the timing line.
+        let timing_line = if line.contains("-->") {
+            line
+        } else {
+            match lines.next() {
+                Some(candidate) if candidate.contains("-->") => candidate.trim(),
+                _ => continue,
+            }
+        };
+        let (start_ms, end_ms) = parse_vtt_timestamp(timing_line).map_err(|e| {
+            AppError::ValidationError(format!("Invalid WebVTT timestamp '{timing_line}': {e}"))
+        })?;
+
+        let mut text_lines = Vec::new();
+        while let Some(text_line) = lines.peek() {
+            if text_line.trim().is_empty() {
+                lines.next();
+                break;
+            }
+            text_lines.push(lines.next().expect("peeked line must exist").to_string());
+        }
+
+        cues.push(SubtitleCue {
+            index: cues.len() + 1,
+            start_ms,
+            end_ms,
+            text: text_lines.join("\n"),
+        });
+    }
+
+    Ok(cues)
+}
+
+fn is_vtt_metadata_block(line: &str) -> bool {
+    ["NOTE", "STYLE", "REGION"].iter().any(|prefix| {
+        line == *prefix
+            || line
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with([' ', '\t']))
+    })
+}
+
+fn parse_vtt_timestamp(line: &str) -> Result<(u64, u64), String> {
+    let (start, end_and_settings) = line
+        .split_once("-->")
+        .ok_or_else(|| format!("Expected 'start --> end', got: {line}"))?;
+    let end = end_and_settings
+        .split_ascii_whitespace()
+        .next()
+        .ok_or_else(|| "Missing cue end timestamp".to_string())?;
+    Ok((vtt_ts_to_ms(start.trim())?, vtt_ts_to_ms(end)?))
+}
+
+fn vtt_ts_to_ms(timestamp: &str) -> Result<u64, String> {
+    let parts: Vec<&str> = timestamp.split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [minutes, seconds] => (0, parse_time_component(minutes, "minutes")?, *seconds),
+        [hours, minutes, seconds] => (
+            parse_time_component(hours, "hours")?,
+            parse_time_component(minutes, "minutes")?,
+            *seconds,
+        ),
+        _ => return Err(format!("Invalid timestamp: {timestamp}")),
+    };
+
+    let (seconds, fraction) = seconds
+        .split_once('.')
+        .ok_or_else(|| format!("Missing milliseconds: {timestamp}"))?;
+    let seconds = parse_time_component(seconds, "seconds")?;
+    if minutes > 59 || seconds > 59 {
+        return Err(format!("Timestamp component out of range: {timestamp}"));
+    }
+    let milliseconds = fraction_to_milliseconds(fraction)?;
+
+    checked_timestamp_ms(hours, minutes, seconds, milliseconds, timestamp)
+}
+
+fn checked_timestamp_ms(
+    hours: u64,
+    minutes: u64,
+    seconds: u64,
+    milliseconds: u64,
+    original: &str,
+) -> Result<u64, String> {
+    if minutes > 59 || seconds > 59 || milliseconds > 999 {
+        return Err(format!("Timestamp component out of range: {original}"));
+    }
+    hours
+        .checked_mul(3_600_000)
+        .and_then(|value| value.checked_add(minutes * 60_000))
+        .and_then(|value| value.checked_add(seconds * 1_000))
+        .and_then(|value| value.checked_add(milliseconds))
+        .ok_or_else(|| format!("Timestamp is too large: {original}"))
+}
+
+fn parse_time_component(value: &str, name: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .map_err(|_| format!("Invalid {name}: {value}"))
+}
+
+fn fraction_to_milliseconds(fraction: &str) -> Result<u64, String> {
+    if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("Invalid milliseconds: {fraction}"));
+    }
+    let digits = &fraction[..fraction.len().min(3)];
+    let value: u64 = digits
+        .parse()
+        .map_err(|_| format!("Invalid milliseconds: {fraction}"))?;
+    Ok(match digits.len() {
+        1 => value * 100,
+        2 => value * 10,
+        _ => value,
+    })
+}
+
+fn ms_to_vtt_ts(ms: u64) -> String {
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1_000;
+    let millis = ms % 1_000;
+    format!("{h:02}:{m:02}:{s:02}.{millis:03}")
+}
+
+fn render_vtt(cues: &[SubtitleCue]) -> String {
+    let mut out = "WEBVTT\n\n".to_string();
+    for (i, c) in cues.iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            i + 1,
+            ms_to_vtt_ts(c.start_ms),
+            ms_to_vtt_ts(c.end_ms),
+            c.text
+        ));
+    }
+    out
+}
+
+// ============================================================
+// ASS/SSA (simplified — strips formatting, preserves text + timing)
+// ============================================================
+
+fn parse_ass(content: &str) -> AppResult<Vec<SubtitleCue>> {
+    let mut cues = Vec::new();
+    let mut in_events = false;
+    let mut format_indices: Vec<String> = Vec::new();
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.eq_ignore_ascii_case("[Events]") {
+            in_events = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            in_events = false;
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(format) = line.strip_prefix("Format:") {
+            format_indices = format.split(',').map(|s| s.trim().to_lowercase()).collect();
+            continue;
+        }
+        if let Some(dialogue) = line.strip_prefix("Dialogue:") {
+            let fields: Vec<&str> = dialogue.splitn(format_indices.len(), ',').collect();
+            let get = |name: &str| -> Option<&str> {
+                format_indices
+                    .iter()
+                    .position(|f| f == name)
+                    .and_then(|i| fields.get(i).copied())
+            };
+
+            let start = match get("start").and_then(|s| ass_ts_to_ms(s).ok()) {
+                Some(v) => v,
+                None => continue,
+            };
+            let end = match get("end").and_then(|s| ass_ts_to_ms(s).ok()) {
+                Some(v) => v,
+                None => continue,
+            };
+            let text = get("text").unwrap_or("").to_string();
+            // Strip ASS override tags like {\an8}
+            let text = strip_ass_tags(&text);
+
+            cues.push(SubtitleCue {
+                index: cues.len() + 1,
+                start_ms: start,
+                end_ms: end,
+                text,
+            });
+        }
+    }
+
+    Ok(cues)
+}
+
+fn ass_ts_to_ms(s: &str) -> Result<u64, String> {
+    // Format: H:MM:SS.cc (centiseconds)
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!("Invalid ASS timestamp: {s}"));
+    }
+    let h: u64 = parts[0].parse().map_err(|_| "bad h".to_string())?;
+    let m: u64 = parts[1].parse().map_err(|_| "bad m".to_string())?;
+    let (seconds, fraction) = parts[2]
+        .split_once('.')
+        .map_or((parts[2], None), |(seconds, fraction)| {
+            (seconds, Some(fraction))
+        });
+    let sec: u64 = seconds.parse().map_err(|_| "bad s".to_string())?;
+    let milliseconds = fraction
+        .map(fraction_to_milliseconds)
+        .transpose()?
+        .unwrap_or(0);
+    checked_timestamp_ms(h, m, sec, milliseconds, s)
+}
+
+fn strip_ass_tags(s: &str) -> String {
+    // Remove {…} override blocks and \N line breaks
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '{' => in_tag = true,
+            '}' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("\\N", "\n").replace("\\n", "\n")
+}
+
+fn render_ass(cues: &[SubtitleCue]) -> String {
+    let mut out = String::from(
+        "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
+    for c in cues {
+        out.push_str(&format!(
+            "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+            ms_to_ass_ts(c.start_ms),
+            ms_to_ass_ts(c.end_ms),
+            c.text.replace('\n', "\\N")
+        ));
+    }
+    out
+}
+
+fn ms_to_ass_ts(ms: u64) -> String {
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1_000;
+    let cs = (ms % 1_000) / 10;
+    format!("{h}:{m:02}:{s:02}.{cs:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_SRT: &str = "1\n00:00:01,000 --> 00:00:03,500\nHello, world!\n\n2\n00:00:05,000 --> 00:00:07,000\nSecond line\n";
+
+    #[test]
+    fn srt_roundtrip() {
+        let cues = parse_srt(SAMPLE_SRT).unwrap();
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].start_ms, 1000);
+        assert_eq!(cues[0].end_ms, 3500);
+        assert_eq!(cues[0].text, "Hello, world!");
+        let rendered = render_srt(&cues);
+        let cues2 = parse_srt(&rendered).unwrap();
+        assert_eq!(cues, cues2);
+    }
+
+    #[test]
+    fn srt_to_vtt() {
+        let vtt = convert(SAMPLE_SRT, SubtitleFormat::Srt, SubtitleFormat::Vtt).unwrap();
+        assert!(vtt.starts_with("WEBVTT"));
+        assert!(vtt.contains("00:00:01.000 --> 00:00:03.500"));
+        assert!(vtt.contains("Hello, world!"));
+    }
+
+    #[test]
+    fn vtt_to_srt() {
+        let vtt = "WEBVTT\n\n1\n00:00:01.000 --> 00:00:03.500\nHello\n\n";
+        let srt = convert(vtt, SubtitleFormat::Vtt, SubtitleFormat::Srt).unwrap();
+        assert!(srt.contains("00:00:01,000 --> 00:00:03,500"));
+        assert!(srt.contains("Hello"));
+    }
+
+    #[test]
+    fn vtt_to_srt_preserves_text_punctuation() {
+        let vtt = "WEBVTT\n\n00:01.000 --> 00:03.500 align:start\nDr. Mario wins. Really.\n\n";
+        let srt = convert(vtt, SubtitleFormat::Vtt, SubtitleFormat::Srt).unwrap();
+        assert!(srt.contains("00:00:01,000 --> 00:00:03,500"));
+        assert!(srt.contains("Dr. Mario wins. Really."));
+    }
+
+    #[test]
+    fn vtt_parser_accepts_optional_identifier_and_skips_note_blocks() {
+        let vtt = "WEBVTT - test\nKind: captions\n\nNOTE generated metadata\nignore.me\n\ncue-a\n00:00:02.250 --> 00:00:04.000\nVisible text.\n\n";
+        let cues = parse_vtt(vtt).unwrap();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start_ms, 2_250);
+        assert_eq!(cues[0].end_ms, 4_000);
+        assert_eq!(cues[0].text, "Visible text.");
+    }
+
+    #[test]
+    fn timestamp_precision_preserved() {
+        let cues = parse_srt(SAMPLE_SRT).unwrap();
+        assert_eq!(cues[0].start_ms, 1000);
+        assert_eq!(cues[0].end_ms, 3500);
+        assert_eq!(cues[1].start_ms, 5000);
+        assert_eq!(cues[1].end_ms, 7000);
+    }
+
+    #[test]
+    fn same_format_returns_unchanged() {
+        let result = convert(SAMPLE_SRT, SubtitleFormat::Srt, SubtitleFormat::Srt).unwrap();
+        assert_eq!(result, SAMPLE_SRT);
+    }
+
+    #[test]
+    fn subtitle_timestamps_reject_invalid_components_and_overflow() {
+        assert!(srt_ts_to_ms("00:60:00,000").is_err());
+        assert!(srt_ts_to_ms("00:00:00,abc").is_err());
+        assert!(srt_ts_to_ms("18446744073709:00:00,000").is_err());
+        assert!(ass_ts_to_ms("0:00:00.invalid").is_err());
+    }
+}

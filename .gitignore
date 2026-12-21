@@ -1,0 +1,27 @@
+/target
+.env
+*.env.local
+.emby-compare.env.local
+.compare-run/
+/data
+/transcodes
+/cache
+*.log
+screenlog.*
+.DS_Store
+**/.DS_Store
+__pycache__/
+**/__pycache__/
+# Web UI 静态文件（构建产物，不入库）
+/web/
+# admin-ui 的 node_modules
+/admin-ui/node_modules/
+/admin-ui/dist/
+/admin-ui/*.tsbuildinfo
+# 本地辅助与测试数据
+/.kiro/
+/test-media/
+# 根目录本地测试媒体
+/*.mkv
+/*.mp4
+/*.strm

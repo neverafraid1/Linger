@@ -1,0 +1,330 @@
+//! Image download and local cache management.
+
+use std::path::{Path, PathBuf};
+
+use emby_core::error::{AppError, AppResult};
+use reqwest::Client;
+use sha2::{Digest, Sha256};
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct StoredImageBlob {
+    pub path: PathBuf,
+    pub tag: String,
+    pub size: i64,
+    pub format: String,
+    pub already_existed: bool,
+}
+
+/// Stable content identity shared by scraper, upload, and Emby import paths.
+pub fn image_content_tag(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Store original image bytes once for the whole installation. Database rows
+/// remain the source of ownership; the blob path is deliberately independent
+/// of an item/person ID so identical artwork can be shared safely.
+pub async fn store_image_blob(
+    cache_dir: &Path,
+    bytes: &[u8],
+    content_type: Option<&str>,
+    format_hint: Option<&str>,
+) -> AppResult<StoredImageBlob> {
+    let tag = image_content_tag(bytes);
+    let format = normalized_image_format(content_type, format_hint, bytes).to_string();
+    let directory = cache_dir.join("images").join("blobs").join(&tag[..2]);
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|error| {
+            AppError::IoError(std::io::Error::new(
+                error.kind(),
+                format!("Cannot create image blob directory: {error}"),
+            ))
+        })?;
+    let path = directory.join(format!("{tag}.{format}"));
+    let already_existed = tokio::fs::metadata(&path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file());
+    if !already_existed {
+        let temporary = directory.join(format!(".{tag}.{}.tmp", Uuid::new_v4()));
+        tokio::fs::write(&temporary, bytes).await.map_err(|error| {
+            AppError::IoError(std::io::Error::new(
+                error.kind(),
+                format!("Cannot write image blob: {error}"),
+            ))
+        })?;
+        if let Err(error) = tokio::fs::rename(&temporary, &path).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            // A concurrent writer can publish the same content first.
+            if !tokio::fs::metadata(&path)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                return Err(AppError::IoError(std::io::Error::new(
+                    error.kind(),
+                    format!("Cannot publish image blob: {error}"),
+                )));
+            }
+        }
+    }
+    Ok(StoredImageBlob {
+        path,
+        tag,
+        size: i64::try_from(bytes.len())
+            .map_err(|_| AppError::ValidationError("Image is too large".into()))?,
+        format,
+        already_existed,
+    })
+}
+
+/// Remove managed cache files after all database owners release their paths.
+/// Looking up live references at deletion time avoids a mutable refcount that
+/// could drift after crashes, restores, or manual database maintenance.
+pub async fn remove_unreferenced_image_paths(
+    pool: &sqlx::PgPool,
+    cache_dir: &Path,
+    paths: &[String],
+) -> Result<u64, sqlx::Error> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let unreferenced: Vec<String> = sqlx::query_scalar(
+        r#"SELECT DISTINCT candidate.path
+           FROM UNNEST($1::text[]) AS candidate(path)
+           WHERE NULLIF(candidate.path, '') IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM images image WHERE image.path = candidate.path)
+             AND NOT EXISTS (
+                 SELECT 1 FROM people person
+                  WHERE person.image_path = candidate.path
+                    AND person.image_path IS NOT NULL
+                    AND person.image_path <> ''
+             )"#,
+    )
+    .bind(paths)
+    .fetch_all(pool)
+    .await?;
+    let cache_root = match tokio::fs::canonicalize(cache_dir).await {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            warn!(
+                cache_dir = %cache_dir.display(),
+                %error,
+                "Cannot resolve artwork cache directory for cleanup"
+            );
+            return Ok(0);
+        }
+    };
+    let shared_blob_roots = [
+        cache_root.join("images").join("blobs"),
+        cache_root.join("emby-import-images"),
+    ];
+    let mut removed = 0;
+    for path in unreferenced {
+        let path = match tokio::fs::canonicalize(&path).await {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                warn!(path, %error, "Cannot resolve unreferenced artwork path");
+                continue;
+            }
+        };
+        if !path.starts_with(&cache_root) {
+            warn!(path = %path.display(), "Refusing to delete artwork outside cache directory");
+            continue;
+        }
+        // Shared content-addressed paths are reclaimed by the daily worker
+        // after a grace period. Immediate unlinking could race a concurrent
+        // owner that has observed the blob but has not committed its row yet.
+        if shared_blob_roots.iter().any(|root| path.starts_with(root)) {
+            continue;
+        }
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!(path = %path.display(), %error, "Failed to delete unreferenced artwork")
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Download a remote image and place its content-addressed blob in the cache.
+pub async fn download_image(
+    client: &Client,
+    url: &str,
+    cache_dir: &Path,
+) -> AppResult<StoredImageBlob> {
+    debug!("Downloading image: {url}");
+    let mut resp =
+        client.get(url).send().await.map_err(|e| {
+            AppError::InternalError(format!("Image download failed for '{url}': {e}"))
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(AppError::InternalError(format!(
+            "Image download returned HTTP {} for '{url}'",
+            resp.status()
+        )));
+    }
+
+    if resp
+        .content_length()
+        .is_some_and(|size| size > MAX_IMAGE_BYTES as u64)
+    {
+        return Err(AppError::ValidationError(format!(
+            "Remote image exceeds the {} MiB limit",
+            MAX_IMAGE_BYTES / 1024 / 1024
+        )));
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::InternalError(format!("Image read failed: {e}")))?
+    {
+        if bytes
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|size| size > MAX_IMAGE_BYTES)
+        {
+            return Err(AppError::ValidationError(format!(
+                "Remote image exceeds the {} MiB limit",
+                MAX_IMAGE_BYTES / 1024 / 1024
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let format_hint = image_extension(url);
+    let stored = store_image_blob(
+        cache_dir,
+        &bytes,
+        content_type.as_deref(),
+        Some(format_hint),
+    )
+    .await?;
+    debug!(path = %stored.path.display(), reused = stored.already_existed, "Stored image blob");
+    Ok(stored)
+}
+
+fn image_extension(url: &str) -> &'static str {
+    let extension = reqwest::Url::parse(url).ok().and_then(|url| {
+        Path::new(url.path())
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+    });
+    match extension.as_deref() {
+        Some("jpeg") => "jpeg",
+        Some("png") => "png",
+        Some("webp") => "webp",
+        Some("gif") => "gif",
+        Some("bmp") => "bmp",
+        Some("tif") => "tif",
+        Some("tiff") => "tiff",
+        _ => "jpg",
+    }
+}
+
+fn normalized_image_format(
+    content_type: Option<&str>,
+    format_hint: Option<&str>,
+    bytes: &[u8],
+) -> &'static str {
+    // Prefer file signatures so inconsistent upstream Content-Type headers do
+    // not create two physical paths for identical bytes.
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "png";
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "jpg";
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return "webp";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "gif";
+    }
+    if bytes.starts_with(b"BM") {
+        return "bmp";
+    }
+    let content_type = content_type.unwrap_or_default().to_ascii_lowercase();
+    if content_type.contains("png") {
+        return "png";
+    }
+    if content_type.contains("webp") {
+        return "webp";
+    }
+    if content_type.contains("gif") {
+        return "gif";
+    }
+    if content_type.contains("bmp") {
+        return "bmp";
+    }
+    if content_type.contains("tiff") {
+        return "tiff";
+    }
+    if content_type.contains("jpeg") || content_type.contains("jpg") {
+        return "jpg";
+    }
+    match format_hint
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "png",
+        "webp" => "webp",
+        "gif" => "gif",
+        "bmp" => "bmp",
+        "tif" | "tiff" => "tiff",
+        _ => "jpg",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{image_content_tag, image_extension, store_image_blob};
+
+    #[test]
+    fn image_extension_uses_only_a_safe_url_path_extension() {
+        assert_eq!(
+            image_extension("https://example.test/poster.PNG?token=a.b"),
+            "png"
+        );
+        assert_eq!(image_extension("https://example.test/image"), "jpg");
+        assert_eq!(
+            image_extension("https://example.test/image.exe?name=poster.jpg"),
+            "jpg"
+        );
+    }
+
+    #[tokio::test]
+    async fn identical_content_reuses_one_blob_and_signature_controls_extension() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("linger-image-blob-{}", uuid::Uuid::new_v4()));
+        let png = b"\x89PNG\r\n\x1a\nnot-a-decoded-image";
+        let first = store_image_blob(&cache_dir, png, Some("image/jpeg"), Some("jpg"))
+            .await
+            .unwrap();
+        let second = store_image_blob(&cache_dir, png, Some("image/png"), Some("png"))
+            .await
+            .unwrap();
+
+        assert_eq!(first.tag, image_content_tag(png));
+        assert_eq!(first.path, second.path);
+        assert!(!first.already_existed);
+        assert!(second.already_existed);
+        assert_eq!(first.format, "png");
+        tokio::fs::remove_dir_all(cache_dir).await.unwrap();
+    }
+}

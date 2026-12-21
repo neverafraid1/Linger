@@ -1,0 +1,34 @@
+[package]
+name = "emby-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+emby-core = { path = "../emby-core" }
+emby-dto = { path = "../emby-dto" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+axum = { workspace = true }
+dashmap = { workspace = true }
+reqwest = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+# In-process probing only reads containers and codec descriptors. Transcoding,
+# filtering, scaling, resampling, and screenshots use the bundled ffmpeg CLI.
+ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format"] }
+
+[features]
+# Enable for production Docker builds: cargo build --features ffmpeg-static
+ffmpeg-static = ["ffmpeg-next/static"]
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio = { workspace = true }

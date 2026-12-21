@@ -1,0 +1,91 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    // ── 主服务器（调试模式）────────────────────────────────────────────────
+    {
+      "name": "🚀 Linger Server",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": {
+        "args": ["build", "--package", "linger-server"],
+        "filter": {
+          "name": "linger-server",
+          "kind": "bin"
+        }
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_LOG": "debug,linger_server=trace,emby_api=debug",
+        "RUST_BACKTRACE": "1"
+      },
+      "envFile": "${workspaceFolder}/.env",
+      "sourceLanguages": ["rust"]
+    },
+
+    // ── 主服务器（release 模式，性能测试用）──────────────────────────────
+    {
+      "name": "🚀 Linger Server (release)",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": {
+        "args": ["build", "--package", "linger-server", "--release"],
+        "filter": {
+          "name": "linger-server",
+          "kind": "bin"
+        }
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_LOG": "info",
+        "RUST_BACKTRACE": "0"
+      },
+      "envFile": "${workspaceFolder}/.env",
+      "sourceLanguages": ["rust"]
+    },
+
+    // ── 集成测试（需要 DATABASE_URL）─────────────────────────────────────
+    {
+      "name": "🧪 Integration Tests",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": {
+        "args": ["test", "--package", "emby-integration-tests", "--no-run"],
+        "filter": {
+          "name": "integration",
+          "kind": "test"
+        }
+      },
+      "args": ["--include-ignored", "--nocapture"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_LOG": "debug",
+        "RUST_BACKTRACE": "1"
+      },
+      "envFile": "${workspaceFolder}/.env",
+      "sourceLanguages": ["rust"]
+    },
+
+    // ── emby-api 单元测试 ─────────────────────────────────────────────────
+    {
+      "name": "🧪 Unit Tests (emby-api)",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": {
+        "args": ["test", "--package", "emby-api", "--no-run"],
+        "filter": {
+          "name": "emby_api",
+          "kind": "lib"
+        }
+      },
+      "args": ["--nocapture"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_LOG": "debug",
+        "RUST_BACKTRACE": "1"
+      },
+      "sourceLanguages": ["rust"]
+    }
+  ]
+}

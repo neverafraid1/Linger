@@ -1,0 +1,128 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    // ── 构建 ──────────────────────────────────────────────────────────────
+    {
+      "label": "cargo: build (dev)",
+      "type": "shell",
+      "command": "cargo build --package linger-server",
+      "group": "build",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "cargo: build (release)",
+      "type": "shell",
+      "command": "cargo build --package linger-server --release",
+      "group": "build",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "cargo: build all",
+      "type": "shell",
+      "command": "cargo build --workspace",
+      "group": { "kind": "build", "isDefault": true },
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "cargo: check",
+      "type": "shell",
+      "command": "cargo check --workspace",
+      "group": "build",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "cargo: clippy",
+      "type": "shell",
+      "command": "cargo clippy --workspace -- -D warnings",
+      "group": "build",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": ["$rustc"]
+    },
+
+    // ── 测试 ──────────────────────────────────────────────────────────────
+    {
+      "label": "cargo: test (unit)",
+      "type": "shell",
+      "command": "cargo test --workspace --exclude emby-integration-tests",
+      "group": { "kind": "test", "isDefault": true },
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "cargo: test (integration)",
+      "type": "shell",
+      "command": "cargo test --package emby-integration-tests -- --include-ignored --nocapture",
+      "group": "test",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "DATABASE_URL": "postgres://linger:password@localhost:5432/linger_test"
+        }
+      },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "cargo: test (all)",
+      "type": "shell",
+      "command": "cargo test --workspace -- --include-ignored",
+      "group": "test",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": ["$rustc"]
+    },
+
+    // ── 运行 ──────────────────────────────────────────────────────────────
+    {
+      "label": "server: run (dev)",
+      "type": "shell",
+      "command": "cargo run --package linger-server",
+      "group": "none",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "problemMatcher": ["$rustc"],
+      "isBackground": true
+    },
+
+    // ── 数据库 ────────────────────────────────────────────────────────────
+    {
+      "label": "db: migrate",
+      "type": "shell",
+      "command": "sqlx migrate run --database-url \"${env:DATABASE_URL}\"",
+      "group": "none",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": []
+    },
+    {
+      "label": "db: migrate (test db)",
+      "type": "shell",
+      "command": "sqlx migrate run --database-url postgres://linger:password@localhost:5432/linger_test",
+      "group": "none",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": []
+    },
+
+    // ── 格式化 ────────────────────────────────────────────────────────────
+    {
+      "label": "cargo: fmt",
+      "type": "shell",
+      "command": "cargo fmt --all",
+      "group": "none",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "silent", "panel": "shared" },
+      "problemMatcher": []
+    }
+  ]
+}
