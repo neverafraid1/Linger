@@ -1,71 +1,75 @@
 # Linger
 
-Linger 是使用 **Rust 2024 + Axum + PostgreSQL 18** 编写、兼容 **Emby** 协议的轻量高性能视频媒体服务器，内置 React/Vite Web 管理端，面向电影、剧集、本地视频与 `.strm` 媒体库场景。
+Linger 是一款轻量、高速、兼容 **Emby** 客户端的视频媒体服务器，适合在 NAS 或个人服务器上自建影视库。
 
-## 核心特性
+它专注于媒体库管理与客户端协议兼容，不内置网页播放器，配合你习惯的 Emby 客户端（如 CapyPlayer、Infuse、Hills、VidHub、SenPlayer 等）即可获得流畅的观影体验。
 
-- **Emby 4.10 客户端兼容**：兼容主流 Emby 第三方客户端（如 CapyPlayer、Infuse、Hills、VidHub、SenPlayer 等）的认证、媒体库浏览、多字段排序/筛选、合集、播放列表、演职员、章节与跳过片头、外挂/内嵌字幕、直放/转码与播放进度同步。
-- **高性能、低内存**：面向 15 万+ 条目大库优化的 PostgreSQL 18 三层模型（`media_entities` / `media_presentations` / `media_versions`）与零扩展 CJK 二元组索引，单机无 Redis 即可维持低延迟与低内存常驻。
-- **元数据与图片管线**：支持本地 NFO 优先读写、TMDB / TVDB / Fanart 刮削、内容寻址图片缓存与按需缩放/WebP、以及从现有 Emby 服务器一键迁移媒体库与用户。
-- **灵活播放与转码**：支持本地文件 `Range` 直放、`.strm` 直连中继、以及可选的 FFmpeg 软/硬解 HLS 转码（VAAPI / Intel QSV / NVENC）。
-- **开箱即用的 Web 管理端**：内置管理控制台（`/web/`），不提供 Web 播放器，专注媒体库与服务器管理。
+## 特点
 
-## 快速开始（Docker Compose）
+- **开箱兼容 Emby 客户端**：支持主流第三方 Emby 播放器的浏览、搜索、筛选排序、合集、播放列表、演职员、章节与跳过片头、外挂/内嵌字幕及播放进度同步。
+- **轻量且快速**：面向十万级以上影视库深度优化，响应快、内存占用低，普通 NAS 即可轻松运行。
+- **灵活的媒体库与元数据**：支持电影、剧集、本地视频和 `.strm` 文件；支持本地 NFO 优先读取、自动刮削（TMDB / TVDB / Fanart），也支持从现有 Emby 服务器一键迁移媒体库与用户。
+- **直放与可选转码**：默认支持原画直放与 `.strm` 播放，按需可开启软/硬解转码（VAAPI / Intel QSV / NVENC）。
+- **自带中文 Web 管理端**：浏览器访问 `/web/` 即可完成初始化、媒体库管理、用户权限、元数据编辑与备份恢复。
 
-1. 复制环境变量模板并设置数据库密码和媒体目录：
+---
 
-```bash
-cp .env.example .env
-# 编辑 .env，至少填写 POSTGRES_PASSWORD 和 MEDIA_PATH
+## 快速部署（Docker Compose）
+
+镜像发布在 GitHub Container Registry（支持 `amd64` / `arm64`）：
+
+```text
+ghcr.io/neverafraid1/linger:latest
 ```
 
-2. 启动服务（默认仅启动 `app` + `PostgreSQL 18`，可选 `--profile with-redis` 开启 Redis）：
+### 1. 准备配置
+
+下载仓库根目录的 [`docker-compose.yml`](docker-compose.yml) 和 [`.env.example`](.env.example)，在同目录创建 `.env`：
+
+```env
+# 必填：数据库密码（请改成你自己的随机密码）
+POSTGRES_PASSWORD=change-me-please
+
+# 必填：你的宿主机媒体目录（以只读方式挂载到容器内 /media）
+MEDIA_PATH=/path/to/your/media
+
+# 可选：宿主机访问端口，默认 8096
+HOST_PORT=8096
+
+# 可选：时区
+TZ=Asia/Shanghai
+```
+
+### 2. 启动服务
 
 ```bash
 docker compose up -d
 ```
 
-3. 浏览器打开 `http://<你的主机IP>:8096/web/` 完成管理员初始化，即可在 Emby 客户端中添加服务器连接。
+### 3. 初始化并连接客户端
 
-> 媒体目录通过 `.env` 中的 `MEDIA_PATH` 以只读挂载到容器 `/media`；应用数据与 PostgreSQL 数据分别保存在 Docker named volume（`linger-data`、`linger-postgres18-data`）中。外网多用户 302 直链等网盘能力建议由独立前置网关承担，Linger 专注媒体库核心能力。
+1. 浏览器打开 `http://<你的服务器IP>:8096/web/`，按页面提示创建管理员账号。
+2. 在管理端添加媒体库（容器内路径对应 `/media/...`），或使用 **从 Emby 导入** 功能直接迁移现有 Emby 的媒体库与用户。
+3. 在手机、电视或电脑上的 Emby 客户端中填入服务器地址 `http://<你的服务器IP>:8096` 并登录即可观影。
 
-## 项目结构
+---
 
-- `crates/emby-core`：配置、共享状态、并发原语与可选 Redis 缓存
-- `crates/emby-dto`：Emby 兼容 API 数据模型
-- `crates/emby-db`：PostgreSQL 18 数据访问层与仓储
-- `crates/emby-media`：`ffmpeg-next` 探测、FFmpeg 转码、STRM 与字幕处理
-- `crates/emby-scanner`：目录流式扫描、NFO 读写与文件监听
-- `crates/emby-metadata`：TMDB / TVDB / Fanart 元数据与图片抓取
-- `crates/emby-api`：Axum HTTP/WebSocket 路由、认证与 Public ID 中间件
-- `crates/emby-server`：服务入口、后台任务调度与 LAN UDP 自动发现
-- `admin-ui/`：React + TypeScript + Vite Web 管理端
-- `migrations/`：PostgreSQL 数据库迁移脚本
-- `tests/`：PostgreSQL 集成测试套件
+## 常见用法
 
-## 本地构建与测试
+- **网盘挂载目录（非 `.strm`）**：在 `.env` 中设置 `SCAN_EXTRACT_MEDIA_INFO=false`，扫描入库时跳过逐文件探测，改为播放时按需读取，大幅减少网盘请求。
+- **开启硬件转码**：在 `docker-compose.yml` 中映射宿主机显卡设备（如 `/dev/dri`），并将 `.env` 中的 `HARDWARE_ACCELERATION` 设为 `auto`。
+- **更新版本**：
+  ```bash
+  docker compose pull && docker compose up -d
+  ```
+- **从 Emby 迁移 / 备份与恢复**：详见 [从 Emby 迁移](docs/emby-migration.md) 与 [备份与恢复](docs/backup-and-restore.md)。
+- **参与开发与源码构建**：详见 [开发指南](docs/development.md)。
 
-```bash
-cargo fmt --all
-cargo check --workspace --all-targets
-cargo clippy --workspace --all-targets --locked
-cargo test --workspace --exclude emby-integration-tests --locked
+---
 
-# 启动本地开发数据库并运行集成测试
-docker compose -f docker/docker-compose.dev.yml up -d db
-DATABASE_URL=postgres://linger:password@localhost:5432/linger_test \
-  cargo test --package emby-integration-tests -- --include-ignored
+## 开源协议
 
-# 构建管理端
-(cd admin-ui && npm ci && npm run build)
-```
+本项目基于 [Server Side Public License v1 (SSPL-1.0)](LICENSE) 开源：
 
-更多开发、备份恢复与发布说明见：
-- [开发指南](docs/development.md)
-- [发布镜像说明](docs/releasing.md)
-- [从 Emby 迁移](docs/emby-migration.md)
-- [备份与恢复](docs/backup-and-restore.md)
-
-## 许可证
-
-本项目采用 [Server Side Public License v1 (SSPL-1.0)](LICENSE) 许可协议。你可以自由查看、构建、修改和自部署；如修改源码或将本软件作为服务向第三方提供，须遵守 SSPL-1.0 开源义务。
+- 允许个人与内部自由查看、编译、修改和自部署；
+- 如修改本软件或将其作为服务对外提供，须遵守 SSPL-1.0 的相应开源义务。
