@@ -22,23 +22,62 @@ Linger 是一款轻量、高速、兼容 **Emby** 客户端的视频媒体服务
 ghcr.io/neverafraid1/linger:latest
 ```
 
-### 1. 准备配置
+### 1. 创建 `docker-compose.yml`
 
-下载仓库根目录的 [`docker-compose.yml`](docker-compose.yml) 和 [`.env.example`](.env.example)，在同目录创建 `.env`：
+直接新建目录并保存以下 `docker-compose.yml`（按需修改数据库密码 `POSTGRES_PASSWORD` 和宿主机媒体目录 `/path/to/your/media`；如需 `.env` 分离配置或可选 Redis，也可直接使用仓库根目录的 [`docker-compose.yml`](docker-compose.yml) 与 [`.env.example`](.env.example)）：
 
-```env
-# 必填：数据库密码（请改成你自己的随机密码）
-POSTGRES_PASSWORD=change-me-please
+```yaml
+services:
+  app:
+    container_name: linger
+    image: ghcr.io/neverafraid1/linger:latest
+    ports:
+      - "8096:8096"
+    environment:
+      DATABASE_URL: postgres://linger:change-me-please@db:5432/linger
+      TZ: Asia/Shanghai
+      # 网盘挂载（非 .strm）建议改为 false，避免扫描时逐文件读盘探测
+      SCAN_EXTRACT_MEDIA_INFO: "true"
+      # 开启硬解时改为 auto，并取消下方 devices 注释
+      HARDWARE_ACCELERATION: "none"
+    volumes:
+      - /path/to/your/media:/media:ro
+      - linger-data:/data
+    # devices:
+    #   - /dev/dri:/dev/dri
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
 
-# 必填：你的宿主机媒体目录（以只读方式挂载到容器内 /media）
-MEDIA_PATH=/path/to/your/media
+  db:
+    container_name: linger-db
+    image: postgres:18-trixie
+    environment:
+      POSTGRES_USER: linger
+      POSTGRES_PASSWORD: change-me-please
+      POSTGRES_DB: linger
+      TZ: Asia/Shanghai
+    volumes:
+      - linger-postgres18-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U linger -d linger"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
 
-# 可选：宿主机访问端口，默认 8096
-HOST_PORT=8096
-
-# 可选：时区
-TZ=Asia/Shanghai
+volumes:
+  linger-data:
+  linger-postgres18-data:
 ```
+
+> 请确保 `app.environment.DATABASE_URL` 中的密码与 `db.environment.POSTGRES_PASSWORD` 保持一致。
 
 ### 2. 启动服务
 
