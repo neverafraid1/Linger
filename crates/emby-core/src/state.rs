@@ -459,6 +459,11 @@ pub struct AppState {
     /// users who have not enabled any scrobble integration.
     scrobble_active_users: Arc<DashSet<Uuid>>,
 
+    /// Optional non-blocking coalescing queue feeding the asynchronous
+    /// Playback Reporting worker. `None` when playback reporting is not
+    /// attached (e.g. isolated unit tests).
+    pub playback_reporting_queue: Option<crate::playback_reporting::PlaybackReportingQueue>,
+
     /// WebSocket 连接管理：session_id -> live connection record
     /// 用于向特定会话推送消息并在会话/用户/设备失效时立即断开连接
     pub ws_connections: Arc<DashMap<String, WsSessionConnection>>,
@@ -537,6 +542,7 @@ impl AppState {
             webhook_has_deleted_subscribers: Arc::new(AtomicBool::new(false)),
             scrobble_tx: None,
             scrobble_active_users: Arc::new(DashSet::new()),
+            playback_reporting_queue: None,
             ws_connections: Arc::new(DashMap::new()),
             ws_connection_seq: Arc::new(AtomicU64::new(1)),
             ws_broadcast_tx: Arc::new(ws_broadcast_tx),
@@ -566,6 +572,23 @@ impl AppState {
     ) -> Self {
         self.scrobble_tx = Some(scrobble_tx);
         self
+    }
+
+    pub fn with_playback_reporting_queue(
+        mut self,
+        queue: crate::playback_reporting::PlaybackReportingQueue,
+    ) -> Self {
+        self.playback_reporting_queue = Some(queue);
+        self
+    }
+
+    pub fn emit_playback_reporting(
+        &self,
+        event: crate::playback_reporting::PlaybackReportingEvent,
+    ) {
+        if let Some(queue) = self.playback_reporting_queue.as_ref() {
+            let _ = queue.enqueue(event);
+        }
     }
 
     pub fn sync_scrobble_active_users(&self, user_ids: impl IntoIterator<Item = Uuid>) {

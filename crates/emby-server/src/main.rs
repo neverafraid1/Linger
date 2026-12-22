@@ -157,6 +157,7 @@ async fn main() {
     let (library_scan_tx, library_scan_rx) = mpsc::channel::<LibraryScanRequest>(8);
     let (webhook_tx, webhook_rx) = mpsc::channel::<emby_core::webhook::WebhookEvent>(1024);
     let (scrobble_tx, scrobble_rx) = mpsc::channel::<emby_core::scrobble::ScrobbleEvent>(512);
+    let playback_reporting_queue = emby_core::playback_reporting::PlaybackReportingQueue::default();
     let (app_state, activity_rx, playback_progress_rx) = AppState::new(
         pool.clone(),
         config.clone(),
@@ -166,7 +167,8 @@ async fn main() {
     let app_state = app_state
         .with_log_broadcast(log_broadcast_tx)
         .with_webhook_sender(webhook_tx)
-        .with_scrobble_sender(scrobble_tx);
+        .with_scrobble_sender(scrobble_tx)
+        .with_playback_reporting_queue(playback_reporting_queue.clone());
 
     // 8. Load persisted runtime settings from PostgreSQL once and apply them
     // to TranscodeManager, hardware acceleration, and RuntimeConfig.
@@ -245,13 +247,21 @@ async fn main() {
     if let Err(error) = scrobble_state.reload(&app_state).await {
         warn!(%error, "Failed to load initial scrobble account cache");
     }
+    let playback_reporting_config = settings
+        .get(emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY)
+        .map(|raw| emby_core::playback_reporting::PlaybackReportingConfig::from_json_str(raw))
+        .unwrap_or_default();
+    let playback_reporting_state = Arc::new(
+        emby_api::playback_reporting::PlaybackReportingState::new(playback_reporting_config),
+    );
     let (server_control_tx, server_control_rx) = watch::channel(ServerControl::None);
     let api_state = ApiState::new(app_state.clone(), Arc::clone(&transcode_manager))
         .with_server_control(server_control_tx)
         .with_log_filter(log_filter)
         .with_library_scan_sender(library_scan_tx)
         .with_clouddrive(Arc::clone(&clouddrive_service))
-        .with_scrobble(Arc::clone(&scrobble_state));
+        .with_scrobble(Arc::clone(&scrobble_state))
+        .with_playback_reporting(Arc::clone(&playback_reporting_state));
 
     // Backfill Chinese pinyin search tokens & A–Z sort keys for pre-existing rows
     // in the background so server startup stays non-blocking.
@@ -435,12 +445,19 @@ async fn main() {
         scrobble_rx,
         worker_shutdown_rx.clone(),
     );
+    let playback_reporting_handle = emby_api::playback_reporting::start_playback_reporting_worker(
+        pool.clone(),
+        Arc::clone(&playback_reporting_state),
+        playback_reporting_queue,
+        worker_shutdown_rx.clone(),
+    );
     let flush_handles = [
         ("deleted_media_refresher", deleted_media_handle),
         ("activity_updater", activity_handle),
         ("playback_progress_updater", progress_handle),
         ("webhook_dispatcher", webhook_handle),
         ("scrobble_dispatcher", scrobble_handle),
+        ("playback_reporting_worker", playback_reporting_handle),
     ];
 
     // 12. 定期维护 sessions：

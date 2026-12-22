@@ -35,6 +35,10 @@ pub struct TestApp {
     _webhook_shutdown_tx: Option<watch::Sender<bool>>,
     /// Signals the optional in-process scrobble dispatcher to exit when `TestApp` drops.
     _scrobble_shutdown_tx: Option<watch::Sender<bool>>,
+    /// Optional Playback Reporting queue, shutdown handle, and worker handle.
+    playback_reporting_queue: Option<emby_core::playback_reporting::PlaybackReportingQueue>,
+    playback_reporting_shutdown_tx: Option<watch::Sender<bool>>,
+    playback_reporting_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TestApp {
@@ -45,13 +49,13 @@ impl TestApp {
     /// Reads `TEST_DATABASE_URL` or `DATABASE_URL` from the environment.
     /// Falls back to `postgres://linlang:password@localhost:5432/linlang_test`.
     pub async fn spawn() -> Self {
-        Self::spawn_inner(false, None).await
+        Self::spawn_inner(false, None, false).await
     }
 
     /// Spawn a test application with the live in-process WebhookDispatcher.
     #[allow(dead_code)]
     pub async fn spawn_with_webhooks() -> Self {
-        Self::spawn_inner(true, None).await
+        Self::spawn_inner(true, None, false).await
     }
 
     /// Spawn a test application with the live in-process ScrobbleDispatcher
@@ -60,12 +64,47 @@ impl TestApp {
     pub async fn spawn_with_scrobble(
         overrides: emby_api::scrobble::ScrobbleRuntimeOverrides,
     ) -> Self {
-        Self::spawn_inner(false, Some(overrides)).await
+        Self::spawn_inner(false, Some(overrides), false).await
+    }
+
+    /// Spawn a test application with the live in-process PlaybackReportingWorker.
+    #[allow(dead_code)]
+    pub async fn spawn_with_playback_reporting() -> Self {
+        Self::spawn_inner(false, None, true).await
+    }
+
+    /// Deterministically flushes all queued playback reporting events & active
+    /// tracker snapshots to PostgreSQL without terminating active sessions.
+    #[allow(dead_code)]
+    pub async fn flush_playback_reporting(&self) {
+        if let Some(queue) = self.playback_reporting_queue.as_ref() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            assert!(
+                queue.enqueue(emby_core::playback_reporting::PlaybackReportingEvent::Flush(tx)),
+                "playback reporting queue closed before flush"
+            );
+            rx.await
+                .expect("playback reporting flush channel dropped")
+                .expect("playback reporting flush failed");
+        }
+    }
+
+    /// Cleanly shuts down the playback reporting worker and awaits final
+    /// settlement of all active trackers.
+    #[allow(dead_code)]
+    pub async fn shutdown_playback_reporting(&mut self) {
+        if let Some(tx) = self.playback_reporting_shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(handle) = self.playback_reporting_handle.take() {
+            handle.await.expect("playback reporting worker panicked");
+        }
     }
 
     async fn spawn_inner(
         enable_webhooks: bool,
         scrobble_overrides: Option<emby_api::scrobble::ScrobbleRuntimeOverrides>,
+        enable_playback_reporting: bool,
     ) -> Self {
         let db_url = std::env::var("TEST_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
@@ -104,6 +143,22 @@ impl TestApp {
             }
             None => (app_state, None, None),
         };
+        let (app_state, pr_queue, pr_state) = if enable_playback_reporting {
+            let queue = emby_core::playback_reporting::PlaybackReportingQueue::default();
+            let pr_state =
+                Arc::new(emby_api::playback_reporting::PlaybackReportingState::default());
+            pr_state
+                .load_from_db(&app_state.db)
+                .await
+                .expect("Failed to load playback reporting config");
+            (
+                app_state.with_playback_reporting_queue(queue.clone()),
+                Some(queue),
+                Some(pr_state),
+            )
+        } else {
+            (app_state, None, None)
+        };
         let transcode_manager = Arc::new(TranscodeManager::new(
             config.ffmpeg_path.clone(),
             config.transcode_dir.clone(),
@@ -116,6 +171,9 @@ impl TestApp {
                 .expect("Failed to load scrobble state");
             api_state = api_state.with_scrobble(Arc::clone(scrobble));
         }
+        if let Some(pr) = pr_state.as_ref() {
+            api_state = api_state.with_playback_reporting(Arc::clone(pr));
+        }
         let webhook_shutdown_tx = webhook_rx.map(|rx| {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let _handle = Arc::clone(&api_state.webhooks).spawn_dispatcher(
@@ -125,6 +183,19 @@ impl TestApp {
             );
             shutdown_tx
         });
+        let (pr_shutdown_tx, pr_handle) = match (pr_queue.clone(), pr_state) {
+            (Some(queue), Some(pr)) => {
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let handle = emby_api::playback_reporting::start_playback_reporting_worker(
+                    app_state.db.clone(),
+                    pr,
+                    queue,
+                    shutdown_rx,
+                );
+                (Some(shutdown_tx), Some(handle))
+            }
+            _ => (None, None),
+        };
         let scrobble_shutdown_tx = scrobble_rx.zip(scrobble_state).map(|(rx, scrobble)| {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let _handle =
@@ -160,6 +231,9 @@ impl TestApp {
             _fs_event_rx: fs_event_rx,
             _webhook_shutdown_tx: webhook_shutdown_tx,
             _scrobble_shutdown_tx: scrobble_shutdown_tx,
+            playback_reporting_queue: pr_queue,
+            playback_reporting_shutdown_tx: pr_shutdown_tx,
+            playback_reporting_handle: pr_handle,
         }
     }
 

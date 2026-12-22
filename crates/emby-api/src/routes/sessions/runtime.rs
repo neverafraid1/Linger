@@ -21,7 +21,7 @@ pub(super) fn session_state_object_mut(capabilities: &mut Value) -> &mut Map<Str
     ensure_json_object(state)
 }
 
-pub(super) fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
+pub(crate) fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
     let mut player_state = json!({
         "CanSeek": false,
         "IsPaused": false,

@@ -17,6 +17,7 @@ pub mod media_info;
 pub mod metadata;
 pub mod misc;
 pub mod notifications;
+pub mod playback_reporting;
 pub mod playlists;
 pub mod range;
 pub mod scrobble;

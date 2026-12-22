@@ -2,6 +2,7 @@ import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent } from 'react'
 import {
   Activity,
+  BarChart3,
   Clock3,
   Cloud,
   Clapperboard,
@@ -75,6 +76,7 @@ const navGroups: NavGroup[] = [
     label: '概览',
     items: [
       { to: '/dashboard', label: '控制台', icon: LayoutDashboard, adminOnly: true },
+      { to: '/playback-stats', label: '播放统计', icon: BarChart3, adminOnly: true },
       { to: '/home', label: '首页', icon: Home },
       { to: '/media', label: '媒体浏览', icon: Film },
       { to: '/collections', label: '合集', icon: PlaySquare },
@@ -115,6 +117,7 @@ const navGroups: NavGroup[] = [
 
 const ROUTE_TITLES: Record<string, string> = {
   '/dashboard': '控制台',
+  '/playback-stats': '播放统计',
   '/home': '首页',
   '/media': '媒体浏览',
   '/collections': '合集',

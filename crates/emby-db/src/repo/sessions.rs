@@ -241,6 +241,45 @@ pub async fn update_now_playing(
     Ok(())
 }
 
+/// Clears `now_playing_item_id` / `now_playing_position_ticks` only if the
+/// session is currently playing `expected_item_id` (or if `expected_item_id`
+/// is `None` for anonymous stops). Returns `true` if the session row matched.
+pub async fn clear_now_playing_if_matches(
+    pool: &PgPool,
+    token: &str,
+    expected_item_id: Option<Uuid>,
+) -> AppResult<bool> {
+    let result = match expected_item_id {
+        Some(expected) => {
+            sqlx::query(
+                r#"UPDATE sessions SET
+                       now_playing_item_id = NULL,
+                       now_playing_position_ticks = NULL,
+                       last_activity_date = NOW()
+                   WHERE id = $1
+                     AND (now_playing_item_id IS NULL OR now_playing_item_id = $2)"#,
+            )
+            .bind(token)
+            .bind(expected)
+            .execute(pool)
+            .await?
+        }
+        None => {
+            sqlx::query(
+                r#"UPDATE sessions SET
+                       now_playing_item_id = NULL,
+                       now_playing_position_ticks = NULL,
+                       last_activity_date = NOW()
+                   WHERE id = $1"#,
+            )
+            .bind(token)
+            .execute(pool)
+            .await?
+        }
+    };
+    Ok(result.rows_affected() > 0)
+}
+
 pub async fn update_now_playing_position(
     pool: &PgPool,
     token: &str,
@@ -339,15 +378,51 @@ pub async fn logout_by_access_token(pool: &PgPool, token: &str) -> AppResult<()>
     Ok(())
 }
 
-/// 批量更新多个 session 的 last_activity_date（供后台任务调用）
+/// 批量更新多个 session 的 last_activity_date，并同步推进关联用户的
+/// `users.last_activity_at`（单调递增，供后台 30s 批次任务调用）。
+///
+/// 锁顺序严格遵循 `users`（按 `id` 升序）→ `sessions`，与
+/// `users::update_policy_and_revoke_sessions` 一致，避免并发死锁。
 pub async fn touch_batch(pool: &PgPool, tokens: &[String]) -> AppResult<()> {
     if tokens.is_empty() {
         return Ok(());
     }
-    sqlx::query("UPDATE sessions SET last_activity_date = NOW() WHERE id = ANY($1)")
-        .bind(tokens)
-        .execute(pool)
+    let now = Utc::now();
+    let mut tx = pool.begin().await?;
+    let user_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"SELECT DISTINCT user_id
+           FROM sessions
+           WHERE id = ANY($1) AND user_id IS NOT NULL
+           ORDER BY user_id"#,
+    )
+    .bind(tokens)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !user_ids.is_empty() {
+        sqlx::query(
+            r#"WITH locked AS (
+                   SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR UPDATE
+               )
+               UPDATE users AS u
+               SET last_activity_at = GREATEST(COALESCE(u.last_activity_at, $2), $2)
+               FROM locked
+               WHERE u.id = locked.id"#,
+        )
+        .bind(&user_ids)
+        .bind(now)
+        .execute(&mut *tx)
         .await?;
+    }
+    sqlx::query(
+        r#"UPDATE sessions
+           SET last_activity_date = GREATEST(COALESCE(last_activity_date, $2), $2)
+           WHERE id = ANY($1)"#,
+    )
+    .bind(tokens)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 

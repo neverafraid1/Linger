@@ -113,12 +113,28 @@ impl DynamicSlotLimiter {
     }
 }
 
+fn is_remux_only_params(params: &TranscodeParams) -> bool {
+    // Must mirror `command.rs`: `video_codec` `None | Some("copy")` emits
+    // `-c:v copy`, `audio_codec` `Some("copy")` emits `-c:a copy`, and
+    // streaming output always passes `-sn` (no subtitle burn-in).
+    let video_copy = params
+        .video_codec
+        .as_deref()
+        .is_none_or(|c| c.eq_ignore_ascii_case("copy"));
+    let audio_copy = params
+        .audio_codec
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("copy"));
+    video_copy && audio_copy
+}
+
 /// Metadata about an active transcode task.
 #[derive(Debug, Clone)]
 pub struct TranscodeTaskInfo {
     pub session_id: String,
     pub device_id: String,
     pub item_id: String,
+    pub is_remux_only: bool,
     pub started_at: chrono::DateTime<chrono::Utc>,
     generation: Uuid,
 }
@@ -161,6 +177,7 @@ struct HlsOutputInfo {
     generation: Uuid,
     item_id: String,
     user_id: String,
+    is_remux_only: bool,
     output_dir: PathBuf,
     last_access_unix: Arc<AtomicI64>,
     completed_at_unix: Arc<AtomicI64>,
@@ -275,6 +292,79 @@ impl TranscodeManager {
         self.transcode_slots.max()
     }
 
+    /// Infers the active playback method (`"DirectStream"` for remux-only copy
+    /// sessions, `"Transcode"` otherwise) when an active FFmpeg task or live
+    /// HLS VOD output exists for the given play session / device / item.
+    pub fn active_play_method(
+        &self,
+        play_session_id: Option<&str>,
+        device_id: &str,
+        item_id: Option<&str>,
+    ) -> Option<&'static str> {
+        let play_session_id = play_session_id.map(str::trim).filter(|s| !s.is_empty());
+        let device_id = device_id.trim();
+        if let Some(ps_id) = play_session_id {
+            if let Some(task) = self.active_tasks.get(ps_id) {
+                let device_ok = device_id.is_empty() || task.device_id == device_id;
+                let item_ok = item_id.is_none_or(|wanted| task.item_id == wanted);
+                if device_ok && item_ok {
+                    return Some(if task.is_remux_only {
+                        "DirectStream"
+                    } else {
+                        "Transcode"
+                    });
+                }
+            }
+            for entry in self.hls_outputs.iter() {
+                let out = entry.value();
+                if out.session_id == ps_id
+                    && (device_id.is_empty() || out.device_id == device_id)
+                    && item_id.is_none_or(|wanted| out.item_id == wanted)
+                    && (out.completed_at_unix.load(Ordering::Relaxed) == 0
+                        || out.completed_successfully.load(Ordering::Relaxed))
+                {
+                    return Some(if out.is_remux_only {
+                        "DirectStream"
+                    } else {
+                        "Transcode"
+                    });
+                }
+            }
+            // Explicit PlaySessionId missed: do NOT fall back to an unrelated
+            // recent transcode/HLS output on the same device.
+            return None;
+        }
+        if !device_id.is_empty() {
+            for entry in self.active_tasks.iter() {
+                let task = entry.value();
+                if task.device_id == device_id
+                    && item_id.is_none_or(|wanted| task.item_id == wanted)
+                {
+                    return Some(if task.is_remux_only {
+                        "DirectStream"
+                    } else {
+                        "Transcode"
+                    });
+                }
+            }
+            for entry in self.hls_outputs.iter() {
+                let out = entry.value();
+                if out.device_id == device_id
+                    && item_id.is_none_or(|wanted| out.item_id == wanted)
+                    && (out.completed_at_unix.load(Ordering::Relaxed) == 0
+                        || out.completed_successfully.load(Ordering::Relaxed))
+                {
+                    return Some(if out.is_remux_only {
+                        "DirectStream"
+                    } else {
+                        "Transcode"
+                    });
+                }
+            }
+        }
+        None
+    }
+
     pub async fn set_hardware_acceleration(
         &self,
         capabilities: Option<HardwareAccelerationCapabilities>,
@@ -321,12 +411,14 @@ impl TranscodeManager {
             spawn_stderr_monitor(stderr, session_id.clone(), "stream");
         }
 
+        let is_remux_only = is_remux_only_params(&params);
         let cancel_tx = self.track_child(
             child,
             TranscodeTaskInfo {
                 session_id,
                 device_id,
                 item_id,
+                is_remux_only,
                 started_at: chrono::Utc::now(),
                 generation: Uuid::new_v4(),
             },
@@ -486,6 +578,7 @@ impl TranscodeManager {
             spawn_stderr_monitor(stderr, session_id.clone(), "HLS");
         }
 
+        let is_remux_only = is_remux_only_params(&params);
         let generation = Uuid::new_v4();
         self.hls_outputs.insert(
             storage_id.clone(),
@@ -495,6 +588,7 @@ impl TranscodeManager {
                 generation,
                 item_id: item_id.clone(),
                 user_id: user_id.clone(),
+                is_remux_only,
                 output_dir: output_dir.clone(),
                 last_access_unix: Arc::new(AtomicI64::new(chrono::Utc::now().timestamp())),
                 completed_at_unix: Arc::new(AtomicI64::new(0)),
@@ -523,6 +617,7 @@ impl TranscodeManager {
                 session_id: session_id.clone(),
                 device_id,
                 item_id,
+                is_remux_only,
                 started_at: chrono::Utc::now(),
                 generation,
             },
@@ -997,6 +1092,7 @@ mod tests {
             item_id: "test-item".to_string(),
             started_at: chrono::Utc::now(),
             generation: Uuid::new_v4(),
+            is_remux_only: false,
         }
     }
 
@@ -1079,6 +1175,7 @@ mod tests {
                 last_access_unix: Arc::new(AtomicI64::new(0)),
                 completed_at_unix: Arc::new(AtomicI64::new(0)),
                 completed_successfully: Arc::new(AtomicBool::new(false)),
+                is_remux_only: false,
             },
         );
 
@@ -1142,6 +1239,7 @@ mod tests {
                 last_access_unix: Arc::new(AtomicI64::new(0)),
                 completed_at_unix: Arc::new(AtomicI64::new(0)),
                 completed_successfully: Arc::new(AtomicBool::new(false)),
+                is_remux_only: false,
             },
         );
         let (exit_tx, _) = watch::channel(false);
@@ -1211,6 +1309,7 @@ mod tests {
                 last_access_unix: Arc::new(AtomicI64::new(1)),
                 completed_at_unix: Arc::new(AtomicI64::new(1)),
                 completed_successfully: Arc::new(AtomicBool::new(false)),
+                is_remux_only: false,
             },
         );
 
@@ -1247,6 +1346,7 @@ mod tests {
                 last_access_unix: Arc::new(AtomicI64::new(1)),
                 completed_at_unix: Arc::new(AtomicI64::new(0)),
                 completed_successfully: Arc::new(AtomicBool::new(false)),
+                is_remux_only: false,
             },
         );
         let sessions = DashMap::new();

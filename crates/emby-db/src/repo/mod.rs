@@ -47,6 +47,7 @@ pub mod items;
 pub mod libraries;
 pub mod notifications;
 pub mod people;
+pub mod playback_reporting;
 pub mod playlists;
 pub mod playstate;
 pub mod public_ids;

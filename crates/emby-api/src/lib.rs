@@ -5,6 +5,7 @@ pub mod localization_data;
 pub(crate) mod media_io;
 pub mod middleware;
 pub mod opensubtitles;
+pub mod playback_reporting;
 pub mod query;
 pub mod router;
 pub mod routes;

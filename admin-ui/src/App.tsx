@@ -26,6 +26,7 @@ import EnhancementsPage from './pages/EnhancementsPage'
 import CloudDrivePage from './pages/CloudDrivePage'
 import WebhooksPage from './pages/WebhooksPage'
 import ScrobbleProviderPage from './pages/ScrobbleProviderPage'
+import PlaybackStatsPage from './pages/PlaybackStatsPage'
 
 function RequireAuth({ children }: { children: ReactNode }) {
   if (!api.isLoggedIn()) return <Navigate to="/login" replace />
@@ -87,6 +88,7 @@ export default function App() {
         <Route index element={<DefaultLanding />} />
         <Route path="home" element={<HomePage />} />
         <Route path="dashboard" element={<RequireAdmin><DashboardPage /></RequireAdmin>} />
+        <Route path="playback-stats" element={<RequireAdmin><PlaybackStatsPage /></RequireAdmin>} />
         <Route path="media" element={<MediaPage />} />
         <Route path="metadata" element={<RequireAdmin><MetadataManagerPage /></RequireAdmin>} />
         <Route path="collections" element={<CollectionsPage />} />

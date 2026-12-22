@@ -14,6 +14,7 @@ pub const DUCKLOG_IMPORT_TASK_KEY: &str = "DuckLogImportPlaystates";
 pub const DUCKLOG_EXPORT_TASK_KEY: &str = "DuckLogExportPlaystates";
 pub const TRAKT_IMPORT_TASK_KEY: &str = "TraktImportPlaystates";
 pub const TRAKT_EXPORT_TASK_KEY: &str = "TraktExportPlaystates";
+pub const CLEAN_PLAYBACK_REPORTING_TASK_KEY: &str = "CleanPlaybackReportingHistory";
 
 const REFRESH_LIBRARY_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770001";
 const INTRO_MARKERS_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770002";
@@ -23,6 +24,7 @@ const DUCKLOG_IMPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770005";
 const DUCKLOG_EXPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770006";
 const TRAKT_IMPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770007";
 const TRAKT_EXPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770008";
+const CLEAN_PLAYBACK_REPORTING_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770009";
 const CATCH_UP_DEFAULT_INTERVAL_TICKS: i64 = 432_000_000_000; // 12 hours
 const TICKS_PER_DAY: i64 = 864_000_000_000;
 
@@ -51,7 +53,7 @@ struct BuiltinTask {
     default_triggers: fn() -> Value,
 }
 
-const BUILTIN_TASKS: [BuiltinTask; 8] = [
+const BUILTIN_TASKS: [BuiltinTask; 9] = [
     BuiltinTask {
         id: REFRESH_LIBRARY_TASK_ID,
         key: REFRESH_LIBRARY_TASK_KEY,
@@ -116,7 +118,19 @@ const BUILTIN_TASKS: [BuiltinTask; 8] = [
         category: "Trakt",
         default_triggers: no_triggers,
     },
+    BuiltinTask {
+        id: CLEAN_PLAYBACK_REPORTING_TASK_ID,
+        key: CLEAN_PLAYBACK_REPORTING_TASK_KEY,
+        name: "清理过期播放统计记录",
+        description: "按配置的保留天数自动清理过期的播放统计明细记录。",
+        category: "播放统计",
+        default_triggers: daily_triggers,
+    },
 ];
+
+fn daily_triggers() -> Value {
+    interval_triggers(TICKS_PER_DAY)
+}
 
 fn interval_triggers(interval_ticks: i64) -> Value {
     json!([{

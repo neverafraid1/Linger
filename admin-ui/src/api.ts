@@ -837,6 +837,113 @@ export interface ScrobbleLogEntry {
   Detail: string
 }
 
+export interface PlaybackStatsUserOption {
+  Id: string
+  Name: string
+}
+
+export interface PlaybackStatsTotals {
+  TotalPlays: number
+  TotalDurationSecs: number
+  ActiveUsers: number
+  DirectPlayCount: number
+  DirectStreamCount: number
+  TranscodeCount: number
+  OtherMethodCount: number
+}
+
+export interface PlaybackDailyPoint {
+  Date: string
+  PlayCount: number
+  DurationSecs: number
+}
+
+export interface PlaybackMediaRank {
+  Label: string
+  ItemId: string
+  Count: number
+  DurationSecs: number
+}
+
+export interface PlaybackUserRank {
+  UserId: string
+  UserName: string
+  PlayCount: number
+  DurationSecs: number
+  LastPlayedAt: string
+  LastItemName: string
+}
+
+export interface PlaybackBreakdownItem {
+  Label: string
+  Count: number
+  DurationSecs: number
+}
+
+export interface LibraryAssetBucket {
+  Label: string
+  Count: number
+}
+
+export interface LibraryAssetSummary {
+  MovieCount: number
+  SeriesCount: number
+  EpisodeCount: number
+  TotalRuntimeTicks: number
+  LocalStorageBytes: number
+  ByResolution: LibraryAssetBucket[]
+  ByVideoCodec: LibraryAssetBucket[]
+}
+
+export interface PlaybackStatsSummary {
+  Enabled: boolean
+  Totals: PlaybackStatsTotals
+  DailyTrend: PlaybackDailyPoint[]
+  HourlyHeatmap: Record<string, number>
+  TopMovies: PlaybackMediaRank[]
+  TopShows: PlaybackMediaRank[]
+  TopUsers: PlaybackUserRank[]
+  ByClient: PlaybackBreakdownItem[]
+  ByDevice: PlaybackBreakdownItem[]
+  ByMethod: PlaybackBreakdownItem[]
+  ByItemType: PlaybackBreakdownItem[]
+  LibraryAssets: LibraryAssetSummary
+  Users: PlaybackStatsUserOption[]
+  ItemTypes: string[]
+}
+
+export interface PlaybackHistoryEntry {
+  Id: number
+  StartedAt: string
+  UserId: string
+  UserName: string
+  ItemId: string
+  ItemType: string
+  ItemName: string
+  SeriesName?: string | null
+  PlaybackMethod: string
+  ClientName: string
+  DeviceName: string
+  RemoteAddress: string
+  PlayDurationSecs: number
+  PauseDurationSecs: number
+  NetDurationSecs: number
+}
+
+export interface PlaybackHistoryPage {
+  Items: PlaybackHistoryEntry[]
+  TotalRecordCount: number
+}
+
+export interface PlaybackStatsSettings {
+  Enabled: boolean
+  RetentionDays: number
+  IgnoreShortPlays: boolean
+  MinDurationSecs: number
+  IgnoredUserIds: string[]
+  AvailableUsers?: PlaybackStatsUserOption[]
+}
+
 type AdminEventListener = (event: AdminWsEvent) => void
 
 const adminEventListeners = new Set<AdminEventListener>()
@@ -1622,6 +1729,75 @@ export const api = {
 
   async clearScrobbleLogs(provider: ScrobbleProviderId): Promise<void> {
     return request('DELETE', `/Linlang/Scrobble/${provider}/Logs`)
+  },
+
+  // 播放统计
+  async getPlaybackStatsSummary(params?: {
+    days?: number
+    userId?: string
+    itemType?: string
+    tzOffsetMinutes?: number
+  }): Promise<PlaybackStatsSummary> {
+    return request(
+      'GET',
+      `/Linlang/PlaybackStats/Summary${queryString({
+        Days: params?.days,
+        UserId: params?.userId,
+        ItemType: params?.itemType,
+        TzOffsetMinutes: params?.tzOffsetMinutes,
+      })}`,
+    )
+  },
+
+  async getPlaybackStatsHistory(params?: {
+    days?: number
+    userId?: string
+    itemType?: string
+    search?: string
+    client?: string
+    device?: string
+    remoteAddress?: string
+    tzOffsetMinutes?: number
+    startIndex?: number
+    limit?: number
+  }): Promise<PlaybackHistoryPage> {
+    return request(
+      'GET',
+      `/Linlang/PlaybackStats/History${queryString({
+        Days: params?.days,
+        UserId: params?.userId,
+        ItemType: params?.itemType,
+        Search: params?.search,
+        Client: params?.client,
+        Device: params?.device,
+        RemoteAddress: params?.remoteAddress,
+        TzOffsetMinutes: params?.tzOffsetMinutes,
+        StartIndex: params?.startIndex,
+        Limit: params?.limit,
+      })}`,
+    )
+  },
+
+  async deletePlaybackStatsHistoryItem(id: number): Promise<void> {
+    return request('DELETE', `/Linlang/PlaybackStats/History/${id}`)
+  },
+
+  async getPlaybackStatsSettings(): Promise<PlaybackStatsSettings> {
+    return request('GET', '/Linlang/PlaybackStats/Settings')
+  },
+
+  async updatePlaybackStatsSettings(payload: {
+    Enabled: boolean
+    RetentionDays: number
+    IgnoreShortPlays: boolean
+    MinDurationSecs: number
+    IgnoredUserIds: string[]
+  }): Promise<PlaybackStatsSettings> {
+    return request('POST', '/Linlang/PlaybackStats/Settings', payload)
+  },
+
+  async cleanupPlaybackStats(mode: 'expired' | 'unknown_users'): Promise<{ DeletedCount: number }> {
+    return request('POST', '/Linlang/PlaybackStats/Cleanup', { Mode: mode })
   },
 
   async updateServerConfiguration(config: Partial<ServerConfiguration>) {

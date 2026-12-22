@@ -42,5 +42,7 @@ mod clouddrive_test;
 mod webhooks_test;
 // Trakt & DuckLog bidirectional watch-tracking integration
 mod scrobble_test;
+// Playback Reporting, Admin Statistics & Embyboss standard API compat
+mod playback_reporting_test;
 // Content-identity UserDataKey decoupling & multi-version scrape deduplication
 mod user_data_decoupling_test;

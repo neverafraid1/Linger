@@ -304,6 +304,58 @@ pub(crate) async fn start_fs_watcher(
                         )
                         .await
                     });
+                } else if key == emby_db::repo::tasks::CLEAN_PLAYBACK_REPORTING_TASK_KEY {
+                    let state = state_for_events.clone();
+                    let task_state = state.clone();
+                    let task_key = key.clone();
+                    spawn_supervised_scheduled_task(state, key, async move {
+                        let (cancel_rx, _cancel_guard) =
+                            task_state.register_task_cancellation(&task_key);
+                        if emby_db::repo::tasks::is_cancelling(&task_state.db, &task_key)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            return Ok(());
+                        }
+                        let cfg = match emby_db::repo::settings::get(
+                            &task_state.db,
+                            emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY,
+                        )
+                        .await
+                        {
+                            Ok(Some(raw)) => {
+                                emby_core::playback_reporting::PlaybackReportingConfig::from_json_str(
+                                    &raw,
+                                )
+                            }
+                            Ok(None) => {
+                                emby_core::playback_reporting::PlaybackReportingConfig::default()
+                            }
+                            Err(err) => return Err(format!("Cannot load playback reporting config: {err}")),
+                        };
+                        if cfg.retention_days <= 0 {
+                            info!("Playback reporting retention_days is 0; skipping history prune");
+                            return Ok(());
+                        }
+                        let cutoff = chrono::Utc::now()
+                            - chrono::Duration::days(i64::from(cfg.retention_days));
+                        let deleted = emby_db::repo::playback_reporting::delete_older_than_batched(
+                            &task_state.db,
+                            cutoff,
+                            1_000,
+                            Some(&cancel_rx),
+                        )
+                        .await
+                        .map_err(|err| format!("Failed to prune playback history: {err}"))?;
+                        if deleted > 0 {
+                            info!(
+                                deleted,
+                                retention_days = cfg.retention_days,
+                                "Pruned expired playback reporting records"
+                            );
+                        }
+                        Ok(())
+                    });
                 } else {
                     match emby_db::repo::tasks::finish_by_key(
                         &state_for_events.db,

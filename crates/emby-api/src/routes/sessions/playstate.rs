@@ -1,5 +1,62 @@
 use super::*;
 
+fn extract_request_ip(
+    headers: &axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Option<String> {
+    if let Some(xff) = headers
+        .get("X-Forwarded-For")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(xff.to_string());
+    }
+    if let Some(real_ip) = headers
+        .get("X-Real-IP")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(real_ip.to_string());
+    }
+    connect_info.map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
+}
+
+fn extract_request_device_name(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("X-Emby-Device-Name")
+        .or_else(|| headers.get("X-MediaBrowser-Device-Name"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| crate::middleware::auth::parse_emby_auth_headers(headers).device)
+}
+
+fn resolve_reporting_play_method(
+    state: &ApiState,
+    reported: Option<&emby_dto::enums::PlayMethod>,
+    play_session_id: Option<&str>,
+    device_id: &str,
+    item_id: Option<Uuid>,
+) -> Option<String> {
+    if let Some(method) = reported {
+        let label = match method {
+            emby_dto::enums::PlayMethod::DirectPlay => "DirectPlay",
+            emby_dto::enums::PlayMethod::DirectStream => "DirectStream",
+            emby_dto::enums::PlayMethod::Transcode => "Transcode",
+        };
+        return Some(label.to_string());
+    }
+    let item_str = item_id.map(|id| id.to_string());
+    state
+        .transcode_manager
+        .active_play_method(play_session_id, device_id, item_str.as_deref())
+        .map(ToString::to_string)
+}
+
 pub(super) fn playback_user_id(
     auth: &AuthenticatedUser,
     requested_user_id: Option<&str>,
@@ -71,93 +128,124 @@ async fn resolve_playback_media_item(
 pub(super) async fn report_playback_started(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<PlaybackReportQuery>,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
+    let occurred_at = chrono::Utc::now();
     let body = merge_playback_report(parse_playback_body(body)?, &q);
     let playback_user = playback_user_id(&auth, q.user_id.as_deref())?;
+    let remote_ip = extract_request_ip(&headers, connect_info);
+    let device_name = extract_request_device_name(&headers);
+    let lifecycle_lock = state.playback_lifecycle_lock(&auth.session_id);
+    let _lifecycle_guard = lifecycle_lock.lock().await;
     tracing::info!(
         item_id = ?body.item_id,
         position_ticks = ?body.position_ticks,
         is_paused = body.is_paused.unwrap_or(false),
         "playback started report"
     );
-    if let Some(item_id_str) = &body.item_id {
-        if let Some(item_id) = resolve_playback_report_item_id(&state, item_id_str).await? {
-            let item = resolve_playback_media_item(
-                &state,
-                playback_user,
-                item_id,
-                body.media_source_id.as_deref(),
-            )
-            .await?;
-            let pos = body.position_ticks.unwrap_or(0);
-            emby_db::repo::sessions::update_now_playing(
+    if let Some(item_id_str) = &body.item_id
+        && let Some(item_id) = resolve_playback_report_item_id(&state, item_id_str).await?
+    {
+        let item = resolve_playback_media_item(
+            &state,
+            playback_user,
+            item_id,
+            body.media_source_id.as_deref(),
+        )
+        .await?;
+        let pos = body.position_ticks.unwrap_or(0);
+        emby_db::repo::sessions::update_now_playing(
+            &state.db,
+            &auth.session_id,
+            Some(item_id),
+            Some(pos),
+        )
+        .await?;
+        if let Some(user_id) = playback_user {
+            emby_db::repo::playstate::record_playback_started(
                 &state.db,
-                &auth.session_id,
-                Some(item_id),
-                Some(pos),
+                user_id,
+                item_id,
+                occurred_at,
             )
             .await?;
-            if let Some(user_id) = playback_user {
-                emby_db::repo::playstate::record_playback_started(
-                    &state.db,
-                    user_id,
-                    item_id,
-                    chrono::Utc::now(),
-                )
-                .await?;
-                state.invalidate_user_media_read_cache(user_id).await;
-                activity::record_playback_event(&state, &auth, user_id, item_id, true).await?;
-            }
-            let resolved_item_id = item.as_ref().map(|item| item.id).unwrap_or(item_id);
-            let item_runtime = item.as_ref().and_then(|item| item.run_time_ticks);
-            let item_library_id = item.as_ref().map(|item| item.library_id);
-            let item_path = item.and_then(|item| item.path);
-            state.cache_playback_runtime(
-                &auth.session_id,
-                item_id,
-                resolved_item_id,
-                item_library_id,
-                body.media_source_id.clone(),
-                item_runtime,
-                item_path.clone(),
-            );
-            trigger_clouddrive_prefetch_start(
-                &state,
-                &auth.session_id,
-                body.play_session_id.clone(),
-                item_path,
-            );
+            state.invalidate_user_media_read_cache(user_id).await;
+            activity::record_playback_event(&state, &auth, user_id, item_id, true).await?;
+        }
+        let resolved_item_id = item.as_ref().map(|item| item.id).unwrap_or(item_id);
+        let item_runtime = item.as_ref().and_then(|item| item.run_time_ticks);
+        let item_library_id = item.as_ref().map(|item| item.library_id);
+        let item_path = item.and_then(|item| item.path);
+        let play_method = resolve_reporting_play_method(
+            &state,
+            body.play_method.as_ref(),
+            body.play_session_id.as_deref(),
+            &auth.device_id,
+            Some(resolved_item_id),
+        );
+        state.cache_playback_runtime(
+            &auth.session_id,
+            item_id,
+            resolved_item_id,
+            item_library_id,
+            body.media_source_id.clone(),
+            body.play_session_id.clone(),
+            item_runtime,
+            item_path.clone(),
+        );
+        trigger_clouddrive_prefetch_start(
+            &state,
+            &auth.session_id,
+            body.play_session_id.clone(),
+            item_path,
+        );
+        state
+            .inner
+            .emit_webhook(emby_core::webhook::WebhookEvent::Playback {
+                kind: emby_core::webhook::PlaybackWebhookKind::Start,
+                user_id: playback_user,
+                item_id: resolved_item_id,
+                library_id: item_library_id,
+                session_id: auth.session_id.clone(),
+                device_id: auth.device_id.clone(),
+                position_ticks: Some(pos),
+                played_to_completion: false,
+                play_session_id: body.play_session_id.clone(),
+                media_source_id: body.media_source_id.clone(),
+            });
+        if let Some(user_id) = playback_user {
             state
                 .inner
-                .emit_webhook(emby_core::webhook::WebhookEvent::Playback {
-                    kind: emby_core::webhook::PlaybackWebhookKind::Start,
-                    user_id: playback_user,
+                .emit_scrobble(emby_core::scrobble::ScrobbleEvent::Playback {
+                    kind: emby_core::scrobble::ScrobblePlaybackKind::Start,
+                    user_id,
                     item_id: resolved_item_id,
                     library_id: item_library_id,
                     session_id: auth.session_id.clone(),
-                    device_id: auth.device_id.clone(),
-                    position_ticks: Some(pos),
-                    played_to_completion: false,
                     play_session_id: body.play_session_id.clone(),
-                    media_source_id: body.media_source_id.clone(),
+                    position_ticks: Some(pos),
+                    run_time_ticks: item_runtime,
+                    played_to_completion: false,
                 });
-            if let Some(user_id) = playback_user {
-                state
-                    .inner
-                    .emit_scrobble(emby_core::scrobble::ScrobbleEvent::Playback {
-                        kind: emby_core::scrobble::ScrobblePlaybackKind::Start,
-                        user_id,
-                        item_id: resolved_item_id,
-                        library_id: item_library_id,
-                        session_id: auth.session_id.clone(),
-                        play_session_id: body.play_session_id.clone(),
-                        position_ticks: Some(pos),
-                        run_time_ticks: item_runtime,
-                        played_to_completion: false,
-                    });
-            }
+            state.inner.emit_playback_reporting(
+                emby_core::playback_reporting::PlaybackReportingEvent::Start {
+                    session_id: auth.session_id.clone(),
+                    user_id,
+                    logical_item_id: item_id,
+                    item_id: resolved_item_id,
+                    play_session_id: body.play_session_id.clone(),
+                    play_method,
+                    is_paused: effective_is_paused(&body).unwrap_or(false),
+                    client_name: auth.client_name.clone(),
+                    device_id: auth.device_id.clone(),
+                    device_name,
+                    remote_address: remote_ip,
+                    occurred_at,
+                },
+            );
         }
     }
     let _ = update_playback_runtime_state(&state, &auth.session_id, &body, true).await?;
@@ -168,11 +256,18 @@ pub(super) async fn report_playback_started(
 pub(super) async fn report_playback_progress(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<PlaybackReportQuery>,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
+    let occurred_at = chrono::Utc::now();
     let body = merge_playback_report(parse_playback_body(body)?, &q);
     let playback_user = playback_user_id(&auth, q.user_id.as_deref())?;
+    let remote_ip = extract_request_ip(&headers, connect_info);
+    let device_name = extract_request_device_name(&headers);
+    let lifecycle_lock = state.playback_lifecycle_lock(&auth.session_id);
+    let _lifecycle_guard = lifecycle_lock.lock().await;
     tracing::debug!(
         item_id = ?body.item_id,
         position_ticks = ?body.position_ticks,
@@ -180,118 +275,126 @@ pub(super) async fn report_playback_progress(
         event = ?body.event_name,
         "playback progress report"
     );
+    let mut logical_item_id: Option<Uuid> = None;
     let mut resolved_item_id: Option<Uuid> = None;
     let mut resolved_library_id: Option<Uuid> = None;
     let mut resolved_runtime_ticks: Option<i64> = None;
-    if let Some(item_id_str) = &body.item_id {
-        if let Some(item_id) = resolve_playback_report_item_id(&state, item_id_str).await? {
-            // Playback start already authorizes the item and caches its runtime
-            // (including `Some(None)` for unprobed remote STRM items). If a
-            // client skips `/Sessions/Playing` and goes straight to `/Progress`,
-            // authorize once on cache miss, cache the runtime, and mark the
-            // session's now-playing item so batched progress persists reliably.
-            let pos = body.position_ticks.unwrap_or(0);
-            let (run_time_ticks, item_path) = match state.cached_playback_runtime(
-                &auth.session_id,
-                item_id,
-                body.media_source_id.as_deref(),
-            ) {
-                Some(cached) => {
-                    resolved_item_id = Some(cached.resolved_item_id);
-                    resolved_library_id = cached.library_id;
-                    resolved_runtime_ticks = cached.run_time_ticks;
-                    (cached.run_time_ticks, cached.item_path)
-                }
-                None => {
-                    let item = resolve_playback_media_item(
-                        &state,
-                        playback_user,
-                        item_id,
-                        body.media_source_id.as_deref(),
-                    )
-                    .await?;
-                    let version_id = item.as_ref().map(|item| item.id).unwrap_or(item_id);
-                    resolved_item_id = Some(version_id);
-                    resolved_library_id = item.as_ref().map(|item| item.library_id);
-                    let runtime = item.as_ref().and_then(|item| item.run_time_ticks);
-                    resolved_runtime_ticks = runtime;
-                    let path = item.and_then(|item| item.path);
-                    state.cache_playback_runtime(
-                        &auth.session_id,
-                        item_id,
-                        version_id,
-                        resolved_library_id,
-                        body.media_source_id.clone(),
-                        runtime,
-                        path.clone(),
-                    );
-                    emby_db::repo::sessions::update_now_playing(
-                        &state.db,
-                        &auth.session_id,
-                        Some(item_id),
-                        Some(pos),
-                    )
-                    .await?;
-                    (runtime, path)
-                }
-            };
-            trigger_clouddrive_prefetch_progress(
-                &state,
-                &auth.session_id,
-                body.play_session_id.clone(),
-                item_path,
-                pos,
-                run_time_ticks,
-            );
-            if body.played_to_completion == Some(true)
-                && let Some(user_id) = playback_user
-            {
-                // Completion marks an episode/movie as watched and must never
-                // be dropped when the lossy progress heartbeat channel is full.
-                emby_db::repo::playstate::record_playback_progress(
-                    &state.db,
-                    user_id,
+    if let Some(item_id_str) = &body.item_id
+        && let Some(item_id) = resolve_playback_report_item_id(&state, item_id_str).await?
+    {
+        logical_item_id = Some(item_id);
+        // Playback start already authorizes the item and caches its runtime
+        // (including `Some(None)` for unprobed remote STRM items). If a
+        // client skips `/Sessions/Playing` and goes straight to `/Progress`,
+        // authorize once on cache miss, cache the runtime, and mark the
+        // session's now-playing item so batched progress persists reliably.
+        let pos = body.position_ticks.unwrap_or(0);
+        let (run_time_ticks, item_path) = match state.cached_playback_runtime(
+            &auth.session_id,
+            item_id,
+            body.media_source_id.as_deref(),
+        ) {
+            Some(cached) => {
+                state.bind_playback_runtime_play_session_id(
+                    &auth.session_id,
                     item_id,
-                    pos,
-                    run_time_ticks,
-                    Some(true),
-                    chrono::Utc::now(),
+                    body.play_session_id.as_deref(),
+                );
+                resolved_item_id = Some(cached.resolved_item_id);
+                resolved_library_id = cached.library_id;
+                resolved_runtime_ticks = cached.run_time_ticks;
+                (cached.run_time_ticks, cached.item_path)
+            }
+            None => {
+                let item = resolve_playback_media_item(
+                    &state,
+                    playback_user,
+                    item_id,
+                    body.media_source_id.as_deref(),
                 )
                 .await?;
-                state.invalidate_user_media_read_cache(user_id).await;
-                if state.mark_playback_scrobble_completed(&auth.session_id, item_id) {
-                    state
-                        .inner
-                        .emit_scrobble(emby_core::scrobble::ScrobbleEvent::Playback {
-                            kind: emby_core::scrobble::ScrobblePlaybackKind::Stop,
-                            user_id,
-                            item_id: resolved_item_id.unwrap_or(item_id),
-                            library_id: resolved_library_id,
-                            session_id: auth.session_id.clone(),
-                            play_session_id: body.play_session_id.clone(),
-                            position_ticks: Some(pos),
-                            run_time_ticks,
-                            played_to_completion: true,
-                        });
-                }
-            } else if pos > 0
-                && let Err(error) = state.playback_progress_tx.try_send(PlaybackProgressUpdate {
-                    session_id: auth.session_id.clone(),
-                    user_id: playback_user.unwrap_or(Uuid::nil()),
+                let version_id = item.as_ref().map(|item| item.id).unwrap_or(item_id);
+                resolved_item_id = Some(version_id);
+                resolved_library_id = item.as_ref().map(|item| item.library_id);
+                let runtime = item.as_ref().and_then(|item| item.run_time_ticks);
+                resolved_runtime_ticks = runtime;
+                let path = item.and_then(|item| item.path);
+                state.cache_playback_runtime(
+                    &auth.session_id,
                     item_id,
-                    position_ticks: pos,
-                    run_time_ticks,
-                    played_to_completion: body.played_to_completion,
-                    reported_at: chrono::Utc::now(),
-                })
-            {
-                match error {
-                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                        tracing::debug!(session_id = %auth.session_id, "playback progress queue full; coalescing heartbeat");
-                    }
-                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                        tracing::warn!(session_id = %auth.session_id, "playback progress worker channel closed");
-                    }
+                    version_id,
+                    resolved_library_id,
+                    body.media_source_id.clone(),
+                    body.play_session_id.clone(),
+                    runtime,
+                    path.clone(),
+                );
+                emby_db::repo::sessions::update_now_playing(
+                    &state.db,
+                    &auth.session_id,
+                    Some(item_id),
+                    Some(pos),
+                )
+                .await?;
+                (runtime, path)
+            }
+        };
+        trigger_clouddrive_prefetch_progress(
+            &state,
+            &auth.session_id,
+            body.play_session_id.clone(),
+            item_path,
+            pos,
+            run_time_ticks,
+        );
+        if body.played_to_completion == Some(true)
+            && let Some(user_id) = playback_user
+        {
+            // Completion marks an episode/movie as watched and must never
+            // be dropped when the lossy progress heartbeat channel is full.
+            emby_db::repo::playstate::record_playback_progress(
+                &state.db,
+                user_id,
+                item_id,
+                pos,
+                run_time_ticks,
+                Some(true),
+                occurred_at,
+            )
+            .await?;
+            state.invalidate_user_media_read_cache(user_id).await;
+            if state.mark_playback_scrobble_completed(&auth.session_id, item_id) {
+                state
+                    .inner
+                    .emit_scrobble(emby_core::scrobble::ScrobbleEvent::Playback {
+                        kind: emby_core::scrobble::ScrobblePlaybackKind::Stop,
+                        user_id,
+                        item_id: resolved_item_id.unwrap_or(item_id),
+                        library_id: resolved_library_id,
+                        session_id: auth.session_id.clone(),
+                        play_session_id: body.play_session_id.clone(),
+                        position_ticks: Some(pos),
+                        run_time_ticks,
+                        played_to_completion: true,
+                    });
+            }
+        } else if pos > 0
+            && let Err(error) = state.playback_progress_tx.try_send(PlaybackProgressUpdate {
+                session_id: auth.session_id.clone(),
+                user_id: playback_user.unwrap_or(Uuid::nil()),
+                item_id,
+                position_ticks: pos,
+                run_time_ticks,
+                played_to_completion: body.played_to_completion,
+                reported_at: occurred_at,
+            })
+        {
+            match error {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                    tracing::debug!(session_id = %auth.session_id, "playback progress queue full; coalescing heartbeat");
+                }
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    tracing::warn!(session_id = %auth.session_id, "playback progress worker channel closed");
                 }
             }
         }
@@ -299,12 +402,41 @@ pub(super) async fn report_playback_progress(
     if resolved_item_id.is_none()
         && let Some(cached) = state.cached_session_playback_runtime(&auth.session_id)
     {
+        logical_item_id = Some(cached.item_id);
         resolved_item_id = Some(cached.resolved_item_id);
         resolved_library_id = cached.library_id;
         resolved_runtime_ticks = cached.run_time_ticks;
     }
     let pause_transition =
         update_playback_runtime_state(&state, &auth.session_id, &body, false).await?;
+    // Always emit a PlaybackReporting progress heartbeat (independent of
+    // pause transitions or scrobble state) so continuous uninterrupted playback
+    // stays fresh past the 2-minute staleness threshold.
+    if let Some(user_id) = playback_user {
+        let play_method = resolve_reporting_play_method(
+            &state,
+            body.play_method.as_ref(),
+            body.play_session_id.as_deref(),
+            &auth.device_id,
+            resolved_item_id,
+        );
+        state.inner.emit_playback_reporting(
+            emby_core::playback_reporting::PlaybackReportingEvent::Progress {
+                session_id: auth.session_id.clone(),
+                user_id,
+                logical_item_id,
+                item_id: resolved_item_id,
+                play_session_id: body.play_session_id.clone(),
+                play_method,
+                is_paused: effective_is_paused(&body),
+                client_name: auth.client_name.clone(),
+                device_id: auth.device_id.clone(),
+                device_name,
+                remote_address: remote_ip,
+                occurred_at,
+            },
+        );
+    }
     if let (Some(transition), Some(item_id)) = (pause_transition, resolved_item_id) {
         let kind = match transition {
             PauseTransition::Paused => emby_core::webhook::PlaybackWebhookKind::Pause,
@@ -352,11 +484,20 @@ pub(super) async fn report_playback_progress(
 }
 
 pub(super) async fn ping_playback(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<PlaybackPingQuery>,
 ) -> AppResult<impl IntoResponse> {
     // Emby accepts this as a query-only heartbeat. In particular, it must not
     // require a JSON body because several playback clients send no body here.
-    let _play_session_id = required_play_session_id(&query)?;
+    let play_session_id = required_play_session_id(&query)?;
+    state.inner.emit_playback_reporting(
+        emby_core::playback_reporting::PlaybackReportingEvent::Ping {
+            session_id: auth.session_id,
+            play_session_id: play_session_id.to_string(),
+            occurred_at: chrono::Utc::now(),
+        },
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -366,6 +507,7 @@ pub(super) async fn report_playback_stopped(
     Query(q): Query<PlaybackReportQuery>,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
+    let occurred_at = chrono::Utc::now();
     let body = merge_playback_report(parse_playback_body(body)?, &q);
     if let Some(play_session_id) = body
         .play_session_id
@@ -378,16 +520,26 @@ pub(super) async fn report_playback_stopped(
             .await;
     }
     let playback_user = playback_user_id(&auth, q.user_id.as_deref())?;
+    let lifecycle_lock = state.playback_lifecycle_lock(&auth.session_id);
+    let _lifecycle_guard = lifecycle_lock.lock().await;
     tracing::info!(
         item_id = ?body.item_id,
         position_ticks = ?body.position_ticks,
         "playback stopped report"
     );
     let mut stopped_item_path: Option<String> = None;
+    let mut stopped_logical_item_id: Option<Uuid> = None;
     let mut stopped_webhook_ctx: Option<(Uuid, Option<Uuid>, Option<i64>, bool)> = None;
+    let mut clear_session_now_playing = false;
     if let Some(item_id_str) = &body.item_id {
         if let Some(item_id) = resolve_playback_report_item_id(&state, item_id_str).await? {
-            let cached_stopped = state.clear_playback_runtime(&auth.session_id);
+            stopped_logical_item_id = Some(item_id);
+            let (matched_active, cached_stopped) = state.clear_playback_runtime_if_matches(
+                &auth.session_id,
+                Some(item_id),
+                body.play_session_id.as_deref(),
+            );
+            clear_session_now_playing = matched_active;
             let item = resolve_playback_media_item(
                 &state,
                 playback_user,
@@ -448,21 +600,30 @@ pub(super) async fn report_playback_stopped(
                     pos,
                     run_time_ticks,
                     body.played_to_completion,
-                    chrono::Utc::now(),
+                    occurred_at,
                 )
                 .await?;
                 state.invalidate_user_media_read_cache(user_id).await;
                 activity::record_playback_event(&state, &auth, user_id, item_id, false).await?;
             }
         }
-    } else if let Some(cached) = state.clear_playback_runtime(&auth.session_id) {
-        stopped_item_path = cached.item_path;
-        stopped_webhook_ctx = Some((
-            cached.resolved_item_id,
-            cached.library_id,
-            cached.run_time_ticks,
-            cached.scrobble_completion_sent,
-        ));
+    } else {
+        let (matched_active, cached_stopped) = state.clear_playback_runtime_if_matches(
+            &auth.session_id,
+            None,
+            body.play_session_id.as_deref(),
+        );
+        clear_session_now_playing = matched_active;
+        if let Some(cached) = cached_stopped {
+            stopped_logical_item_id = Some(cached.item_id);
+            stopped_item_path = cached.item_path;
+            stopped_webhook_ctx = Some((
+                cached.resolved_item_id,
+                cached.library_id,
+                cached.run_time_ticks,
+                cached.scrobble_completion_sent,
+            ));
+        }
     }
     trigger_clouddrive_prefetch_stopped(
         &state,
@@ -470,13 +631,33 @@ pub(super) async fn report_playback_stopped(
         body.play_session_id.clone(),
         stopped_item_path,
     );
-    emby_db::repo::sessions::update_now_playing(&state.db, &auth.session_id, None, None).await?;
-    update_session_runtime_state(&state, &auth.session_id, |session_state| {
-        session_state.remove(PLAY_QUEUE_STATE_KEY);
-        session_state.remove(PLAYER_STATE_KEY);
-        session_state.remove(CURRENT_PLAYLIST_ITEM_ID_KEY);
-    })
-    .await?;
+    if clear_session_now_playing
+        && emby_db::repo::sessions::clear_now_playing_if_matches(
+            &state.db,
+            &auth.session_id,
+            stopped_logical_item_id,
+        )
+        .await?
+    {
+        update_session_runtime_state(&state, &auth.session_id, |session_state| {
+            session_state.remove(PLAY_QUEUE_STATE_KEY);
+            session_state.remove(PLAYER_STATE_KEY);
+            session_state.remove(CURRENT_PLAYLIST_ITEM_ID_KEY);
+        })
+        .await?;
+    }
+    if let Some(user_id) = playback_user {
+        state.inner.emit_playback_reporting(
+            emby_core::playback_reporting::PlaybackReportingEvent::Stop {
+                session_id: auth.session_id.clone(),
+                user_id,
+                logical_item_id: stopped_logical_item_id,
+                item_id: stopped_webhook_ctx.map(|(id, _, _, _)| id),
+                play_session_id: body.play_session_id.clone(),
+                occurred_at,
+            },
+        );
+    }
     if let Some((item_id, library_id, run_time_ticks, scrobble_already_completed)) =
         stopped_webhook_ctx
     {
@@ -620,10 +801,13 @@ pub(super) async fn mark_unplayed(
 pub(super) async fn report_user_playing(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path((user_id_str, id_str)): Path<(String, String)>,
     Query(q): Query<PlaybackReportQuery>,
     body: Option<Json<Value>>,
 ) -> AppResult<impl IntoResponse> {
+    let occurred_at = chrono::Utc::now();
     let user_id = Uuid::parse_str(&user_id_str)
         .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
     if !auth.is_admin && auth.user_id != user_id {
@@ -631,6 +815,10 @@ pub(super) async fn report_user_playing(
             "Cannot update another user's data".into(),
         ));
     }
+    let remote_ip = extract_request_ip(&headers, connect_info);
+    let device_name = extract_request_device_name(&headers);
+    let lifecycle_lock = state.playback_lifecycle_lock(&auth.session_id);
+    let _lifecycle_guard = lifecycle_lock.lock().await;
     let item_id = parse_session_media_id(&state, &id_str).await?;
     let initial_item = require_item_access(&state, user_id, item_id).await?;
     let report = legacy_user_playback_report(body.as_deref(), &q, initial_item.public_id);
@@ -642,6 +830,13 @@ pub(super) async fn report_user_playing(
     )
     .await?
     .unwrap_or(initial_item);
+    let play_method = resolve_reporting_play_method(
+        &state,
+        report.play_method.as_ref(),
+        report.play_session_id.as_deref(),
+        &auth.device_id,
+        Some(item.id),
+    );
     emby_db::repo::sessions::update_now_playing(
         &state.db,
         &auth.session_id,
@@ -649,13 +844,8 @@ pub(super) async fn report_user_playing(
         report.position_ticks,
     )
     .await?;
-    emby_db::repo::playstate::record_playback_started(
-        &state.db,
-        user_id,
-        item_id,
-        chrono::Utc::now(),
-    )
-    .await?;
+    emby_db::repo::playstate::record_playback_started(&state.db, user_id, item_id, occurred_at)
+        .await?;
     state.invalidate_user_media_read_cache(user_id).await;
     state.cache_playback_runtime(
         &auth.session_id,
@@ -663,6 +853,7 @@ pub(super) async fn report_user_playing(
         item.id,
         Some(item.library_id),
         report.media_source_id.clone(),
+        report.play_session_id.clone(),
         item.run_time_ticks,
         item.path.clone(),
     );
@@ -701,6 +892,22 @@ pub(super) async fn report_user_playing(
             run_time_ticks: item.run_time_ticks,
             played_to_completion: false,
         });
+    state.inner.emit_playback_reporting(
+        emby_core::playback_reporting::PlaybackReportingEvent::Start {
+            session_id: auth.session_id.clone(),
+            user_id,
+            logical_item_id: item_id,
+            item_id: item.id,
+            play_session_id: report.play_session_id.clone(),
+            play_method,
+            is_paused: effective_is_paused(&report).unwrap_or(false),
+            client_name: auth.client_name.clone(),
+            device_id: auth.device_id.clone(),
+            device_name,
+            remote_address: remote_ip,
+            occurred_at,
+        },
+    );
     state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -712,6 +919,7 @@ pub(super) async fn report_user_stopped(
     Query(q): Query<PlaybackReportQuery>,
     body: Option<Json<Value>>,
 ) -> AppResult<impl IntoResponse> {
+    let occurred_at = chrono::Utc::now();
     let user_id = Uuid::parse_str(&user_id_str)
         .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
     if !auth.is_admin && auth.user_id != user_id {
@@ -719,6 +927,8 @@ pub(super) async fn report_user_stopped(
             "Cannot update another user's data".into(),
         ));
     }
+    let lifecycle_lock = state.playback_lifecycle_lock(&auth.session_id);
+    let _lifecycle_guard = lifecycle_lock.lock().await;
     let item_id = parse_session_media_id(&state, &id_str).await?;
     let initial_item = require_item_access(&state, user_id, item_id).await?;
     let report = legacy_user_playback_report(body.as_deref(), &q, initial_item.public_id);
@@ -740,7 +950,11 @@ pub(super) async fn report_user_stopped(
             .stop_for_device(play_session_id, &auth.device_id)
             .await;
     }
-    let cached_stopped = state.clear_playback_runtime(&auth.session_id);
+    let (matched_active, cached_stopped) = state.clear_playback_runtime_if_matches(
+        &auth.session_id,
+        Some(item_id),
+        report.play_session_id.as_deref(),
+    );
     let omit_ms = report
         .media_source_id
         .as_deref()
@@ -783,18 +997,36 @@ pub(super) async fn report_user_stopped(
         report.position_ticks.unwrap_or(0),
         effective_runtime,
         report.played_to_completion,
-        chrono::Utc::now(),
+        occurred_at,
     )
     .await?;
     state.invalidate_user_media_read_cache(user_id).await;
     activity::record_playback_event(&state, &auth, user_id, item_id, false).await?;
-    emby_db::repo::sessions::update_now_playing(&state.db, &auth.session_id, None, None).await?;
-    update_session_runtime_state(&state, &auth.session_id, |session_state| {
-        session_state.remove(PLAY_QUEUE_STATE_KEY);
-        session_state.remove(PLAYER_STATE_KEY);
-        session_state.remove(CURRENT_PLAYLIST_ITEM_ID_KEY);
-    })
-    .await?;
+    if matched_active
+        && emby_db::repo::sessions::clear_now_playing_if_matches(
+            &state.db,
+            &auth.session_id,
+            Some(item_id),
+        )
+        .await?
+    {
+        update_session_runtime_state(&state, &auth.session_id, |session_state| {
+            session_state.remove(PLAY_QUEUE_STATE_KEY);
+            session_state.remove(PLAYER_STATE_KEY);
+            session_state.remove(CURRENT_PLAYLIST_ITEM_ID_KEY);
+        })
+        .await?;
+    }
+    state.inner.emit_playback_reporting(
+        emby_core::playback_reporting::PlaybackReportingEvent::Stop {
+            session_id: auth.session_id.clone(),
+            user_id,
+            logical_item_id: Some(item_id),
+            item_id: Some(resolved_item_id),
+            play_session_id: report.play_session_id.clone(),
+            occurred_at,
+        },
+    );
     let scrobble_already_completed = matching_cached
         .as_ref()
         .is_some_and(|snap| snap.scrobble_completion_sent);
@@ -839,10 +1071,13 @@ pub(super) async fn report_user_stopped(
 pub(super) async fn report_user_progress(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path((user_id_str, id_str)): Path<(String, String)>,
     Query(q): Query<PlaybackReportQuery>,
     body: Option<Json<Value>>,
 ) -> AppResult<impl IntoResponse> {
+    let occurred_at = chrono::Utc::now();
     let user_id = Uuid::parse_str(&user_id_str)
         .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
     if !auth.is_admin && auth.user_id != user_id {
@@ -850,17 +1085,13 @@ pub(super) async fn report_user_progress(
             "Cannot update another user's data".into(),
         ));
     }
+    let remote_ip = extract_request_ip(&headers, connect_info);
+    let device_name = extract_request_device_name(&headers);
+    let lifecycle_lock = state.playback_lifecycle_lock(&auth.session_id);
+    let _lifecycle_guard = lifecycle_lock.lock().await;
     let item_id = parse_session_media_id(&state, &id_str).await?;
     let initial_item = require_item_access(&state, user_id, item_id).await?;
     let report = legacy_user_playback_report(body.as_deref(), &q, initial_item.public_id);
-    let item = resolve_playback_media_item(
-        &state,
-        Some(user_id),
-        item_id,
-        report.media_source_id.as_deref(),
-    )
-    .await?
-    .unwrap_or(initial_item);
     if report
         .play_session_id
         .as_deref()
@@ -872,14 +1103,64 @@ pub(super) async fn report_user_progress(
             message: "Value cannot be null. (Parameter 'key')".into(),
         });
     }
+    let omit_ms = report
+        .media_source_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty());
+    let cached_legacy = if omit_ms {
+        state.cached_playback_runtime(&auth.session_id, item_id, None)
+    } else {
+        None
+    };
+    let (resolved_item_id, resolved_library_id, resolved_runtime, resolved_path) =
+        if let Some(cached) = cached_legacy {
+            state.bind_playback_runtime_play_session_id(
+                &auth.session_id,
+                item_id,
+                report.play_session_id.as_deref(),
+            );
+            (
+                cached.resolved_item_id,
+                cached.library_id.unwrap_or(initial_item.library_id),
+                cached.run_time_ticks.or(initial_item.run_time_ticks),
+                cached.item_path.or(initial_item.path),
+            )
+        } else {
+            let item = resolve_playback_media_item(
+                &state,
+                Some(user_id),
+                item_id,
+                report.media_source_id.as_deref(),
+            )
+            .await?
+            .unwrap_or(initial_item);
+            state.cache_playback_runtime(
+                &auth.session_id,
+                item_id,
+                item.id,
+                Some(item.library_id),
+                report.media_source_id.clone(),
+                report.play_session_id.clone(),
+                item.run_time_ticks,
+                item.path.clone(),
+            );
+            (item.id, item.library_id, item.run_time_ticks, item.path)
+        };
+    let play_method = resolve_reporting_play_method(
+        &state,
+        report.play_method.as_ref(),
+        report.play_session_id.as_deref(),
+        &auth.device_id,
+        Some(resolved_item_id),
+    );
     emby_db::repo::playstate::record_playback_progress(
         &state.db,
         user_id,
         item_id,
         report.position_ticks.unwrap_or(0),
-        item.run_time_ticks,
+        resolved_runtime,
         report.played_to_completion,
-        chrono::Utc::now(),
+        occurred_at,
     )
     .await?;
     state.invalidate_user_media_read_cache(user_id).await;
@@ -894,9 +1175,9 @@ pub(super) async fn report_user_progress(
         &state,
         &auth.session_id,
         report.play_session_id.clone(),
-        item.path,
+        resolved_path,
         report.position_ticks.unwrap_or(0),
-        item.run_time_ticks,
+        resolved_runtime,
     );
     if report.played_to_completion == Some(true)
         && state.mark_playback_scrobble_completed(&auth.session_id, item_id)
@@ -906,17 +1187,33 @@ pub(super) async fn report_user_progress(
             .emit_scrobble(emby_core::scrobble::ScrobbleEvent::Playback {
                 kind: emby_core::scrobble::ScrobblePlaybackKind::Stop,
                 user_id,
-                item_id: item.id,
-                library_id: Some(item.library_id),
+                item_id: resolved_item_id,
+                library_id: Some(resolved_library_id),
                 session_id: auth.session_id.clone(),
                 play_session_id: report.play_session_id.clone(),
                 position_ticks: report.position_ticks,
-                run_time_ticks: item.run_time_ticks,
+                run_time_ticks: resolved_runtime,
                 played_to_completion: true,
             });
     }
     let pause_transition =
         update_playback_runtime_state(&state, &auth.session_id, &report, false).await?;
+    state.inner.emit_playback_reporting(
+        emby_core::playback_reporting::PlaybackReportingEvent::Progress {
+            session_id: auth.session_id.clone(),
+            user_id,
+            logical_item_id: Some(item_id),
+            item_id: Some(resolved_item_id),
+            play_session_id: report.play_session_id.clone(),
+            play_method,
+            is_paused: effective_is_paused(&report),
+            client_name: auth.client_name.clone(),
+            device_id: auth.device_id.clone(),
+            device_name,
+            remote_address: remote_ip,
+            occurred_at,
+        },
+    );
     if let Some(transition) = pause_transition {
         let kind = match transition {
             PauseTransition::Paused => emby_core::webhook::PlaybackWebhookKind::Pause,
@@ -927,8 +1224,8 @@ pub(super) async fn report_user_progress(
             .emit_webhook(emby_core::webhook::WebhookEvent::Playback {
                 kind,
                 user_id: Some(user_id),
-                item_id: item.id,
-                library_id: Some(item.library_id),
+                item_id: resolved_item_id,
+                library_id: Some(resolved_library_id),
                 session_id: auth.session_id.clone(),
                 device_id: auth.device_id.clone(),
                 position_ticks: report.position_ticks,
@@ -948,12 +1245,12 @@ pub(super) async fn report_user_progress(
                 .emit_scrobble(emby_core::scrobble::ScrobbleEvent::Playback {
                     kind: scrobble_kind,
                     user_id,
-                    item_id: item.id,
-                    library_id: Some(item.library_id),
+                    item_id: resolved_item_id,
+                    library_id: Some(resolved_library_id),
                     session_id: auth.session_id.clone(),
                     play_session_id: report.play_session_id.clone(),
                     position_ticks: report.position_ticks,
-                    run_time_ticks: item.run_time_ticks,
+                    run_time_ticks: resolved_runtime,
                     played_to_completion: report.played_to_completion.unwrap_or(false),
                 });
         }

@@ -635,14 +635,22 @@ pub(super) async fn instruct_play(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn parse_optional_json_object(body: Bytes) -> AppResult<Value> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice::<Value>(&body)
+        .map_err(|err| AppError::ValidationError(format!("Invalid JSON body: {err}")))
+}
+
 pub(super) async fn playstate_command(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, command)): Path<(String, String)>,
-    body: Option<Json<Value>>,
+    body: Bytes,
 ) -> AppResult<impl IntoResponse> {
     require_session_control(&state, &auth, &id).await?;
-    let body = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
+    let body = parse_optional_json_object(body)?;
     send_playstate_command(&state, &id, auth.user_id, &command, body);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -652,10 +660,10 @@ pub(super) async fn send_message(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(query): Query<MessageQuery>,
-    body: Option<Json<Value>>,
+    body: Bytes,
 ) -> AppResult<impl IntoResponse> {
     require_session_control(&state, &auth, &id).await?;
-    let body = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
+    let body = parse_optional_json_object(body)?;
     let header = query
         .header
         .as_deref()

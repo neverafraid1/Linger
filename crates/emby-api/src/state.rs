@@ -239,6 +239,7 @@ struct PlaybackRuntimeCacheEntry {
     resolved_item_id: Uuid,
     library_id: Option<Uuid>,
     media_source_id: Option<String>,
+    play_session_id: Option<String>,
     run_time_ticks: Option<i64>,
     item_path: Option<String>,
     scrobble_completion_sent: bool,
@@ -333,6 +334,8 @@ pub struct ApiState {
     /// Shared Trakt & DuckLog OAuth/scrobble/sync state (shared with dispatcher
     /// and scheduled tasks).
     pub scrobble: Arc<crate::scrobble::ScrobbleState>,
+    /// Shared Playback Reporting runtime configuration & serialized settings handle.
+    pub playback_reporting: Arc<crate::playback_reporting::PlaybackReportingState>,
     /// Optional process-control channel installed by the server binary.
     /// Test routers and embedded callers deliberately leave this unset.
     server_control_tx: Option<watch::Sender<ServerControl>>,
@@ -365,6 +368,10 @@ pub struct ApiState {
     /// Coalesces repeated admin requests to download the same artwork before
     /// they race to overwrite one image row and cache file.
     remote_image_download_locks: Arc<KeyedAsyncLocks<String>>,
+    /// Serializes playback lifecycle transitions (Start/Progress/Stop) per
+    /// session so delayed Stop requests cannot race with a newly started item
+    /// and clear its runtime cache or database `now_playing_item_id`.
+    playback_lifecycle_locks: Arc<KeyedAsyncLocks<String>>,
     /// Serializes updates to a session's capability JSON. Playback reports
     /// carry a partial player state, so concurrent read-modify-write updates
     /// must not discard queue or remote-control fields.
@@ -422,6 +429,9 @@ impl ApiState {
             clouddrive: CloudDriveService::new(CloudDriveConfig::default()),
             webhooks: Arc::new(crate::webhooks::WebhookService::new()),
             scrobble: Arc::new(crate::scrobble::ScrobbleState::new()),
+            playback_reporting: Arc::new(
+                crate::playback_reporting::PlaybackReportingState::default(),
+            ),
             server_control_tx: None,
             log_filter: None,
             library_scan_tx: None,
@@ -435,6 +445,7 @@ impl ApiState {
             media_read_cache_locks: Arc::new(KeyedAsyncLocks::default()),
             media_extraction_locks: Arc::new(KeyedAsyncLocks::default()),
             remote_image_download_locks: Arc::new(KeyedAsyncLocks::default()),
+            playback_lifecycle_locks: Arc::new(KeyedAsyncLocks::default()),
             session_runtime_locks: Arc::new(KeyedAsyncLocks::default()),
             session_capabilities: Arc::new(DashMap::new()),
             playback_runtimes: Arc::new(DashMap::new()),
@@ -499,6 +510,14 @@ impl ApiState {
 
     pub fn with_scrobble(mut self, scrobble: Arc<crate::scrobble::ScrobbleState>) -> Self {
         self.scrobble = scrobble;
+        self
+    }
+
+    pub fn with_playback_reporting(
+        mut self,
+        playback_reporting: Arc<crate::playback_reporting::PlaybackReportingState>,
+    ) -> Self {
+        self.playback_reporting = playback_reporting;
         self
     }
 
@@ -630,6 +649,11 @@ impl ApiState {
             .map_err(|_| AppError::InternalError("Metadata refresh queue is unavailable".into()))
     }
 
+    pub(crate) fn playback_lifecycle_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        self.playback_lifecycle_locks
+            .lock_for(session_id.to_string())
+    }
+
     pub(crate) fn session_runtime_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
         self.session_runtime_locks.lock_for(session_id.to_string())
     }
@@ -653,6 +677,7 @@ impl ApiState {
             .insert(session_id.to_string(), capabilities);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn cache_playback_runtime(
         &self,
         session_id: &str,
@@ -660,6 +685,7 @@ impl ApiState {
         resolved_item_id: Uuid,
         library_id: Option<Uuid>,
         media_source_id: Option<String>,
+        play_session_id: Option<String>,
         run_time_ticks: Option<i64>,
         item_path: Option<String>,
     ) {
@@ -680,6 +706,11 @@ impl ApiState {
                 resolved_item_id,
                 library_id,
                 media_source_id,
+                play_session_id: play_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
                 run_time_ticks,
                 item_path,
                 scrobble_completion_sent: false,
@@ -736,13 +767,51 @@ impl ApiState {
             .map(|entry| entry.snapshot())
     }
 
-    pub(crate) fn clear_playback_runtime(
+    /// One-way binds a late-arriving `play_session_id` onto an active cached
+    /// playback runtime when `Start` omitted `PlaySessionId`.
+    pub(crate) fn bind_playback_runtime_play_session_id(
         &self,
         session_id: &str,
-    ) -> Option<PlaybackRuntimeSnapshot> {
-        self.playback_runtimes
-            .remove(session_id)
-            .map(|(_, entry)| entry.snapshot())
+        item_id: Uuid,
+        play_session_id: Option<&str>,
+    ) {
+        let Some(ps_id) = play_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Some(mut entry) = self.playback_runtimes.get_mut(session_id)
+            && entry.item_id == item_id
+            && entry.play_session_id.is_none()
+        {
+            entry.play_session_id = Some(ps_id.to_string());
+        }
+    }
+
+    /// Atomically removes and returns the cached playback runtime only when it
+    /// matches the stopping `item_id` (when provided) and `play_session_id`
+    /// (when both cached and incoming are present). Returns `(matched, snapshot)`
+    /// so a delayed Stop for an older item or play session cannot clear a newly
+    /// started playback on the same session.
+    pub(crate) fn clear_playback_runtime_if_matches(
+        &self,
+        session_id: &str,
+        item_id: Option<Uuid>,
+        play_session_id: Option<&str>,
+    ) -> (bool, Option<PlaybackRuntimeSnapshot>) {
+        let incoming_ps = play_session_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut existed = false;
+        let removed = self.playback_runtimes.remove_if(session_id, |_, entry| {
+            existed = true;
+            let item_ok = item_id.is_none_or(|id| entry.item_id == id);
+            let ps_ok = match (entry.play_session_id.as_deref(), incoming_ps) {
+                (Some(cur), Some(inc)) => cur == inc,
+                _ => true,
+            };
+            item_ok && ps_ok
+        });
+        match removed {
+            Some((_, entry)) => (true, Some(entry.snapshot())),
+            None => (!existed, None),
+        }
     }
 
     pub(crate) async fn acquire_image_render_permit(&self) -> AppResult<ImageRenderPermit> {

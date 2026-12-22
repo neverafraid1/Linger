@@ -145,7 +145,11 @@ pub(crate) fn effective_user_policy(policy: &Value) -> Value {
     let mut effective = apply_user_defaults(
         default_user_policy(),
         policy,
-        &["MaxParentalRating", "AuthenticationProviderId"],
+        &[
+            "MaxParentalRating",
+            "AuthenticationProviderId",
+            "BlockedMediaFolders",
+        ],
     );
 
     // Linlang deliberately excludes Live TV/IPTV/DVR. Existing databases may

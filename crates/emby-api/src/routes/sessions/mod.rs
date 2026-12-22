@@ -50,7 +50,7 @@ use playstate::*;
 use runtime::*;
 
 pub(crate) use playstate::build_user_item_data_json;
-pub(crate) use runtime::subscribe_sessions;
+pub(crate) use runtime::{session_player_state, subscribe_sessions};
 
 pub fn router() -> Router<ApiState> {
     Router::new()
