@@ -760,6 +760,83 @@ export interface AdminWsEvent {
   MessageId?: string
 }
 
+export type ScrobbleProviderId = 'trakt' | 'ducklog'
+
+export interface ScrobbleAvailableLibrary {
+  Id: string
+  Name: string
+}
+
+export interface ScrobbleStatus {
+  Provider: ScrobbleProviderId
+  DisplayName: string
+  Configured: boolean
+  Connected: boolean
+  Enabled: boolean
+  RemoteUsername?: string | null
+  SupportsCollection: boolean
+  ScrobbleEnabled: boolean
+  SyncManualPlaystate: boolean
+  SyncFavorites: boolean
+  SyncCollection: boolean
+  ImportWatchedEnabled: boolean
+  ImportPlaybackProgress: boolean
+  SkipUnwatchedImport: boolean
+  ExcludedLibraryIds: string[]
+  AvailableLibraries: ScrobbleAvailableLibrary[]
+  LastSyncAt?: string | null
+  LastError?: string | null
+}
+
+export interface ScrobbleDeviceCodeStart {
+  UserCode: string
+  VerificationUrl: string
+  ActivateUrl: string
+  ExpiresIn: number
+  Interval: number
+}
+
+export interface ScrobbleDevicePollResult {
+  Status: 'pending' | 'authorized' | 'expired' | 'denied' | 'not_found' | 'error'
+  Interval: number
+  RemoteUsername?: string | null
+  Error?: string | null
+}
+
+export interface ScrobbleOptionsPayload {
+  Enabled: boolean
+  ScrobbleEnabled: boolean
+  SyncManualPlaystate: boolean
+  SyncFavorites: boolean
+  SyncCollection: boolean
+  ImportWatchedEnabled: boolean
+  ImportPlaybackProgress: boolean
+  SkipUnwatchedImport: boolean
+  ExcludedLibraryIds: string[]
+}
+
+export interface ScrobbleImportReport {
+  MoviesMarked: number
+  EpisodesMarked: number
+  Unmarked: number
+  ProgressUpdated: number
+  SkippedUnchanged: boolean
+}
+
+export interface ScrobbleExportReport {
+  MoviesExported: number
+  EpisodesExported: number
+  CollectionExported: number
+}
+
+export interface ScrobbleLogEntry {
+  Timestamp: string
+  Provider: string
+  Action: string
+  Success: boolean
+  Detail: string
+}
+
 type AdminEventListener = (event: AdminWsEvent) => void
 
 const adminEventListeners = new Set<AdminEventListener>()
@@ -1497,6 +1574,54 @@ export const api = {
 
   async clearWebhookDeliveries(): Promise<void> {
     return request('DELETE', '/Linlang/Webhooks/Deliveries')
+  },
+
+  async getScrobbleStatus(provider: ScrobbleProviderId): Promise<ScrobbleStatus> {
+    return request('GET', `/Linlang/Scrobble/${provider}/Status`)
+  },
+
+  async startScrobbleDeviceCode(provider: ScrobbleProviderId): Promise<ScrobbleDeviceCodeStart> {
+    return request('POST', `/Linlang/Scrobble/${provider}/DeviceCode`, {})
+  },
+
+  async pollScrobbleDeviceCode(provider: ScrobbleProviderId): Promise<ScrobbleDevicePollResult> {
+    return request('POST', `/Linlang/Scrobble/${provider}/DevicePoll`, {})
+  },
+
+  async disconnectScrobble(provider: ScrobbleProviderId): Promise<void> {
+    return request('POST', `/Linlang/Scrobble/${provider}/Disconnect`, {})
+  },
+
+  async updateScrobbleOptions(
+    provider: ScrobbleProviderId,
+    payload: ScrobbleOptionsPayload,
+  ): Promise<void> {
+    return request('POST', `/Linlang/Scrobble/${provider}/Options`, payload)
+  },
+
+  async importScrobble(
+    provider: ScrobbleProviderId,
+    forceFull = false,
+  ): Promise<ScrobbleImportReport> {
+    return request(
+      'POST',
+      `/Linlang/Scrobble/${provider}/Sync/Import${queryString({
+        ForceFull: forceFull ? 'true' : undefined,
+      })}`,
+      {},
+    )
+  },
+
+  async exportScrobble(provider: ScrobbleProviderId): Promise<ScrobbleExportReport> {
+    return request('POST', `/Linlang/Scrobble/${provider}/Sync/Export`, {})
+  },
+
+  async getScrobbleLogs(provider: ScrobbleProviderId): Promise<ScrobbleLogEntry[]> {
+    return request('GET', `/Linlang/Scrobble/${provider}/Logs`)
+  },
+
+  async clearScrobbleLogs(provider: ScrobbleProviderId): Promise<void> {
+    return request('DELETE', `/Linlang/Scrobble/${provider}/Logs`)
   },
 
   async updateServerConfiguration(config: Partial<ServerConfiguration>) {

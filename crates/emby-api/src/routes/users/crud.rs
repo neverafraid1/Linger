@@ -483,6 +483,10 @@ pub(super) async fn delete_user(
     if let Err(error) = state.webhooks.reload(&state.inner).await {
         tracing::warn!(%error, "Failed to reload webhook cache after user deletion");
     }
+    state.scrobble.cleanup_user(uid);
+    if let Err(error) = state.scrobble.reload(&state.inner).await {
+        tracing::warn!(%error, "Failed to reload scrobble cache after user deletion");
+    }
     state
         .inner
         .emit_webhook(emby_core::webhook::WebhookEvent::User {
@@ -731,6 +735,9 @@ pub(super) async fn update_user_policy(
     // Admin/disabled changes must take effect on the next request rather than
     // leaving the old authorization snapshot in memory.
     evict_cached_user_sessions(&state, uid).await;
+    if let Err(error) = state.scrobble.reload(&state.inner).await {
+        tracing::warn!(%error, "Failed to reload scrobble cache after user policy update");
+    }
     activity::record_user_policy_updated(&state, row.id, &row.name).await?;
     state
         .inner

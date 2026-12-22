@@ -50,6 +50,7 @@ pub mod people;
 pub mod playlists;
 pub mod playstate;
 pub mod public_ids;
+pub mod scrobble;
 pub mod search_index;
 pub mod sessions;
 pub mod settings;

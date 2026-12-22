@@ -96,8 +96,14 @@ ENV RUSTUP_TOOLCHAIN=1.100.1
 # Build against the Debian FFmpeg shared libraries installed in the runtime
 # stage. Keeping the binary and FFmpeg in the same image avoids brittle static
 # linking across every codec dependency while preserving the release profile.
-RUN find crates tests -type f -name '*.rs' -exec touch {} + && \
+# Optional BuildKit secrets inject compile-time OAuth client IDs without ever
+# embedding them into image build-arg history or Git source.
+RUN --mount=type=secret,id=linlang_trakt_client_id \
+    --mount=type=secret,id=linlang_ducklog_client_id \
+    find crates tests -type f -name '*.rs' -exec touch {} + && \
     mkdir -p /out && \
+    export LINLANG_TRAKT_CLIENT_ID="$(cat /run/secrets/linlang_trakt_client_id 2>/dev/null || true)" && \
+    export LINLANG_DUCKLOG_CLIENT_ID="$(cat /run/secrets/linlang_ducklog_client_id 2>/dev/null || true)" && \
     if [ "$BUILD_MODE" = "debug" ]; then cargo build --bin linlang-server && cp target/debug/linlang-server /out/linlang-server; \
     elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --bin linlang-server && cp target/release/linlang-server /out/linlang-server; \
     else echo "Unsupported BUILD_MODE: $BUILD_MODE" >&2; exit 1; fi

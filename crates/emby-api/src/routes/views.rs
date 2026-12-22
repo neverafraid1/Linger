@@ -938,6 +938,7 @@ mod tests {
         let auth = AuthenticatedUser {
             user_id: own_id,
             is_admin: false,
+            is_api_key: false,
             device_id: String::new(),
             client_name: None,
             token: String::new(),

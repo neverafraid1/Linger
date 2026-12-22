@@ -1,10 +1,10 @@
 import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom'
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import type { LucideIcon } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent } from 'react'
 import {
   Activity,
   Clock3,
   Cloud,
+  Clapperboard,
   Film,
   FolderKanban,
   Home,
@@ -43,7 +43,31 @@ import {
   DropdownMenuTrigger,
 } from './ui/dropdown-menu'
 
-type NavItem = { to: string; label: string; icon: LucideIcon; adminOnly?: boolean }
+function DuckIcon({ className, strokeWidth = 2 }: { className?: string; strokeWidth?: number }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M10.5 11.5C10.2 9.8 10 8.8 10 7.8a3.8 3.8 0 0 1 7.4-1.1l3.1.9c.7.2.7 1.3 0 1.6l-3 .7c-.3.8-.5 1.3-.1 2 1.4 1.2 2.1 2.8 1.6 4.7-.6 2.1-2.5 3.4-5.2 3.4H8.6C5.2 20 3 17.8 3 14.5c0-.9.1-1.7.4-2.4.2-.5.9-.5 1.2-.1.9 1 2.3 1.4 3.9 1.1.9-.2 1.6-.8 2-1.6Z" />
+      <path d="M8.5 16c1.6.9 4 .8 5.4-.4" />
+      <circle cx="14.2" cy="7.2" r="0.85" fill="currentColor" stroke="none" />
+    </svg>
+  )
+}
+
+type NavItem = {
+  to: string
+  label: string
+  icon: ComponentType<{ className?: string; strokeWidth?: number }>
+  adminOnly?: boolean
+}
 type NavGroup = { label: string; items: NavItem[] }
 
 const navGroups: NavGroup[] = [
@@ -73,6 +97,8 @@ const navGroups: NavGroup[] = [
       { to: '/enhancements', label: '媒体增强', icon: Zap, adminOnly: true },
       { to: '/clouddrive', label: 'CloudDrive2', icon: Cloud, adminOnly: true },
       { to: '/webhooks', label: 'Webhooks', icon: Webhook, adminOnly: true },
+      { to: '/ducklog', label: 'DuckLog', icon: DuckIcon },
+      { to: '/trakt', label: 'Trakt', icon: Clapperboard },
     ],
   },
   {
@@ -99,6 +125,8 @@ const ROUTE_TITLES: Record<string, string> = {
   '/enhancements': '媒体增强',
   '/clouddrive': 'CloudDrive2',
   '/webhooks': 'Webhooks',
+  '/trakt': 'Trakt',
+  '/ducklog': 'DuckLog',
   '/metadata': '元数据',
   '/users': '用户',
   '/sessions': '活跃会话',

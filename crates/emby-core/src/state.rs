@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -230,6 +230,7 @@ pub struct SessionCache {
     pub user_id: Uuid,
     pub device_id: String,
     pub is_admin: bool,
+    pub is_api_key: bool,
     pub client_name: Option<String>,
     pub device_name: Option<String>,
 }
@@ -448,6 +449,16 @@ pub struct AppState {
     /// Keeps delete hot paths completely DB-query-free when webhooks are unused.
     webhook_has_deleted_subscribers: Arc<AtomicBool>,
 
+    /// Optional bounded channel feeding the asynchronous Trakt / DuckLog
+    /// scrobble dispatcher. `None` when scrobbling is not attached.
+    pub scrobble_tx: Option<mpsc::Sender<crate::scrobble::ScrobbleEvent>>,
+
+    /// Fast-path user set toggled by `ScrobbleState::reload` containing users
+    /// that currently have at least one enabled Trakt or DuckLog account.
+    /// Keeps playback / favorite hot paths DB-free and allocation-free for
+    /// users who have not enabled any scrobble integration.
+    scrobble_active_users: Arc<DashSet<Uuid>>,
+
     /// WebSocket 连接管理：session_id -> live connection record
     /// 用于向特定会话推送消息并在会话/用户/设备失效时立即断开连接
     pub ws_connections: Arc<DashMap<String, WsSessionConnection>>,
@@ -524,6 +535,8 @@ impl AppState {
             playback_progress_tx,
             webhook_tx: None,
             webhook_has_deleted_subscribers: Arc::new(AtomicBool::new(false)),
+            scrobble_tx: None,
+            scrobble_active_users: Arc::new(DashSet::new()),
             ws_connections: Arc::new(DashMap::new()),
             ws_connection_seq: Arc::new(AtomicU64::new(1)),
             ws_broadcast_tx: Arc::new(ws_broadcast_tx),
@@ -545,6 +558,49 @@ impl AppState {
     ) -> Self {
         self.webhook_tx = Some(webhook_tx);
         self
+    }
+
+    pub fn with_scrobble_sender(
+        mut self,
+        scrobble_tx: mpsc::Sender<crate::scrobble::ScrobbleEvent>,
+    ) -> Self {
+        self.scrobble_tx = Some(scrobble_tx);
+        self
+    }
+
+    pub fn sync_scrobble_active_users(&self, user_ids: impl IntoIterator<Item = Uuid>) {
+        let next: std::collections::HashSet<Uuid> = user_ids.into_iter().collect();
+        self.scrobble_active_users.retain(|uid| next.contains(uid));
+        for uid in next {
+            self.scrobble_active_users.insert(uid);
+        }
+    }
+
+    pub fn has_active_scrobble_user(&self, user_id: Uuid) -> bool {
+        self.scrobble_tx.is_some() && self.scrobble_active_users.contains(&user_id)
+    }
+
+    pub fn emit_scrobble(&self, event: crate::scrobble::ScrobbleEvent) {
+        let Some(tx) = self.scrobble_tx.as_ref() else {
+            return;
+        };
+        if !self.scrobble_active_users.contains(&event.user_id()) {
+            return;
+        }
+        let kind = event.kind_label();
+        if let Err(error) = tx.try_send(event) {
+            match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    tracing::warn!(event = kind, "Scrobble event queue full; dropping event");
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    tracing::debug!(
+                        event = kind,
+                        "Scrobble event channel closed; skipping event"
+                    );
+                }
+            }
+        }
     }
 
     pub fn has_deleted_webhook_subscribers(&self) -> bool {
@@ -1369,6 +1425,7 @@ mod tests {
                     user_id: Uuid::nil(),
                     device_id: "device".into(),
                     is_admin: false,
+                    is_api_key: false,
                     client_name: None,
                     device_name: None,
                 },
@@ -1383,6 +1440,7 @@ mod tests {
                 user_id: Uuid::nil(),
                 device_id: "device".into(),
                 is_admin: false,
+                is_api_key: false,
                 client_name: None,
                 device_name: None,
             },

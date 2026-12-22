@@ -28,6 +28,7 @@ use uuid::Uuid;
 pub struct AuthenticatedUser {
     pub user_id: uuid::Uuid,
     pub is_admin: bool,
+    pub is_api_key: bool,
     pub device_id: String,
     pub client_name: Option<String>,
     pub token: String,
@@ -471,6 +472,7 @@ pub async fn auth_middleware(
                 req.extensions_mut().insert(AuthenticatedUser {
                     user_id: uuid::Uuid::nil(),
                     is_admin: false,
+                    is_api_key: false,
                     device_id: "anonymous-image-request".into(),
                     client_name: Some("ImageRequest".into()),
                     token: String::new(),
@@ -495,12 +497,13 @@ pub async fn auth_middleware(
             s.session_id.clone(),
             s.user_id,
             s.is_admin,
+            s.is_api_key,
             s.device_id.clone(),
             s.client_name.clone(),
         )
     });
 
-    if let Some((session_id, user_id, is_admin, device_id, cached_client)) = cached {
+    if let Some((session_id, user_id, is_admin, is_api_key, device_id, cached_client)) = cached {
         match device_is_disabled(&state, &device_id).await {
             Ok(true) => return disabled_device_response(),
             Err(error) => return error.into_response(),
@@ -514,6 +517,7 @@ pub async fn auth_middleware(
         req.extensions_mut().insert(AuthenticatedUser {
             user_id,
             is_admin,
+            is_api_key,
             device_id,
             client_name: cached_client,
             token: token.clone(),
@@ -628,6 +632,7 @@ pub async fn auth_middleware(
                         user_id,
                         device_id: request_device.device_id.clone(),
                         is_admin,
+                        is_api_key: true,
                         client_name: request_device.client_name.clone(),
                         device_name: request_device.device_name.clone(),
                     },
@@ -637,6 +642,7 @@ pub async fn auth_middleware(
             req.extensions_mut().insert(AuthenticatedUser {
                 user_id,
                 is_admin,
+                is_api_key: true,
                 device_id: request_device.device_id,
                 client_name: request_device.client_name,
                 token: token.clone(),
@@ -704,6 +710,7 @@ pub async fn auth_middleware(
                                 user_id: session_user_id,
                                 device_id: session_row.device_id.clone(),
                                 is_admin,
+                                is_api_key: false,
                                 client_name: session_row.client_name.clone(),
                                 device_name: session_row.device_name.clone(),
                             },
@@ -740,6 +747,7 @@ pub async fn auth_middleware(
                     req.extensions_mut().insert(AuthenticatedUser {
                         user_id: session_user_id,
                         is_admin,
+                        is_api_key: false,
                         device_id: session_row.device_id,
                         client_name: session_row.client_name.or(request_device.client_name),
                         token: token.clone(),

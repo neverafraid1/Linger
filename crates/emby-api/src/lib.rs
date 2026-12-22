@@ -8,5 +8,6 @@ pub mod opensubtitles;
 pub mod query;
 pub mod router;
 pub mod routes;
+pub mod scrobble;
 pub mod state;
 pub mod webhooks;

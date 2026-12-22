@@ -33,6 +33,8 @@ pub struct TestApp {
     _fs_event_rx: mpsc::Receiver<emby_core::state::FsEvent>,
     /// Signals the optional in-process webhook dispatcher to exit when `TestApp` drops.
     _webhook_shutdown_tx: Option<watch::Sender<bool>>,
+    /// Signals the optional in-process scrobble dispatcher to exit when `TestApp` drops.
+    _scrobble_shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 impl TestApp {
@@ -43,16 +45,28 @@ impl TestApp {
     /// Reads `TEST_DATABASE_URL` or `DATABASE_URL` from the environment.
     /// Falls back to `postgres://linlang:password@localhost:5432/linlang_test`.
     pub async fn spawn() -> Self {
-        Self::spawn_inner(false).await
+        Self::spawn_inner(false, None).await
     }
 
     /// Spawn a test application with the live in-process WebhookDispatcher.
     #[allow(dead_code)]
     pub async fn spawn_with_webhooks() -> Self {
-        Self::spawn_inner(true).await
+        Self::spawn_inner(true, None).await
     }
 
-    async fn spawn_inner(enable_webhooks: bool) -> Self {
+    /// Spawn a test application with the live in-process ScrobbleDispatcher
+    /// pointed at local mock Trakt/DuckLog endpoints.
+    #[allow(dead_code)]
+    pub async fn spawn_with_scrobble(
+        overrides: emby_api::scrobble::ScrobbleRuntimeOverrides,
+    ) -> Self {
+        Self::spawn_inner(false, Some(overrides)).await
+    }
+
+    async fn spawn_inner(
+        enable_webhooks: bool,
+        scrobble_overrides: Option<emby_api::scrobble::ScrobbleRuntimeOverrides>,
+    ) -> Self {
         let db_url = std::env::var("TEST_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
             .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
@@ -76,15 +90,45 @@ impl TestApp {
         } else {
             (app_state, None)
         };
+        let (app_state, scrobble_rx, scrobble_state) = match scrobble_overrides {
+            Some(overrides) => {
+                let (tx, rx) = mpsc::channel(256);
+                let scrobble_state = Arc::new(
+                    emby_api::scrobble::ScrobbleState::new_with_overrides(overrides),
+                );
+                (
+                    app_state.with_scrobble_sender(tx),
+                    Some(rx),
+                    Some(scrobble_state),
+                )
+            }
+            None => (app_state, None, None),
+        };
         let transcode_manager = Arc::new(TranscodeManager::new(
             config.ffmpeg_path.clone(),
             config.transcode_dir.clone(),
         ));
-        let api_state = ApiState::new(app_state.clone(), transcode_manager);
+        let mut api_state = ApiState::new(app_state.clone(), transcode_manager);
+        if let Some(scrobble) = scrobble_state.as_ref() {
+            scrobble
+                .reload(&app_state)
+                .await
+                .expect("Failed to load scrobble state");
+            api_state = api_state.with_scrobble(Arc::clone(scrobble));
+        }
         let webhook_shutdown_tx = webhook_rx.map(|rx| {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let _handle = Arc::clone(&api_state.webhooks).spawn_dispatcher(
+                app_state.clone(),
+                rx,
+                shutdown_rx,
+            );
+            shutdown_tx
+        });
+        let scrobble_shutdown_tx = scrobble_rx.zip(scrobble_state).map(|(rx, scrobble)| {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let _handle =
-                Arc::clone(&api_state.webhooks).spawn_dispatcher(app_state, rx, shutdown_rx);
+                emby_api::scrobble::start_scrobble_dispatcher(app_state, scrobble, rx, shutdown_rx);
             shutdown_tx
         });
         let service = build_service(api_state);
@@ -115,6 +159,7 @@ impl TestApp {
             client,
             _fs_event_rx: fs_event_rx,
             _webhook_shutdown_tx: webhook_shutdown_tx,
+            _scrobble_shutdown_tx: scrobble_shutdown_tx,
         }
     }
 

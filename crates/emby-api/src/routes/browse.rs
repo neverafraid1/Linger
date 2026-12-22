@@ -1822,6 +1822,7 @@ mod tests {
         let auth = AuthenticatedUser {
             user_id: Uuid::nil(),
             is_admin: true,
+            is_api_key: true,
             device_id: String::new(),
             client_name: None,
             token: String::new(),

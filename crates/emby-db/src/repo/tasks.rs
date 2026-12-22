@@ -10,11 +10,19 @@ pub const REFRESH_LIBRARY_TASK_KEY: &str = "RefreshLibrary";
 pub const INTRO_MARKERS_TASK_KEY: &str = "markers";
 pub const REFRESH_CHAPTER_IMAGES_TASK_KEY: &str = "RefreshChapterImages";
 pub const REFRESH_RECENT_EPISODES_TASK_KEY: &str = "RefreshRecentEpisodes";
+pub const DUCKLOG_IMPORT_TASK_KEY: &str = "DuckLogImportPlaystates";
+pub const DUCKLOG_EXPORT_TASK_KEY: &str = "DuckLogExportPlaystates";
+pub const TRAKT_IMPORT_TASK_KEY: &str = "TraktImportPlaystates";
+pub const TRAKT_EXPORT_TASK_KEY: &str = "TraktExportPlaystates";
 
 const REFRESH_LIBRARY_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770001";
 const INTRO_MARKERS_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770002";
 const REFRESH_CHAPTER_IMAGES_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770003";
 pub const REFRESH_RECENT_EPISODES_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770004";
+const DUCKLOG_IMPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770005";
+const DUCKLOG_EXPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770006";
+const TRAKT_IMPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770007";
+const TRAKT_EXPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770008";
 const CATCH_UP_DEFAULT_INTERVAL_TICKS: i64 = 432_000_000_000; // 12 hours
 const TICKS_PER_DAY: i64 = 864_000_000_000;
 
@@ -43,7 +51,7 @@ struct BuiltinTask {
     default_triggers: fn() -> Value,
 }
 
-const BUILTIN_TASKS: [BuiltinTask; 4] = [
+const BUILTIN_TASKS: [BuiltinTask; 8] = [
     BuiltinTask {
         id: REFRESH_LIBRARY_TASK_ID,
         key: REFRESH_LIBRARY_TASK_KEY,
@@ -74,6 +82,38 @@ const BUILTIN_TASKS: [BuiltinTask; 4] = [
         name: "追更元数据刷新",
         description: "为近期入库或播出的连载剧集自动补全缺失标题、简介与单集封面。",
         category: "媒体库",
+        default_triggers: no_triggers,
+    },
+    BuiltinTask {
+        id: DUCKLOG_IMPORT_TASK_ID,
+        key: DUCKLOG_IMPORT_TASK_KEY,
+        name: "从 DuckLog 导入观看状态",
+        description: "从已连接的 DuckLog 账号增量导入已看记录与续播进度。",
+        category: "DuckLog",
+        default_triggers: no_triggers,
+    },
+    BuiltinTask {
+        id: DUCKLOG_EXPORT_TASK_ID,
+        key: DUCKLOG_EXPORT_TASK_KEY,
+        name: "导出观看状态到 DuckLog",
+        description: "将本地新增已看记录差异同步到已连接的 DuckLog 账号。",
+        category: "DuckLog",
+        default_triggers: no_triggers,
+    },
+    BuiltinTask {
+        id: TRAKT_IMPORT_TASK_ID,
+        key: TRAKT_IMPORT_TASK_KEY,
+        name: "从 Trakt 导入观看状态",
+        description: "从已连接的 Trakt 账号增量导入已看记录与续播进度。",
+        category: "Trakt",
+        default_triggers: no_triggers,
+    },
+    BuiltinTask {
+        id: TRAKT_EXPORT_TASK_ID,
+        key: TRAKT_EXPORT_TASK_KEY,
+        name: "导出观看状态到 Trakt",
+        description: "将本地新增已看记录与片库 Collection 差异同步到已连接的 Trakt 账号。",
+        category: "Trakt",
         default_triggers: no_triggers,
     },
 ];
@@ -107,7 +147,8 @@ pub async fn ensure_builtin_tasks_tx(tx: &mut Transaction<'_, Postgres>) -> AppR
                 (id, key, name, description, category, is_hidden, triggers)
                VALUES ($1, $2, $3, $4, $5, FALSE, $6)
                ON CONFLICT (id) DO UPDATE
-               SET name = EXCLUDED.name,
+               SET key = EXCLUDED.key,
+                   name = EXCLUDED.name,
                    description = EXCLUDED.description,
                    category = EXCLUDED.category"#,
         )

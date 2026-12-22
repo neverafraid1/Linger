@@ -19,6 +19,7 @@ pub mod misc;
 pub mod notifications;
 pub mod playlists;
 pub mod range;
+pub mod scrobble;
 pub mod sessions;
 pub mod setup;
 pub mod streaming;

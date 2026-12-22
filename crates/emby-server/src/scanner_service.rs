@@ -113,6 +113,7 @@ pub(crate) async fn start_fs_watcher(
     fs_event_rx: mpsc::Receiver<FsEvent>,
     mut library_scan_rx: mpsc::Receiver<LibraryScanRequest>,
     app_state: AppState,
+    scrobble_state: Arc<emby_api::scrobble::ScrobbleState>,
     _config: &AppConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -142,6 +143,7 @@ pub(crate) async fn start_fs_watcher(
     let pending_for_events = Arc::clone(&pending_scans);
     let notify_for_events = Arc::clone(&scan_notify);
     let state_for_events = app_state.clone();
+    let scrobble_for_events = Arc::clone(&scrobble_state);
     let intro_event_running = Arc::new(AtomicBool::new(false));
     tokio::spawn(async move {
         let mut delete_retry_interval = tokio::time::interval(DELETE_RETRY_INTERVAL);
@@ -241,6 +243,66 @@ pub(crate) async fn start_fs_watcher(
                         crate::episode_catch_up::refresh_recent_episodes(&task_state, &task_key)
                             .await
                             .map_err(|error| error.to_string())
+                    });
+                } else if key == emby_db::repo::tasks::DUCKLOG_IMPORT_TASK_KEY
+                    || key == emby_db::repo::tasks::TRAKT_IMPORT_TASK_KEY
+                {
+                    let provider = if key == emby_db::repo::tasks::DUCKLOG_IMPORT_TASK_KEY {
+                        emby_api::scrobble::ScrobbleProvider::DuckLog
+                    } else {
+                        emby_api::scrobble::ScrobbleProvider::Trakt
+                    };
+                    let state = state_for_events.clone();
+                    let task_state = state.clone();
+                    let task_scrobble = Arc::clone(&scrobble_for_events);
+                    let task_key = key.clone();
+                    spawn_supervised_scheduled_task(state, key, async move {
+                        let (mut cancel_rx, _cancel_guard) =
+                            task_state.register_task_cancellation(&task_key);
+                        if emby_db::repo::tasks::is_cancelling(&task_state.db, &task_key)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            return Ok(());
+                        }
+                        emby_api::scrobble::run_scheduled_import_provider(
+                            &task_state,
+                            &task_scrobble,
+                            provider,
+                            &task_key,
+                            &mut cancel_rx,
+                        )
+                        .await
+                    });
+                } else if key == emby_db::repo::tasks::DUCKLOG_EXPORT_TASK_KEY
+                    || key == emby_db::repo::tasks::TRAKT_EXPORT_TASK_KEY
+                {
+                    let provider = if key == emby_db::repo::tasks::DUCKLOG_EXPORT_TASK_KEY {
+                        emby_api::scrobble::ScrobbleProvider::DuckLog
+                    } else {
+                        emby_api::scrobble::ScrobbleProvider::Trakt
+                    };
+                    let state = state_for_events.clone();
+                    let task_state = state.clone();
+                    let task_scrobble = Arc::clone(&scrobble_for_events);
+                    let task_key = key.clone();
+                    spawn_supervised_scheduled_task(state, key, async move {
+                        let (mut cancel_rx, _cancel_guard) =
+                            task_state.register_task_cancellation(&task_key);
+                        if emby_db::repo::tasks::is_cancelling(&task_state.db, &task_key)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            return Ok(());
+                        }
+                        emby_api::scrobble::run_scheduled_export_provider(
+                            &task_state,
+                            &task_scrobble,
+                            provider,
+                            &task_key,
+                            &mut cancel_rx,
+                        )
+                        .await
                     });
                 } else {
                     match emby_db::repo::tasks::finish_by_key(

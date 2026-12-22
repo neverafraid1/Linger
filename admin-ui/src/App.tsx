@@ -25,6 +25,7 @@ import CollectionsPage from './pages/CollectionsPage'
 import EnhancementsPage from './pages/EnhancementsPage'
 import CloudDrivePage from './pages/CloudDrivePage'
 import WebhooksPage from './pages/WebhooksPage'
+import ScrobbleProviderPage from './pages/ScrobbleProviderPage'
 
 function RequireAuth({ children }: { children: ReactNode }) {
   if (!api.isLoggedIn()) return <Navigate to="/login" replace />
@@ -96,6 +97,8 @@ export default function App() {
         <Route path="enhancements" element={<RequireAdmin><EnhancementsPage /></RequireAdmin>} />
         <Route path="clouddrive" element={<RequireAdmin><CloudDrivePage /></RequireAdmin>} />
         <Route path="webhooks" element={<RequireAdmin><WebhooksPage /></RequireAdmin>} />
+        <Route path="trakt" element={<ScrobbleProviderPage key="trakt" provider="trakt" />} />
+        <Route path="ducklog" element={<ScrobbleProviderPage key="ducklog" provider="ducklog" />} />
         <Route path="playlists" element={<PlaylistsPage />} />
         <Route path="sessions" element={<RequireAdmin><SessionsPage /></RequireAdmin>} />
         <Route path="tasks" element={<RequireAdmin><ScheduledTasksPage /></RequireAdmin>} />

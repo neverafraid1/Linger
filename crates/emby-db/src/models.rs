@@ -366,3 +366,33 @@ pub struct UserNotificationRow {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
+
+// ============================================================
+// user_scrobble_accounts (Trakt & DuckLog)
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserScrobbleAccountRow {
+    pub user_id: Uuid,
+    pub provider: String,
+    pub enabled: bool,
+    pub remote_username: Option<String>,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub token_expires_at: DateTime<Utc>,
+    pub scrobble_enabled: bool,
+    pub sync_manual_playstate: bool,
+    pub sync_favorites: bool,
+    pub sync_collection: bool,
+    pub import_watched_enabled: bool,
+    pub import_playback_progress: bool,
+    pub skip_unwatched_import: bool,
+    pub excluded_library_ids: Vec<Uuid>,
+    pub binding_version: i64,
+    pub last_activities: JsonValue,
+    pub last_etags: JsonValue,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}

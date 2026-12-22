@@ -246,6 +246,19 @@ jobs:
             exit 1
           fi
 
+      - name: Check compile-time OAuth client ID secrets
+        env:
+          HAS_TRAKT_CLIENT_ID: ${{ secrets.LINLANG_TRAKT_CLIENT_ID != '' }}
+          HAS_DUCKLOG_CLIENT_ID: ${{ secrets.LINLANG_DUCKLOG_CLIENT_ID != '' }}
+        shell: bash
+        run: |
+          if [[ "$HAS_TRAKT_CLIENT_ID" != "true" ]]; then
+            echo "::warning::Repository secret LINLANG_TRAKT_CLIENT_ID is not set; Trakt integration will be unconfigured in this image."
+          fi
+          if [[ "$HAS_DUCKLOG_CLIENT_ID" != "true" ]]; then
+            echo "::warning::Repository secret LINLANG_DUCKLOG_CLIENT_ID is not set; DuckLog integration will be unconfigured in this image."
+          fi
+
       - name: Build and push native platform image
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
@@ -267,6 +280,9 @@ jobs:
             BUILD_MODE=release
             LINLANG_VERSION=${{ env.RELEASE_TAG }}
             LINLANG_GIT_REVISION=${{ steps.source.outputs.revision }}
+          secrets: |
+            linlang_trakt_client_id=${{ secrets.LINLANG_TRAKT_CLIENT_ID }}
+            linlang_ducklog_client_id=${{ secrets.LINLANG_DUCKLOG_CLIENT_ID }}
           # Use GitHub Actions Cache instead of a private GHCR cache package to
           # stay within the free 10 GiB LRU-evicted Actions cache tier and avoid
           # private Packages storage charges.

@@ -40,5 +40,7 @@ mod resilience_test;
 mod clouddrive_test;
 // Emby-compatible Webhooks & Notifications
 mod webhooks_test;
+// Trakt & DuckLog bidirectional watch-tracking integration
+mod scrobble_test;
 // Content-identity UserDataKey decoupling & multi-version scrape deduplication
 mod user_data_decoupling_test;

@@ -8,13 +8,14 @@
 
 use axum::http::StatusCode;
 use emby_core::error::{AppError, AppResult};
+use emby_core::state::AppState;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::state::ApiState;
 
-async fn user_policy(state: &ApiState, user_id: Uuid) -> AppResult<Value> {
+async fn user_policy_app(state: &AppState, user_id: Uuid) -> AppResult<Value> {
     if let Some(policy) = state.cached_user_policy(user_id).await {
         return Ok(policy);
     }
@@ -23,6 +24,10 @@ async fn user_policy(state: &ApiState, user_id: Uuid) -> AppResult<Value> {
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
     state.cache_user_policy(user_id, user.policy.clone()).await;
     Ok(user.policy)
+}
+
+async fn user_policy(state: &ApiState, user_id: Uuid) -> AppResult<Value> {
+    user_policy_app(&state.inner, user_id).await
 }
 
 #[derive(Clone, Debug)]
@@ -42,16 +47,21 @@ pub struct UserAccessContext {
 
 impl UserAccessContext {
     pub async fn load(state: &ApiState, user_id: Uuid) -> AppResult<Self> {
+        Self::load_for_app_state(&state.inner, user_id).await
+    }
+
+    pub async fn load_for_app_state(state: &AppState, user_id: Uuid) -> AppResult<Self> {
         if user_id.is_nil() {
-            let visible_library_ids = visible_library_ids(state, user_id).await?;
+            let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
             return Ok(Self {
-                visible_library_ids,
+                visible_library_ids: libraries.into_iter().map(|library| library.id).collect(),
                 parental_rating_limit: None,
                 tag_visibility_policy: None,
             });
         }
-        let policy = user_policy(state, user_id).await?;
-        let visible_library_ids = visible_library_ids_with_policy(state, user_id, &policy).await?;
+        let policy = user_policy_app(state, user_id).await?;
+        let visible_library_ids =
+            visible_library_ids_with_policy_app(state, user_id, &policy).await?;
         let parental_rating_limit = policy_parental_rating_limit(&policy);
         let tag_visibility_policy = extract_tag_visibility_policy(&policy);
         Ok(Self {
@@ -204,6 +214,14 @@ pub async fn visible_library_ids(state: &ApiState, user_id: Uuid) -> AppResult<V
 
 async fn visible_library_ids_with_policy(
     state: &ApiState,
+    user_id: Uuid,
+    policy: &Value,
+) -> AppResult<Vec<Uuid>> {
+    visible_library_ids_with_policy_app(&state.inner, user_id, policy).await
+}
+
+async fn visible_library_ids_with_policy_app(
+    state: &AppState,
     user_id: Uuid,
     policy: &Value,
 ) -> AppResult<Vec<Uuid>> {

@@ -285,6 +285,14 @@ pub(super) async fn mark_favorite(
                     device_id: auth.device_id.clone(),
                     is_favorite: Some(true),
                 });
+            state
+                .inner
+                .emit_scrobble(emby_core::scrobble::ScrobbleEvent::FavoriteChanged {
+                    user_id,
+                    item_id,
+                    library_id: None,
+                    is_favorite: true,
+                });
             Json(
                 crate::routes::sessions::build_user_item_data_json(&state, user_id, item_id)
                     .await?,
@@ -329,6 +337,14 @@ pub(super) async fn unmark_favorite(
                     library_id: None,
                     device_id: auth.device_id.clone(),
                     is_favorite: Some(false),
+                });
+            state
+                .inner
+                .emit_scrobble(emby_core::scrobble::ScrobbleEvent::FavoriteChanged {
+                    user_id,
+                    item_id,
+                    library_id: None,
+                    is_favorite: false,
                 });
             Json(
                 crate::routes::sessions::build_user_item_data_json(&state, user_id, item_id)

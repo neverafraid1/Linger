@@ -4,6 +4,7 @@ fn test_auth(user_id: Uuid, is_admin: bool) -> AuthenticatedUser {
     AuthenticatedUser {
         user_id,
         is_admin,
+        is_api_key: false,
         device_id: "test-device".into(),
         client_name: Some("test-client".into()),
         token: "test-token".into(),

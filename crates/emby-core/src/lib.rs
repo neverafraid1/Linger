@@ -7,6 +7,7 @@ pub mod config;
 pub mod error;
 pub mod library_options;
 pub mod media_info;
+pub mod scrobble;
 pub mod state;
 pub mod webhook;
 

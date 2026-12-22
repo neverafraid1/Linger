@@ -230,6 +230,7 @@ pub(crate) struct PlaybackRuntimeSnapshot {
     pub(crate) library_id: Option<Uuid>,
     pub(crate) run_time_ticks: Option<i64>,
     pub(crate) item_path: Option<String>,
+    pub(crate) scrobble_completion_sent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +241,7 @@ struct PlaybackRuntimeCacheEntry {
     media_source_id: Option<String>,
     run_time_ticks: Option<i64>,
     item_path: Option<String>,
+    scrobble_completion_sent: bool,
     cached_at: Instant,
 }
 
@@ -251,6 +253,7 @@ impl PlaybackRuntimeCacheEntry {
             library_id: self.library_id,
             run_time_ticks: self.run_time_ticks,
             item_path: self.item_path.clone(),
+            scrobble_completion_sent: self.scrobble_completion_sent,
         }
     }
 }
@@ -327,6 +330,9 @@ pub struct ApiState {
     /// Built-in Emby-compatible Webhook configuration cache, test sender, and
     /// recent delivery log.
     pub webhooks: Arc<crate::webhooks::WebhookService>,
+    /// Shared Trakt & DuckLog OAuth/scrobble/sync state (shared with dispatcher
+    /// and scheduled tasks).
+    pub scrobble: Arc<crate::scrobble::ScrobbleState>,
     /// Optional process-control channel installed by the server binary.
     /// Test routers and embedded callers deliberately leave this unset.
     server_control_tx: Option<watch::Sender<ServerControl>>,
@@ -415,6 +421,7 @@ impl ApiState {
             strm_relay: StrmRelayHandler::new(),
             clouddrive: CloudDriveService::new(CloudDriveConfig::default()),
             webhooks: Arc::new(crate::webhooks::WebhookService::new()),
+            scrobble: Arc::new(crate::scrobble::ScrobbleState::new()),
             server_control_tx: None,
             log_filter: None,
             library_scan_tx: None,
@@ -487,6 +494,11 @@ impl ApiState {
 
     pub fn with_webhooks(mut self, webhooks: Arc<crate::webhooks::WebhookService>) -> Self {
         self.webhooks = webhooks;
+        self
+    }
+
+    pub fn with_scrobble(mut self, scrobble: Arc<crate::scrobble::ScrobbleState>) -> Self {
+        self.scrobble = scrobble;
         self
     }
 
@@ -670,9 +682,32 @@ impl ApiState {
                 media_source_id,
                 run_time_ticks,
                 item_path,
+                scrobble_completion_sent: false,
                 cached_at: Instant::now(),
             },
         );
+    }
+
+    /// Marks scrobble completion as emitted for this session's current item.
+    /// Returns `true` on the first `false -> true` transition (so a subsequent
+    /// `/Stopped` report for the same item does not emit a duplicate stop).
+    pub(crate) fn mark_playback_scrobble_completed(&self, session_id: &str, item_id: Uuid) -> bool {
+        if let Some(mut entry) = self.playback_runtimes.get_mut(session_id)
+            && entry.item_id == item_id
+        {
+            if entry.scrobble_completion_sent {
+                return false;
+            }
+            entry.scrobble_completion_sent = true;
+            return true;
+        }
+        true
+    }
+
+    pub(crate) fn is_playback_scrobble_completed(&self, session_id: &str, item_id: Uuid) -> bool {
+        self.playback_runtimes
+            .get(session_id)
+            .is_some_and(|entry| entry.item_id == item_id && entry.scrobble_completion_sent)
     }
 
     pub(crate) fn cached_playback_runtime(

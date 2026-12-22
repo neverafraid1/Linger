@@ -156,6 +156,7 @@ async fn main() {
     let (fs_event_tx, fs_event_rx) = mpsc::channel::<FsEvent>(DEFAULT_FS_WATCHER_CHANNEL_BUFFER);
     let (library_scan_tx, library_scan_rx) = mpsc::channel::<LibraryScanRequest>(8);
     let (webhook_tx, webhook_rx) = mpsc::channel::<emby_core::webhook::WebhookEvent>(1024);
+    let (scrobble_tx, scrobble_rx) = mpsc::channel::<emby_core::scrobble::ScrobbleEvent>(512);
     let (app_state, activity_rx, playback_progress_rx) = AppState::new(
         pool.clone(),
         config.clone(),
@@ -164,7 +165,8 @@ async fn main() {
     );
     let app_state = app_state
         .with_log_broadcast(log_broadcast_tx)
-        .with_webhook_sender(webhook_tx);
+        .with_webhook_sender(webhook_tx)
+        .with_scrobble_sender(scrobble_tx);
 
     // 8. Load persisted runtime settings from PostgreSQL once and apply them
     // to TranscodeManager, hardware acceleration, and RuntimeConfig.
@@ -237,13 +239,19 @@ async fn main() {
         .unwrap_or_default();
     let clouddrive_service = emby_clouddrive::CloudDriveService::new(clouddrive_config);
 
-    // 9. Build ApiState
+    // 9. Build ApiState & single shared ScrobbleState (shared across API,
+    // real-time dispatcher, and scheduled sync tasks).
+    let scrobble_state = Arc::new(emby_api::scrobble::ScrobbleState::new());
+    if let Err(error) = scrobble_state.reload(&app_state).await {
+        warn!(%error, "Failed to load initial scrobble account cache");
+    }
     let (server_control_tx, server_control_rx) = watch::channel(ServerControl::None);
     let api_state = ApiState::new(app_state.clone(), Arc::clone(&transcode_manager))
         .with_server_control(server_control_tx)
         .with_log_filter(log_filter)
         .with_library_scan_sender(library_scan_tx)
-        .with_clouddrive(Arc::clone(&clouddrive_service));
+        .with_clouddrive(Arc::clone(&clouddrive_service))
+        .with_scrobble(Arc::clone(&scrobble_state));
 
     // Backfill Chinese pinyin search tokens & A–Z sort keys for pre-existing rows
     // in the background so server startup stays non-blocking.
@@ -384,6 +392,7 @@ async fn main() {
         fs_event_rx,
         library_scan_rx,
         app_state.clone(),
+        Arc::clone(&scrobble_state),
         &config,
         worker_shutdown_rx.clone(),
     )
@@ -420,11 +429,18 @@ async fn main() {
         webhook_rx,
         worker_shutdown_rx.clone(),
     );
+    let scrobble_handle = emby_api::scrobble::start_scrobble_dispatcher(
+        app_state.clone(),
+        Arc::clone(&scrobble_state),
+        scrobble_rx,
+        worker_shutdown_rx.clone(),
+    );
     let flush_handles = [
         ("deleted_media_refresher", deleted_media_handle),
         ("activity_updater", activity_handle),
         ("playback_progress_updater", progress_handle),
         ("webhook_dispatcher", webhook_handle),
+        ("scrobble_dispatcher", scrobble_handle),
     ];
 
     // 12. 定期维护 sessions：
