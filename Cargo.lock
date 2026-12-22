@@ -918,6 +918,7 @@ dependencies = [
 name = "emby-integration-tests"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "chrono",
  "emby-api",
@@ -925,9 +926,11 @@ dependencies = [
  "emby-core",
  "emby-db",
  "emby-media",
+ "emby-metadata",
  "reqwest",
  "serde_json",
  "sqlx",
+ "tempfile",
  "tokio",
  "uuid",
 ]

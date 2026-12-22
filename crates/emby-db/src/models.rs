@@ -146,7 +146,7 @@ pub struct UserRow {
 #[derive(Debug, Clone, FromRow)]
 pub struct UserItemDataRow {
     pub user_id: Uuid,
-    pub item_id: Uuid,
+    pub data_key: String,
     pub playback_position_ticks: i64,
     pub play_count: i32,
     pub is_favorite: bool,
@@ -233,7 +233,9 @@ pub struct PlaylistRow {
 pub struct PlaylistItemRow {
     pub playlist_id: Uuid,
     pub entry_id: i64,
-    pub item_id: Uuid,
+    pub data_key: String,
+    #[sqlx(default)]
+    pub item_id: Option<Uuid>,
     pub sort_order: i32,
 }
 

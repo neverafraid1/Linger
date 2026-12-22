@@ -95,19 +95,11 @@ pub async fn count_by_type_for_user_in_libraries(
         }
         query
             .push(
-                "(CASE WHEN mi.type IN ('Movie', 'Episode') THEN \
-                     EXISTS (SELECT 1 FROM media_versions mv \
-                             JOIN user_item_data uid ON uid.item_id = mv.id \
-                             WHERE mv.entity_id = mi.id AND uid.user_id = ",
+                "EXISTS (SELECT 1 FROM user_item_data uid \
+                         WHERE uid.user_id = ",
             )
             .push_bind(user_id)
-            .push(
-                " AND uid.is_favorite = TRUE) \
-                 ELSE EXISTS (SELECT 1 FROM user_item_data uid \
-                              WHERE uid.user_id = ",
-            )
-            .push_bind(user_id)
-            .push(" AND uid.item_id = version.id AND uid.is_favorite = TRUE) END)");
+            .push(" AND uid.data_key = mi.user_data_key AND uid.is_favorite = TRUE)");
     }
     query.push(" GROUP BY mi.type");
 

@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
@@ -24,27 +24,203 @@ use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
     PersonInfo, RemoteImageResult, shared_http_client,
 };
+use emby_db::models::MediaItemRow;
 use emby_db::repo::{
     episode_catalog::{RemoteEpisodeCatalogEntry, replace_series_catalog},
     images::StagedImage,
     items::{
-        MediaItemUpdate, canonical_hierarchy_version_id, entity_id_for_version, update_metadata,
+        AttachCanonicalOutcome, MediaItemUpdate, attach_version_to_existing_entity,
+        canonical_hierarchy_version_id, entity_id_for_version,
+        find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy, update_metadata,
     },
     people::{PersonStub, claim_metadata_refreshes, complete_metadata_refresh, upsert_stubs},
 };
 use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo};
+use emby_scanner::provider_ids::{
+    extract_provider_ids_from_path, replace_separator_dots, strip_provider_id_tags,
+};
+
+/// Process-wide single-flight lock table preventing redundant concurrent scrapes
+/// of the same logical work.
+///
+/// Strict 2-level DAG order (AB-BA deadlock impossible):
+/// - Level 1: `entity:{entity_id}` (acquired once at scrape entry)
+/// - Level 2: `provider:{library_id}:{item_type}:{provider}:{external_id}` (at most one per scrape)
+#[derive(Default)]
+pub struct ScrapeSingleFlight {
+    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl ScrapeSingleFlight {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut map = self
+                .locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map.len() > 1024 {
+                map.retain(|_, weak| weak.strong_count() > 0);
+            }
+            if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(key.to_string(), Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.lock_owned().await
+    }
+
+    #[cfg(test)]
+    fn live_entries(&self) -> usize {
+        let mut map = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.len()
+    }
+}
+
+static GLOBAL_SCRAPE_SINGLE_FLIGHT: LazyLock<ScrapeSingleFlight> =
+    LazyLock::new(ScrapeSingleFlight::new);
 
 /// Structured outcome of a [`scrape_item_full`] attempt so callers (such as
 /// manual refreshes, scanners, and catch-up tasks) can distinguish real
-/// updates (plus any touched TMDB collection) from locked skips and misses.
+/// updates (plus any touched TMDB collection), deduplicated canonical entity
+/// reuse, locked skips, and misses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScrapeOutcome {
     Updated {
         tmdb_collection_id: Option<String>,
         tmdb_collection_name: Option<String>,
     },
+    ReusedExisting,
     SkippedLocked,
     NoMatch,
+}
+
+/// Returns true when an incoming local hint (NFO or filename/folder tag)
+/// specifies a trusted provider ID that explicitly contradicts `existing`.
+pub fn has_conflicting_provider_id(
+    existing: &serde_json::Value,
+    incoming: &HashMap<String, String>,
+) -> bool {
+    let Some(existing_obj) = existing.as_object() else {
+        return false;
+    };
+    for provider in ["Tmdb", "Tvdb", "Imdb"] {
+        let existing_val = existing_obj.iter().find_map(|(k, v)| {
+            k.eq_ignore_ascii_case(provider)
+                .then(|| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .flatten()
+        });
+        let incoming_val = incoming.iter().find_map(|(k, v)| {
+            k.eq_ignore_ascii_case(provider)
+                .then(|| {
+                    let trimmed = v.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                })
+                .flatten()
+        });
+        if let (Some(a), Some(b)) = (existing_val, incoming_val)
+            && !a.eq_ignore_ascii_case(b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when a canonical `media_entities` row already has complete
+/// scraped metadata and required artwork, so newly ingested sibling versions
+/// can bind directly without redundant remote TMDB/TVDB/FanArt calls.
+pub fn entity_metadata_is_complete(
+    row: &MediaItemRow,
+    options: &ScrapeOptions,
+    has_image_providers: bool,
+    tvdb_available: bool,
+) -> bool {
+    if !options.reuse_existing_canonical
+        || options.replace_metadata
+        || options.replace_images
+        || options.force_title_search
+        || options.fill_missing_only
+    {
+        return false;
+    }
+    if row.is_locked() {
+        return true;
+    }
+    let Some(provider_obj) = row.provider_ids.as_object() else {
+        return false;
+    };
+    let has_trusted_identity = ["Tmdb", "Tvdb", "Imdb"].iter().any(|provider| {
+        provider_obj.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case(provider) && v.as_str().is_some_and(|id| !id.trim().is_empty())
+        })
+    });
+    if !has_trusted_identity {
+        return false;
+    }
+
+    // Distinguish a fully completed Step-5 scrape from an interrupted Step-3
+    // provider binding stub.
+    let has_populated_metadata = row
+        .external_urls
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty())
+        || row
+            .overview
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+        || row.premiere_date.is_some()
+        || row.community_rating.is_some()
+        || row.people.as_array().is_some_and(|arr| !arr.is_empty())
+        || row.genres.as_array().is_some_and(|arr| !arr.is_empty());
+    if !has_populated_metadata {
+        return false;
+    }
+
+    // For Movie/Series/Season, require a Primary image when remote image
+    // fetchers are enabled and Primary limit > 0. Episodes frequently lack
+    // stills on TMDB even after a successful scrape.
+    let wants_remote_primary = has_image_providers
+        && options.image_limit("Primary") > 0
+        && (!options.image_fetchers_configured || !options.image_fetcher_order.is_empty());
+    if wants_remote_primary && !row.r#type.eq_ignore_ascii_case("Episode") {
+        let has_primary = row
+            .image_tags
+            .get("Primary")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|tag| !tag.trim().is_empty());
+        if !has_primary {
+            return false;
+        }
+    }
+
+    // Do not skip when a Movie is still missing its TVDB crosswalk while TVDB
+    // is configured and enabled.
+    let tvdb_enabled = !options.metadata_fetchers_configured
+        || options
+            .metadata_fetcher_order
+            .iter()
+            .any(|name| source_name_matches("TheTvDb", name));
+    if tvdb_available && tvdb_enabled && row.r#type.eq_ignore_ascii_case("Movie") {
+        let has_tvdb = provider_obj.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("Tvdb") && v.as_str().is_some_and(|id| !id.trim().is_empty())
+        });
+        if !has_tvdb {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Returns true when an episode name looks like an unlocalized placeholder
@@ -157,6 +333,11 @@ pub struct ScrapeOptions {
     /// Defer automatic TMDB collection syncing so batch scanners can sync each
     /// touched collection ID once per scan instead of once per movie.
     pub defer_collection_sync: bool,
+    /// Allow scanner-ingested versions to reuse an already-complete canonical
+    /// entity without making redundant remote provider calls. Kept `false` for
+    /// manual refreshes so editing a local NFO and clicking Refresh always
+    /// applies the updated local metadata.
+    pub reuse_existing_canonical: bool,
 }
 
 impl ScrapeOptions {
@@ -264,6 +445,7 @@ impl ScrapeOptions {
             fill_missing_only: false,
             refresh_non_chinese_title: false,
             defer_collection_sync: false,
+            reuse_existing_canonical: false,
         }
     }
 
@@ -453,7 +635,15 @@ pub async fn scrape_item_full(
     proxy_url: Option<&str>,
     options: &ScrapeOptions,
 ) -> anyhow::Result<ScrapeOutcome> {
-    if emby_db::repo::items::is_version_locked(pool, item_id).await? {
+    let mut item_id = item_id;
+    let initial_row = match emby_db::repo::items::get_by_id(pool, item_id).await? {
+        Some(row) => row,
+        None => {
+            debug!(item_id = %item_id, name = %name, "Skipping scrape for missing media version");
+            return Ok(ScrapeOutcome::NoMatch);
+        }
+    };
+    if initial_row.is_locked() {
         info!(
             item_id = %item_id,
             name = %name,
@@ -462,7 +652,6 @@ pub async fn scrape_item_full(
         return Ok(ScrapeOutcome::SkippedLocked);
     }
 
-    let mut item_id = item_id;
     let media_type = match item_type {
         "Movie" => MediaType::Movie,
         "Series" => MediaType::Series,
@@ -472,8 +661,25 @@ pub async fn scrape_item_full(
     };
 
     let lang = language.unwrap_or("zh-CN");
+    let allow_dedup_reuse = options.reuse_existing_canonical
+        && !options.replace_metadata
+        && !options.replace_images
+        && !options.force_title_search
+        && !options.fill_missing_only;
 
-    // ── Step 1: 读取 NFO（priority=0，最高优先级）──────────────────────
+    // Level-1 single-flight guard on the initial entity prevents concurrent
+    // same-folder / same-episode versions from racing remote scrapes.
+    let _entity_single_flight_guard = if allow_dedup_reuse {
+        Some(
+            GLOBAL_SCRAPE_SINGLE_FLIGHT
+                .lock(&format!("entity:{}", initial_row.entity_id))
+                .await,
+        )
+    } else {
+        None
+    };
+
+    // ── Step 1: 读取 NFO（priority=0，最高优先级）与路径 Provider ID 标记 ──
     let mut all_results: Vec<(u32, MetadataResult)> = Vec::new();
 
     if options.read_local_metadata {
@@ -505,19 +711,204 @@ pub async fn scrape_item_full(
         }
     }
 
-    // ── Step 2: 按优先级顺序调用各 provider ──────────────────────────
-    // 确定实际使用的 provider 顺序（按 metadata_fetcher_order 配置）
     let ordered_providers = order_sources(
         providers,
         &options.metadata_fetcher_order,
         !options.metadata_fetchers_configured,
     );
+    let image_providers_preview = order_sources(
+        providers,
+        &options.image_fetcher_order,
+        !options.image_fetchers_configured,
+    );
+    let has_image_providers = !image_providers_preview.is_empty();
+    let tvdb_available = ordered_providers
+        .iter()
+        .any(|src| src.name == "TheTvDb" && src.provider.supports(media_type));
 
-    // 已从 NFO 获取的 provider_ids，可用于直接查找
+    // Reload after acquiring the Level-1 entity lock so a sibling that finished
+    // scraping while we waited is observed immediately.
+    let current_row = match emby_db::repo::items::get_by_id(pool, item_id).await? {
+        Some(row) => row,
+        None => return Ok(ScrapeOutcome::NoMatch),
+    };
+
+    // Single unified identity-source hierarchy shared across Checkpoint 0,
+    // Checkpoint 1a, Checkpoint 2, and Step 2 remote provider queries:
+    //   1. Explicit local NFO (when `read_local_metadata`)
+    //   2. Stored DB identity on `current_row` (unless `force_title_search`)
+    //   3. Passive filename/folder `[tmdbid-...]` tag (only when
+    //      `read_local_metadata && !force_title_search && !replace_metadata`
+    //      AND neither NFO nor DB already supplies a trusted identity — so an
+    //      explicit NFO with IMDb or manual Identify in DB is NEVER inverted
+    //      by a passive folder/filename `[tmdbid-...]` tag!)
     let nfo_provider_ids: HashMap<String, String> = all_results
         .first()
         .map(|(_, r)| r.provider_ids.clone())
         .unwrap_or_default();
+    let stored_db_provider_ids: HashMap<String, String> = if options.force_title_search {
+        HashMap::new()
+    } else {
+        provider_ids_json_to_map(&current_row.provider_ids)
+    };
+    let has_trusted_id = |map: &HashMap<String, String>| {
+        ["Tmdb", "Tvdb", "Imdb"].iter().any(|provider| {
+            map.iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(provider) && !v.trim().is_empty())
+        })
+    };
+    let has_higher_source_trusted_identity =
+        has_trusted_id(&nfo_provider_ids) || has_trusted_id(&stored_db_provider_ids);
+    let path_provider_ids: HashMap<String, String> = if options.read_local_metadata
+        && !options.force_title_search
+        && !options.replace_metadata
+        && !has_higher_source_trusted_identity
+        && let Some(path) = media_path
+    {
+        extract_provider_ids_from_path(path, item_type)
+    } else {
+        HashMap::new()
+    };
+    let mut local_provider_ids = nfo_provider_ids.clone();
+    for (provider, id) in &stored_db_provider_ids {
+        local_provider_ids
+            .entry(provider.clone())
+            .or_insert_with(|| id.clone());
+    }
+    for (provider, id) in &path_provider_ids {
+        local_provider_ids
+            .entry(provider.clone())
+            .or_insert_with(|| id.clone());
+    }
+
+    if current_row.is_locked() {
+        return Ok(ScrapeOutcome::SkippedLocked);
+    }
+
+    // ── Checkpoint 0: 当前绑定的实体已经完整刮削（如：同目录电影 / 同集多版本）──
+    if allow_dedup_reuse
+        && !has_conflicting_provider_id(&current_row.provider_ids, &local_provider_ids)
+        && entity_metadata_is_complete(&current_row, options, has_image_providers, tvdb_available)
+    {
+        apply_local_images_if_any(pool, item_id, media_type, media_path, local_image_paths).await?;
+        info!(
+            item_id = %item_id,
+            entity_id = %current_row.entity_id,
+            name = %name,
+            "Skipping redundant remote scrape: attached canonical entity is already complete"
+        );
+        return Ok(ScrapeOutcome::ReusedExisting);
+    }
+
+    // Level-2 single-flight guard (at most ONE per scrape; strictly after Level-1).
+    let mut _provider_single_flight_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+
+    // ── Checkpoint 1: 远端刮削前提前绑定（NFO / 路径 [tmdbid-...] / 剧集 S/E 坐标）──
+    if allow_dedup_reuse {
+        let local_candidates: Vec<(&'static str, String)> = ["Tmdb", "Tvdb", "Imdb"]
+            .into_iter()
+            .filter_map(|provider| {
+                let value = local_provider_ids.iter().find_map(|(k, v)| {
+                    k.eq_ignore_ascii_case(provider)
+                        .then(|| v.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                })?;
+                Some((
+                    match provider {
+                        "Tmdb" => "tmdb",
+                        "Tvdb" => "tvdb",
+                        _ => "imdb",
+                    },
+                    value,
+                ))
+            })
+            .collect();
+
+        if let Some((primary_provider, primary_ext_id)) = local_candidates.first() {
+            let lock_key = format!(
+                "provider:{}:{}:{}:{}",
+                current_row.library_id, item_type, primary_provider, primary_ext_id
+            );
+            _provider_single_flight_guard = Some(GLOBAL_SCRAPE_SINGLE_FLIGHT.lock(&lock_key).await);
+
+            for (provider, ext_id) in &local_candidates {
+                if let Some(target_row) = find_canonical_entity_row_by_provider(
+                    pool,
+                    current_row.library_id,
+                    item_type,
+                    provider,
+                    ext_id,
+                )
+                .await?
+                    && let Some(outcome) = try_reuse_canonical_target(
+                        pool,
+                        item_id,
+                        current_row.entity_id,
+                        &target_row,
+                        &local_provider_ids,
+                        None,
+                        media_type,
+                        media_path,
+                        local_image_paths,
+                        options,
+                        has_image_providers,
+                        tvdb_available,
+                        name,
+                        &format!("local {provider}:{ext_id}"),
+                    )
+                    .await?
+                {
+                    return Ok(outcome);
+                }
+            }
+        } else if media_type == MediaType::Episode
+            && let (Some(series_id), Some(season_number), Some(episode_number)) = (
+                current_row.series_id,
+                current_row.parent_index_number,
+                current_row.index_number,
+            )
+        {
+            let lock_key = format!(
+                "provider:{}:Episode:hierarchy:{}:s{}:e{}",
+                current_row.library_id, series_id, season_number, episode_number
+            );
+            _provider_single_flight_guard = Some(GLOBAL_SCRAPE_SINGLE_FLIGHT.lock(&lock_key).await);
+            if let Some(target_row) = find_scraped_episode_by_hierarchy(
+                pool,
+                current_row.library_id,
+                series_id,
+                season_number,
+                episode_number,
+            )
+            .await?
+            {
+                let target_ids = provider_ids_json_to_map(&target_row.provider_ids);
+                if let Some(outcome) = try_reuse_canonical_target(
+                    pool,
+                    item_id,
+                    current_row.entity_id,
+                    &target_row,
+                    &target_ids,
+                    Some((series_id, season_number, episode_number)),
+                    media_type,
+                    media_path,
+                    local_image_paths,
+                    options,
+                    has_image_providers,
+                    tvdb_available,
+                    name,
+                    "episode hierarchy coordinates",
+                )
+                .await?
+                {
+                    return Ok(outcome);
+                }
+            }
+        }
+    }
+
+    // ── Step 2: 按优先级顺序调用各 provider ──────────────────────────
     if options.force_title_search {
         emby_db::repo::items::reset_provider_identity_for_version(pool, item_id).await?;
     }
@@ -544,30 +935,39 @@ pub async fn scrape_item_full(
             continue;
         }
 
-        // Results from an earlier provider in this same scrape can carry a
-        // cross-provider ID (for example TMDB -> IMDb). Keep it available to
-        // the later provider instead of reducing each provider to an isolated
-        // title search.
-        let discovered_provider_ids: HashMap<String, String> = all_results
-            .iter()
-            .flat_map(|(_, result)| result.provider_ids.iter())
-            .filter(|(_, id)| !id.trim().is_empty())
-            .fold(existing_provider_ids.clone(), |mut ids, (provider, id)| {
-                ids.entry(provider.clone()).or_insert_with(|| id.clone());
-                ids
-            });
+        // Identity priority: NFO / earlier provider results > stored DB IDs >
+        // passive filename/folder tags. This guarantees manual Identify and
+        // stored identities are never overridden by stale path tags.
+        let mut discovered_provider_ids: HashMap<String, String> = HashMap::new();
+        for (_, result) in &all_results {
+            for (provider, id) in &result.provider_ids {
+                if !id.trim().is_empty() {
+                    discovered_provider_ids
+                        .entry(provider.clone())
+                        .or_insert_with(|| id.clone());
+                }
+            }
+        }
+        for (provider, id) in &existing_provider_ids {
+            if !id.trim().is_empty() {
+                discovered_provider_ids
+                    .entry(provider.clone())
+                    .or_insert_with(|| id.clone());
+            }
+        }
+        for (provider, id) in &path_provider_ids {
+            if !id.trim().is_empty() {
+                discovered_provider_ids
+                    .entry(provider.clone())
+                    .or_insert_with(|| id.clone());
+            }
+        }
 
-        // 如果 NFO 里有该 provider 的 ID，直接用 ID 获取（跳过搜索）
+        // 如果 NFO / 已有 DB 身份 / 路径标记里有该 provider 的 ID，直接用 ID 获取（跳过搜索）
         let provider_key = match src.name {
             "TheMovieDb" => match media_type {
                 MediaType::Season | MediaType::Episode => {
-                    if let Some(id) = nfo_provider_ids
-                        .get("Tmdb")
-                        .filter(|id| tmdb_id_matches_media_type(id, media_type))
-                        .cloned()
-                    {
-                        Some(id)
-                    } else if let Some(id) = existing_provider_ids
+                    if let Some(id) = discovered_provider_ids
                         .get("Tmdb")
                         .filter(|id| tmdb_id_matches_media_type(id, media_type))
                         .cloned()
@@ -578,11 +978,7 @@ pub async fn scrape_item_full(
                     }
                 }
                 _ => {
-                    if let Some(id) = nfo_provider_ids.get("Tmdb").cloned() {
-                        Some(id)
-                    } else if let Some(id) = existing_provider_ids.get("Tmdb").cloned() {
-                        Some(id)
-                    } else if let Some(id) = discovered_provider_ids.get("Tmdb").cloned() {
+                    if let Some(id) = discovered_provider_ids.get("Tmdb").cloned() {
                         Some(id)
                     } else {
                         tmdb_hierarchy_provider_key(pool, item_id, media_type).await?
@@ -590,11 +986,7 @@ pub async fn scrape_item_full(
                 }
             },
             "TheTvDb" => {
-                if let Some(id) = nfo_provider_ids.get("Tvdb").cloned() {
-                    Some(id)
-                } else if let Some(id) = existing_provider_ids.get("Tvdb").cloned() {
-                    Some(id)
-                } else if let Some(id) = discovered_provider_ids.get("Tvdb").cloned() {
+                if let Some(id) = discovered_provider_ids.get("Tvdb").cloned() {
                     Some(id)
                 } else {
                     tvdb_hierarchy_provider_key(pool, item_id, media_type).await?
@@ -672,6 +1064,64 @@ pub async fn scrape_item_full(
                             "'{}' → {} #{} '{}'",
                             name, src.name, first.external_id, first.name
                         );
+                        // ── Checkpoint 2: 搜索命中后、拉取详情与图片前短路 ──
+                        if allow_dedup_reuse
+                            && !remote_provider_resolved
+                            && let Some((normalized_provider, pascal_provider)) = match src.name {
+                                "TheMovieDb" => Some(("tmdb", "Tmdb")),
+                                "TheTvDb" => Some(("tvdb", "Tvdb")),
+                                _ => None,
+                            }
+                        {
+                            let normalized_ext_id = first.external_id.trim().to_ascii_lowercase();
+                            if _provider_single_flight_guard.is_none()
+                                && !normalized_ext_id.is_empty()
+                            {
+                                let lock_key = format!(
+                                    "provider:{}:{}:{}:{}",
+                                    current_row.library_id,
+                                    item_type,
+                                    normalized_provider,
+                                    normalized_ext_id
+                                );
+                                _provider_single_flight_guard =
+                                    Some(GLOBAL_SCRAPE_SINGLE_FLIGHT.lock(&lock_key).await);
+                            }
+                            if let Some(target_row) = find_canonical_entity_row_by_provider(
+                                pool,
+                                current_row.library_id,
+                                item_type,
+                                normalized_provider,
+                                &normalized_ext_id,
+                            )
+                            .await?
+                            {
+                                let mut candidate_incoming = local_provider_ids.clone();
+                                candidate_incoming
+                                    .entry(pascal_provider.to_string())
+                                    .or_insert_with(|| first.external_id.clone());
+                                if let Some(outcome) = try_reuse_canonical_target(
+                                    pool,
+                                    item_id,
+                                    current_row.entity_id,
+                                    &target_row,
+                                    &candidate_incoming,
+                                    None,
+                                    media_type,
+                                    media_path,
+                                    local_image_paths,
+                                    options,
+                                    has_image_providers,
+                                    tvdb_available,
+                                    name,
+                                    &format!("search {normalized_provider}:{}", first.external_id),
+                                )
+                                .await?
+                                {
+                                    return Ok(outcome);
+                                }
+                            }
+                        }
                         match src
                             .provider
                             .get_metadata(&first.external_id, media_type, Some(lang))
@@ -1646,7 +2096,8 @@ fn metadata_search_query_hint(
 }
 
 fn clean_title_and_year(raw: &str) -> (String, Option<i32>) {
-    let trimmed = raw.trim();
+    let stripped = strip_provider_id_tags(raw);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return (String::new(), None);
     }
@@ -1679,44 +2130,6 @@ fn clean_title_and_year(raw: &str) -> (String, Option<i32>) {
         title = replace_separator_dots(&title);
     }
     (collapse_title_spaces(&title), parsed_year)
-}
-
-/// Replace scene-release separator dots with spaces while preserving decimal
-/// numbers embedded in titles (for example `0.5的男人`, `2.0`, or `99.9`),
-/// without mistaking release boundaries such as `2023.1080p` or `1917.2019`.
-fn replace_separator_dots(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = String::with_capacity(value.len());
-    for (idx, ch) in value.char_indices() {
-        if ch == '.' && !is_embedded_decimal_dot(bytes, idx) {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn is_embedded_decimal_dot(bytes: &[u8], dot_idx: usize) -> bool {
-    let mut left = dot_idx;
-    while left > 0 && bytes[left - 1].is_ascii_digit() {
-        left -= 1;
-    }
-    let digits_before = dot_idx - left;
-    if !(1..=2).contains(&digits_before) {
-        return false;
-    }
-
-    let mut right = dot_idx + 1;
-    while right < bytes.len() && bytes[right].is_ascii_digit() {
-        right += 1;
-    }
-    let digits_after = right - (dot_idx + 1);
-    if !(1..=2).contains(&digits_after) {
-        return false;
-    }
-
-    !bytes.get(right).is_some_and(u8::is_ascii_alphabetic)
 }
 
 fn collapse_title_spaces(value: &str) -> String {
@@ -2845,12 +3258,138 @@ async fn tvdb_hierarchy_provider_key(
     })
 }
 
+fn provider_ids_json_to_map(value: &serde_json::Value) -> HashMap<String, String> {
+    value
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| (k.clone(), s.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn apply_local_images_if_any(
+    pool: &PgPool,
+    item_id: Uuid,
+    media_type: MediaType,
+    media_path: Option<&Path>,
+    local_image_paths: &[PathBuf],
+) -> anyhow::Result<()> {
+    if local_image_paths.is_empty() {
+        return Ok(());
+    }
+    let (mut image_tags_map, mut backdrop_tag_values) = existing_image_tags(pool, item_id).await?;
+    apply_local_images(
+        pool,
+        item_id,
+        media_type,
+        media_path,
+        local_image_paths,
+        &mut image_tags_map,
+        &mut backdrop_tag_values,
+    )
+    .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_reuse_canonical_target(
+    pool: &PgPool,
+    item_id: Uuid,
+    current_entity_id: Uuid,
+    target_row: &MediaItemRow,
+    incoming_provider_ids: &HashMap<String, String>,
+    expected_episode_coords: Option<(Uuid, i32, i32)>,
+    media_type: MediaType,
+    media_path: Option<&Path>,
+    local_image_paths: &[PathBuf],
+    options: &ScrapeOptions,
+    has_image_providers: bool,
+    tvdb_available: bool,
+    name: &str,
+    reason: &str,
+) -> anyhow::Result<Option<ScrapeOutcome>> {
+    if target_row.entity_id == current_entity_id {
+        return Ok(None);
+    }
+    if has_conflicting_provider_id(&target_row.provider_ids, incoming_provider_ids) {
+        return Ok(None);
+    }
+    if !entity_metadata_is_complete(target_row, options, has_image_providers, tvdb_available) {
+        return Ok(None);
+    }
+    let incoming_json = serde_json::Value::Object(
+        incoming_provider_ids
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect(),
+    );
+    let bound_id = match attach_version_to_existing_entity(
+        pool,
+        item_id,
+        target_row.entity_id,
+        &incoming_json,
+        expected_episode_coords,
+    )
+    .await?
+    {
+        AttachCanonicalOutcome::Attached(bound_id) => bound_id,
+        AttachCanonicalOutcome::TargetChanged => {
+            debug!(
+                item_id = %item_id,
+                target_entity_id = %target_row.entity_id,
+                name = %name,
+                reason = %reason,
+                "Canonical reuse target changed or conflicted during attach; proceeding with normal scrape"
+            );
+            return Ok(None);
+        }
+    };
+    if target_row.is_locked() {
+        info!(
+            item_id = %bound_id,
+            target_entity_id = %target_row.entity_id,
+            name = %name,
+            reason = %reason,
+            "Attached to locked canonical entity"
+        );
+        return Ok(Some(ScrapeOutcome::SkippedLocked));
+    }
+    apply_local_images_if_any(pool, bound_id, media_type, media_path, local_image_paths).await?;
+    info!(
+        item_id = %bound_id,
+        target_entity_id = %target_row.entity_id,
+        name = %name,
+        reason = %reason,
+        "Reused existing canonical entity (skipped redundant remote scrape)"
+    );
+    Ok(Some(ScrapeOutcome::ReusedExisting))
+}
+
 async fn propagate_series_name(
     pool: &PgPool,
     series_id: Uuid,
     series_name: &str,
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
+    // Tier 2c: lock target entities in ascending UUID order before updating so
+    // name propagation never deadlocks against concurrent playstate/metadata writes.
+    let locked_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM media_entities WHERE series_id = $1 ORDER BY id FOR UPDATE",
+    )
+    .bind(series_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if locked_ids.is_empty() {
+        tx.commit().await?;
+        return Ok(());
+    }
     let updated_rows: Vec<(
         Uuid,
         String,
@@ -2870,7 +3409,7 @@ async fn propagate_series_name(
                        true
                    ),
                    date_modified = NOW()
-               WHERE series_id = $1
+               WHERE id = ANY($1)
                  AND (
                        (CASE
                             WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
@@ -2880,7 +3419,7 @@ async fn propagate_series_name(
                    ) IS DISTINCT FROM $2
                RETURNING id, name, original_title, sort_name, extra_data"#,
     )
-    .bind(series_id)
+    .bind(&locked_ids)
     .bind(series_name)
     .fetch_all(&mut *tx)
     .await?;
@@ -2943,6 +3482,29 @@ async fn propagate_season_name(
     season_name: &str,
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
+    // Tier 2a -> Tier 2c: lock season version first, then all affected entities
+    // in ascending UUID order before updating.
+    let season_entity_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1 FOR SHARE")
+            .bind(season_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let locked_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"SELECT id
+             FROM media_entities
+            WHERE ($1::uuid IS NOT NULL AND id = $1)
+               OR season_id = $2
+            ORDER BY id
+            FOR UPDATE"#,
+    )
+    .bind(season_entity_id)
+    .bind(season_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if locked_ids.is_empty() {
+        tx.commit().await?;
+        return Ok(());
+    }
     let updated_rows: Vec<(Uuid, String, Option<String>, Option<String>, serde_json::Value)> =
         sqlx::query_as(
             r#"UPDATE media_entities entity
@@ -2957,8 +3519,7 @@ async fn propagate_season_name(
                            true
                        ),
                        date_modified = NOW()
-               WHERE (entity.id = (SELECT entity_id FROM media_versions WHERE id = $1)
-                      OR entity.season_id = $1)
+               WHERE entity.id = ANY($1)
                  AND (
                        (CASE
                             WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
@@ -2968,7 +3529,7 @@ async fn propagate_season_name(
                    ) IS DISTINCT FROM $2
                RETURNING entity.id, entity.name, entity.original_title, entity.sort_name, entity.extra_data"#,
         )
-        .bind(season_id)
+        .bind(&locked_ids)
         .bind(season_name)
         .fetch_all(&mut *tx)
         .await?;
@@ -3516,4 +4077,167 @@ async fn upsert_owned_image(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod decoupling_unit_tests {
+    use super::*;
+    use chrono::Utc;
+    use serde_json::json;
+
+    fn sample_row(item_type: &str) -> MediaItemRow {
+        MediaItemRow {
+            id: Uuid::new_v4(),
+            public_id: 100,
+            entity_id: Uuid::new_v4(),
+            presentation_id: Uuid::new_v4(),
+            guid: None,
+            etag: None,
+            name: "Inception".into(),
+            original_title: None,
+            sort_name: None,
+            r#type: item_type.into(),
+            parent_id: None,
+            parent_public_id: None,
+            series_id: None,
+            series_public_id: None,
+            season_id: None,
+            season_public_id: None,
+            index_number: None,
+            parent_index_number: None,
+            production_year: Some(2010),
+            community_rating: Some(8.8),
+            official_rating: None,
+            date_created: Utc::now(),
+            date_modified: None,
+            premiere_date: None,
+            end_date: None,
+            run_time_ticks: None,
+            is_folder: false,
+            path: Some("/movies/Inception.mkv".into()),
+            library_id: Uuid::new_v4(),
+            library_public_id: Some(10),
+            overview: Some("A thief who steals corporate secrets.".into()),
+            tagline: None,
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            average_frame_rate: None,
+            container: None,
+            size: None,
+            media_source_run_time_ticks: None,
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({ "Tmdb": "27205", "Imdb": "tt1375666" }),
+            image_tags: json!({ "Primary": "abc123" }),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!(["Sci-Fi"]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([{"Name": "TheMovieDb", "Url": "https://www.themoviedb.org/movie/27205"}]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            is_locked: false,
+            tmdb_collection_id: None,
+            tmdb_collection_name: None,
+            strm_target: None,
+            intro_start_ticks: None,
+            intro_end_ticks: None,
+            credits_start_ticks: None,
+        }
+    }
+
+    #[test]
+    fn entity_completeness_respects_refresh_flags_artwork_and_crosswalk() {
+        let mut row = sample_row("Movie");
+        let mut opts = ScrapeOptions::default();
+
+        // Manual refresh default (`reuse_existing_canonical = false`) must never skip
+        assert!(!entity_metadata_is_complete(&row, &opts, true, false));
+        opts.reuse_existing_canonical = true;
+
+        // Complete Movie with Primary poster & no TVDB available
+        assert!(entity_metadata_is_complete(&row, &opts, true, false));
+
+        // Forced refresh flags must never short-circuit
+        opts.replace_metadata = true;
+        assert!(!entity_metadata_is_complete(&row, &opts, true, false));
+        opts.replace_metadata = false;
+        opts.fill_missing_only = true;
+        assert!(!entity_metadata_is_complete(&row, &opts, true, false));
+        opts.fill_missing_only = false;
+
+        // Movie missing TVDB crosswalk when TVDB is available & enabled -> incomplete
+        assert!(!entity_metadata_is_complete(&row, &opts, true, true));
+        // Once TVDB ID is present -> complete
+        row.provider_ids = json!({ "Tmdb": "27205", "Tvdb": "999" });
+        assert!(entity_metadata_is_complete(&row, &opts, true, true));
+
+        // Step-3 interrupted stub (provider IDs only, no overview/external_urls/etc.) -> incomplete
+        let mut stub = sample_row("Movie");
+        stub.overview = None;
+        stub.community_rating = None;
+        stub.genres = json!([]);
+        stub.external_urls = json!([]);
+        assert!(!entity_metadata_is_complete(&stub, &opts, false, false));
+
+        // Movie missing Primary image when remote image providers exist -> incomplete
+        let mut no_poster = sample_row("Movie");
+        no_poster.image_tags = json!({});
+        assert!(!entity_metadata_is_complete(&no_poster, &opts, true, false));
+        // Without remote image providers, NFO-scraped movie without poster IS complete
+        assert!(entity_metadata_is_complete(&no_poster, &opts, false, false));
+
+        // Episode without still image is still considered complete after Step-5 scrape
+        let mut ep = sample_row("Episode");
+        ep.image_tags = json!({});
+        assert!(entity_metadata_is_complete(&ep, &opts, true, true));
+    }
+
+    #[test]
+    fn conflicting_provider_id_detection_catches_mismatches() {
+        let existing = json!({ "Tmdb": "27205", "Imdb": "tt1375666" });
+        let matching = HashMap::from([("Tmdb".to_string(), "27205".to_string())]);
+        assert!(!has_conflicting_provider_id(&existing, &matching));
+
+        let conflicting = HashMap::from([("Tmdb".to_string(), "157336".to_string())]);
+        assert!(has_conflicting_provider_id(&existing, &conflicting));
+
+        let complementary = HashMap::from([("Tvdb".to_string(), "81189".to_string())]);
+        assert!(!has_conflicting_provider_id(&existing, &complementary));
+    }
+
+    #[test]
+    fn clean_title_and_year_strips_provider_id_tags() {
+        assert_eq!(
+            clean_title_and_year("Inception (2010) [tmdbid-27205] {imdb-tt1375666}"),
+            ("Inception".to_string(), Some(2010))
+        );
+    }
+
+    #[tokio::test]
+    async fn single_flight_serializes_same_key_and_prunes_after_drop() {
+        let gate = Arc::new(ScrapeSingleFlight::new());
+        let g1 = gate.lock("movie:27205").await;
+        assert_eq!(gate.live_entries(), 1);
+
+        let gate_clone = Arc::clone(&gate);
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_clone = Arc::clone(&entered);
+        let waiter = tokio::spawn(async move {
+            let _g2 = gate_clone.lock("movie:27205").await;
+            entered_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        tokio::task::yield_now().await;
+        assert!(!entered.load(std::sync::atomic::Ordering::SeqCst));
+
+        drop(g1);
+        waiter.await.unwrap();
+        assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(gate.live_entries(), 0);
+    }
 }

@@ -362,6 +362,128 @@ pub(crate) fn item_needs_tvdb_crosswalk(
 
 pub(crate) const SERIES_SEARCH_IDENTITY_VERSION: i64 = 1;
 
+async fn local_series_provider_ids(
+    folder_path: Option<&Path>,
+    series_nfo_path: Option<&Path>,
+    read_local_metadata: bool,
+) -> Vec<(String, String)> {
+    let mut raw = std::collections::HashMap::new();
+    if read_local_metadata && let Some(nfo_path) = series_nfo_path {
+        let exists = match tokio::fs::try_exists(nfo_path).await {
+            Ok(exists) => exists,
+            Err(error) => {
+                tracing::warn!(
+                    path = %nfo_path.display(),
+                    %error,
+                    "Failed to check whether series NFO exists"
+                );
+                false
+            }
+        };
+        if exists {
+            match emby_scanner::nfo::parse_file(nfo_path).await {
+                Ok(nfo) => {
+                    for (provider, value) in nfo.provider_ids {
+                        let trimmed = value.trim();
+                        if !trimmed.is_empty() {
+                            raw.insert(provider, trimmed.to_string());
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %nfo_path.display(),
+                        %error,
+                        "Failed to parse series NFO during hierarchy resolution"
+                    );
+                }
+            }
+        }
+    }
+    let nfo_has_trusted_id = ["Tmdb", "Tvdb", "Imdb"].iter().any(|provider| {
+        raw.iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(provider) && !v.trim().is_empty())
+    });
+    if !nfo_has_trusted_id && let Some(dir) = folder_path {
+        for (provider, value) in
+            emby_scanner::provider_ids::extract_provider_ids_from_path(dir, "Series")
+        {
+            raw.entry(provider).or_insert(value);
+        }
+    }
+    let mut ordered = Vec::new();
+    for (key, norm) in [("Tmdb", "tmdb"), ("Tvdb", "tvdb"), ("Imdb", "imdb")] {
+        if let Some(val) = raw
+            .iter()
+            .find_map(|(k, v)| k.eq_ignore_ascii_case(key).then_some(v))
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                ordered.push((norm.to_string(), trimmed.to_ascii_lowercase()));
+            }
+        }
+    }
+    ordered
+}
+
+fn path_provider_ids_conflict(
+    existing_path: Option<&str>,
+    incoming_local_ids: &[(String, String)],
+) -> bool {
+    let Some(path_str) = existing_path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    if incoming_local_ids.is_empty() {
+        return false;
+    }
+    let existing_ids =
+        emby_scanner::provider_ids::extract_provider_ids_from_path(Path::new(path_str), "Series");
+    for (provider, incoming_val) in incoming_local_ids {
+        if let Some(existing_val) = existing_ids
+            .iter()
+            .find_map(|(k, v)| k.eq_ignore_ascii_case(provider).then_some(v.trim()))
+            && !existing_val.is_empty()
+            && !existing_val.eq_ignore_ascii_case(incoming_val)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` ONLY when the OS explicitly confirms `path` does not exist
+/// (`Ok(false)`). Transient NAS / mount IO or permission errors log a warning
+/// and conservatively return `false` so existing hierarchy paths and coexisting
+/// folders are never misclassified as vanished.
+async fn path_confirmed_missing(path: &str) -> bool {
+    match tokio::fs::try_exists(path).await {
+        Ok(exists) => !exists,
+        Err(error) => {
+            tracing::warn!(
+                path = %path,
+                %error,
+                "Failed to check whether existing hierarchy path still exists; preserving current mapping"
+            );
+            false
+        }
+    }
+}
+
+/// Only update a synthetic container's stored folder path when its previous
+/// path was unset or explicitly confirmed gone on disk (online/offline rename).
+/// When two folders for the same show coexist simultaneously (or mount IO is
+/// transiently unavailable), keep the established primary path stable.
+async fn should_update_hierarchy_path(existing_path: Option<&str>, new_path: &str) -> bool {
+    let Some(old_path) = existing_path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return true;
+    };
+    if old_path == new_path {
+        return false;
+    }
+    path_confirmed_missing(old_path).await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn ensure_series_item(
     pool: &emby_db::PgPool,
     library_id: uuid::Uuid,
@@ -369,14 +491,56 @@ pub(crate) async fn ensure_series_item(
     search_name: &str,
     year: Option<i32>,
     folder_path: Option<&Path>,
+    series_nfo_path: Option<&Path>,
+    read_local_metadata: bool,
 ) -> anyhow::Result<HierarchyItem> {
     let folder_path_str = folder_path.map(|path| path.to_string_lossy().into_owned());
-    if let Some(row) =
-        emby_db::repo::items::find_synthetic_series_by_name_and_year(pool, library_id, name, year)
-            .await?
-    {
-        if row.path.as_deref().unwrap_or_default().is_empty()
-            && let Some(path_str) = folder_path_str.as_deref()
+    // Resolution priority:
+    // 1. Exact folder path match (preserves identity after online directory renames)
+    // 2. Local provider ID match from `tvshow.nfo` (when enabled) or folder `[tmdbid-...]`
+    // 3. Name / OriginalTitle / ParsedName + compatible year match (excluding conflicting IDs)
+    let mut existing = if let Some(path_str) = folder_path_str.as_deref() {
+        emby_db::repo::items::find_synthetic_series_by_path(pool, library_id, path_str).await?
+    } else {
+        None
+    };
+    let local_ids = if existing.is_none() {
+        local_series_provider_ids(folder_path, series_nfo_path, read_local_metadata).await
+    } else {
+        Vec::new()
+    };
+    if existing.is_none() && !local_ids.is_empty() {
+        existing = emby_db::repo::items::find_synthetic_series_by_provider_ids(
+            pool, library_id, &local_ids,
+        )
+        .await?;
+    }
+    if existing.is_none() {
+        let candidate = emby_db::repo::items::find_synthetic_series_by_name_and_year(
+            pool, library_id, name, year, &local_ids,
+        )
+        .await?;
+        if let Some(row) = candidate {
+            let folder_tag_conflict = path_provider_ids_conflict(row.path.as_deref(), &local_ids);
+            // Do not collapse a newly discovered explicitly ID-tagged folder onto
+            // a DIFFERENT still-existing (or IO-uncertain) unscraped folder of the same name.
+            let distinct_coexisting_unscraped = !local_ids.is_empty()
+                && row.provider_ids == serde_json::json!({})
+                && match (row.path.as_deref(), folder_path_str.as_deref()) {
+                    (Some(old_path), Some(new_path)) if old_path != new_path => {
+                        !path_confirmed_missing(old_path).await
+                    }
+                    _ => false,
+                };
+            if !folder_tag_conflict && !distinct_coexisting_unscraped {
+                existing = Some(row);
+            }
+        }
+    }
+
+    if let Some(row) = existing {
+        if let Some(path_str) = folder_path_str.as_deref()
+            && should_update_hierarchy_path(row.path.as_deref(), path_str).await
         {
             emby_db::repo::items::update_version_path(pool, row.id, path_str).await?;
         }
@@ -499,8 +663,8 @@ pub(crate) async fn ensure_season_item(
     )
     .await?
     {
-        if row.path.as_deref().unwrap_or_default().is_empty()
-            && let Some(path_str) = folder_path_str.as_deref()
+        if let Some(path_str) = folder_path_str.as_deref()
+            && should_update_hierarchy_path(row.path.as_deref(), path_str).await
         {
             emby_db::repo::items::update_version_path(pool, row.id, path_str).await?;
         }

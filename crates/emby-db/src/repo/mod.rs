@@ -54,4 +54,5 @@ pub mod sessions;
 pub mod settings;
 pub mod tasks;
 pub mod taxonomy;
+pub mod user_data_key;
 pub mod users;

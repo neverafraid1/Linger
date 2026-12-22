@@ -381,17 +381,19 @@ async fn deleting_primary_version_migrates_userdata_collections_and_playlists_to
         .await
         .unwrap();
 
-    // A more recent restart on V2 must win over the larger old V1 position.
-    emby_db::repo::playstate::update_from_user_data(&pool, user_id, v2, 20_000_000, false, Some(1))
+    // V2 shares the same entity `user_data_key`, so it immediately sees V1's
+    // state and updating resume position via V2 updates the shared work state.
+    let shared_before_delete = emby_db::repo::playstate::get(&pool, user_id, v2)
+        .await
+        .unwrap()
+        .expect("V2 must share V1's content-addressed user_item_data");
+    assert!(shared_before_delete.played);
+    assert!(shared_before_delete.is_favorite);
+    assert_eq!(shared_before_delete.play_count, 3);
+
+    emby_db::repo::playstate::update_from_user_data(&pool, user_id, v2, 20_000_000, false, None)
         .await
         .unwrap();
-    sqlx::query(
-        "UPDATE user_item_data SET last_played_date = NOW() - INTERVAL '1 day' WHERE item_id = $1",
-    )
-    .bind(v1)
-    .execute(&pool)
-    .await
-    .unwrap();
     let latest = emby_db::repo::playstate::get(&pool, user_id, v2)
         .await
         .unwrap()
@@ -427,16 +429,16 @@ async fn deleting_primary_version_migrates_userdata_collections_and_playlists_to
         "Entity must survive while V2 still exists"
     );
 
-    // V2 must now hold the migrated user_item_data, collection membership, and playlist entry
-    let migrated_ud = emby_db::repo::playstate::get(&pool, user_id, v2)
+    // V2 must retain the shared user_item_data, collection membership, and playlist entry
+    let preserved_ud = emby_db::repo::playstate::get(&pool, user_id, v2)
         .await
         .unwrap()
-        .expect("user_item_data must be migrated to surviving version V2");
-    assert!(migrated_ud.played);
-    assert!(migrated_ud.is_favorite);
-    assert_eq!(migrated_ud.playback_position_ticks, 20_000_000);
-    assert_eq!(migrated_ud.last_played_date, latest.last_played_date);
-    assert_eq!(migrated_ud.play_count, 3);
+        .expect("user_item_data must survive deletion of version V1");
+    assert!(!preserved_ud.played);
+    assert!(preserved_ud.is_favorite);
+    assert_eq!(preserved_ud.playback_position_ticks, 20_000_000);
+    assert_eq!(preserved_ud.last_played_date, latest.last_played_date);
+    assert_eq!(preserved_ud.play_count, 3);
 
     let col_items = emby_db::repo::collections::get_item_ids(&pool, col_id)
         .await
@@ -444,7 +446,7 @@ async fn deleting_primary_version_migrates_userdata_collections_and_playlists_to
     assert_eq!(
         col_items,
         vec![v2],
-        "collection_items must be migrated to surviving version V2"
+        "collection_items must resolve to surviving version V2"
     );
 
     let pl_items = emby_db::repo::playlists::get_items(&pool, pl_id)
@@ -452,8 +454,8 @@ async fn deleting_primary_version_migrates_userdata_collections_and_playlists_to
         .unwrap();
     assert_eq!(
         pl_items.iter().map(|e| e.item_id).collect::<Vec<_>>(),
-        vec![v2],
-        "playlist_items must be migrated to surviving version V2"
+        vec![Some(v2)],
+        "playlist_items must resolve to surviving version V2"
     );
 
     // Cleanup

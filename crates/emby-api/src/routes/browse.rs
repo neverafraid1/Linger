@@ -278,7 +278,6 @@ async fn get_movie_recommendations(
                     enable_image_types: q.enable_image_types.as_deref(),
                     image_type_limit: q.image_type_limit,
                     enable_user_data: q.enable_user_data,
-                    collapse_media_versions: true,
                     include_tv_counts: false,
                 },
             )
@@ -353,13 +352,17 @@ async fn recommendation_source_rows(
     user_id: Uuid,
     access: &crate::routes::access::UserAccessContext,
 ) -> AppResult<Vec<emby_db::models::MediaItemRow>> {
-    let played = emby_db::repo::playstate::get_recently_played_for_user(
+    let ids = emby_db::repo::playstate::get_recently_played_item_ids_for_user(
         &state.db,
         user_id,
+        Some("Movie"),
+        &access.visible_library_ids,
+        access.parental_rating_limit,
+        access.policy_tags(),
+        access.policy_inclusive(),
         RECOMMENDATION_RECENT_SOURCE_LIMIT,
     )
     .await?;
-    let ids: Vec<Uuid> = played.into_iter().map(|state| state.item_id).collect();
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -738,7 +741,6 @@ async fn get_next_up(
             enable_image_types: q.enable_image_types.as_deref(),
             image_type_limit: q.image_type_limit,
             enable_user_data: q.enable_user_data,
-            collapse_media_versions: true,
             include_tv_counts: false,
         },
     )
@@ -1021,7 +1023,6 @@ async fn get_seasons(
             enable_image_types: q.enable_image_types.as_deref(),
             image_type_limit: q.image_type_limit,
             enable_user_data: q.enable_user_data,
-            collapse_media_versions: true,
             include_tv_counts: true,
         },
     )
@@ -1182,7 +1183,6 @@ async fn get_episodes(
             enable_image_types: q.enable_image_types.as_deref(),
             image_type_limit: q.image_type_limit,
             enable_user_data: q.enable_user_data,
-            collapse_media_versions: true,
             include_tv_counts: false,
         },
     )
@@ -1609,7 +1609,6 @@ async fn get_similar_items(
             enable_image_types: q.enable_image_types.as_deref(),
             image_type_limit: q.image_type_limit,
             enable_user_data: q.enable_user_data,
-            collapse_media_versions: item.r#type == "Movie",
             include_tv_counts: true,
         },
     )

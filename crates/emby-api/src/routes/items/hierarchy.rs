@@ -45,7 +45,6 @@ pub struct ItemListOptions<'a> {
     pub enable_image_types: Option<&'a str>,
     pub image_type_limit: Option<i32>,
     pub enable_user_data: Option<bool>,
-    pub collapse_media_versions: bool,
     pub include_tv_counts: bool,
 }
 
@@ -67,8 +66,7 @@ pub async fn finalize_item_list(
     )
     .await?;
     if options.enable_user_data != Some(false) {
-        attach_user_data_to_items(state, &mut items, user_id, options.collapse_media_versions)
-            .await?;
+        attach_user_data_to_items(state, &mut items, user_id).await?;
         if options.include_tv_counts {
             attach_tv_folder_counts(state, &mut items, user_id).await?;
         }
@@ -1926,7 +1924,6 @@ pub(super) async fn collection_child_items(
             enable_image_types: q.enable_image_types.as_deref(),
             image_type_limit: q.image_type_limit,
             enable_user_data: q.enable_user_data,
-            collapse_media_versions: query.collapse_media_versions,
             include_tv_counts: true,
         },
     )

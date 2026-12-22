@@ -1080,8 +1080,7 @@ async fn execute_items_query(
     }
     if q.enable_user_data != Some(false) {
         if let Some(user_id) = query.user_id {
-            attach_user_data_to_items(state, &mut items, user_id, query.collapse_media_versions)
-                .await?;
+            attach_user_data_to_items(state, &mut items, user_id).await?;
             attach_tv_folder_counts(state, &mut items, user_id).await?;
         }
     } else {
@@ -2271,7 +2270,7 @@ pub(super) async fn get_latest_items(
     )
     .await?;
     if q.enable_user_data != Some(false) {
-        attach_user_data_to_items(&state, &mut items, user_id, true).await?;
+        attach_user_data_to_items(&state, &mut items, user_id).await?;
         attach_tv_folder_counts(&state, &mut items, user_id).await?;
     } else {
         apply_user_download_policy_to_items(&state, &mut items, user_id).await?;
@@ -2455,7 +2454,6 @@ pub(super) async fn get_resume_items(
             enable_image_types: q.enable_image_types.as_deref(),
             image_type_limit: q.image_type_limit,
             enable_user_data: q.enable_user_data,
-            collapse_media_versions: false,
             include_tv_counts: false,
         },
     )

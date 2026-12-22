@@ -147,6 +147,22 @@ pub async fn insert(
     Ok(id)
 }
 
+fn ordered_unique_keys_for_items(
+    item_ids: &[Uuid],
+    key_map: &std::collections::HashMap<Uuid, String>,
+) -> Vec<String> {
+    let mut keys = Vec::with_capacity(item_ids.len());
+    let mut seen = std::collections::HashSet::with_capacity(item_ids.len());
+    for item_id in item_ids {
+        if let Some(key) = key_map.get(item_id)
+            && seen.insert(key.as_str())
+        {
+            keys.push(key.clone());
+        }
+    }
+    keys
+}
+
 pub async fn insert_with_items(
     pool: &PgPool,
     name: &str,
@@ -160,6 +176,12 @@ pub async fn insert_with_items(
     let (search_text, pinyin_sort_name) =
         crate::repo::search_index::collection_search_and_sort_keys(name);
     let mut transaction = pool.begin().await?;
+    // Tier 2a -> Tier 2c BEFORE Tier 3 (`collections`, `collection_items`).
+    let key_map =
+        crate::repo::user_data_key::resolve_version_data_keys_locked(&mut transaction, item_ids)
+            .await?;
+    let data_keys = ordered_unique_keys_for_items(item_ids, &key_map);
+
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO collections (name, user_id, is_locked, default_name, default_is_locked, search_text, pinyin_sort_name) VALUES ($1,$2,$3,$1,$3,$4,$5) RETURNING id",
     )
@@ -170,20 +192,22 @@ pub async fn insert_with_items(
     .bind(&pinyin_sort_name)
     .fetch_one(&mut *transaction)
     .await?;
-    let sort_orders: Vec<i64> = (0..item_ids.len())
-        .map(|index| i64::try_from(index).unwrap_or(i64::MAX))
-        .collect();
-    sqlx::query(
-        r#"INSERT INTO collection_items (collection_id, item_id, sort_order)
-           SELECT $1, item_id, sort_order
-           FROM UNNEST($2::uuid[], $3::bigint[]) AS entries(item_id, sort_order)
-           ON CONFLICT (collection_id, item_id) DO NOTHING"#,
-    )
-    .bind(id)
-    .bind(item_ids)
-    .bind(&sort_orders)
-    .execute(&mut *transaction)
-    .await?;
+    if !data_keys.is_empty() {
+        let sort_orders: Vec<i64> = (0..data_keys.len())
+            .map(|index| i64::try_from(index).unwrap_or(i64::MAX))
+            .collect();
+        sqlx::query(
+            r#"INSERT INTO collection_items (collection_id, data_key, sort_order)
+               SELECT $1, data_key, sort_order
+               FROM UNNEST($2::text[], $3::bigint[]) AS entries(data_key, sort_order)
+               ON CONFLICT (collection_id, data_key) DO NOTHING"#,
+        )
+        .bind(id)
+        .bind(&data_keys)
+        .bind(&sort_orders)
+        .execute(&mut *transaction)
+        .await?;
+    }
     transaction.commit().await?;
     Ok(id)
 }
@@ -206,6 +230,14 @@ pub async fn upsert_imported(
     let (search_text, pinyin_sort_name) =
         crate::repo::search_index::collection_search_and_sort_keys(name);
     let mut transaction = pool.begin().await?;
+    // Strictly acquire Tier 2a -> Tier 2c shared locks BEFORE any Tier 3
+    // `collections` / `collection_items` writes to prevent AB-BA deadlocks
+    // against concurrent entity `user_data_key` migrations.
+    let key_map =
+        crate::repo::user_data_key::resolve_version_data_keys_locked(&mut transaction, item_ids)
+            .await?;
+    let data_keys = ordered_unique_keys_for_items(item_ids, &key_map);
+
     let id: Uuid = sqlx::query_scalar(
         r#"INSERT INTO collections (
                name, user_id, overview, provider_ids, is_locked,
@@ -242,24 +274,18 @@ pub async fn upsert_imported(
         .bind(id)
         .execute(&mut *transaction)
         .await?;
-    let mut unique_items = Vec::with_capacity(item_ids.len());
-    let mut seen = std::collections::HashSet::with_capacity(item_ids.len());
-    for item_id in item_ids {
-        if seen.insert(*item_id) {
-            unique_items.push(*item_id);
-        }
-    }
-    if !unique_items.is_empty() {
-        let sort_orders: Vec<i64> = (0..unique_items.len())
+    if !data_keys.is_empty() {
+        let sort_orders: Vec<i64> = (0..data_keys.len())
             .map(|index| i64::try_from(index).unwrap_or(i64::MAX))
             .collect();
         sqlx::query(
-            r#"INSERT INTO collection_items (collection_id, item_id, sort_order)
-               SELECT $1, item_id, sort_order
-               FROM UNNEST($2::uuid[], $3::bigint[]) AS entries(item_id, sort_order)"#,
+            r#"INSERT INTO collection_items (collection_id, data_key, sort_order)
+               SELECT $1, data_key, sort_order
+               FROM UNNEST($2::text[], $3::bigint[]) AS entries(data_key, sort_order)
+               ON CONFLICT (collection_id, data_key) DO NOTHING"#,
         )
         .bind(id)
-        .bind(&unique_items)
+        .bind(&data_keys)
         .bind(&sort_orders)
         .execute(&mut *transaction)
         .await?;
@@ -401,7 +427,18 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
 
 pub async fn get_item_ids(pool: &PgPool, collection_id: Uuid) -> AppResult<Vec<Uuid>> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT item_id FROM collection_items WHERE collection_id = $1 ORDER BY sort_order, added_at, item_id",
+        r#"SELECT resolved.primary_version_id
+           FROM collection_items member
+           JOIN LATERAL (
+               SELECT entity.primary_version_id
+                 FROM media_entities entity
+                WHERE entity.user_data_key = member.data_key
+                  AND entity.primary_version_id IS NOT NULL
+                ORDER BY entity.date_created ASC, entity.id ASC
+                LIMIT 1
+           ) resolved ON TRUE
+           WHERE member.collection_id = $1
+           ORDER BY member.sort_order, member.added_at, member.data_key"#,
     )
     .bind(collection_id)
     .fetch_all(pool)
@@ -414,6 +451,16 @@ pub async fn add_items(pool: &PgPool, collection_id: Uuid, item_ids: &[Uuid]) ->
         return Ok(());
     }
     let mut transaction = pool.begin().await?;
+    // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3 collection lock.
+    let key_map =
+        crate::repo::user_data_key::resolve_version_data_keys_locked(&mut transaction, item_ids)
+            .await?;
+    let data_keys = ordered_unique_keys_for_items(item_ids, &key_map);
+    if data_keys.is_empty() {
+        transaction.commit().await?;
+        return Ok(());
+    }
+
     // Serialize additions per collection. Without this row lock, concurrent
     // requests can observe the same MAX(sort_order) and assign overlapping
     // positions, leaving later reads dependent on unspecified tie ordering.
@@ -428,20 +475,20 @@ pub async fn add_items(pool: &PgPool, collection_id: Uuid, item_ids: &[Uuid]) ->
     .fetch_one(&mut *transaction)
     .await?;
 
-    let sort_orders: Vec<i64> = (0..item_ids.len())
+    let sort_orders: Vec<i64> = (0..data_keys.len())
         .map(|index| {
             let offset = i64::try_from(index).unwrap_or(i64::MAX);
             max_order.saturating_add(1).saturating_add(offset)
         })
         .collect();
     sqlx::query(
-        r#"INSERT INTO collection_items (collection_id, item_id, sort_order)
-           SELECT $1, item_id, sort_order
-           FROM UNNEST($2::uuid[], $3::bigint[]) AS entries(item_id, sort_order)
-           ON CONFLICT (collection_id, item_id) DO NOTHING"#,
+        r#"INSERT INTO collection_items (collection_id, data_key, sort_order)
+           SELECT $1, data_key, sort_order
+           FROM UNNEST($2::text[], $3::bigint[]) AS entries(data_key, sort_order)
+           ON CONFLICT (collection_id, data_key) DO NOTHING"#,
     )
     .bind(collection_id)
-    .bind(item_ids)
+    .bind(&data_keys)
     .bind(&sort_orders)
     .execute(&mut *transaction)
     .await?;
@@ -450,11 +497,29 @@ pub async fn add_items(pool: &PgPool, collection_id: Uuid, item_ids: &[Uuid]) ->
 }
 
 pub async fn remove_items(pool: &PgPool, collection_id: Uuid, item_ids: &[Uuid]) -> AppResult<()> {
-    sqlx::query("DELETE FROM collection_items WHERE collection_id = $1 AND item_id = ANY($2)")
-        .bind(collection_id)
-        .bind(item_ids)
-        .execute(pool)
-        .await?;
+    if item_ids.is_empty() {
+        return Ok(());
+    }
+    let mut transaction = pool.begin().await?;
+    // Tier 2a -> Tier 2c shared locks prevent concurrent key migration from
+    // moving a target out from under the delete.
+    let key_map =
+        crate::repo::user_data_key::resolve_version_data_keys_locked(&mut transaction, item_ids)
+            .await?;
+    let data_keys = ordered_unique_keys_for_items(item_ids, &key_map);
+    if !data_keys.is_empty() {
+        // Tier 3b: lock parent collection row BEFORE mutating collection_items.
+        sqlx::query("SELECT id FROM collections WHERE id = $1 FOR UPDATE")
+            .bind(collection_id)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM collection_items WHERE collection_id = $1 AND data_key = ANY($2)")
+            .bind(collection_id)
+            .bind(&data_keys)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    transaction.commit().await?;
     Ok(())
 }
 
@@ -481,20 +546,32 @@ pub async fn get_browse_summaries(
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
     let policy_filter = crate::repo::policy_filter_sql("entity", "$4", "$5", "$6");
     let rows: Vec<CollectionBrowseSummary> = sqlx::query_as(trusted_sql!(
-        r#"SELECT collection.id AS collection_id,
-                  COUNT(version.id) FILTER (
-                      WHERE version.library_id = ANY($2)
-                        AND ({policy_filter})
-                  ) AS visible_child_count,
+        r#"WITH requested_keys AS (
+               SELECT DISTINCT entity.user_data_key AS data_key
+                 FROM media_versions version
+                 JOIN media_entities entity ON entity.id = version.entity_id
+                WHERE version.id = ANY($3)
+           )
+           SELECT collection.id AS collection_id,
+                  COUNT(resolved.entity_id) AS visible_child_count,
                   COALESCE(BOOL_OR(
-                      member.item_id = ANY($3)
-                      AND version.library_id = ANY($2)
-                      AND ({policy_filter})
+                      resolved.entity_id IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM requested_keys req WHERE req.data_key = member.data_key
+                      )
                   ), FALSE) AS contains_requested_item
            FROM unnest($1::uuid[]) AS collection(id)
            LEFT JOIN collection_items member ON member.collection_id = collection.id
-           LEFT JOIN media_versions version ON version.id = member.item_id
-           LEFT JOIN media_entities entity ON entity.id = version.entity_id
+           LEFT JOIN LATERAL (
+               SELECT entity.id AS entity_id
+                 FROM media_entities entity
+                WHERE entity.user_data_key = member.data_key
+                  AND entity.primary_version_id IS NOT NULL
+                  AND entity.library_id = ANY($2)
+                  AND ({policy_filter})
+                ORDER BY entity.date_created ASC, entity.id ASC
+                LIMIT 1
+           ) resolved ON TRUE
            GROUP BY collection.id"#,
     ))
     .bind(collection_ids)
@@ -564,16 +641,29 @@ pub async fn upsert_tmdb_collection(
     item_ids: &[Uuid],
 ) -> AppResult<(Uuid, bool)> {
     let mut tx = pool.begin().await?;
+    // Tier 1 advisory lock -> Tier 2a/2c version/entity locks -> Tier 3 collection writes.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('linlang:tmdb_collection:' || $1))")
         .bind(tmdb_collection_id)
         .execute(&mut *tx)
         .await?;
 
+    let data_keys = if !item_ids.is_empty() {
+        let key_map =
+            crate::repo::user_data_key::resolve_version_data_keys_locked(&mut tx, item_ids).await?;
+        ordered_unique_keys_for_items(item_ids, &key_map)
+    } else {
+        Vec::new()
+    };
+
+    // Tier 3b: lock existing parent collection row FOR UPDATE before reading
+    // MAX(sort_order) and inserting `collection_items` so concurrent `add_items`
+    // cannot invert container -> member lock order (`40P01` deadlock).
     let existing_id: Option<Uuid> = sqlx::query_scalar(
         r#"SELECT id FROM collections
            WHERE provider_ids->>'Tmdb' = $1
            ORDER BY created_at ASC
-           LIMIT 1"#,
+           LIMIT 1
+           FOR UPDATE"#,
     )
     .bind(tmdb_collection_id)
     .fetch_optional(&mut *tx)
@@ -600,27 +690,27 @@ pub async fn upsert_tmdb_collection(
         (id, true)
     };
 
-    if !item_ids.is_empty() {
+    if !data_keys.is_empty() {
         let max_order: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(sort_order), -1)::bigint FROM collection_items WHERE collection_id = $1",
         )
         .bind(collection_id)
         .fetch_one(&mut *tx)
         .await?;
-        let sort_orders: Vec<i64> = (0..item_ids.len())
+        let sort_orders: Vec<i64> = (0..data_keys.len())
             .map(|index| {
                 let offset = i64::try_from(index).unwrap_or(i64::MAX);
                 max_order.saturating_add(1).saturating_add(offset)
             })
             .collect();
         sqlx::query(
-            r#"INSERT INTO collection_items (collection_id, item_id, sort_order)
-               SELECT $1, item_id, sort_order
-               FROM UNNEST($2::uuid[], $3::bigint[]) AS entries(item_id, sort_order)
-               ON CONFLICT (collection_id, item_id) DO NOTHING"#,
+            r#"INSERT INTO collection_items (collection_id, data_key, sort_order)
+               SELECT $1, data_key, sort_order
+               FROM UNNEST($2::text[], $3::bigint[]) AS entries(data_key, sort_order)
+               ON CONFLICT (collection_id, data_key) DO NOTHING"#,
         )
         .bind(collection_id)
-        .bind(item_ids)
+        .bind(&data_keys)
         .bind(&sort_orders)
         .execute(&mut *tx)
         .await?;

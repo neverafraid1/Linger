@@ -175,7 +175,9 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 .iter()
                 .any(|item_type| matches!(item_type.as_str(), "Series" | "Season"))
         });
-    let collapse_version_groups = collapse_media_versions || collapse_hierarchy_versions;
+    let collapse_collection_members = q.collection_id.is_some();
+    let collapse_version_groups =
+        collapse_media_versions || collapse_hierarchy_versions || collapse_collection_members;
     let sort_spec = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
     let entity_fast_path = can_use_entity_primary_version_fast_path(q, collapse_media_versions);
     let catalog_only = item_query_is_catalog_only(q);
@@ -194,7 +196,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
         .then_some(q.user_id)
         .flatten();
     let collection_join = if q.collection_id.is_some() {
-        " JOIN collection_items member ON member.item_id = version.id"
+        " JOIN collection_items member ON member.data_key = media_items.user_data_key"
     } else {
         ""
     };
@@ -222,7 +224,9 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
             }
         })
         .collect::<String>();
-    let version_group = if collapse_media_versions {
+    let version_group = if q.collection_id.is_some() {
+        "member.data_key"
+    } else if collapse_media_versions {
         "CASE WHEN media_items.type IN ('Movie', 'Episode') THEN media_items.id WHEN media_items.type IN ('Series', 'Season') AND version.is_synthetic THEN media_items.id ELSE version.id END"
     } else {
         "CASE WHEN media_items.type IN ('Series', 'Season') AND version.is_synthetic THEN media_items.id ELSE version.id END"
@@ -256,26 +260,10 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     };
     if !entity_fast_path {
         if let Some(uid) = sort_user_id {
-            if collapse_media_versions {
-                select_qb
-                    .push(
-                        " LEFT JOIN LATERAL (SELECT BOOL_OR(u.is_favorite) AS is_favorite, \
-                     BOOL_OR(u.played) AS played, MAX(u.last_played_date) AS last_played_date, \
-                     MAX(u.play_count) AS play_count FROM media_versions sibling \
-                     JOIN user_item_data u ON u.item_id = sibling.id WHERE u.user_id = ",
-                    )
-                    .push_bind(uid)
-                    .push(
-                        " AND sibling.entity_id = version.entity_id \
-                     AND (media_items.type IN ('Movie', 'Episode') OR sibling.id = version.id) \
-                     ) sort_user_data ON TRUE",
-                    );
-            } else {
-                select_qb
-                    .push(" LEFT JOIN user_item_data sort_user_data ON sort_user_data.user_id = ")
-                    .push_bind(uid)
-                    .push(" AND sort_user_data.item_id = version.id");
-            }
+            select_qb
+                .push(" LEFT JOIN user_item_data sort_user_data ON sort_user_data.user_id = ")
+                .push_bind(uid)
+                .push(" AND sort_user_data.data_key = media_items.user_data_key");
         }
         select_qb.push(" WHERE 1=1");
     }
@@ -898,41 +886,11 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     };
     macro_rules! push_entity_or_version_user_exists {
         ($qb:expr, $uid:expr, $cond:expr) => {
-            if entity_fast_path {
-                $qb.push(
-                    "EXISTS (SELECT 1 FROM media_versions mv \
-                     JOIN user_item_data user_data ON user_data.item_id = mv.id \
-                     WHERE mv.entity_id = media_items.id AND user_data.user_id = ",
-                )
+            $qb.push("EXISTS (SELECT 1 FROM user_item_data user_data WHERE user_data.user_id = ")
                 .push_bind($uid)
-                .push(" AND ")
+                .push(" AND user_data.data_key = media_items.user_data_key AND ")
                 .push($cond)
                 .push(")");
-            } else if collapse_media_versions {
-                $qb.push(
-                    "(CASE WHEN media_items.type IN ('Movie', 'Episode') THEN \
-                         EXISTS (SELECT 1 FROM media_versions mv \
-                                 JOIN user_item_data user_data ON user_data.item_id = mv.id \
-                                 WHERE mv.entity_id = media_items.id AND user_data.user_id = ",
-                )
-                .push_bind($uid)
-                .push(" AND ")
-                .push($cond)
-                .push(
-                    ") ELSE EXISTS (SELECT 1 FROM user_item_data user_data \
-                                    WHERE user_data.user_id = ",
-                )
-                .push_bind($uid)
-                .push(" AND user_data.item_id = version.id AND ")
-                .push($cond)
-                .push(") END)");
-            } else {
-                $qb.push("EXISTS (SELECT 1 FROM user_item_data user_data WHERE user_data.user_id = ")
-                    .push_bind($uid)
-                    .push(" AND user_data.item_id = version.id AND ")
-                    .push($cond)
-                    .push(")");
-            }
         };
     }
     macro_rules! push_user_filters {
@@ -955,9 +913,8 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                                      SELECT 1 FROM media_entities ep \
                                      WHERE ep.type = 'Episode' AND ep.series_id = {hierarchy_id_col} \
                                        AND NOT EXISTS ( \
-                                           SELECT 1 FROM media_versions epv \
-                                           JOIN user_item_data epu ON epu.item_id = epv.id \
-                                           WHERE epv.entity_id = ep.id AND epu.user_id = "
+                                           SELECT 1 FROM user_item_data epu \
+                                           WHERE epu.data_key = ep.user_data_key AND epu.user_id = "
                     ))
                     .push_bind($uid)
                     .push(format!(
@@ -970,9 +927,8 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                                      SELECT 1 FROM media_entities ep \
                                      WHERE ep.type = 'Episode' AND (ep.parent_id = {hierarchy_id_col} OR ep.season_id = {hierarchy_id_col}) \
                                        AND NOT EXISTS ( \
-                                           SELECT 1 FROM media_versions epv \
-                                           JOIN user_item_data epu ON epu.item_id = epv.id \
-                                           WHERE epv.entity_id = ep.id AND epu.user_id = "
+                                           SELECT 1 FROM user_item_data epu \
+                                           WHERE epu.data_key = ep.user_data_key AND epu.user_id = "
                     ))
                     .push_bind($uid)
                     .push(" AND epu.played = TRUE)) ELSE ");

@@ -1,0 +1,1074 @@
+//! Content-addressed `user_data_key` derivation, locked version-to-key resolution,
+//! and transactional state migration.
+//!
+//! Aligns with Emby's `UserDataKey` model so watch progress, play counts,
+//! favorites, ratings, collections, and playlists bind to logical content
+//! identity rather than volatile `media_versions(id)` rows.
+
+use emby_core::error::AppResult;
+use serde_json::Value as JsonValue;
+use sqlx::{Postgres, Transaction};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySyncMode {
+    /// Normal first identification or cross-provider enrichment: safely merges
+    /// provisional `entity:{id}` and unused provider alias rows into a newly
+    /// changed canonical key.
+    Enrich,
+    /// Explicit identity replacement, re-identification, or metadata reset:
+    /// updates `media_entities.user_data_key` only and never merges old keys.
+    Reidentify,
+}
+
+/// Additional per-transaction key-sync directives produced during canonical
+/// entity absorption or re-identification. Normal single-entity updates pass
+/// `&KeySyncExtra::default()`.
+#[derive(Debug, Default)]
+pub struct KeySyncExtra {
+    /// `(old_key, target_entity_id)` pairs from non-conflicting source entities
+    /// deleted during safe entity absorption.
+    pub absorbed_source_keys: Vec<(String, Uuid)>,
+    /// Season/Episode entities repointed from an absorbed Series into a
+    /// surviving Series during safe `Enrich` absorption; their prior trusted
+    /// coordinate keys migrate cleanly even if the surviving Series didn't copy
+    /// the absorbed Series's weaker provider bindings.
+    pub repointed_descendant_ids: Vec<Uuid>,
+    /// Specific entities inside `entity_ids` (e.g. repointed children of a
+    /// re-identified or conflicted source Series) that MUST sync in
+    /// [`KeySyncMode::Reidentify`] mode with zero state migration.
+    pub reidentify_entity_ids: Vec<Uuid>,
+    /// Pre-mutation keys owned by a re-identified or conflicted source
+    /// entity/descendant that MUST NEVER be migrated as aliases into the target.
+    pub forbidden_source_keys: Vec<String>,
+}
+
+impl KeySyncExtra {
+    pub fn has_pending_work(&self) -> bool {
+        !self.absorbed_source_keys.is_empty()
+            || !self.repointed_descendant_ids.is_empty()
+            || !self.reidentify_entity_ids.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityUserDataKeys {
+    pub canonical_key: String,
+    pub alias_keys: Vec<String>,
+}
+
+pub fn entity_fallback_key(entity_id: Uuid) -> String {
+    format!("entity:{entity_id}")
+}
+
+pub fn is_entity_fallback_key(key: &str) -> bool {
+    key.starts_with("entity:")
+}
+
+fn normalized_provider_id(provider_ids: &JsonValue, provider: &str) -> Option<String> {
+    let ids = provider_ids.as_object()?;
+    ids.iter().find_map(|(key, value)| {
+        if !key.eq_ignore_ascii_case(provider) {
+            return None;
+        }
+        let trimmed = value.as_str()?.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+    })
+}
+
+fn push_unique(candidates: &mut Vec<String>, seen: &mut HashSet<String>, key: String) {
+    if seen.insert(key.clone()) {
+        candidates.push(key);
+    }
+}
+
+/// Derive the canonical `user_data_key` and ordered secondary alias keys for
+/// a logical media entity.
+///
+/// For `Season` and `Episode`, when the parent `Series` already carries trusted
+/// provider IDs (`series_provider_ids`), the child's own `TmdbSeries` field is
+/// intentionally NOT added as an alias so re-identifying a Series never treats
+/// a stale `TmdbSeries` from the old show as a mergeable alias of the new show.
+pub fn derive_entity_user_data_keys(
+    entity_id: Uuid,
+    item_type: &str,
+    provider_ids: &JsonValue,
+    series_provider_ids: Option<&JsonValue>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+) -> EntityUserDataKeys {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+
+    match item_type {
+        "Movie" => {
+            for provider in ["Tmdb", "Imdb", "Tvdb"] {
+                if let Some(id) = normalized_provider_id(provider_ids, provider) {
+                    push_unique(
+                        &mut candidates,
+                        &mut seen,
+                        format!("movie:{}:{id}", provider.to_ascii_lowercase()),
+                    );
+                }
+            }
+        }
+        "Series" => {
+            for provider in ["Tmdb", "Tvdb", "Imdb"] {
+                if let Some(id) = normalized_provider_id(provider_ids, provider) {
+                    push_unique(
+                        &mut candidates,
+                        &mut seen,
+                        format!("series:{}:{id}", provider.to_ascii_lowercase()),
+                    );
+                }
+            }
+        }
+        "Season" => {
+            if let Some(season_number) = index_number {
+                let mut from_parent = false;
+                if let Some(series_ids) = series_provider_ids {
+                    for provider in ["Tmdb", "Tvdb", "Imdb"] {
+                        if let Some(series_id) = normalized_provider_id(series_ids, provider) {
+                            from_parent = true;
+                            push_unique(
+                                &mut candidates,
+                                &mut seen,
+                                format!(
+                                    "season:{}:{series_id}:s{season_number}",
+                                    provider.to_ascii_lowercase()
+                                ),
+                            );
+                        }
+                    }
+                }
+                if !from_parent
+                    && let Some(series_tmdb) = normalized_provider_id(provider_ids, "TmdbSeries")
+                {
+                    push_unique(
+                        &mut candidates,
+                        &mut seen,
+                        format!("season:tmdb:{series_tmdb}:s{season_number}"),
+                    );
+                }
+            }
+            for provider in ["Tmdb", "Tvdb", "Imdb"] {
+                if let Some(id) = normalized_provider_id(provider_ids, provider) {
+                    push_unique(
+                        &mut candidates,
+                        &mut seen,
+                        format!("season:{}_id:{id}", provider.to_ascii_lowercase()),
+                    );
+                }
+            }
+        }
+        "Episode" => {
+            if let (Some(season_number), Some(episode_number)) = (parent_index_number, index_number)
+            {
+                let mut from_parent = false;
+                if let Some(series_ids) = series_provider_ids {
+                    for provider in ["Tmdb", "Tvdb", "Imdb"] {
+                        if let Some(series_id) = normalized_provider_id(series_ids, provider) {
+                            from_parent = true;
+                            push_unique(
+                                &mut candidates,
+                                &mut seen,
+                                format!(
+                                    "episode:{}:{series_id}:s{season_number}:e{episode_number}",
+                                    provider.to_ascii_lowercase()
+                                ),
+                            );
+                        }
+                    }
+                }
+                if !from_parent
+                    && let Some(series_tmdb) = normalized_provider_id(provider_ids, "TmdbSeries")
+                {
+                    push_unique(
+                        &mut candidates,
+                        &mut seen,
+                        format!("episode:tmdb:{series_tmdb}:s{season_number}:e{episode_number}"),
+                    );
+                }
+            }
+            for provider in ["Tmdb", "Tvdb", "Imdb"] {
+                if let Some(id) = normalized_provider_id(provider_ids, provider) {
+                    push_unique(
+                        &mut candidates,
+                        &mut seen,
+                        format!("episode:{}_id:{id}", provider.to_ascii_lowercase()),
+                    );
+                }
+            }
+        }
+        other => {
+            let prefix = other.trim().to_ascii_lowercase();
+            if !prefix.is_empty() {
+                for provider in ["Tmdb", "Imdb", "Tvdb"] {
+                    if let Some(id) = normalized_provider_id(provider_ids, provider) {
+                        push_unique(
+                            &mut candidates,
+                            &mut seen,
+                            format!("{prefix}:{}:{id}", provider.to_ascii_lowercase()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return EntityUserDataKeys {
+            canonical_key: entity_fallback_key(entity_id),
+            alias_keys: Vec::new(),
+        };
+    }
+
+    let mut iter = candidates.into_iter();
+    let canonical_key = iter.next().expect("non-empty candidates");
+    let alias_keys = iter.collect();
+    EntityUserDataKeys {
+        canonical_key,
+        alias_keys,
+    }
+}
+
+/// Determine which source keys may be safely merged into `new_keys.canonical_key`
+/// when an entity transitions from `old_key` to `new_keys`.
+///
+/// Safety invariants:
+/// - `KeySyncMode::Reidentify` (explicit re-identification / reset): NEVER merge.
+/// - No canonical key change (`old_key == new_keys.canonical_key`): NEVER merge
+///   (avoids unnecessary locks/WAL on refreshes and prevents re-copying active
+///   cross-library aliases over user edits).
+/// - Fallback destination (`entity:{id}`): NEVER merge.
+/// - Provisional fallback (`entity:{id}`) or valid alias transition under
+///   `KeySyncMode::Enrich`: returns candidate source keys (which `merge_content_keys_in_tx`
+///   further restricts to keys with zero live `media_entities` references).
+pub fn collect_safe_merge_source_keys(
+    entity_id: Uuid,
+    old_key: &str,
+    new_keys: &EntityUserDataKeys,
+    mode: KeySyncMode,
+) -> Vec<String> {
+    if mode == KeySyncMode::Reidentify
+        || is_entity_fallback_key(&new_keys.canonical_key)
+        || old_key == new_keys.canonical_key
+    {
+        return Vec::new();
+    }
+
+    let mut sources = Vec::new();
+    let mut seen = HashSet::new();
+    let fallback = entity_fallback_key(entity_id);
+    if !old_key.is_empty()
+        && (old_key == fallback || new_keys.alias_keys.iter().any(|alias| alias == old_key))
+        && seen.insert(old_key.to_string())
+    {
+        sources.push(old_key.to_string());
+    }
+
+    for alias in &new_keys.alias_keys {
+        if alias != &new_keys.canonical_key && seen.insert(alias.clone()) {
+            sources.push(alias.clone());
+        }
+    }
+
+    sources
+}
+
+/// Map a content `user_data_key` to its cross-library advisory lock scope so
+/// concurrent upgrades of the SAME trusted source key across two libraries
+/// serialize their "last live reference disappeared" migration check.
+///
+/// Provisional `entity:{uuid}` keys are unique to one entity and can never be
+/// shared across libraries, so they return `None` (0 advisory locks).
+/// TV `series`/`season`/`episode` keys collapse onto a single show-level scope
+/// (`udk:show:{provider}:{id}`) so a 500-episode Series takes 1 lock instead of 500.
+pub fn cross_library_key_lock_scope(data_key: &str) -> Option<String> {
+    let mut parts = data_key.split(':');
+    let kind = parts.next()?;
+    if kind == "entity" {
+        return None;
+    }
+    let provider = parts.next()?;
+    let external_id = parts.next()?;
+    let norm_provider = provider.strip_suffix("_id").unwrap_or(provider);
+    if norm_provider.is_empty() || external_id.is_empty() {
+        return None;
+    }
+    match kind {
+        "movie" => Some(format!("udk:movie:{norm_provider}:{external_id}")),
+        "series" | "season" | "episode" => Some(format!("udk:show:{norm_provider}:{external_id}")),
+        _ => Some(format!("udk:{kind}:{norm_provider}:{external_id}")),
+    }
+}
+
+/// Derive Tier 1d cross-library advisory lock scopes from the exact keys
+/// [`derive_entity_user_data_keys`] would emit for `(item_type, provider_ids)`
+/// (covering `Tmdb`/`Tvdb`/`Imdb` AND standalone `TmdbSeries` on Season/Episode).
+pub fn cross_library_scopes_for_provider_ids(
+    item_type: &str,
+    provider_ids: &JsonValue,
+) -> Vec<String> {
+    let derived =
+        derive_entity_user_data_keys(Uuid::nil(), item_type, provider_ids, None, Some(1), Some(1));
+    let mut scopes = Vec::new();
+    for key in std::iter::once(derived.canonical_key).chain(derived.alias_keys) {
+        if let Some(scope) = cross_library_key_lock_scope(&key) {
+            scopes.push(scope);
+        }
+    }
+    scopes.sort();
+    scopes.dedup();
+    scopes
+}
+
+/// Acquire Tier 1d cross-library `user_data_key` advisory locks in ascending
+/// lexicographic order BEFORE acquiring any Tier 2 row locks.
+pub async fn lock_udk_scopes_advisory(
+    tx: &mut Transaction<'_, Postgres>,
+    scopes: &[String],
+) -> AppResult<()> {
+    let mut sorted = scopes.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    for scope in &sorted {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(scope)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Resolve `version_ids -> entity.user_data_key` inside an active transaction
+/// while strictly obeying the global lock hierarchy:
+/// `Tier 2a (media_versions ORDER BY id FOR SHARE)` ->
+/// `Tier 2c (media_entities ORDER BY id FOR SHARE)`.
+///
+/// Locking `media_versions` FIRST guarantees that a concurrent
+/// `move_presentation_to_entity` (which holds `FOR UPDATE` on `media_versions`)
+/// commits before we read `version.entity_id`, so we never wait on a deleted
+/// provisional entity and silently drop user writes.
+pub async fn resolve_version_data_keys_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    version_ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, String>> {
+    if version_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut unique_versions = version_ids.to_vec();
+    unique_versions.sort_unstable();
+    unique_versions.dedup();
+
+    // Tier 2a: lock versions in ascending UUID order and read live `entity_id`.
+    let version_entities: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        r#"SELECT id, entity_id
+             FROM media_versions
+            WHERE id = ANY($1)
+            ORDER BY id
+              FOR SHARE"#,
+    )
+    .bind(&unique_versions)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    if version_entities.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut entity_ids: Vec<Uuid> = version_entities.iter().map(|(_, e)| *e).collect();
+    entity_ids.sort_unstable();
+    entity_ids.dedup();
+
+    // Tier 2c: lock live entities in ascending UUID order and read `user_data_key`.
+    let entity_keys: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
+        r#"SELECT id, user_data_key
+             FROM media_entities
+            WHERE id = ANY($1)
+            ORDER BY id
+              FOR SHARE"#,
+    )
+    .bind(&entity_ids)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .collect();
+
+    Ok(version_entities
+        .into_iter()
+        .filter_map(|(version_id, entity_id)| {
+            entity_keys
+                .get(&entity_id)
+                .map(|key| (version_id, key.clone()))
+        })
+        .collect())
+}
+
+/// Convenience helper for single-version writes obeying Tier 2a -> Tier 2c.
+pub async fn resolve_single_version_data_key_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    version_id: Uuid,
+) -> AppResult<Option<String>> {
+    let mut map = resolve_version_data_keys_locked(tx, &[version_id]).await?;
+    Ok(map.remove(&version_id))
+}
+
+/// Merge `user_item_data`, `collection_items`, and `playlist_items` from `old_keys`
+/// into `new_keys` inside an existing transaction (Tier 3 lock order: strictly after
+/// `media_entities` have already been updated to their new `user_data_key`).
+///
+/// Only migrates source keys that:
+/// 1. Have ZERO remaining live `media_entities` pointing to them (consistent
+///    across all three tables; prevents cross-library alias resurrection), and
+/// 2. Actually have rows in at least one state table (zero-lock fast path for
+///    fresh scrapes).
+pub async fn merge_content_keys_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    old_keys: &[String],
+    new_keys: &[String],
+) -> AppResult<()> {
+    debug_assert_eq!(old_keys.len(), new_keys.len());
+    if old_keys.is_empty() {
+        return Ok(());
+    }
+
+    let mut filtered_old = Vec::with_capacity(old_keys.len());
+    let mut filtered_new = Vec::with_capacity(new_keys.len());
+    let mut seen = HashSet::with_capacity(old_keys.len());
+    for (old_key, new_key) in old_keys.iter().zip(new_keys.iter()) {
+        if !old_key.is_empty()
+            && !new_key.is_empty()
+            && old_key != new_key
+            && seen.insert((old_key.as_str(), new_key.as_str()))
+        {
+            filtered_old.push(old_key.clone());
+            filtered_new.push(new_key.clone());
+        }
+    }
+    if filtered_old.is_empty() {
+        return Ok(());
+    }
+
+    // Step 0: Filter once to inactive source keys that actually have stored rows.
+    let active_pairs: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT DISTINCT m.old_key, m.new_key
+             FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
+            WHERE m.old_key <> m.new_key
+              AND NOT EXISTS (
+                  SELECT 1 FROM media_entities e WHERE e.user_data_key = m.old_key
+              )
+              AND (
+                  EXISTS (SELECT 1 FROM user_item_data u WHERE u.data_key = m.old_key)
+                  OR EXISTS (SELECT 1 FROM collection_items c WHERE c.data_key = m.old_key)
+                  OR EXISTS (SELECT 1 FROM playlist_items p WHERE p.data_key = m.old_key)
+              )
+            ORDER BY m.old_key, m.new_key"#,
+    )
+    .bind(&filtered_old)
+    .bind(&filtered_new)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    if active_pairs.is_empty() {
+        return Ok(());
+    }
+
+    let active_old: Vec<String> = active_pairs.iter().map(|(o, _)| o.clone()).collect();
+    let active_new: Vec<String> = active_pairs.iter().map(|(_, n)| n.clone()).collect();
+
+    // 1a. Merge user_item_data rows strictly obeying Tier 3b ascending
+    // `(user_id, data_key)` lock order:
+    // - Lock ONLY inactive source rows (`data_key = ANY($1)`). Step 0 already
+    //   proved zero live `media_entities` reference them, so concurrent normal
+    //   playstate writes can never contend on these source keys.
+    // - Do NOT pre-lock existing target rows before the UPSERT; instead let the
+    //   ordered `INSERT ... ORDER BY user_id, new_key ON CONFLICT DO UPDATE`
+    //   acquire and fuse target rows in strictly ascending `(user_id, data_key)`
+    //   order (identical to `mark_played_many` / `mark_unplayed_many`),
+    //   eliminating cross-library missing-target-key deadlocks.
+    // - Keep `(played, playback_position_ticks, hide_from_resume, playback_position_updated_at)`
+    //   together from the newest update so a newer rewatch is never swallowed by an old `played=true`.
+    let migrated_user_rows: Vec<(Uuid, String)> = sqlx::query_as(
+        r#"WITH raw_mapping AS (
+               SELECT old_key, new_key
+                 FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
+           ),
+           locked_sources AS (
+               SELECT u.*, m.new_key
+                 FROM user_item_data u
+                 JOIN raw_mapping m ON m.old_key = u.data_key
+                ORDER BY u.user_id, u.data_key
+                  FOR UPDATE OF u
+           ),
+           aggregated AS (
+               SELECT DISTINCT ON (user_id, new_key)
+                      user_id,
+                      new_key,
+                      playback_position_ticks,
+                      MAX(play_count) OVER siblings AS play_count,
+                      BOOL_OR(is_favorite) OVER siblings AS is_favorite,
+                      played,
+                      MAX(last_played_date) OVER siblings AS last_played_date,
+                      COALESCE(rating, MAX(rating) OVER siblings) AS rating,
+                      hide_from_resume,
+                      playback_position_updated_at
+                 FROM locked_sources
+               WINDOW siblings AS (PARTITION BY user_id, new_key)
+                ORDER BY user_id, new_key,
+                         COALESCE(playback_position_updated_at, last_played_date) DESC NULLS LAST,
+                         data_key
+           ),
+           upserted AS (
+               INSERT INTO user_item_data (
+                   user_id, data_key, playback_position_ticks, play_count, is_favorite,
+                   played, last_played_date, rating, hide_from_resume, playback_position_updated_at
+               )
+               SELECT user_id, new_key, playback_position_ticks, play_count, is_favorite,
+                      played, last_played_date, rating, hide_from_resume, playback_position_updated_at
+                 FROM aggregated
+                ORDER BY user_id, new_key
+               ON CONFLICT (user_id, data_key) DO UPDATE SET
+                   playback_position_ticks = CASE
+                       WHEN COALESCE(EXCLUDED.playback_position_updated_at, EXCLUDED.last_played_date) IS NOT NULL
+                        AND (
+                            COALESCE(user_item_data.playback_position_updated_at, user_item_data.last_played_date) IS NULL
+                            OR COALESCE(EXCLUDED.playback_position_updated_at, EXCLUDED.last_played_date)
+                               > COALESCE(user_item_data.playback_position_updated_at, user_item_data.last_played_date)
+                        )
+                       THEN EXCLUDED.playback_position_ticks
+                       ELSE user_item_data.playback_position_ticks
+                   END,
+                   played = CASE
+                       WHEN COALESCE(EXCLUDED.playback_position_updated_at, EXCLUDED.last_played_date) IS NOT NULL
+                        AND (
+                            COALESCE(user_item_data.playback_position_updated_at, user_item_data.last_played_date) IS NULL
+                            OR COALESCE(EXCLUDED.playback_position_updated_at, EXCLUDED.last_played_date)
+                               > COALESCE(user_item_data.playback_position_updated_at, user_item_data.last_played_date)
+                        )
+                       THEN EXCLUDED.played
+                       ELSE user_item_data.played
+                   END,
+                   hide_from_resume = CASE
+                       WHEN COALESCE(EXCLUDED.playback_position_updated_at, EXCLUDED.last_played_date) IS NOT NULL
+                        AND (
+                            COALESCE(user_item_data.playback_position_updated_at, user_item_data.last_played_date) IS NULL
+                            OR COALESCE(EXCLUDED.playback_position_updated_at, EXCLUDED.last_played_date)
+                               > COALESCE(user_item_data.playback_position_updated_at, user_item_data.last_played_date)
+                        )
+                       THEN EXCLUDED.hide_from_resume
+                       ELSE user_item_data.hide_from_resume
+                   END,
+                   playback_position_updated_at = GREATEST(
+                       user_item_data.playback_position_updated_at,
+                       EXCLUDED.playback_position_updated_at
+                   ),
+                   play_count = GREATEST(user_item_data.play_count, EXCLUDED.play_count),
+                   is_favorite = user_item_data.is_favorite OR EXCLUDED.is_favorite,
+                   last_played_date = GREATEST(user_item_data.last_played_date, EXCLUDED.last_played_date),
+                   rating = COALESCE(user_item_data.rating, EXCLUDED.rating)
+               RETURNING 1
+           )
+           SELECT DISTINCT src.user_id, src.data_key
+             FROM locked_sources src
+            WHERE EXISTS (SELECT 1 FROM upserted)"#,
+    )
+    .bind(&active_old)
+    .bind(&active_new)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    // 1b. Delete ONLY the exact `(user_id, data_key)` source rows locked and
+    // fused by Step 1a so no concurrent user write can ever be deleted without
+    // first being merged.
+    if !migrated_user_rows.is_empty() {
+        let migrated_users: Vec<Uuid> = migrated_user_rows.iter().map(|(u, _)| *u).collect();
+        let migrated_keys: Vec<String> = migrated_user_rows.into_iter().map(|(_, k)| k).collect();
+        sqlx::query(
+            r#"DELETE FROM user_item_data u
+                USING UNNEST($1::uuid[], $2::text[]) AS migrated(user_id, data_key)
+                WHERE u.user_id = migrated.user_id
+                  AND u.data_key = migrated.data_key"#,
+        )
+        .bind(&migrated_users)
+        .bind(&migrated_keys)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    // 2. Migrate collection_items obeying Tier 3a -> Tier 3b:
+    // Lock affected parent `collections` rows in ascending `id` order FIRST
+    // (aligning with `collections::add_items` and `collections::upsert_imported`,
+    // which lock the parent collection before touching `collection_items`), then
+    // re-read and migrate `collection_items` in ascending `(collection_id, data_key)` order.
+    let touched_collections: Vec<Uuid> = sqlx::query_scalar(
+        r#"SELECT id
+             FROM collections
+            WHERE id IN (
+                SELECT DISTINCT collection_id
+                  FROM collection_items
+                 WHERE data_key = ANY($1)
+            )
+            ORDER BY id
+              FOR SHARE"#,
+    )
+    .bind(&active_old)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !touched_collections.is_empty() {
+        sqlx::query(
+            r#"WITH raw_mapping AS (
+                   SELECT old_key, new_key
+                     FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
+               ),
+               deduped AS (
+                   SELECT DISTINCT ON (c.collection_id, m.new_key)
+                          c.collection_id, m.new_key, c.sort_order, c.added_at
+                     FROM collection_items c
+                     JOIN raw_mapping m ON m.old_key = c.data_key
+                    WHERE c.collection_id = ANY($3)
+                    ORDER BY c.collection_id, m.new_key, c.sort_order, c.added_at
+               )
+               INSERT INTO collection_items (collection_id, data_key, sort_order, added_at)
+               SELECT collection_id, new_key, sort_order, added_at
+                 FROM deduped
+                ORDER BY collection_id, new_key
+               ON CONFLICT (collection_id, data_key) DO UPDATE SET
+                   sort_order = EXCLUDED.sort_order,
+                   added_at = EXCLUDED.added_at
+               WHERE (EXCLUDED.sort_order, EXCLUDED.added_at)
+                   < (collection_items.sort_order, collection_items.added_at)"#,
+        )
+        .bind(&active_old)
+        .bind(&active_new)
+        .bind(&touched_collections)
+        .execute(&mut **tx)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM collection_items WHERE collection_id = ANY($1) AND data_key = ANY($2)",
+        )
+        .bind(&touched_collections)
+        .bind(&active_old)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    // 3. Repoint playlist_items obeying Tier 3a -> Tier 3b: lock affected parent
+    // `playlists` rows in ascending `id` order before updating `playlist_items`.
+    let touched_playlists: Vec<Uuid> = sqlx::query_scalar(
+        r#"SELECT id
+             FROM playlists
+            WHERE id IN (
+                SELECT DISTINCT playlist_id
+                  FROM playlist_items
+                 WHERE data_key = ANY($1)
+            )
+            ORDER BY id
+              FOR SHARE"#,
+    )
+    .bind(&active_old)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !touched_playlists.is_empty() {
+        sqlx::query(
+            r#"WITH raw_mapping AS (
+                   SELECT DISTINCT ON (old_key) old_key, new_key
+                     FROM UNNEST($1::text[], $2::text[]) AS m(old_key, new_key)
+                    ORDER BY old_key, new_key
+               )
+               UPDATE playlist_items p
+                  SET data_key = m.new_key
+                 FROM raw_mapping m
+                WHERE p.playlist_id = ANY($3)
+                  AND p.data_key = m.old_key"#,
+        )
+        .bind(&active_old)
+        .bind(&active_new)
+        .bind(&touched_playlists)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Recompute and persist `media_entities.user_data_key` for an already-locked
+/// batch of entity IDs, then safely merge eligible user/collection/playlist keys
+/// according to `mode` and [`KeySyncExtra`].
+///
+/// Callers MUST have already locked all `entity_ids` in ascending UUID order
+/// (Tier 2c) before invoking this function.
+pub async fn sync_locked_entities_user_data_keys(
+    tx: &mut Transaction<'_, Postgres>,
+    entity_ids: &[Uuid],
+    extra: &KeySyncExtra,
+    mode: KeySyncMode,
+) -> AppResult<()> {
+    if entity_ids.is_empty() && extra.absorbed_source_keys.is_empty() {
+        return Ok(());
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct EntityIdentityRow {
+        id: Uuid,
+        r#type: String,
+        provider_ids: JsonValue,
+        user_data_key: String,
+        parent_index_number: Option<i32>,
+        index_number: Option<i32>,
+        series_provider_ids: Option<JsonValue>,
+    }
+
+    let mut all_query_ids = entity_ids.to_vec();
+    for (_, target_id) in &extra.absorbed_source_keys {
+        all_query_ids.push(*target_id);
+    }
+    all_query_ids.extend(extra.repointed_descendant_ids.iter().copied());
+    all_query_ids.extend(extra.reidentify_entity_ids.iter().copied());
+    all_query_ids.sort_unstable();
+    all_query_ids.dedup();
+
+    let repointed_set: HashSet<Uuid> = extra.repointed_descendant_ids.iter().copied().collect();
+    let reidentify_set: HashSet<Uuid> = extra.reidentify_entity_ids.iter().copied().collect();
+    let forbidden_set: HashSet<&str> = extra
+        .forbidden_source_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let rows: Vec<EntityIdentityRow> = sqlx::query_as(
+        r#"SELECT entity.id,
+                  entity.type AS "type",
+                  entity.provider_ids,
+                  entity.user_data_key,
+                  entity.parent_index_number,
+                  entity.index_number,
+                  series_entity.provider_ids AS series_provider_ids
+             FROM media_entities entity
+             LEFT JOIN media_versions series_version ON series_version.id = entity.series_id
+             LEFT JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
+            WHERE entity.id = ANY($1)
+            ORDER BY entity.id"#,
+    )
+    .bind(&all_query_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut update_ids = Vec::new();
+    let mut update_keys = Vec::new();
+    let mut merge_old_keys = Vec::new();
+    let mut merge_new_keys = Vec::new();
+    let mut final_key_by_entity: HashMap<Uuid, String> = HashMap::with_capacity(rows.len());
+
+    for row in rows {
+        let derived = derive_entity_user_data_keys(
+            row.id,
+            &row.r#type,
+            &row.provider_ids,
+            row.series_provider_ids.as_ref(),
+            row.parent_index_number,
+            row.index_number,
+        );
+        final_key_by_entity.insert(row.id, derived.canonical_key.clone());
+        if derived.canonical_key != row.user_data_key {
+            update_ids.push(row.id);
+            update_keys.push(derived.canonical_key.clone());
+            let effective_mode = if reidentify_set.contains(&row.id) {
+                KeySyncMode::Reidentify
+            } else {
+                mode
+            };
+            let mut sources = collect_safe_merge_source_keys(
+                row.id,
+                &row.user_data_key,
+                &derived,
+                effective_mode,
+            );
+            if effective_mode == KeySyncMode::Enrich
+                && repointed_set.contains(&row.id)
+                && !is_entity_fallback_key(&derived.canonical_key)
+                && !sources.iter().any(|k| k == &row.user_data_key)
+            {
+                sources.push(row.user_data_key.clone());
+            }
+            for source_key in sources {
+                if !forbidden_set.contains(source_key.as_str()) {
+                    merge_old_keys.push(source_key);
+                    merge_new_keys.push(derived.canonical_key.clone());
+                }
+            }
+        }
+    }
+
+    if mode == KeySyncMode::Enrich {
+        for (source_key, target_entity_id) in &extra.absorbed_source_keys {
+            if forbidden_set.contains(source_key.as_str()) {
+                continue;
+            }
+            if let Some(target_key) = final_key_by_entity.get(target_entity_id)
+                && source_key != target_key
+                && (!is_entity_fallback_key(target_key) || is_entity_fallback_key(source_key))
+            {
+                merge_old_keys.push(source_key.clone());
+                merge_new_keys.push(target_key.clone());
+            }
+        }
+    }
+
+    if !update_ids.is_empty() {
+        sqlx::query(
+            r#"UPDATE media_entities entity
+                  SET user_data_key = updated.new_key
+                 FROM UNNEST($1::uuid[], $2::text[]) AS updated(id, new_key)
+                WHERE entity.id = updated.id
+                  AND entity.user_data_key IS DISTINCT FROM updated.new_key"#,
+        )
+        .bind(&update_ids)
+        .bind(&update_keys)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    if !merge_old_keys.is_empty() {
+        merge_content_keys_in_tx(tx, &merge_old_keys, &merge_new_keys).await?;
+    }
+
+    Ok(())
+}
+
+/// Migrate absorbed provisional keys from deleted secondary entities into
+/// `target_entity_id`'s `user_data_key` (used by manual version merge AFTER the
+/// unused secondary entities have been deleted).
+pub async fn merge_absorbed_entity_keys_into_target(
+    tx: &mut Transaction<'_, Postgres>,
+    source_keys: &[String],
+    target_entity_id: Uuid,
+) -> AppResult<()> {
+    if source_keys.is_empty() {
+        return Ok(());
+    }
+    let Some(target_key) =
+        sqlx::query_scalar::<_, String>("SELECT user_data_key FROM media_entities WHERE id = $1")
+            .bind(target_entity_id)
+            .fetch_optional(&mut **tx)
+            .await?
+    else {
+        return Ok(());
+    };
+    let old_keys: Vec<String> = source_keys
+        .iter()
+        .filter(|key| *key != &target_key)
+        .cloned()
+        .collect();
+    if old_keys.is_empty() {
+        return Ok(());
+    }
+    let new_keys = vec![target_key; old_keys.len()];
+    merge_content_keys_in_tx(tx, &old_keys, &new_keys).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn movie_derives_tmdb_over_imdb_over_tvdb_with_aliases() {
+        let id = Uuid::new_v4();
+        let keys = derive_entity_user_data_keys(
+            id,
+            "Movie",
+            &json!({ "Imdb": "TT1375666 ", "Tmdb": " 27205 ", "Tvdb": "999" }),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(keys.canonical_key, "movie:tmdb:27205");
+        assert_eq!(
+            keys.alias_keys,
+            vec!["movie:imdb:tt1375666", "movie:tvdb:999"]
+        );
+        assert_eq!(
+            cross_library_key_lock_scope(&keys.canonical_key).as_deref(),
+            Some("udk:movie:tmdb:27205")
+        );
+        assert_eq!(
+            cross_library_key_lock_scope("episode:imdb:tt0903747:s1:e1").as_deref(),
+            Some("udk:show:imdb:tt0903747")
+        );
+        assert_eq!(
+            cross_library_key_lock_scope("episode:tmdb_id:900").as_deref(),
+            Some("udk:show:tmdb:900")
+        );
+        assert_eq!(
+            cross_library_key_lock_scope("season:tvdb_id:777").as_deref(),
+            Some("udk:show:tvdb:777")
+        );
+        assert_eq!(
+            cross_library_scopes_for_provider_ids(
+                "Episode",
+                &json!({ "Tmdb": "900", "TmdbSeries": "200" })
+            ),
+            vec![
+                "udk:show:tmdb:200".to_string(),
+                "udk:show:tmdb:900".to_string()
+            ]
+        );
+        assert_eq!(cross_library_key_lock_scope(&entity_fallback_key(id)), None);
+    }
+
+    #[test]
+    fn movie_without_tmdb_falls_back_to_imdb_then_tvdb_then_entity() {
+        let id = Uuid::new_v4();
+        let imdb = derive_entity_user_data_keys(
+            id,
+            "Movie",
+            &json!({ "Imdb": "tt0133093", "Tvdb": "111" }),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(imdb.canonical_key, "movie:imdb:tt0133093");
+        assert_eq!(imdb.alias_keys, vec!["movie:tvdb:111"]);
+
+        let unscraped = derive_entity_user_data_keys(id, "Movie", &json!({}), None, None, None);
+        assert_eq!(unscraped.canonical_key, format!("entity:{id}"));
+        assert!(unscraped.alias_keys.is_empty());
+    }
+
+    #[test]
+    fn series_derives_tmdb_over_tvdb_over_imdb() {
+        let id = Uuid::new_v4();
+        let keys = derive_entity_user_data_keys(
+            id,
+            "Series",
+            &json!({ "Imdb": "tt0903747", "Tvdb": "81189", "Tmdb": "1396" }),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(keys.canonical_key, "series:tmdb:1396");
+        assert_eq!(
+            keys.alias_keys,
+            vec!["series:tvdb:81189", "series:imdb:tt0903747"]
+        );
+    }
+
+    #[test]
+    fn season_prefers_parent_series_provider_and_ignores_stale_tmdb_series() {
+        let id = Uuid::new_v4();
+        let new_series_ids = json!({ "Tmdb": "222" });
+        let stale_season_ids = json!({ "Tmdb": "3572", "TmdbSeries": "111" });
+        let keys = derive_entity_user_data_keys(
+            id,
+            "Season",
+            &stale_season_ids,
+            Some(&new_series_ids),
+            None,
+            Some(1),
+        );
+        assert_eq!(keys.canonical_key, "season:tmdb:222:s1");
+        assert!(
+            !keys.alias_keys.contains(&"season:tmdb:111:s1".to_string()),
+            "Stale child TmdbSeries must NEVER become an alias when parent Series has trusted IDs"
+        );
+        assert_eq!(keys.alias_keys, vec!["season:tmdb_id:3572"]);
+    }
+
+    #[test]
+    fn episode_prefers_parent_series_provider_and_ignores_stale_tmdb_series() {
+        let id = Uuid::new_v4();
+        let new_series_ids = json!({ "Tmdb": "222", "Tvdb": "888" });
+        let stale_ep_ids = json!({
+            "Tmdb": "62085",
+            "TmdbSeries": "111",
+            "Tvdb": "349232",
+            "Imdb": "tt0959621"
+        });
+        let keys = derive_entity_user_data_keys(
+            id,
+            "Episode",
+            &stale_ep_ids,
+            Some(&new_series_ids),
+            Some(1),
+            Some(1),
+        );
+        assert_eq!(keys.canonical_key, "episode:tmdb:222:s1:e1");
+        assert!(
+            !keys
+                .alias_keys
+                .contains(&"episode:tmdb:111:s1:e1".to_string()),
+            "Stale child TmdbSeries from old show must NOT appear in alias_keys"
+        );
+        assert_eq!(
+            keys.alias_keys,
+            vec![
+                "episode:tvdb:888:s1:e1",
+                "episode:tmdb_id:62085",
+                "episode:tvdb_id:349232",
+                "episode:imdb_id:tt0959621",
+            ]
+        );
+    }
+
+    #[test]
+    fn episode_uses_tmdb_series_fallback_only_when_parent_series_ids_absent() {
+        let id = Uuid::new_v4();
+        let ep_ids = json!({ "Tmdb": "62085", "TmdbSeries": "1396" });
+        let keys = derive_entity_user_data_keys(id, "Episode", &ep_ids, None, Some(1), Some(2));
+        assert_eq!(keys.canonical_key, "episode:tmdb:1396:s1:e2");
+        assert_eq!(keys.alias_keys, vec!["episode:tmdb_id:62085"]);
+    }
+
+    #[test]
+    fn safe_merge_respects_mode_unchanged_key_and_reidentify_isolation() {
+        let id = Uuid::new_v4();
+        let fallback = entity_fallback_key(id);
+        let movie_b = EntityUserDataKeys {
+            canonical_key: "movie:tmdb:222".into(),
+            alias_keys: vec!["movie:imdb:tt0000222".into()],
+        };
+
+        // Provisional -> identified under Enrich: merges fallback + alias recovery.
+        assert_eq!(
+            collect_safe_merge_source_keys(id, &fallback, &movie_b, KeySyncMode::Enrich),
+            vec![fallback.clone(), "movie:imdb:tt0000222".to_string()]
+        );
+
+        // Unchanged canonical key: MUST NOT submit aliases again (prevents #9 & #22).
+        assert!(
+            collect_safe_merge_source_keys(id, "movie:tmdb:222", &movie_b, KeySyncMode::Enrich)
+                .is_empty()
+        );
+
+        // IMDb-only -> TMDB+IMDb enrichment: merges old IMDb key into TMDB key.
+        assert_eq!(
+            collect_safe_merge_source_keys(
+                id,
+                "movie:imdb:tt0000222",
+                &movie_b,
+                KeySyncMode::Enrich
+            ),
+            vec!["movie:imdb:tt0000222".to_string()]
+        );
+
+        // Re-identify mode: NEVER merges ANY old key or alias!
+        assert!(
+            collect_safe_merge_source_keys(id, "movie:tmdb:111", &movie_b, KeySyncMode::Reidentify)
+                .is_empty()
+        );
+
+        // Metadata reset (tmdb:111 -> entity:id): NEVER migrates back to fallback!
+        let reset_keys = EntityUserDataKeys {
+            canonical_key: fallback.clone(),
+            alias_keys: Vec::new(),
+        };
+        assert!(
+            collect_safe_merge_source_keys(id, "movie:tmdb:111", &reset_keys, KeySyncMode::Enrich)
+                .is_empty()
+        );
+    }
+}

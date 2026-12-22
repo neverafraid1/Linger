@@ -329,6 +329,26 @@ pub async fn entity_id_for_version(pool: &PgPool, version_id: Uuid) -> AppResult
         .map_err(AppError::DatabaseError)
 }
 
+/// Resolve the canonical `user_data_key` for each requested version ID.
+pub async fn user_data_keys_for_versions(
+    pool: &PgPool,
+    version_ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, String>> {
+    if version_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, (Uuid, String)>(
+        r#"SELECT version.id, entity.user_data_key
+             FROM media_versions version
+             JOIN media_entities entity ON entity.id = version.entity_id
+            WHERE version.id = ANY($1)"#,
+    )
+    .bind(version_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Filter a batch of candidate version UUIDs down to the ones that currently
 /// exist in `media_versions`.
 pub async fn existing_version_ids(pool: &PgPool, ids: &[Uuid]) -> AppResult<Vec<Uuid>> {
@@ -436,7 +456,10 @@ pub async fn get_item_tree_ids(pool: &PgPool, item_id: Uuid) -> AppResult<Vec<Uu
     Ok(ids)
 }
 
-/// Ordered episode version IDs grouped by `series_id`.
+/// Ordered primary episode version IDs grouped by `series_id` (one entry per
+/// logical Episode `user_data_key` so multi-version episodes — even before
+/// remote scraping merges separate entities — do not duplicate when expanding a
+/// Series into a playlist or played batch).
 pub async fn get_episode_ids_by_series(
     pool: &PgPool,
     series_ids: &[Uuid],
@@ -445,15 +468,29 @@ pub async fn get_episode_ids_by_series(
         return Ok(HashMap::new());
     }
     let rows = sqlx::query_as::<_, (Uuid, Vec<Uuid>)>(
-        r#"SELECT entity.series_id, ARRAY_AGG(version.id ORDER BY
-                    entity.parent_index_number NULLS LAST,
-                    entity.index_number NULLS LAST,
-                    entity.sort_name NULLS LAST,
-                    entity.name)
-           FROM media_versions version
-           JOIN media_entities entity ON entity.id = version.entity_id
-          WHERE entity.type = 'Episode' AND entity.series_id = ANY($1)
-          GROUP BY entity.series_id"#,
+        r#"WITH logical_episodes AS (
+               SELECT DISTINCT ON (entity.series_id, entity.user_data_key)
+                      entity.series_id,
+                      entity.primary_version_id,
+                      entity.parent_index_number,
+                      entity.index_number,
+                      entity.sort_name,
+                      entity.name,
+                      entity.id
+                 FROM media_entities entity
+                WHERE entity.type = 'Episode'
+                  AND entity.series_id = ANY($1)
+                  AND entity.primary_version_id IS NOT NULL
+                ORDER BY entity.series_id, entity.user_data_key, entity.date_created ASC, entity.id ASC
+           )
+           SELECT series_id, ARRAY_AGG(primary_version_id ORDER BY
+                    parent_index_number NULLS LAST,
+                    index_number NULLS LAST,
+                    sort_name NULLS LAST,
+                    name,
+                    id)
+             FROM logical_episodes
+            GROUP BY series_id"#,
     )
     .bind(series_ids)
     .fetch_all(pool)
@@ -461,7 +498,8 @@ pub async fn get_episode_ids_by_series(
     Ok(rows.into_iter().collect())
 }
 
-/// Ordered episode version IDs grouped by `season_id`.
+/// Ordered primary episode version IDs grouped by `season_id` (one entry per
+/// logical Episode `user_data_key`).
 pub async fn get_episode_ids_by_seasons(
     pool: &PgPool,
     season_ids: &[Uuid],
@@ -470,14 +508,27 @@ pub async fn get_episode_ids_by_seasons(
         return Ok(HashMap::new());
     }
     let rows = sqlx::query_as::<_, (Uuid, Vec<Uuid>)>(
-        r#"SELECT entity.season_id, ARRAY_AGG(version.id ORDER BY
-                    entity.index_number NULLS LAST,
-                    entity.sort_name NULLS LAST,
-                    entity.name)
-           FROM media_versions version
-           JOIN media_entities entity ON entity.id = version.entity_id
-          WHERE entity.type = 'Episode' AND entity.season_id = ANY($1)
-          GROUP BY entity.season_id"#,
+        r#"WITH logical_episodes AS (
+               SELECT DISTINCT ON (entity.season_id, entity.user_data_key)
+                      entity.season_id,
+                      entity.primary_version_id,
+                      entity.index_number,
+                      entity.sort_name,
+                      entity.name,
+                      entity.id
+                 FROM media_entities entity
+                WHERE entity.type = 'Episode'
+                  AND entity.season_id = ANY($1)
+                  AND entity.primary_version_id IS NOT NULL
+                ORDER BY entity.season_id, entity.user_data_key, entity.date_created ASC, entity.id ASC
+           )
+           SELECT season_id, ARRAY_AGG(primary_version_id ORDER BY
+                    index_number NULLS LAST,
+                    sort_name NULLS LAST,
+                    name,
+                    id)
+             FROM logical_episodes
+            GROUP BY season_id"#,
     )
     .bind(season_ids)
     .fetch_all(pool)
@@ -636,28 +687,225 @@ pub async fn list_library_physical_paths_after(
     Ok(rows)
 }
 
-/// Look up an existing scanner-owned synthetic `Series` container by parsed/display name and optional year.
+/// Look up an existing canonical entity's primary version by normalized
+/// provider identity within the same library and media type.
+pub async fn find_canonical_entity_row_by_provider(
+    pool: &PgPool,
+    library_id: Uuid,
+    item_type: &str,
+    provider: &str,
+    external_id: &str,
+) -> AppResult<Option<MediaItemRow>> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let external_id = external_id.trim().to_ascii_lowercase();
+    if provider.is_empty() || external_id.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!(
+        r#"SELECT {SELECT_COLS}
+           FROM media_entity_provider_ids identity
+           JOIN media_entities media_items ON media_items.id = identity.entity_id
+           JOIN media_versions version ON version.id = media_items.primary_version_id
+           WHERE identity.library_id = $1
+             AND identity.media_type = $2
+             AND identity.provider = $3
+             AND identity.external_id = $4
+             AND media_items.primary_version_id IS NOT NULL
+           LIMIT 1"#
+    );
+    let row = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(sql))
+        .bind(library_id)
+        .bind(item_type)
+        .bind(&provider)
+        .bind(&external_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row)
+}
+
+/// Look up an already-scraped Episode entity matching `(series_id, season, episode)`
+/// within `library_id` so newly ingested multi-version episode files can bind
+/// directly without re-scraping remote providers.
+pub async fn find_scraped_episode_by_hierarchy(
+    pool: &PgPool,
+    library_id: Uuid,
+    series_id: Uuid,
+    season_number: i32,
+    episode_number: i32,
+) -> AppResult<Option<MediaItemRow>> {
+    let sql = format!(
+        r#"SELECT {SELECT_COLS}
+           FROM media_entities media_items
+           JOIN media_versions version ON version.id = media_items.primary_version_id
+           WHERE media_items.library_id = $1
+             AND media_items.type = 'Episode'
+             AND media_items.series_id = $2
+             AND media_items.parent_index_number = $3
+             AND media_items.index_number = $4
+             AND media_items.provider_ids <> '{{}}'::jsonb
+             AND media_items.primary_version_id IS NOT NULL
+           ORDER BY media_items.date_created ASC, version.public_id ASC
+           LIMIT 1"#
+    );
+    let row = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(sql))
+        .bind(library_id)
+        .bind(series_id)
+        .bind(season_number)
+        .bind(episode_number)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row)
+}
+
+/// Look up an existing scanner-owned synthetic `Series` container by its exact
+/// folder path (preserves identity after online directory renames regardless of
+/// title language or added/changed year markers).
+pub async fn find_synthetic_series_by_path(
+    pool: &PgPool,
+    library_id: Uuid,
+    folder_path: &str,
+) -> AppResult<Option<MediaItemRow>> {
+    let trimmed = folder_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!(
+        r#"SELECT {SELECT_COLS} FROM {MEDIA_ITEM_FROM}
+           WHERE media_items.library_id = $1
+             AND media_items.type = 'Series'
+             AND version.is_synthetic = TRUE
+             AND version.path = $2
+           ORDER BY version.public_id ASC
+           LIMIT 1"#
+    );
+    let row = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(sql))
+        .bind(library_id)
+        .bind(trimmed)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row)
+}
+
+/// Look up an existing scanner-owned synthetic `Series` container by any of the
+/// supplied `(provider, external_id)` pairs (ordered by caller preference),
+/// rejecting any candidate that holds a conflicting trusted provider ID against
+/// the full incoming `provider_ids` set (e.g. incoming `{Tmdb: 222, Imdb: tt1}`
+/// will never match existing `{Tmdb: 111, Imdb: tt1}` via the weaker IMDb ID).
+pub async fn find_synthetic_series_by_provider_ids(
+    pool: &PgPool,
+    library_id: Uuid,
+    provider_ids: &[(String, String)],
+) -> AppResult<Option<MediaItemRow>> {
+    let normalized: Vec<(String, String)> = provider_ids
+        .iter()
+        .filter_map(|(provider, external_id)| {
+            let p = provider.trim().to_ascii_lowercase();
+            let id = external_id.trim().to_ascii_lowercase();
+            (!p.is_empty() && !id.is_empty()).then_some((p, id))
+        })
+        .collect();
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    let inc_providers: Vec<String> = normalized.iter().map(|(p, _)| p.clone()).collect();
+    let inc_external_ids: Vec<String> = normalized.iter().map(|(_, id)| id.clone()).collect();
+
+    for (provider, external_id) in &normalized {
+        let sql = format!(
+            r#"SELECT {SELECT_COLS}
+               FROM media_entity_provider_ids identity
+               JOIN media_entities media_items ON media_items.id = identity.entity_id
+               JOIN media_versions version ON version.entity_id = media_items.id
+               WHERE identity.library_id = $1
+                 AND identity.media_type = 'Series'
+                 AND identity.provider = $2
+                 AND identity.external_id = $3
+                 AND version.is_synthetic = TRUE
+                 AND NOT EXISTS (
+                     SELECT 1
+                       FROM media_entity_provider_ids mp
+                       JOIN UNNEST($4::text[], $5::text[]) AS inc(provider, external_id)
+                         ON mp.provider = inc.provider
+                        AND mp.external_id <> inc.external_id
+                      WHERE mp.entity_id = media_items.id
+                 )
+               ORDER BY version.public_id ASC
+               LIMIT 1"#
+        );
+        if let Some(row) = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(sql))
+            .bind(library_id)
+            .bind(provider)
+            .bind(external_id)
+            .bind(&inc_providers)
+            .bind(&inc_external_ids)
+            .fetch_optional(pool)
+            .await?
+        {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
+/// Look up an existing scanner-owned synthetic `Series` container by parsed/display/original
+/// name and compatible optional year. Allows an unscraped `production_year IS NULL`
+/// series to absorb a newly added folder year (e.g. `绝命毒师` -> `绝命毒师 (2008)`)
+/// while still keeping distinct-year shows separate (e.g. 2001 vs 2005) and
+/// rejecting candidates whose trusted provider IDs conflict with `incoming_provider_ids`.
 pub async fn find_synthetic_series_by_name_and_year(
     pool: &PgPool,
     library_id: Uuid,
     name: &str,
     year: Option<i32>,
+    incoming_provider_ids: &[(String, String)],
 ) -> AppResult<Option<MediaItemRow>> {
+    let inc_providers: Vec<String> = incoming_provider_ids
+        .iter()
+        .map(|(p, _)| p.trim().to_ascii_lowercase())
+        .collect();
+    let inc_external_ids: Vec<String> = incoming_provider_ids
+        .iter()
+        .map(|(_, id)| id.trim().to_ascii_lowercase())
+        .collect();
     let sql = format!(
         "SELECT {SELECT_COLS} FROM {MEDIA_ITEM_FROM}
          WHERE media_items.library_id = $1
            AND media_items.type = 'Series'
            AND version.is_synthetic = TRUE
-           AND (lower(media_items.name) = lower($2) OR lower(media_items.extra_data->>'ParsedName') = lower($2))
-           AND ($3::INTEGER IS NULL
-                OR media_items.production_year = $3
-                OR media_items.extra_data->>'ParsedYear' = $3::TEXT)
+           AND (
+               lower(media_items.name) = lower($2)
+               OR lower(COALESCE(media_items.original_title, '')) = lower($2)
+               OR lower(COALESCE(media_items.extra_data->>'ParsedName', '')) = lower($2)
+           )
+           AND (
+               $3::INTEGER IS NULL
+               OR media_items.production_year IS NULL
+               OR media_items.production_year = $3
+               OR media_items.extra_data->>'ParsedYear' = $3::TEXT
+           )
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM media_entity_provider_ids mp
+                 JOIN UNNEST($4::text[], $5::text[]) AS inc(provider, external_id)
+                   ON mp.provider = inc.provider
+                  AND mp.external_id <> inc.external_id
+                WHERE mp.entity_id = media_items.id
+           )
+         ORDER BY
+           CASE
+               WHEN $3::INTEGER IS NOT NULL AND media_items.production_year = $3 THEN 0
+               WHEN $3::INTEGER IS NOT NULL AND media_items.extra_data->>'ParsedYear' = $3::TEXT THEN 1
+               ELSE 2
+           END,
+           version.public_id ASC
          LIMIT 1"
     );
     let row = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(sql))
         .bind(library_id)
         .bind(name)
         .bind(year)
+        .bind(&inc_providers)
+        .bind(&inc_external_ids)
         .fetch_optional(pool)
         .await?;
     Ok(row)

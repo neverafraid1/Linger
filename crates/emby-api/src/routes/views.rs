@@ -618,7 +618,6 @@ async fn get_section_items(
                 enable_image_types: q.enable_image_types.as_deref(),
                 image_type_limit: q.image_type_limit,
                 enable_user_data: q.enable_user_data,
-                collapse_media_versions: false,
                 include_tv_counts: false,
             },
         )
@@ -675,7 +674,6 @@ async fn get_section_items(
                 enable_image_types: q.enable_image_types.as_deref(),
                 image_type_limit: q.image_type_limit,
                 enable_user_data: q.enable_user_data,
-                collapse_media_versions: true,
                 include_tv_counts: true,
             },
         )
@@ -839,7 +837,6 @@ async fn get_user_suggestions(
             enable_image_types: q.enable_image_types.as_deref(),
             image_type_limit: q.image_type_limit,
             enable_user_data: q.enable_user_data,
-            collapse_media_versions: true,
             include_tv_counts: false,
         },
     )

@@ -131,11 +131,13 @@ pub async fn create_with_optional_playstate_copy(
     if let Some(source_user_id) = copy_playstate_from {
         sqlx::query(
             r#"INSERT INTO user_item_data (
-                    user_id, item_id, playback_position_ticks, play_count,
-                    is_favorite, played, last_played_date, rating, hide_from_resume
+                    user_id, data_key, playback_position_ticks, play_count,
+                    is_favorite, played, last_played_date, rating, hide_from_resume,
+                    playback_position_updated_at
                 )
-                SELECT $2, item_id, playback_position_ticks, play_count,
-                       is_favorite, played, last_played_date, rating, hide_from_resume
+                SELECT $2, data_key, playback_position_ticks, play_count,
+                       is_favorite, played, last_played_date, rating, hide_from_resume,
+                       playback_position_updated_at
                 FROM user_item_data
                 WHERE user_id = $1"#,
         )

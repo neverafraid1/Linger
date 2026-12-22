@@ -1,4 +1,4 @@
-//! Repository for user_item_data table.
+//! Repository for `user_item_data` table keyed by content-addressed `data_key`.
 
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
@@ -7,8 +7,11 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::models::UserItemDataRow;
+use crate::repo::user_data_key::{
+    resolve_single_version_data_key_locked, resolve_version_data_keys_locked,
+};
 
-const SELECT_COLS: &str = "user_id, item_id, playback_position_ticks, play_count, is_favorite, played, last_played_date, rating, hide_from_resume";
+const SELECT_COLS: &str = "u.user_id, u.data_key, u.playback_position_ticks, u.play_count, u.is_favorite, u.played, u.last_played_date, u.rating, u.hide_from_resume";
 
 pub async fn get(
     pool: &PgPool,
@@ -16,7 +19,13 @@ pub async fn get(
     item_id: Uuid,
 ) -> AppResult<Option<UserItemDataRow>> {
     let row = sqlx::query_as::<_, UserItemDataRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM user_item_data WHERE user_id = $1 AND item_id = $2"
+        r#"SELECT {SELECT_COLS}
+           FROM media_versions version
+           JOIN media_entities entity ON entity.id = version.entity_id
+           JOIN user_item_data u
+             ON u.user_id = $1
+            AND u.data_key = entity.user_data_key
+           WHERE version.id = $2"#
     ))
     .bind(user_id)
     .bind(item_id)
@@ -25,40 +34,68 @@ pub async fn get(
     Ok(row)
 }
 
-/// Returns the most recently played items for recommendation-style views.
+/// Returns the most recently played visible primary media version IDs for
+/// recommendation-style views.
 ///
-/// The `(user_id, last_played_date DESC)` index supports this query directly
-/// without materializing a user's entire playback history.
-pub async fn get_recently_played_for_user(
+/// Pushes library, parental-rating, and tag visibility predicates inside the
+/// `LATERAL` candidate selector so a user with access only to Library B is
+/// never shadowed by an earlier-created copy in Library A.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_recently_played_item_ids_for_user(
     pool: &PgPool,
     user_id: Uuid,
+    item_type: Option<&str>,
+    visible_library_ids: &[Uuid],
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
     limit: i64,
-) -> AppResult<Vec<UserItemDataRow>> {
-    if limit <= 0 {
+) -> AppResult<Vec<Uuid>> {
+    if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, UserItemDataRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM user_item_data \
-         WHERE user_id = $1 AND last_played_date IS NOT NULL \
-         ORDER BY last_played_date DESC LIMIT $2"
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let policy_filter = crate::repo::policy_filter_sql("e", "$4", "$5", "$6");
+    let ids = sqlx::query_scalar::<_, Uuid>(trusted_sql!(
+        r#"SELECT resolved.primary_version_id
+           FROM user_item_data u
+           JOIN LATERAL (
+               SELECT e.primary_version_id
+               FROM media_entities e
+               WHERE e.user_data_key = u.data_key
+                 AND e.primary_version_id IS NOT NULL
+                 AND ($2::text IS NULL OR e.type = $2)
+                 AND e.library_id = ANY($3)
+                 AND {policy_filter}
+               ORDER BY e.date_created ASC, e.id ASC
+               LIMIT 1
+           ) resolved ON TRUE
+           WHERE u.user_id = $1
+             AND u.last_played_date IS NOT NULL
+           ORDER BY u.last_played_date DESC, resolved.primary_version_id ASC
+           LIMIT $7"#,
     ))
     .bind(user_id)
+    .bind(item_type)
+    .bind(visible_library_ids)
+    .bind(parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy_inclusive)
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+    Ok(ids)
 }
 
 /// Loads playback state for a page of Emby public media IDs in one query.
 ///
-/// List endpoints expose decimal public IDs while `user_item_data` references
-/// internal version UUIDs. Joining the mapping here avoids resolving and
-/// querying every item independently.
+/// Every physical version of an entity shares its canonical `entity.user_data_key`,
+/// so multi-version items automatically present unified playback, watched, and
+/// favorite state without lateral sibling aggregation.
 pub async fn get_for_user_and_public_ids(
     pool: &PgPool,
     user_id: Uuid,
     public_ids: &[i64],
-    collapse_versions: bool,
 ) -> AppResult<HashMap<i64, UserItemDataRow>> {
     if public_ids.is_empty() {
         return Ok(HashMap::new());
@@ -68,7 +105,7 @@ pub async fn get_for_user_and_public_ids(
     struct Row {
         public_id: i64,
         user_id: Uuid,
-        item_id: Uuid,
+        data_key: String,
         playback_position_ticks: i64,
         play_count: i32,
         is_favorite: bool,
@@ -78,30 +115,26 @@ pub async fn get_for_user_and_public_ids(
         hide_from_resume: bool,
     }
 
-    // Playback position belongs to the requested file. Only the two boolean
-    // flags share the entity scope used by collapsed Movie/Episode filters.
     let rows = sqlx::query_as::<_, Row>(
-        r#"SELECT version.public_id, $1::uuid AS user_id, version.id AS item_id,
-                  COALESCE(data.playback_position_ticks, 0) AS playback_position_ticks,
-                  COALESCE(data.play_count, 0) AS play_count,
-                  COALESCE(flags.is_favorite, data.is_favorite, FALSE) AS is_favorite,
-                  COALESCE(flags.played, data.played, FALSE) AS played,
-                  data.last_played_date, data.rating, COALESCE(data.hide_from_resume, FALSE) AS hide_from_resume
+        r#"SELECT version.public_id,
+                  data.user_id,
+                  data.data_key,
+                  data.playback_position_ticks,
+                  data.play_count,
+                  data.is_favorite,
+                  data.played,
+                  data.last_played_date,
+                  data.rating,
+                  data.hide_from_resume
            FROM media_versions version
-           LEFT JOIN user_item_data data ON data.item_id = version.id AND data.user_id = $1
-           LEFT JOIN LATERAL (
-               SELECT BOOL_OR(u.is_favorite) AS is_favorite, BOOL_OR(u.played) AS played
-               FROM media_versions sibling
-               JOIN user_item_data u ON u.item_id = sibling.id AND u.user_id = $1
-               WHERE $3 AND version.entity_type IN ('Movie', 'Episode')
-                 AND sibling.entity_id = version.entity_id
-           ) flags ON TRUE
-           WHERE version.public_id = ANY($2)
-             AND (data.item_id IS NOT NULL OR flags.is_favorite OR flags.played)"#,
+           JOIN media_entities entity ON entity.id = version.entity_id
+           JOIN user_item_data data
+             ON data.user_id = $1
+            AND data.data_key = entity.user_data_key
+           WHERE version.public_id = ANY($2)"#,
     )
     .bind(user_id)
     .bind(public_ids)
-    .bind(collapse_versions)
     .fetch_all(pool)
     .await?;
 
@@ -112,7 +145,7 @@ pub async fn get_for_user_and_public_ids(
                 row.public_id,
                 UserItemDataRow {
                     user_id: row.user_id,
-                    item_id: row.item_id,
+                    data_key: row.data_key,
                     playback_position_ticks: row.playback_position_ticks,
                     play_count: row.play_count,
                     is_favorite: row.is_favorite,
@@ -136,15 +169,20 @@ pub async fn update_from_user_data(
     played: bool,
     play_count: Option<i32>,
 ) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    let Some(data_key) = resolve_single_version_data_key_locked(&mut tx, item_id).await? else {
+        tx.commit().await?;
+        return Ok(());
+    };
     sqlx::query(
         r#"INSERT INTO user_item_data (
-                user_id, item_id, playback_position_ticks, play_count, played,
+                user_id, data_key, playback_position_ticks, play_count, played,
                 last_played_date, playback_position_updated_at, hide_from_resume
            ) VALUES (
                 $1, $2, $3, COALESCE($5, 0), $4,
                 CASE WHEN $3 > 0 THEN NOW() ELSE NULL END, NOW(), FALSE
            )
-           ON CONFLICT (user_id, item_id) DO UPDATE SET
+           ON CONFLICT (user_id, data_key) DO UPDATE SET
                playback_position_ticks = $3,
                played = $4,
                play_count = COALESCE($5, user_item_data.play_count),
@@ -156,12 +194,13 @@ pub async fn update_from_user_data(
                hide_from_resume = CASE WHEN $3 > 0 THEN FALSE ELSE user_item_data.hide_from_resume END"#,
     )
     .bind(user_id)
-    .bind(item_id)
+    .bind(&data_key)
     .bind(position_ticks)
     .bind(played)
     .bind(play_count)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -184,12 +223,17 @@ pub async fn record_playback_progress(
     else {
         return Ok(());
     };
+    let mut tx = pool.begin().await?;
+    let Some(data_key) = resolve_single_version_data_key_locked(&mut tx, item_id).await? else {
+        tx.commit().await?;
+        return Ok(());
+    };
     sqlx::query(
         r#"INSERT INTO user_item_data (
-                user_id, item_id, playback_position_ticks, played,
+                user_id, data_key, playback_position_ticks, played,
                 last_played_date, playback_position_updated_at, hide_from_resume
-           ) VALUES ($1,$2,$3,$4,$5,$5,FALSE)
-           ON CONFLICT (user_id, item_id) DO UPDATE SET
+           ) VALUES ($1, $2, $3, $4, $5, $5, FALSE)
+           ON CONFLICT (user_id, data_key) DO UPDATE SET
                playback_position_ticks = EXCLUDED.playback_position_ticks,
                played = EXCLUDED.played,
                last_played_date = COALESCE(user_item_data.last_played_date, EXCLUDED.last_played_date),
@@ -199,12 +243,13 @@ pub async fn record_playback_progress(
               OR EXCLUDED.playback_position_updated_at >= user_item_data.playback_position_updated_at"#,
     )
     .bind(user_id)
-    .bind(item_id)
+    .bind(&data_key)
     .bind(position_ticks)
     .bind(played)
     .bind(reported_at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -228,71 +273,96 @@ pub async fn record_playback_progress_batch(
         return Ok(Vec::new());
     }
 
-    let updates: Vec<_> = updates
+    let normalized: Vec<_> = updates
         .iter()
         .filter_map(
             |(session_id, user_id, item_id, position, runtime, completion, reported_at)| {
                 normalized_playback_state(*position, *runtime, *completion).map(
                     |(position, played)| {
-                        (session_id, user_id, item_id, position, played, reported_at)
+                        (
+                            session_id,
+                            *user_id,
+                            *item_id,
+                            position,
+                            played,
+                            *reported_at,
+                        )
                     },
                 )
             },
         )
         .collect();
-    if updates.is_empty() {
+    if normalized.is_empty() {
         return Ok(Vec::new());
     }
 
-    let session_ids: Vec<String> = updates
+    let mut tx = pool.begin().await?;
+    let all_item_ids: Vec<Uuid> = normalized
         .iter()
-        .map(|(session_id, _, _, _, _, _)| (*session_id).clone())
+        .map(|(_, _, item_id, ..)| *item_id)
         .collect();
-    let user_ids: Vec<Uuid> = updates
-        .iter()
-        .map(|(_, user_id, _, _, _, _)| **user_id)
-        .collect();
-    let item_ids: Vec<Uuid> = updates
-        .iter()
-        .map(|(_, _, item_id, _, _, _)| **item_id)
-        .collect();
-    let positions: Vec<i64> = updates
-        .iter()
-        .map(|(_, _, _, position_ticks, _, _)| *position_ticks)
-        .collect();
-    let played: Vec<bool> = updates
-        .iter()
-        .map(|(_, _, _, _, played, _)| *played)
-        .collect();
-    let reported_at: Vec<DateTime<Utc>> = updates
-        .iter()
-        .map(|(_, _, _, _, _, reported_at)| **reported_at)
-        .collect();
+    let key_map = resolve_version_data_keys_locked(&mut tx, &all_item_ids).await?;
+    if key_map.is_empty() {
+        tx.commit().await?;
+        return Ok(Vec::new());
+    }
+
+    let mut session_ids = Vec::with_capacity(normalized.len());
+    let mut user_ids = Vec::with_capacity(normalized.len());
+    let mut item_ids = Vec::with_capacity(normalized.len());
+    let mut data_keys = Vec::with_capacity(normalized.len());
+    let mut positions = Vec::with_capacity(normalized.len());
+    let mut played = Vec::with_capacity(normalized.len());
+    let mut reported_at = Vec::with_capacity(normalized.len());
+
+    for (session_id, user_id, item_id, position_ticks, is_played, ts) in normalized {
+        let Some(data_key) = key_map.get(&item_id) else {
+            continue;
+        };
+        session_ids.push(session_id.clone());
+        user_ids.push(user_id);
+        item_ids.push(item_id);
+        data_keys.push(data_key.clone());
+        positions.push(position_ticks);
+        played.push(is_played);
+        reported_at.push(ts);
+    }
+    if session_ids.is_empty() {
+        tx.commit().await?;
+        return Ok(Vec::new());
+    }
 
     let affected_users = sqlx::query_scalar::<_, Uuid>(
         r#"WITH incoming AS (
                 SELECT *
-                FROM UNNEST($1::text[], $2::uuid[], $3::uuid[], $4::bigint[], $5::boolean[], $6::timestamptz[])
-                    AS update(session_id, user_id, item_id, position_ticks, played, reported_at)
+                FROM UNNEST($1::text[], $2::uuid[], $3::uuid[], $4::text[], $5::bigint[], $6::boolean[], $7::timestamptz[])
+                    AS update(session_id, user_id, item_id, data_key, position_ticks, played, reported_at)
             ), valid AS (
-                SELECT DISTINCT ON (update.user_id, update.item_id)
-                       update.user_id, update.item_id, update.position_ticks,
-                       update.played, update.reported_at
+                SELECT DISTINCT ON (update.user_id, update.data_key)
+                       update.user_id,
+                       update.data_key,
+                       update.position_ticks,
+                       update.played,
+                       update.reported_at
                 FROM incoming AS update
                 JOIN sessions AS session
                   ON session.id = update.session_id
                  AND session.user_id = update.user_id
                  AND session.now_playing_item_id = update.item_id
-                ORDER BY update.user_id, update.item_id,
+                ORDER BY update.user_id, update.data_key,
                          update.reported_at DESC, update.session_id
+            ), ordered AS (
+                SELECT user_id, data_key, position_ticks, played, reported_at
+                FROM valid
+                ORDER BY user_id, data_key
             ), persisted AS (
                 INSERT INTO user_item_data (
-                    user_id, item_id, playback_position_ticks, played,
+                    user_id, data_key, playback_position_ticks, played,
                     last_played_date, playback_position_updated_at, hide_from_resume
                 )
-                SELECT user_id, item_id, position_ticks, played, reported_at, reported_at, FALSE
-                FROM valid
-                ON CONFLICT (user_id, item_id) DO UPDATE SET
+                SELECT user_id, data_key, position_ticks, played, reported_at, reported_at, FALSE
+                FROM ordered
+                ON CONFLICT (user_id, data_key) DO UPDATE SET
                     playback_position_ticks = EXCLUDED.playback_position_ticks,
                     played = EXCLUDED.played,
                     last_played_date = COALESCE(user_item_data.last_played_date, EXCLUDED.last_played_date),
@@ -307,11 +377,13 @@ pub async fn record_playback_progress_batch(
     .bind(session_ids)
     .bind(user_ids)
     .bind(item_ids)
+    .bind(data_keys)
     .bind(positions)
     .bind(played)
     .bind(reported_at)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(affected_users)
 }
 
@@ -367,22 +439,28 @@ pub async fn record_playback_started(
     item_id: Uuid,
     started_at: DateTime<Utc>,
 ) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    let Some(data_key) = resolve_single_version_data_key_locked(&mut tx, item_id).await? else {
+        tx.commit().await?;
+        return Ok(());
+    };
     sqlx::query(
         r#"INSERT INTO user_item_data (
-                user_id, item_id, playback_position_ticks, played, play_count,
+                user_id, data_key, playback_position_ticks, played, play_count,
                 last_played_date, playback_position_updated_at, hide_from_resume
-           ) VALUES ($1,$2,0,FALSE,1,$3,$3,FALSE)
-           ON CONFLICT (user_id, item_id) DO UPDATE SET
+           ) VALUES ($1, $2, 0, FALSE, 1, $3, $3, FALSE)
+           ON CONFLICT (user_id, data_key) DO UPDATE SET
                play_count = user_item_data.play_count + 1,
                last_played_date = $3,
                playback_position_updated_at = $3,
                hide_from_resume = FALSE"#,
     )
     .bind(user_id)
-    .bind(item_id)
+    .bind(&data_key)
     .bind(started_at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -404,14 +482,25 @@ pub async fn mark_played_many(
     if item_ids.is_empty() {
         return Ok(());
     }
+    let mut tx = pool.begin().await?;
+    let key_map = resolve_version_data_keys_locked(&mut tx, item_ids).await?;
+    let mut keys: Vec<String> = key_map.into_values().collect();
+    keys.sort();
+    keys.dedup();
+    if keys.is_empty() {
+        tx.commit().await?;
+        return Ok(());
+    }
+    // Insert in ascending `data_key` order so Tier 3 row locks strictly match
+    // `merge_content_keys_in_tx`'s `(user_id, data_key)` lock order.
     sqlx::query(
         r#"INSERT INTO user_item_data (
-                user_id, item_id, playback_position_ticks, played, play_count,
+                user_id, data_key, playback_position_ticks, played, play_count,
                 last_played_date, playback_position_updated_at, hide_from_resume
            )
-           SELECT $1, item_id, 0, TRUE, 1, $3, NOW(), FALSE
-           FROM UNNEST($2::uuid[]) AS item_id
-           ON CONFLICT (user_id, item_id) DO UPDATE SET
+           SELECT $1, data_key, 0, TRUE, 1, $3, NOW(), FALSE
+           FROM UNNEST($2::text[]) AS data_key
+           ON CONFLICT (user_id, data_key) DO UPDATE SET
                played = TRUE,
                playback_position_ticks = 0,
                play_count = GREATEST(user_item_data.play_count, 1),
@@ -420,10 +509,11 @@ pub async fn mark_played_many(
                hide_from_resume = FALSE"#,
     )
     .bind(user_id)
-    .bind(item_ids)
+    .bind(&keys)
     .bind(played_date)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -435,14 +525,23 @@ pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[Uuid])
     if item_ids.is_empty() {
         return Ok(());
     }
+    let mut tx = pool.begin().await?;
+    let key_map = resolve_version_data_keys_locked(&mut tx, item_ids).await?;
+    let mut keys: Vec<String> = key_map.into_values().collect();
+    keys.sort();
+    keys.dedup();
+    if keys.is_empty() {
+        tx.commit().await?;
+        return Ok(());
+    }
     sqlx::query(
         r#"INSERT INTO user_item_data (
-                user_id, item_id, played, playback_position_ticks,
+                user_id, data_key, played, playback_position_ticks,
                 playback_position_updated_at, hide_from_resume
            )
-           SELECT $1, item_id, FALSE, 0, NOW(), FALSE
-           FROM UNNEST($2::uuid[]) AS item_id
-           ON CONFLICT (user_id, item_id) DO UPDATE SET
+           SELECT $1, data_key, FALSE, 0, NOW(), FALSE
+           FROM UNNEST($2::text[]) AS data_key
+           ON CONFLICT (user_id, data_key) DO UPDATE SET
                played = FALSE,
                playback_position_ticks = 0,
                play_count = 0,
@@ -451,9 +550,10 @@ pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[Uuid])
                hide_from_resume = FALSE"#,
     )
     .bind(user_id)
-    .bind(item_ids)
-    .execute(pool)
+    .bind(&keys)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -463,16 +563,22 @@ pub async fn set_favorite(
     item_id: Uuid,
     is_favorite: bool,
 ) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    let Some(data_key) = resolve_single_version_data_key_locked(&mut tx, item_id).await? else {
+        tx.commit().await?;
+        return Ok(());
+    };
     sqlx::query(
-        r#"INSERT INTO user_item_data (user_id, item_id, is_favorite)
-           VALUES ($1,$2,$3)
-           ON CONFLICT (user_id, item_id) DO UPDATE SET is_favorite = $3"#,
+        r#"INSERT INTO user_item_data (user_id, data_key, is_favorite)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (user_id, data_key) DO UPDATE SET is_favorite = $3"#,
     )
     .bind(user_id)
-    .bind(item_id)
+    .bind(&data_key)
     .bind(is_favorite)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -544,23 +650,31 @@ pub async fn set_hide_from_resume(
     item_id: Uuid,
     hide: bool,
 ) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    let Some(data_key) = resolve_single_version_data_key_locked(&mut tx, item_id).await? else {
+        tx.commit().await?;
+        return Ok(());
+    };
     sqlx::query(
-        r#"INSERT INTO user_item_data (user_id, item_id, hide_from_resume)
-           VALUES ($1,$2,$3)
-           ON CONFLICT (user_id, item_id) DO UPDATE SET hide_from_resume = $3"#,
+        r#"INSERT INTO user_item_data (user_id, data_key, hide_from_resume)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (user_id, data_key) DO UPDATE SET hide_from_resume = $3"#,
     )
     .bind(user_id)
-    .bind(item_id)
+    .bind(&data_key)
     .bind(hide)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
-/// Reads one page of resumable items after applying the user's library and
-/// parental-rating visibility policy in PostgreSQL.  Resume lists can grow
-/// very large for long-lived accounts, so callers must not materialize every
-/// playback-state row merely to return a small page.
+/// Reads one page of resumable items after applying the user's library,
+/// parental-rating, and tag visibility policy in PostgreSQL.
+///
+/// Selects at most ONE deterministic visible entity per `user_item_data.data_key`
+/// so a title existing in multiple visible libraries (e.g. 1080p + 4K libraries)
+/// never occupies duplicate Continue Watching slots.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_resume_item_page(
     pool: &PgPool,
@@ -579,24 +693,33 @@ pub async fn get_resume_item_page(
     }
 
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let rating_expression = crate::repo::items::inherited_parental_rating_value_sql("media_items");
+    let rating_expression = crate::repo::items::inherited_parental_rating_value_sql("candidate");
     let sql = format!(
         r#"SELECT {}
            FROM user_item_data data
-           JOIN media_versions version ON version.id = data.item_id
-           JOIN media_entities media_items ON media_items.id = version.entity_id
+           JOIN LATERAL (
+               SELECT candidate.id AS entity_id,
+                      candidate.primary_version_id AS version_id
+                 FROM media_entities candidate
+                WHERE candidate.user_data_key = data.data_key
+                  AND candidate.primary_version_id IS NOT NULL
+                  AND candidate.library_id = ANY($2)
+                  AND ($3::UUID IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3 OR candidate.series_id = $3 OR candidate.season_id = $3)
+                  AND ($4::TEXT[] IS NULL OR LOWER(candidate.type) = ANY($4))
+                  AND ($5::INTEGER IS NULL OR ($5::INTEGER >= 0 AND ({rating_expression}) <= $5))
+                  AND ($6::TEXT[] IS NULL OR cardinality($6) = 0 OR
+                       CASE WHEN $7 THEN linlang_normalized_text_array(candidate.tags) ?| $6
+                            ELSE NOT (linlang_normalized_text_array(candidate.tags) ?| $6) END)
+                ORDER BY candidate.date_created ASC, candidate.id ASC
+                LIMIT 1
+           ) resolved ON TRUE
+           JOIN media_entities media_items ON media_items.id = resolved.entity_id
+           JOIN media_versions version ON version.id = resolved.version_id
            WHERE data.user_id = $1
              AND data.playback_position_ticks > 0
              AND data.played = FALSE
              AND data.last_played_date IS NOT NULL
              AND data.hide_from_resume = FALSE
-             AND media_items.library_id = ANY($2)
-             AND ($3::UUID IS NULL OR media_items.library_id = $3 OR media_items.parent_id = $3 OR media_items.series_id = $3 OR media_items.season_id = $3)
-             AND ($4::TEXT[] IS NULL OR LOWER(media_items.type) = ANY($4))
-             AND ($5::INTEGER IS NULL OR ($5::INTEGER >= 0 AND ({rating_expression}) <= $5))
-             AND ($6::TEXT[] IS NULL OR cardinality($6) = 0 OR
-                  CASE WHEN $7 THEN linlang_normalized_text_array(media_items.tags) ?| $6
-                       ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $6) END)
            ORDER BY data.last_played_date DESC NULLS LAST, version.id ASC
            OFFSET $8 LIMIT $9"#,
         crate::repo::items::media_item_select_cols(),
@@ -616,9 +739,7 @@ pub async fn get_resume_item_page(
     Ok(rows)
 }
 
-/// Counts the same visible resume scope as [`get_resume_item_page`].  Keep
-/// this separate so `EnableTotalRecordCount=false` can avoid an unnecessary
-/// full count on large histories.
+/// Counts the exact same deduplicated visible resume scope as [`get_resume_item_page`].
 #[allow(clippy::too_many_arguments)]
 pub async fn count_resume_items(
     pool: &PgPool,
@@ -635,24 +756,28 @@ pub async fn count_resume_items(
     }
 
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let rating_expression = crate::repo::items::inherited_parental_rating_value_sql("media_items");
+    let rating_expression = crate::repo::items::inherited_parental_rating_value_sql("candidate");
     let sql = format!(
         r#"SELECT COUNT(*)
            FROM user_item_data data
-           JOIN media_versions version ON version.id = data.item_id
-           JOIN media_entities media_items ON media_items.id = version.entity_id
            WHERE data.user_id = $1
              AND data.playback_position_ticks > 0
              AND data.played = FALSE
              AND data.last_played_date IS NOT NULL
              AND data.hide_from_resume = FALSE
-             AND media_items.library_id = ANY($2)
-             AND ($3::UUID IS NULL OR media_items.library_id = $3 OR media_items.parent_id = $3 OR media_items.series_id = $3 OR media_items.season_id = $3)
-             AND ($4::TEXT[] IS NULL OR LOWER(media_items.type) = ANY($4))
-             AND ($5::INTEGER IS NULL OR ($5::INTEGER >= 0 AND ({rating_expression}) <= $5))
-             AND ($6::TEXT[] IS NULL OR cardinality($6) = 0 OR
-                  CASE WHEN $7 THEN linlang_normalized_text_array(media_items.tags) ?| $6
-                       ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $6) END)"#,
+             AND EXISTS (
+                 SELECT 1
+                   FROM media_entities candidate
+                  WHERE candidate.user_data_key = data.data_key
+                    AND candidate.primary_version_id IS NOT NULL
+                    AND candidate.library_id = ANY($2)
+                    AND ($3::UUID IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3 OR candidate.series_id = $3 OR candidate.season_id = $3)
+                    AND ($4::TEXT[] IS NULL OR LOWER(candidate.type) = ANY($4))
+                    AND ($5::INTEGER IS NULL OR ($5::INTEGER >= 0 AND ({rating_expression}) <= $5))
+                    AND ($6::TEXT[] IS NULL OR cardinality($6) = 0 OR
+                         CASE WHEN $7 THEN linlang_normalized_text_array(candidate.tags) ?| $6
+                              ELSE NOT (linlang_normalized_text_array(candidate.tags) ?| $6) END)
+             )"#,
     );
     let total = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
         .bind(user_id)

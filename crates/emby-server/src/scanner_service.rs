@@ -2009,8 +2009,10 @@ pub(crate) async fn run_library_scan(
         // same show. Hierarchy rows are stable throughout this scan, so reuse
         // them instead of repeatedly querying/rewriting the same Series and
         // Season records. Metadata itself is still refreshed after the scan.
-        let mut scanned_series: std::collections::HashMap<(String, Option<i32>), HierarchyItem> =
+        let mut scanned_series: std::collections::HashMap<SeriesScanKey, HierarchyItem> =
             std::collections::HashMap::new();
+        let read_series_local_metadata =
+            scrape_options_for_item(opts, "Series").read_local_metadata;
         let mut scanned_seasons: std::collections::HashMap<
             (uuid::Uuid, Option<i32>),
             HierarchyItem,
@@ -2265,6 +2267,8 @@ pub(crate) async fn run_library_scan(
                                 &episode.series_search_name,
                                 episode.year,
                                 episode.series_dir.as_deref(),
+                                series_nfo.as_deref(),
+                                read_series_local_metadata,
                             )
                             .await?;
                             let series_id = resolved.id;
@@ -2360,7 +2364,7 @@ pub(crate) async fn run_library_scan(
                             || existing.index_number != episode.episode_number
                             || existing.parent_index_number != episode.season_number
                             || extra_managed_differs;
-                        if needs_structure_update {
+                        let structure_update = if needs_structure_update {
                             items::update_tv_episode_structure(
                                 &state.db,
                                 existing.id,
@@ -2371,10 +2375,14 @@ pub(crate) async fn run_library_scan(
                                 episode.season_number,
                                 &managed_extra_patch,
                             )
-                            .await?;
-                        }
+                            .await?
+                        } else {
+                            items::EpisodeStructureUpdate::Unchanged
+                        };
+                        let episode_identity_reset =
+                            structure_update == items::EpisodeStructureUpdate::IdentityReset;
 
-                        // 未刮削、未探测或配置要求的封面仍缺失时重新入队。
+                        // 未刮削、未探测、集号/父剧变更拆分，或配置要求的封面仍缺失时重新入队。
                         // ProviderIds 只能说明识别成功，不能说明图片下载也已完成。
                         let has_sibling_sidecar = enhancements.prefer_strm_mediainfo_sidecar
                             && discovered.mediainfo_sidecar_path.is_some();
@@ -2382,19 +2390,21 @@ pub(crate) async fn run_library_scan(
                             || (extract_media_info
                                 && enhancements.prefer_strm_mediainfo_sidecar
                                 && central_mediainfo_dir_exists);
-                        let not_scraped = existing.provider_ids == serde_json::json!({});
+                        let not_scraped = episode_identity_reset
+                            || existing.provider_ids == serde_json::json!({});
                         let not_probed = media_info_requires_background_probe(
                             &existing.media_streams,
                             existing.strm_target.as_deref(),
                             enhancements.extract_remote_strm_media_info,
                             has_sidecar_candidate,
                         );
-                        let missing_images = item_needs_image_scrape(
-                            &existing.r#type,
-                            &existing.image_tags,
-                            opts,
-                            &discovered.image_paths,
-                        );
+                        let missing_images = episode_identity_reset
+                            || item_needs_image_scrape(
+                                &existing.r#type,
+                                &existing.image_tags,
+                                opts,
+                                &discovered.image_paths,
+                            );
                         let missing_tvdb_crosswalk = item_needs_tvdb_crosswalk(
                             &existing.r#type,
                             &existing.provider_ids,
@@ -2408,14 +2418,15 @@ pub(crate) async fn run_library_scan(
                                 && (media_streams_are_missing(&existing.media_streams)
                                     || strm_content_changed
                                     || local_file_size_changed));
-                        let needs_metadata = existing_item_needs_metadata_refresh(
-                            is_incremental_scan,
-                            not_scraped,
-                            missing_images,
-                            missing_tvdb_crosswalk,
-                            discovered.nfo_path.is_some(),
-                            !discovered.image_paths.is_empty(),
-                        );
+                        let needs_metadata = episode_identity_reset
+                            || existing_item_needs_metadata_refresh(
+                                is_incremental_scan,
+                                not_scraped,
+                                missing_images,
+                                missing_tvdb_crosswalk,
+                                discovered.nfo_path.is_some(),
+                                !discovered.image_paths.is_empty(),
+                            );
                         if needs_structure_update
                             || strm_content_changed
                             || local_file_size_changed
@@ -2591,6 +2602,8 @@ pub(crate) async fn run_library_scan(
                             &episode.series_search_name,
                             episode.year,
                             episode.series_dir.as_deref(),
+                            series_nfo.as_deref(),
+                            read_series_local_metadata,
                         )
                         .await?;
                         scanned_series.insert(series_key, series.clone());
@@ -2718,7 +2731,11 @@ pub(crate) async fn run_library_scan(
                     tags: json!([]),
                     // strm 的真实路径/URL 存入强类型 strm_target 列，播放时读取
                     strm_target: is_strm.then_some(actual_path),
-                    source_group: movie_folder.map(|context| context.source_group),
+                    source_group: if item_type == "Episode" {
+                        None
+                    } else {
+                        movie_folder.map(|context| context.source_group)
+                    },
                     extra_data,
                     chapters: json!([]),
                     external_urls: json!([]),
@@ -3148,6 +3165,7 @@ pub(crate) async fn run_library_scan(
                                 scrape_opts.force_title_search = force_title_search;
                                 scrape_opts.defer_collection_sync = defer_movie_collection_sync
                                     && item_type.eq_ignore_ascii_case("Movie");
+                                scrape_opts.reuse_existing_canonical = true;
 
                                 let _scrape_permit = metadata_scrape_gate.acquire().await;
                                 if scan_is_cancelled(&cancel_rx) {
@@ -3193,8 +3211,13 @@ pub(crate) async fn run_library_scan(
                                             })
                                             .or_insert(tmdb_collection_name);
                                     }
-                                    // A newly bound version can join a locked entity
-                                    // before the scraper skips its metadata writes.
+                                    // A newly bound version can reuse or join an
+                                    // existing complete/locked entity without
+                                    // writing new metadata; invalidate read cache
+                                    // so the new MediaSource is immediately visible.
+                                    Ok(emby_metadata::scraper::ScrapeOutcome::ReusedExisting) => {
+                                        metadata_updated.store(true, Ordering::Relaxed);
+                                    }
                                     Ok(emby_metadata::scraper::ScrapeOutcome::SkippedLocked)
                                         if !stored_row.is_locked() =>
                                     {

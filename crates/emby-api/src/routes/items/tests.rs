@@ -284,7 +284,7 @@ fn played_percentage_matches_emby_unrounded_runtime_ratio() {
 fn integral_played_percentage_serializes_as_an_emby_integer() {
     let user_data = UserItemDataRow {
         user_id: Uuid::nil(),
-        item_id: Uuid::nil(),
+        data_key: format!("entity:{}", Uuid::nil()),
         playback_position_ticks: 50,
         play_count: 1,
         is_favorite: false,

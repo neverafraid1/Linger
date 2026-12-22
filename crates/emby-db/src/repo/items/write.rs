@@ -6,10 +6,62 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::versions::{
-    canonical_entity_for_version, create_provisional_entity, lock_entities_ordered,
-    lock_presentation_versions, lock_presentations_ordered, lock_source_group,
-    lock_version_scope_advisory, migrate_version_references, move_presentation_to_entity,
+    CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, canonical_entity_for_version,
+    canonical_entity_for_version_with_options, create_provisional_entity, lock_entities_ordered,
+    lock_presentations_ordered, lock_source_group, lock_version_scope_advisory,
+    lock_versions_ordered_mixed, migrate_version_references, move_presentation_to_entity,
+    split_version_into_singleton_presentation,
 };
+use crate::repo::user_data_key::{KeySyncExtra, KeySyncMode, sync_locked_entities_user_data_keys};
+
+async fn resolve_insert_user_data_key_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    entity_id: Uuid,
+    row: &MediaItemInsert,
+) -> AppResult<String> {
+    // Tier 2a: lock ALL FK-referenced parent/series/season `media_versions` rows
+    // in strictly ascending UUID order (`FOR SHARE`) BEFORE inserting
+    // `media_entities` so PostgreSQL's implicit FK `KEY SHARE` checks never
+    // invert lock order against concurrent Series/Season updates or batch resets.
+    let fk_parent_versions: Vec<Uuid> = [row.parent_id, row.series_id, row.season_id]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !fk_parent_versions.is_empty() {
+        lock_versions_ordered_mixed(tx, &[], &fk_parent_versions).await?;
+    }
+
+    let series_provider_ids = if matches!(row.item_type.as_str(), "Season" | "Episode")
+        && let Some(series_version_id) = row.series_id
+    {
+        let parent_entity_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
+                .bind(series_version_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if let Some(parent_entity_id) = parent_entity_id {
+            sqlx::query_scalar::<_, JsonValue>(
+                "SELECT provider_ids FROM media_entities WHERE id = $1 FOR SHARE",
+            )
+            .bind(parent_entity_id)
+            .fetch_optional(&mut **tx)
+            .await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(crate::repo::user_data_key::derive_entity_user_data_keys(
+        entity_id,
+        &row.item_type,
+        &row.provider_ids,
+        series_provider_ids.as_ref(),
+        row.parent_index_number,
+        row.index_number,
+    )
+    .canonical_key)
+}
 
 pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<Uuid> {
     let extracted = extract_insert_fields(row);
@@ -47,6 +99,8 @@ pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<Uuid> {
         lock_entities_ordered(&mut tx, &[entity_id]).await?;
         entity_id
     } else {
+        let new_entity_id = Uuid::new_v4();
+        let user_data_key = resolve_insert_user_data_key_in_tx(&mut tx, new_entity_id, row).await?;
         let (search_text, pinyin_sort_name) =
             crate::repo::search_index::entity_search_and_sort_keys(
                 &row.name,
@@ -56,18 +110,18 @@ pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<Uuid> {
             );
         sqlx::query_scalar(
             r#"INSERT INTO media_entities (
-               name, original_title, sort_name, type, parent_id, series_id, season_id,
+               id, name, original_title, sort_name, type, parent_id, series_id, season_id,
                index_number, parent_index_number, production_year, community_rating,
                official_rating, date_created, date_modified, premiere_date, end_date,
                is_folder, library_id, overview, tagline, provider_ids,
                image_tags, backdrop_image_tags,
                people, genres, studios, tags, external_urls, remote_trailers,
                locked_fields, extra_data, search_text, pinyin_sort_name,
-               is_locked, tmdb_collection_id, tmdb_collection_name
+               is_locked, tmdb_collection_id, tmdb_collection_name, user_data_key
            ) VALUES (
-               $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
+               $37,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
                $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,
-               $31,$32,$33,$34,$35,$36
+               $31,$32,$33,$34,$35,$36,$38
            ) RETURNING id"#,
         )
         .bind(&row.name)
@@ -106,6 +160,8 @@ pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<Uuid> {
         .bind(extracted.is_locked)
         .bind(&extracted.tmdb_collection_id)
         .bind(&extracted.tmdb_collection_name)
+        .bind(new_entity_id)
+        .bind(&user_data_key)
         .fetch_one(&mut *tx)
         .await?
     };
@@ -178,27 +234,29 @@ async fn insert_without_source_group(
     row: &MediaItemInsert,
     extracted: &ExtractedInsertFields,
 ) -> AppResult<Uuid> {
+    let new_entity_id = Uuid::new_v4();
+    let needs_parent_version_lock =
+        row.parent_id.is_some() || row.series_id.is_some() || row.season_id.is_some();
     let (search_text, pinyin_sort_name) = crate::repo::search_index::entity_search_and_sort_keys(
         &row.name,
         row.original_title.as_deref(),
         row.sort_name.as_deref(),
         &extracted.entity_extra_data,
     );
-    sqlx::query_scalar(
-        r#"WITH entity AS (
+    const INSERT_SQL: &str = r#"WITH entity AS (
                INSERT INTO media_entities (
-                   name, original_title, sort_name, type, parent_id, series_id, season_id,
+                   id, name, original_title, sort_name, type, parent_id, series_id, season_id,
                    index_number, parent_index_number, production_year, community_rating,
                    official_rating, date_created, date_modified, premiere_date, end_date,
                    is_folder, library_id, overview, tagline, provider_ids,
                    image_tags, backdrop_image_tags, people, genres, studios, tags,
                    external_urls, remote_trailers, locked_fields, extra_data,
                    search_text, pinyin_sort_name,
-                   is_locked, tmdb_collection_id, tmdb_collection_name
+                   is_locked, tmdb_collection_id, tmdb_collection_name, user_data_key
                ) VALUES (
-                   $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
+                   $55,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
                    $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,
-                   $46,$47,$48,$49,$50
+                   $46,$47,$48,$49,$50,$56
                ) RETURNING id
            ), presentation AS (
                INSERT INTO media_presentations (
@@ -216,65 +274,93 @@ async fn insert_without_source_group(
                         $37, $38, $39, $40, $41, $42, $43, $44, $45, NULL, $51, $52, $53, $54
                  FROM entity CROSS JOIN presentation
                RETURNING id
-           ) SELECT id FROM version"#,
-    )
-    .bind(&row.name)
-    .bind(&row.original_title)
-    .bind(&row.sort_name)
-    .bind(&row.item_type)
-    .bind(row.parent_id)
-    .bind(row.series_id)
-    .bind(row.season_id)
-    .bind(row.index_number)
-    .bind(row.parent_index_number)
-    .bind(row.production_year)
-    .bind(normalized_community_rating(row.community_rating))
-    .bind(&row.official_rating)
-    .bind(row.date_created)
-    .bind(row.date_modified)
-    .bind(row.premiere_date)
-    .bind(row.end_date)
-    .bind(row.is_folder)
-    .bind(row.library_id)
-    .bind(&row.overview)
-    .bind(&row.tagline)
-    .bind(&row.provider_ids)
-    .bind(&row.image_tags)
-    .bind(&row.backdrop_image_tags)
-    .bind(&row.people)
-    .bind(&row.genres)
-    .bind(&row.studios)
-    .bind(&row.tags)
-    .bind(&row.external_urls)
-    .bind(&row.remote_trailers)
-    .bind(&row.locked_fields)
-    .bind(&extracted.entity_extra_data)
-    .bind(&row.path)
-    .bind(row.is_synthetic)
-    .bind(row.run_time_ticks)
-    .bind(&row.video_codec)
-    .bind(&row.audio_codec)
-    .bind(row.width)
-    .bind(row.height)
-    .bind(row.average_frame_rate)
-    .bind(&row.container)
-    .bind(row.size)
-    .bind(&row.media_sources)
-    .bind(&row.media_streams)
-    .bind(&row.chapters)
-    .bind(&extracted.version_extra_data)
-    .bind(&search_text)
-    .bind(&pinyin_sort_name)
-    .bind(extracted.is_locked)
-    .bind(&extracted.tmdb_collection_id)
-    .bind(&extracted.tmdb_collection_name)
-    .bind(&extracted.strm_target)
-    .bind(extracted.intro_start_ticks)
-    .bind(extracted.intro_end_ticks)
-    .bind(extracted.credits_start_ticks)
-    .fetch_one(pool)
-    .await
-    .map_err(AppError::DatabaseError)
+           ) SELECT id FROM version"#;
+
+    macro_rules! bind_insert {
+        ($q:expr, $user_data_key:expr) => {
+            $q.bind(&row.name)
+                .bind(&row.original_title)
+                .bind(&row.sort_name)
+                .bind(&row.item_type)
+                .bind(row.parent_id)
+                .bind(row.series_id)
+                .bind(row.season_id)
+                .bind(row.index_number)
+                .bind(row.parent_index_number)
+                .bind(row.production_year)
+                .bind(normalized_community_rating(row.community_rating))
+                .bind(&row.official_rating)
+                .bind(row.date_created)
+                .bind(row.date_modified)
+                .bind(row.premiere_date)
+                .bind(row.end_date)
+                .bind(row.is_folder)
+                .bind(row.library_id)
+                .bind(&row.overview)
+                .bind(&row.tagline)
+                .bind(&row.provider_ids)
+                .bind(&row.image_tags)
+                .bind(&row.backdrop_image_tags)
+                .bind(&row.people)
+                .bind(&row.genres)
+                .bind(&row.studios)
+                .bind(&row.tags)
+                .bind(&row.external_urls)
+                .bind(&row.remote_trailers)
+                .bind(&row.locked_fields)
+                .bind(&extracted.entity_extra_data)
+                .bind(&row.path)
+                .bind(row.is_synthetic)
+                .bind(row.run_time_ticks)
+                .bind(&row.video_codec)
+                .bind(&row.audio_codec)
+                .bind(row.width)
+                .bind(row.height)
+                .bind(row.average_frame_rate)
+                .bind(&row.container)
+                .bind(row.size)
+                .bind(&row.media_sources)
+                .bind(&row.media_streams)
+                .bind(&row.chapters)
+                .bind(&extracted.version_extra_data)
+                .bind(&search_text)
+                .bind(&pinyin_sort_name)
+                .bind(extracted.is_locked)
+                .bind(&extracted.tmdb_collection_id)
+                .bind(&extracted.tmdb_collection_name)
+                .bind(&extracted.strm_target)
+                .bind(extracted.intro_start_ticks)
+                .bind(extracted.intro_end_ticks)
+                .bind(extracted.credits_start_ticks)
+                .bind(new_entity_id)
+                .bind($user_data_key)
+        };
+    }
+
+    if needs_parent_version_lock {
+        let mut tx = pool.begin().await?;
+        let user_data_key = resolve_insert_user_data_key_in_tx(&mut tx, new_entity_id, row).await?;
+        let id: Uuid = bind_insert!(sqlx::query_scalar(INSERT_SQL), &user_data_key)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(AppError::DatabaseError)?;
+        tx.commit().await?;
+        Ok(id)
+    } else {
+        let user_data_key = crate::repo::user_data_key::derive_entity_user_data_keys(
+            new_entity_id,
+            &row.item_type,
+            &row.provider_ids,
+            None,
+            row.parent_index_number,
+            row.index_number,
+        )
+        .canonical_key;
+        bind_insert!(sqlx::query_scalar(INSERT_SQL), &user_data_key)
+            .fetch_one(pool)
+            .await
+            .map_err(AppError::DatabaseError)
+    }
 }
 
 pub(super) fn normalized_community_rating(value: Option<f32>) -> Option<f32> {
@@ -377,6 +463,37 @@ fn extract_insert_fields(row: &MediaItemInsert) -> ExtractedInsertFields {
     }
 }
 
+async fn sync_canonical_keys_in_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    canonical: &CanonicalVersion,
+    replace_provider_ids: bool,
+) -> AppResult<()> {
+    let mut entities_to_sync = vec![canonical.entity_id];
+    entities_to_sync.extend(canonical.locked_descendant_entity_ids.iter().copied());
+    entities_to_sync.sort_unstable();
+    entities_to_sync.dedup();
+    // Separate surviving-target key upgrades from source re-identification:
+    // - When redirecting onto an existing target B, `key_sync_extra` isolates any
+    //   re-identified/conflicted source keys & children while target B's own
+    //   enrichment (e.g. IMDb -> TMDB) uses `Enrich`.
+    // - When staying on the source entity itself, manual re-identification or a
+    //   conflicting NFO identity uses `Reidentify` so old work history never leaks.
+    let sync_mode = if canonical.redirected_to_existing_entity {
+        KeySyncMode::Enrich
+    } else if replace_provider_ids || canonical.source_conflicted {
+        KeySyncMode::Reidentify
+    } else {
+        KeySyncMode::Enrich
+    };
+    sync_locked_entities_user_data_keys(
+        transaction,
+        &entities_to_sync,
+        &canonical.key_sync_extra,
+        sync_mode,
+    )
+    .await
+}
+
 /// Persist metadata and return the version that remains addressable after
 /// identity resolution. For normal files this is `id`; a duplicate synthetic
 /// Series/Season is collapsed into the canonical hierarchy version.
@@ -432,16 +549,44 @@ pub async fn update_metadata(pool: &PgPool, id: Uuid, row: &MediaItemUpdate) -> 
             Some(cloned)
         });
 
-    let mut transaction = pool.begin().await?;
     let replace_provider_ids = row.replace_provider_ids && provider_ids_obj.is_some();
-    let canonical =
-        canonical_entity_for_version(&mut transaction, id, provider_ids_obj, replace_provider_ids)
-            .await?;
-    let entity_id = canonical.entity_id;
-    let canonical_provider_ids = canonical.provider_ids.filter(|v| v.is_object());
-    let updated_fields: Option<(String, Option<String>, Option<String>, JsonValue)> =
-        sqlx::query_as(
-            r#"UPDATE media_entities SET
+    let will_sync_key = provider_ids_obj.is_some()
+        || row.index_number.is_some()
+        || row.parent_index_number.is_some();
+
+    for _attempt in 0..4 {
+        let mut transaction = pool.begin().await?;
+        let canonical = match canonical_entity_for_version(
+            &mut transaction,
+            id,
+            provider_ids_obj,
+            replace_provider_ids,
+            will_sync_key,
+        )
+        .await?
+        {
+            CanonicalResolution::Resolved(canonical) => canonical,
+            CanonicalResolution::TargetChanged => {
+                transaction.rollback().await?;
+                continue;
+            }
+            CanonicalResolution::SourceLocked => {
+                unreachable!("update_metadata never sets abort_if_source_locked")
+            }
+        };
+        let entity_id = canonical.entity_id;
+        let canonical_provider_ids = canonical.provider_ids.as_ref().filter(|v| v.is_object());
+        // When manual Identify redirects a source item onto an already-existing
+        // canonical entity, never overwrite/shrink that target entity's full
+        // provider_ids (and never mutate a locked target entity at all!).
+        let effective_replace_provider_ids =
+            replace_provider_ids && !canonical.redirected_to_existing_entity;
+        let updated_fields: Option<(String, Option<String>, Option<String>, JsonValue)> =
+            if canonical.redirected_to_existing_entity && canonical.target_is_locked {
+                None
+            } else {
+                sqlx::query_as(
+                    r#"UPDATE media_entities SET
                name = COALESCE($2, name),
                original_title = COALESCE($3, original_title),
                sort_name = COALESCE($4, sort_name),
@@ -488,72 +633,170 @@ pub async fn update_metadata(pool: &PgPool, id: Uuid, row: &MediaItemUpdate) -> 
                date_modified = NOW()
            WHERE id = $1
            RETURNING name, original_title, sort_name, extra_data"#,
-        )
-        .bind(entity_id)
-        .bind(&row.name)
-        .bind(&row.original_title)
-        .bind(&row.sort_name)
-        .bind(&row.overview)
-        .bind(&row.tagline)
-        .bind(row.production_year)
-        .bind(community_rating)
-        .bind(&row.official_rating)
-        .bind(row.premiere_date)
-        .bind(&canonical_provider_ids)
-        .bind(image_tags_obj)
-        .bind(backdrop_arr)
-        .bind(people_arr)
-        .bind(genres_arr)
-        .bind(studios_arr)
-        .bind(tags_arr)
-        .bind(row.end_date)
-        .bind(&cleaned_extra_data)
-        .bind(row.index_number)
-        .bind(row.parent_index_number)
-        .bind(external_urls_arr)
-        .bind(remote_trailers_arr)
-        .bind(locked_fields_arr)
-        .bind(is_locked)
-        .bind(&tmdb_collection_id)
-        .bind(&tmdb_collection_name)
-        .bind(row.clear_production_year)
-        .bind(row.clear_community_rating)
-        .bind(replace_provider_ids)
-        .fetch_optional(&mut *transaction)
-        .await?;
+                )
+                .bind(entity_id)
+                .bind(&row.name)
+                .bind(&row.original_title)
+                .bind(&row.sort_name)
+                .bind(&row.overview)
+                .bind(&row.tagline)
+                .bind(row.production_year)
+                .bind(community_rating)
+                .bind(&row.official_rating)
+                .bind(row.premiere_date)
+                .bind(&canonical_provider_ids)
+                .bind(image_tags_obj)
+                .bind(backdrop_arr)
+                .bind(people_arr)
+                .bind(genres_arr)
+                .bind(studios_arr)
+                .bind(tags_arr)
+                .bind(row.end_date)
+                .bind(&cleaned_extra_data)
+                .bind(row.index_number)
+                .bind(row.parent_index_number)
+                .bind(external_urls_arr)
+                .bind(remote_trailers_arr)
+                .bind(locked_fields_arr)
+                .bind(is_locked)
+                .bind(&tmdb_collection_id)
+                .bind(&tmdb_collection_name)
+                .bind(row.clear_production_year)
+                .bind(row.clear_community_rating)
+                .bind(effective_replace_provider_ids)
+                .fetch_optional(&mut *transaction)
+                .await?
+            };
 
-    if let Some((name, original_title, sort_name, extra_data)) = updated_fields {
-        let (search_text, pinyin_sort_name) =
-            crate::repo::search_index::entity_search_and_sort_keys(
-                &name,
-                original_title.as_deref(),
-                sort_name.as_deref(),
-                &extra_data,
-            );
-        sqlx::query(
-            r#"UPDATE media_entities
-               SET search_text = $2, pinyin_sort_name = $3
-               WHERE id = $1
-                 AND (search_text IS DISTINCT FROM $2 OR pinyin_sort_name IS DISTINCT FROM $3)"#,
-        )
-        .bind(entity_id)
-        .bind(&search_text)
-        .bind(&pinyin_sort_name)
-        .execute(&mut *transaction)
-        .await?;
+        if let Some((name, original_title, sort_name, extra_data)) = updated_fields {
+            let (search_text, pinyin_sort_name) =
+                crate::repo::search_index::entity_search_and_sort_keys(
+                    &name,
+                    original_title.as_deref(),
+                    sort_name.as_deref(),
+                    &extra_data,
+                );
+            sqlx::query(
+                r#"UPDATE media_entities
+                   SET search_text = $2, pinyin_sort_name = $3
+                   WHERE id = $1
+                     AND (search_text IS DISTINCT FROM $2 OR pinyin_sort_name IS DISTINCT FROM $3)"#,
+            )
+            .bind(entity_id)
+            .bind(&search_text)
+            .bind(&pinyin_sort_name)
+            .execute(&mut *transaction)
+            .await?;
+        }
+
+        if will_sync_key || canonical.key_sync_extra.has_pending_work() {
+            sync_canonical_keys_in_tx(&mut transaction, &canonical, replace_provider_ids).await?;
+        }
+
+        if let Some(run_time_ticks) = row.run_time_ticks {
+            sqlx::query(
+                "UPDATE media_versions SET run_time_ticks = $2, date_modified = NOW() WHERE id = $1",
+            )
+            .bind(canonical.version_id)
+            .bind(run_time_ticks)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        return Ok(canonical.version_id);
     }
 
-    if let Some(run_time_ticks) = row.run_time_ticks {
-        sqlx::query(
-            "UPDATE media_versions SET run_time_ticks = $2, date_modified = NOW() WHERE id = $1",
-        )
-        .bind(canonical.version_id)
-        .bind(run_time_ticks)
-        .execute(&mut *transaction)
-        .await?;
+    Err(AppError::InternalError(
+        "Canonical entity target changed repeatedly while updating metadata".into(),
+    ))
+}
+
+/// Atomically apply manual remote-search identification in ONE transaction:
+/// verifies `is_locked = FALSE`, resets the source entity (+ unlocked Series
+/// descendants & `remote_episode_catalog` when identifying a Series), binds or
+/// redirects onto the newly chosen `provider_ids`, and synchronizes
+/// `user_data_key` without leaking old source state.
+///
+/// Returns `Ok(None)` if the source entity is locked (no changes committed);
+/// otherwise returns `Ok(Some((canonical_version_id, unlocked_descendant_ids)))`.
+pub async fn apply_manual_identification(
+    pool: &PgPool,
+    id: Uuid,
+    provider_ids: &JsonValue,
+) -> AppResult<Option<(Uuid, Vec<Uuid>)>> {
+    if !provider_ids.is_object() {
+        return Err(AppError::ValidationError(
+            "provider_ids must be a JSON object".into(),
+        ));
     }
-    transaction.commit().await?;
-    Ok(canonical.version_id)
+
+    for _attempt in 0..4 {
+        let mut transaction = pool.begin().await?;
+        let canonical = match canonical_entity_for_version_with_options(
+            &mut transaction,
+            id,
+            Some(provider_ids),
+            CanonicalResolveOptions {
+                replace_provider_ids: true,
+                write_provider_bindings: true,
+                will_sync_key: true,
+                expected_target: None,
+                abort_if_source_locked: true,
+                reset_before_identify: true,
+            },
+        )
+        .await?
+        {
+            CanonicalResolution::Resolved(canonical) => canonical,
+            CanonicalResolution::TargetChanged => {
+                transaction.rollback().await?;
+                continue;
+            }
+            CanonicalResolution::SourceLocked => {
+                transaction.rollback().await?;
+                return Ok(None);
+            }
+        };
+
+        let entity_id = canonical.entity_id;
+        let canonical_provider_ids = canonical.provider_ids.as_ref().filter(|v| v.is_object());
+        let effective_replace_provider_ids = !canonical.redirected_to_existing_entity;
+        if !(canonical.redirected_to_existing_entity && canonical.target_is_locked)
+            && let Some(pids) = canonical_provider_ids
+        {
+            sqlx::query(
+                r#"UPDATE media_entities
+                      SET provider_ids = CASE
+                              WHEN $3 THEN $2::jsonb
+                              ELSE (
+                                  CASE WHEN jsonb_typeof(COALESCE(provider_ids, '{}'::jsonb)) = 'object'
+                                       THEN COALESCE(provider_ids, '{}'::jsonb)
+                                       ELSE '{}'::jsonb
+                                  END
+                              ) || $2::jsonb
+                          END,
+                          date_modified = NOW()
+                    WHERE id = $1"#,
+            )
+            .bind(entity_id)
+            .bind(pids)
+            .bind(effective_replace_provider_ids)
+            .execute(&mut *transaction)
+            .await?;
+        }
+
+        sync_canonical_keys_in_tx(&mut transaction, &canonical, true).await?;
+
+        transaction.commit().await?;
+        return Ok(Some((
+            canonical.version_id,
+            canonical.unlocked_descendant_representative_ids,
+        )));
+    }
+
+    Err(AppError::InternalError(
+        "Canonical entity target changed repeatedly while applying manual identification".into(),
+    ))
 }
 
 /// Clear a version presentation's scraped provider identity before an
@@ -565,16 +808,50 @@ pub async fn update_metadata(pool: &PgPool, id: Uuid, row: &MediaItemUpdate) -> 
 pub async fn reset_provider_identity_for_version(pool: &PgPool, id: Uuid) -> AppResult<bool> {
     let mut transaction = pool.begin().await?;
     // Tier 1: advisory locks before any row locks.
-    let (presentation_id, _, _, _) = lock_version_scope_advisory(&mut transaction, id).await?;
-    // Tier 2a -> 2b -> 2c: lock sibling versions, then presentation, then entity.
-    let _ = lock_presentation_versions(&mut transaction, presentation_id).await?;
+    let (presentation_id, _, item_type, _) =
+        lock_version_scope_advisory(&mut transaction, id).await?;
+    // Tier 2a -> 2b -> 2c: lock sibling versions (`FOR UPDATE`) + any parent FK
+    // versions (`FOR SHARE`, preventing late FK lock inversion on provisional
+    // detach) in ONE ascending UUID pass, then presentation, then entity
+    // (plus Series descendants if resetting a Series).
+    let initial_entity_id: Uuid =
+        sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await?;
+    let pres_versions: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM media_versions WHERE presentation_id = $1")
+            .bind(presentation_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+    let fk_parents: Option<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("SELECT parent_id, series_id, season_id FROM media_entities WHERE id = $1")
+            .bind(initial_entity_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+    let share_only: Vec<Uuid> = fk_parents
+        .into_iter()
+        .flat_map(|(p, s, se)| [p, s, se].into_iter().flatten())
+        .collect();
+    lock_versions_ordered_mixed(&mut transaction, &pres_versions, &share_only).await?;
     lock_presentations_ordered(&mut transaction, &[presentation_id]).await?;
     let mut entity_id: Uuid =
         sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
             .bind(id)
             .fetch_one(&mut *transaction)
             .await?;
-    lock_entities_ordered(&mut transaction, &[entity_id]).await?;
+    let mut entities_to_lock = vec![entity_id];
+    let mut descendant_ids: Vec<Uuid> = Vec::new();
+    if item_type == "Series" {
+        descendant_ids = sqlx::query_scalar(
+            "SELECT id FROM media_entities WHERE series_id = $1 AND type IN ('Season', 'Episode')",
+        )
+        .bind(id)
+        .fetch_all(&mut *transaction)
+        .await?;
+        entities_to_lock.extend(descendant_ids.iter().copied());
+    }
+    lock_entities_ordered(&mut transaction, &entities_to_lock).await?;
     let (extra_data, production_year, locked): (JsonValue, Option<i32>, bool) = sqlx::query_as(
         "SELECT extra_data, production_year, is_locked FROM media_entities WHERE id = $1",
     )
@@ -612,7 +889,7 @@ pub async fn reset_provider_identity_for_version(pool: &PgPool, id: Uuid) -> App
         .bind(production_year)
         .execute(&mut *transaction)
         .await?;
-        move_presentation_to_entity(
+        let _ = move_presentation_to_entity(
             &mut transaction,
             presentation_id,
             entity_id,
@@ -636,6 +913,17 @@ pub async fn reset_provider_identity_for_version(pool: &PgPool, id: Uuid) -> App
     )
     .bind(entity_id)
     .execute(&mut *transaction)
+    .await?;
+    let mut entities_to_sync = vec![entity_id];
+    entities_to_sync.extend(descendant_ids);
+    entities_to_sync.sort_unstable();
+    entities_to_sync.dedup();
+    sync_locked_entities_user_data_keys(
+        &mut transaction,
+        &entities_to_sync,
+        &KeySyncExtra::default(),
+        KeySyncMode::Reidentify,
+    )
     .await?;
     transaction.commit().await?;
     Ok(true)
@@ -1495,7 +1783,24 @@ pub async fn update_scanned_display_name(pool: &PgPool, id: Uuid, name: &str) ->
 
 /// Surgically update an Episode entity's TV hierarchy pointers and managed
 /// hierarchy `extra_data` keys (`SeriesName`, `SeasonName`) while strictly
-/// obeying the global bottom-up lock hierarchy (`media_versions` -> `media_entities`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpisodeStructureUpdate {
+    /// Hierarchy and managed display labels were already up to date.
+    Unchanged,
+    /// Only managed display labels (`SeriesName` / `SeasonName`) changed.
+    LabelsOnly,
+    /// Logical Episode coordinates (`series_id` / `season` / `episode`) changed:
+    /// shared entities were detached into a fresh provisional entity and single
+    /// entities had stale provider bindings cleared, so the scanner MUST queue
+    /// this version for fresh metadata scraping.
+    IdentityReset,
+}
+
+/// Surgically update an Episode entity's TV hierarchy pointers and managed
+/// hierarchy `extra_data` keys (`SeriesName`, `SeasonName`) while strictly
+/// obeying the global bottom-up lock hierarchy (including parent/series/season
+/// FK `media_versions` locks before presentations and entities).
+#[allow(clippy::too_many_arguments)]
 pub async fn update_tv_episode_structure(
     pool: &PgPool,
     id: Uuid,
@@ -1505,7 +1810,7 @@ pub async fn update_tv_episode_structure(
     index_number: Option<i32>,
     parent_index_number: Option<i32>,
     managed_extra_patch: &JsonValue,
-) -> AppResult<()> {
+) -> AppResult<EpisodeStructureUpdate> {
     const MANAGED_HIERARCHY_KEYS: [&str; 2] = ["SeriesName", "SeasonName"];
     let managed_keys: Vec<&str> = MANAGED_HIERARCHY_KEYS.to_vec();
     let patch_obj = if let Some(obj) = managed_extra_patch.as_object() {
@@ -1520,25 +1825,152 @@ pub async fn update_tv_episode_structure(
         serde_json::json!({})
     };
 
-    let mut tx = pool.begin().await?;
-    let Some(entity_id) =
-        sqlx::query_scalar::<_, Uuid>("SELECT entity_id FROM media_versions WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-    else {
-        tx.commit().await?;
-        return Ok(());
-    };
-    // Lock sibling media_versions BEFORE media_entities (Tier 2a -> 2c) so
-    // any type reclassification trigger updating `media_versions.entity_type`
-    // cannot AB-BA deadlock with concurrent probing or deletion.
-    sqlx::query("SELECT id FROM media_versions WHERE entity_id = $1 ORDER BY id FOR UPDATE")
-        .bind(entity_id)
-        .execute(&mut *tx)
+    for _attempt in 0..4 {
+        let mut tx = pool.begin().await?;
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM media_versions WHERE id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
         .await?;
-    let updated: Option<(Uuid, String, Option<String>, Option<String>, JsonValue)> = sqlx::query_as(
-        r#"UPDATE media_entities entity SET
+        if !exists {
+            tx.commit().await?;
+            return Ok(EpisodeStructureUpdate::Unchanged);
+        }
+        // Obey global lock hierarchy:
+        // Tier 1 advisory -> Tier 2a mixed versions (Episode siblings FOR UPDATE +
+        // old & new parent/series/season FK versions FOR SHARE in ONE ascending UUID
+        // pass so `create_provisional_entity` / `UPDATE media_entities` FK checks
+        // never invert lock order!) -> Tier 2b presentations -> Tier 2c entity.
+        let (presentation_id, _, _, _) = lock_version_scope_advisory(&mut tx, id).await?;
+        let mut entity_id: Uuid =
+            sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let candidate_siblings: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM media_versions WHERE entity_id = $1 OR presentation_id = $2",
+        )
+        .bind(entity_id)
+        .bind(presentation_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let existing_fk_parents: Option<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> =
+            sqlx::query_as(
+                "SELECT parent_id, series_id, season_id FROM media_entities WHERE id = $1",
+            )
+            .bind(entity_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let mut share_only_parents = vec![parent_id, series_id, season_id];
+        if let Some((old_parent, old_series, old_season)) = existing_fk_parents {
+            share_only_parents.extend([old_parent, old_series, old_season].into_iter().flatten());
+        }
+        let locked_versions =
+            lock_versions_ordered_mixed(&mut tx, &candidate_siblings, &share_only_parents).await?;
+        let sibling_set: std::collections::HashSet<Uuid> = candidate_siblings.into_iter().collect();
+        let sibling_versions: Vec<(Uuid, Uuid)> = locked_versions
+            .into_iter()
+            .filter(|(vid, _)| sibling_set.contains(vid))
+            .collect();
+        let mut presentation_ids: Vec<Uuid> = sibling_versions.iter().map(|(_, p)| *p).collect();
+        presentation_ids.push(presentation_id);
+        lock_presentations_ordered(&mut tx, &presentation_ids).await?;
+        entity_id = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        lock_entities_ordered(&mut tx, &[entity_id]).await?;
+
+        // Post-lock verification: if a concurrent attach/split added or removed
+        // a sibling version sharing `entity_id` while we acquired Tier 2 locks,
+        // roll back cleanly and retry against the fresh membership set.
+        let live_siblings: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM media_versions WHERE entity_id = $1 OR presentation_id = $2",
+        )
+        .bind(entity_id)
+        .bind(presentation_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let live_sibling_set: std::collections::HashSet<Uuid> = live_siblings.into_iter().collect();
+        if live_sibling_set != sibling_set {
+            tx.rollback().await?;
+            continue;
+        }
+
+        let current_coords: (
+            String,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<i32>,
+            Option<i32>,
+        ) = sqlx::query_as(
+            "SELECT type, parent_id, series_id, season_id, index_number, parent_index_number FROM media_entities WHERE id = $1",
+        )
+        .bind(entity_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let coords_changed = current_coords.0 != "Episode"
+            || current_coords.1 != Some(parent_id)
+            || current_coords.2 != Some(series_id)
+            || current_coords.3 != Some(season_id)
+            || current_coords.4 != index_number
+            || current_coords.5 != parent_index_number;
+
+        // When this physical file's Episode coordinates or parent Series changed:
+        // - If shared with other versions, detach ONLY this version into a fresh
+        //   provisional entity (already clean with `provider_ids = {}`).
+        // - If singleton, clear stale provider bindings from the previous Episode
+        //   in place so E02 never retains E01's normalized TMDB/TVDB identity.
+        if coords_changed {
+            if sibling_versions.len() > 1 {
+                let same_presentation_count = sibling_versions
+                    .iter()
+                    .filter(|(_, p)| *p == presentation_id)
+                    .count();
+                if same_presentation_count > 1 {
+                    let (_, new_entity_id) = split_version_into_singleton_presentation(
+                        &mut tx,
+                        id,
+                        presentation_id,
+                        entity_id,
+                    )
+                    .await?;
+                    entity_id = new_entity_id;
+                } else {
+                    let new_entity_id = create_provisional_entity(&mut tx, entity_id).await?;
+                    let _ = move_presentation_to_entity(
+                        &mut tx,
+                        presentation_id,
+                        entity_id,
+                        new_entity_id,
+                    )
+                    .await?;
+                    entity_id = new_entity_id;
+                }
+            } else {
+                sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = $1")
+                    .bind(entity_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    r#"UPDATE media_entities
+                          SET provider_ids = '{}'::jsonb,
+                              tmdb_collection_id = NULL,
+                              tmdb_collection_name = NULL,
+                              date_modified = NOW()
+                        WHERE id = $1"#,
+                )
+                .bind(entity_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        let updated: Option<(Uuid, String, Option<String>, Option<String>, JsonValue)> =
+            sqlx::query_as(
+                r#"UPDATE media_entities entity SET
                type='Episode',
                parent_id=$2,
                series_id=$3,
@@ -1570,39 +2002,65 @@ pub async fn update_tv_episode_structure(
                  ) || $7::jsonb)
              )
            RETURNING entity.id, entity.name, entity.original_title, entity.sort_name, entity.extra_data"#,
-    )
-    .bind(entity_id)
-    .bind(parent_id)
-    .bind(series_id)
-    .bind(season_id)
-    .bind(index_number)
-    .bind(parent_index_number)
-    .bind(&patch_obj)
-    .bind(&managed_keys)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if let Some((entity_id, name, original_title, sort_name, stored_extra_data)) = updated {
-        let (search_text, pinyin_sort_name) =
-            crate::repo::search_index::entity_search_and_sort_keys(
-                &name,
-                original_title.as_deref(),
-                sort_name.as_deref(),
-                &stored_extra_data,
-            );
-        sqlx::query(
-            r#"UPDATE media_entities
-               SET search_text = $2, pinyin_sort_name = $3
-               WHERE id = $1
-                 AND (search_text IS DISTINCT FROM $2 OR pinyin_sort_name IS DISTINCT FROM $3)"#,
-        )
-        .bind(entity_id)
-        .bind(&search_text)
-        .bind(&pinyin_sort_name)
-        .execute(&mut *tx)
-        .await?;
+            )
+            .bind(entity_id)
+            .bind(parent_id)
+            .bind(series_id)
+            .bind(season_id)
+            .bind(index_number)
+            .bind(parent_index_number)
+            .bind(&patch_obj)
+            .bind(&managed_keys)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let labels_or_row_updated = updated.is_some();
+        if let Some((entity_id, name, original_title, sort_name, stored_extra_data)) = updated {
+            let (search_text, pinyin_sort_name) =
+                crate::repo::search_index::entity_search_and_sort_keys(
+                    &name,
+                    original_title.as_deref(),
+                    sort_name.as_deref(),
+                    &stored_extra_data,
+                );
+            sqlx::query(
+                r#"UPDATE media_entities
+                   SET search_text = $2, pinyin_sort_name = $3
+                   WHERE id = $1
+                     AND (search_text IS DISTINCT FROM $2 OR pinyin_sort_name IS DISTINCT FROM $3)"#,
+            )
+            .bind(entity_id)
+            .bind(&search_text)
+            .bind(&pinyin_sort_name)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if coords_changed || labels_or_row_updated {
+            let sync_mode = if coords_changed {
+                KeySyncMode::Reidentify
+            } else {
+                KeySyncMode::Enrich
+            };
+            sync_locked_entities_user_data_keys(
+                &mut tx,
+                &[entity_id],
+                &KeySyncExtra::default(),
+                sync_mode,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        if coords_changed {
+            return Ok(EpisodeStructureUpdate::IdentityReset);
+        } else if labels_or_row_updated {
+            return Ok(EpisodeStructureUpdate::LabelsOnly);
+        } else {
+            return Ok(EpisodeStructureUpdate::Unchanged);
+        }
     }
-    tx.commit().await?;
-    Ok(())
+
+    Err(AppError::InternalError(
+        "Episode version membership changed repeatedly while updating hierarchy structure".into(),
+    ))
 }
 
 #[derive(Debug, Default)]
@@ -1959,10 +2417,21 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[Uuid]
     }
     let presentation_ids: Vec<Uuid> = targets.iter().map(|(_, p, _)| *p).collect();
     lock_presentations_ordered(&mut tx, &presentation_ids).await?;
+    let version_ids: Vec<Uuid> = targets.iter().map(|(v, _, _)| *v).collect();
     let mut entity_ids: Vec<Uuid> = targets.iter().map(|(_, _, e)| *e).collect();
     entity_ids.sort_unstable();
     entity_ids.dedup();
-    lock_entities_ordered(&mut tx, &entity_ids).await?;
+    let descendant_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM media_entities WHERE series_id = ANY($1) AND type IN ('Season', 'Episode')",
+    )
+    .bind(&version_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut all_locked_entities = entity_ids.clone();
+    all_locked_entities.extend(descendant_ids);
+    all_locked_entities.sort_unstable();
+    all_locked_entities.dedup();
+    lock_entities_ordered(&mut tx, &all_locked_entities).await?;
 
     sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = ANY($1)")
         .bind(&entity_ids)
@@ -1990,6 +2459,13 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[Uuid]
     )
     .bind(&entity_ids)
     .execute(&mut *tx)
+    .await?;
+    sync_locked_entities_user_data_keys(
+        &mut tx,
+        &all_locked_entities,
+        &KeySyncExtra::default(),
+        KeySyncMode::Reidentify,
+    )
     .await?;
     tx.commit().await?;
     Ok(())

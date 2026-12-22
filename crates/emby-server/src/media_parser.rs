@@ -18,7 +18,9 @@ pub(crate) fn parse_media_name(stem: &str) -> (String, Option<i32>) {
         .expect("parenthesized media year regex must compile")
     });
 
-    if let Some(captures) = PARENTHESIZED_YEAR.captures(stem)
+    let cleaned = emby_scanner::provider_ids::strip_provider_id_tags(stem);
+    let trimmed = cleaned.trim();
+    if let Some(captures) = PARENTHESIZED_YEAR.captures(trimmed)
         && let Some(name) = captures.name("name")
         && let Some(year) = captures
             .name("year")
@@ -28,7 +30,7 @@ pub(crate) fn parse_media_name(stem: &str) -> (String, Option<i32>) {
     {
         return (name.as_str().trim().to_string(), Some(year));
     }
-    (stem.to_string(), None)
+    (trimmed.to_string(), None)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,43 +88,10 @@ pub(crate) fn movie_folder_context(
     })
 }
 
-/// Normalize a release filename only enough to decide whether it belongs to
-/// its year-named directory. This is deliberately local evidence: metadata
-/// provider IDs may share a work across directories but cannot establish a
-/// client-visible version group by themselves.
+/// Shared single-source-of-truth release signature used by both
+/// `movie_folder_context` and `emby_scanner::provider_ids::extract_provider_ids_from_path`.
 pub(crate) fn movie_release_signature(raw: &str) -> (String, Option<i32>) {
-    const TECHNICAL_TOKENS: &[&str] = &[
-        "4k", "8k", "480p", "576p", "720p", "1080p", "1440p", "2160p", "4320p", "web", "webrip",
-        "webdl", "web-dl", "bluray", "blu-ray", "bdrip", "remux", "uhd", "hdr", "hdr10", "dv",
-        "dovi", "h264", "h265", "x264", "x265", "hevc", "avc", "aac", "dts", "truehd", "atmos",
-        "ddp", "flac", "ma", "bit", "proper", "repack",
-    ];
-
-    let normalized =
-        replace_separator_dots(raw).replace(['_', '-', '[', ']', '(', ')', '{', '}'], " ");
-    let mut title = Vec::new();
-    let mut year = None;
-    for raw_token in normalized.split_whitespace() {
-        let token = raw_token.trim_matches(|ch: char| ch.is_ascii_punctuation());
-        if token.is_empty() {
-            continue;
-        }
-        let lower = token.to_ascii_lowercase();
-        if lower == "tmdb" || lower == "imdb" || lower == "tvdb" {
-            break;
-        }
-        if let Ok(candidate) = token.parse::<i32>()
-            && (1900..=2099).contains(&candidate)
-        {
-            year = Some(candidate);
-            continue;
-        }
-        if !title.is_empty() && TECHNICAL_TOKENS.contains(&lower.as_str()) {
-            break;
-        }
-        title.push(lower);
-    }
-    (title.join(" "), year)
+    emby_scanner::provider_ids::movie_release_signature(raw)
 }
 
 pub(crate) fn strm_display_file_stem(raw_stem: &str, is_strm: bool) -> String {
@@ -153,8 +122,18 @@ pub(crate) struct ParsedEpisodeName {
     pub(crate) season_dir: Option<PathBuf>,
 }
 
-pub(crate) fn series_scan_key(parsed: &ParsedEpisodeName) -> (String, Option<i32>) {
-    (parsed.series_name.to_lowercase(), parsed.year)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum SeriesScanKey {
+    Directory(PathBuf),
+    NameYear(String, Option<i32>),
+}
+
+pub(crate) fn series_scan_key(parsed: &ParsedEpisodeName) -> SeriesScanKey {
+    if let Some(dir) = parsed.series_dir.as_ref() {
+        SeriesScanKey::Directory(dir.clone())
+    } else {
+        SeriesScanKey::NameYear(parsed.series_name.to_lowercase(), parsed.year)
+    }
 }
 
 impl ParsedEpisodeName {
@@ -323,16 +302,11 @@ pub(crate) fn series_context_from_directory(
     season_number: Option<i32>,
     season_dir: Option<PathBuf>,
 ) -> Option<EpisodePathContext> {
-    static PROVIDER_SUFFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?ix)\s*\{\s*(?:tmdb|tmdbid|tvdb|tvdbid|imdb)[\s:_-]*\d+\s*\}\s*$")
-            .expect("provider suffix regex must compile")
-    });
-
     let raw_name = directory.file_name()?.to_string_lossy();
     if raw_name.eq_ignore_ascii_case("stream") || raw_name.eq_ignore_ascii_case("bdmv") {
         return None;
     }
-    let without_provider = PROVIDER_SUFFIX.replace(&raw_name, "");
+    let without_provider = emby_scanner::provider_ids::strip_provider_id_tags(&raw_name);
     let (series_name, year) = parse_media_name(without_provider.trim());
     (!series_name.trim().is_empty()).then_some(EpisodePathContext {
         series_name,
@@ -449,38 +423,7 @@ pub(crate) fn parse_episode_name(stem: &str) -> Option<ParsedEpisodeName> {
 /// numbers embedded in titles (for example `0.5的男人`, `2.0`, or `99.9`),
 /// without mistaking release boundaries such as `2023.1080p` or `1917.2019`.
 pub(crate) fn replace_separator_dots(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = String::with_capacity(value.len());
-    for (idx, ch) in value.char_indices() {
-        if ch == '.' && !is_embedded_decimal_dot(bytes, idx) {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn is_embedded_decimal_dot(bytes: &[u8], dot_idx: usize) -> bool {
-    let mut left = dot_idx;
-    while left > 0 && bytes[left - 1].is_ascii_digit() {
-        left -= 1;
-    }
-    let digits_before = dot_idx - left;
-    if !(1..=2).contains(&digits_before) {
-        return false;
-    }
-
-    let mut right = dot_idx + 1;
-    while right < bytes.len() && bytes[right].is_ascii_digit() {
-        right += 1;
-    }
-    let digits_after = right - (dot_idx + 1);
-    if !(1..=2).contains(&digits_after) {
-        return false;
-    }
-
-    !bytes.get(right).is_some_and(u8::is_ascii_alphabetic)
+    emby_scanner::provider_ids::replace_separator_dots(value)
 }
 
 pub(crate) fn normalize_media_title(raw: &str) -> String {

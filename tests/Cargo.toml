@@ -16,10 +16,13 @@ emby-clouddrive = { path = "../crates/emby-clouddrive" }
 emby-core = { path = "../crates/emby-core" }
 emby-db = { path = "../crates/emby-db" }
 emby-media = { path = "../crates/emby-media" }
+emby-metadata = { path = "../crates/emby-metadata" }
+async-trait = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
+tempfile = { workspace = true }
 uuid = { workspace = true }

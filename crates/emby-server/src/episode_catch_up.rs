@@ -281,7 +281,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
                     Ok(ScrapeOutcome::NoMatch) => {
                         no_match.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok(ScrapeOutcome::SkippedLocked) => {
+                    Ok(ScrapeOutcome::ReusedExisting | ScrapeOutcome::SkippedLocked) => {
                         skipped_locked.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(error) => {

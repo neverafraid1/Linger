@@ -44,6 +44,18 @@ pub async fn replace_series_catalog(
     entries: &[RemoteEpisodeCatalogEntry],
 ) -> AppResult<()> {
     let mut transaction = pool.begin().await?;
+    // Tier 2a: lock parent Series `media_versions` row FOR SHARE BEFORE
+    // deleting/inserting `remote_episode_catalog` so PostgreSQL's implicit FK
+    // `KEY SHARE` check never inverts lock order against Series hierarchy merge.
+    let series_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM media_versions WHERE id = $1 FOR SHARE")
+            .bind(series_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+    if series_exists.is_none() {
+        transaction.commit().await?;
+        return Ok(());
+    }
     sqlx::query("DELETE FROM remote_episode_catalog WHERE series_id = $1")
         .bind(series_id)
         .execute(&mut *transaction)

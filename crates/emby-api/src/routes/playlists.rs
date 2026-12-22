@@ -249,7 +249,7 @@ async fn get_playlist_items(
     .await?;
     if q.enable_user_data != Some(false) {
         if let Some(user_id) = requested_user_id {
-            attach_user_data_to_items(&state, &mut dtos, user_id, false).await?;
+            attach_user_data_to_items(&state, &mut dtos, user_id).await?;
         }
     }
     let dtos: Vec<Value> = entry_dtos
@@ -451,6 +451,48 @@ async fn remove_playlist_items_post(
     .await
 }
 
+/// Reorder visible playlist entries while keeping every hidden / offline entry
+/// pinned at its exact persisted slot index.
+fn reorder_visible_playlist_entries(
+    all_entry_ids: &[i64],
+    visible_entry_ids: &[i64],
+    moving_entry_id: i64,
+    new_visible_index: i32,
+) -> Option<Vec<i64>> {
+    let vis_from = visible_entry_ids
+        .iter()
+        .position(|id| *id == moving_entry_id)?;
+    let vis_to = (new_visible_index.max(0) as usize).min(visible_entry_ids.len().saturating_sub(1));
+    if vis_from == vis_to {
+        return None;
+    }
+
+    let visible_set: std::collections::HashSet<i64> = visible_entry_ids.iter().copied().collect();
+    let mut visible_slots = Vec::with_capacity(visible_entry_ids.len());
+    let mut visible_ordered = Vec::with_capacity(visible_entry_ids.len());
+    for (slot_idx, &entry_id) in all_entry_ids.iter().enumerate() {
+        if visible_set.contains(&entry_id) {
+            visible_slots.push(slot_idx);
+            visible_ordered.push(entry_id);
+        }
+    }
+    let current_pos = visible_ordered
+        .iter()
+        .position(|id| *id == moving_entry_id)?;
+    let target_pos = vis_to.min(visible_ordered.len().saturating_sub(1));
+    if current_pos == target_pos {
+        return None;
+    }
+    let moved = visible_ordered.remove(current_pos);
+    visible_ordered.insert(target_pos, moved);
+
+    let mut reordered = all_entry_ids.to_vec();
+    for (slot_idx, entry_id) in visible_slots.into_iter().zip(visible_ordered.into_iter()) {
+        reordered[slot_idx] = entry_id;
+    }
+    Some(reordered)
+}
+
 async fn move_playlist_item(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -462,20 +504,30 @@ async fn move_playlist_item(
         .map_err(|_| AppError::ValidationError("Invalid playlist item ID".into()))?;
     require_playlist_access(&state, &auth, playlist_id).await?;
 
-    // Get current items in order
-    let items = emby_db::repo::playlists::get_items(&state.db, playlist_id).await?;
-    let current_pos = items.iter().position(|item| item.entry_id == entry_id);
+    // Map the client's visible index onto the full persisted playlist order,
+    // refilling only visible slots so temporarily offline or restricted entries
+    // stay anchored at their original slots.
+    let all_items = emby_db::repo::playlists::get_items(&state.db, playlist_id).await?;
+    let access = crate::routes::access::UserAccessContext::load(&state, auth.user_id).await?;
+    let visible_entries = emby_db::repo::playlists::get_visible_items_page(
+        &state.db,
+        playlist_id,
+        &access.visible_library_ids,
+        access.parental_rating_limit,
+        access.policy_tags(),
+        access.policy_inclusive(),
+        0,
+        i64::try_from(all_items.len()).unwrap_or(i64::MAX),
+    )
+    .await?;
+    let all_ids: Vec<i64> = all_items.iter().map(|item| item.entry_id).collect();
+    let visible_ids: Vec<i64> = visible_entries.into_iter().map(|e| e.entry_id).collect();
 
-    if let Some(from) = current_pos {
-        let to = (new_index.max(0) as usize).min(items.len().saturating_sub(1));
-        if from != to {
-            // Rebuild order: remove from current pos, insert at new pos
-            let mut ordered: Vec<i64> = items.iter().map(|item| item.entry_id).collect();
-            let moved = ordered.remove(from);
-            ordered.insert(to, moved);
-            emby_db::repo::playlists::reorder_entries(&state.db, playlist_id, &ordered).await?;
-            state.invalidate_media_read_cache().await;
-        }
+    if let Some(reordered) =
+        reorder_visible_playlist_entries(&all_ids, &visible_ids, entry_id, new_index)
+    {
+        emby_db::repo::playlists::reorder_entries(&state.db, playlist_id, &reordered).await?;
+        state.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -575,15 +627,18 @@ async fn get_add_to_playlist_info(
     }
 
     let entries = emby_db::repo::playlists::get_items(&state.db, playlist_id).await?;
-    let existing_item_ids: std::collections::HashSet<Uuid> =
-        entries.into_iter().map(|entry| entry.item_id).collect();
+    let existing_keys: std::collections::HashSet<String> =
+        entries.into_iter().map(|entry| entry.data_key).collect();
     let requested_item_ids = parse_playlist_item_ids(&state, query.ids.as_deref()).await?;
     let expanded_item_ids =
         expand_playlist_item_ids(&state, auth.user_id, &requested_item_ids).await?;
-    Ok(Json(add_to_playlist_info(
-        &expanded_item_ids,
-        &existing_item_ids,
-    )))
+    let key_map =
+        emby_db::repo::items::user_data_keys_for_versions(&state.db, &expanded_item_ids).await?;
+    let expanded_keys: Vec<String> = expanded_item_ids
+        .iter()
+        .filter_map(|id| key_map.get(id).cloned())
+        .collect();
+    Ok(Json(add_to_playlist_info(&expanded_keys, &existing_keys)))
 }
 
 #[derive(Deserialize, Default)]
@@ -593,24 +648,23 @@ struct AddToPlaylistInfoQuery {
 }
 
 fn add_to_playlist_info(
-    requested_item_ids: &[Uuid],
-    existing_item_ids: &std::collections::HashSet<Uuid>,
+    requested_keys: &[String],
+    existing_keys: &std::collections::HashSet<String>,
 ) -> Value {
-    let contains_duplicates = requested_item_ids
+    let contains_duplicates = requested_keys
         .iter()
-        .any(|item_id| existing_item_ids.contains(item_id));
+        .any(|data_key| existing_keys.contains(data_key));
     json!({
         "ContainsDuplicates": contains_duplicates,
-        "ItemCount": requested_item_ids.len(),
+        "ItemCount": requested_keys.len(),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{add_to_playlist_info, parse_entry_id_list};
+    use super::{add_to_playlist_info, parse_entry_id_list, reorder_visible_playlist_entries};
     use serde_json::json;
     use std::collections::HashSet;
-    use uuid::Uuid;
 
     #[test]
     fn playlist_entry_ids_are_numeric_and_keep_occurrences_distinct() {
@@ -619,17 +673,81 @@ mod tests {
     }
 
     #[test]
+    fn visible_playlist_reorder_pins_all_hidden_slots_across_all_small_permutations() {
+        // Explicit middle-offline example: [A(1), X_offline(2), B(3)] -> move A to visible index 1
+        let moved = reorder_visible_playlist_entries(&[1, 2, 3], &[1, 3], 1, 1).unwrap();
+        assert_eq!(moved, vec![3, 2, 1]);
+
+        // Exhaustively verify all 702 non-trivial visible moves for lengths 2..=6:
+        // every visible order matches remove/insert AND every hidden slot stays pinned!
+        let mut checked = 0usize;
+        for len in 2usize..=6 {
+            let all: Vec<i64> = (1..=len as i64).collect();
+            for mask in 1usize..(1usize << len) {
+                let visible: Vec<i64> = (0..len)
+                    .filter(|bit| (mask & (1 << bit)) != 0)
+                    .map(|bit| all[bit])
+                    .collect();
+                if visible.len() < 2 {
+                    continue;
+                }
+                for from in 0..visible.len() {
+                    for to in 0..visible.len() {
+                        if from == to {
+                            assert!(
+                                reorder_visible_playlist_entries(
+                                    &all,
+                                    &visible,
+                                    visible[from],
+                                    to as i32
+                                )
+                                .is_none()
+                            );
+                            continue;
+                        }
+                        let reordered = reorder_visible_playlist_entries(
+                            &all,
+                            &visible,
+                            visible[from],
+                            to as i32,
+                        )
+                        .expect("distinct visible indices must produce reordered list");
+                        // Every hidden entry remains at its exact original slot index.
+                        for (idx, &entry) in all.iter().enumerate() {
+                            if (mask & (1 << idx)) == 0 {
+                                assert_eq!(reordered[idx], entry);
+                            }
+                        }
+                        // Visible subsequence matches expected move.
+                        let mut expected_vis = visible.clone();
+                        let item = expected_vis.remove(from);
+                        expected_vis.insert(to, item);
+                        let actual_vis: Vec<i64> = reordered
+                            .iter()
+                            .copied()
+                            .filter(|id| visible.contains(id))
+                            .collect();
+                        assert_eq!(actual_vis, expected_vis);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 702);
+    }
+
+    #[test]
     fn add_to_playlist_info_matches_emby_duplicate_and_count_rules() {
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
-        let existing = HashSet::from([first]);
+        let first = "movie:tmdb:27205".to_string();
+        let second = "movie:tmdb:157336".to_string();
+        let existing = HashSet::from([first.clone()]);
 
         assert_eq!(
-            add_to_playlist_info(&[first], &existing),
+            add_to_playlist_info(&[first.clone()], &existing),
             json!({ "ContainsDuplicates": true, "ItemCount": 1 })
         );
         assert_eq!(
-            add_to_playlist_info(&[second], &existing),
+            add_to_playlist_info(&[second.clone()], &existing),
             json!({ "ContainsDuplicates": false, "ItemCount": 1 })
         );
         assert_eq!(

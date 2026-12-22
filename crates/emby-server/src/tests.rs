@@ -441,6 +441,23 @@ fn scan_cache_distinguishes_same_title_series_by_year() {
 }
 
 #[test]
+fn scan_cache_distinguishes_same_name_folders_with_distinct_provider_tags() {
+    let library_paths = [PathBuf::from("/media/tv")];
+    let uk = parse_episode_name_for_path(
+        "S01E01",
+        Path::new("/media/tv/The Office [tmdbid-100]/Season 1/S01E01.mkv"),
+        &library_paths,
+    );
+    let us = parse_episode_name_for_path(
+        "S01E01",
+        Path::new("/media/tv/The Office [tmdbid-200]/Season 1/S01E01.mkv"),
+        &library_paths,
+    );
+
+    assert_ne!(series_scan_key(&uk), series_scan_key(&us));
+}
+
+#[test]
 fn flat_and_release_bundle_layouts_use_the_show_directory() {
     let library_paths = [PathBuf::from("/media/tv")];
     let flat = parse_episode_name_for_path(
@@ -1542,6 +1559,200 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
     assert_eq!(
         remaining_after_small, 98,
         "small legitimate directory deletion (2% <= 20%) should proceed cleanly"
+    );
+
+    emby_db::repo::libraries::delete(&pool, library_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_updates_renamed_season_paths()
+ {
+    let db_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let pool = emby_db::pool::create_pool(&db_url, 4).await.unwrap();
+    emby_db::pool::run_migrations(&pool).await.unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let tv_root = temp.path().join("TV");
+    let show_a_dir = tv_root.join("The Office [tmdbid-100]");
+    let show_a_s1 = show_a_dir.join("Season 1");
+    let show_b_dir = tv_root.join("The Office [tmdbid-200]");
+    let show_b_s1 = show_b_dir.join("Season 1");
+    std::fs::create_dir_all(&show_a_s1).unwrap();
+    std::fs::create_dir_all(&show_b_s1).unwrap();
+    std::fs::write(show_a_s1.join("S01E01.mkv"), b"show-a").unwrap();
+    std::fs::write(show_b_s1.join("S01E01.mkv"), b"show-b").unwrap();
+
+    let library_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("tv-distinct-{}", uuid::Uuid::new_v4().simple()),
+        "tvshows",
+        &serde_json::json!([tv_root.to_string_lossy()]),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+
+    let config =
+        emby_core::config::AppConfig::from_env().unwrap_or_else(|_| emby_core::config::AppConfig {
+            database_url: db_url.clone(),
+            data_dir: temp.path().to_path_buf(),
+            cache_dir: temp.path().join("cache"),
+            config_dir: temp.path().join("config"),
+            transcode_dir: temp.path().join("transcode"),
+            ..emby_core::config::AppConfig::from_env().unwrap()
+        });
+    let (fs_tx, _fs_rx) = mpsc::channel(16);
+    let (state, _act_rx, _prog_rx) = AppState::new(pool.clone(), config, fs_tx, None);
+
+    // 1. Real scan with two same-name, no-year Series carrying distinct [tmdbid-...] tags
+    run_library_scan(&state, Some(library_id), None, true, true, None)
+        .await
+        .unwrap();
+
+    let series_rows = emby_db::repo::items::query_items(
+        &pool,
+        &emby_db::repo::items::ItemQuery {
+            library_ids: Some(vec![library_id]),
+            item_types: Some(vec!["Series".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .items;
+    assert_eq!(
+        series_rows.len(),
+        2,
+        "Same-name Series folders with distinct [tmdbid-100] vs [tmdbid-200] must NOT collide"
+    );
+
+    let episode_rows = emby_db::repo::items::query_items(
+        &pool,
+        &emby_db::repo::items::ItemQuery {
+            library_ids: Some(vec![library_id]),
+            item_types: Some(vec!["Episode".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .items;
+    assert_eq!(episode_rows.len(), 2);
+    assert_ne!(episode_rows[0].series_id, episode_rows[1].series_id);
+    assert_ne!(episode_rows[0].entity_id, episode_rows[1].entity_id);
+    assert_ne!(
+        episode_rows[0].presentation_id,
+        episode_rows[1].presentation_id
+    );
+
+    // 2. Rename Show A directory on disk and re-scan -> BOTH Series and Season paths update (#17)
+    let show_a_id = series_rows
+        .iter()
+        .find(|row| row.path.as_deref() == Some(&show_a_dir.to_string_lossy()))
+        .expect("Show A must exist")
+        .id;
+    emby_db::repo::items::update_metadata(
+        &pool,
+        show_a_id,
+        &emby_db::repo::items::MediaItemUpdate {
+            provider_ids: Some(serde_json::json!({ "Tmdb": "100" })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let show_a_renamed = tv_root.join("The Office (2001) [tmdbid-100]");
+    std::fs::rename(&show_a_dir, &show_a_renamed).unwrap();
+
+    run_library_scan(&state, Some(library_id), None, true, true, None)
+        .await
+        .unwrap();
+
+    let updated_series = emby_db::repo::items::get_by_id(&pool, show_a_id)
+        .await
+        .unwrap()
+        .expect("Show A must be reused across directory rename");
+    assert_eq!(
+        updated_series.path.as_deref(),
+        Some(show_a_renamed.to_string_lossy().as_ref())
+    );
+    let updated_season = emby_db::repo::items::find_synthetic_season_by_number(
+        &pool,
+        library_id,
+        show_a_id,
+        Some(1),
+    )
+    .await
+    .unwrap()
+    .expect("Season 1 must still exist");
+    assert_eq!(
+        updated_season.path.as_deref(),
+        Some(show_a_renamed.join("Season 1").to_string_lossy().as_ref()),
+        "Season folder path must update alongside renamed Series directory"
+    );
+
+    // 3. Disabled NFO reader (`read_local_metadata = false`) must ignore stale tvshow.nfo (#24)
+    let show_c_dir = tv_root.join("Other Show");
+    std::fs::create_dir_all(&show_c_dir).unwrap();
+    let stale_nfo = show_c_dir.join("tvshow.nfo");
+    std::fs::write(&stale_nfo, "<tvshow><tmdbid>100</tmdbid></tvshow>").unwrap();
+    let resolved_without_nfo = ensure_series_item(
+        &pool,
+        library_id,
+        "Other Show",
+        "Other Show",
+        None,
+        Some(&show_c_dir),
+        Some(&stale_nfo),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        resolved_without_nfo.id, show_a_id,
+        "ensure_series_item must ignore tvshow.nfo when read_local_metadata is false"
+    );
+
+    // 4. NFO trusted ID (IMDb) must take priority over conflicting folder [tmdbid-100] (P1-G)
+    let show_b_id = series_rows
+        .iter()
+        .find(|row| row.id != show_a_id)
+        .expect("Show B must exist")
+        .id;
+    emby_db::repo::items::update_metadata(
+        &pool,
+        show_b_id,
+        &emby_db::repo::items::MediaItemUpdate {
+            provider_ids: Some(serde_json::json!({ "Imdb": "tt200200" })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let show_nfo_prio_dir = tv_root.join("Conflict Folder [tmdbid-100]");
+    std::fs::create_dir_all(&show_nfo_prio_dir).unwrap();
+    let nfo_imdb = show_nfo_prio_dir.join("tvshow.nfo");
+    std::fs::write(&nfo_imdb, "<tvshow><imdbid>tt200200</imdbid></tvshow>").unwrap();
+    let resolved_nfo_over_folder = ensure_series_item(
+        &pool,
+        library_id,
+        "Conflict Folder",
+        "Conflict Folder",
+        None,
+        Some(&show_nfo_prio_dir),
+        Some(&nfo_imdb),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resolved_nfo_over_folder.id, show_b_id,
+        "tvshow.nfo IMDb ID must take precedence over conflicting folder [tmdbid-100]"
     );
 
     emby_db::repo::libraries::delete(&pool, library_id)

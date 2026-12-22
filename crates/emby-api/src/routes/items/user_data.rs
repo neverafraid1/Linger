@@ -131,7 +131,6 @@ pub async fn attach_user_data_to_items(
     state: &ApiState,
     items: &mut [BaseItemDto],
     user_id: Uuid,
-    collapse_versions: bool,
 ) -> AppResult<()> {
     let downloads_allowed =
         crate::routes::access::policy_denied_user_name(state, user_id, "EnableContentDownloading")
@@ -144,13 +143,9 @@ pub async fn attach_user_data_to_items(
         .collect();
     public_ids.sort_unstable();
     public_ids.dedup();
-    let user_data = emby_db::repo::playstate::get_for_user_and_public_ids(
-        &state.db,
-        user_id,
-        &public_ids,
-        collapse_versions,
-    )
-    .await?;
+    let user_data =
+        emby_db::repo::playstate::get_for_user_and_public_ids(&state.db, user_id, &public_ids)
+            .await?;
     let has_people = items
         .iter()
         .any(|item| item.item_type.as_deref() == Some("Person"));

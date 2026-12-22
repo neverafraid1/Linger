@@ -256,7 +256,15 @@ SEED_SQL_TEMPLATE = r"""
 \set ON_ERROR_STOP on
 BEGIN;
 
--- Clear existing synthetic benchmark libraries if re-running
+-- Clear existing synthetic benchmark state and libraries if re-running
+-- so orphaned provisional `entity:{uuid}` user_item_data keys do not accumulate.
+DELETE FROM user_item_data
+WHERE data_key IN (
+    SELECT e.user_data_key
+    FROM media_entities e
+    JOIN libraries l ON l.id = e.library_id
+    WHERE l.name IN ('Eval 电影库', 'Eval 剧集库')
+);
 DELETE FROM libraries WHERE name IN ('Eval 电影库', 'Eval 剧集库');
 
 WITH movie_lib AS (
@@ -563,23 +571,23 @@ WITH first_user AS (
     SELECT id FROM users ORDER BY created_at ASC LIMIT 1
 ),
 sample_movies AS (
-    SELECT v.id, ROW_NUMBER() OVER (ORDER BY e.date_created DESC) AS rn
-    FROM media_versions v JOIN media_entities e ON e.id = v.entity_id
-    WHERE e.type = 'Movie' LIMIT 20
+    SELECT e.user_data_key AS data_key, ROW_NUMBER() OVER (ORDER BY e.date_created DESC) AS rn
+    FROM media_entities e
+    WHERE e.type = 'Movie' AND e.primary_version_id IS NOT NULL LIMIT 20
 ),
 sample_eps AS (
-    SELECT DISTINCT ON (e.series_id) v.id, ROW_NUMBER() OVER (ORDER BY e.series_id) AS rn
-    FROM media_versions v JOIN media_entities e ON e.id = v.entity_id
-    WHERE e.type = 'Episode' AND e.parent_index_number = 1 AND e.index_number = 1
+    SELECT DISTINCT ON (e.series_id) e.user_data_key AS data_key, ROW_NUMBER() OVER (ORDER BY e.series_id) AS rn
+    FROM media_entities e
+    WHERE e.type = 'Episode' AND e.parent_index_number = 1 AND e.index_number = 1 AND e.primary_version_id IS NOT NULL
     LIMIT 40
 )
-INSERT INTO user_item_data (user_id, item_id, playback_position_ticks, play_count, is_favorite, played, last_played_date, playback_position_updated_at)
-SELECT u.id, m.id, 18000000000::bigint, 1, (m.rn % 3 = 0), FALSE, NOW() - (m.rn || ' hours')::interval, NOW()
+INSERT INTO user_item_data (user_id, data_key, playback_position_ticks, play_count, is_favorite, played, last_played_date, playback_position_updated_at)
+SELECT u.id, m.data_key, 18000000000::bigint, 1, (m.rn % 3 = 0), FALSE, NOW() - (m.rn || ' hours')::interval, NOW()
 FROM first_user u CROSS JOIN sample_movies m
 UNION ALL
-SELECT u.id, e.id, 0, 1, FALSE, TRUE, NOW() - (e.rn || ' hours')::interval, NOW()
+SELECT u.id, e.data_key, 0, 1, FALSE, TRUE, NOW() - (e.rn || ' hours')::interval, NOW()
 FROM first_user u CROSS JOIN sample_eps e
-ON CONFLICT (user_id, item_id) DO NOTHING;
+ON CONFLICT (user_id, data_key) DO NOTHING;
 
 COMMIT;
 ANALYZE;

@@ -395,9 +395,20 @@ pub(super) async fn apply_search_result(
     {
         provider_ids = series_search_ids_for_child(&row, &provider_ids);
     }
-    // Binding a Series can redirect it to another hierarchy. Never enumerate
-    // children through the merged ID when resetting or scraping this selection.
-    let mut descendants = if row.r#type == "Series" {
+    // Atomically reset source identity (+ unlocked Series descendants & remote
+    // episode catalog) and bind the newly chosen provider IDs in ONE single
+    // transaction so any failure rolls back completely without partial resets.
+    let descendants = if provider_ids.as_object().is_some_and(|ids| !ids.is_empty()) {
+        match emby_db::repo::items::apply_manual_identification(&state.db, item_id, &provider_ids)
+            .await?
+        {
+            Some((canonical_id, unlocked_descendants)) => {
+                item_id = canonical_id;
+                unlocked_descendants
+            }
+            None => return Ok(StatusCode::NO_CONTENT),
+        }
+    } else if row.r#type == "Series" {
         emby_db::repo::items::get_recursive_refresh_version_ids(&state.db, item_id, "Series")
             .await?
             .into_iter()
@@ -406,29 +417,6 @@ pub(super) async fn apply_search_result(
     } else {
         Vec::new()
     };
-    if provider_ids.as_object().is_some_and(|ids| !ids.is_empty()) {
-        if !emby_db::repo::items::reset_provider_identity_for_version(&state.db, item_id).await? {
-            return Ok(StatusCode::NO_CONTENT);
-        }
-        item_id = emby_db::repo::items::update_metadata(
-            &state.db,
-            item_id,
-            &emby_db::repo::items::MediaItemUpdate {
-                provider_ids: Some(provider_ids),
-                ..Default::default()
-            },
-        )
-        .await?;
-        let mut unlocked = Vec::with_capacity(descendants.len());
-        for child_id in descendants {
-            if emby_db::repo::items::reset_provider_identity_for_version(&state.db, child_id)
-                .await?
-            {
-                unlocked.push(child_id);
-            }
-        }
-        descendants = unlocked;
-    }
     // Applying a search result can update provider IDs before the background
     // scrape fills the remaining metadata.
     state.invalidate_media_read_cache().await;

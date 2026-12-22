@@ -176,9 +176,8 @@ pub async fn get_tv_folder_counts(
                           WHERE entity.type = 'Episode'
                             AND NOT EXISTS (
                                 SELECT 1
-                                FROM media_versions v
-                                JOIN user_item_data u ON u.item_id = v.id
-                                WHERE v.entity_id = entity.id
+                                FROM user_item_data u
+                                WHERE u.data_key = entity.user_data_key
                                   AND u.user_id = $2
                                   AND u.played = TRUE
                             )
@@ -206,9 +205,8 @@ pub async fn get_tv_folder_counts(
                       COUNT(entity.id) FILTER (
                           WHERE NOT EXISTS (
                               SELECT 1
-                              FROM media_versions v
-                              JOIN user_item_data u ON u.item_id = v.id
-                              WHERE v.entity_id = entity.id
+                              FROM user_item_data u
+                              WHERE u.data_key = entity.user_data_key
                                 AND u.user_id = $2
                                 AND u.played = TRUE
                           )
@@ -280,12 +278,14 @@ pub async fn get_next_up_for_series(
             SELECT
                 COALESCE(media_items.parent_index_number, 0) * 100000
                 + COALESCE(media_items.index_number, 0) AS watched_order
-            FROM media_versions version
-            JOIN media_entities media_items ON media_items.id = version.entity_id
-            JOIN user_item_data uid ON uid.item_id = version.id AND uid.user_id = $1
+            FROM media_entities media_items
+            JOIN user_item_data uid
+              ON uid.data_key = media_items.user_data_key
+             AND uid.user_id = $1
             WHERE media_items.type = 'Episode'
               AND media_items.series_id = $2
-              AND version.library_id = ANY($3)
+              AND media_items.primary_version_id IS NOT NULL
+              AND media_items.library_id = ANY($3)
               AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
                    CASE WHEN $6 THEN linlang_normalized_text_array(media_items.tags) ?| $5
                         ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $5) END)
@@ -295,7 +295,7 @@ pub async fn get_next_up_for_series(
             ORDER BY uid.last_played_date DESC,
                      COALESCE(media_items.parent_index_number, 0) * 100000
                          + COALESCE(media_items.index_number, 0) ASC,
-                     version.id ASC
+                     media_items.primary_version_id ASC
             LIMIT 1
         )
         SELECT {SELECT_COLS}
@@ -344,12 +344,14 @@ pub async fn get_next_up_for_series(
                 SELECT
                     COALESCE(media_items.parent_index_number, 0) * 100000
                     + COALESCE(media_items.index_number, 0) AS watched_order
-                FROM media_versions version
-                JOIN media_entities media_items ON media_items.id = version.entity_id
-                JOIN user_item_data uid ON uid.item_id = version.id AND uid.user_id = $1
+                FROM media_entities media_items
+                JOIN user_item_data uid
+                  ON uid.data_key = media_items.user_data_key
+                 AND uid.user_id = $1
                 WHERE media_items.type = 'Episode'
                   AND media_items.series_id = $2
-                  AND version.library_id = ANY($3)
+                  AND media_items.primary_version_id IS NOT NULL
+                  AND media_items.library_id = ANY($3)
                   AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
                        CASE WHEN $6 THEN linlang_normalized_text_array(media_items.tags) ?| $5
                             ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $5) END)
@@ -359,7 +361,7 @@ pub async fn get_next_up_for_series(
                 ORDER BY uid.last_played_date DESC,
                          COALESCE(media_items.parent_index_number, 0) * 100000
                              + COALESCE(media_items.index_number, 0) ASC,
-                         version.id ASC
+                         media_items.primary_version_id ASC
                 LIMIT 1
             )
             SELECT COUNT(*)
@@ -412,36 +414,43 @@ pub async fn get_next_up_global(
     let candidates_cte = format!(
         r#"
         WITH latest_watched AS (
-            SELECT DISTINCT ON (m.series_id)
-                m.series_id,
+            SELECT DISTINCT ON (COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text))
+                COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text) AS series_key,
                 COALESCE(m.parent_index_number, 0) * 100000
                     + COALESCE(m.index_number, 0) AS watched_order,
                 uid.last_played_date
-            FROM media_versions version
-            JOIN media_entities m ON m.id = version.entity_id
-            JOIN user_item_data uid ON uid.item_id = version.id AND uid.user_id = $1
+            FROM media_entities m
+            LEFT JOIN media_versions series_version ON series_version.id = m.series_id
+            LEFT JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
+            JOIN user_item_data uid
+              ON uid.data_key = m.user_data_key
+             AND uid.user_id = $1
             WHERE m.type = 'Episode'
               AND m.series_id IS NOT NULL
-              AND version.library_id = ANY($2)
+              AND m.primary_version_id IS NOT NULL
+              AND m.library_id = ANY($2)
               AND ($4::text[] IS NULL OR cardinality($4) = 0 OR
                    CASE WHEN $5 THEN linlang_normalized_text_array(m.tags) ?| $4
                         ELSE NOT (linlang_normalized_text_array(m.tags) ?| $4) END)
               AND uid.played = TRUE
               AND uid.last_played_date IS NOT NULL
               AND COALESCE(m.parent_index_number, 0) > 0
-            ORDER BY m.series_id,
+            ORDER BY COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text),
                      uid.last_played_date DESC,
                      COALESCE(m.parent_index_number, 0) * 100000
                          + COALESCE(m.index_number, 0) ASC,
-                     version.id ASC
+                     m.primary_version_id ASC
         ),
         candidates AS (
-            SELECT DISTINCT ON (m.series_id)
+            SELECT DISTINCT ON (latest_watched.series_key)
                 version.id AS item_id,
                 latest_watched.last_played_date
             FROM media_entities m
+            LEFT JOIN media_versions series_version ON series_version.id = m.series_id
+            LEFT JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
             JOIN media_versions version ON version.id = m.primary_version_id
-            JOIN latest_watched ON latest_watched.series_id = m.series_id
+            JOIN latest_watched
+              ON latest_watched.series_key = COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text)
             WHERE m.type = 'Episode'
               AND m.primary_version_id IS NOT NULL
               AND version.library_id = ANY($2)
@@ -454,9 +463,10 @@ pub async fn get_next_up_global(
               AND ($4::text[] IS NULL OR cardinality($4) = 0 OR
                    CASE WHEN $5 THEN linlang_normalized_text_array(m.tags) ?| $4
                         ELSE NOT (linlang_normalized_text_array(m.tags) ?| $4) END)
-            ORDER BY m.series_id,
+            ORDER BY latest_watched.series_key,
                      COALESCE(m.parent_index_number, 0) * 100000
                          + COALESCE(m.index_number, 0) ASC,
+                     m.date_created ASC,
                      m.sort_name ASC,
                      version.id ASC
         )

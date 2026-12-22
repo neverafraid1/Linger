@@ -5,6 +5,21 @@
 --
 
 --
+-- Name: default_media_entity_user_data_key(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.default_media_entity_user_data_key() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.user_data_key IS NULL OR BTRIM(NEW.user_data_key) = '' THEN
+        NEW.user_data_key := 'entity:' || NEW.id::text;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+--
 -- Name: linlang_normalized_text_array(jsonb); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -324,7 +339,7 @@ ALTER SEQUENCE public.api_keys_id_seq OWNED BY public.api_keys.id;
 
 CREATE TABLE public.collection_items (
     collection_id uuid NOT NULL,
-    item_id uuid NOT NULL,
+    data_key text NOT NULL,
     sort_order integer DEFAULT 0 NOT NULL,
     added_at timestamp with time zone DEFAULT now() NOT NULL
 );
@@ -530,6 +545,7 @@ CREATE TABLE public.media_entities (
     is_locked boolean DEFAULT false NOT NULL,
     tmdb_collection_id text,
     tmdb_collection_name text,
+    user_data_key text DEFAULT ''::text NOT NULL,
     CONSTRAINT media_entities_community_rating_bounds CHECK (((community_rating IS NULL) OR (((community_rating)::text <> 'NaN'::text) AND (community_rating >= (0)::double precision) AND (community_rating <= (10)::double precision))))
 )
 WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='100', autovacuum_analyze_scale_factor='0.01', autovacuum_analyze_threshold='100');
@@ -643,7 +659,7 @@ WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='100', 
 
 CREATE TABLE public.playlist_items (
     playlist_id uuid NOT NULL,
-    item_id uuid NOT NULL,
+    data_key text NOT NULL,
     sort_order integer DEFAULT 0 NOT NULL,
     entry_id bigint NOT NULL
 );
@@ -767,7 +783,7 @@ CREATE TABLE public.user_collection_data (
 
 CREATE TABLE public.user_item_data (
     user_id uuid NOT NULL,
-    item_id uuid NOT NULL,
+    data_key text NOT NULL,
     playback_position_ticks bigint DEFAULT 0 NOT NULL,
     play_count integer DEFAULT 0 NOT NULL,
     is_favorite boolean DEFAULT false NOT NULL,
@@ -850,7 +866,7 @@ ALTER TABLE ONLY public.api_keys
 --
 
 ALTER TABLE ONLY public.collection_items
-    ADD CONSTRAINT collection_items_pkey PRIMARY KEY (collection_id, item_id);
+    ADD CONSTRAINT collection_items_pkey PRIMARY KEY (collection_id, data_key);
 
 --
 -- Name: collections collections_pkey; Type: CONSTRAINT; Schema: public; Owner: -
@@ -1081,7 +1097,7 @@ ALTER TABLE ONLY public.user_collection_data
 --
 
 ALTER TABLE ONLY public.user_item_data
-    ADD CONSTRAINT user_item_data_pkey PRIMARY KEY (user_id, item_id);
+    ADD CONSTRAINT user_item_data_pkey PRIMARY KEY (user_id, data_key);
 
 --
 -- Name: user_person_data user_person_data_pkey; Type: CONSTRAINT; Schema: public; Owner: -
@@ -1180,13 +1196,13 @@ CREATE UNIQUE INDEX idx_api_keys_id ON public.api_keys USING btree (id);
 -- Name: idx_collection_items_collection_sort; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_collection_items_collection_sort ON public.collection_items USING btree (collection_id, sort_order);
+CREATE INDEX idx_collection_items_collection_sort ON public.collection_items USING btree (collection_id, sort_order, added_at, data_key);
 
 --
--- Name: idx_collection_items_item; Type: INDEX; Schema: public; Owner: -
+-- Name: idx_collection_items_data_key; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_collection_items_item ON public.collection_items USING btree (item_id);
+CREATE INDEX idx_collection_items_data_key ON public.collection_items USING btree (data_key);
 
 --
 -- Name: idx_collections_user; Type: INDEX; Schema: public; Owner: -
@@ -1195,10 +1211,16 @@ CREATE INDEX idx_collection_items_item ON public.collection_items USING btree (i
 CREATE INDEX idx_collections_user ON public.collections USING btree (user_id);
 
 --
--- Name: idx_playlist_items_item; Type: INDEX; Schema: public; Owner: -
+-- Name: idx_media_entities_user_data_key; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_playlist_items_item ON public.playlist_items USING btree (item_id);
+CREATE INDEX idx_media_entities_user_data_key ON public.media_entities USING btree (user_data_key);
+
+--
+-- Name: idx_playlist_items_data_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_playlist_items_data_key ON public.playlist_items USING btree (data_key);
 
 --
 -- Name: idx_playlist_items_playlist_sort; Type: INDEX; Schema: public; Owner: -
@@ -1252,13 +1274,13 @@ CREATE INDEX idx_taxonomy_items_kind_name ON public.taxonomy_items USING btree (
 -- Name: idx_user_item_data_favorite; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_user_item_data_favorite ON public.user_item_data USING btree (user_id, item_id) WHERE (is_favorite = true);
+CREATE INDEX idx_user_item_data_favorite ON public.user_item_data USING btree (user_id, data_key) WHERE (is_favorite = true);
 
 --
--- Name: idx_user_item_data_item; Type: INDEX; Schema: public; Owner: -
+-- Name: idx_user_item_data_data_key; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_user_item_data_item ON public.user_item_data USING btree (item_id);
+CREATE INDEX idx_user_item_data_data_key ON public.user_item_data USING btree (data_key);
 
 --
 -- Name: idx_user_item_data_last_played; Type: INDEX; Schema: public; Owner: -
@@ -1270,13 +1292,13 @@ CREATE INDEX idx_user_item_data_last_played ON public.user_item_data USING btree
 -- Name: idx_user_item_data_played; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_user_item_data_played ON public.user_item_data USING btree (user_id, item_id) WHERE (played = true);
+CREATE INDEX idx_user_item_data_played ON public.user_item_data USING btree (user_id, data_key) WHERE (played = true);
 
 --
 -- Name: idx_user_item_data_resume_page; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_user_item_data_resume_page ON public.user_item_data USING btree (user_id, last_played_date DESC, item_id) WHERE ((playback_position_ticks > 0) AND (played = false) AND (hide_from_resume = false) AND (last_played_date IS NOT NULL));
+CREATE INDEX idx_user_item_data_resume_page ON public.user_item_data USING btree (user_id, last_played_date DESC, data_key) WHERE ((playback_position_ticks > 0) AND (played = false) AND (hide_from_resume = false) AND (last_played_date IS NOT NULL));
 
 --
 -- Name: idx_users_name_lower_unique; Type: INDEX; Schema: public; Owner: -
@@ -1631,6 +1653,12 @@ CREATE INDEX user_collection_data_favorite_idx ON public.user_collection_data US
 CREATE INDEX user_person_data_favorite_idx ON public.user_person_data USING btree (user_id, person_id) WHERE (is_favorite = true);
 
 --
+-- Name: media_entities media_entities_default_user_data_key_trigger; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER media_entities_default_user_data_key_trigger BEFORE INSERT OR UPDATE OF user_data_key ON public.media_entities FOR EACH ROW EXECUTE FUNCTION public.default_media_entity_user_data_key();
+
+--
 -- Name: media_entities media_entities_person_credits_sync_insert; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -1680,13 +1708,6 @@ ALTER TABLE ONLY public.api_keys
 
 ALTER TABLE ONLY public.collection_items
     ADD CONSTRAINT collection_items_collection_id_fkey FOREIGN KEY (collection_id) REFERENCES public.collections(id) ON DELETE CASCADE;
-
---
--- Name: collection_items collection_items_item_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.collection_items
-    ADD CONSTRAINT collection_items_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.media_versions(id) ON DELETE CASCADE;
 
 --
 -- Name: collections collections_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -1815,13 +1836,6 @@ ALTER TABLE ONLY public.person_credits
     ADD CONSTRAINT person_credits_library_id_fkey FOREIGN KEY (library_id) REFERENCES public.libraries(id) ON DELETE CASCADE;
 
 --
--- Name: playlist_items playlist_items_item_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.playlist_items
-    ADD CONSTRAINT playlist_items_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.media_versions(id) ON DELETE CASCADE;
-
---
 -- Name: playlist_items playlist_items_playlist_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1869,13 +1883,6 @@ ALTER TABLE ONLY public.user_collection_data
 
 ALTER TABLE ONLY public.user_collection_data
     ADD CONSTRAINT user_collection_data_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
-
---
--- Name: user_item_data user_item_data_item_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.user_item_data
-    ADD CONSTRAINT user_item_data_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.media_versions(id) ON DELETE CASCADE;
 
 --
 -- Name: user_item_data user_item_data_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -

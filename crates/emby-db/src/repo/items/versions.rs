@@ -2,21 +2,28 @@
 //!
 //! # Global Lock Hierarchy
 //! Every write transaction touching `media_versions`, `media_presentations`,
-//! and `media_entities` MUST obey this strict total order to prevent AB-BA
-//! deadlocks:
-//! 1. Transaction-scoped advisory locks (BEFORE any row locks):
-//!    - `source-group:{library_id}:{item_type}:{source_group}`
-//!    - `presentation:{presentation_id}` (ascending UUID order if multiple)
-//!    - `{library_id}:{item_type}:{provider}:{external_id}` (ascending order)
+//! `media_entities`, and content-addressed user/curation tables MUST obey this
+//! strict total order to prevent AB-BA deadlocks (including PostgreSQL's
+//! implicit foreign-key `FOR KEY SHARE` locks):
+//! 1. Transaction-scoped advisory locks (strictly BEFORE any row locks):
+//!    - 1a: `source-group:{library_id}:{item_type}:{source_group}`
+//!    - 1b: `presentation:{presentation_id}` (ascending UUID order if multiple)
+//!    - 1c: `{library_id}:{item_type}:{provider}:{external_id}` (ascending order)
+//!    - 1d: `udk:{scope}` cross-library key scopes (ascending order, Enrich only)
 //! 2. Row locks strictly bottom-up, ascending by `id`:
-//!    - `media_versions` (`ORDER BY id FOR UPDATE`)
-//!    - `media_presentations` (`ORDER BY id FOR UPDATE`)
-//!    - `media_entities` (`ORDER BY id FOR UPDATE`)
+//!    - 2a: `media_versions` (`ORDER BY id`, including FK parent/series/season
+//!      version rows with `FOR SHARE` alongside mutated versions with `FOR UPDATE`)
+//!    - 2b: `media_presentations` (`ORDER BY id FOR UPDATE`)
+//!    - 2c: `media_entities` (`ORDER BY id FOR UPDATE` or `FOR SHARE`)
+//! 3. Content-addressed state & container tables, strictly AFTER Tier 2:
+//!    - 3a: `user_item_data` (`ORDER BY user_id, data_key`)
+//!    - 3b: `collections` (`ORDER BY id`) -> `collection_items` (`ORDER BY collection_id, data_key`)
+//!    - 3c: `playlists` (`ORDER BY id`) -> `playlist_items` (`ORDER BY playlist_id, entry_id`)
 
 use emby_core::error::{AppError, AppResult};
 use serde_json::Value as JsonValue;
 use sqlx::{PgPool, Postgres, Transaction};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 pub(super) async fn lock_source_group(
@@ -122,17 +129,50 @@ pub(super) async fn lock_version_scope_advisory(
     ))
 }
 
-pub(super) async fn lock_presentation_versions(
+/// Lock a mixed set of `media_versions` rows in strictly ascending UUID order
+/// (`FOR UPDATE` for `update_ids`, `FOR SHARE` for `share_only_ids` such as
+/// parent/series/season FK targets). Grouping contiguous runs of equal strength
+/// guarantees ascending lock acquisition order without lock-upgrade cycles.
+pub(super) async fn lock_versions_ordered_mixed(
     transaction: &mut Transaction<'_, Postgres>,
-    presentation_id: Uuid,
-) -> AppResult<Vec<Uuid>> {
-    let ids = sqlx::query_scalar::<_, Uuid>(
-        "SELECT id FROM media_versions WHERE presentation_id = $1 ORDER BY id FOR UPDATE",
-    )
-    .bind(presentation_id)
-    .fetch_all(&mut **transaction)
-    .await?;
-    Ok(ids)
+    update_ids: &[Uuid],
+    share_only_ids: &[Uuid],
+) -> AppResult<Vec<(Uuid, Uuid)>> {
+    let mut plan: BTreeMap<Uuid, bool> = BTreeMap::new();
+    for &id in share_only_ids {
+        plan.entry(id).or_insert(false);
+    }
+    for &id in update_ids {
+        plan.insert(id, true);
+    }
+    if plan.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut locked = Vec::with_capacity(plan.len());
+    let mut iter = plan.into_iter().peekable();
+    while let Some((first_id, needs_update)) = iter.next() {
+        let mut batch = vec![first_id];
+        while let Some(&(_, next_update)) = iter.peek() {
+            if next_update != needs_update {
+                break;
+            }
+            if let Some((next_id, _)) = iter.next() {
+                batch.push(next_id);
+            }
+        }
+        let sql = if needs_update {
+            "SELECT id, presentation_id FROM media_versions WHERE id = ANY($1) ORDER BY id FOR UPDATE"
+        } else {
+            "SELECT id, presentation_id FROM media_versions WHERE id = ANY($1) ORDER BY id FOR SHARE"
+        };
+        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(sql)
+            .bind(&batch)
+            .fetch_all(&mut **transaction)
+            .await?;
+        locked.extend(rows);
+    }
+    Ok(locked)
 }
 
 pub(super) async fn lock_presentations_ordered(
@@ -228,10 +268,16 @@ pub(super) async fn move_presentation_to_entity(
     presentation_id: Uuid,
     current_entity_id: Uuid,
     target_entity_id: Uuid,
-) -> AppResult<()> {
+) -> AppResult<Option<String>> {
     if current_entity_id == target_entity_id {
-        return Ok(());
+        return Ok(None);
     }
+
+    let current_entity_key: Option<String> =
+        sqlx::query_scalar("SELECT user_data_key FROM media_entities WHERE id = $1")
+            .bind(current_entity_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
 
     // The composite presentation/version foreign key is deferred so this
     // group move is checked atomically at commit rather than half-applied.
@@ -256,7 +302,16 @@ pub(super) async fn move_presentation_to_entity(
             "Presentation changed while updating canonical metadata".into(),
         ));
     }
-    delete_entity_if_unused(transaction, current_entity_id).await
+    let current_still_used = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM media_versions WHERE entity_id = $1)",
+    )
+    .bind(current_entity_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    delete_entity_if_unused(transaction, current_entity_id).await?;
+    Ok((!current_still_used)
+        .then_some(current_entity_key)
+        .flatten())
 }
 
 pub(super) async fn split_version_into_singleton_presentation(
@@ -305,40 +360,545 @@ pub(super) async fn split_version_into_singleton_presentation(
 /// Resolve a scraped identity without changing the local presentation boundary.
 /// Matching metadata is shared by moving only the current presentation's
 /// versions to the canonical entity; other directory groups remain intact.
+pub(super) enum CanonicalResolution {
+    Resolved(CanonicalVersion),
+    /// A candidate target entity resolved before acquiring Tier 2c row locks
+    /// vanished, changed provider identity, conflicted, shifted Episode
+    /// coordinates, or changed presentation membership while waiting. Callers
+    /// MUST roll back; normal updates retry cleanly while conditional attach
+    /// returns `TargetChanged`.
+    TargetChanged,
+    /// Returned when `abort_if_source_locked` is enabled and the locked source
+    /// entity has `is_locked = TRUE`.
+    SourceLocked,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CanonicalResolveOptions {
+    pub(super) replace_provider_ids: bool,
+    pub(super) write_provider_bindings: bool,
+    pub(super) will_sync_key: bool,
+    pub(super) expected_target: Option<(Uuid, Option<(Uuid, i32, i32)>)>,
+    pub(super) abort_if_source_locked: bool,
+    pub(super) reset_before_identify: bool,
+}
+
+/// Bulk pre-mutation snapshot of already-locked `media_entities` rows and
+/// their normalized `media_entity_provider_ids`, replacing fragmented per-field
+/// queries (`is_locked`, `provider_ids`, `user_data_key`, identities, old keys).
+struct LockedEntitySnapshot {
+    id: Uuid,
+    item_type: String,
+    is_locked: bool,
+    provider_ids: JsonValue,
+    user_data_key: String,
+    series_id: Option<Uuid>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+    series_provider_ids: Option<JsonValue>,
+    normalized_identities: Vec<(String, String)>,
+}
+
+impl LockedEntitySnapshot {
+    fn has_provider_ids(&self) -> bool {
+        self.provider_ids != serde_json::json!({})
+    }
+
+    fn trusted_identities(&self) -> Vec<(String, String)> {
+        let mut combined = self.normalized_identities.clone();
+        for pair in trusted_provider_ids(&self.provider_ids) {
+            if !combined.contains(&pair) {
+                combined.push(pair);
+            }
+        }
+        combined
+    }
+
+    fn all_user_data_keys(&self) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        keys.insert(crate::repo::user_data_key::entity_fallback_key(self.id));
+        keys.insert(self.user_data_key.clone());
+        let derived = crate::repo::user_data_key::derive_entity_user_data_keys(
+            self.id,
+            &self.item_type,
+            &self.provider_ids,
+            self.series_provider_ids.as_ref(),
+            self.parent_index_number,
+            self.index_number,
+        );
+        keys.insert(derived.canonical_key);
+        keys.extend(derived.alias_keys);
+        keys
+    }
+
+    fn matches_episode_coords(&self, series: Uuid, season: i32, episode: i32) -> bool {
+        self.item_type == "Episode"
+            && self.series_id == Some(series)
+            && self.parent_index_number == Some(season)
+            && self.index_number == Some(episode)
+    }
+}
+
+async fn load_locked_entity_snapshots(
+    transaction: &mut Transaction<'_, Postgres>,
+    entity_ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, LockedEntitySnapshot>> {
+    #[derive(sqlx::FromRow)]
+    struct SnapshotRow {
+        id: Uuid,
+        r#type: String,
+        is_locked: bool,
+        provider_ids: JsonValue,
+        user_data_key: String,
+        series_id: Option<Uuid>,
+        parent_index_number: Option<i32>,
+        index_number: Option<i32>,
+        series_provider_ids: Option<JsonValue>,
+    }
+
+    let mut ids = entity_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let rows: Vec<SnapshotRow> = sqlx::query_as(
+        r#"SELECT entity.id,
+                  entity.type AS "type",
+                  entity.is_locked,
+                  entity.provider_ids,
+                  entity.user_data_key,
+                  entity.series_id,
+                  entity.parent_index_number,
+                  entity.index_number,
+                  series_entity.provider_ids AS series_provider_ids
+             FROM media_entities entity
+             LEFT JOIN media_versions series_version ON series_version.id = entity.series_id
+             LEFT JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
+            WHERE entity.id = ANY($1)"#,
+    )
+    .bind(&ids)
+    .fetch_all(&mut **transaction)
+    .await?;
+
+    let bindings: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT entity_id, provider, external_id FROM media_entity_provider_ids WHERE entity_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **transaction)
+    .await?;
+
+    let mut bindings_by_entity: HashMap<Uuid, Vec<(String, String)>> = HashMap::new();
+    for (entity_id, provider, external_id) in bindings {
+        bindings_by_entity
+            .entry(entity_id)
+            .or_default()
+            .push((provider, external_id));
+    }
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let normalized_identities = bindings_by_entity.remove(&row.id).unwrap_or_default();
+            (
+                row.id,
+                LockedEntitySnapshot {
+                    id: row.id,
+                    item_type: row.r#type,
+                    is_locked: row.is_locked,
+                    provider_ids: row.provider_ids,
+                    user_data_key: row.user_data_key,
+                    series_id: row.series_id,
+                    parent_index_number: row.parent_index_number,
+                    index_number: row.index_number,
+                    series_provider_ids: row.series_provider_ids,
+                    normalized_identities,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Acquire Tier 1d cross-library `user_data_key` advisory locks strictly BEFORE
+/// any Tier 2 row locks, covering:
+/// - incoming provider identities (including `TmdbSeries` and standalone `_id` keys),
+/// - `current_entity_id` and `matching_entity_id`'s current keys,
+/// - for `Series`: any non-fallback descendant keys (e.g. standalone `episode:tmdb_id:*`),
+/// - for `Season`/`Episode`: the parent `Series`'s current `user_data_key`.
+async fn acquire_udk_scopes_for_entity_in_tx(
+    transaction: &mut Transaction<'_, Postgres>,
+    current_entity_id: Uuid,
+    matching_entity_id: Option<Uuid>,
+    item_type: &str,
+    provider_ids: Option<&JsonValue>,
+) -> AppResult<()> {
+    let mut udk_scopes = provider_ids
+        .map(|pids| {
+            crate::repo::user_data_key::cross_library_scopes_for_provider_ids(item_type, pids)
+        })
+        .unwrap_or_default();
+    let mut key_probe_entities = vec![current_entity_id];
+    if let Some(target_id) = matching_entity_id {
+        key_probe_entities.push(target_id);
+    }
+    let mut probed_keys: Vec<String> =
+        sqlx::query_scalar("SELECT user_data_key FROM media_entities WHERE id = ANY($1)")
+            .bind(&key_probe_entities)
+            .fetch_all(&mut **transaction)
+            .await?;
+
+    if item_type.eq_ignore_ascii_case("Series") {
+        let child_keys: Vec<String> = sqlx::query_scalar(
+            r#"SELECT DISTINCT child.user_data_key
+                 FROM media_entities child
+                 JOIN media_versions sv ON sv.id = child.series_id
+                WHERE sv.entity_id = ANY($1)
+                  AND child.user_data_key NOT LIKE 'entity:%'"#,
+        )
+        .bind(&key_probe_entities)
+        .fetch_all(&mut **transaction)
+        .await?;
+        probed_keys.extend(child_keys);
+    } else if item_type.eq_ignore_ascii_case("Season") || item_type.eq_ignore_ascii_case("Episode")
+    {
+        let parent_keys: Vec<String> = sqlx::query_scalar(
+            r#"SELECT DISTINCT se.user_data_key
+                 FROM media_entities child
+                 JOIN media_versions sv ON sv.id = child.series_id
+                 JOIN media_entities se ON se.id = sv.entity_id
+                WHERE child.id = ANY($1)
+                  AND se.user_data_key NOT LIKE 'entity:%'"#,
+        )
+        .bind(&key_probe_entities)
+        .fetch_all(&mut **transaction)
+        .await?;
+        probed_keys.extend(parent_keys);
+    }
+
+    for key in &probed_keys {
+        if let Some(scope) = crate::repo::user_data_key::cross_library_key_lock_scope(key) {
+            udk_scopes.push(scope);
+        }
+    }
+    crate::repo::user_data_key::lock_udk_scopes_advisory(transaction, &udk_scopes).await
+}
+
+/// Verify an external target entity after Tier 2c locks are acquired:
+/// it must still exist, hold non-empty `provider_ids`, own at least one
+/// matching incoming provider without stronger-provider conflicts, and (for
+/// conditional Episode reuse) match expected coordinates on BOTH target and source.
+#[allow(clippy::too_many_arguments)]
+async fn verify_post_lock_target(
+    transaction: &mut Transaction<'_, Postgres>,
+    library_id: Uuid,
+    item_type: &str,
+    identities: &[(String, String)],
+    source: &LockedEntitySnapshot,
+    target: &LockedEntitySnapshot,
+    expected_target: Option<(Uuid, Option<(Uuid, i32, i32)>)>,
+) -> AppResult<bool> {
+    if !target.has_provider_ids() {
+        return Ok(false);
+    }
+    let mut positive_match = false;
+    for (provider, external_id) in identities {
+        let owns_match = target
+            .normalized_identities
+            .iter()
+            .any(|(p, id)| p == provider && id == external_id);
+        let owns_conflict = target
+            .normalized_identities
+            .iter()
+            .any(|(p, id)| p == provider && id != external_id);
+        if owns_conflict {
+            // Conditional reuse (`expected_target.is_some()`) rejects ANY
+            // conflicting provider (even weaker IMDb). Normal updates only
+            // reject conflicts on providers stronger than the matched ID;
+            // weaker conflicting providers are stripped by `bind_canonical_provider_ids`.
+            if expected_target.is_some() || !positive_match {
+                return Ok(false);
+            }
+            continue;
+        }
+        if !positive_match {
+            let owned_elsewhere: bool = sqlx::query_scalar(
+                r#"SELECT EXISTS (
+                       SELECT 1 FROM media_entity_provider_ids
+                        WHERE library_id = $1
+                          AND media_type = $2
+                          AND provider = $3
+                          AND external_id = $4
+                          AND entity_id <> $5
+                   )"#,
+            )
+            .bind(library_id)
+            .bind(item_type)
+            .bind(provider)
+            .bind(external_id)
+            .bind(target.id)
+            .fetch_one(&mut **transaction)
+            .await?;
+            if owned_elsewhere {
+                return Ok(false);
+            }
+        }
+        if owns_match {
+            positive_match = true;
+        }
+    }
+    if !positive_match {
+        return Ok(false);
+    }
+    if let Some((_, Some((exp_series, exp_season, exp_ep)))) = expected_target
+        && (!target.matches_episode_coords(exp_series, exp_season, exp_ep)
+            || !source.matches_episode_coords(exp_series, exp_season, exp_ep))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Detach or clear `current_entity_id` before re-binding or redirecting:
+/// - If `split_multi_version_on_conflict` is true and the presentation has >1
+///   version, split ONLY `version_id` into a singleton presentation.
+/// - Otherwise, if `current_entity_id` is shared with other presentations,
+///   detach the whole presentation onto a fresh provisional entity.
+/// - Otherwise (unshared singleton), clear provider bindings in place so
+///   existing artwork and unedited metadata stay intact.
+async fn detach_or_clear_source_entity(
+    transaction: &mut Transaction<'_, Postgres>,
+    version_id: Uuid,
+    presentation_id: Uuid,
+    current_entity_id: Uuid,
+    presentation_version_count: usize,
+    split_multi_version_on_conflict: bool,
+) -> AppResult<(Uuid, Uuid)> {
+    if split_multi_version_on_conflict && presentation_version_count > 1 {
+        return split_version_into_singleton_presentation(
+            transaction,
+            version_id,
+            presentation_id,
+            current_entity_id,
+        )
+        .await;
+    }
+
+    let shared_elsewhere = sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS (
+               SELECT 1
+                 FROM media_versions other
+                WHERE other.entity_id = $1
+                  AND other.presentation_id <> $2
+           )"#,
+    )
+    .bind(current_entity_id)
+    .bind(presentation_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if shared_elsewhere {
+        let provisional_entity_id =
+            create_provisional_entity(transaction, current_entity_id).await?;
+        let _ = move_presentation_to_entity(
+            transaction,
+            presentation_id,
+            current_entity_id,
+            provisional_entity_id,
+        )
+        .await?;
+        return Ok((presentation_id, provisional_entity_id));
+    }
+
+    sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = $1")
+        .bind(current_entity_id)
+        .execute(&mut **transaction)
+        .await?;
+    sqlx::query(
+        "UPDATE media_entities SET provider_ids = '{}'::jsonb, tmdb_collection_id = NULL, tmdb_collection_name = NULL, date_modified = NOW() WHERE id = $1",
+    )
+    .bind(current_entity_id)
+    .execute(&mut **transaction)
+    .await?;
+    Ok((presentation_id, current_entity_id))
+}
+
+/// Persist non-conflicting normalized `media_entity_provider_ids` bindings for
+/// `entity_id` and return the filtered `provider_ids` JSONB with any rejected
+/// conflicting providers removed.
+async fn bind_canonical_provider_ids(
+    transaction: &mut Transaction<'_, Postgres>,
+    entity_id: Uuid,
+    library_id: Uuid,
+    item_type: &str,
+    identities: Vec<(String, String)>,
+    provider_ids: Option<&JsonValue>,
+    replace_existing: bool,
+    write_bindings: bool,
+) -> AppResult<Option<JsonValue>> {
+    let mut rejected_providers = HashSet::new();
+    if write_bindings {
+        if replace_existing {
+            sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = $1")
+                .bind(entity_id)
+                .execute(&mut **transaction)
+                .await?;
+        }
+        for (provider, external_id) in identities {
+            let target_conflict = sqlx::query_scalar::<_, bool>(
+                r#"SELECT EXISTS (
+                       SELECT 1
+                         FROM media_entity_provider_ids
+                        WHERE entity_id = $1
+                          AND provider = $2
+                          AND external_id <> $3
+                   )"#,
+            )
+            .bind(entity_id)
+            .bind(&provider)
+            .bind(&external_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+            if target_conflict {
+                rejected_providers.insert(provider);
+                continue;
+            }
+            let identity_owner = sqlx::query_scalar::<_, Uuid>(
+                r#"SELECT entity_id
+                     FROM media_entity_provider_ids
+                    WHERE library_id = $1
+                      AND media_type = $2
+                      AND provider = $3
+                      AND external_id = $4"#,
+            )
+            .bind(library_id)
+            .bind(item_type)
+            .bind(&provider)
+            .bind(&external_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+            if identity_owner.is_some_and(|owner| owner != entity_id) {
+                rejected_providers.insert(provider);
+                continue;
+            }
+            sqlx::query(
+                r#"INSERT INTO media_entity_provider_ids
+                       (entity_id, library_id, media_type, provider, external_id)
+                   VALUES ($1, $2, $3, $4, $5)
+                   ON CONFLICT DO NOTHING"#,
+            )
+            .bind(entity_id)
+            .bind(library_id)
+            .bind(item_type)
+            .bind(provider)
+            .bind(external_id)
+            .execute(&mut **transaction)
+            .await?;
+        }
+    }
+    let mut canonical_provider_ids = provider_ids.cloned();
+    if let Some(provider_ids) = canonical_provider_ids
+        .as_mut()
+        .and_then(JsonValue::as_object_mut)
+    {
+        provider_ids
+            .retain(|provider, _| !rejected_providers.contains(&provider.to_ascii_lowercase()));
+    }
+    Ok(canonical_provider_ids)
+}
+
 pub(super) async fn canonical_entity_for_version(
     transaction: &mut Transaction<'_, Postgres>,
     version_id: Uuid,
     provider_ids: Option<&JsonValue>,
     replace_provider_ids: bool,
-) -> AppResult<CanonicalVersion> {
+    will_sync_key: bool,
+) -> AppResult<CanonicalResolution> {
+    canonical_entity_for_version_with_options(
+        transaction,
+        version_id,
+        provider_ids,
+        CanonicalResolveOptions {
+            replace_provider_ids,
+            write_provider_bindings: true,
+            will_sync_key,
+            expected_target: None,
+            abort_if_source_locked: false,
+            reset_before_identify: false,
+        },
+    )
+    .await
+}
+
+pub(super) async fn canonical_entity_for_version_with_options(
+    transaction: &mut Transaction<'_, Postgres>,
+    version_id: Uuid,
+    provider_ids: Option<&JsonValue>,
+    options: CanonicalResolveOptions,
+) -> AppResult<CanonicalResolution> {
+    let CanonicalResolveOptions {
+        replace_provider_ids,
+        write_provider_bindings,
+        will_sync_key,
+        expected_target,
+        abort_if_source_locked,
+        reset_before_identify,
+    } = options;
     let identities = provider_ids.map(trusted_provider_ids).unwrap_or_default();
     if identities.is_empty() && !replace_provider_ids {
-        // Obey bottom-up lock order (`media_versions` -> `media_entities`) so
-        // manual edits updating `run_time_ticks` never deadlock against
-        // concurrent scanner deletes.
-        let entity_id =
+        // When updating Episode/Season coordinates (`index_number` /
+        // `parent_index_number`) or `TmdbSeries` without changing normalized
+        // `provider_ids`, still acquire Tier 1d cross-library key scopes BEFORE
+        // Tier 2 row locks so concurrent upgrades share the same advisory lock.
+        if will_sync_key {
+            let probe: Option<(Uuid, String)> = sqlx::query_as(
+                r#"SELECT v.entity_id, e.type
+                     FROM media_versions v
+                     JOIN media_entities e ON e.id = v.entity_id
+                    WHERE v.id = $1"#,
+            )
+            .bind(version_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+            if let Some((probed_entity_id, probed_type)) = probe {
+                acquire_udk_scopes_for_entity_in_tx(
+                    transaction,
+                    probed_entity_id,
+                    None,
+                    &probed_type,
+                    provider_ids,
+                )
+                .await?;
+            }
+        }
+        // Obey bottom-up lock order (`media_versions` -> `media_entities`).
+        let entity_id: Uuid =
             sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1 FOR UPDATE")
                 .bind(version_id)
                 .fetch_one(&mut **transaction)
                 .await
                 .map_err(AppError::DatabaseError)?;
-        return Ok(CanonicalVersion {
+        lock_entities_ordered(transaction, &[entity_id]).await?;
+        return Ok(CanonicalResolution::Resolved(CanonicalVersion {
             entity_id,
             version_id,
             provider_ids: provider_ids.cloned(),
-        });
+            locked_descendant_entity_ids: Vec::new(),
+            key_sync_extra: crate::repo::user_data_key::KeySyncExtra::default(),
+            unlocked_descendant_representative_ids: Vec::new(),
+            redirected_to_existing_entity: false,
+            target_is_locked: false,
+            source_conflicted: false,
+        }));
     }
 
-    // Tier 1: acquire ALL advisory locks (source-group -> presentation ->
-    // sorted provider IDs) BEFORE taking any row locks.
+    // Tier 1a -> 1b -> 1c: acquire source-group, presentation, and sorted
+    // provider advisory locks BEFORE taking any row locks.
     let (mut presentation_id, library_id, item_type, is_synthetic) =
         lock_version_scope_advisory(transaction, version_id).await?;
     lock_provider_identities(transaction, library_id, &item_type, &identities).await?;
 
-    // Resolve current entity and any matching target synthetic version under
-    // Tier 1 advisory locks BEFORE taking any Tier 2a row locks so all
-    // participating `media_versions` rows can be locked together in ascending
-    // UUID order.
+    // Resolve current entity & candidate target under Tier 1a-1c before Tier 1d
+    // so cross-library key scopes can be locked strictly BEFORE any Tier 2 rows.
     let mut current_entity_id: Uuid =
         sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
             .bind(version_id)
@@ -362,10 +922,6 @@ pub(super) async fn canonical_entity_for_version(
         .fetch_optional(&mut **transaction)
         .await?;
         if let Some(candidate) = candidate {
-            // A lower-priority match is usable only when it does not
-            // contradict an incoming higher-priority provider. This allows a
-            // TVDB-only entity to learn its TMDB ID while preventing a shared
-            // IMDb series ID from collapsing unrelated episodes.
             let mut compatible = true;
             for (stronger_provider, stronger_external_id) in
                 identities.iter().take(identity_index + 1)
@@ -396,75 +952,111 @@ pub(super) async fn canonical_entity_for_version(
         }
     }
 
+    if let Some((expected_id, _)) = expected_target
+        && matching_entity_id != Some(expected_id)
+    {
+        return Ok(CanonicalResolution::TargetChanged);
+    }
+
+    // Tier 1d: always acquire sorted cross-library `user_data_key` advisory locks
+    // strictly BEFORE any Tier 2 row locks.
+    acquire_udk_scopes_for_entity_in_tx(
+        transaction,
+        current_entity_id,
+        matching_entity_id,
+        &item_type,
+        provider_ids,
+    )
+    .await?;
+
     let target_synthetic_version_id = if is_synthetic
         && matches!(item_type.as_str(), "Series" | "Season")
         && let Some(target_entity_id) = matching_entity_id
         && target_entity_id != current_entity_id
     {
-        Some(
-            sqlx::query_scalar::<_, Uuid>(
-                r#"SELECT id
-                     FROM media_versions
-                    WHERE entity_id = $1
-                      AND is_synthetic = TRUE
-                    ORDER BY public_id ASC
-                    LIMIT 1"#,
-            )
-            .bind(target_entity_id)
-            .fetch_optional(&mut **transaction)
-            .await?
-            .ok_or_else(|| {
-                AppError::InternalError(
-                    "Synthetic hierarchy metadata resolved to an entity without a synthetic version"
-                        .into(),
-                )
-            })?,
+        let found = sqlx::query_scalar::<_, Uuid>(
+            r#"SELECT id
+                 FROM media_versions
+                WHERE entity_id = $1
+                  AND is_synthetic = TRUE
+                ORDER BY public_id ASC
+                LIMIT 1"#,
         )
+        .bind(target_entity_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        match found {
+            Some(id) => Some(id),
+            None => return Ok(CanonicalResolution::TargetChanged),
+        }
     } else {
         None
     };
 
-    // Tier 2a: lock all sibling versions in this presentation together with
-    // `target_synthetic_version_id` (when merging duplicate synthetic
-    // Series/Seasons) in a single ascending `id` order query.
-    let mut version_ids_to_lock: Vec<Uuid> =
+    // Tier 2a: lock presentation siblings + target synthetic version +
+    // (when resetting a Series atomically) descendant versions (`FOR UPDATE`)
+    // alongside parent/series/season FK targets (`FOR SHARE`) in ascending UUID order.
+    let mut version_ids_to_update: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM media_versions WHERE presentation_id = $1")
             .bind(presentation_id)
             .fetch_all(&mut **transaction)
             .await?;
     if let Some(target_id) = target_synthetic_version_id {
-        version_ids_to_lock.push(target_id);
+        version_ids_to_update.push(target_id);
     }
-    version_ids_to_lock.sort_unstable();
-    version_ids_to_lock.dedup();
-    let locked_versions: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id, presentation_id FROM media_versions WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-    )
-    .bind(&version_ids_to_lock)
-    .fetch_all(&mut **transaction)
-    .await?;
+    if reset_before_identify && item_type == "Series" {
+        let descendant_versions: Vec<Uuid> = sqlx::query_scalar(
+            r#"SELECT v.id
+                 FROM media_versions v
+                 JOIN media_entities e ON e.id = v.entity_id
+                WHERE e.series_id = $1
+                  AND e.type IN ('Season', 'Episode')"#,
+        )
+        .bind(version_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+        version_ids_to_update.extend(descendant_versions);
+    }
+    let parent_fk_versions: Option<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("SELECT parent_id, series_id, season_id FROM media_entities WHERE id = $1")
+            .bind(current_entity_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    let share_only_versions: Vec<Uuid> = parent_fk_versions
+        .into_iter()
+        .flat_map(|(parent_id, series_id, season_id)| {
+            [parent_id, series_id, season_id].into_iter().flatten()
+        })
+        .collect();
+    let locked_versions =
+        lock_versions_ordered_mixed(transaction, &version_ids_to_update, &share_only_versions)
+            .await?;
     if let Some(target_id) = target_synthetic_version_id
         && !locked_versions.iter().any(|(id, _)| *id == target_id)
     {
-        return Err(AppError::InternalError(
-            "Synthetic hierarchy metadata target version disappeared while locking".into(),
-        ));
+        return Ok(CanonicalResolution::TargetChanged);
     }
-    let presentation_versions: Vec<Uuid> = locked_versions
+    let mut locked_presentation_versions: Vec<Uuid> = locked_versions
         .iter()
         .filter(|(_, pid)| *pid == presentation_id)
         .map(|(id, _)| *id)
         .collect();
+    locked_presentation_versions.sort_unstable();
     current_entity_id = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
         .bind(version_id)
         .fetch_one(&mut **transaction)
         .await?;
+    let initial_entity_id = current_entity_id;
 
-    // Tier 2b -> 2c: lock presentation, then all participating entities
-    // (including any child entities that will be repointed on synthetic
-    // hierarchy merge) in ascending UUID order before mutating anything.
-    lock_presentations_ordered(transaction, &[presentation_id]).await?;
+    // Tier 2b -> 2c: lock presentations, then all participating entities in ascending UUID order.
+    let mut presentations_to_lock = vec![presentation_id];
+    if reset_before_identify && item_type == "Series" {
+        presentations_to_lock.extend(locked_versions.iter().map(|(_, pid)| *pid));
+    }
+    lock_presentations_ordered(transaction, &presentations_to_lock).await?;
     let mut entities_to_lock = vec![current_entity_id];
+    let mut locked_descendant_entity_ids = Vec::new();
+    let mut source_series_child_entities = Vec::new();
     if let Some(target_entity_id) = matching_entity_id
         && target_entity_id != current_entity_id
     {
@@ -476,123 +1068,250 @@ pub(super) async fn canonical_entity_for_version(
             .bind(version_id)
             .fetch_all(&mut **transaction)
             .await?;
+            if item_type == "Series" {
+                locked_descendant_entity_ids.extend(child_entities.iter().copied());
+                source_series_child_entities.extend(child_entities.iter().copied());
+            }
             entities_to_lock.extend(child_entities);
         }
     }
-    lock_entities_ordered(transaction, &entities_to_lock).await?;
+    if item_type == "Series" {
+        let mut series_version_ids = vec![version_id];
+        if let Some(target_id) = target_synthetic_version_id {
+            series_version_ids.push(target_id);
+        }
+        let series_children: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM media_entities WHERE series_id = ANY($1) AND type IN ('Season', 'Episode')",
+        )
+        .bind(&series_version_ids)
+        .fetch_all(&mut **transaction)
+        .await?;
+        locked_descendant_entity_ids.extend(series_children.iter().copied());
+        entities_to_lock.extend(series_children);
+    }
+    locked_descendant_entity_ids.sort_unstable();
+    locked_descendant_entity_ids.dedup();
+    source_series_child_entities.sort_unstable();
+    source_series_child_entities.dedup();
+    let locked_entities = lock_entities_ordered(transaction, &entities_to_lock).await?;
 
+    // Post-lock live presentation membership verification.
+    let live_version_state: Option<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT presentation_id, entity_id FROM media_versions WHERE id = $1")
+            .bind(version_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    let Some((live_presentation_id, live_entity_id)) = live_version_state else {
+        return Ok(CanonicalResolution::TargetChanged);
+    };
+    if live_presentation_id != presentation_id || live_entity_id != initial_entity_id {
+        return Ok(CanonicalResolution::TargetChanged);
+    }
+    let live_presentation_versions: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM media_versions WHERE presentation_id = $1 ORDER BY id")
+            .bind(presentation_id)
+            .fetch_all(&mut **transaction)
+            .await?;
+    if live_presentation_versions != locked_presentation_versions {
+        return Ok(CanonicalResolution::TargetChanged);
+    }
+
+    // Load ONE bulk pre-mutation snapshot for source (and external target, if any).
+    let mut snapshot_ids = vec![initial_entity_id];
+    if let Some(target_id) = matching_entity_id {
+        snapshot_ids.push(target_id);
+    }
+    let snapshots = load_locked_entity_snapshots(transaction, &snapshot_ids).await?;
+    let Some(source_snapshot) = snapshots.get(&initial_entity_id) else {
+        return Ok(CanonicalResolution::TargetChanged);
+    };
+    if abort_if_source_locked && source_snapshot.is_locked {
+        return Ok(CanonicalResolution::SourceLocked);
+    }
+
+    let redirected_to_existing_entity =
+        matching_entity_id.is_some_and(|target| target != initial_entity_id);
+    let target_snapshot = if let Some(target_id) = matching_entity_id
+        && (expected_target.is_some() || redirected_to_existing_entity)
+    {
+        if !locked_entities.contains(&target_id) {
+            return Ok(CanonicalResolution::TargetChanged);
+        }
+        let Some(target) = snapshots.get(&target_id) else {
+            return Ok(CanonicalResolution::TargetChanged);
+        };
+        if !verify_post_lock_target(
+            transaction,
+            library_id,
+            &item_type,
+            &identities,
+            source_snapshot,
+            target,
+            expected_target,
+        )
+        .await?
+        {
+            return Ok(CanonicalResolution::TargetChanged);
+        }
+        Some(target)
+    } else {
+        None
+    };
+
+    let source_identities = source_snapshot.trusted_identities();
     let mut strongest_current_match = None;
     let mut strongest_current_conflict = None;
     for (identity_index, (provider, external_id)) in identities.iter().enumerate() {
-        let (matches, conflicts): (bool, bool) = sqlx::query_as(
-            r#"SELECT
-                   EXISTS (
-                       SELECT 1 FROM media_entity_provider_ids
-                        WHERE entity_id = $1
-                          AND provider = $2
-                          AND external_id = $3
-                   ),
-                   EXISTS (
-                       SELECT 1 FROM media_entity_provider_ids
-                        WHERE entity_id = $1
-                          AND provider = $2
-                          AND external_id <> $3
-                   )"#,
-        )
-        .bind(current_entity_id)
-        .bind(provider)
-        .bind(external_id)
-        .fetch_one(&mut **transaction)
-        .await?;
-        if matches && strongest_current_match.is_none() {
+        if source_identities
+            .iter()
+            .any(|(p, id)| p == provider && id == external_id)
+            && strongest_current_match.is_none()
+        {
             strongest_current_match = Some(identity_index);
         }
-        if conflicts && strongest_current_conflict.is_none() {
+        if source_identities
+            .iter()
+            .any(|(p, id)| p == provider && id != external_id)
+            && strongest_current_conflict.is_none()
+        {
             strongest_current_conflict = Some(identity_index);
         }
     }
 
-    let must_detach_conflicting_identity = strongest_current_conflict
+    let incoming_conflicts_source = strongest_current_conflict
         .is_some_and(|conflict| strongest_current_match.is_none_or(|matching| conflict < matching));
-    if must_detach_conflicting_identity {
-        if presentation_versions.len() > 1 {
-            // A contradictory identity inside one scanner package denotes a
-            // separate work. Detach just that physical file into a singleton
-            // presentation before attaching its own metadata entity.
-            (presentation_id, current_entity_id) = split_version_into_singleton_presentation(
-                transaction,
-                version_id,
-                presentation_id,
-                current_entity_id,
-            )
-            .await?;
-        } else {
-            let shared_elsewhere = sqlx::query_scalar::<_, bool>(
-                r#"SELECT EXISTS (
-                       SELECT 1
-                         FROM media_versions other
-                        WHERE other.entity_id = $1
-                          AND other.presentation_id <> $2
-                   )"#,
-            )
-            .bind(current_entity_id)
-            .bind(presentation_id)
-            .fetch_one(&mut **transaction)
-            .await?;
-            if shared_elsewhere {
-                // This presentation currently shares metadata with other
-                // directories. Detach the whole group without touching them.
-                let provisional_entity_id =
-                    create_provisional_entity(transaction, current_entity_id).await?;
-                move_presentation_to_entity(
-                    transaction,
-                    presentation_id,
-                    current_entity_id,
-                    provisional_entity_id,
-                )
-                .await?;
-                current_entity_id = provisional_entity_id;
-            } else {
-                // Unshared singleton item: clear the conflicting provider
-                // bindings in-place so existing `images` rows, artwork tags,
-                // and unedited metadata are preserved intact.
-                sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = $1")
-                    .bind(current_entity_id)
-                    .execute(&mut **transaction)
+    let source_conflicts_with_target = target_snapshot.is_some_and(|target| {
+        let target_identities = target.trusted_identities();
+        source_identities.iter().any(|(sp, sid)| {
+            target_identities
+                .iter()
+                .any(|(tp, tid)| tp == sp && tid != sid)
+        })
+    });
+    let source_conflicted = incoming_conflicts_source || source_conflicts_with_target;
+    let allow_source_absorption = !replace_provider_ids && !source_conflicted;
+    let target_is_locked =
+        redirected_to_existing_entity && target_snapshot.is_some_and(|target| target.is_locked);
+
+    // Build pre-mutation isolation rules BEFORE clearing or moving the source.
+    let mut key_sync_extra = crate::repo::user_data_key::KeySyncExtra::default();
+    if !allow_source_absorption && redirected_to_existing_entity {
+        let mut forbidden = source_snapshot.all_user_data_keys();
+        if !source_series_child_entities.is_empty() {
+            let child_old_keys: Vec<String> =
+                sqlx::query_scalar("SELECT user_data_key FROM media_entities WHERE id = ANY($1)")
+                    .bind(&source_series_child_entities)
+                    .fetch_all(&mut **transaction)
                     .await?;
-                sqlx::query(
-                    "UPDATE media_entities SET provider_ids = '{}'::jsonb, tmdb_collection_id = NULL, tmdb_collection_name = NULL, date_modified = NOW() WHERE id = $1",
-                )
-                .bind(current_entity_id)
+            forbidden.extend(child_old_keys);
+            key_sync_extra
+                .reidentify_entity_ids
+                .extend(source_series_child_entities.iter().copied());
+        }
+        if let Some(target) = target_snapshot {
+            let target_old_keys = target.all_user_data_keys();
+            forbidden.retain(|key| !target_old_keys.contains(key));
+        }
+        key_sync_extra.forbidden_source_keys.extend(forbidden);
+    }
+
+    let mut unlocked_descendant_representative_ids = Vec::new();
+    if reset_before_identify && item_type == "Series" {
+        let unlocked_descendants: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            r#"SELECT id, primary_version_id
+                 FROM media_entities
+                WHERE series_id = $1
+                  AND type IN ('Season', 'Episode')
+                  AND is_locked = FALSE
+                ORDER BY CASE type WHEN 'Season' THEN 0 ELSE 1 END,
+                         parent_index_number NULLS LAST,
+                         index_number NULLS LAST,
+                         id"#,
+        )
+        .bind(version_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+        let unlocked_ids: Vec<Uuid> = unlocked_descendants.iter().map(|(id, _)| *id).collect();
+        if !unlocked_ids.is_empty() {
+            sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = ANY($1)")
+                .bind(&unlocked_ids)
                 .execute(&mut **transaction)
                 .await?;
-            }
+            sqlx::query(
+                r#"UPDATE media_entities
+                      SET provider_ids = '{}'::jsonb,
+                          tmdb_collection_id = NULL,
+                          tmdb_collection_name = NULL,
+                          date_modified = NOW()
+                    WHERE id = ANY($1)"#,
+            )
+            .bind(&unlocked_ids)
+            .execute(&mut **transaction)
+            .await?;
         }
+        sqlx::query("DELETE FROM remote_episode_catalog WHERE series_id = $1")
+            .bind(version_id)
+            .execute(&mut **transaction)
+            .await?;
+        unlocked_descendant_representative_ids = unlocked_descendants
+            .into_iter()
+            .filter_map(|(_, primary_version_id)| primary_version_id)
+            .collect();
+    }
+
+    if reset_before_identify || source_conflicted {
+        (presentation_id, current_entity_id) = detach_or_clear_source_entity(
+            transaction,
+            version_id,
+            presentation_id,
+            current_entity_id,
+            locked_presentation_versions.len(),
+            !reset_before_identify,
+        )
+        .await?;
     }
 
     let mut canonical_version_id = version_id;
     if let Some(target_entity_id) = matching_entity_id
         && target_entity_id != current_entity_id
     {
-        if is_synthetic {
-            if matches!(item_type.as_str(), "Series" | "Season") {
-                let target_version_id = target_synthetic_version_id.ok_or_else(|| {
-                    AppError::InternalError(
-                        "Synthetic hierarchy metadata target version was not locked".into(),
-                    )
-                })?;
-                merge_synthetic_hierarchy_references(transaction, version_id, target_version_id)
-                    .await?;
-                remove_redundant_synthetic_hierarchy_version(
-                    transaction,
-                    version_id,
-                    presentation_id,
-                    current_entity_id,
-                    target_version_id,
+        if is_synthetic && matches!(item_type.as_str(), "Series" | "Season") {
+            let target_version_id = target_synthetic_version_id.ok_or_else(|| {
+                AppError::InternalError(
+                    "Synthetic hierarchy metadata target version was not locked".into(),
                 )
-                .await?;
-                canonical_version_id = target_version_id;
-            } else {
+            })?;
+            let preserve_target_catalog =
+                target_is_locked || replace_provider_ids || source_conflicted;
+            merge_synthetic_hierarchy_references(
+                transaction,
+                version_id,
+                target_version_id,
+                preserve_target_catalog,
+            )
+            .await?;
+            if allow_source_absorption && item_type == "Series" {
+                key_sync_extra
+                    .repointed_descendant_ids
+                    .extend(source_series_child_entities);
+            }
+            if let Some(old_key) = remove_redundant_synthetic_hierarchy_version(
+                transaction,
+                version_id,
+                presentation_id,
+                current_entity_id,
+                target_version_id,
+            )
+            .await?
+                && allow_source_absorption
+            {
+                key_sync_extra
+                    .absorbed_source_keys
+                    .push((old_key, target_entity_id));
+            }
+            canonical_version_id = target_version_id;
+        } else {
+            if is_synthetic {
                 let target_synthetic = sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS (SELECT 1 FROM media_versions WHERE entity_id = $1 AND is_synthetic = TRUE)",
                 )
@@ -602,110 +1321,140 @@ pub(super) async fn canonical_entity_for_version(
                 if target_synthetic {
                     return Err(AppError::InternalError(
                         "Cannot merge two synthetic hierarchy entities with the same provider identity"
-                        .into(),
+                            .into(),
                     ));
                 }
-                move_presentation_to_entity(
-                    transaction,
-                    presentation_id,
-                    current_entity_id,
-                    target_entity_id,
-                )
-                .await?;
             }
-        } else {
-            move_presentation_to_entity(
+            if let Some(old_key) = move_presentation_to_entity(
                 transaction,
                 presentation_id,
                 current_entity_id,
                 target_entity_id,
             )
-            .await?;
+            .await?
+                && allow_source_absorption
+            {
+                key_sync_extra
+                    .absorbed_source_keys
+                    .push((old_key, target_entity_id));
+            }
         }
         current_entity_id = target_entity_id;
     }
 
-    // Resolve the target under the existing identity locks first. Rebuild its
-    // bindings in the same transaction as the JSON replacement, including {}.
-    if replace_provider_ids {
-        sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = $1")
-            .bind(current_entity_id)
-            .execute(&mut **transaction)
-            .await?;
-    }
-    let mut rejected_providers = HashSet::new();
-    for (provider, external_id) in identities {
-        let target_conflict = sqlx::query_scalar::<_, bool>(
-            r#"SELECT EXISTS (
-                   SELECT 1
-                     FROM media_entity_provider_ids
-                    WHERE entity_id = $1
-                      AND provider = $2
-                      AND external_id <> $3
-               )"#,
-        )
-        .bind(current_entity_id)
-        .bind(&provider)
-        .bind(&external_id)
-        .fetch_one(&mut **transaction)
-        .await?;
-        if target_conflict {
-            rejected_providers.insert(provider);
-            continue;
-        }
-        let identity_owner = sqlx::query_scalar::<_, Uuid>(
-            r#"SELECT entity_id
-                 FROM media_entity_provider_ids
-                WHERE library_id = $1
-                  AND media_type = $2
-                  AND provider = $3
-                  AND external_id = $4"#,
-        )
-        .bind(library_id)
-        .bind(&item_type)
-        .bind(&provider)
-        .bind(&external_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
-        if identity_owner.is_some_and(|owner| owner != current_entity_id) {
-            // Do not expose an identifier on this entity when its normalized
-            // owner is a different canonical work.
-            rejected_providers.insert(provider);
-            continue;
-        }
-        sqlx::query(
-            r#"INSERT INTO media_entity_provider_ids
-                   (entity_id, library_id, media_type, provider, external_id)
-               VALUES ($1, $2, $3, $4, $5)
-               ON CONFLICT DO NOTHING"#,
-        )
-        .bind(current_entity_id)
-        .bind(library_id)
-        .bind(&item_type)
-        .bind(provider)
-        .bind(external_id)
-        .execute(&mut **transaction)
-        .await?;
-    }
-    let mut canonical_provider_ids = provider_ids.cloned();
-    if let Some(provider_ids) = canonical_provider_ids
-        .as_mut()
-        .and_then(JsonValue::as_object_mut)
-    {
-        provider_ids
-            .retain(|provider, _| !rejected_providers.contains(&provider.to_ascii_lowercase()));
-    }
-    Ok(CanonicalVersion {
+    let effective_write_bindings =
+        write_provider_bindings && !(redirected_to_existing_entity && target_is_locked);
+    let canonical_provider_ids = bind_canonical_provider_ids(
+        transaction,
+        current_entity_id,
+        library_id,
+        &item_type,
+        identities,
+        provider_ids,
+        replace_provider_ids && !redirected_to_existing_entity,
+        effective_write_bindings,
+    )
+    .await?;
+
+    Ok(CanonicalResolution::Resolved(CanonicalVersion {
         entity_id: current_entity_id,
         version_id: canonical_version_id,
         provider_ids: canonical_provider_ids,
-    })
+        locked_descendant_entity_ids,
+        key_sync_extra,
+        unlocked_descendant_representative_ids,
+        redirected_to_existing_entity,
+        target_is_locked,
+        source_conflicted,
+    }))
 }
 
 pub(super) struct CanonicalVersion {
     pub(super) entity_id: Uuid,
     pub(super) version_id: Uuid,
     pub(super) provider_ids: Option<JsonValue>,
+    pub(super) locked_descendant_entity_ids: Vec<Uuid>,
+    pub(super) key_sync_extra: crate::repo::user_data_key::KeySyncExtra,
+    pub(super) unlocked_descendant_representative_ids: Vec<Uuid>,
+    pub(super) redirected_to_existing_entity: bool,
+    pub(super) target_is_locked: bool,
+    pub(super) source_conflicted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachCanonicalOutcome {
+    /// Successfully bound `version_id` onto `expected_target_entity_id`; returns
+    /// the surviving addressable version ID.
+    Attached(Uuid),
+    /// The expected target entity was deleted, reset, or rejected by stronger
+    /// provider conflict rules; transaction was rolled back cleanly with zero
+    /// mutations so caller should proceed with a normal scrape.
+    TargetChanged,
+}
+
+/// Conditionally bind `version_id` onto `expected_target_entity_id` using the
+/// incoming file's own `incoming_provider_ids` so all stronger-provider conflict
+/// checks in [`canonical_entity_for_version_with_options`] remain enforced.
+///
+/// After acquiring entity locks (and BEFORE moving any presentation), verifies
+/// that `expected_target_entity_id` still exists, still owns at least one
+/// matching incoming provider identity, has zero provider conflicts, and (when
+/// `expected_episode_coords` is provided) both target and source still hold the
+/// expected Episode coordinates. Rolls back cleanly and returns
+/// [`AttachCanonicalOutcome::TargetChanged`] on any mismatch.
+pub async fn attach_version_to_existing_entity(
+    pool: &PgPool,
+    version_id: Uuid,
+    expected_target_entity_id: Uuid,
+    incoming_provider_ids: &JsonValue,
+    expected_episode_coords: Option<(Uuid, i32, i32)>,
+) -> AppResult<AttachCanonicalOutcome> {
+    let incoming_identities = trusted_provider_ids(incoming_provider_ids);
+    if incoming_identities.is_empty() {
+        return Ok(AttachCanonicalOutcome::TargetChanged);
+    }
+
+    let mut transaction = pool.begin().await?;
+    let CanonicalResolution::Resolved(canonical) = canonical_entity_for_version_with_options(
+        &mut transaction,
+        version_id,
+        Some(incoming_provider_ids),
+        CanonicalResolveOptions {
+            replace_provider_ids: false,
+            write_provider_bindings: false,
+            will_sync_key: true,
+            expected_target: Some((expected_target_entity_id, expected_episode_coords)),
+            abort_if_source_locked: false,
+            reset_before_identify: false,
+        },
+    )
+    .await?
+    else {
+        transaction.rollback().await?;
+        return Ok(AttachCanonicalOutcome::TargetChanged);
+    };
+
+    if canonical.entity_id != expected_target_entity_id {
+        transaction.rollback().await?;
+        return Ok(AttachCanonicalOutcome::TargetChanged);
+    }
+
+    if !canonical.locked_descendant_entity_ids.is_empty()
+        || canonical.key_sync_extra.has_pending_work()
+    {
+        let mut entities_to_sync = canonical.locked_descendant_entity_ids;
+        entities_to_sync.sort_unstable();
+        entities_to_sync.dedup();
+        crate::repo::user_data_key::sync_locked_entities_user_data_keys(
+            &mut transaction,
+            &entities_to_sync,
+            &canonical.key_sync_extra,
+            crate::repo::user_data_key::KeySyncMode::Enrich,
+        )
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(AttachCanonicalOutcome::Attached(canonical.version_id))
 }
 
 /// Return the one client-visible synthetic version for a canonical TV
@@ -737,10 +1486,15 @@ pub async fn canonical_hierarchy_version_id(
 /// When two synthetic series or season entities resolve to one provider
 /// identity, retain one addressable hierarchy version and repoint all
 /// descendants before moving the duplicate presentation to that entity.
+///
+/// When `preserve_target_catalog` is true (target Series is locked or source
+/// was manually re-identified), discard the source's stale remote episode
+/// catalogue without overwriting the surviving target's catalogue.
 async fn merge_synthetic_hierarchy_references(
     transaction: &mut Transaction<'_, Postgres>,
     source_version_id: Uuid,
     target_version_id: Uuid,
+    preserve_target_catalog: bool,
 ) -> AppResult<()> {
     for column in ["parent_id", "series_id", "season_id"] {
         sqlx::query(trusted_sql!(
@@ -752,28 +1506,24 @@ async fn merge_synthetic_hierarchy_references(
         .await?;
     }
 
-    sqlx::query(
-        r#"INSERT INTO remote_episode_catalog (
-               series_id, provider, season_number, episode_number, name,
-               overview, premiere_date, production_year, updated_at
-           )
-           SELECT $2, provider, season_number, episode_number, name,
-                  overview, premiere_date, production_year, updated_at
-             FROM remote_episode_catalog
-            WHERE series_id = $1
-           ON CONFLICT (series_id, season_number, episode_number)
-           DO UPDATE SET
-               provider = EXCLUDED.provider,
-               name = EXCLUDED.name,
-               overview = EXCLUDED.overview,
-               premiere_date = EXCLUDED.premiere_date,
-               production_year = EXCLUDED.production_year,
-               updated_at = EXCLUDED.updated_at"#,
-    )
-    .bind(source_version_id)
-    .bind(target_version_id)
-    .execute(&mut **transaction)
-    .await?;
+    if !preserve_target_catalog {
+        sqlx::query(
+            r#"INSERT INTO remote_episode_catalog (
+                   series_id, provider, season_number, episode_number, name,
+                   overview, premiere_date, production_year, updated_at
+               )
+               SELECT $2, provider, season_number, episode_number, name,
+                      overview, premiere_date, production_year, updated_at
+                 FROM remote_episode_catalog
+                WHERE series_id = $1
+               ON CONFLICT (series_id, season_number, episode_number)
+               DO NOTHING"#,
+        )
+        .bind(source_version_id)
+        .bind(target_version_id)
+        .execute(&mut **transaction)
+        .await?;
+    }
     sqlx::query("DELETE FROM remote_episode_catalog WHERE series_id = $1")
         .bind(source_version_id)
         .execute(&mut **transaction)
@@ -781,9 +1531,10 @@ async fn merge_synthetic_hierarchy_references(
     Ok(())
 }
 
-/// Move references before deleting the old versions. Multiple sources can
-/// share a survivor, so rank progress including the survivor itself and
-/// aggregate flags independently. The old rows cascade on version deletion.
+/// Move version-scoped runtime references (`sessions`, `activity_log`) before
+/// deleting old versions. User playstate, collection membership, and playlist
+/// entries are content-addressed via `media_entities.user_data_key` and survive
+/// version deletion without per-version migration.
 pub(super) async fn migrate_version_references(
     tx: &mut Transaction<'_, Postgres>,
     old_ids: &[Uuid],
@@ -792,62 +1543,7 @@ pub(super) async fn migrate_version_references(
     if old_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        r#"WITH mapping AS (
-               SELECT * FROM UNNEST($1::uuid[], $2::uuid[]) AS m(old_id, new_id)
-               UNION SELECT id, id FROM UNNEST($2::uuid[]) AS target(id)
-           ), locked AS (
-               SELECT u.*, m.new_id FROM user_item_data u
-               JOIN mapping m ON m.old_id = u.item_id
-               ORDER BY u.user_id, u.item_id FOR UPDATE OF u
-           )
-           INSERT INTO user_item_data (
-               user_id, item_id, playback_position_ticks, play_count, is_favorite,
-               played, last_played_date, rating, hide_from_resume, playback_position_updated_at
-           )
-           SELECT DISTINCT ON (user_id, new_id)
-                  user_id, new_id, playback_position_ticks, MAX(play_count) OVER siblings,
-                  BOOL_OR(is_favorite) OVER siblings, BOOL_OR(played) OVER siblings,
-                  last_played_date, COALESCE(rating, MAX(rating) OVER siblings),
-                  hide_from_resume, playback_position_updated_at
-           FROM locked
-           WINDOW siblings AS (PARTITION BY user_id, new_id)
-           ORDER BY user_id, new_id, last_played_date DESC NULLS LAST,
-                    playback_position_updated_at DESC NULLS LAST, (item_id = new_id) DESC, item_id
-           ON CONFLICT (user_id, item_id) DO UPDATE SET
-               playback_position_ticks = EXCLUDED.playback_position_ticks,
-               play_count = EXCLUDED.play_count,
-               is_favorite = EXCLUDED.is_favorite,
-               played = EXCLUDED.played,
-               last_played_date = EXCLUDED.last_played_date,
-               rating = EXCLUDED.rating,
-               hide_from_resume = EXCLUDED.hide_from_resume,
-               playback_position_updated_at = EXCLUDED.playback_position_updated_at"#,
-    )
-    .bind(old_ids)
-    .bind(new_ids)
-    .execute(&mut **tx)
-    .await?;
-
-    sqlx::query(
-        r#"INSERT INTO collection_items (collection_id, item_id, sort_order, added_at)
-           SELECT DISTINCT ON (c.collection_id, m.new_id)
-                  c.collection_id, m.new_id, c.sort_order, c.added_at
-             FROM collection_items c
-             JOIN UNNEST($1::uuid[], $2::uuid[]) AS m(old_id, new_id) ON c.item_id = m.old_id
-            ORDER BY c.collection_id, m.new_id, c.sort_order, c.added_at
-           ON CONFLICT (collection_id, item_id) DO UPDATE SET
-               sort_order = EXCLUDED.sort_order, added_at = EXCLUDED.added_at
-           WHERE (EXCLUDED.sort_order, EXCLUDED.added_at)
-               < (collection_items.sort_order, collection_items.added_at)"#,
-    )
-    .bind(old_ids)
-    .bind(new_ids)
-    .execute(&mut **tx)
-    .await?;
-
     for (table, column) in [
-        ("playlist_items", "item_id"),
         ("sessions", "now_playing_item_id"),
         ("activity_log", "item_id"),
     ] {
@@ -867,13 +1563,15 @@ pub(super) async fn migrate_version_references(
 /// Remove the duplicate, non-playable hierarchy node after its children have
 /// been repointed. Synthetic containers are singleton presentations, so
 /// retaining both versions would expose the same Series/Season twice.
+/// Returns the deleted entity's `user_data_key` so the outer transaction can
+/// merge it once at the end under the unified key-sync lifecycle.
 async fn remove_redundant_synthetic_hierarchy_version(
     transaction: &mut Transaction<'_, Postgres>,
     source_version_id: Uuid,
     source_presentation_id: Uuid,
     source_entity_id: Uuid,
     target_version_id: Uuid,
-) -> AppResult<()> {
+) -> AppResult<Option<String>> {
     let (presentation_versions, entity_versions): (i64, i64) = sqlx::query_as(
         r#"SELECT
                (SELECT COUNT(*) FROM media_versions WHERE presentation_id = $1),
@@ -888,6 +1586,12 @@ async fn remove_redundant_synthetic_hierarchy_version(
             "Refusing to remove a non-singleton synthetic hierarchy presentation".into(),
         ));
     }
+
+    let source_entity_key: Option<String> =
+        sqlx::query_scalar("SELECT user_data_key FROM media_entities WHERE id = $1")
+            .bind(source_entity_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
 
     migrate_version_references(transaction, &[source_version_id], &[target_version_id]).await?;
 
@@ -907,7 +1611,7 @@ async fn remove_redundant_synthetic_hierarchy_version(
         .bind(source_entity_id)
         .execute(&mut **transaction)
         .await?;
-    Ok(())
+    Ok(source_entity_key)
 }
 
 pub(super) fn trusted_provider_ids(provider_ids: &JsonValue) -> Vec<(String, String)> {
@@ -1081,6 +1785,24 @@ pub async fn merge_versions_into_primary(
         .await?;
     }
     let removed_image_paths: Vec<String> = if !secondary_entity_ids.is_empty() {
+        let unused_secondary_entities: Vec<(Uuid, String)> = sqlx::query_as(
+            r#"SELECT entity.id, entity.user_data_key
+               FROM media_entities entity
+               WHERE entity.id = ANY($1)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM media_versions version WHERE version.entity_id = entity.id
+                 )
+               ORDER BY entity.id"#,
+        )
+        .bind(&secondary_entity_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let provisional_source_keys: Vec<String> = unused_secondary_entities
+            .iter()
+            .filter_map(|(id, key)| {
+                (*key == crate::repo::user_data_key::entity_fallback_key(*id)).then(|| key.clone())
+            })
+            .collect();
         sqlx::query(
             r#"DELETE FROM media_entities entity
                WHERE entity.id = ANY($1)
@@ -1090,6 +1812,12 @@ pub async fn merge_versions_into_primary(
         )
         .bind(&secondary_entity_ids)
         .execute(&mut *tx)
+        .await?;
+        crate::repo::user_data_key::merge_absorbed_entity_keys_into_target(
+            &mut tx,
+            &provisional_source_keys,
+            primary_entity_id,
+        )
         .await?;
         sqlx::query_scalar(
             r#"DELETE FROM images image
