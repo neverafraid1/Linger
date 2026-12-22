@@ -324,6 +324,19 @@ export default function Layout() {
               <Search className="h-4 w-4" />
             </Button>
 
+            <a
+              href="https://github.com/neverafraid1/Linlang"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="GitHub"
+              aria-label="GitHub 仓库"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/30"
+            >
+              <svg viewBox="0 0 24 24" fill="currentColor" className="h-4 w-4" aria-hidden="true">
+                <path d="M12 .5C5.648.5.5 5.648.5 12c0 5.084 3.292 9.395 7.865 10.918.575.106.785-.25.785-.556 0-.274-.01-1-.015-1.962-3.2.695-3.875-1.542-3.875-1.542-.523-1.328-1.277-1.682-1.277-1.682-1.044-.714.079-.7.079-.7 1.154.081 1.762 1.185 1.762 1.185 1.026 1.758 2.692 1.25 3.348.956.104-.743.402-1.25.73-1.538-2.555-.29-5.242-1.278-5.242-5.687 0-1.256.449-2.283 1.185-3.088-.119-.291-.514-1.461.112-3.046 0 0 .967-.31 3.168 1.18a11.03 11.03 0 0 1 2.885-.388c.979.005 1.965.132 2.885.388 2.2-1.49 3.166-1.18 3.166-1.18.628 1.585.233 2.755.114 3.046.738.805 1.184 1.832 1.184 3.088 0 4.42-2.691 5.393-5.254 5.678.413.356.781 1.058.781 2.132 0 1.54-.014 2.782-.014 3.16 0 .309.208.668.791.555C20.212 21.391 23.5 17.082 23.5 12 23.5 5.648 18.352.5 12 .5Z" />
+              </svg>
+            </a>
+
             <Button
               variant="ghost"
               size="icon"

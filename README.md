@@ -2,7 +2,7 @@
 
 Linlang 是一款轻量、高速、兼容 **Emby** 客户端的视频媒体服务器，适合在 NAS 或个人服务器上自建影视库。
 
-它专注于媒体库管理与客户端协议兼容，不内置网页播放器，配合你习惯的 Emby 客户端（如 CapyPlayer、Infuse、Hills、VidHub、SenPlayer 等）即可获得流畅的观影体验。
+它专注于媒体库管理与客户端协议兼容，不内置网页播放器，配合你习惯的 Emby 客户端（如 CapyPlayer、Infuse、Hills、SenPlayer 等）即可获得流畅的观影体验。
 
 ## 特点
 
@@ -122,6 +122,12 @@ docker compose up -d
   ```
 - **从 Emby 迁移 / 备份与恢复**：详见 [从 Emby 迁移](docs/emby-migration.md) 与 [备份与恢复](docs/backup-and-restore.md)。
 - **参与开发与源码构建**：详见 [开发指南](docs/development.md)。
+
+---
+
+## 问题反馈
+
+使用过程中遇到 Bug、客户端兼容性问题或有功能建议，欢迎直接提交 [GitHub Issue](https://github.com/neverafraid1/Linlang/issues)。
 
 ---
 
