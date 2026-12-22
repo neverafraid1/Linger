@@ -2,6 +2,7 @@ pub mod access;
 pub mod activity;
 pub mod backup;
 pub mod browse;
+pub mod clouddrive;
 pub mod collections;
 pub mod devices;
 pub mod display;

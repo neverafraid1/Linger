@@ -23,13 +23,14 @@ pub use hierarchy::{
 };
 pub use lookup::{
     CatchUpEpisodeRow, MarkerEpisodeRow, MarkerSeriesRow, ScannerMediaItemRow,
-    count_library_physical_versions, entity_id_for_version, existing_version_ids,
-    find_synthetic_season_by_number, find_synthetic_series_by_name_and_year, get_ancestors,
-    get_by_entity_ids, get_by_entity_media_source_id, get_by_id, get_by_ids, get_by_path,
-    get_by_path_in_library, get_by_presentation_ids, get_by_public_id, get_by_public_ids,
-    get_episode_ids_by_seasons, get_episode_ids_by_series, get_item_tree_ids, get_item_tree_paths,
-    get_provider_ids_for_version, get_recursive_refresh_version_ids, get_scanner_items_by_paths,
-    get_similar_items, is_version_locked, list_episode_intros, list_library_physical_paths_after,
+    count_library_paths_under_prefix, count_library_physical_versions, entity_id_for_version,
+    existing_version_ids, find_synthetic_season_by_number, find_synthetic_series_by_name_and_year,
+    get_ancestors, get_by_entity_ids, get_by_entity_media_source_id, get_by_id, get_by_ids,
+    get_by_path, get_by_path_in_library, get_by_presentation_ids, get_by_public_id,
+    get_by_public_ids, get_episode_ids_by_seasons, get_episode_ids_by_series, get_item_tree_ids,
+    get_item_tree_paths, get_provider_ids_for_version, get_recursive_refresh_version_ids,
+    get_scanner_items_by_paths, get_similar_items, is_version_locked, list_episode_intros,
+    list_library_paths_under_prefix, list_library_physical_paths_after,
     list_library_video_items_after, list_marker_episodes, list_marker_series,
     list_orphaned_synthetic_seasons, list_orphaned_synthetic_series,
     list_recent_episodes_for_catch_up_page, movie_version_ids_by_provider, version_ids_by_paths,
@@ -40,13 +41,15 @@ pub use versions::{
     MergeVersionsResult, canonical_hierarchy_version_id, merge_versions_into_primary,
 };
 pub use write::{
-    DeletedMediaCleanup, MediaItemInsert, MediaItemUpdate, add_entity_tags_for_version, delete,
-    delete_many, edit_media_streams, insert, invalidate_media_info_for_version,
-    mark_chapters_probed_empty, merge_chapter_images, merge_intro_markers, persist_probed_media,
-    remove_alternate_media_sources, remove_entity_tags_for_version,
-    reset_metadata_fields_for_versions, reset_provider_identity_for_version, set_item_public,
-    update_chapters, update_media_info, update_metadata, update_scanned_display_name,
-    update_strm_target, update_tv_episode_structure, update_version_path,
+    DeletedMediaCleanup, MediaItemInsert, MediaItemUpdate, RenamedPathOutcome,
+    add_entity_tags_for_version, delete, delete_many, delete_orphaned_synthetic_tv_containers,
+    edit_media_streams, insert, invalidate_media_info_for_version, mark_chapters_probed_empty,
+    merge_chapter_images, merge_intro_markers, migrate_renamed_directory_paths,
+    migrate_renamed_file_path, persist_probed_media, remove_alternate_media_sources,
+    remove_entity_tags_for_version, reset_metadata_fields_for_versions,
+    reset_provider_identity_for_version, set_item_public, sync_external_subtitles, update_chapters,
+    update_media_info, update_metadata, update_scanned_display_name, update_strm_target,
+    update_tv_episode_structure, update_version_path,
 };
 
 pub(super) const MEDIA_ITEM_FROM: &str = r#"

@@ -116,7 +116,29 @@ pub(crate) async fn start_fs_watcher(
     let state_for_events = app_state.clone();
     let intro_event_running = Arc::new(AtomicBool::new(false));
     tokio::spawn(async move {
-        while let Some(event) = debounced_rx.recv().await {
+        let mut delete_retry_interval = tokio::time::interval(DELETE_RETRY_INTERVAL);
+        delete_retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        delete_retry_interval.tick().await;
+        let mut delete_retries = std::collections::VecDeque::<PendingDeleteRetry>::new();
+
+        loop {
+            let maybe_event = tokio::select! {
+                _ = delete_retry_interval.tick(), if !delete_retries.is_empty() => {
+                    drain_due_delete_retries(
+                        &state_for_events,
+                        &pending_for_events,
+                        &notify_for_events,
+                        &deleted_media_tx,
+                        &mut delete_retries,
+                    )
+                    .await;
+                    continue;
+                }
+                ev = debounced_rx.recv() => ev,
+            };
+            let Some(event) = maybe_event else {
+                break;
+            };
             debug!("FS event: {:?} at {}", event.kind, event.path.display());
 
             if matches!(
@@ -207,8 +229,25 @@ pub(crate) async fn start_fs_watcher(
                 continue;
             }
 
+            if let emby_core::state::FsEventKind::Renamed { from } = &event.kind
+                && let Some(library_id) = event.library_id
+            {
+                handle_renamed_fs_event(
+                    &state_for_events,
+                    library_id,
+                    from,
+                    &event.path,
+                    &pending_for_events,
+                    &notify_for_events,
+                    &deleted_media_tx,
+                    &mut delete_retries,
+                )
+                .await;
+                continue;
+            }
+
             // 文件删除事件（或平台在重命名源路径上发出的已不存在路径 Modified 事件）：
-            // 直接从数据库移除，不需要全量扫描
+            // 统一经过防误删比例保护与失败重试处理，不盲目触发全量扫描
             let treat_as_deleted = matches!(&event.kind, emby_core::state::FsEventKind::Deleted)
                 || (matches!(&event.kind, emby_core::state::FsEventKind::Modified)
                     && matches!(
@@ -216,33 +255,17 @@ pub(crate) async fn start_fs_watcher(
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound
                     ));
             if treat_as_deleted {
-                // Process indexed deletes on this bounded receiver instead of
-                // spawning one task per file. A bulk directory removal can
-                // otherwise create hundreds of thousands of parked tasks.
-                match remove_deleted_media_item(&state_for_events, event.library_id, &event.path)
-                    .await
-                {
-                    DeletedMediaRemovalOutcome::Removed(removed) => {
-                        if let Err(error) = deleted_media_tx.send(removed).await {
-                            warn!("Deleted-media refresh worker stopped unexpectedly");
-                            let removed = error.0;
-                            let mut fallback = std::collections::HashMap::new();
-                            fallback.insert(
-                                removed.library_id,
-                                PendingLibraryRemovals {
-                                    item_ids: vec![removed.public_id],
-                                    change_count: 1,
-                                },
-                            );
-                            flush_deleted_media_events(&state_for_events, &mut fallback).await;
-                        }
-                    }
-                    DeletedMediaRemovalOutcome::NotIndexed => {
-                        queue_scan_request(&pending_for_events, event.library_id, None).await;
-                        notify_for_events.notify_one();
-                    }
-                    DeletedMediaRemovalOutcome::BlockedByMountProtection => {}
-                }
+                handle_deleted_fs_event(
+                    &state_for_events,
+                    event.library_id,
+                    &event.path,
+                    &pending_for_events,
+                    &notify_for_events,
+                    &deleted_media_tx,
+                    &mut delete_retries,
+                    0,
+                )
+                .await;
                 continue;
             }
 
@@ -253,6 +276,7 @@ pub(crate) async fn start_fs_watcher(
                 emby_core::state::FsEventKind::Created
                 | emby_core::state::FsEventKind::Modified => {
                     if let Some(library_id) = event.library_id {
+                        state_for_events.unmark_recently_deleted_path(library_id, &event.path);
                         queue_incremental_scan_request(&pending_for_events, library_id, event.path)
                             .await;
                     } else {
@@ -606,10 +630,39 @@ pub(crate) async fn queue_scan_request_with_path(
         }
         match incremental_path {
             Some(path) if !request.full_scan => {
-                request.incremental_paths.insert(path);
+                let already_covered = request
+                    .incremental_paths
+                    .iter()
+                    .any(|existing| existing != &path && path.starts_with(existing));
+                if !already_covered {
+                    request.incremental_paths.insert(path);
+                }
                 if request.incremental_paths.len() > MAX_INCREMENTAL_SCAN_PATHS {
-                    request.incremental_paths.clear();
-                    request.full_scan = true;
+                    // Collapse file paths in the same folder to their parent
+                    // directories and deduplicate parent/child directories.
+                    let collapsed_dirs: std::collections::HashSet<PathBuf> = request
+                        .incremental_paths
+                        .drain()
+                        .map(|p| collapse_incremental_target_dir(&p))
+                        .collect();
+                    let minimized = minimize_scan_candidates(collapsed_dirs);
+                    if minimized.len() <= MAX_INCREMENTAL_SCAN_PATHS {
+                        request.incremental_paths.extend(minimized);
+                    } else {
+                        // Split large bursts into bounded targeted incremental batches
+                        // instead of degrading into a full recursive cloud-drive scan.
+                        let mut chunks = minimized.chunks(MAX_INCREMENTAL_SCAN_PATHS);
+                        if let Some(first_chunk) = chunks.next() {
+                            request
+                                .incremental_paths
+                                .extend(first_chunk.iter().cloned());
+                        }
+                        for extra_chunk in chunks {
+                            let mut batch = PendingScan::default();
+                            batch.incremental_paths.extend(extra_chunk.iter().cloned());
+                            requests.push_back(batch);
+                        }
+                    }
                 }
             }
             Some(_) => {}
@@ -654,10 +707,566 @@ pub(crate) async fn take_scan_request(
     })
 }
 
+const DELETE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_FAILED_DELETE_RETRIES: usize = 128;
+const MAX_DELETE_RETRY_ATTEMPTS: u8 = 3;
+
+pub(crate) struct PendingDeleteRetry {
+    library_id: Option<uuid::Uuid>,
+    path: PathBuf,
+    attempts: u8,
+    retry_at: std::time::Instant,
+}
+
+fn enqueue_delete_retry(
+    retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
+    library_id: Option<uuid::Uuid>,
+    path: PathBuf,
+    next_attempt: u8,
+) {
+    if next_attempt > MAX_DELETE_RETRY_ATTEMPTS {
+        warn!(
+            path = %path.display(),
+            "Dropping realtime deletion event after {MAX_DELETE_RETRY_ATTEMPTS} failed DB retries"
+        );
+        return;
+    }
+    if retries.len() >= MAX_FAILED_DELETE_RETRIES {
+        retries.pop_front();
+    }
+    let delay = DELETE_RETRY_INTERVAL.saturating_mul(u32::from(next_attempt));
+    retries.push_back(PendingDeleteRetry {
+        library_id,
+        path,
+        attempts: next_attempt,
+        retry_at: std::time::Instant::now() + delay,
+    });
+}
+
+async fn drain_due_delete_retries(
+    state: &AppState,
+    pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
+    scan_notify: &tokio::sync::Notify,
+    deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
+    retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
+) {
+    let now = std::time::Instant::now();
+    let mut deferred = std::collections::VecDeque::new();
+    while let Some(item) = retries.pop_front() {
+        if item.retry_at > now {
+            deferred.push_back(item);
+            continue;
+        }
+        handle_deleted_fs_event(
+            state,
+            item.library_id,
+            &item.path,
+            pending_scans,
+            scan_notify,
+            deleted_media_tx,
+            &mut deferred,
+            item.attempts,
+        )
+        .await;
+    }
+    *retries = deferred;
+}
+
+async fn emit_deleted_media_event(
+    state: &AppState,
+    deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
+    removed: DeletedMediaEvent,
+) {
+    if let Err(error) = deleted_media_tx.send(removed).await {
+        warn!("Deleted-media refresh worker stopped unexpectedly");
+        let removed = error.0;
+        let mut fallback = std::collections::HashMap::new();
+        let mut batch = PendingLibraryRemovals {
+            item_ids: vec![removed.public_id],
+            change_count: 1,
+            ..Default::default()
+        };
+        if let Some(season_id) = removed.season_id {
+            batch.candidate_seasons.insert(season_id);
+        }
+        if let Some(series_id) = removed.series_id {
+            batch.candidate_series.insert(series_id);
+        }
+        fallback.insert(removed.library_id, batch);
+        flush_deleted_media_events(state, &mut fallback).await;
+    }
+}
+
+/// Handle a same-library `Renamed { from -> to }` event atomically by updating
+/// stored `path` values in PostgreSQL inside one transaction (preserving version
+/// IDs, `user_item_data`, playlists, and collections), then triggering an
+/// incremental scan on the destination for any sidecar/metadata updates.
+#[allow(clippy::too_many_arguments)]
+async fn handle_renamed_fs_event(
+    state: &AppState,
+    library_id: uuid::Uuid,
+    from: &Path,
+    to: &Path,
+    pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
+    scan_notify: &tokio::sync::Notify,
+    deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
+    delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
+) {
+    state.unmark_recently_deleted_path(library_id, to);
+    let to_meta = match tokio::fs::metadata(to).await {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Destination already vanished -> process source as deleted.
+            handle_deleted_fs_event(
+                state,
+                Some(library_id),
+                from,
+                pending_scans,
+                scan_notify,
+                deleted_media_tx,
+                delete_retries,
+                0,
+            )
+            .await;
+            return;
+        }
+        Err(error) => {
+            warn!(
+                library_id = %library_id,
+                from = %from.display(),
+                to = %to.display(),
+                %error,
+                "Cannot inspect rename destination; skipping rename"
+            );
+            return;
+        }
+    };
+
+    let from_str = from.to_string_lossy();
+    let to_str = to.to_string_lossy();
+
+    let migration_result = if to_meta.is_dir() {
+        emby_db::repo::items::migrate_renamed_directory_paths(
+            &state.db, library_id, &from_str, &to_str,
+        )
+        .await
+    } else if emby_scanner::formats::is_media_file(to) {
+        emby_db::repo::items::migrate_renamed_file_path(&state.db, library_id, &from_str, &to_str)
+            .await
+    } else {
+        // Sidecar (.nfo / .srt / image) rename: refresh both parent directories if present.
+        if let Some(old_parent) = from.parent().filter(|p| !p.as_os_str().is_empty())
+            && tokio::fs::try_exists(old_parent).await.unwrap_or(false)
+        {
+            queue_incremental_scan_request(pending_scans, library_id, from.to_path_buf()).await;
+        }
+        queue_incremental_scan_request(pending_scans, library_id, to.to_path_buf()).await;
+        scan_notify.notify_one();
+        return;
+    };
+
+    match migration_result {
+        Ok(outcome) if outcome.conflicted => {
+            warn!(
+                library_id = %library_id,
+                from = %from_str,
+                to = %to_str,
+                "In-place rename conflicted with existing target path; falling back to protected delete + scan"
+            );
+            handle_deleted_fs_event(
+                state,
+                Some(library_id),
+                from,
+                pending_scans,
+                scan_notify,
+                deleted_media_tx,
+                delete_retries,
+                0,
+            )
+            .await;
+            queue_incremental_scan_request(pending_scans, library_id, to.to_path_buf()).await;
+            scan_notify.notify_one();
+        }
+        Ok(outcome) => {
+            if outcome.migrated_count > 0 {
+                info!(
+                    library_id = %library_id,
+                    from = %from_str,
+                    to = %to_str,
+                    migrated = outcome.migrated_count,
+                    "Migrated renamed media path(s) in-place, preserving user watch data"
+                );
+                state.invalidate_media_read_cache().await;
+                let updated_ids: Vec<String> = outcome
+                    .affected_public_ids
+                    .iter()
+                    .take(MAX_LIBRARY_CHANGED_ITEM_IDS)
+                    .map(ToString::to_string)
+                    .collect();
+                state.broadcast_ws(emby_core::state::WsMessage {
+                    message_type: "LibraryChanged".into(),
+                    data: serde_json::json!({
+                        "ItemsAdded": [],
+                        "ItemsRemoved": [],
+                        "ItemsUpdated": updated_ids,
+                        "FoldersAddedTo": [],
+                        "FoldersRemovedFrom": [],
+                        "IsEmpty": false,
+                    }),
+                    message_id: uuid::Uuid::new_v4().to_string(),
+                });
+            }
+            // Queue incremental scan on destination to pick up any updated NFO/subtitles/artwork
+            // or newly moved unindexed files.
+            queue_incremental_scan_request(pending_scans, library_id, to.to_path_buf()).await;
+            scan_notify.notify_one();
+        }
+        Err(error) => {
+            warn!(
+                library_id = %library_id,
+                from = %from_str,
+                to = %to_str,
+                %error,
+                "Failed to migrate renamed media path(s) in database; preserving catalog until next scan"
+            );
+        }
+    }
+}
+
+/// Unified realtime deletion handler shared by CloudDrive2 push events and
+/// native filesystem watchers, enforcing mount health, delete-ratio safety
+/// ceilings, library-scoped echo suppression, and bounded retries on DB errors.
+#[allow(clippy::too_many_arguments)]
+async fn handle_deleted_fs_event(
+    state: &AppState,
+    library_id: Option<uuid::Uuid>,
+    path: &Path,
+    pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
+    scan_notify: &tokio::sync::Notify,
+    deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
+    delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
+    attempt: u8,
+) {
+    if let Some(lib_id) = library_id
+        && state.was_recently_deleted_by_app(lib_id, path)
+    {
+        debug!(
+            library_id = %lib_id,
+            path = %path.display(),
+            "Silently ignoring echoed delete for recently app-deleted path"
+        );
+        return;
+    }
+
+    match remove_deleted_media_item(state, library_id, path).await {
+        DeletedMediaRemovalOutcome::Removed(removed) => {
+            emit_deleted_media_event(state, deleted_media_tx, removed).await;
+        }
+        DeletedMediaRemovalOutcome::Failed(error) => {
+            warn!(
+                path = %path.display(),
+                attempt,
+                %error,
+                "Realtime media deletion hit a database error; scheduling bounded retry"
+            );
+            enqueue_delete_retry(
+                delete_retries,
+                library_id,
+                path.to_path_buf(),
+                attempt.saturating_add(1),
+            );
+        }
+        DeletedMediaRemovalOutcome::BlockedByMountProtection => {}
+        DeletedMediaRemovalOutcome::NotIndexed => {
+            if emby_scanner::formats::is_media_file(path) {
+                debug!(
+                    path = %path.display(),
+                    "Silently ignoring delete for already-unindexed media file"
+                );
+            } else if emby_scanner::formats::is_nfo_file(path)
+                || emby_scanner::formats::is_subtitle_file(path)
+                || emby_scanner::formats::is_image_file(path)
+            {
+                if let (Some(lib_id), Some(parent)) = (
+                    library_id,
+                    path.parent().filter(|p| !p.as_os_str().is_empty()),
+                ) && tokio::fs::try_exists(parent).await.unwrap_or(false)
+                {
+                    queue_incremental_scan_request(pending_scans, lib_id, path.to_path_buf()).await;
+                    scan_notify.notify_one();
+                }
+            } else if let Some(lib_id) = library_id {
+                handle_deleted_directory_event(
+                    state,
+                    lib_id,
+                    path,
+                    deleted_media_tx,
+                    delete_retries,
+                    attempt,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// Protected bulk directory deletion shared by CloudDrive2 and native watchers.
+/// Enforces exact `evaluate_reconcile_delete_protection` BEFORE deleting ANY
+/// descendant so a missing sub-mount can never bypass the library's safety ceiling.
+pub(crate) async fn handle_deleted_directory_event(
+    state: &AppState,
+    library_id: uuid::Uuid,
+    dir_path: &Path,
+    deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
+    delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
+    attempt: u8,
+) {
+    let prefix = dir_path.to_string_lossy();
+    let direct_limit = crate::clouddrive_bridge::DIRECTORY_DELETE_DIRECT_LIMIT;
+    let first_page = match emby_db::repo::items::list_library_paths_under_prefix(
+        &state.db,
+        library_id,
+        &prefix,
+        (direct_limit + 1) as i64,
+    )
+    .await
+    {
+        Ok(paths) => paths,
+        Err(error) => {
+            warn!(
+                %library_id,
+                path = %prefix,
+                %error,
+                "Failed to list indexed descendants under deleted directory; scheduling bounded retry"
+            );
+            enqueue_delete_retry(
+                delete_retries,
+                Some(library_id),
+                dir_path.to_path_buf(),
+                attempt.saturating_add(1),
+            );
+            return;
+        }
+    };
+
+    // Check truncation BEFORE filtering suppressed app-deleted paths so a large
+    // directory cannot be misclassified as small.
+    let truncated = first_page.len() > direct_limit;
+    let non_suppressed: Vec<String> = first_page
+        .into_iter()
+        .filter(|child| !state.was_recently_deleted_by_app(library_id, Path::new(child)))
+        .collect();
+    if non_suppressed.is_empty() && !truncated {
+        debug!(
+            path = %prefix,
+            "Silently ignoring directory delete with no indexed descendants"
+        );
+        return;
+    }
+
+    // Confirm the directory itself is truly NotFound (not an I/O error or still present).
+    match tokio::fs::symlink_metadata(dir_path).await {
+        Ok(_) => {
+            debug!(
+                path = %prefix,
+                "Skipping realtime directory deletion because directory still exists on disk"
+            );
+            return;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(
+                path = %prefix,
+                %error,
+                "Blocking realtime directory deletion because path check returned a non-NotFound I/O error"
+            );
+            return;
+        }
+    }
+
+    let library = match emby_db::repo::libraries::get_by_id(&state.db, library_id).await {
+        Ok(Some(lib)) => lib,
+        Ok(None) => return,
+        Err(error) => {
+            warn!(
+                %library_id,
+                path = %prefix,
+                %error,
+                "Cannot load library metadata for directory delete protection; scheduling retry"
+            );
+            enqueue_delete_retry(
+                delete_retries,
+                Some(library_id),
+                dir_path.to_path_buf(),
+                attempt.saturating_add(1),
+            );
+            return;
+        }
+    };
+
+    let roots = configured_library_root_paths(&library.paths);
+    let sentinel = library_mount_sentinel_file(&library.options);
+    if let Some(root) = roots
+        .iter()
+        .filter(|r| dir_path.starts_with(r))
+        .max_by_key(|r| r.components().count())
+        && let Err(reason) =
+            check_library_mount_health(std::slice::from_ref(root), sentinel.as_deref()).await
+    {
+        warn!(
+            library = %library.name,
+            path = %prefix,
+            reason,
+            "Blocking realtime directory deletion because library mount health check failed"
+        );
+        return;
+    }
+
+    // Evaluate library-wide delete ratio protection against the FULL candidate count!
+    let missing_count = if truncated {
+        match emby_db::repo::items::count_library_paths_under_prefix(&state.db, library_id, &prefix)
+            .await
+        {
+            Ok(count) => count,
+            Err(error) => {
+                warn!(
+                    %library_id,
+                    path = %prefix,
+                    %error,
+                    "Cannot count indexed descendants for delete protection; scheduling retry"
+                );
+                enqueue_delete_retry(
+                    delete_retries,
+                    Some(library_id),
+                    dir_path.to_path_buf(),
+                    attempt.saturating_add(1),
+                );
+                return;
+            }
+        }
+    } else {
+        non_suppressed.len()
+    };
+
+    let existing_count = match count_library_physical_versions(&state.db, library_id).await {
+        Ok(count) => count,
+        Err(error) => {
+            warn!(
+                %library_id,
+                path = %prefix,
+                %error,
+                "Cannot count library items for delete protection; scheduling retry"
+            );
+            enqueue_delete_retry(
+                delete_retries,
+                Some(library_id),
+                dir_path.to_path_buf(),
+                attempt.saturating_add(1),
+            );
+            return;
+        }
+    };
+    let (delete_protect_min_items, delete_protect_max_ratio_percent) = {
+        let rt = state.runtime_config.read().await;
+        (
+            rt.scan_delete_protect_min_items,
+            rt.scan_delete_protect_max_ratio_percent,
+        )
+    };
+    let allow_mass_delete = library_option_bool(&library.options, "LinlangAllowMassDelete", false);
+    if let Err(reason) = evaluate_reconcile_delete_protection(
+        existing_count,
+        existing_count.saturating_sub(missing_count),
+        missing_count,
+        delete_protect_min_items,
+        delete_protect_max_ratio_percent,
+        allow_mass_delete,
+    ) {
+        warn!(
+            library = %library.name,
+            path = %prefix,
+            missing_count,
+            existing_count,
+            reason,
+            "Blocking realtime directory deletion to protect library catalog against mass data loss"
+        );
+        return;
+    }
+
+    // Safety checks passed: remove descendants in bounded pages without triggering
+    // a full recursive cloud-drive scan.
+    let mut batch = non_suppressed;
+    let max_pages = (missing_count / direct_limit.max(1)).saturating_add(4);
+    for _ in 0..max_pages {
+        if batch.is_empty() {
+            break;
+        }
+        let mut made_progress = false;
+        for child in batch {
+            let child_path = Path::new(&child);
+            if state.was_recently_deleted_by_app(library_id, child_path) {
+                continue;
+            }
+            match remove_deleted_media_item(state, Some(library_id), child_path).await {
+                DeletedMediaRemovalOutcome::Removed(removed) => {
+                    made_progress = true;
+                    emit_deleted_media_event(state, deleted_media_tx, removed).await;
+                }
+                DeletedMediaRemovalOutcome::Failed(error) => {
+                    warn!(
+                        %library_id,
+                        child = %child,
+                        %error,
+                        "Directory descendant deletion failed; scheduling bounded retry"
+                    );
+                    enqueue_delete_retry(
+                        delete_retries,
+                        Some(library_id),
+                        dir_path.to_path_buf(),
+                        attempt.saturating_add(1),
+                    );
+                    return;
+                }
+                DeletedMediaRemovalOutcome::NotIndexed
+                | DeletedMediaRemovalOutcome::BlockedByMountProtection => {}
+            }
+        }
+        if !truncated || !made_progress {
+            break;
+        }
+        match emby_db::repo::items::list_library_paths_under_prefix(
+            &state.db,
+            library_id,
+            &prefix,
+            direct_limit as i64,
+        )
+        .await
+        {
+            Ok(next_page) => {
+                batch = next_page
+                    .into_iter()
+                    .filter(|c| !state.was_recently_deleted_by_app(library_id, Path::new(c)))
+                    .collect();
+            }
+            Err(error) => {
+                warn!(%library_id, path = %prefix, %error, "Failed paging directory descendants; scheduling retry");
+                enqueue_delete_retry(
+                    delete_retries,
+                    Some(library_id),
+                    dir_path.to_path_buf(),
+                    attempt.saturating_add(1),
+                );
+                return;
+            }
+        }
+    }
+}
+
 pub(crate) enum DeletedMediaRemovalOutcome {
     Removed(DeletedMediaEvent),
     NotIndexed,
     BlockedByMountProtection,
+    Failed(String),
 }
 
 pub(crate) async fn remove_deleted_media_item(
@@ -676,7 +1285,7 @@ pub(crate) async fn remove_deleted_media_item(
         Ok(row) => row,
         Err(error) => {
             warn!("Failed to look up deleted media item {path_str}: {error}");
-            return DeletedMediaRemovalOutcome::NotIndexed;
+            return DeletedMediaRemovalOutcome::Failed(error.to_string());
         }
     };
     let Some(row) = row else {
@@ -792,7 +1401,7 @@ pub(crate) async fn remove_deleted_media_item(
         Ok(cleanup) => cleanup,
         Err(error) => {
             warn!("Failed to remove deleted item {path_str}: {error}");
-            return DeletedMediaRemovalOutcome::NotIndexed;
+            return DeletedMediaRemovalOutcome::Failed(error.to_string());
         }
     };
 
@@ -801,6 +1410,8 @@ pub(crate) async fn remove_deleted_media_item(
     DeletedMediaRemovalOutcome::Removed(DeletedMediaEvent {
         library_id: row.library_id,
         public_id: row.public_id,
+        season_id: row.season_id,
+        series_id: row.series_id,
     })
 }
 
@@ -891,42 +1502,110 @@ fn scan_is_cancelled(cancel_rx: &Option<watch::Receiver<bool>>) -> bool {
 }
 
 /// Reduce filesystem changes to the smallest set of containing directories to
-/// scan. Canonicalizes each library root once via `tokio::fs::canonicalize` and
-/// walks `ancestors()` for deleted directories so symlinks never block the Tokio
-/// executor or lose rebase matches.
+/// scan. Preserves shallow (non-recursive) targets when a file changes directly
+/// inside a library root and skips vanished subdirectories instead of climbing
+/// up to the library root.
+pub(crate) async fn incremental_scan_targets_async(
+    library_paths: &[PathBuf],
+    changed_paths: &std::collections::HashSet<PathBuf>,
+) -> Vec<emby_scanner::scanner::ScanTarget> {
+    use emby_scanner::scanner::ScanTarget;
+
+    let mut canonical_roots = Vec::with_capacity(library_paths.len());
+    for root in library_paths {
+        let canonical = tokio::fs::canonicalize(root).await.ok();
+        let exists = tokio::fs::try_exists(root).await.unwrap_or(false);
+        canonical_roots.push((root, canonical, exists));
+    }
+
+    let mut recursive_candidates = std::collections::HashSet::new();
+    let mut shallow_candidates = std::collections::HashSet::new();
+
+    for changed_path in changed_paths {
+        let meta = tokio::fs::symlink_metadata(changed_path).await;
+        let (target_dir, is_existing_dir, vanished) = match meta {
+            Ok(m) if m.is_dir() => (changed_path.as_path(), true, false),
+            Ok(_) => (changed_path.parent().unwrap_or(changed_path), false, false),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                (changed_path.parent().unwrap_or(changed_path), false, true)
+            }
+            Err(_) => (changed_path.parent().unwrap_or(changed_path), false, false),
+        };
+
+        let canonical_changed = canonicalize_existing_ancestor(target_dir).await;
+        let Some((matched_root, root_exists, candidate)) = canonical_roots
+            .iter()
+            .filter_map(|(root, canonical_root, root_exists)| {
+                rebase_watcher_directory_with_canonical(
+                    root,
+                    canonical_root.as_deref(),
+                    target_dir,
+                    canonical_changed.as_deref(),
+                )
+                .map(|candidate| (*root, *root_exists, candidate))
+            })
+            .max_by_key(|(root, _, _)| root.components().count())
+        else {
+            continue;
+        };
+
+        // If the library root exists on disk and the changed path vanished during
+        // debounce, do NOT climb up to its parent directory (which may be the
+        // library root and trigger a full recursive scan). Deletions are already
+        // processed by `Deleted` events.
+        if vanished && root_exists {
+            let is_sidecar_file = emby_scanner::formats::is_nfo_file(changed_path)
+                || emby_scanner::formats::is_subtitle_file(changed_path)
+                || emby_scanner::formats::is_image_file(changed_path);
+            if !is_sidecar_file {
+                continue;
+            }
+            // Sidecar deletions still refresh their surviving immediate directory.
+            if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+                continue;
+            }
+        }
+
+        if candidate == *matched_root {
+            // A change directly inside a library root (e.g. `/media/Movies/A.mkv`)
+            // MUST only shallow-scan the root directory, never recurse into every
+            // movie subdirectory!
+            let _ = is_existing_dir;
+            shallow_candidates.insert(candidate);
+        } else {
+            recursive_candidates.insert(candidate);
+        }
+    }
+
+    let minimized_recursive = minimize_scan_candidates(recursive_candidates);
+    let mut targets: Vec<ScanTarget> = minimized_recursive
+        .iter()
+        .cloned()
+        .map(ScanTarget::RecursiveDir)
+        .collect();
+
+    let mut shallow_sorted: Vec<PathBuf> = shallow_candidates.into_iter().collect();
+    shallow_sorted.sort();
+    for dir in shallow_sorted {
+        if minimized_recursive.iter().any(|rec| dir.starts_with(rec)) {
+            continue;
+        }
+        targets.push(ScanTarget::ShallowDir(dir));
+    }
+    targets.sort_by(|a, b| a.path().cmp(b.path()));
+    targets
+}
+
+#[cfg(test)]
 pub(crate) async fn incremental_scan_paths_async(
     library_paths: &[PathBuf],
     changed_paths: &std::collections::HashSet<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut canonical_roots = Vec::with_capacity(library_paths.len());
-    for root in library_paths {
-        let canonical = tokio::fs::canonicalize(root).await.ok();
-        canonical_roots.push((root, canonical));
-    }
-
-    let mut candidates = std::collections::HashSet::new();
-    for changed_path in changed_paths {
-        let changed_directory = changed_path.parent().unwrap_or(changed_path);
-        let canonical_changed = canonicalize_existing_ancestor(changed_directory).await;
-        let Some((_, candidate)) = canonical_roots
-            .iter()
-            .filter_map(|(root, canonical_root)| {
-                rebase_watcher_directory_with_canonical(
-                    root,
-                    canonical_root.as_deref(),
-                    changed_directory,
-                    canonical_changed.as_deref(),
-                )
-                .map(|candidate| (*root, candidate))
-            })
-            .max_by_key(|(root, _)| root.components().count())
-        else {
-            continue;
-        };
-        candidates.insert(candidate);
-    }
-
-    minimize_scan_candidates(candidates)
+    incremental_scan_targets_async(library_paths, changed_paths)
+        .await
+        .into_iter()
+        .map(|target| target.path().to_path_buf())
+        .collect()
 }
 
 async fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
@@ -1083,6 +1762,36 @@ async fn discover_tv_folder_local_metadata(
     (nfo_path, image_paths)
 }
 
+pub(crate) fn existing_item_needs_metadata_refresh(
+    is_incremental_scan: bool,
+    not_scraped: bool,
+    missing_images: bool,
+    missing_tvdb_crosswalk: bool,
+    has_local_nfo: bool,
+    has_local_images: bool,
+) -> bool {
+    if is_incremental_scan {
+        (not_scraped && has_local_nfo) || (missing_images && has_local_images)
+    } else {
+        not_scraped || missing_images || missing_tvdb_crosswalk
+    }
+}
+
+fn collapse_incremental_target_dir(path: &Path) -> PathBuf {
+    let looks_like_media_or_sidecar = emby_scanner::formats::is_media_file(path)
+        || emby_scanner::formats::is_nfo_file(path)
+        || emby_scanner::formats::is_subtitle_file(path)
+        || emby_scanner::formats::is_image_file(path);
+    if looks_like_media_or_sidecar {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// 扫描媒体库，把发现的文件写入数据库，并触发后续自动处理。
 pub(crate) async fn run_library_scan(
     state: &emby_core::state::AppState,
@@ -1094,7 +1803,9 @@ pub(crate) async fn run_library_scan(
 ) -> anyhow::Result<()> {
     use emby_db::repo::items::MediaItemInsert;
     use emby_db::repo::{items, libraries};
-    use emby_scanner::scanner::{ScanOptions, scan_directories_stream_with_options_cancelable};
+    use emby_scanner::scanner::{
+        ScanOptions, ScanTarget, scan_targets_stream_with_options_cancelable,
+    };
     use serde_json::json;
 
     if scan_is_cancelled(&cancel_rx) {
@@ -1135,6 +1846,9 @@ pub(crate) async fn run_library_scan(
             );
             break;
         }
+        let library_scan_lock = state.library_scan_lock(lib.id);
+        let _library_scan_guard = library_scan_lock.lock().await;
+
         let is_incremental_scan = incremental_paths.is_some();
         let library_paths = configured_library_root_paths(&lib.paths);
 
@@ -1149,18 +1863,25 @@ pub(crate) async fn run_library_scan(
         let mount_sentinel_file = library_mount_sentinel_file(opts);
         let allow_mass_delete = library_option_bool(opts, "LinlangAllowMassDelete", false);
 
-        let scan_paths = match incremental_paths {
+        let scan_targets = match incremental_paths {
             Some(paths) => {
-                let resolved = incremental_scan_paths_async(&library_paths, paths).await;
+                let resolved = incremental_scan_targets_async(&library_paths, paths).await;
                 if resolved.is_empty() {
-                    library_paths.clone()
-                } else {
-                    resolved
+                    debug!(
+                        library = %lib.name,
+                        library_id = %lib.id,
+                        "Incremental scan had no surviving target paths; skipping without full-library fallback"
+                    );
+                    continue;
                 }
+                resolved
             }
-            None => library_paths.clone(),
+            None => library_paths
+                .iter()
+                .cloned()
+                .map(ScanTarget::RecursiveDir)
+                .collect(),
         };
-        let is_incremental_scan = is_incremental_scan && scan_paths != library_paths;
 
         if !is_incremental_scan
             && let Err(reason) =
@@ -1177,10 +1898,10 @@ pub(crate) async fn run_library_scan(
 
         if is_incremental_scan {
             info!(
-                "Incrementally scanning library: {} ({}) across {} changed directories",
+                "Incrementally scanning library: {} ({}) across {} changed target(s)",
                 lib.name,
                 lib.id,
-                scan_paths.len()
+                scan_targets.len()
             );
         } else {
             info!("Scanning library: {} ({})", lib.name, lib.id);
@@ -1252,13 +1973,13 @@ pub(crate) async fn run_library_scan(
         // library scan overlap directory traversal with database ingestion
         // without retaining every DiscoveredItem in memory.
         let (scan_tx, mut scan_rx) = mpsc::channel(512);
-        let scan_paths_for_task = scan_paths.clone();
+        let scan_targets_for_task = scan_targets.clone();
         let scan_options_for_task = scan_opts.clone();
         let scan_semaphore = state.io_semaphore.clone();
         let cancel_rx_for_walk = cancel_rx.clone();
         let scan_task = tokio::spawn(async move {
-            scan_directories_stream_with_options_cancelable(
-                &scan_paths_for_task,
+            scan_targets_stream_with_options_cancelable(
+                &scan_targets_for_task,
                 scan_semaphore,
                 &scan_options_for_task,
                 &scan_tx,
@@ -1279,6 +2000,8 @@ pub(crate) async fn run_library_scan(
         // 同时收集"已存在但未刮削"的 item，也加入刮削队列
         let mut inserted = 0;
         let mut inserted_ids = Vec::new();
+        let mut updated_ids = Vec::new();
+        let mut updated_count = 0usize;
         let mut removed_public_ids = Vec::new();
         let mut removed_count = 0usize;
         let mut new_items = MetadataWorkQueue::new(extract_previews_after_scan)?;
@@ -1458,6 +2181,32 @@ pub(crate) async fn run_library_scan(
                     } else {
                         false
                     };
+                    // Synchronize sibling external subtitle additions/removals for
+                    // already-indexed media without disturbing embedded streams.
+                    if !(lib.r#type == "tvshows" && existing.r#type != "Episode") {
+                        let desired_external_subtitles =
+                            build_external_subtitle_streams(&discovered.subtitle_paths, &file_stem);
+                        if existing_external_subtitles_differ(
+                            &existing.media_streams,
+                            &desired_external_subtitles,
+                        ) && items::sync_external_subtitles(
+                            &state.db,
+                            existing.id,
+                            &desired_external_subtitles,
+                        )
+                        .await?
+                        {
+                            updated_count += 1;
+                            if updated_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
+                                updated_ids.push(existing.id);
+                            }
+                            debug!(
+                                item_id = %existing.id,
+                                name = %existing.name,
+                                "Synced external subtitle streams during library scan"
+                            );
+                        }
+                    }
                     if lib.r#type == "tvshows" && existing.r#type != "Episode" {
                         warn!(
                             "Rebuilding TV library item with wrong type: {} was {}",
@@ -1526,12 +2275,13 @@ pub(crate) async fn run_library_scan(
                             let series = HierarchyItem {
                                 id: series_id,
                                 needs_scrape: resolved.needs_scrape
-                                    || item_needs_image_scrape(
-                                        &row.r#type,
-                                        &row.image_tags,
-                                        opts,
-                                        &series_images,
-                                    ),
+                                    || ((!is_incremental_scan || !series_images.is_empty())
+                                        && item_needs_image_scrape(
+                                            &row.r#type,
+                                            &row.image_tags,
+                                            opts,
+                                            &series_images,
+                                        )),
                                 force_title_search: resolved.force_title_search,
                                 display_name: Some(if has_identity {
                                     row.name.clone()
@@ -1658,8 +2408,14 @@ pub(crate) async fn run_library_scan(
                                 && (media_streams_are_missing(&existing.media_streams)
                                     || strm_content_changed
                                     || local_file_size_changed));
-                        let needs_metadata =
-                            not_scraped || missing_images || missing_tvdb_crosswalk;
+                        let needs_metadata = existing_item_needs_metadata_refresh(
+                            is_incremental_scan,
+                            not_scraped,
+                            missing_images,
+                            missing_tvdb_crosswalk,
+                            discovered.nfo_path.is_some(),
+                            !discovered.image_paths.is_empty(),
+                        );
                         if needs_structure_update
                             || strm_content_changed
                             || local_file_size_changed
@@ -1720,8 +2476,14 @@ pub(crate) async fn run_library_scan(
                                 && (media_streams_are_missing(&existing.media_streams)
                                     || strm_content_changed
                                     || local_file_size_changed));
-                        let needs_metadata =
-                            not_scraped || missing_images || missing_tvdb_crosswalk;
+                        let needs_metadata = existing_item_needs_metadata_refresh(
+                            is_incremental_scan,
+                            not_scraped,
+                            missing_images,
+                            missing_tvdb_crosswalk,
+                            discovered.nfo_path.is_some(),
+                            !discovered.image_paths.is_empty(),
+                        );
                         if wants_media_info || (refresh_metadata && needs_metadata) {
                             debug!("Re-queuing incomplete item: {}", existing.name);
                             let existing_type = existing.r#type.clone();
@@ -2137,8 +2899,13 @@ pub(crate) async fn run_library_scan(
             }
         }
 
-        if lib.r#type == "tvshows" && !reconciliation_blocked {
-            let orphaned_public_ids = remove_orphaned_tv_hierarchy(state, lib.id).await?;
+        let deferred_orphan_prune = state.take_tv_orphan_prune_needed(lib.id);
+        if lib.r#type == "tvshows"
+            && !reconciliation_blocked
+            && (!is_incremental_scan || deferred_orphan_prune)
+        {
+            let orphaned_public_ids =
+                remove_orphaned_tv_hierarchy(state, lib.id, None, None).await?;
             if !orphaned_public_ids.is_empty() {
                 info!(
                     library = %lib.name,
@@ -2159,21 +2926,28 @@ pub(crate) async fn run_library_scan(
         // ── LibraryChanged 广播（防抖：只在有实际变化时广播一次）────────
         // 不在每个 item 插入时广播，而是整个库扫描完成后统一广播一次
         // 这样大批量入库时也只触发一次客户端刷新
-        if inserted > 0 || removed_count > 0 {
+        if inserted > 0 || removed_count > 0 || updated_count > 0 {
             let added_public_ids = if inserted <= MAX_LIBRARY_CHANGED_ITEM_IDS {
                 emby_db::repo::public_ids::media_version_public_ids(&state.db, &inserted_ids)
                     .await?
             } else {
                 Vec::new()
             };
+            let updated_public_ids = if updated_count <= MAX_LIBRARY_CHANGED_ITEM_IDS {
+                emby_db::repo::public_ids::media_version_public_ids(&state.db, &updated_ids).await?
+            } else {
+                Vec::new()
+            };
             let added_ids = library_changed_item_ids(&added_public_ids, inserted);
             let removed_ids = library_changed_item_ids(&removed_public_ids, removed_count);
+            let broadcast_updated_ids =
+                library_changed_item_ids(&updated_public_ids, updated_count);
             let msg = emby_core::state::WsMessage {
                 message_type: "LibraryChanged".into(),
                 data: serde_json::json!({
                     "ItemsAdded": added_ids,
                     "ItemsRemoved": removed_ids,
-                    "ItemsUpdated": [],
+                    "ItemsUpdated": broadcast_updated_ids,
                     "FoldersAddedTo": [lib.public_id.to_string()],
                     "FoldersRemovedFrom": [],
                     "IsEmpty": false,
@@ -2184,7 +2958,10 @@ pub(crate) async fn run_library_scan(
             debug!(
                 items_added = inserted,
                 items_removed = removed_count,
-                omitted_item_ids = inserted > added_ids.len() || removed_count > removed_ids.len(),
+                items_updated = updated_count,
+                omitted_item_ids = inserted > added_ids.len()
+                    || removed_count > removed_ids.len()
+                    || updated_count > broadcast_updated_ids.len(),
                 "Broadcast LibraryChanged"
             );
         }
@@ -2701,35 +3478,71 @@ fn build_external_subtitle_streams(
     streams
 }
 
-async fn remove_orphaned_tv_hierarchy(
+fn existing_external_subtitles_differ(
+    existing_streams: &serde_json::Value,
+    desired_external: &[serde_json::Value],
+) -> bool {
+    let existing_paths: std::collections::HashSet<&str> = existing_streams
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|stream| {
+            stream
+                .get("Type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("Subtitle"))
+                && (stream
+                    .get("IsExternal")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    || stream
+                        .get("Path")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|p| !p.is_empty()))
+        })
+        .filter_map(|stream| stream.get("Path").and_then(serde_json::Value::as_str))
+        .collect();
+    let desired_paths: std::collections::HashSet<&str> = desired_external
+        .iter()
+        .filter_map(|stream| stream.get("Path").and_then(serde_json::Value::as_str))
+        .collect();
+    existing_paths != desired_paths
+}
+
+pub(crate) async fn remove_orphaned_tv_hierarchy(
     state: &AppState,
     library_id: uuid::Uuid,
+    candidate_seasons: Option<&[uuid::Uuid]>,
+    candidate_series: Option<&[uuid::Uuid]>,
 ) -> anyhow::Result<Vec<i64>> {
-    async fn delete_candidates(
-        state: &AppState,
-        ids: &[uuid::Uuid],
-        removed_public_ids: &mut Vec<i64>,
-    ) -> anyhow::Result<()> {
-        for batch in ids.chunks(SCAN_RECONCILE_DELETE_BATCH_SIZE) {
-            let cleanup = emby_db::repo::items::delete_many(&state.db, batch).await?;
-            removed_public_ids.extend(cleanup.public_ids.iter().copied());
-            remove_deleted_media_cache(state, &cleanup).await;
-        }
-        Ok(())
+    // Delete empty seasons first so they no longer keep an otherwise empty
+    // series alive. Each pass atomically locks and re-verifies `NOT EXISTS`
+    // inside PostgreSQL so a concurrent insert cannot be orphaned.
+    let mut removed_public_ids = Vec::new();
+
+    let season_cleanup = emby_db::repo::items::delete_orphaned_synthetic_tv_containers(
+        &state.db,
+        library_id,
+        "Season",
+        candidate_seasons,
+    )
+    .await?;
+    if !season_cleanup.public_ids.is_empty() {
+        removed_public_ids.extend(season_cleanup.public_ids.iter().copied());
+        remove_deleted_media_cache(state, &season_cleanup).await;
     }
 
-    // Delete empty seasons first so they no longer keep an otherwise empty
-    // series alive. Synthetic rows are scanner-owned; real media versions are
-    // never candidates for this maintenance pass.
-    let orphaned_seasons =
-        emby_db::repo::items::list_orphaned_synthetic_seasons(&state.db, library_id).await?;
-
-    let mut removed_public_ids = Vec::new();
-    delete_candidates(state, &orphaned_seasons, &mut removed_public_ids).await?;
-
-    let orphaned_series =
-        emby_db::repo::items::list_orphaned_synthetic_series(&state.db, library_id).await?;
-    delete_candidates(state, &orphaned_series, &mut removed_public_ids).await?;
+    let series_cleanup = emby_db::repo::items::delete_orphaned_synthetic_tv_containers(
+        &state.db,
+        library_id,
+        "Series",
+        candidate_series,
+    )
+    .await?;
+    if !series_cleanup.public_ids.is_empty() {
+        removed_public_ids.extend(series_cleanup.public_ids.iter().copied());
+        remove_deleted_media_cache(state, &series_cleanup).await;
+    }
 
     Ok(removed_public_ids)
 }

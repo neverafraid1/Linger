@@ -4,6 +4,7 @@ import type { LucideIcon } from 'lucide-react'
 import {
   Activity,
   Clock3,
+  Cloud,
   Film,
   FolderKanban,
   Home,
@@ -59,11 +60,17 @@ const navGroups: NavGroup[] = [
     label: '管理',
     items: [
       { to: '/libraries', label: '媒体库', icon: FolderKanban, adminOnly: true },
-      { to: '/enhancements', label: '媒体增强', icon: Zap, adminOnly: true },
       { to: '/metadata', label: '元数据', icon: PenLine, adminOnly: true },
       { to: '/users', label: '用户', icon: Users, adminOnly: true },
       { to: '/sessions', label: '活跃会话', icon: MonitorSmartphone, adminOnly: true },
       { to: '/devices', label: '设备', icon: Smartphone, adminOnly: true },
+    ],
+  },
+  {
+    label: '扩展',
+    items: [
+      { to: '/enhancements', label: '媒体增强', icon: Zap, adminOnly: true },
+      { to: '/clouddrive', label: 'CloudDrive2', icon: Cloud, adminOnly: true },
     ],
   },
   {
@@ -88,6 +95,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/library-display': '媒体库显示',
   '/libraries': '媒体库',
   '/enhancements': '媒体增强',
+  '/clouddrive': 'CloudDrive2',
   '/metadata': '元数据',
   '/users': '用户',
   '/sessions': '活跃会话',

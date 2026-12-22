@@ -868,3 +868,96 @@ pub async fn list_recent_episodes_for_catch_up_page(
     .await?;
     Ok(rows)
 }
+
+/// Escape a directory prefix for `LIKE $pattern ESCAPE '\'`, enforcing a
+/// trailing `/` boundary so `/media/Movies` never matches `/media/Movies2`.
+pub(crate) fn directory_like_pattern(dir_prefix: &str) -> String {
+    let trimmed = dir_prefix.trim_end_matches('/');
+    let base = if trimmed.is_empty() { "/" } else { trimmed };
+    let mut escaped = String::with_capacity(base.len() + 2);
+    for ch in base.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    if !escaped.ends_with('/') {
+        escaped.push('/');
+    }
+    escaped.push('%');
+    escaped
+}
+
+/// Count all physical media file versions in `library_id` residing directly or
+/// recursively under `dir_prefix`.
+pub async fn count_library_paths_under_prefix(
+    pool: &PgPool,
+    library_id: Uuid,
+    dir_prefix: &str,
+) -> AppResult<usize> {
+    let pattern = directory_like_pattern(dir_prefix);
+    let count = sqlx::query_scalar::<_, i64>(
+        r#"SELECT COUNT(*)
+           FROM media_versions version
+           JOIN media_entities entity ON entity.id = version.entity_id
+           WHERE entity.library_id = $1
+             AND version.is_synthetic = FALSE
+             AND version.path IS NOT NULL
+             AND version.path LIKE $2 ESCAPE '\'"#,
+    )
+    .bind(library_id)
+    .bind(pattern)
+    .fetch_one(pool)
+    .await?;
+    Ok(count.max(0) as usize)
+}
+
+/// Lists physical media file paths in `library_id` residing directly or
+/// recursively under `dir_prefix`, capped at `limit` rows.
+pub async fn list_library_paths_under_prefix(
+    pool: &PgPool,
+    library_id: Uuid,
+    dir_prefix: &str,
+    limit: i64,
+) -> AppResult<Vec<String>> {
+    let pattern = directory_like_pattern(dir_prefix);
+    let rows = sqlx::query_scalar::<_, String>(
+        r#"SELECT version.path
+           FROM media_versions version
+           JOIN media_entities entity ON entity.id = version.entity_id
+           WHERE entity.library_id = $1
+             AND version.is_synthetic = FALSE
+             AND version.path IS NOT NULL
+             AND version.path LIKE $2 ESCAPE '\'
+           ORDER BY version.id
+           LIMIT $3"#,
+    )
+    .bind(library_id)
+    .bind(pattern)
+    .bind(limit.clamp(1, 5000))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::directory_like_pattern;
+
+    #[test]
+    fn directory_like_pattern_escapes_wildcards_and_adds_slash_boundary() {
+        assert_eq!(directory_like_pattern("/media/Movies"), "/media/Movies/%");
+        assert_eq!(
+            directory_like_pattern("/media/Movies///"),
+            "/media/Movies/%"
+        );
+        assert_eq!(directory_like_pattern("/"), "/%");
+        assert_eq!(
+            directory_like_pattern(r"/media/100%_test\dir"),
+            r"/media/100\%\_test\\dir/%"
+        );
+    }
+}

@@ -36,3 +36,5 @@ mod library_test;
 mod misc_test;
 // Compression / STRM sidecars / resilience
 mod resilience_test;
+// CloudDrive2 companion integration
+mod clouddrive_test;

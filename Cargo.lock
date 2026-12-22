@@ -817,6 +817,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dashmap",
+ "emby-clouddrive",
  "emby-core",
  "emby-db",
  "emby-dto",
@@ -846,6 +847,23 @@ dependencies = [
  "tracing-subscriber",
  "urlencoding",
  "uuid",
+]
+
+[[package]]
+name = "emby-clouddrive"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "axum",
+ "bytes",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "urlencoding",
 ]
 
 [[package]]
@@ -903,6 +921,7 @@ dependencies = [
  "axum",
  "chrono",
  "emby-api",
+ "emby-clouddrive",
  "emby-core",
  "emby-db",
  "emby-media",
@@ -1900,6 +1919,7 @@ dependencies = [
  "butu-markers",
  "chrono",
  "emby-api",
+ "emby-clouddrive",
  "emby-core",
  "emby-db",
  "emby-dto",

@@ -441,12 +441,16 @@ pub(crate) fn start_playback_progress_updater(
 pub(crate) struct DeletedMediaEvent {
     pub(crate) library_id: uuid::Uuid,
     pub(crate) public_id: i64,
+    pub(crate) season_id: Option<uuid::Uuid>,
+    pub(crate) series_id: Option<uuid::Uuid>,
 }
 
 #[derive(Default)]
 pub(crate) struct PendingLibraryRemovals {
     pub(crate) item_ids: Vec<i64>,
     pub(crate) change_count: usize,
+    pub(crate) candidate_seasons: std::collections::HashSet<uuid::Uuid>,
+    pub(crate) candidate_series: std::collections::HashSet<uuid::Uuid>,
 }
 
 fn record_deleted_media_event(
@@ -457,6 +461,12 @@ fn record_deleted_media_event(
     library.change_count += 1;
     if library.item_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
         library.item_ids.push(event.public_id);
+    }
+    if let Some(season_id) = event.season_id {
+        library.candidate_seasons.insert(season_id);
+    }
+    if let Some(series_id) = event.series_id {
+        library.candidate_series.insert(series_id);
     }
 }
 
@@ -520,34 +530,75 @@ pub(crate) async fn flush_deleted_media_events(
     }
     let batches = std::mem::take(pending);
     let mut completed = Vec::with_capacity(batches.len());
-    for (library_id, batch) in batches {
+    for (library_id, mut batch) in batches {
+        let library = match emby_db::repo::libraries::get_by_id(&state.db, library_id).await {
+            Ok(library) => library,
+            Err(error) => {
+                warn!(%library_id, %error, "Cannot resolve deleted media library metadata");
+                None
+            }
+        };
+        if library.as_ref().is_some_and(|lib| lib.r#type == "tvshows") {
+            let scan_lock = state.library_scan_lock(library_id);
+            match scan_lock.try_lock() {
+                Ok(_scan_guard) => {
+                    let seasons: Vec<uuid::Uuid> =
+                        batch.candidate_seasons.iter().copied().collect();
+                    let series: Vec<uuid::Uuid> = batch.candidate_series.iter().copied().collect();
+                    let seasons_opt = (!seasons.is_empty()).then_some(seasons.as_slice());
+                    let series_opt = (!series.is_empty()).then_some(series.as_slice());
+                    match crate::scanner_service::remove_orphaned_tv_hierarchy(
+                        state,
+                        library_id,
+                        seasons_opt,
+                        series_opt,
+                    )
+                    .await
+                    {
+                        Ok(orphaned_public_ids) if !orphaned_public_ids.is_empty() => {
+                            let remaining =
+                                MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(batch.item_ids.len());
+                            batch
+                                .item_ids
+                                .extend(orphaned_public_ids.iter().take(remaining).copied());
+                            batch.change_count += orphaned_public_ids.len();
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            warn!(%library_id, %error, "Cannot prune orphaned TV hierarchy after realtime media deletion");
+                        }
+                    }
+                }
+                Err(_) => {
+                    // A scan is currently mutating this library's TV hierarchy;
+                    // defer orphan pruning to the scan's own completion pass so
+                    // newly created Series/Season shells are never raced.
+                    state.mark_tv_orphan_prune_needed(library_id);
+                }
+            }
+        }
         if let Err(error) =
             emby_db::repo::items::refresh_library_item_counts(&state.db, library_id).await
         {
             warn!(%library_id, %error, "Cannot refresh library counts after media deletion; retrying");
             pending.insert(library_id, batch);
         } else {
-            completed.push((library_id, batch));
+            let folder_ids = library
+                .map(|lib| vec![lib.public_id.to_string()])
+                .unwrap_or_default();
+            completed.push((library_id, batch, folder_ids));
         }
     }
     if completed.is_empty() {
         return;
     }
     state.invalidate_media_read_cache().await;
-    for (library_id, batch) in completed {
+    for (library_id, batch, folder_ids) in completed {
         info!(
             %library_id,
             removed = batch.change_count,
             "Processed watcher-driven media deletions"
         );
-        let folder_ids = match emby_db::repo::libraries::get_by_id(&state.db, library_id).await {
-            Ok(Some(library)) => vec![library.public_id.to_string()],
-            Ok(None) => Vec::new(),
-            Err(error) => {
-                warn!(%library_id, %error, "Cannot resolve deleted media library public ID");
-                Vec::new()
-            }
-        };
         state.broadcast_ws(emby_core::state::WsMessage {
             message_type: "LibraryChanged".into(),
             data: serde_json::json!({

@@ -297,22 +297,41 @@ pub(super) async fn delete_media_versions_and_files(
 
     // Filesystem and PostgreSQL cannot share one transaction. The complete
     // preflight above makes predictable failures happen before any target is
-    // removed; unexpected runtime failures are logged with enough context to
-    // repair manually instead of being reported as a silent successful delete.
+    // removed; unexpected runtime failures rollback suppression markers and are
+    // logged with enough context to repair manually.
+    let mut marked_paths: Vec<PathBuf> = Vec::new();
     for target in &deep_targets {
+        state.mark_recently_deleted_path(library_id, target);
+        marked_paths.push(target.clone());
         if let Err(error) = remove_prepared_file(target, "deep STRM target").await {
+            for marked in &marked_paths {
+                state.unmark_recently_deleted_path(library_id, marked);
+            }
             tracing::error!(library_id = %library_id, target = %target.display(), %error, "Deep deletion stopped before database removal");
             return Err(error);
         }
     }
     for path in &wrapper_files {
+        state.mark_recently_deleted_path(library_id, path);
+        marked_paths.push(path.clone());
         if let Err(error) = remove_prepared_file(path, "item file").await {
+            for marked in &marked_paths {
+                state.unmark_recently_deleted_path(library_id, marked);
+            }
             tracing::error!(library_id = %library_id, path = %path.display(), %error, "Media deletion stopped before database removal");
             return Err(error);
         }
     }
 
-    let cleanup = emby_db::repo::items::delete_many(&state.db, &item_ids).await?;
+    let cleanup = match emby_db::repo::items::delete_many(&state.db, &item_ids).await {
+        Ok(cleanup) => cleanup,
+        Err(error) => {
+            for marked in &marked_paths {
+                state.unmark_recently_deleted_path(library_id, marked);
+            }
+            return Err(error);
+        }
+    };
     emby_media::artifacts::remove_deleted_media_artifacts(
         &state.config,
         &cleanup.version_ids,

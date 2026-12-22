@@ -712,6 +712,126 @@ pub(super) fn sync_source_streams(sources: &mut JsonValue, streams: &JsonValue) 
     }
 }
 
+/// Reconcile the external subtitle entries inside `existing` against
+/// `desired_external`, keeping all embedded (non-external) streams intact and
+/// preserving existing `Index` numbers for unchanged subtitle paths.
+/// Returns `Some(updated)` only when the external subtitle set changed.
+pub(crate) fn reconcile_external_subtitle_streams(
+    existing: &[JsonValue],
+    desired_external: &[JsonValue],
+) -> Option<Vec<JsonValue>> {
+    let mut embedded = Vec::with_capacity(existing.len());
+    let mut current_external_by_path: std::collections::HashMap<String, (Option<i64>, &JsonValue)> =
+        std::collections::HashMap::new();
+    let mut current_external_paths: Vec<String> = Vec::new();
+
+    for stream in existing {
+        if is_external_subtitle(stream) {
+            if let Some(path) = stream.get("Path").and_then(JsonValue::as_str) {
+                let idx = stream.get("Index").and_then(JsonValue::as_i64);
+                current_external_by_path.insert(path.to_string(), (idx, stream));
+                current_external_paths.push(path.to_string());
+            }
+        } else {
+            embedded.push(stream.clone());
+        }
+    }
+
+    let desired_paths: Vec<String> = desired_external
+        .iter()
+        .filter_map(|s| s.get("Path").and_then(JsonValue::as_str).map(str::to_owned))
+        .collect();
+
+    if current_external_paths.len() == desired_paths.len()
+        && current_external_paths
+            .iter()
+            .all(|p| desired_paths.contains(p))
+    {
+        return None;
+    }
+
+    let mut used_indices: std::collections::HashSet<i64> = embedded
+        .iter()
+        .filter_map(|s| s.get("Index").and_then(JsonValue::as_i64))
+        .collect();
+    let mut result = embedded;
+    let mut pending_new: Vec<JsonValue> = Vec::new();
+    let mut seen_desired: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // First pass: preserve existing Index for unchanged external subtitles.
+    for desired in desired_external {
+        let Some(path) = desired.get("Path").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        if !seen_desired.insert(path.to_string()) {
+            continue;
+        }
+        if let Some((Some(existing_idx), _)) = current_external_by_path.get(path)
+            && used_indices.insert(*existing_idx)
+        {
+            let mut updated = desired.clone();
+            updated["Index"] = JsonValue::from(*existing_idx);
+            result.push(updated);
+            continue;
+        }
+        pending_new.push(desired.clone());
+    }
+
+    // Second pass: assign fresh unused indices to newly discovered external subtitles.
+    let mut next_idx = used_indices.iter().copied().max().unwrap_or(-1) + 1;
+    for mut sub in pending_new {
+        while !used_indices.insert(next_idx) {
+            next_idx += 1;
+        }
+        sub["Index"] = JsonValue::from(next_idx);
+        next_idx += 1;
+        result.push(sub);
+    }
+
+    Some(result)
+}
+
+/// Synchronize sibling external subtitle streams on an existing `media_versions`
+/// row without disturbing embedded streams or unchanged subtitle indices.
+pub async fn sync_external_subtitles(
+    pool: &PgPool,
+    version_id: Uuid,
+    desired_external: &[JsonValue],
+) -> AppResult<bool> {
+    let mut tx = pool.begin().await?;
+    let Some((mut sources, streams)): Option<(JsonValue, JsonValue)> = sqlx::query_as(
+        "SELECT media_sources, media_streams FROM media_versions WHERE id = $1 FOR UPDATE",
+    )
+    .bind(version_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+    let existing = match streams {
+        JsonValue::Array(arr) => arr,
+        _ => Vec::new(),
+    };
+    let Some(updated_streams) = reconcile_external_subtitle_streams(&existing, desired_external)
+    else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+    let streams_json = JsonValue::Array(updated_streams);
+    sync_source_streams(&mut sources, &streams_json);
+    sqlx::query(
+        "UPDATE media_versions SET media_sources = $2, media_streams = $3, date_modified = NOW() WHERE id = $1",
+    )
+    .bind(version_id)
+    .bind(&sources)
+    .bind(&streams_json)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub async fn update_media_info(
     pool: &PgPool,
     id: Uuid,
@@ -1069,6 +1189,256 @@ pub async fn update_strm_target(
     Ok(())
 }
 
+/// Result of an in-place same-library path migration for a renamed file or directory.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RenamedPathOutcome {
+    pub migrated_count: usize,
+    pub affected_public_ids: Vec<i64>,
+    pub conflicted: bool,
+}
+
+fn rewrite_media_sources_path(sources: &mut JsonValue, old_path: &str, new_path: &str) {
+    if let Some(arr) = sources.as_array_mut() {
+        for source in arr.iter_mut().filter_map(JsonValue::as_object_mut) {
+            if source
+                .get("Path")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|p| p == old_path)
+            {
+                source.insert("Path".into(), JsonValue::String(new_path.to_string()));
+            }
+        }
+    }
+}
+
+pub(crate) fn rewrite_directory_child_path(
+    current: &str,
+    old_dir: &str,
+    new_dir: &str,
+) -> Option<String> {
+    let old_trimmed = old_dir.trim_end_matches('/');
+    let new_trimmed = new_dir.trim_end_matches('/');
+    if current == old_trimmed || current == old_dir {
+        return Some(new_trimmed.to_string());
+    }
+    let old_prefix = if old_trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        format!("{old_trimmed}/")
+    };
+    let suffix = current.strip_prefix(&old_prefix)?;
+    if new_trimmed.is_empty() {
+        Some(format!("/{suffix}"))
+    } else {
+        Some(format!("{new_trimmed}/{suffix}"))
+    }
+}
+
+/// Update a single renamed media file's `path` in-place within `library_id` so
+/// its version ID, `user_item_data`, playlist/collection links, and metadata are
+/// preserved across file renames and same-library moves.
+pub async fn migrate_renamed_file_path(
+    pool: &PgPool,
+    library_id: Uuid,
+    old_path: &str,
+    new_path: &str,
+) -> AppResult<RenamedPathOutcome> {
+    if old_path == new_path {
+        return Ok(RenamedPathOutcome::default());
+    }
+    let mut tx = pool.begin().await?;
+    let existing: Option<(Uuid, i64, JsonValue, Option<String>, Option<String>)> = sqlx::query_as(
+        r#"SELECT id, public_id, media_sources, container, strm_target
+           FROM media_versions
+           WHERE library_id = $1 AND path = $2
+           FOR UPDATE"#,
+    )
+    .bind(library_id)
+    .bind(old_path)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, public_id, mut media_sources, container, strm_target)) = existing else {
+        tx.commit().await?;
+        return Ok(RenamedPathOutcome::default());
+    };
+
+    let target_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM media_versions WHERE library_id = $1 AND path = $2 AND id <> $3)",
+    )
+    .bind(library_id)
+    .bind(new_path)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if target_exists {
+        tx.rollback().await?;
+        return Ok(RenamedPathOutcome {
+            conflicted: true,
+            ..Default::default()
+        });
+    }
+
+    rewrite_media_sources_path(&mut media_sources, old_path, new_path);
+    let next_container = if strm_target.is_some() {
+        container
+    } else {
+        std::path::Path::new(new_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .or(container)
+    };
+
+    sqlx::query(
+        r#"UPDATE media_versions
+           SET path = $2,
+               media_sources = $3,
+               container = $4,
+               date_modified = NOW()
+           WHERE id = $1"#,
+    )
+    .bind(id)
+    .bind(new_path)
+    .bind(&media_sources)
+    .bind(&next_container)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(RenamedPathOutcome {
+        migrated_count: 1,
+        affected_public_ids: vec![public_id],
+        conflicted: false,
+    })
+}
+
+/// Batch-update `path` for all rows in `library_id` at or beneath `old_dir` to
+/// their corresponding paths under `new_dir` inside one transaction, preserving
+/// all version IDs, watch progress, favorites, playlists, and collections.
+pub async fn migrate_renamed_directory_paths(
+    pool: &PgPool,
+    library_id: Uuid,
+    old_dir: &str,
+    new_dir: &str,
+) -> AppResult<RenamedPathOutcome> {
+    let old_trimmed = old_dir.trim_end_matches('/');
+    let new_trimmed = new_dir.trim_end_matches('/');
+    if old_trimmed.is_empty() || new_trimmed.is_empty() || old_trimmed == new_trimmed {
+        return Ok(RenamedPathOutcome::default());
+    }
+    let pattern = super::lookup::directory_like_pattern(old_trimmed);
+
+    let mut tx = pool.begin().await?;
+    let rows: Vec<(Uuid, i64, String, JsonValue)> = sqlx::query_as(
+        r#"SELECT id, public_id, path, media_sources
+           FROM media_versions
+           WHERE library_id = $1
+             AND path IS NOT NULL
+             AND (path = $2 OR path LIKE $3 ESCAPE '\')
+           ORDER BY id
+           FOR UPDATE"#,
+    )
+    .bind(library_id)
+    .bind(old_trimmed)
+    .bind(&pattern)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if rows.is_empty() {
+        tx.commit().await?;
+        return Ok(RenamedPathOutcome::default());
+    }
+
+    let mut planned: Vec<(Uuid, i64, String, String, JsonValue)> = Vec::with_capacity(rows.len());
+    let mut moving_ids: Vec<Uuid> = Vec::with_capacity(rows.len());
+    let mut new_paths_set: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(rows.len());
+    let mut old_paths_set: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(rows.len());
+
+    for (id, public_id, old_path, mut media_sources) in rows {
+        let Some(new_path) = rewrite_directory_child_path(&old_path, old_trimmed, new_trimmed)
+        else {
+            continue;
+        };
+        if !new_paths_set.insert(new_path.clone()) {
+            tx.rollback().await?;
+            return Ok(RenamedPathOutcome {
+                conflicted: true,
+                ..Default::default()
+            });
+        }
+        old_paths_set.insert(old_path.clone());
+        moving_ids.push(id);
+        rewrite_media_sources_path(&mut media_sources, &old_path, &new_path);
+        planned.push((id, public_id, old_path, new_path, media_sources));
+    }
+
+    if planned.is_empty() {
+        tx.commit().await?;
+        return Ok(RenamedPathOutcome::default());
+    }
+
+    let new_paths_vec: Vec<String> = planned.iter().map(|(_, _, _, np, _)| np.clone()).collect();
+    let external_conflict: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS(
+               SELECT 1 FROM media_versions
+               WHERE library_id = $1
+                 AND path = ANY($2)
+                 AND NOT (id = ANY($3))
+           )"#,
+    )
+    .bind(library_id)
+    .bind(&new_paths_vec)
+    .bind(&moving_ids)
+    .fetch_one(&mut *tx)
+    .await?;
+    if external_conflict {
+        tx.rollback().await?;
+        return Ok(RenamedPathOutcome {
+            conflicted: true,
+            ..Default::default()
+        });
+    }
+
+    // If any target path overlaps an old path within the same moving batch,
+    // stage through a unique sentinel prefix first to avoid transient unique-index conflicts.
+    let has_internal_overlap = planned
+        .iter()
+        .any(|(_, _, _, np, _)| old_paths_set.contains(np));
+    if has_internal_overlap {
+        let stage_prefix = format!("\0rename:{}:", Uuid::new_v4());
+        for (id, _, _, new_path, _) in &planned {
+            let staged = format!("{stage_prefix}{new_path}");
+            sqlx::query("UPDATE media_versions SET path = $2 WHERE id = $1")
+                .bind(id)
+                .bind(&staged)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+
+    let mut affected_public_ids = Vec::with_capacity(planned.len());
+    for (id, public_id, _, new_path, media_sources) in &planned {
+        sqlx::query(
+            "UPDATE media_versions SET path = $2, media_sources = $3, date_modified = NOW() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(new_path)
+        .bind(media_sources)
+        .execute(&mut *tx)
+        .await?;
+        affected_public_ids.push(*public_id);
+    }
+
+    tx.commit().await?;
+    Ok(RenamedPathOutcome {
+        migrated_count: planned.len(),
+        affected_public_ids,
+        conflicted: false,
+    })
+}
+
 /// Update the stored path on a version row (e.g. binding a synthetic Series or
 /// Season container to its canonical library folder path).
 pub async fn update_version_path(pool: &PgPool, id: Uuid, path: &str) -> AppResult<()> {
@@ -1297,6 +1667,20 @@ pub async fn delete_many(pool: &PgPool, ids: &[Uuid]) -> AppResult<DeletedMediaC
         tx.rollback().await?;
     };
 
+    let cleanup =
+        delete_many_in_locked_tx(&mut transaction, ids, &entity_versions, &targets).await?;
+    transaction.commit().await?;
+    Ok(cleanup)
+}
+
+async fn delete_many_in_locked_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ids: &[Uuid],
+    entity_versions: &[(Uuid, Uuid, Uuid, Option<i64>, i64)],
+    targets: &[(Uuid, Uuid)],
+) -> AppResult<DeletedMediaCleanup> {
+    let requested_set: std::collections::HashSet<_> = ids.iter().copied().collect();
+
     // For any entity that retains at least one surviving sibling version, pick
     // the exact sibling that `refresh_media_entity_primary_version` will
     // promote and migrate user_item_data / collection_items / playlist_items /
@@ -1304,7 +1688,7 @@ pub async fn delete_many(pool: &PgPool, ids: &[Uuid]) -> AppResult<DeletedMediaC
     // `ON DELETE CASCADE`.
     let mut survivors_by_entity: std::collections::HashMap<Uuid, (Uuid, bool, i64)> =
         std::collections::HashMap::new();
-    for &(ver_id, _, entity_id, run_time_ticks, public_id) in &entity_versions {
+    for &(ver_id, _, entity_id, run_time_ticks, public_id) in entity_versions {
         if requested_set.contains(&ver_id) {
             continue;
         }
@@ -1320,13 +1704,13 @@ pub async fn delete_many(pool: &PgPool, ids: &[Uuid]) -> AppResult<DeletedMediaC
     }
     let mut migrate_old_ids = Vec::new();
     let mut migrate_new_ids = Vec::new();
-    for &(deleted_id, entity_id) in &targets {
+    for &(deleted_id, entity_id) in targets {
         if let Some(&(survivor_id, _, _)) = survivors_by_entity.get(&entity_id) {
             migrate_old_ids.push(deleted_id);
             migrate_new_ids.push(survivor_id);
         }
     }
-    migrate_version_references(&mut transaction, &migrate_old_ids, &migrate_new_ids).await?;
+    migrate_version_references(transaction, &migrate_old_ids, &migrate_new_ids).await?;
 
     #[derive(sqlx::FromRow)]
     struct DeletedVersion {
@@ -1341,7 +1725,7 @@ pub async fn delete_many(pool: &PgPool, ids: &[Uuid]) -> AppResult<DeletedMediaC
            RETURNING id, entity_id, presentation_id, public_id, path"#,
     )
     .bind(ids)
-    .fetch_all(&mut *transaction)
+    .fetch_all(&mut **transaction)
     .await?;
     debug_assert!(!deleted.is_empty());
 
@@ -1358,7 +1742,7 @@ pub async fn delete_many(pool: &PgPool, ids: &[Uuid]) -> AppResult<DeletedMediaC
              )"#,
     )
     .bind(&presentation_ids)
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await?;
 
     let entity_ids: Vec<Uuid> = deleted.iter().map(|version| version.entity_id).collect();
@@ -1371,7 +1755,7 @@ pub async fn delete_many(pool: &PgPool, ids: &[Uuid]) -> AppResult<DeletedMediaC
            RETURNING entity.id"#,
     )
     .bind(&entity_ids)
-    .fetch_all(&mut *transaction)
+    .fetch_all(&mut **transaction)
     .await?;
     let deleted_image_paths: Vec<String> = if removed_entities.is_empty() {
         Vec::new()
@@ -1380,7 +1764,7 @@ pub async fn delete_many(pool: &PgPool, ids: &[Uuid]) -> AppResult<DeletedMediaC
             "DELETE FROM images WHERE owner_type = 'Entity' AND owner_id = ANY($1) RETURNING path",
         )
         .bind(&removed_entities)
-        .fetch_all(&mut *transaction)
+        .fetch_all(&mut **transaction)
         .await?
     };
     // Imported artwork is content-addressed and can be shared by multiple
@@ -1402,11 +1786,10 @@ pub async fn delete_many(pool: &PgPool, ids: &[Uuid]) -> AppResult<DeletedMediaC
                  )"#,
         )
         .bind(&deleted_image_paths)
-        .fetch_all(&mut *transaction)
+        .fetch_all(&mut **transaction)
         .await?
     };
 
-    transaction.commit().await?;
     Ok(DeletedMediaCleanup {
         version_ids: deleted.iter().map(|version| version.id).collect(),
         public_ids: deleted.iter().map(|version| version.public_id).collect(),
@@ -1417,6 +1800,124 @@ pub async fn delete_many(pool: &PgPool, ids: &[Uuid]) -> AppResult<DeletedMediaC
         entity_ids: removed_entities,
         image_paths: unreferenced_image_paths,
     })
+}
+
+/// Atomically verify and delete orphaned synthetic TV `Season` or `Series` rows
+/// inside a single transaction, locking candidate version/presentation/entity
+/// rows and re-checking `NOT EXISTS` before deletion so a concurrent episode
+/// insert can never have its parent container deleted out from under it.
+pub async fn delete_orphaned_synthetic_tv_containers(
+    pool: &PgPool,
+    library_id: Uuid,
+    container_type: &str,
+    candidate_ids: Option<&[Uuid]>,
+) -> AppResult<DeletedMediaCleanup> {
+    let (select_sql, recheck_sql): (&'static str, &'static str) = match container_type {
+        "Season" => (
+            r#"SELECT version.id, version.presentation_id, version.entity_id,
+                      version.run_time_ticks, version.public_id
+               FROM media_versions version
+               JOIN media_entities entity ON entity.id = version.entity_id
+               WHERE entity.library_id = $1
+                 AND entity.type = $2
+                 AND version.is_synthetic = TRUE
+                 AND ($3::uuid[] IS NULL OR version.id = ANY($3))
+                 AND NOT EXISTS (
+                     SELECT 1
+                     FROM media_entities child
+                     WHERE child.library_id = $1
+                       AND (child.parent_id = version.id OR child.season_id = version.id)
+                 )
+               ORDER BY version.id
+               FOR UPDATE OF version"#,
+            r#"SELECT version.id
+               FROM media_versions version
+               WHERE version.id = ANY($1)
+                 AND version.is_synthetic = TRUE
+                 AND NOT EXISTS (
+                     SELECT 1
+                     FROM media_entities child
+                     WHERE child.library_id = $2
+                       AND (child.parent_id = version.id OR child.season_id = version.id)
+                 )
+               ORDER BY version.id"#,
+        ),
+        "Series" => (
+            r#"SELECT version.id, version.presentation_id, version.entity_id,
+                      version.run_time_ticks, version.public_id
+               FROM media_versions version
+               JOIN media_entities entity ON entity.id = version.entity_id
+               WHERE entity.library_id = $1
+                 AND entity.type = $2
+                 AND version.is_synthetic = TRUE
+                 AND ($3::uuid[] IS NULL OR version.id = ANY($3))
+                 AND NOT EXISTS (
+                     SELECT 1
+                     FROM media_entities child
+                     WHERE child.library_id = $1
+                       AND (child.parent_id = version.id OR child.series_id = version.id)
+                 )
+               ORDER BY version.id
+               FOR UPDATE OF version"#,
+            r#"SELECT version.id
+               FROM media_versions version
+               WHERE version.id = ANY($1)
+                 AND version.is_synthetic = TRUE
+                 AND NOT EXISTS (
+                     SELECT 1
+                     FROM media_entities child
+                     WHERE child.library_id = $2
+                       AND (child.parent_id = version.id OR child.series_id = version.id)
+                 )
+               ORDER BY version.id"#,
+        ),
+        _ => return Ok(DeletedMediaCleanup::default()),
+    };
+    if let Some(ids) = candidate_ids
+        && ids.is_empty()
+    {
+        return Ok(DeletedMediaCleanup::default());
+    }
+
+    let mut tx = pool.begin().await?;
+    let locked: Vec<(Uuid, Uuid, Uuid, Option<i64>, i64)> = sqlx::query_as(select_sql)
+        .bind(library_id)
+        .bind(container_type)
+        .bind(candidate_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+    if locked.is_empty() {
+        tx.commit().await?;
+        return Ok(DeletedMediaCleanup::default());
+    }
+
+    let presentations: Vec<Uuid> = locked.iter().map(|r| r.1).collect();
+    let entities: Vec<Uuid> = locked.iter().map(|r| r.2).collect();
+    lock_presentations_ordered(&mut tx, &presentations).await?;
+    lock_entities_ordered(&mut tx, &entities).await?;
+
+    // Re-check orphan condition AFTER locking entities so any concurrent episode
+    // insert that committed while waiting for locks prevents deletion.
+    let locked_ids: Vec<Uuid> = locked.iter().map(|r| r.0).collect();
+    let verified_ids: Vec<Uuid> = sqlx::query_scalar(recheck_sql)
+        .bind(&locked_ids)
+        .bind(library_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    if verified_ids.is_empty() {
+        tx.commit().await?;
+        return Ok(DeletedMediaCleanup::default());
+    }
+
+    let verified_set: std::collections::HashSet<Uuid> = verified_ids.iter().copied().collect();
+    let targets: Vec<(Uuid, Uuid)> = locked
+        .iter()
+        .filter(|(id, ..)| verified_set.contains(id))
+        .map(|&(id, _, entity_id, ..)| (id, entity_id))
+        .collect();
+    let cleanup = delete_many_in_locked_tx(&mut tx, &verified_ids, &locked, &targets).await?;
+    tx.commit().await?;
+    Ok(cleanup)
 }
 
 /// Trim the current JSON in one statement so a concurrent probe or subtitle
@@ -1698,4 +2199,66 @@ pub struct MediaItemUpdate {
     pub is_locked: Option<bool>,
     pub tmdb_collection_id: Option<String>,
     pub tmdb_collection_name: Option<String>,
+}
+
+#[cfg(test)]
+mod rename_and_subtitle_tests {
+    use serde_json::json;
+
+    use super::{reconcile_external_subtitle_streams, rewrite_directory_child_path};
+
+    #[test]
+    fn rewrite_directory_child_path_respects_directory_boundary() {
+        assert_eq!(
+            rewrite_directory_child_path(
+                "/media/TV/ShowA/Season 01/S01E01.mkv",
+                "/media/TV/ShowA",
+                "/media/TV/ShowA (2020)"
+            ),
+            Some("/media/TV/ShowA (2020)/Season 01/S01E01.mkv".into())
+        );
+        assert_eq!(
+            rewrite_directory_child_path("/media/TV/ShowA", "/media/TV/ShowA", "/media/TV/ShowB"),
+            Some("/media/TV/ShowB".into())
+        );
+        assert_eq!(
+            rewrite_directory_child_path(
+                "/media/TV/ShowA2/S01E01.mkv",
+                "/media/TV/ShowA",
+                "/media/TV/ShowB"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn reconcile_external_subtitles_keeps_embedded_preserves_indices_and_drops_deleted() {
+        let existing = vec![
+            json!({"Index": 0, "Type": "Video", "Codec": "hevc"}),
+            json!({"Index": 1, "Type": "Audio", "Codec": "aac"}),
+            json!({"Index": 2, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.zh.srt"}),
+            json!({"Index": 3, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.old.srt"}),
+        ];
+
+        // Identical external subtitles -> None (no DB write needed)
+        let same = vec![
+            json!({"Index": 0, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.zh.srt"}),
+            json!({"Index": 1, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.old.srt"}),
+        ];
+        assert!(reconcile_external_subtitle_streams(&existing, &same).is_none());
+
+        // Drop a.old.srt and add a.en.ass -> keeps embedded 0 & 1, preserves zh at 2, assigns 3 to en
+        let next = vec![
+            json!({"Index": 0, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.zh.srt"}),
+            json!({"Index": 1, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.en.ass"}),
+        ];
+        let reconciled = reconcile_external_subtitle_streams(&existing, &next).unwrap();
+        assert_eq!(reconciled.len(), 4);
+        assert_eq!(reconciled[0]["Type"], "Video");
+        assert_eq!(reconciled[1]["Type"], "Audio");
+        assert_eq!(reconciled[2]["Path"], "/m/a.zh.srt");
+        assert_eq!(reconciled[2]["Index"], 2);
+        assert_eq!(reconciled[3]["Path"], "/m/a.en.ass");
+        assert_eq!(reconciled[3]["Index"], 3);
+    }
 }

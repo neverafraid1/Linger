@@ -133,6 +133,89 @@ export interface SystemInfo {
   CanSelfRestart?: boolean
 }
 
+export interface CloudDriveConfigView {
+  CloudDriveUrl: string
+  HasApiToken: boolean
+  Username: string
+  HasPassword: boolean
+  EnableLibraryRefresh: boolean
+  EnablePlaybackPrefetch: boolean
+  PrefetchHeadMegabytes: number
+  PathPrefixOverrides: string
+}
+
+export interface UpdateCloudDriveConfigPayload {
+  CloudDriveUrl?: string
+  ApiToken?: string
+  ClearApiToken?: boolean
+  Username?: string
+  Password?: string
+  ClearPassword?: boolean
+  EnableLibraryRefresh?: boolean
+  EnablePlaybackPrefetch?: boolean
+  PrefetchHeadMegabytes?: number
+  PathPrefixOverrides?: string
+}
+
+export interface CloudDrivePathMapping {
+  ServerPrefix: string
+  CloudPath: string
+  IsMounted: boolean
+  LocalMount: boolean
+  ReadOnly: boolean
+}
+
+export interface CloudDrivePathMappings {
+  Mappings: CloudDrivePathMapping[]
+  Error?: string
+}
+
+export interface CloudDriveTestResult {
+  Ok: boolean
+  Connected: boolean
+  Authenticated: boolean
+  SystemReady: boolean
+  AccountName: string
+  MountCount: number
+  Mappings: CloudDrivePathMapping[]
+  Error?: string
+}
+
+export interface CloudDriveInfo {
+  PluginVersion: string
+  ServerKind: string
+  CloudDriveUrl: string
+  Connected: boolean
+  Authenticated: boolean
+  CloudDriveVersion: string
+  AccountName: string
+  Error?: string
+}
+
+export interface CloudDriveMonitorStatus {
+  Enabled: boolean
+  Running: boolean
+  Connected: boolean
+  ChangesReceived: number
+  PathsReported: number
+  LastChangeUtc?: string
+  LastError?: string
+  Recent: string[]
+}
+
+export interface CloudDrivePrefetchStatus {
+  Enabled: boolean
+  Running: boolean
+  HeadMegabytes: number
+  Starts: number
+  NextFileHints: number
+  ReadersClosed: number
+  DirectSkips: number
+  DirectPaths: number
+  LastError?: string
+  Recent: string[]
+}
+
 export interface EmbyMigrationLibrary {
   Id: string
   Guid?: string | null
@@ -1288,6 +1371,34 @@ export const api = {
 
   async triggerCatchUpRefresh(): Promise<{ Started: boolean; Reason?: string }> {
     return request('POST', '/Linlang/Enhancements/CatchUpRefresh')
+  },
+
+  async getCloudDriveConfig(): Promise<CloudDriveConfigView> {
+    return request('GET', '/Linlang/CloudDrive/Config')
+  },
+
+  async updateCloudDriveConfig(payload: UpdateCloudDriveConfigPayload): Promise<CloudDriveConfigView> {
+    return request('POST', '/Linlang/CloudDrive/Config', payload)
+  },
+
+  async testCloudDriveConnection(payload?: UpdateCloudDriveConfigPayload): Promise<CloudDriveTestResult> {
+    return request('POST', '/Linlang/CloudDrive/Test', payload || {})
+  },
+
+  async getCloudDriveInfo(): Promise<CloudDriveInfo> {
+    return request('GET', '/CloudDrive/Info')
+  },
+
+  async getCloudDrivePathMappings(): Promise<CloudDrivePathMappings> {
+    return request('GET', '/CloudDrive/PathMappings')
+  },
+
+  async getCloudDriveStatus(): Promise<CloudDriveMonitorStatus> {
+    return request('GET', '/CloudDrive/Status')
+  },
+
+  async getCloudDrivePrefetchStatus(): Promise<CloudDrivePrefetchStatus> {
+    return request('GET', '/CloudDrive/PrefetchStatus')
   },
 
   async updateServerConfiguration(config: Partial<ServerConfiguration>) {

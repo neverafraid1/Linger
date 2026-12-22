@@ -9,6 +9,7 @@
 //! 6. Start FS watcher background task
 //! 7. Start axum HTTP server with graceful shutdown
 
+mod clouddrive_bridge;
 mod discovery;
 mod media_parser;
 mod metadata_queue;
@@ -227,12 +228,19 @@ async fn main() {
         Err(error) => warn!("Cannot clean orphaned HLS outputs: {error}"),
     }
 
+    let clouddrive_config = settings
+        .get(emby_clouddrive::CLOUDDRIVE_SETTING_KEY)
+        .map(|raw| emby_clouddrive::CloudDriveConfig::from_json_str(raw))
+        .unwrap_or_default();
+    let clouddrive_service = emby_clouddrive::CloudDriveService::new(clouddrive_config);
+
     // 9. Build ApiState
     let (server_control_tx, server_control_rx) = watch::channel(ServerControl::None);
     let api_state = ApiState::new(app_state.clone(), Arc::clone(&transcode_manager))
         .with_server_control(server_control_tx)
         .with_log_filter(log_filter)
-        .with_library_scan_sender(library_scan_tx);
+        .with_library_scan_sender(library_scan_tx)
+        .with_clouddrive(Arc::clone(&clouddrive_service));
 
     // Backfill Chinese pinyin search tokens & A–Z sort keys for pre-existing rows
     // in the background so server startup stays non-blocking.
@@ -390,6 +398,11 @@ async fn main() {
     );
     let _discovery_handle =
         discovery::start_lan_discovery(app_state.clone(), worker_shutdown_rx.clone()).await;
+    let _clouddrive_bridge_handle = clouddrive_bridge::start_clouddrive_bridge(
+        app_state.clone(),
+        Arc::clone(&clouddrive_service),
+        worker_shutdown_rx.clone(),
+    );
 
     // 11. Start activity & playback progress updaters (flushed on graceful shutdown)
     let activity_handle =

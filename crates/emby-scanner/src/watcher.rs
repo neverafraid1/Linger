@@ -647,25 +647,45 @@ fn map_event_kind(kind: &EventKind) -> Option<FsEventKind> {
 /// path has been quiet for the complete debounce window; this prevents an
 /// in-progress large copy from repeatedly starting probe/scrape work.
 pub async fn run_debounce_loop(
-    mut raw_rx: mpsc::Receiver<FsEvent>,
+    raw_rx: mpsc::Receiver<FsEvent>,
     debounced_tx: mpsc::Sender<FsEvent>,
     debounce_duration: Duration,
     max_pending_events: usize,
 ) {
+    let max_wait = debounce_duration.saturating_mul(4);
+    run_debounce_loop_with_max_wait(
+        raw_rx,
+        debounced_tx,
+        debounce_duration,
+        max_wait,
+        max_pending_events,
+    )
+    .await;
+}
+
+pub async fn run_debounce_loop_with_max_wait(
+    mut raw_rx: mpsc::Receiver<FsEvent>,
+    debounced_tx: mpsc::Sender<FsEvent>,
+    debounce_duration: Duration,
+    max_wait: Duration,
+    max_pending_events: usize,
+) {
     struct PendingFsEvent {
         event: FsEvent,
+        first_seen: Instant,
         due_at: Instant,
     }
 
     let debounce_duration = debounce_duration.max(Duration::from_millis(1));
+    let max_wait = max_wait.max(debounce_duration);
     let max_pending_events = max_pending_events.max(1);
-    // pending: (library, path) → latest event and its quiet-period deadline
+    // pending: (library, path) → latest event, initial arrival time, and capped deadline
     let mut pending: HashMap<(Option<Uuid>, PathBuf), PendingFsEvent> = HashMap::new();
     // A raw channel can be bounded while its consumer still accumulates every
     // distinct pathname during one debounce interval. When a burst exceeds
     // this limit, retain just one full-refresh marker per library instead of
     // risking unbounded memory use or dropping a media change silently.
-    let mut overflowed_libraries: HashMap<Option<Uuid>, Instant> = HashMap::new();
+    let mut overflowed_libraries: HashMap<Option<Uuid>, (Instant, Instant)> = HashMap::new();
 
     loop {
         let next_due_at = pending.values().map(|event| event.due_at).min();
@@ -680,27 +700,53 @@ pub async fn run_debounce_loop(
                             continue;
                         }
                         let library_id = event.library_id;
-                        let due_at = Instant::now() + debounce_duration;
-                        if let Some(overflow_due_at) = overflowed_libraries.get_mut(&library_id) {
-                            *overflow_due_at = due_at;
+                        let now = Instant::now();
+                        if let Some((first_seen, overflow_due_at)) = overflowed_libraries.get_mut(&library_id) {
+                            *overflow_due_at = (now + debounce_duration).min(*first_seen + max_wait);
                             continue;
                         }
                         let key = (library_id, event.path.clone());
                         if !pending.contains_key(&key) && pending.len() >= max_pending_events {
                             pending.retain(|(pending_library_id, _), _| *pending_library_id != library_id);
-                            overflowed_libraries.insert(library_id, due_at);
+                            overflowed_libraries.insert(library_id, (now, now + debounce_duration));
                             continue;
                         }
-                        // The same path may belong to multiple libraries. A new
-                        // event resets only that path's quiet-period deadline.
+                        // The same path/directory may receive a rapid burst of writes.
+                        // Reset the quiet-period timer up to `first_seen + max_wait` so
+                        // bursts coalesce into one scan while sustained writes still flush.
+                        // Preserve an already-queued `Renamed { from }` when a follow-up
+                        // `Created`/`Modified` hits the same destination path so atomic
+                        // rename migration is not lost.
+                        let (first_seen, merged_event) = match pending.get(&key) {
+                            Some(existing) => {
+                                let merged = if matches!(
+                                    (&existing.event.kind, &event.kind),
+                                    (
+                                        FsEventKind::Renamed { .. },
+                                        FsEventKind::Created | FsEventKind::Modified
+                                    )
+                                ) {
+                                    existing.event.clone()
+                                } else {
+                                    event
+                                };
+                                (existing.first_seen, merged)
+                            }
+                            None => (now, event),
+                        };
+                        let due_at = (now + debounce_duration).min(first_seen + max_wait);
                         pending.insert(key, PendingFsEvent {
-                            event,
+                            event: merged_event,
+                            first_seen,
                             due_at,
                         });
                     }
                     None => {
-                        for pending_event in pending.into_values() {
-                            if debounced_tx.send(pending_event.event).await.is_err() {
+                        let mut remaining: Vec<FsEvent> =
+                            pending.into_values().map(|p| p.event).collect();
+                        remaining.sort_by_key(|event| flush_priority(&event.kind));
+                        for event in remaining {
+                            if debounced_tx.send(event).await.is_err() {
                                 break;
                             }
                         }
@@ -714,7 +760,7 @@ pub async fn run_debounce_loop(
                 }
             }
             _ = async {
-                let overflow_due_at = overflowed_libraries.values().copied().min();
+                let overflow_due_at = overflowed_libraries.values().map(|(_, due)| *due).min();
                 let due_at = match (next_due_at, overflow_due_at) {
                     (Some(pending_due_at), Some(overflow_due_at)) => pending_due_at.min(overflow_due_at),
                     (Some(due_at), None) | (None, Some(due_at)) => due_at,
@@ -725,22 +771,26 @@ pub async fn run_debounce_loop(
                 }
             }, if next_due_at.is_some() || !overflowed_libraries.is_empty() => {
                 let now = Instant::now();
-                let due: Vec<_> = pending
+                let due_keys: Vec<_> = pending
                     .iter()
                     .filter_map(|(key, event)| (event.due_at <= now).then_some(key.clone()))
                     .collect();
-                for key in due {
-                    let Some(event) = pending.remove(&key).map(|pending_event| pending_event.event) else {
-                        continue;
-                    };
-                        if debounced_tx.send(event).await.is_err() {
-                            // Receiver dropped — exit loop
-                            return;
+                let mut due_events: Vec<FsEvent> = due_keys
+                    .into_iter()
+                    .filter_map(|key| pending.remove(&key).map(|p| p.event))
+                    .collect();
+                // Always emit Deleted before Created/Modified so a rename removes
+                // the old catalog row before scanning the new destination.
+                due_events.sort_by_key(|event| flush_priority(&event.kind));
+                for event in due_events {
+                    if debounced_tx.send(event).await.is_err() {
+                        // Receiver dropped — exit loop
+                        return;
                     }
                 }
                 let overflow_due: Vec<_> = overflowed_libraries
                     .iter()
-                    .filter_map(|(library_id, due_at)| (*due_at <= now).then_some(*library_id))
+                    .filter_map(|(library_id, (_, due_at))| (*due_at <= now).then_some(*library_id))
                     .collect();
                 for library_id in overflow_due {
                     overflowed_libraries.remove(&library_id);
@@ -750,6 +800,15 @@ pub async fn run_debounce_loop(
                 }
             }
         }
+    }
+}
+
+fn flush_priority(kind: &FsEventKind) -> u8 {
+    match kind {
+        FsEventKind::Deleted => 0,
+        FsEventKind::Renamed { .. } => 1,
+        FsEventKind::Created | FsEventKind::Modified => 2,
+        _ => 3,
     }
 }
 
@@ -1090,5 +1149,137 @@ mod tests {
         assert_eq!(known.len(), POLL_EMPTY_PROTECT_MIN_ITEMS);
 
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn debounce_flushes_at_max_wait_under_continuous_burst() {
+        let (raw_tx, raw_rx) = mpsc::channel(32);
+        let (debounced_tx, mut debounced_rx) = mpsc::channel(8);
+        let library_id = Uuid::new_v4();
+        let dir = PathBuf::from("/media/TV/ShowA/Season 01");
+
+        let task = tokio::spawn(run_debounce_loop_with_max_wait(
+            raw_rx,
+            debounced_tx,
+            Duration::from_millis(60),
+            Duration::from_millis(140),
+            32,
+        ));
+
+        let sender_task = tokio::spawn({
+            let dir = dir.clone();
+            async move {
+                for _ in 0..8 {
+                    let _ = raw_tx
+                        .send(FsEvent {
+                            library_id: Some(library_id),
+                            path: dir.clone(),
+                            kind: FsEventKind::Created,
+                        })
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+
+        let first = tokio::time::timeout(Duration::from_millis(220), debounced_rx.recv())
+            .await
+            .expect("debounce must flush at max_wait even under continuous events")
+            .unwrap();
+        assert_eq!(first.path, dir);
+
+        sender_task.abort();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn debounce_flushes_deletes_before_creates_on_rename_burst() {
+        // Run multiple iterations to overcome HashMap random iteration order.
+        for _ in 0..8 {
+            let (raw_tx, raw_rx) = mpsc::channel(8);
+            let (debounced_tx, mut debounced_rx) = mpsc::channel(8);
+            let library_id = Uuid::new_v4();
+
+            raw_tx
+                .send(FsEvent {
+                    library_id: Some(library_id),
+                    path: PathBuf::from("/media/Movies/NewDir"),
+                    kind: FsEventKind::Created,
+                })
+                .await
+                .unwrap();
+            raw_tx
+                .send(FsEvent {
+                    library_id: Some(library_id),
+                    path: PathBuf::from("/media/Movies/OldDir/movie.mkv"),
+                    kind: FsEventKind::Deleted,
+                })
+                .await
+                .unwrap();
+            drop(raw_tx);
+
+            run_debounce_loop_with_max_wait(
+                raw_rx,
+                debounced_tx,
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+                16,
+            )
+            .await;
+
+            let first = debounced_rx.recv().await.unwrap();
+            let second = debounced_rx.recv().await.unwrap();
+            assert!(
+                matches!(first.kind, FsEventKind::Deleted),
+                "expected Deleted before Created on rename burst, got {:?} then {:?}",
+                first.kind,
+                second.kind
+            );
+            assert!(matches!(second.kind, FsEventKind::Created));
+        }
+    }
+
+    #[tokio::test]
+    async fn debounce_preserves_renamed_source_when_modified_follows() {
+        let (raw_tx, raw_rx) = mpsc::channel(8);
+        let (debounced_tx, mut debounced_rx) = mpsc::channel(8);
+        let library_id = Uuid::new_v4();
+
+        raw_tx
+            .send(FsEvent {
+                library_id: Some(library_id),
+                path: PathBuf::from("/media/Movies/New.mkv"),
+                kind: FsEventKind::Renamed {
+                    from: PathBuf::from("/media/Movies/Old.mkv"),
+                },
+            })
+            .await
+            .unwrap();
+        raw_tx
+            .send(FsEvent {
+                library_id: Some(library_id),
+                path: PathBuf::from("/media/Movies/New.mkv"),
+                kind: FsEventKind::Modified,
+            })
+            .await
+            .unwrap();
+        drop(raw_tx);
+
+        run_debounce_loop_with_max_wait(
+            raw_rx,
+            debounced_tx,
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            16,
+        )
+        .await;
+
+        let flushed = debounced_rx.recv().await.unwrap();
+        assert_eq!(flushed.path, PathBuf::from("/media/Movies/New.mkv"));
+        assert!(matches!(
+            flushed.kind,
+            FsEventKind::Renamed { from } if from == PathBuf::from("/media/Movies/Old.mkv")
+        ));
     }
 }

@@ -48,6 +48,27 @@ pub struct ScanOptions {
     pub sample_ignore_size: u64,
 }
 
+/// A scan root specifying whether traversal should recurse into subdirectories.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ScanTarget {
+    /// Recursively scan this directory and all nested subdirectories.
+    RecursiveDir(PathBuf),
+    /// Scan only immediate files inside this directory (never recurse into subdirs).
+    ShallowDir(PathBuf),
+}
+
+impl ScanTarget {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::RecursiveDir(path) | Self::ShallowDir(path) => path.as_path(),
+        }
+    }
+
+    pub fn is_recursive(&self) -> bool {
+        matches!(self, Self::RecursiveDir(_))
+    }
+}
+
 /// Recursively scan a directory for media files.
 pub async fn scan_directory(
     root: &Path,
@@ -58,6 +79,7 @@ pub async fn scan_directory(
     let ignored_extensions = normalized_ignored_extensions(options);
     scan_tree(
         root,
+        true,
         &semaphore,
         &mut result,
         options,
@@ -89,14 +111,32 @@ pub async fn scan_directories_stream_with_options_cancelable(
     sender: &mpsc::Sender<DiscoveredItem>,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> AppResult<ScanResult> {
+    let targets: Vec<ScanTarget> = paths
+        .iter()
+        .cloned()
+        .map(ScanTarget::RecursiveDir)
+        .collect();
+    scan_targets_stream_with_options_cancelable(&targets, semaphore, options, sender, cancel_rx)
+        .await
+}
+
+/// Cancel-aware streaming scan supporting both recursive and shallow directory targets.
+pub async fn scan_targets_stream_with_options_cancelable(
+    targets: &[ScanTarget],
+    semaphore: Arc<Semaphore>,
+    options: &ScanOptions,
+    sender: &mpsc::Sender<DiscoveredItem>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> AppResult<ScanResult> {
     let mut combined = ScanResult::default();
     let ignored_extensions = normalized_ignored_extensions(options);
-    for path in paths {
+    for target in targets {
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
         if !scan_tree(
-            path,
+            target.path(),
+            target.is_recursive(),
             &semaphore,
             &mut combined,
             options,
@@ -140,8 +180,10 @@ pub async fn scan_directories_with_options(
 
 /// Iterative depth-first directory traversal (preserves deterministic sorted
 /// pre-order traversal without heap-boxing every recursive async frame).
+#[allow(clippy::too_many_arguments)]
 async fn scan_tree(
     root: &Path,
+    recursive: bool,
     semaphore: &Arc<Semaphore>,
     result: &mut ScanResult,
     options: &ScanOptions,
@@ -385,10 +427,12 @@ async fn scan_tree(
             }
         }
 
-        // Push subdirectories in reverse sorted order so stack.pop() visits them
-        // in ascending alphabetical order, matching recursive traversal.
-        for subdir in subdirs.into_iter().rev() {
-            stack.push(subdir);
+        if recursive {
+            // Push subdirectories in reverse sorted order so stack.pop() visits them
+            // in ascending alphabetical order, matching recursive traversal.
+            for subdir in subdirs.into_iter().rev() {
+                stack.push(subdir);
+            }
         }
     }
 
@@ -936,5 +980,33 @@ mod tests {
                 mv.image_paths
             );
         }
+    }
+
+    #[tokio::test]
+    async fn shallow_dir_target_discovers_root_files_without_recursing_into_subdirectories() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        std::fs::write(root.join("RootMovie.mkv"), vec![0u8; 4096]).unwrap();
+        let nested = root.join("NestedMovie");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("NestedMovie.mkv"), vec![0u8; 4096]).unwrap();
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let _ = scan_targets_stream_with_options_cancelable(
+            &[ScanTarget::ShallowDir(root.to_path_buf())],
+            Arc::new(Semaphore::new(4)),
+            &ScanOptions::default(),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        drop(tx);
+
+        let mut discovered = Vec::new();
+        while let Some(item) = rx.recv().await {
+            discovered.push(item.media_path);
+        }
+        assert_eq!(discovered, vec![root.join("RootMovie.mkv")]);
     }
 }

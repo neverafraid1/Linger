@@ -1,6 +1,7 @@
 //! Extended application state for emby-api, wrapping AppState with TranscodeManager.
 
 use dashmap::DashMap;
+use emby_clouddrive::{CloudDriveConfig, CloudDriveService};
 use emby_core::{
     concurrency::{InflightClaimSet, InflightGuard, KeyedAsyncLocks},
     error::{AppError, AppResult},
@@ -225,7 +226,9 @@ impl ActiveSessionSnapshot {
 #[derive(Debug, Clone)]
 struct PlaybackRuntimeCacheEntry {
     item_id: Uuid,
+    media_source_id: Option<String>,
     run_time_ticks: Option<i64>,
+    item_path: Option<String>,
     cached_at: Instant,
 }
 
@@ -295,6 +298,9 @@ pub struct ApiState {
     /// their connection pool, so rebuilding one per Range request prevents
     /// keep-alive and TLS reuse during seeking.
     pub strm_relay: StrmRelayHandler,
+    /// Built-in CloudDrive2 integration service (gRPC-Web client, change
+    /// monitor status, and playback prefetch coordinator).
+    pub clouddrive: Arc<CloudDriveService>,
     /// Optional process-control channel installed by the server binary.
     /// Test routers and embedded callers deliberately leave this unset.
     server_control_tx: Option<watch::Sender<ServerControl>>,
@@ -381,6 +387,7 @@ impl ApiState {
             inner,
             transcode_manager,
             strm_relay: StrmRelayHandler::new(),
+            clouddrive: CloudDriveService::new(CloudDriveConfig::default()),
             server_control_tx: None,
             log_filter: None,
             library_scan_tx: None,
@@ -443,6 +450,11 @@ impl ApiState {
 
     pub fn with_library_scan_sender(mut self, tx: mpsc::Sender<LibraryScanRequest>) -> Self {
         self.library_scan_tx = Some(tx);
+        self
+    }
+
+    pub fn with_clouddrive(mut self, clouddrive: Arc<CloudDriveService>) -> Self {
+        self.clouddrive = clouddrive;
         self
     }
 
@@ -601,7 +613,9 @@ impl ApiState {
         &self,
         session_id: &str,
         item_id: Uuid,
+        media_source_id: Option<String>,
         run_time_ticks: Option<i64>,
+        item_path: Option<String>,
     ) {
         if !self.playback_runtimes.contains_key(session_id)
             && self.playback_runtimes.len() >= PLAYBACK_ACTIVITY_CACHE_LIMIT
@@ -617,7 +631,9 @@ impl ApiState {
             session_id.to_string(),
             PlaybackRuntimeCacheEntry {
                 item_id,
+                media_source_id,
                 run_time_ticks,
+                item_path,
                 cached_at: Instant::now(),
             },
         );
@@ -627,15 +643,26 @@ impl ApiState {
         &self,
         session_id: &str,
         item_id: Uuid,
-    ) -> Option<Option<i64>> {
+        media_source_id: Option<&str>,
+    ) -> Option<(Option<i64>, Option<String>)> {
         self.playback_runtimes
             .get(session_id)
-            .filter(|entry| entry.item_id == item_id)
-            .map(|entry| entry.run_time_ticks)
+            .filter(|entry| {
+                entry.item_id == item_id
+                    && media_source_id
+                        .filter(|s| !s.trim().is_empty())
+                        .is_none_or(|requested| entry.media_source_id.as_deref() == Some(requested))
+            })
+            .map(|entry| (entry.run_time_ticks, entry.item_path.clone()))
     }
 
-    pub(crate) fn clear_playback_runtime(&self, session_id: &str) {
-        self.playback_runtimes.remove(session_id);
+    pub(crate) fn clear_playback_runtime(
+        &self,
+        session_id: &str,
+    ) -> Option<(Uuid, Option<String>)> {
+        self.playback_runtimes
+            .remove(session_id)
+            .map(|(_, entry)| (entry.item_id, entry.item_path))
     }
 
     pub(crate) async fn acquire_image_render_permit(&self) -> AppResult<ImageRenderPermit> {

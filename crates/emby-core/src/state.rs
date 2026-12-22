@@ -30,6 +30,8 @@ const LOCAL_PUBLIC_RESOURCE_ID_CACHE_LIMIT: usize = 262_144;
 // background workers (scans, metadata queue, playstate flusher) invalidate it
 // coherently alongside Redis.
 const LOCAL_ITEM_DETAIL_CACHE_LIMIT: usize = 1024;
+const RECENTLY_DELETED_PATH_TTL: Duration = Duration::from_secs(60);
+const RECENTLY_DELETED_PATH_LIMIT: usize = 4096;
 const LOG_BROADCAST_CAPACITY: usize = 512;
 
 #[derive(Clone)]
@@ -360,6 +362,20 @@ pub struct AppState {
     /// metadata. Normal enrichment must not race those writes.
     active_library_imports: Arc<DashMap<Uuid, ()>>,
 
+    /// Paths recently removed by Linlang's own delete endpoints (scoped per
+    /// `(library_id, canonical_path)`) so the resulting CD2 / inotify `Deleted`
+    /// echo is ignored only for the library that already removed the catalog row.
+    recently_deleted_paths: Arc<DashMap<(Uuid, String), Instant>>,
+
+    /// Per-library mutex serializing library scans with realtime TV orphan
+    /// hierarchy pruning so newly created Series/Season rows are never deleted
+    /// before their episodes are inserted.
+    library_scan_locks: Arc<DashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+
+    /// Flags libraries that deferred realtime TV orphan pruning because a scan
+    /// was already running; the active scan drains this flag before finishing.
+    pending_tv_orphan_prunes: Arc<DashMap<Uuid, ()>>,
+
     /// 文件 I/O 并发信号量（扫描时限流）
     pub io_semaphore: Arc<Semaphore>,
 
@@ -487,6 +503,9 @@ impl AppState {
             media_resource_kinds: Arc::new(DashMap::new()),
             item_detail_local_cache: Arc::new(DashMap::new()),
             active_library_imports: Arc::new(DashMap::new()),
+            recently_deleted_paths: Arc::new(DashMap::new()),
+            library_scan_locks: Arc::new(DashMap::new()),
+            pending_tv_orphan_prunes: Arc::new(DashMap::new()),
             fs_event_tx,
             library_watchers_notify: Arc::new(Notify::new()),
             scheduled_tasks_notify: Arc::new(Notify::new()),
@@ -518,6 +537,58 @@ impl AppState {
 
     pub fn is_library_import_active(&self, library_id: Uuid) -> bool {
         self.active_library_imports.contains_key(&library_id)
+    }
+
+    /// Record a `(library_id, path)` right before Linlang deletes it on disk so
+    /// echoed `Deleted` events from CloudDrive2 or local FS watchers are ignored
+    /// only for the library whose catalog row is being removed.
+    pub fn mark_recently_deleted_path(&self, library_id: Uuid, path: &std::path::Path) {
+        record_recently_deleted_path_at(
+            &self.recently_deleted_paths,
+            library_id,
+            path,
+            Instant::now(),
+            RECENTLY_DELETED_PATH_TTL,
+        );
+    }
+
+    /// Clear a previously recorded delete suppression (used when deletion fails
+    /// or when a new file is created at the same path within the TTL window).
+    pub fn unmark_recently_deleted_path(&self, library_id: Uuid, path: &std::path::Path) {
+        let key = canonical_delete_suppression_key(path);
+        if !key.is_empty() {
+            self.recently_deleted_paths.remove(&(library_id, key));
+        }
+    }
+
+    /// Returns `true` if `(library_id, path)` was deleted by Linlang within the
+    /// suppression TTL window.
+    pub fn was_recently_deleted_by_app(&self, library_id: Uuid, path: &std::path::Path) -> bool {
+        check_recently_deleted_path_at(
+            &self.recently_deleted_paths,
+            library_id,
+            path,
+            Instant::now(),
+            RECENTLY_DELETED_PATH_TTL,
+        )
+    }
+
+    /// Per-library mutex coordinating library scans with realtime TV orphan pruning.
+    pub fn library_scan_lock(&self, library_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            &*self
+                .library_scan_locks
+                .entry(library_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    pub fn mark_tv_orphan_prune_needed(&self, library_id: Uuid) {
+        self.pending_tv_orphan_prunes.insert(library_id, ());
+    }
+
+    pub fn take_tv_orphan_prune_needed(&self, library_id: Uuid) -> bool {
+        self.pending_tv_orphan_prunes.remove(&library_id).is_some()
     }
 
     pub fn notify_library_watchers(&self) {
@@ -1139,6 +1210,72 @@ fn user_media_read_cache_key(user_id: Uuid, key: &str) -> String {
     format!("user-media:{user_id}:{key}")
 }
 
+fn canonical_delete_suppression_key(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        out.push(ch);
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+fn record_recently_deleted_path_at(
+    map: &DashMap<(Uuid, String), Instant>,
+    library_id: Uuid,
+    path: &std::path::Path,
+    now: Instant,
+    ttl: Duration,
+) {
+    let key = canonical_delete_suppression_key(path);
+    if key.is_empty() {
+        return;
+    }
+    if map.len() >= RECENTLY_DELETED_PATH_LIMIT {
+        map.retain(|_, recorded_at| now.saturating_duration_since(*recorded_at) <= ttl);
+        if map.len() >= RECENTLY_DELETED_PATH_LIMIT {
+            map.clear();
+        }
+    }
+    map.insert((library_id, key), now);
+}
+
+fn check_recently_deleted_path_at(
+    map: &DashMap<(Uuid, String), Instant>,
+    library_id: Uuid,
+    path: &std::path::Path,
+    now: Instant,
+    ttl: Duration,
+) -> bool {
+    let key = canonical_delete_suppression_key(path);
+    if key.is_empty() {
+        return false;
+    }
+    let full_key = (library_id, key);
+    let Some(entry) = map.get(&full_key) else {
+        return false;
+    };
+    let recorded_at = *entry.value();
+    drop(entry);
+    if now.saturating_duration_since(recorded_at) <= ttl {
+        true
+    } else {
+        map.remove_if(&full_key, |_, ts| *ts == recorded_at);
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1220,5 +1357,53 @@ mod tests {
 
         drop(guard);
         assert!(!registry.contains_key("markers"));
+    }
+
+    #[test]
+    fn recently_deleted_path_is_library_scoped_and_expires_after_ttl() {
+        let map = dashmap::DashMap::new();
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(60);
+        let lib_a = Uuid::from_u128(1);
+        let lib_b = Uuid::from_u128(2);
+
+        super::record_recently_deleted_path_at(
+            &map,
+            lib_a,
+            std::path::Path::new("/media/115//Movies/Foo.mkv"),
+            now,
+            ttl,
+        );
+
+        assert!(super::check_recently_deleted_path_at(
+            &map,
+            lib_a,
+            std::path::Path::new("/media/115/Movies/Foo.mkv"),
+            now + std::time::Duration::from_secs(5),
+            ttl,
+        ));
+        // Another library sharing the same path MUST NOT be suppressed!
+        assert!(!super::check_recently_deleted_path_at(
+            &map,
+            lib_b,
+            std::path::Path::new("/media/115/Movies/Foo.mkv"),
+            now + std::time::Duration::from_secs(5),
+            ttl,
+        ));
+        assert!(!super::check_recently_deleted_path_at(
+            &map,
+            lib_a,
+            std::path::Path::new("/media/115/Movies/Other.mkv"),
+            now + std::time::Duration::from_secs(5),
+            ttl,
+        ));
+        // Expired past TTL -> no longer suppressed
+        assert!(!super::check_recently_deleted_path_at(
+            &map,
+            lib_a,
+            std::path::Path::new("/media/115/Movies/Foo.mkv"),
+            now + std::time::Duration::from_secs(61),
+            ttl,
+        ));
     }
 }

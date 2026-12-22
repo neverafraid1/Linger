@@ -23,6 +23,7 @@ import SearchPage from './pages/SearchPage'
 import MetadataManagerPage from './pages/MetadataManagerPage'
 import CollectionsPage from './pages/CollectionsPage'
 import EnhancementsPage from './pages/EnhancementsPage'
+import CloudDrivePage from './pages/CloudDrivePage'
 
 function RequireAuth({ children }: { children: ReactNode }) {
   if (!api.isLoggedIn()) return <Navigate to="/login" replace />
@@ -92,6 +93,7 @@ export default function App() {
         <Route path="libraries" element={<RequireAdmin><LibrariesPage /></RequireAdmin>} />
         <Route path="library-display" element={<LibraryDisplayPage />} />
         <Route path="enhancements" element={<RequireAdmin><EnhancementsPage /></RequireAdmin>} />
+        <Route path="clouddrive" element={<RequireAdmin><CloudDrivePage /></RequireAdmin>} />
         <Route path="playlists" element={<PlaylistsPage />} />
         <Route path="sessions" element={<RequireAdmin><SessionsPage /></RequireAdmin>} />
         <Route path="tasks" element={<RequireAdmin><ScheduledTasksPage /></RequireAdmin>} />

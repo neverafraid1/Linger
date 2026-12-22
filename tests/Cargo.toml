@@ -12,6 +12,7 @@ path = "integration.rs"
 
 [dependencies]
 emby-api = { path = "../crates/emby-api" }
+emby-clouddrive = { path = "../crates/emby-clouddrive" }
 emby-core = { path = "../crates/emby-core" }
 emby-db = { path = "../crates/emby-db" }
 emby-media = { path = "../crates/emby-media" }

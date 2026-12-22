@@ -11,6 +11,7 @@ emby-db = { path = "../emby-db" }
 emby-media = { path = "../emby-media" }
 emby-scanner = { path = "../emby-scanner" }
 emby-metadata = { path = "../emby-metadata" }
+emby-clouddrive = { path = "../emby-clouddrive" }
 axum = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }

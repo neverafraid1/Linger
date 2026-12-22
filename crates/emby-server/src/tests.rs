@@ -173,6 +173,143 @@ async fn incremental_scan_paths_use_containing_directories_and_collapse_nested_w
     );
 }
 
+#[tokio::test]
+async fn incremental_scan_paths_keeps_existing_directory_instead_of_climbing_to_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Movies");
+    let new_movie_dir = root.join("Inception (2010)");
+    std::fs::create_dir_all(&new_movie_dir).unwrap();
+
+    let changes = std::collections::HashSet::from([new_movie_dir.clone()]);
+    assert_eq!(
+        incremental_scan_paths_async(&[root], &changes).await,
+        vec![new_movie_dir]
+    );
+}
+
+#[tokio::test]
+async fn bulk_episodes_in_same_season_dir_do_not_overflow_into_full_scan() {
+    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let library_id = uuid::Uuid::new_v4();
+
+    // 25 episodes * 4 files (mkv + nfo + jpg + srt) = 100 files in ONE season directory.
+    for ep in 1..=25 {
+        for suffix in ["mkv", "nfo", "jpg", "srt"] {
+            queue_incremental_scan_request(
+                &pending,
+                library_id,
+                PathBuf::from(format!("/media/tv/ShowA/Season 01/S01E{ep:02}.{suffix}")),
+            )
+            .await;
+        }
+    }
+
+    let request = take_scan_request(&pending).await.unwrap();
+    assert_eq!(request.library_id, Some(library_id));
+    let paths = request
+        .incremental_paths
+        .expect("100 files in one season dir must NOT degrade to full-library scan");
+    assert_eq!(
+        paths,
+        std::collections::HashSet::from([PathBuf::from("/media/tv/ShowA/Season 01")])
+    );
+}
+
+#[tokio::test]
+async fn root_level_file_resolves_to_shallow_target_and_vanished_subdir_does_not_climb_to_root() {
+    use emby_scanner::scanner::ScanTarget;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Movies");
+    let nested_dir = root.join("NestedMovie");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    let root_file = root.join("LooseMovie.mkv");
+    std::fs::write(&root_file, b"video").unwrap();
+
+    // 1. File directly under library root -> ShallowDir (never recursive full-library scan!)
+    let targets = incremental_scan_targets_async(
+        std::slice::from_ref(&root),
+        &std::collections::HashSet::from([root_file]),
+    )
+    .await;
+    assert_eq!(targets, vec![ScanTarget::ShallowDir(root.clone())]);
+
+    // 2. Vanished subdirectory under existing library root -> empty (must NOT climb to root!)
+    let vanished_dir = root.join("VanishedDuringDebounce");
+    let targets = incremental_scan_targets_async(
+        std::slice::from_ref(&root),
+        &std::collections::HashSet::from([vanished_dir]),
+    )
+    .await;
+    assert!(
+        targets.is_empty(),
+        "vanished subdirectory must not climb up to library root: {targets:?}"
+    );
+}
+
+#[tokio::test]
+async fn overflow_over_64_distinct_dirs_splits_into_incremental_batches_instead_of_full_scan() {
+    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let library_id = uuid::Uuid::new_v4();
+
+    for idx in 0..80 {
+        queue_incremental_scan_request(
+            &pending,
+            library_id,
+            PathBuf::from(format!("/media/Movies/Movie{idx:03}/Movie{idx:03}.mkv")),
+        )
+        .await;
+    }
+
+    let mut total_paths = 0usize;
+    let mut batches = 0usize;
+    while let Some(req) = take_scan_request(&pending).await {
+        let paths = req
+            .incremental_paths
+            .expect("burst of >64 dirs must split into incremental batches, never full scan");
+        assert!(paths.len() <= MAX_INCREMENTAL_SCAN_PATHS);
+        total_paths += paths.len();
+        batches += 1;
+    }
+    assert!(batches >= 2);
+    assert_eq!(total_paths, 80);
+}
+
+#[test]
+fn incremental_scan_skips_remote_rescrape_of_untouched_existing_items_but_imports_new_local_sidecars()
+ {
+    // Untouched unmatchable extra (no local NFO) or no-still episode (no local art):
+    // incremental scan must NOT re-trigger remote TMDB scraping.
+    assert!(!existing_item_needs_metadata_refresh(
+        true, true, false, false, false, false
+    ));
+    assert!(!existing_item_needs_metadata_refresh(
+        true, false, true, false, false, false
+    ));
+    assert!(!existing_item_needs_metadata_refresh(
+        true, false, false, true, false, false
+    ));
+
+    // Newly dropped local NFO or local artwork sidecar on incremental scan MUST be imported.
+    assert!(existing_item_needs_metadata_refresh(
+        true, true, false, false, true, false
+    ));
+    assert!(existing_item_needs_metadata_refresh(
+        true, false, true, false, false, true
+    ));
+
+    // Full/manual scan still retries remote metadata/images/TVDB crosswalk.
+    assert!(existing_item_needs_metadata_refresh(
+        false, true, false, false, false, false
+    ));
+    assert!(existing_item_needs_metadata_refresh(
+        false, false, true, false, false, false
+    ));
+    assert!(existing_item_needs_metadata_refresh(
+        false, false, false, true, false, false
+    ));
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn incremental_scan_paths_accepts_private_var_watcher_events() {
@@ -1281,4 +1418,133 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
         .await
         .unwrap();
     emby_db::repo::users::delete(&pool, user_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index() {
+    let db_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let pool = emby_db::pool::create_pool(&db_url, 4).await.unwrap();
+    emby_db::pool::run_migrations(&pool).await.unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let lib_root = temp.path().join("Movies");
+    let surviving_dir = lib_root.join("Surviving");
+    std::fs::create_dir_all(&surviving_dir).unwrap();
+    // 20 files remain on disk so root directory is NOT empty;
+    // 80 indexed files under MissingSubMount vanish (80% > 20% safety ceiling!).
+    let missing_subdir = lib_root.join("MissingSubMount");
+    let small_missing_subdir = lib_root.join("SmallRemoved");
+
+    let library_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("dir-protect-{}", uuid::Uuid::new_v4().simple()),
+        "movies",
+        &serde_json::json!([lib_root.to_string_lossy()]),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+
+    let insert_movie = |path: PathBuf, name: String| {
+        let pool = pool.clone();
+        async move {
+            emby_db::repo::items::insert(
+                &pool,
+                &emby_db::repo::items::MediaItemInsert {
+                    name,
+                    item_type: "Movie".into(),
+                    library_id,
+                    path: Some(path.to_string_lossy().into_owned()),
+                    provider_ids: serde_json::json!({}),
+                    image_tags: serde_json::json!({}),
+                    backdrop_image_tags: serde_json::json!([]),
+                    genres: serde_json::json!([]),
+                    studios: serde_json::json!([]),
+                    tags: serde_json::json!([]),
+                    people: serde_json::json!([]),
+                    media_streams: serde_json::json!([]),
+                    media_sources: serde_json::json!([]),
+                    chapters: serde_json::json!([]),
+                    extra_data: serde_json::json!({}),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    for i in 0..18 {
+        let p = surviving_dir.join(format!("Keep{i:02}.mkv"));
+        std::fs::write(&p, b"ok").unwrap();
+        insert_movie(p, format!("Keep {i}")).await;
+    }
+    for i in 0..2 {
+        let p = small_missing_subdir.join(format!("Small{i:02}.mkv"));
+        insert_movie(p, format!("Small {i}")).await;
+    }
+    for i in 0..80 {
+        let p = missing_subdir.join(format!("Drop{i:02}.mkv"));
+        insert_movie(p, format!("Drop {i}")).await;
+    }
+
+    let config =
+        emby_core::config::AppConfig::from_env().unwrap_or_else(|_| emby_core::config::AppConfig {
+            database_url: db_url.clone(),
+            data_dir: temp.path().to_path_buf(),
+            cache_dir: temp.path().join("cache"),
+            config_dir: temp.path().join("config"),
+            transcode_dir: temp.path().join("transcode"),
+            ..emby_core::config::AppConfig::from_env().unwrap()
+        });
+    let (fs_tx, _fs_rx) = mpsc::channel(16);
+    let (state, _act_rx, _prog_rx) = AppState::new(pool.clone(), config, fs_tx, None);
+    let (del_tx, mut del_rx) = mpsc::channel(256);
+    let mut retries = std::collections::VecDeque::new();
+
+    // 1. 80/100 (80% > 20%) MUST be blocked -> all 100 items preserved!
+    handle_deleted_directory_event(
+        &state,
+        library_id,
+        &missing_subdir,
+        &del_tx,
+        &mut retries,
+        0,
+    )
+    .await;
+    let remaining_after_blocked =
+        emby_db::repo::items::count_library_physical_versions(&pool, library_id)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining_after_blocked, 100,
+        "directory delete of 80/100 items MUST be blocked by delete-ratio protection"
+    );
+    assert!(del_rx.try_recv().is_err());
+
+    // 2. 2/100 (2% <= 20%) is allowed -> those 2 missing items ARE removed!
+    handle_deleted_directory_event(
+        &state,
+        library_id,
+        &small_missing_subdir,
+        &del_tx,
+        &mut retries,
+        0,
+    )
+    .await;
+    let remaining_after_small =
+        emby_db::repo::items::count_library_physical_versions(&pool, library_id)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining_after_small, 98,
+        "small legitimate directory deletion (2% <= 20%) should proceed cleanly"
+    );
+
+    emby_db::repo::libraries::delete(&pool, library_id)
+        .await
+        .unwrap();
 }
