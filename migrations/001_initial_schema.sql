@@ -1,25 +1,36 @@
--- Linger PostgreSQL baseline schema (squashed from migrations 001..067).
+-- Linlang PostgreSQL baseline schema.
 -- Compatible with PostgreSQL 16+ (tested on PostgreSQL 18).
 
 --
 --
 
 --
--- Name: linger_normalized_text_array(jsonb); Type: FUNCTION; Schema: public; Owner: -
+-- Name: linlang_normalized_text_array(jsonb); Type: FUNCTION; Schema: public; Owner: -
 --
 
-CREATE FUNCTION public.linger_normalized_text_array(value jsonb) RETURNS jsonb
-    LANGUAGE sql IMMUTABLE PARALLEL SAFE
+CREATE FUNCTION public.linlang_normalized_text_array(value jsonb) RETURNS jsonb
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
     AS $$
-    SELECT COALESCE(jsonb_agg(lower(entry.value)), '[]'::jsonb)
-    FROM jsonb_array_elements_text(COALESCE(value, '[]'::jsonb)) AS entry(value)
+    SELECT COALESCE(
+        (
+            SELECT jsonb_agg(DISTINCT LOWER(BTRIM(element)))
+            FROM jsonb_array_elements_text(
+                CASE
+                    WHEN jsonb_typeof(value) = 'array' THEN value
+                    ELSE '[]'::jsonb
+                END
+            ) AS element
+            WHERE BTRIM(element) <> ''
+        ),
+        '[]'::jsonb
+    )
 $$;
 
 --
--- Name: linger_search_bigrams(text); Type: FUNCTION; Schema: public; Owner: -
+-- Name: linlang_search_bigrams(text); Type: FUNCTION; Schema: public; Owner: -
 --
 
-CREATE FUNCTION public.linger_search_bigrams(input text) RETURNS text[]
+CREATE FUNCTION public.linlang_search_bigrams(input text) RETURNS text[]
     LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
     AS $$
     SELECT ARRAY(
@@ -105,38 +116,63 @@ CREATE FUNCTION public.sync_media_entity_person_credits() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    DELETE FROM person_credits WHERE entity_id = NEW.id;
-
-    INSERT INTO person_credits (
+    WITH desired AS (
+        SELECT DISTINCT ON (identity_key, person_type, sort_order)
+            NEW.id AS entity_id,
+            NEW.library_id AS library_id,
+            identity_key,
+            name,
+            role,
+            person_type,
+            sort_order
+        FROM (
+            SELECT
+                BTRIM(person.value ->> 'Id') AS identity_key,
+                BTRIM(person.value ->> 'Name') AS name,
+                COALESCE(person.value ->> 'Role', '') AS role,
+                COALESCE(person.value ->> 'Type', '') AS person_type,
+                CASE
+                    WHEN pg_input_is_valid(
+                        NULLIF(BTRIM(person.value ->> 'SortOrder'), ''),
+                        'integer'
+                    ) THEN (person.value ->> 'SortOrder')::integer
+                    ELSE (person.ordinality - 1)::integer
+                END AS sort_order,
+                person.ordinality
+            FROM jsonb_array_elements(
+                CASE
+                    WHEN jsonb_typeof(NEW.people) = 'array' THEN NEW.people
+                    ELSE '[]'::jsonb
+                END
+            ) WITH ORDINALITY AS person(value, ordinality)
+            WHERE NULLIF(BTRIM(person.value ->> 'Id'), '') IS NOT NULL
+              AND NULLIF(BTRIM(person.value ->> 'Name'), '') IS NOT NULL
+        ) raw_people
+        ORDER BY identity_key, person_type, sort_order, ordinality DESC
+    ),
+    removed AS (
+        DELETE FROM public.person_credits existing
+        WHERE existing.entity_id = NEW.id
+          AND NOT EXISTS (
+              SELECT 1 FROM desired d
+              WHERE d.identity_key = existing.identity_key
+                AND d.person_type = existing.person_type
+                AND d.sort_order = existing.sort_order
+          )
+    )
+    INSERT INTO public.person_credits (
         entity_id, library_id, identity_key, name, role, person_type, sort_order
     )
-    SELECT
-        NEW.id,
-        NEW.library_id,
-        BTRIM(person.value->>'Id'),
-        BTRIM(person.value->>'Name'),
-        COALESCE(person.value->>'Role', ''),
-        COALESCE(person.value->>'Type', ''),
-        CASE
-            WHEN pg_input_is_valid(
-                NULLIF(BTRIM(person.value->>'SortOrder'), ''),
-                'integer'
-            ) THEN (person.value->>'SortOrder')::INTEGER
-            ELSE person.ordinality - 1
-        END
-    FROM jsonb_array_elements(
-             CASE
-                 WHEN jsonb_typeof(NEW.people) = 'array' THEN NEW.people
-                 ELSE '[]'::jsonb
-             END
-         ) WITH ORDINALITY AS person(value, ordinality)
-    WHERE NULLIF(BTRIM(person.value->>'Id'), '') IS NOT NULL
-      AND NULLIF(BTRIM(person.value->>'Name'), '') IS NOT NULL
+    SELECT entity_id, library_id, identity_key, name, role, person_type, sort_order
+    FROM desired
     ON CONFLICT (entity_id, identity_key, person_type, sort_order)
     DO UPDATE SET
         library_id = EXCLUDED.library_id,
         name = EXCLUDED.name,
-        role = EXCLUDED.role;
+        role = EXCLUDED.role
+    WHERE public.person_credits.library_id IS DISTINCT FROM EXCLUDED.library_id
+       OR public.person_credits.name IS DISTINCT FROM EXCLUDED.name
+       OR public.person_credits.role IS DISTINCT FROM EXCLUDED.role;
     RETURN NEW;
 END;
 $$;
@@ -289,7 +325,8 @@ ALTER SEQUENCE public.api_keys_id_seq OWNED BY public.api_keys.id;
 CREATE TABLE public.collection_items (
     collection_id uuid NOT NULL,
     item_id uuid NOT NULL,
-    sort_order integer DEFAULT 0 NOT NULL
+    sort_order integer DEFAULT 0 NOT NULL,
+    added_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 --
@@ -320,7 +357,9 @@ CREATE TABLE public.collections (
     default_is_locked boolean NOT NULL,
     public_id bigint DEFAULT nextval('public.emby_public_media_id_seq'::regclass) NOT NULL,
     source_server_id text,
-    source_item_id text
+    source_item_id text,
+    search_text text DEFAULT ''::text NOT NULL,
+    pinyin_sort_name text DEFAULT ''::text NOT NULL
 );
 
 --
@@ -415,7 +454,7 @@ CREATE TABLE public.images (
     height integer,
     size bigint,
     format text,
-    owner_type text DEFAULT 'Item'::text NOT NULL,
+    owner_type text DEFAULT 'Entity'::text NOT NULL,
     CONSTRAINT images_owner_type_check CHECK ((owner_type = ANY (ARRAY['Entity'::text, 'User'::text, 'Library'::text, 'Collection'::text, 'Genre'::text])))
 )
 WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='100', autovacuum_analyze_scale_factor='0.01', autovacuum_analyze_threshold='100');
@@ -486,6 +525,11 @@ CREATE TABLE public.media_entities (
     locked_fields jsonb DEFAULT '[]'::jsonb NOT NULL,
     extra_data jsonb DEFAULT '{}'::jsonb NOT NULL,
     primary_version_id uuid,
+    search_text text DEFAULT ''::text NOT NULL,
+    pinyin_sort_name text DEFAULT ''::text NOT NULL,
+    is_locked boolean DEFAULT false NOT NULL,
+    tmdb_collection_id text,
+    tmdb_collection_name text,
     CONSTRAINT media_entities_community_rating_bounds CHECK (((community_rating IS NULL) OR (((community_rating)::text <> 'NaN'::text) AND (community_rating >= (0)::double precision) AND (community_rating <= (10)::double precision))))
 )
 WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='100', autovacuum_analyze_scale_factor='0.01', autovacuum_analyze_threshold='100');
@@ -545,6 +589,10 @@ CREATE TABLE public.media_versions (
     source_group text,
     presentation_id uuid NOT NULL,
     entity_type text,
+    strm_target text,
+    intro_start_ticks bigint,
+    intro_end_ticks bigint,
+    credits_start_ticks bigint,
     CONSTRAINT media_versions_path_or_synthetic_check CHECK ((is_synthetic OR (path IS NOT NULL)))
 )
 WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='100', autovacuum_analyze_scale_factor='0.01', autovacuum_analyze_threshold='100');
@@ -567,7 +615,10 @@ CREATE TABLE public.people (
     metadata_refresh_attempted_at timestamp with time zone,
     date_created timestamp with time zone DEFAULT now() NOT NULL,
     date_modified timestamp with time zone DEFAULT now() NOT NULL,
-    public_id bigint DEFAULT nextval('public.emby_public_media_id_seq'::regclass) NOT NULL
+    public_id bigint DEFAULT nextval('public.emby_public_media_id_seq'::regclass) NOT NULL,
+    premiere_date timestamp with time zone,
+    production_locations jsonb DEFAULT '[]'::jsonb NOT NULL,
+    search_text text DEFAULT ''::text NOT NULL
 )
 WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='100', autovacuum_analyze_scale_factor='0.01', autovacuum_analyze_threshold='100');
 
@@ -1054,6 +1105,12 @@ ALTER TABLE ONLY public.users
     ADD CONSTRAINT users_pkey PRIMARY KEY (id);
 
 --
+-- Name: collections_chinese_search_bigram_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX collections_chinese_search_bigram_idx ON public.collections USING gin (public.linlang_search_bigrams(search_text)) WHERE (search_text <> ''::text);
+
+--
 -- Name: collections_public_id_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1064,6 +1121,12 @@ CREATE UNIQUE INDEX collections_public_id_idx ON public.collections USING btree 
 --
 
 CREATE UNIQUE INDEX collections_source_identity_unique ON public.collections USING btree (source_server_id, source_item_id) WHERE ((source_server_id IS NOT NULL) AND (source_item_id IS NOT NULL));
+
+--
+-- Name: collections_tmdb_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX collections_tmdb_id_idx ON public.collections USING btree (((provider_ids ->> 'Tmdb'::text))) WHERE ((provider_ids ->> 'Tmdb'::text) IS NOT NULL);
 
 --
 -- Name: devices_internal_id_unique; Type: INDEX; Schema: public; Owner: -
@@ -1082,12 +1145,6 @@ CREATE INDEX emby_import_job_libraries_job_id_idx ON public.emby_import_job_libr
 --
 
 CREATE INDEX emby_import_jobs_created_at_idx ON public.emby_import_jobs USING btree (created_at DESC);
-
---
--- Name: idx_activity_log_date; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_activity_log_date ON public.activity_log USING btree (date DESC);
 
 --
 -- Name: idx_activity_log_date_id; Type: INDEX; Schema: public; Owner: -
@@ -1136,12 +1193,6 @@ CREATE INDEX idx_collection_items_item ON public.collection_items USING btree (i
 --
 
 CREATE INDEX idx_collections_user ON public.collections USING btree (user_id);
-
---
--- Name: idx_images_owner; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_images_owner ON public.images USING btree (owner_type, owner_id);
 
 --
 -- Name: idx_playlist_items_item; Type: INDEX; Schema: public; Owner: -
@@ -1201,7 +1252,7 @@ CREATE INDEX idx_taxonomy_items_kind_name ON public.taxonomy_items USING btree (
 -- Name: idx_user_item_data_favorite; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_user_item_data_favorite ON public.user_item_data USING btree (user_id, is_favorite) WHERE (is_favorite = true);
+CREATE INDEX idx_user_item_data_favorite ON public.user_item_data USING btree (user_id, item_id) WHERE (is_favorite = true);
 
 --
 -- Name: idx_user_item_data_item; Type: INDEX; Schema: public; Owner: -
@@ -1219,19 +1270,13 @@ CREATE INDEX idx_user_item_data_last_played ON public.user_item_data USING btree
 -- Name: idx_user_item_data_played; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_user_item_data_played ON public.user_item_data USING btree (user_id, played);
+CREATE INDEX idx_user_item_data_played ON public.user_item_data USING btree (user_id, item_id) WHERE (played = true);
 
 --
 -- Name: idx_user_item_data_resume_page; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_user_item_data_resume_page ON public.user_item_data USING btree (user_id, last_played_date DESC, item_id) WHERE ((playback_position_ticks > 0) AND (played = false) AND (hide_from_resume = false) AND (last_played_date IS NOT NULL));
-
---
--- Name: idx_user_item_data_user; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_user_item_data_user ON public.user_item_data USING btree (user_id);
 
 --
 -- Name: idx_users_name_lower_unique; Type: INDEX; Schema: public; Owner: -
@@ -1252,6 +1297,12 @@ CREATE INDEX images_path_idx ON public.images USING btree (path);
 CREATE UNIQUE INDEX libraries_public_id_idx ON public.libraries USING btree (public_id);
 
 --
+-- Name: media_entities_catalog_chinese_search_bigram_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX media_entities_catalog_chinese_search_bigram_idx ON public.media_entities USING gin (public.linlang_search_bigrams(search_text)) WHERE ((type = ANY (ARRAY['Movie'::text, 'Series'::text])) AND (primary_version_id IS NOT NULL) AND (search_text <> ''::text));
+
+--
 -- Name: media_entities_catalog_created_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1261,7 +1312,7 @@ CREATE INDEX media_entities_catalog_created_idx ON public.media_entities USING b
 -- Name: media_entities_catalog_search_bigram_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX media_entities_catalog_search_bigram_idx ON public.media_entities USING gin (public.linger_search_bigrams(((((((((((COALESCE(name, ''::text) || '
+CREATE INDEX media_entities_catalog_search_bigram_idx ON public.media_entities USING gin (public.linlang_search_bigrams(((((((((((COALESCE(name, ''::text) || '
 '::text) || COALESCE(original_title, ''::text)) || '
 '::text) || COALESCE(sort_name, ''::text)) || '
 '::text) || COALESCE((extra_data ->> 'SeriesName'::text), ''::text)) || '
@@ -1281,6 +1332,24 @@ CREATE INDEX media_entities_catalog_type_created_idx ON public.media_entities US
 CREATE INDEX media_entities_catalog_type_sort_name_idx ON public.media_entities USING btree (type, sort_name, id) INCLUDE (primary_version_id, library_id) WHERE ((type = ANY (ARRAY['Movie'::text, 'Series'::text])) AND (primary_version_id IS NOT NULL));
 
 --
+-- Name: media_entities_chinese_search_bigram_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX media_entities_chinese_search_bigram_idx ON public.media_entities USING gin (public.linlang_search_bigrams(search_text)) WHERE (search_text <> ''::text);
+
+--
+-- Name: media_entities_episode_season_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX media_entities_episode_season_created_idx ON public.media_entities USING btree (season_id, date_created DESC) WHERE ((type = 'Episode'::text) AND (season_id IS NOT NULL));
+
+--
+-- Name: media_entities_episode_series_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX media_entities_episode_series_created_idx ON public.media_entities USING btree (series_id, date_created DESC) WHERE ((type = 'Episode'::text) AND (series_id IS NOT NULL));
+
+--
 -- Name: media_entities_genres_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1296,19 +1365,13 @@ CREATE INDEX media_entities_library_episode_order_idx ON public.media_entities U
 -- Name: media_entities_library_type_created_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX media_entities_library_type_created_idx ON public.media_entities USING btree (library_id, type, date_created DESC, id);
-
---
--- Name: media_entities_library_type_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX media_entities_library_type_idx ON public.media_entities USING btree (library_id, type);
+CREATE INDEX media_entities_library_type_created_idx ON public.media_entities USING btree (library_id, type, date_created DESC, id DESC);
 
 --
 -- Name: media_entities_library_type_premiere_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX media_entities_library_type_premiere_idx ON public.media_entities USING btree (library_id, type, premiere_date DESC, id) WHERE (premiere_date IS NOT NULL);
+CREATE INDEX media_entities_library_type_premiere_idx ON public.media_entities USING btree (library_id, type, premiere_date DESC NULLS LAST, id DESC) WHERE (primary_version_id IS NOT NULL);
 
 --
 -- Name: media_entities_library_type_sort_name_idx; Type: INDEX; Schema: public; Owner: -
@@ -1320,7 +1383,7 @@ CREATE INDEX media_entities_library_type_sort_name_idx ON public.media_entities 
 -- Name: media_entities_normalized_tags_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX media_entities_normalized_tags_idx ON public.media_entities USING gin (public.linger_normalized_text_array(tags));
+CREATE INDEX media_entities_normalized_tags_idx ON public.media_entities USING gin (public.linlang_normalized_text_array(tags));
 
 --
 -- Name: media_entities_parent_idx; Type: INDEX; Schema: public; Owner: -
@@ -1335,10 +1398,22 @@ CREATE INDEX media_entities_parent_idx ON public.media_entities USING btree (par
 CREATE INDEX media_entities_parent_sort_name_idx ON public.media_entities USING btree (parent_id, sort_name, id) WHERE (parent_id IS NOT NULL);
 
 --
+-- Name: media_entities_pinyin_sort_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX media_entities_pinyin_sort_idx ON public.media_entities USING btree (library_id, type, COALESCE(NULLIF(pinyin_sort_name, ''::text), lower(COALESCE(NULLIF(btrim(sort_name), ''::text), name)))) WHERE (primary_version_id IS NOT NULL);
+
+--
+-- Name: media_entities_recent_episodes_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX media_entities_recent_episodes_idx ON public.media_entities USING btree (library_id, date_created DESC, primary_version_id DESC) WHERE ((type = 'Episode'::text) AND (primary_version_id IS NOT NULL));
+
+--
 -- Name: media_entities_search_bigram_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX media_entities_search_bigram_idx ON public.media_entities USING gin (public.linger_search_bigrams(((((((((((COALESCE(name, ''::text) || '
+CREATE INDEX media_entities_search_bigram_idx ON public.media_entities USING gin (public.linlang_search_bigrams(((((((((((COALESCE(name, ''::text) || '
 '::text) || COALESCE(original_title, ''::text)) || '
 '::text) || COALESCE(sort_name, ''::text)) || '
 '::text) || COALESCE((extra_data ->> 'SeriesName'::text), ''::text)) || '
@@ -1367,13 +1442,13 @@ CREATE INDEX media_entities_series_presentation_idx ON public.media_entities USI
 -- Name: media_entities_studios_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX media_entities_studios_idx ON public.media_entities USING gin (studios jsonb_path_ops);
+CREATE INDEX media_entities_studios_idx ON public.media_entities USING gin (studios);
 
 --
--- Name: media_entity_provider_ids_entity_idx; Type: INDEX; Schema: public; Owner: -
+-- Name: media_entities_tmdb_collection_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX media_entity_provider_ids_entity_idx ON public.media_entity_provider_ids USING btree (entity_id);
+CREATE INDEX media_entities_tmdb_collection_idx ON public.media_entities USING btree (library_id, tmdb_collection_id) WHERE ((type = 'Movie'::text) AND (tmdb_collection_id IS NOT NULL));
 
 --
 -- Name: media_entity_provider_ids_lookup_idx; Type: INDEX; Schema: public; Owner: -
@@ -1400,10 +1475,16 @@ CREATE INDEX media_presentations_library_source_group_idx ON public.media_presen
 CREATE INDEX media_versions_entity_idx ON public.media_versions USING btree (entity_id);
 
 --
--- Name: media_versions_library_idx; Type: INDEX; Schema: public; Owner: -
+-- Name: media_versions_episode_intro_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX media_versions_library_idx ON public.media_versions USING btree (library_id);
+CREATE INDEX media_versions_episode_intro_idx ON public.media_versions USING btree (entity_id, id) WHERE ((entity_type = 'Episode'::text) AND (intro_end_ticks IS NOT NULL));
+
+--
+-- Name: media_versions_library_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX media_versions_library_id_idx ON public.media_versions USING btree (library_id, id);
 
 --
 -- Name: media_versions_library_path_unique; Type: INDEX; Schema: public; Owner: -
@@ -1421,13 +1502,13 @@ CREATE INDEX media_versions_library_source_group_idx ON public.media_versions US
 -- Name: media_versions_non_episode_path_bigram_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX media_versions_non_episode_path_bigram_idx ON public.media_versions USING gin (public.linger_search_bigrams(path)) WHERE ((path IS NOT NULL) AND (entity_type IS DISTINCT FROM 'Episode'::text));
+CREATE INDEX media_versions_non_episode_path_bigram_idx ON public.media_versions USING gin (public.linlang_search_bigrams(path)) WHERE ((path IS NOT NULL) AND (entity_type IS DISTINCT FROM 'Episode'::text));
 
 --
 -- Name: media_versions_path_bigram_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX media_versions_path_bigram_idx ON public.media_versions USING gin (public.linger_search_bigrams(path)) WHERE (path IS NOT NULL);
+CREATE INDEX media_versions_path_bigram_idx ON public.media_versions USING gin (public.linlang_search_bigrams(path)) WHERE (path IS NOT NULL);
 
 --
 -- Name: media_versions_path_idx; Type: INDEX; Schema: public; Owner: -
@@ -1454,12 +1535,6 @@ CREATE UNIQUE INDEX media_versions_singleton_presentation_unique ON public.media
 CREATE INDEX media_versions_streams_idx ON public.media_versions USING gin (media_streams);
 
 --
--- Name: media_versions_strm_target_recent_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX media_versions_strm_target_recent_idx ON public.media_versions USING btree (date_created DESC) WHERE (extra_data ? 'StrmTarget'::text);
-
---
 -- Name: media_versions_synthetic_entity_unique; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1472,6 +1547,12 @@ CREATE UNIQUE INDEX media_versions_synthetic_entity_unique ON public.media_versi
 CREATE INDEX people_ascii_sort_name_idx ON public.people USING btree (translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'::text, 'abcdefghijklmnopqrstuvwxyz'::text) COLLATE "C", identity_key);
 
 --
+-- Name: people_chinese_search_bigram_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX people_chinese_search_bigram_idx ON public.people USING gin (public.linlang_search_bigrams(search_text)) WHERE (search_text <> ''::text);
+
+--
 -- Name: people_image_path_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1481,7 +1562,7 @@ CREATE INDEX people_image_path_idx ON public.people USING btree (image_path) WHE
 -- Name: people_name_bigram_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX people_name_bigram_idx ON public.people USING gin (public.linger_search_bigrams(name));
+CREATE INDEX people_name_bigram_idx ON public.people USING gin (public.linlang_search_bigrams(name));
 
 --
 -- Name: people_name_ci_idx; Type: INDEX; Schema: public; Owner: -
@@ -1494,12 +1575,6 @@ CREATE INDEX people_name_ci_idx ON public.people USING btree (lower(name));
 --
 
 CREATE UNIQUE INDEX people_public_id_unique ON public.people USING btree (public_id);
-
---
--- Name: person_credits_entity_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX person_credits_entity_idx ON public.person_credits USING btree (entity_id);
 
 --
 -- Name: person_credits_identity_library_idx; Type: INDEX; Schema: public; Owner: -
@@ -1518,6 +1593,12 @@ CREATE INDEX person_credits_library_identity_idx ON public.person_credits USING 
 --
 
 CREATE INDEX person_credits_library_name_idx ON public.person_credits USING btree (library_id, lower(name), entity_id);
+
+--
+-- Name: person_credits_name_ci_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX person_credits_name_ci_idx ON public.person_credits USING btree (lower(name), library_id, entity_id);
 
 --
 -- Name: playlists_public_id_idx; Type: INDEX; Schema: public; Owner: -

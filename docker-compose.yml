@@ -1,22 +1,37 @@
 name: linlang
 
+# 公共数据库账号配置（只需在顶部修改一次，或通过 .env 覆盖，app 与 db 会自动共享）
+x-db-auth: &db-auth
+  POSTGRES_USER: ${POSTGRES_USER:-linlang}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
+  POSTGRES_DB: ${POSTGRES_DB:-linlang}
+
+x-common-env: &common-env
+  TZ: ${TZ:-Asia/Shanghai}
+
 services:
   app:
     container_name: linlang
     image: ghcr.io/neverafraid1/linlang:latest
     ports:
-      # HOST_PORT is the bridge-mode host port; SERVER_PORT is the independent
-      # Linlang process/container listen port used by host networking as well.
+      # HOST_PORT 为桥接模式下的宿主机端口；SERVER_PORT 为容器内服务监听端口
       - "${HOST_PORT:-8096}:${SERVER_PORT:-8096}"
     environment:
+      <<: [*common-env, *db-auth]
       SERVER_PORT: ${SERVER_PORT:-8096}
-      DATABASE_URL: postgres://linlang:${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}@db:5432/linlang
+      POSTGRES_HOST: db
       DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-20}
-      REDIS_URL: ${REDIS_URL:-}
-      TZ: ${TZ:-Asia/Shanghai}
+      # 启用下方可选 Redis 缓存时取消此行注释（或在 .env 中设置 REDIS_URL=redis://redis:6379）
+      # REDIS_URL: ${REDIS_URL:-redis://redis:6379}
     volumes:
       - ${MEDIA_PATH:-./media}:/media:ro
       - linlang-data:/data
+    # 开启硬件转码时取消下方注释，映射宿主机显卡设备后再到 Web 管理端开启
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # 单容器允许同时打开的最大文件句柄数（仅计算同时打开的“网络连接 + 正在读写的媒体/海报文件”，
+    # 不按媒体库总文件数或总目录数计算；目录实时监听受宿主机 fs.inotify.max_user_watches 控制，与本项无关）。
+    # 默认 65536 已远高于日常需求，一般无需调整；仅当宿主机限制较严导致启动报错时调低至 16384。
     ulimits:
       nofile:
         soft: 65536
@@ -24,34 +39,34 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      # 启用下方 Redis 服务时取消这两行注释
+      # redis:
+      #   condition: service_started
     restart: unless-stopped
 
   db:
     container_name: linlang-db
     image: postgres:18-trixie
     environment:
-      POSTGRES_USER: linlang
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
-      POSTGRES_DB: linlang
-      TZ: ${TZ:-Asia/Shanghai}
+      <<: [*common-env, *db-auth]
     volumes:
       - linlang-postgres18-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U linlang -d linlang"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
       start_period: 10s
     restart: unless-stopped
 
-  redis:
-    profiles: ["with-redis"]
-    container_name: linlang-redis
-    image: redis:8-alpine
-    environment:
-      TZ: ${TZ:-Asia/Shanghai}
-    command: redis-server --save "" --appendonly no --maxmemory ${REDIS_MAXMEMORY:-1gb} --maxmemory-policy allkeys-lru
-    restart: unless-stopped
+  # 可选：共享 Redis 缓存（单机小库无需开启；大库或高并发时取消下方整段注释，并同步取消 app 中 REDIS_URL 与 depends_on 的注释）
+  # redis:
+  #   container_name: linlang-redis
+  #   image: redis:8-alpine
+  #   environment:
+  #     <<: *common-env
+  #   command: redis-server --save "" --appendonly no --maxmemory ${REDIS_MAXMEMORY:-512mb} --maxmemory-policy allkeys-lru
+  #   restart: unless-stopped
 
 volumes:
   linlang-data:

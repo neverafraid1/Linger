@@ -80,13 +80,58 @@ where
     }
 }
 
+fn percent_encode_uri_component(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn build_database_url(
+    explicit_url: Option<String>,
+    host: Option<String>,
+    port: Option<String>,
+    user: Option<String>,
+    password: Option<String>,
+    db: Option<String>,
+) -> Result<String, String> {
+    if let Some(url) = explicit_url {
+        return Ok(url);
+    }
+    let password = password.ok_or_else(|| {
+        "missing required environment variable DATABASE_URL (or POSTGRES_PASSWORD)".to_string()
+    })?;
+    let host = host.unwrap_or_else(|| "db".to_string());
+    let port = port.unwrap_or_else(|| "5432".to_string());
+    let user = user.unwrap_or_else(|| "linlang".to_string());
+    let db = db.unwrap_or_else(|| "linlang".to_string());
+    let encoded_user = percent_encode_uri_component(&user);
+    let encoded_password = percent_encode_uri_component(&password);
+    let encoded_db = percent_encode_uri_component(&db);
+    Ok(format!(
+        "postgres://{encoded_user}:{encoded_password}@{host}:{port}/{encoded_db}"
+    ))
+}
+
 impl AppConfig {
     /// Load startup infrastructure configuration from environment variables.
     pub fn from_env() -> Result<Self, String> {
         let _ = dotenvy::dotenv();
 
-        let database_url = env_string("DATABASE_URL")
-            .ok_or_else(|| "missing required environment variable DATABASE_URL".to_string())?;
+        let database_url = build_database_url(
+            env_string("DATABASE_URL"),
+            env_string("POSTGRES_HOST"),
+            env_string("POSTGRES_PORT"),
+            env_string("POSTGRES_USER"),
+            env_string("POSTGRES_PASSWORD"),
+            env_string("POSTGRES_DB"),
+        )?;
         let database_max_connections = env_parsed(
             "DATABASE_MAX_CONNECTIONS",
             default_database_max_connections(),
@@ -343,7 +388,8 @@ fn canonical_server_id(value: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        auto_worker_concurrency_for_cpus, load_or_create_server_id, normalize_hardware_acceleration,
+        auto_worker_concurrency_for_cpus, build_database_url, load_or_create_server_id,
+        normalize_hardware_acceleration,
     };
     use std::sync::{Arc, Barrier};
 
@@ -397,5 +443,34 @@ mod tests {
             normalize_hardware_acceleration("VideoToolbox"),
             "videotoolbox"
         );
+    }
+
+    #[test]
+    fn build_database_url_prefers_explicit_url_and_encodes_postgres_parts() {
+        assert_eq!(
+            build_database_url(
+                Some("postgres://custom@host/db".into()),
+                None,
+                None,
+                None,
+                Some("ignored".into()),
+                None,
+            )
+            .unwrap(),
+            "postgres://custom@host/db"
+        );
+        assert_eq!(
+            build_database_url(
+                None,
+                Some("db".into()),
+                None,
+                Some("linlang".into()),
+                Some("p@ss/w:rd#1%".into()),
+                Some("linlang".into()),
+            )
+            .unwrap(),
+            "postgres://linlang:p%40ss%2Fw%3Ard%231%25@db:5432/linlang"
+        );
+        assert!(build_database_url(None, None, None, None, None, None).is_err());
     }
 }

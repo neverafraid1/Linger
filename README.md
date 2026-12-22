@@ -24,9 +24,18 @@ ghcr.io/neverafraid1/linlang:latest
 
 ### 1. 创建 `docker-compose.yml`
 
-直接新建目录并保存以下 `docker-compose.yml`（按需修改数据库密码 `POSTGRES_PASSWORD` 和宿主机媒体目录 `/path/to/your/media`；如需 `.env` 分离配置或可选 Redis，也可直接使用仓库根目录的 [`docker-compose.yml`](docker-compose.yml) 与 [`.env.example`](.env.example)）：
+直接新建目录并保存以下 `docker-compose.yml`，只需修改顶部的数据库密码和媒体目录 `/path/to/your/media` 即可（如需 `.env` 分离配置，也可直接使用仓库根目录的 [`docker-compose.yml`](docker-compose.yml) 与 [`.env.example`](.env.example)）：
 
 ```yaml
+# 公共配置定义在顶部，下方 app 与 db 会自动引用，无需重复填写
+x-db-auth: &db-auth
+  POSTGRES_USER: linlang
+  POSTGRES_PASSWORD: change-me-please   # 请改成你自己的数据库密码（只需改这一处）
+  POSTGRES_DB: linlang
+
+x-common-env: &common-env
+  TZ: Asia/Shanghai
+
 services:
   app:
     container_name: linlang
@@ -34,14 +43,19 @@ services:
     ports:
       - "8096:8096"
     environment:
-      DATABASE_URL: postgres://linlang:change-me-please@db:5432/linlang
-      TZ: Asia/Shanghai
+      <<: [*common-env, *db-auth]
+      POSTGRES_HOST: db
+      # 启用下方可选 Redis 缓存时取消这一行注释
+      # REDIS_URL: redis://redis:6379
     volumes:
-      - /path/to/your/media:/media:ro
+      - /path/to/your/media:/media:ro   # 宿主机媒体目录（只读挂载）
       - linlang-data:/data
     # 开启硬件转码时取消下方注释，映射宿主机显卡设备后再到 Web 管理端开启
     # devices:
     #   - /dev/dri:/dev/dri
+    # 单容器允许同时打开的最大文件句柄数（仅计算同时打开的“网络连接 + 正在读写的媒体/海报文件”，
+    # 不按媒体库总文件数或总目录数计算；目录实时监听受宿主机 fs.inotify.max_user_watches 控制，与本项无关）。
+    # 默认 65536 已远高于日常需求，一般无需调整；仅当宿主机限制较严导致启动报错时调低至 16384。
     ulimits:
       nofile:
         soft: 65536
@@ -49,32 +63,39 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      # 启用下方 Redis 服务时取消这两行注释
+      # redis:
+      #   condition: service_started
     restart: unless-stopped
 
   db:
     container_name: linlang-db
     image: postgres:18-trixie
     environment:
-      POSTGRES_USER: linlang
-      POSTGRES_PASSWORD: change-me-please
-      POSTGRES_DB: linlang
-      TZ: Asia/Shanghai
+      <<: [*common-env, *db-auth]
     volumes:
       - linlang-postgres18-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U linlang -d linlang"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
       start_period: 10s
     restart: unless-stopped
 
+  # 可选：共享 Redis 缓存（单机小库无需开启；大库或高并发时取消下方整段注释，并同步取消 app 中 REDIS_URL 与 depends_on 的注释）
+  # redis:
+  #   container_name: linlang-redis
+  #   image: redis:8-alpine
+  #   environment:
+  #     <<: *common-env
+  #   command: redis-server --save "" --appendonly no --maxmemory 512mb --maxmemory-policy allkeys-lru
+  #   restart: unless-stopped
+
 volumes:
   linlang-data:
   linlang-postgres18-data:
 ```
-
-> 请确保 `app.environment.DATABASE_URL` 中的密码与 `db.environment.POSTGRES_PASSWORD` 保持一致。
 
 ### 2. 启动服务
 
