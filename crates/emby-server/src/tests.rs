@@ -922,6 +922,7 @@ fn hierarchy_metadata_items_are_identified_before_episode_work() {
         sibling_sidecar_checked: false,
         force_live_probe: false,
         force_title_search: false,
+        is_new: false,
     };
 
     assert!(is_tv_hierarchy_metadata_item(&item("Series")));
@@ -1753,6 +1754,138 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
     assert_eq!(
         resolved_nfo_over_folder.id, show_b_id,
         "tvshow.nfo IMDb ID must take precedence over conflicting folder [tmdbid-100]"
+    );
+
+    emby_db::repo::libraries::delete(&pool, library_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silence() {
+    let database_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let pool = create_pool(&database_url, 4).await.unwrap();
+    run_migrations(&pool).await.unwrap();
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let media_root = temp_dir.path().join("movies");
+    let movie_dir = media_root.join("Inception (2010)");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    let v1 = movie_dir.join("Inception (2010) - 1080p.mkv");
+    let v2 = movie_dir.join("Inception (2010) - 2160p.mkv");
+    std::fs::write(&v1, b"fake-video-1080p").unwrap();
+    std::fs::write(&v2, b"fake-video-2160p").unwrap();
+
+    let config = server_test_config(database_url, temp_dir.path().join("data"));
+    let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
+    let (webhook_tx, mut webhook_rx) = mpsc::channel(128);
+    let (state, _activity_rx, _progress_rx) =
+        AppState::new(pool.clone(), config, fs_event_tx, None);
+    let state = state.with_webhook_sender(webhook_tx);
+    state.set_deleted_webhook_subscribers(true);
+
+    let library_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("webhook-scan-lib-{suffix}"),
+        "movies",
+        &serde_json::json!([media_root.to_string_lossy()]),
+        &serde_json::json!({ "LinlangAllowMassDelete": true }),
+    )
+    .await
+    .unwrap();
+
+    // 1. Scan 2 sibling versions in one movie folder -> only 1 library.new event (for the newly created entity).
+    run_library_scan(&state, Some(library_id), None, false, false, None)
+        .await
+        .unwrap();
+
+    let mut new_events = Vec::new();
+    while let Ok(ev) = webhook_rx.try_recv() {
+        if let emby_core::webhook::WebhookEvent::LibraryNew { item_ids, .. } = ev {
+            new_events.extend(item_ids);
+        }
+    }
+    assert_eq!(
+        new_events.len(),
+        1,
+        "multi-version movie folder must emit exactly one library.new event, got {new_events:?}"
+    );
+
+    // 2. Remove one file and re-scan -> emits library.deleted with summary.
+    std::fs::remove_file(&v2).unwrap();
+    run_library_scan(&state, Some(library_id), None, true, false, None)
+        .await
+        .unwrap();
+
+    let mut deleted_paths = Vec::new();
+    while let Ok(ev) = webhook_rx.try_recv() {
+        if let emby_core::webhook::WebhookEvent::LibraryDeleted { items, .. } = ev {
+            deleted_paths.extend(items.into_iter().filter_map(|i| i.path));
+        }
+    }
+    assert_eq!(deleted_paths.len(), 1);
+    assert_eq!(deleted_paths[0], v2.to_string_lossy());
+
+    // 3. During active Emby library import, both library.new and library.deleted stay silent.
+    let _import_guard = state.begin_library_import(library_id);
+    let imported_movie = media_root.join("Interstellar (2014).mkv");
+    std::fs::write(&imported_movie, b"fake-video").unwrap();
+    std::fs::remove_file(&v1).unwrap();
+    run_library_scan(&state, Some(library_id), None, true, true, None)
+        .await
+        .unwrap();
+    assert!(
+        webhook_rx.try_recv().is_err(),
+        "library import must suppress library.new and library.deleted webhooks"
+    );
+    drop(_import_guard);
+
+    // 4. Scheduled task finish_by_key reports Completed and Cancelled accurately.
+    emby_db::repo::tasks::ensure_builtin_tasks(&pool)
+        .await
+        .unwrap();
+    let task =
+        emby_db::repo::tasks::get_by_key(&pool, emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let _ = emby_db::repo::tasks::dispatch_by_id(&state, &task.id)
+        .await
+        .unwrap();
+    let completed = emby_db::repo::tasks::finish_by_key(
+        &pool,
+        emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY,
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("completed status");
+    assert_eq!(
+        completed.status,
+        emby_db::repo::tasks::TaskCompletionStatus::Completed
+    );
+
+    let _ = emby_db::repo::tasks::dispatch_by_id(&state, &task.id)
+        .await
+        .unwrap();
+    let _ = emby_db::repo::tasks::request_cancel(&pool, &task.id)
+        .await
+        .unwrap();
+    let cancelled = emby_db::repo::tasks::finish_by_key(
+        &pool,
+        emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY,
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("cancelled status");
+    assert_eq!(
+        cancelled.status,
+        emby_db::repo::tasks::TaskCompletionStatus::Cancelled
     );
 
     emby_db::repo::libraries::delete(&pool, library_id)

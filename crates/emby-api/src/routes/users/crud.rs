@@ -480,6 +480,20 @@ pub(super) async fn delete_user(
     let removed_images = emby_db::repo::users::delete(&state.db, uid).await?;
     crate::routes::images::remove_unreferenced_image_paths(&state, &removed_images).await;
     evict_cached_user_sessions(&state, uid).await;
+    if let Err(error) = state.webhooks.reload(&state.inner).await {
+        tracing::warn!(%error, "Failed to reload webhook cache after user deletion");
+    }
+    state
+        .inner
+        .emit_webhook(emby_core::webhook::WebhookEvent::User {
+            kind: emby_core::webhook::UserWebhookKind::Deleted,
+            user_id: Some(row.id),
+            user_name: row.name,
+            device_name: None,
+            client_name: None,
+            device_id: None,
+            remote_end_point: None,
+        });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -566,6 +580,17 @@ pub(super) async fn create_user(
         .await?
         .ok_or_else(|| AppError::InternalError("Failed to retrieve created user".into()))?;
     activity::record_user_created(&state, row.id, &row.name).await?;
+    state
+        .inner
+        .emit_webhook(emby_core::webhook::WebhookEvent::User {
+            kind: emby_core::webhook::UserWebhookKind::Created,
+            user_id: Some(row.id),
+            user_name: row.name.clone(),
+            device_name: None,
+            client_name: None,
+            device_id: None,
+            remote_end_point: None,
+        });
     Ok((
         StatusCode::OK,
         Json(user_row_to_emby_json_with_state(&state, &row, true).await?),
@@ -621,6 +646,17 @@ pub(super) async fn change_password(
     let hash = password_hash_for(new_pw)?;
     emby_db::repo::users::update_password(&state.db, uid, &hash).await?;
     activity::record_user_password_changed(&state, row.id, &row.name).await?;
+    state
+        .inner
+        .emit_webhook(emby_core::webhook::WebhookEvent::User {
+            kind: emby_core::webhook::UserWebhookKind::PasswordChanged,
+            user_id: Some(row.id),
+            user_name: row.name,
+            device_name: None,
+            client_name: None,
+            device_id: None,
+            remote_end_point: None,
+        });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -696,6 +732,17 @@ pub(super) async fn update_user_policy(
     // leaving the old authorization snapshot in memory.
     evict_cached_user_sessions(&state, uid).await;
     activity::record_user_policy_updated(&state, row.id, &row.name).await?;
+    state
+        .inner
+        .emit_webhook(emby_core::webhook::WebhookEvent::User {
+            kind: emby_core::webhook::UserWebhookKind::PolicyUpdated,
+            user_id: Some(row.id),
+            user_name: row.name,
+            device_name: None,
+            client_name: None,
+            device_id: None,
+            remote_end_point: None,
+        });
     Ok(StatusCode::NO_CONTENT)
 }
 

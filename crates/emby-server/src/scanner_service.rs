@@ -36,6 +36,30 @@ impl Drop for AtomicFlagResetGuard {
     }
 }
 
+fn emit_task_completion_webhook(
+    state: &AppState,
+    completion: emby_db::repo::tasks::TaskCompletion,
+) {
+    let kind = match completion.status {
+        emby_db::repo::tasks::TaskCompletionStatus::Completed => {
+            emby_core::webhook::TaskWebhookKind::Completed
+        }
+        emby_db::repo::tasks::TaskCompletionStatus::Failed => {
+            emby_core::webhook::TaskWebhookKind::Failed
+        }
+        emby_db::repo::tasks::TaskCompletionStatus::Cancelled => {
+            emby_core::webhook::TaskWebhookKind::Cancelled
+        }
+    };
+    state.emit_webhook(emby_core::webhook::WebhookEvent::ScheduledTask {
+        kind,
+        task_id: completion.id,
+        task_name: completion.name,
+        task_key: completion.key,
+        error_message: completion.error_message,
+    });
+}
+
 /// Runs a scheduled background task under a panic-catching supervisor so that
 /// even an unexpected panic marks the persisted task row as Failed and wakes
 /// the scheduler instead of stranding the task in `Running` until restart.
@@ -60,14 +84,18 @@ where
         if let Err(error) = &outcome {
             warn!(task_key = %key, "Scheduled task failed: {error}");
         }
-        if let Err(error) = emby_db::repo::tasks::finish_by_key(
+        match emby_db::repo::tasks::finish_by_key(
             &state.db,
             &key,
             outcome.as_ref().err().map(String::as_str),
         )
         .await
         {
-            warn!(task_key = %key, "Cannot record scheduled task completion: {error}");
+            Ok(Some(completion)) => emit_task_completion_webhook(&state, completion),
+            Ok(None) => {}
+            Err(error) => {
+                warn!(task_key = %key, "Cannot record scheduled task completion: {error}");
+            }
         }
         state.notify_scheduled_tasks();
     });
@@ -215,14 +243,20 @@ pub(crate) async fn start_fs_watcher(
                             .map_err(|error| error.to_string())
                     });
                 } else {
-                    if let Err(error) = emby_db::repo::tasks::finish_by_key(
+                    match emby_db::repo::tasks::finish_by_key(
                         &state_for_events.db,
                         &key,
                         Some("Scheduled task is not implemented by Linlang."),
                     )
                     .await
                     {
-                        warn!("Cannot record unsupported scheduled task failure: {error}");
+                        Ok(Some(completion)) => {
+                            emit_task_completion_webhook(&state_for_events, completion);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            warn!("Cannot record unsupported scheduled task failure: {error}");
+                        }
                     }
                     state_for_events.notify_scheduled_tasks();
                 }
@@ -351,7 +385,7 @@ pub(crate) async fn start_fs_watcher(
                 }
                 let had_scheduled_tasks = !request.task_keys.is_empty();
                 for task_key in request.task_keys {
-                    if let Err(error) = emby_db::repo::tasks::finish_by_key(
+                    match emby_db::repo::tasks::finish_by_key(
                         &state_for_scan.db,
                         &task_key,
                         outcome
@@ -362,7 +396,13 @@ pub(crate) async fn start_fs_watcher(
                     )
                     .await
                     {
-                        warn!("Cannot record scheduled scan completion: {error}");
+                        Ok(Some(completion)) => {
+                            emit_task_completion_webhook(&state_for_scan, completion);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            warn!("Cannot record scheduled scan completion: {error}");
+                        }
                     }
                 }
                 if had_scheduled_tasks {
@@ -1407,6 +1447,17 @@ pub(crate) async fn remove_deleted_media_item(
 
     debug!("Auto-removed deleted file: {path_str}");
     remove_deleted_media_cache(state, &cleanup).await;
+    if !state.is_library_import_active(row.library_id)
+        && matches!(
+            row.r#type.as_str(),
+            "Movie" | "Episode" | "Series" | "Season"
+        )
+    {
+        state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryDeleted {
+            library_id: row.library_id,
+            items: vec![row.to_deleted_webhook_summary()],
+        });
+    }
     DeletedMediaRemovalOutcome::Removed(DeletedMediaEvent {
         library_id: row.library_id,
         public_id: row.public_id,
@@ -2000,6 +2051,8 @@ pub(crate) async fn run_library_scan(
         // 同时收集"已存在但未刮削"的 item，也加入刮削队列
         let mut inserted = 0;
         let mut inserted_ids = Vec::new();
+        let mut new_entity_ids = std::collections::HashSet::new();
+        let mut skip_enrichment_new_ids = Vec::new();
         let mut updated_ids = Vec::new();
         let mut updated_count = 0usize;
         let mut removed_public_ids = Vec::new();
@@ -2744,7 +2797,8 @@ pub(crate) async fn run_library_scan(
                     ..Default::default()
                 };
 
-                let id = items::insert(&state.db, &row).await?;
+                let (id, entity_id, created_new_entity) =
+                    items::insert_with_status(&state.db, &row).await?;
                 inserted += 1;
                 if let Some(sid) = series_id {
                     touched_series_ids.insert(sid);
@@ -2752,9 +2806,20 @@ pub(crate) async fn run_library_scan(
                 if inserted_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
                     inserted_ids.push(id);
                 }
+                let is_playable_media = matches!(item_type.as_str(), "Movie" | "Episode");
+                if created_new_entity && is_playable_media {
+                    new_entity_ids.insert(entity_id);
+                }
                 debug!("Added: {} ({})", name, id);
-                if !skip_enrichment {
-                    queue_metadata_item_with_local(
+                if skip_enrichment {
+                    if created_new_entity
+                        && is_playable_media
+                        && !state.is_library_import_active(lib.id)
+                    {
+                        skip_enrichment_new_ids.push(id);
+                    }
+                } else {
+                    queue_metadata_item_with_local_flag(
                         &mut new_items,
                         id,
                         name,
@@ -2767,6 +2832,7 @@ pub(crate) async fn run_library_scan(
                         discovered.mediainfo_sidecar_path.clone(),
                         true,
                         false,
+                        is_playable_media,
                     )
                     .await?;
                 }
@@ -2905,8 +2971,37 @@ pub(crate) async fn run_library_scan(
                     }
                     for chunk in pending_deletes.chunks(SCAN_RECONCILE_DELETE_BATCH_SIZE) {
                         let ids: Vec<uuid::Uuid> = chunk.iter().map(|(id, _, _)| *id).collect();
+                        let deleted_summaries: Vec<emby_core::webhook::DeletedItemSummary> =
+                            if state.has_deleted_webhook_subscribers()
+                                && !state.is_library_import_active(lib.id)
+                            {
+                                match items::get_by_ids(&state.db, &ids).await {
+                                    Ok(rows) => rows
+                                        .iter()
+                                        .filter(|row| {
+                                            matches!(
+                                                row.r#type.as_str(),
+                                                "Movie" | "Episode" | "Series" | "Season"
+                                            )
+                                        })
+                                        .map(emby_db::models::MediaItemRow::to_deleted_webhook_summary)
+                                        .collect(),
+                                    Err(error) => {
+                                        warn!(library_id = %lib.id, %error, "Failed to load item snapshots for library.deleted webhook");
+                                        Vec::new()
+                                    }
+                                }
+                            } else {
+                                Vec::new()
+                            };
                         let cleanup = items::delete_many(&state.db, &ids).await?;
                         remove_deleted_media_cache(state, &cleanup).await;
+                        if !deleted_summaries.is_empty() {
+                            state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryDeleted {
+                                library_id: lib.id,
+                                items: deleted_summaries,
+                            });
+                        }
                     }
                     info!(
                         "Library {}: removed {} deleted items",
@@ -2982,6 +3077,12 @@ pub(crate) async fn run_library_scan(
                 "Broadcast LibraryChanged"
             );
         }
+        if !skip_enrichment_new_ids.is_empty() && !state.is_library_import_active(lib.id) {
+            state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryNew {
+                library_id: lib.id,
+                item_ids: skip_enrichment_new_ids,
+            });
+        }
         if scan_cancelled {
             break;
         }
@@ -3022,6 +3123,10 @@ pub(crate) async fn run_library_scan(
             > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             let metadata_updated = Arc::new(AtomicBool::new(false));
             let cancel_rx_for_post = cancel_rx.clone();
+            let scan_new_entity_ids = Arc::new(new_entity_ids);
+            let notified_new_entities: Arc<
+                std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>,
+            > = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
 
             {
                 let process_queued_item =
@@ -3042,12 +3147,16 @@ pub(crate) async fn run_library_scan(
                         let touched_tmdb_collections = Arc::clone(&touched_tmdb_collections);
                         let metadata_updated = Arc::clone(&metadata_updated);
                         let cancel_rx = cancel_rx_for_post.clone();
+                        let state_for_webhook = state_for_marker_detection.clone();
+                        let scan_new_entity_ids = Arc::clone(&scan_new_entity_ids);
+                        let notified_new_entities = Arc::clone(&notified_new_entities);
                         async move {
                             if scan_is_cancelled(&cancel_rx) {
                                 return;
                             }
                             let item_id = queued.id;
                             let force_title_search = queued.force_title_search;
+                            let is_new = queued.is_new;
                             let name = queued.name;
                             let year = queued.year;
                             let item_type = queued.item_type;
@@ -3151,80 +3260,121 @@ pub(crate) async fn run_library_scan(
                                     debug!(
                                         "No metadata providers or local metadata configured, skipping scrape for '{name}'"
                                     );
-                                    return;
-                                }
-
-                                let mpath = if queued.media_path.is_some() {
-                                    queued.media_path.clone()
                                 } else {
-                                    stored_row.path.as_deref().map(std::path::PathBuf::from)
-                                };
+                                    let mpath = if queued.media_path.is_some() {
+                                        queued.media_path.clone()
+                                    } else {
+                                        stored_row.path.as_deref().map(std::path::PathBuf::from)
+                                    };
 
-                                let mut scrape_opts =
-                                    scrape_options_for_item(&lib_options_for_spawn, &item_type);
-                                scrape_opts.force_title_search = force_title_search;
-                                scrape_opts.defer_collection_sync = defer_movie_collection_sync
-                                    && item_type.eq_ignore_ascii_case("Movie");
-                                scrape_opts.reuse_existing_canonical = true;
+                                    let mut scrape_opts =
+                                        scrape_options_for_item(&lib_options_for_spawn, &item_type);
+                                    scrape_opts.force_title_search = force_title_search;
+                                    scrape_opts.defer_collection_sync = defer_movie_collection_sync
+                                        && item_type.eq_ignore_ascii_case("Movie");
+                                    scrape_opts.reuse_existing_canonical = true;
 
-                                let _scrape_permit = metadata_scrape_gate.acquire().await;
-                                if scan_is_cancelled(&cancel_rx) {
-                                    return;
+                                    let _scrape_permit = metadata_scrape_gate.acquire().await;
+                                    if scan_is_cancelled(&cancel_rx) {
+                                        return;
+                                    }
+                                    match emby_metadata::scraper::scrape_item_full(
+                                        &pool,
+                                        item_id,
+                                        &name,
+                                        year,
+                                        &item_type,
+                                        &sources,
+                                        mpath.as_deref(),
+                                        queued.nfo_path.as_deref(),
+                                        &queued.image_paths,
+                                        &cache_dir,
+                                        Some(&lang_for_spawn),
+                                        proxy_for_spawn.as_deref(),
+                                        &scrape_opts,
+                                    )
+                                    .await
+                                    {
+                                        Ok(emby_metadata::scraper::ScrapeOutcome::Updated {
+                                            tmdb_collection_id,
+                                            tmdb_collection_name,
+                                        }) => {
+                                            metadata_updated.store(true, Ordering::Relaxed);
+                                            if let Some(collection_id) =
+                                                tmdb_collection_id.filter(|_| {
+                                                    defer_movie_collection_sync
+                                                        && item_type.eq_ignore_ascii_case("Movie")
+                                                })
+                                            {
+                                                let mut guard =
+                                                    touched_tmdb_collections.lock().await;
+                                                guard
+                                                    .entry(collection_id)
+                                                    .and_modify(|existing| {
+                                                        if existing.is_none()
+                                                            && tmdb_collection_name.is_some()
+                                                        {
+                                                            *existing =
+                                                                tmdb_collection_name.clone();
+                                                        }
+                                                    })
+                                                    .or_insert(tmdb_collection_name);
+                                            }
+                                        }
+                                        // A newly bound version can reuse or join an
+                                        // existing complete/locked entity without
+                                        // writing new metadata; invalidate read cache
+                                        // so the new MediaSource is immediately visible.
+                                        Ok(
+                                            emby_metadata::scraper::ScrapeOutcome::ReusedExisting,
+                                        ) => {
+                                            metadata_updated.store(true, Ordering::Relaxed);
+                                        }
+                                        Ok(
+                                            emby_metadata::scraper::ScrapeOutcome::SkippedLocked,
+                                        ) if !stored_row.is_locked() => {
+                                            metadata_updated.store(true, Ordering::Relaxed);
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => warn!("Scrape failed for '{name}': {e}"),
+                                    }
                                 }
-                                match emby_metadata::scraper::scrape_item_full(
-                                    &pool,
-                                    item_id,
-                                    &name,
-                                    year,
-                                    &item_type,
-                                    &sources,
-                                    mpath.as_deref(),
-                                    queued.nfo_path.as_deref(),
-                                    &queued.image_paths,
-                                    &cache_dir,
-                                    Some(&lang_for_spawn),
-                                    proxy_for_spawn.as_deref(),
-                                    &scrape_opts,
+                            }
+
+                            if is_new
+                                && matches!(item_type.as_str(), "Movie" | "Episode")
+                                && state_for_webhook.webhook_tx.is_some()
+                                && !state_for_webhook.is_library_import_active(marker_library_id)
+                            {
+                                // Resolve the version's final canonical entity after scraping:
+                                // emit exactly once per entity newly created in this scan, so
+                                // concurrent multi-version scrapes emit once and attaching to
+                                // an already-existing (even locked) entity never misfires.
+                                let final_entity_id = match items::entity_id_for_version(
+                                    &pool, item_id,
                                 )
                                 .await
                                 {
-                                    Ok(emby_metadata::scraper::ScrapeOutcome::Updated {
-                                        tmdb_collection_id,
-                                        tmdb_collection_name,
-                                    }) => {
-                                        metadata_updated.store(true, Ordering::Relaxed);
-                                        let Some(collection_id) = tmdb_collection_id.filter(|_| {
-                                            defer_movie_collection_sync
-                                                && item_type.eq_ignore_ascii_case("Movie")
-                                        }) else {
-                                            return;
-                                        };
-                                        let mut guard = touched_tmdb_collections.lock().await;
-                                        guard
-                                            .entry(collection_id)
-                                            .and_modify(|existing| {
-                                                if existing.is_none()
-                                                    && tmdb_collection_name.is_some()
-                                                {
-                                                    *existing = tmdb_collection_name.clone();
-                                                }
-                                            })
-                                            .or_insert(tmdb_collection_name);
+                                    Ok(Some(entity_id)) => entity_id,
+                                    Ok(None) => return,
+                                    Err(error) => {
+                                        warn!(%item_id, %error, "Failed to resolve final entity for library.new webhook");
+                                        return;
                                     }
-                                    // A newly bound version can reuse or join an
-                                    // existing complete/locked entity without
-                                    // writing new metadata; invalidate read cache
-                                    // so the new MediaSource is immediately visible.
-                                    Ok(emby_metadata::scraper::ScrapeOutcome::ReusedExisting) => {
-                                        metadata_updated.store(true, Ordering::Relaxed);
+                                };
+                                if scan_new_entity_ids.contains(&final_entity_id) {
+                                    let first_for_entity = notified_new_entities
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .insert(final_entity_id);
+                                    if first_for_entity {
+                                        state_for_webhook.emit_webhook(
+                                            emby_core::webhook::WebhookEvent::LibraryNew {
+                                                library_id: marker_library_id,
+                                                item_ids: vec![item_id],
+                                            },
+                                        );
                                     }
-                                    Ok(emby_metadata::scraper::ScrapeOutcome::SkippedLocked)
-                                        if !stored_row.is_locked() =>
-                                    {
-                                        metadata_updated.store(true, Ordering::Relaxed);
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => warn!("Scrape failed for '{name}': {e}"),
                                 }
                             }
                         }

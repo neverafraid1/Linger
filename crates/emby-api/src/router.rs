@@ -206,6 +206,7 @@ fn build_api_routes() -> Router<ApiState> {
         .merge(routes::views::router())
         .merge(routes::media_info::router())
         .merge(routes::environment::router())
+        .merge(routes::notifications::router())
         .merge(routes::misc::router())
         .merge(routes::websocket::router())
 }

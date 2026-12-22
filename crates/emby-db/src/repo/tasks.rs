@@ -266,14 +266,34 @@ pub async fn enqueue_claimed_task(state: &AppState, key: &str) -> AppResult<()> 
         .await
         .is_err()
     {
-        if let Err(error) = finish_by_key(
+        match finish_by_key(
             &state.db,
             key,
             Some("Scheduled task worker is unavailable."),
         )
         .await
         {
-            tracing::warn!(task_key = %key, %error, "Cannot record scheduled task enqueue failure");
+            Ok(Some(completion)) => {
+                state.emit_webhook(emby_core::webhook::WebhookEvent::ScheduledTask {
+                    kind: match completion.status {
+                        TaskCompletionStatus::Completed => {
+                            emby_core::webhook::TaskWebhookKind::Completed
+                        }
+                        TaskCompletionStatus::Failed => emby_core::webhook::TaskWebhookKind::Failed,
+                        TaskCompletionStatus::Cancelled => {
+                            emby_core::webhook::TaskWebhookKind::Cancelled
+                        }
+                    },
+                    task_id: completion.id,
+                    task_name: completion.name,
+                    task_key: completion.key,
+                    error_message: completion.error_message,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(task_key = %key, %error, "Cannot record scheduled task enqueue failure");
+            }
         }
         state.notify_scheduled_tasks();
         return Err(AppError::InternalError(
@@ -598,7 +618,27 @@ pub async fn set_progress_by_key(pool: &PgPool, key: &str, progress: f32) -> App
     Ok(())
 }
 
-pub async fn finish_by_key(pool: &PgPool, key: &str, error: Option<&str>) -> AppResult<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskCompletionStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskCompletion {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub status: TaskCompletionStatus,
+    pub error_message: Option<String>,
+}
+
+pub async fn finish_by_key(
+    pool: &PgPool,
+    key: &str,
+    error: Option<&str>,
+) -> AppResult<Option<TaskCompletion>> {
     let mut tx = pool.begin().await?;
     let Some(task) = sqlx::query_as::<_, ScheduledTaskRow>(
         r#"SELECT id, key, name, description, category, state, current_progress,
@@ -612,22 +652,23 @@ pub async fn finish_by_key(pool: &PgPool, key: &str, error: Option<&str>) -> App
     .await?
     else {
         tx.rollback().await?;
-        return Ok(());
+        return Ok(None);
     };
     if task.state != "Running" && task.state != "Cancelling" {
         tx.rollback().await?;
-        return Ok(());
+        return Ok(None);
     }
 
     let end_time = Utc::now();
     let cancelled = task.state == "Cancelling";
-    let status = if cancelled {
-        "Cancelled"
+    let (status, status_enum) = if cancelled {
+        ("Cancelled", TaskCompletionStatus::Cancelled)
     } else if error.is_some() {
-        "Failed"
+        ("Failed", TaskCompletionStatus::Failed)
     } else {
-        "Completed"
+        ("Completed", TaskCompletionStatus::Completed)
     };
+    let effective_error = error.filter(|_| !cancelled).map(str::to_string);
     let mut result = json!({
         "StartTimeUtc": task.started_at.unwrap_or(end_time),
         "EndTimeUtc": end_time,
@@ -636,7 +677,7 @@ pub async fn finish_by_key(pool: &PgPool, key: &str, error: Option<&str>) -> App
         "Key": task.key,
         "Id": task.id,
     });
-    if let Some(error_message) = error.filter(|_| !cancelled) {
+    if let Some(error_message) = effective_error.as_deref() {
         result["ErrorMessage"] = json!(error_message);
     }
     let next_run_at = next_run_after(&task.triggers, end_time);
@@ -646,13 +687,19 @@ pub async fn finish_by_key(pool: &PgPool, key: &str, error: Option<&str>) -> App
                last_execution_result = $2, next_run_at = $3
            WHERE id = $1"#,
     )
-    .bind(task.id)
+    .bind(&task.id)
     .bind(result)
     .bind(next_run_at)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(Some(TaskCompletion {
+        id: task.id,
+        key: task.key,
+        name: task.name,
+        status: status_enum,
+        error_message: effective_error,
+    }))
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use emby_core::config::AppConfig;
 use emby_core::state::AppState;
 use emby_db::pool::{create_pool, run_migrations};
 use emby_media::transcode::TranscodeManager;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// A running test application instance.
 pub struct TestApp {
@@ -31,14 +31,28 @@ pub struct TestApp {
     pub client: reqwest::Client,
     /// Keep the FS / scheduled-task channel receiver alive for in-process dispatch tests.
     _fs_event_rx: mpsc::Receiver<emby_core::state::FsEvent>,
+    /// Signals the optional in-process webhook dispatcher to exit when `TestApp` drops.
+    _webhook_shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 impl TestApp {
-    /// Spawn a test application backed by a real PostgreSQL database.
+    /// Spawn a test application backed by a real PostgreSQL database (without
+    /// starting a background webhook dispatcher so unrelated parallel tests do
+    /// not deliver against shared-DB webhook fixtures).
     ///
     /// Reads `TEST_DATABASE_URL` or `DATABASE_URL` from the environment.
     /// Falls back to `postgres://linlang:password@localhost:5432/linlang_test`.
     pub async fn spawn() -> Self {
+        Self::spawn_inner(false).await
+    }
+
+    /// Spawn a test application with the live in-process WebhookDispatcher.
+    #[allow(dead_code)]
+    pub async fn spawn_with_webhooks() -> Self {
+        Self::spawn_inner(true).await
+    }
+
+    async fn spawn_inner(enable_webhooks: bool) -> Self {
         let db_url = std::env::var("TEST_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
             .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
@@ -56,11 +70,23 @@ impl TestApp {
         let (fs_event_tx, fs_event_rx) = mpsc::channel(100);
         let (app_state, _activity_rx, _playback_progress_rx) =
             AppState::new(pool, config.clone(), fs_event_tx, None);
+        let (app_state, webhook_rx) = if enable_webhooks {
+            let (tx, rx) = mpsc::channel(256);
+            (app_state.with_webhook_sender(tx), Some(rx))
+        } else {
+            (app_state, None)
+        };
         let transcode_manager = Arc::new(TranscodeManager::new(
             config.ffmpeg_path.clone(),
             config.transcode_dir.clone(),
         ));
-        let api_state = ApiState::new(app_state, transcode_manager);
+        let api_state = ApiState::new(app_state.clone(), transcode_manager);
+        let webhook_shutdown_tx = webhook_rx.map(|rx| {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let _handle =
+                Arc::clone(&api_state.webhooks).spawn_dispatcher(app_state, rx, shutdown_rx);
+            shutdown_tx
+        });
         let service = build_service(api_state);
 
         // Bind to a random OS-assigned port
@@ -88,6 +114,7 @@ impl TestApp {
             base_url,
             client,
             _fs_event_rx: fs_event_rx,
+            _webhook_shutdown_tx: webhook_shutdown_tx,
         }
     }
 

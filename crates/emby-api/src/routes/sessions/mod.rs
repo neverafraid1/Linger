@@ -29,7 +29,7 @@ use crate::routes::library::emby_date;
 use crate::state::ApiState;
 use emby_dto::session::{PlaybackProgressInfo, QueueItem};
 
-pub(super) const EMBY_COMPAT_VERSION: &str = "4.9.5.0";
+pub(crate) const EMBY_COMPAT_VERSION: &str = "4.9.5.0";
 pub(super) const SESSION_STATE_KEY: &str = "LinlangSessionState";
 pub(super) const PLAY_QUEUE_STATE_KEY: &str = "PlayQueue";
 pub(super) const ADDITIONAL_USERS_STATE_KEY: &str = "AdditionalUsers";

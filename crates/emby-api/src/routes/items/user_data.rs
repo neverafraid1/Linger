@@ -275,6 +275,16 @@ pub(super) async fn mark_favorite(
     let result = match resource {
         FavoriteResource::Media(item_id) => {
             emby_db::repo::playstate::set_favorite(&state.db, user_id, item_id, true).await?;
+            state
+                .inner
+                .emit_webhook(emby_core::webhook::WebhookEvent::ItemUserData {
+                    kind: emby_core::webhook::ItemUserDataWebhookKind::Rate,
+                    user_id,
+                    item_id,
+                    library_id: None,
+                    device_id: auth.device_id.clone(),
+                    is_favorite: Some(true),
+                });
             Json(
                 crate::routes::sessions::build_user_item_data_json(&state, user_id, item_id)
                     .await?,
@@ -310,6 +320,16 @@ pub(super) async fn unmark_favorite(
     let result = match resource {
         FavoriteResource::Media(item_id) => {
             emby_db::repo::playstate::set_favorite(&state.db, user_id, item_id, false).await?;
+            state
+                .inner
+                .emit_webhook(emby_core::webhook::WebhookEvent::ItemUserData {
+                    kind: emby_core::webhook::ItemUserDataWebhookKind::Rate,
+                    user_id,
+                    item_id,
+                    library_id: None,
+                    device_id: auth.device_id.clone(),
+                    is_favorite: Some(false),
+                });
             Json(
                 crate::routes::sessions::build_user_item_data_json(&state, user_id, item_id)
                     .await?,

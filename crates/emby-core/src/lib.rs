@@ -8,6 +8,7 @@ pub mod error;
 pub mod library_options;
 pub mod media_info;
 pub mod state;
+pub mod webhook;
 
 /// Version embedded by the Docker release build. Local developer images use
 /// the explicit `dev` fallback instead of pretending to be a published tag.

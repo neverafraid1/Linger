@@ -120,6 +120,31 @@ impl MediaItemRow {
     pub fn is_locked(&self) -> bool {
         self.is_locked
     }
+
+    /// Captures a compact snapshot before deleting this item so `library.deleted`
+    /// webhook payloads retain Emby/MoviePilot identifiers after DB removal.
+    pub fn to_deleted_webhook_summary(&self) -> emby_core::webhook::DeletedItemSummary {
+        let series_name = self
+            .extra_data
+            .get("SeriesName")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        emby_core::webhook::DeletedItemSummary {
+            public_id: self.public_id,
+            name: self.name.clone(),
+            item_type: self.r#type.clone(),
+            path: self.path.clone(),
+            series_id: self.series_public_id,
+            season_id: self.season_public_id,
+            series_name,
+            parent_index_number: self.parent_index_number,
+            index_number: self.index_number,
+            production_year: self.production_year,
+            run_time_ticks: self.media_source_run_time_ticks.or(self.run_time_ticks),
+            provider_ids: self.provider_ids.clone(),
+        }
+    }
 }
 
 // ============================================================
@@ -317,4 +342,27 @@ pub struct ApiKeyRow {
     pub device_id: Option<i64>,
     pub device_name: Option<String>,
     pub ip_address: String,
+}
+
+// ============================================================
+// user_notifications
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserNotificationRow {
+    pub id: Uuid,
+    pub notifier_key: String,
+    pub friendly_name: String,
+    pub enabled: bool,
+    pub user_id: Option<Uuid>,
+    pub user_ids: Vec<Uuid>,
+    pub device_ids: Vec<String>,
+    pub library_ids: Vec<Uuid>,
+    pub event_ids: Vec<String>,
+    pub is_self_notification: bool,
+    pub group_items: bool,
+    pub options: JsonValue,
+    pub custom_headers: JsonValue,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }

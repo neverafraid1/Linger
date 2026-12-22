@@ -69,19 +69,19 @@ async fn test_openapi_public() {
 
 // ── 需要认证的 misc 端点 ──────────────────────────────────────────────────────
 
-/// 通知模块按产品决策暂未暴露，不能留下貌似可用的占位路由。
+/// GET /Notifications/Types — 需要认证
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
-async fn test_notification_types_remains_deferred() {
+async fn test_notification_types_requires_auth() {
     let app = TestApp::spawn().await;
     let resp = app.get("/Notifications/Types").send().await.unwrap();
-    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.status(), 401);
 }
 
-/// 管理员通知发送同样保持未实现，直到持久化投递队列落地。
+/// POST /Notifications/Admin — 需要认证
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
-async fn test_send_admin_notification_remains_deferred() {
+async fn test_send_admin_notification_requires_auth() {
     let app = TestApp::spawn().await;
     let resp = app
         .post("/Notifications/Admin")
@@ -89,7 +89,7 @@ async fn test_send_admin_notification_remains_deferred() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.status(), 401);
 }
 
 /// GET /ItemTypes — 需要认证

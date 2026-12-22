@@ -323,6 +323,31 @@ pub(super) async fn delete_media_versions_and_files(
         }
     }
 
+    let deleted_summaries: Vec<emby_core::webhook::DeletedItemSummary> = if state
+        .inner
+        .has_deleted_webhook_subscribers()
+        && !state.is_library_import_active(library_id)
+    {
+        match emby_db::repo::items::get_by_ids(&state.db, &item_ids).await {
+            Ok(rows) => rows
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row.r#type.as_str(),
+                        "Movie" | "Episode" | "Series" | "Season"
+                    )
+                })
+                .map(emby_db::models::MediaItemRow::to_deleted_webhook_summary)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%library_id, %error, "Failed to load item snapshots for library.deleted webhook");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
     let cleanup = match emby_db::repo::items::delete_many(&state.db, &item_ids).await {
         Ok(cleanup) => cleanup,
         Err(error) => {
@@ -343,6 +368,14 @@ pub(super) async fn delete_media_versions_and_files(
         emby_db::repo::items::refresh_library_item_counts(&state.db, library_id).await?;
         tracing::info!(library_id = %library_id, version_count = cleanup.version_ids.len(), deep_target_count = deep_targets.len(), "Deleted media versions");
         state.invalidate_media_read_cache().await;
+        if !deleted_summaries.is_empty() {
+            state
+                .inner
+                .emit_webhook(emby_core::webhook::WebhookEvent::LibraryDeleted {
+                    library_id,
+                    items: deleted_summaries,
+                });
+        }
         state.broadcast_ws(WsMessage {
             message_type: "LibraryChanged".into(),
             data: json!({

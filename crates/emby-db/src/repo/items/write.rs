@@ -64,6 +64,17 @@ async fn resolve_insert_user_data_key_in_tx(
 }
 
 pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<Uuid> {
+    let (version_id, _, _) = insert_with_status(pool, row).await?;
+    Ok(version_id)
+}
+
+/// Inserts a media version and reports `(version_id, entity_id, created_new_entity)`.
+/// `created_new_entity` is `false` when the file joined an existing
+/// presentation/entity (multi-version sibling).
+pub async fn insert_with_status(
+    pool: &PgPool,
+    row: &MediaItemInsert,
+) -> AppResult<(Uuid, Uuid, bool)> {
     let extracted = extract_insert_fields(row);
     let source_group = row
         .source_group
@@ -71,7 +82,8 @@ pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<Uuid> {
         .map(str::trim)
         .filter(|group| !group.is_empty());
     if source_group.is_none() {
-        return insert_without_source_group(pool, row, &extracted).await;
+        let (id, entity_id) = insert_without_source_group(pool, row, &extracted).await?;
+        return Ok((id, entity_id, true));
     }
 
     let mut tx = pool.begin().await?;
@@ -94,6 +106,7 @@ pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<Uuid> {
     .bind(&row.item_type)
     .fetch_optional(&mut *tx)
     .await?;
+    let created_new_entity = existing_presentation.is_none();
     let entity_id: Uuid = if let Some((_, entity_id)) = existing_presentation {
         // Lock the entity strictly AFTER presentation (Tier 2b -> 2c).
         lock_entities_ordered(&mut tx, &[entity_id]).await?;
@@ -223,7 +236,7 @@ pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<Uuid> {
     .await?;
 
     tx.commit().await?;
-    Ok(version_id)
+    Ok((version_id, entity_id, created_new_entity))
 }
 
 /// Insert an ungrouped version atomically in one database round trip.  This
@@ -233,7 +246,7 @@ async fn insert_without_source_group(
     pool: &PgPool,
     row: &MediaItemInsert,
     extracted: &ExtractedInsertFields,
-) -> AppResult<Uuid> {
+) -> AppResult<(Uuid, Uuid)> {
     let new_entity_id = Uuid::new_v4();
     let needs_parent_version_lock =
         row.parent_id.is_some() || row.series_id.is_some() || row.season_id.is_some();
@@ -345,7 +358,7 @@ async fn insert_without_source_group(
             .await
             .map_err(AppError::DatabaseError)?;
         tx.commit().await?;
-        Ok(id)
+        Ok((id, new_entity_id))
     } else {
         let user_data_key = crate::repo::user_data_key::derive_entity_user_data_keys(
             new_entity_id,
@@ -356,10 +369,11 @@ async fn insert_without_source_group(
             row.index_number,
         )
         .canonical_key;
-        bind_insert!(sqlx::query_scalar(INSERT_SQL), &user_data_key)
+        let id: Uuid = bind_insert!(sqlx::query_scalar(INSERT_SQL), &user_data_key)
             .fetch_one(pool)
             .await
-            .map_err(AppError::DatabaseError)
+            .map_err(AppError::DatabaseError)?;
+        Ok((id, new_entity_id))
     }
 }
 

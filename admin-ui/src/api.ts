@@ -181,6 +181,72 @@ export interface CloudDriveTestResult {
   Error?: string
 }
 
+export interface NotificationTypeInfo {
+  Id: string
+  Name: string
+  Enabled: boolean
+  CategoryId: string
+  CategoryName: string
+}
+
+export interface NotificationCategoryInfo {
+  Id: string
+  Name: string
+  Events: NotificationTypeInfo[]
+}
+
+export interface UserNotificationInfo {
+  NotifierKey: string
+  SetupModuleUrl?: string
+  ServiceName?: string
+  PluginId?: string
+  FriendlyName: string
+  Id?: string
+  Enabled: boolean
+  UserIds: string[]
+  DeviceIds: string[]
+  LibraryIds: string[]
+  EventIds: string[]
+  UserId?: string
+  IsSelfNotification: boolean
+  GroupItems: boolean
+  Options: Record<string, string>
+  HasCustomHeaders?: boolean
+  CustomHeaderNames?: string[]
+  CustomHeaders?: Record<string, string>
+  ClearCustomHeaders?: boolean
+}
+
+export interface NotificationSamplePart {
+  ContentType: string
+  Name?: string
+  Body: string
+}
+
+export interface NotificationSampleInfo {
+  ContentType: string
+  Parts: NotificationSamplePart[]
+}
+
+export interface WebhookTestResult {
+  Ok: boolean
+  StatusCode?: number
+  LatencyMs: number
+  Error?: string
+}
+
+export interface WebhookDeliveryRecord {
+  Timestamp: string
+  EndpointId: string
+  EndpointName: string
+  TargetHost: string
+  Event: string
+  StatusCode?: number
+  Success: boolean
+  LatencyMs: number
+  Error?: string
+}
+
 export interface CloudDriveInfo {
   PluginVersion: string
   ServerKind: string
@@ -1399,6 +1465,38 @@ export const api = {
 
   async getCloudDrivePrefetchStatus(): Promise<CloudDrivePrefetchStatus> {
     return request('GET', '/CloudDrive/PrefetchStatus')
+  },
+
+  async getNotificationTypes(): Promise<NotificationCategoryInfo[]> {
+    return request('GET', '/Notifications/Types')
+  },
+
+  async getConfiguredNotifications(): Promise<UserNotificationInfo[]> {
+    return request('GET', '/Notifications/Services/Configured')
+  },
+
+  async saveConfiguredNotification(payload: UserNotificationInfo): Promise<UserNotificationInfo> {
+    return request('POST', '/Notifications/Services/Configured', payload)
+  },
+
+  async deleteConfiguredNotification(id: string): Promise<void> {
+    return request('DELETE', `/Notifications/Services/Configured?Id=${encodeURIComponent(id)}`)
+  },
+
+  async testWebhook(payload: UserNotificationInfo): Promise<WebhookTestResult> {
+    return request('POST', '/Linlang/Webhooks/Test', payload)
+  },
+
+  async getWebhookSample(enableMultipart: boolean): Promise<NotificationSampleInfo> {
+    return request('GET', `/Webhooks/Sample?EnableMultipartFormData=${enableMultipart ? 'true' : 'false'}`)
+  },
+
+  async getWebhookDeliveries(): Promise<WebhookDeliveryRecord[]> {
+    return request('GET', '/Linlang/Webhooks/Deliveries')
+  },
+
+  async clearWebhookDeliveries(): Promise<void> {
+    return request('DELETE', '/Linlang/Webhooks/Deliveries')
   },
 
   async updateServerConfiguration(config: Partial<ServerConfiguration>) {

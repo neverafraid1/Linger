@@ -38,5 +38,7 @@ mod misc_test;
 mod resilience_test;
 // CloudDrive2 companion integration
 mod clouddrive_test;
+// Emby-compatible Webhooks & Notifications
+mod webhooks_test;
 // Content-identity UserDataKey decoupling & multi-version scrape deduplication
 mod user_data_decoupling_test;

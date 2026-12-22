@@ -303,6 +303,27 @@ pub(super) async fn ensure_default_authentication_provider(
     Ok(true)
 }
 
+fn emit_authentication_failed(
+    state: &ApiState,
+    user_id: Option<Uuid>,
+    user_name: &str,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) {
+    let device = login_device_info(headers, query);
+    state
+        .inner
+        .emit_webhook(emby_core::webhook::WebhookEvent::User {
+            kind: emby_core::webhook::UserWebhookKind::AuthenticationFailed,
+            user_id,
+            user_name: user_name.to_string(),
+            device_name: device.device_name,
+            client_name: device.client_name,
+            device_id: Some(device.device_id),
+            remote_end_point: device.remote_end_point,
+        });
+}
+
 pub(super) async fn authenticate_by_name(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -314,11 +335,15 @@ pub(super) async fn authenticate_by_name(
         return Err(AppError::ValidationError("Username is required".into()));
     }
 
-    let mut row = emby_db::repo::users::get_by_name(&state.db, &username)
-        .await?
-        .ok_or_else(|| AppError::Unauthorized("Invalid username or password".into()))?;
+    let Some(mut row) = emby_db::repo::users::get_by_name(&state.db, &username).await? else {
+        emit_authentication_failed(&state, None, &username, &headers, &query);
+        return Err(AppError::Unauthorized(
+            "Invalid username or password".into(),
+        ));
+    };
 
     if user_disabled(&row) {
+        emit_authentication_failed(&state, Some(row.id), &row.name, &headers, &query);
         return Err(AppError::Forbidden("User account is disabled".into()));
     }
 
@@ -330,6 +355,7 @@ pub(super) async fn authenticate_by_name(
         .unwrap_or("");
 
     if !verify_password_off_thread(&state, provided_pw, &row.password_hash).await? {
+        emit_authentication_failed(&state, Some(row.id), &row.name, &headers, &query);
         return Err(AppError::Unauthorized(
             "Invalid username or password".into(),
         ));
@@ -372,10 +398,32 @@ pub(super) async fn authenticate_by_name(
         device.remote_end_point.as_deref(),
     )
     .await?;
+    state
+        .inner
+        .emit_webhook(emby_core::webhook::WebhookEvent::User {
+            kind: emby_core::webhook::UserWebhookKind::Authenticated,
+            user_id: Some(row.id),
+            user_name: row.name.clone(),
+            device_name: device.device_name.clone(),
+            client_name: device.client_name.clone(),
+            device_id: Some(device.device_id.clone()),
+            remote_end_point: device.remote_end_point.clone(),
+        });
     // Emby records the login first, then exposes the one-time default
     // authentication-provider update as a policy change.
     if authentication_provider_updated {
         activity::record_user_policy_updated(&state, row.id, &row.name).await?;
+        state
+            .inner
+            .emit_webhook(emby_core::webhook::WebhookEvent::User {
+                kind: emby_core::webhook::UserWebhookKind::PolicyUpdated,
+                user_id: Some(row.id),
+                user_name: row.name.clone(),
+                device_name: None,
+                client_name: None,
+                device_id: None,
+                remote_end_point: None,
+            });
     }
 
     Ok(Json(
@@ -411,10 +459,12 @@ pub(super) async fn authenticate_user_by_id(
     // 找到用户名再走 AuthenticateByName 逻辑
     let uid = Uuid::parse_str(&user_id)
         .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
-    let mut row = emby_db::repo::users::get_by_id(&state.db, uid)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
+    let Some(mut row) = emby_db::repo::users::get_by_id(&state.db, uid).await? else {
+        emit_authentication_failed(&state, Some(uid), &user_id, &headers, &query);
+        return Err(AppError::NotFound(format!("User {user_id} not found")));
+    };
     if user_disabled(&row) {
+        emit_authentication_failed(&state, Some(row.id), &row.name, &headers, &query);
         return Err(AppError::Forbidden("User account is disabled".into()));
     }
 
@@ -424,6 +474,7 @@ pub(super) async fn authenticate_user_by_id(
         .or(body.password.as_deref())
         .unwrap_or("");
     if !verify_password_off_thread(&state, provided_pw, &row.password_hash).await? {
+        emit_authentication_failed(&state, Some(row.id), &row.name, &headers, &query);
         return Err(AppError::Unauthorized("Invalid password".into()));
     }
 
@@ -461,10 +512,32 @@ pub(super) async fn authenticate_user_by_id(
         device.remote_end_point.as_deref(),
     )
     .await?;
+    state
+        .inner
+        .emit_webhook(emby_core::webhook::WebhookEvent::User {
+            kind: emby_core::webhook::UserWebhookKind::Authenticated,
+            user_id: Some(row.id),
+            user_name: row.name.clone(),
+            device_name: device.device_name.clone(),
+            client_name: device.client_name.clone(),
+            device_id: Some(device.device_id.clone()),
+            remote_end_point: device.remote_end_point.clone(),
+        });
     // Keep the legacy login endpoint's activity chronology identical to the
     // primary authentication endpoint and to Emby.
     if authentication_provider_updated {
         activity::record_user_policy_updated(&state, row.id, &row.name).await?;
+        state
+            .inner
+            .emit_webhook(emby_core::webhook::WebhookEvent::User {
+                kind: emby_core::webhook::UserWebhookKind::PolicyUpdated,
+                user_id: Some(row.id),
+                user_name: row.name.clone(),
+                device_name: None,
+                client_name: None,
+                device_id: None,
+                remote_end_point: None,
+            });
     }
 
     Ok(Json(

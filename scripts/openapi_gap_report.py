@@ -76,7 +76,7 @@ def scope_note(group: str) -> str:
     if group in EXCLUDED_GROUPS:
         return "Explicitly unsupported"
     if group == "Notifications / Webhook":
-        return "Deferred by product decision"
+        return "Webhooks implemented; legacy per-user inbox endpoints remain optional"
     if group == "Offline Sync":
         return "Third-party mobile client compatibility risk"
     return "Separate feature decision required"
@@ -134,8 +134,9 @@ def write_report() -> None:
         "- Music and audio libraries/playback",
         "- DLNA / UPnP",
         "",
-        "Notifications / Webhook remains deferred. All other missing groups require an explicit "
-        "product decision before implementation; returning a placeholder response is not support.",
+        "Core Webhook notification endpoints are implemented; legacy per-user notification inbox "
+        "routes and all other missing groups require an explicit product decision before "
+        "implementation; returning a placeholder response is not support.",
         "",
         "## Summary By Module",
         "",

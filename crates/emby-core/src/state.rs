@@ -438,6 +438,16 @@ pub struct AppState {
     /// 会话最新的位置，避免每个客户端心跳直接写 PostgreSQL。
     pub playback_progress_tx: mpsc::Sender<PlaybackProgressUpdate>,
 
+    /// Optional bounded channel feeding the asynchronous Emby-compatible
+    /// Webhook dispatcher. `None` when webhooks are not attached (e.g. unit
+    /// tests), making `emit_webhook` a zero-cost no-op.
+    pub webhook_tx: Option<mpsc::Sender<crate::webhook::WebhookEvent>>,
+
+    /// Fast-path atomic flag toggled by `WebhookService::reload` indicating
+    /// whether any enabled webhook currently subscribes to `library.deleted`.
+    /// Keeps delete hot paths completely DB-query-free when webhooks are unused.
+    webhook_has_deleted_subscribers: Arc<AtomicBool>,
+
     /// WebSocket 连接管理：session_id -> live connection record
     /// 用于向特定会话推送消息并在会话/用户/设备失效时立即断开连接
     pub ws_connections: Arc<DashMap<String, WsSessionConnection>>,
@@ -512,6 +522,8 @@ impl AppState {
             task_cancellations: Arc::new(DashMap::new()),
             activity_tx,
             playback_progress_tx,
+            webhook_tx: None,
+            webhook_has_deleted_subscribers: Arc::new(AtomicBool::new(false)),
             ws_connections: Arc::new(DashMap::new()),
             ws_connection_seq: Arc::new(AtomicU64::new(1)),
             ws_broadcast_tx: Arc::new(ws_broadcast_tx),
@@ -525,6 +537,46 @@ impl AppState {
     pub fn with_log_broadcast(mut self, log_broadcast_tx: Arc<broadcast::Sender<String>>) -> Self {
         self.log_broadcast_tx = log_broadcast_tx;
         self
+    }
+
+    pub fn with_webhook_sender(
+        mut self,
+        webhook_tx: mpsc::Sender<crate::webhook::WebhookEvent>,
+    ) -> Self {
+        self.webhook_tx = Some(webhook_tx);
+        self
+    }
+
+    pub fn has_deleted_webhook_subscribers(&self) -> bool {
+        self.webhook_tx.is_some()
+            && self
+                .webhook_has_deleted_subscribers
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_deleted_webhook_subscribers(&self, enabled: bool) {
+        self.webhook_has_deleted_subscribers
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn emit_webhook(&self, event: crate::webhook::WebhookEvent) {
+        let Some(tx) = self.webhook_tx.as_ref() else {
+            return;
+        };
+        let event_id = event.event_id();
+        if let Err(error) = tx.try_send(event) {
+            match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    tracing::warn!(event = event_id, "Webhook event queue full; dropping event");
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    tracing::debug!(
+                        event = event_id,
+                        "Webhook event channel closed; skipping event"
+                    );
+                }
+            }
+        }
     }
 
     pub fn begin_library_import(&self, library_id: Uuid) -> LibraryImportGuard {

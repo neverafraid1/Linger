@@ -429,6 +429,17 @@ fn normalized_playback_state(
     Some((position_ticks, false))
 }
 
+/// Evaluates whether a playback report should be considered played to
+/// completion using the same threshold rules applied when persisting user data.
+pub fn is_played_to_completion(
+    position_ticks: i64,
+    run_time_ticks: Option<i64>,
+    played_to_completion: Option<bool>,
+) -> bool {
+    normalized_playback_state(position_ticks, run_time_ticks, played_to_completion)
+        .is_some_and(|(_, completed)| completed)
+}
+
 /// Records the side effects Emby applies when the legacy
 /// `/Users/{UserId}/PlayingItems/{Id}` endpoint begins a play.  It is not the
 /// same operation as marking an item played: it preserves both the existing

@@ -224,12 +224,35 @@ impl ActiveSessionSnapshot {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PlaybackRuntimeSnapshot {
+    pub(crate) item_id: Uuid,
+    pub(crate) resolved_item_id: Uuid,
+    pub(crate) library_id: Option<Uuid>,
+    pub(crate) run_time_ticks: Option<i64>,
+    pub(crate) item_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 struct PlaybackRuntimeCacheEntry {
     item_id: Uuid,
+    resolved_item_id: Uuid,
+    library_id: Option<Uuid>,
     media_source_id: Option<String>,
     run_time_ticks: Option<i64>,
     item_path: Option<String>,
     cached_at: Instant,
+}
+
+impl PlaybackRuntimeCacheEntry {
+    fn snapshot(&self) -> PlaybackRuntimeSnapshot {
+        PlaybackRuntimeSnapshot {
+            item_id: self.item_id,
+            resolved_item_id: self.resolved_item_id,
+            library_id: self.library_id,
+            run_time_ticks: self.run_time_ticks,
+            item_path: self.item_path.clone(),
+        }
+    }
 }
 
 struct CachedHttpClient {
@@ -301,6 +324,9 @@ pub struct ApiState {
     /// Built-in CloudDrive2 integration service (gRPC-Web client, change
     /// monitor status, and playback prefetch coordinator).
     pub clouddrive: Arc<CloudDriveService>,
+    /// Built-in Emby-compatible Webhook configuration cache, test sender, and
+    /// recent delivery log.
+    pub webhooks: Arc<crate::webhooks::WebhookService>,
     /// Optional process-control channel installed by the server binary.
     /// Test routers and embedded callers deliberately leave this unset.
     server_control_tx: Option<watch::Sender<ServerControl>>,
@@ -388,6 +414,7 @@ impl ApiState {
             transcode_manager,
             strm_relay: StrmRelayHandler::new(),
             clouddrive: CloudDriveService::new(CloudDriveConfig::default()),
+            webhooks: Arc::new(crate::webhooks::WebhookService::new()),
             server_control_tx: None,
             log_filter: None,
             library_scan_tx: None,
@@ -455,6 +482,11 @@ impl ApiState {
 
     pub fn with_clouddrive(mut self, clouddrive: Arc<CloudDriveService>) -> Self {
         self.clouddrive = clouddrive;
+        self
+    }
+
+    pub fn with_webhooks(mut self, webhooks: Arc<crate::webhooks::WebhookService>) -> Self {
+        self.webhooks = webhooks;
         self
     }
 
@@ -613,6 +645,8 @@ impl ApiState {
         &self,
         session_id: &str,
         item_id: Uuid,
+        resolved_item_id: Uuid,
+        library_id: Option<Uuid>,
         media_source_id: Option<String>,
         run_time_ticks: Option<i64>,
         item_path: Option<String>,
@@ -631,6 +665,8 @@ impl ApiState {
             session_id.to_string(),
             PlaybackRuntimeCacheEntry {
                 item_id,
+                resolved_item_id,
+                library_id,
                 media_source_id,
                 run_time_ticks,
                 item_path,
@@ -644,7 +680,7 @@ impl ApiState {
         session_id: &str,
         item_id: Uuid,
         media_source_id: Option<&str>,
-    ) -> Option<(Option<i64>, Option<String>)> {
+    ) -> Option<PlaybackRuntimeSnapshot> {
         self.playback_runtimes
             .get(session_id)
             .filter(|entry| {
@@ -653,16 +689,25 @@ impl ApiState {
                         .filter(|s| !s.trim().is_empty())
                         .is_none_or(|requested| entry.media_source_id.as_deref() == Some(requested))
             })
-            .map(|entry| (entry.run_time_ticks, entry.item_path.clone()))
+            .map(|entry| entry.snapshot())
+    }
+
+    pub(crate) fn cached_session_playback_runtime(
+        &self,
+        session_id: &str,
+    ) -> Option<PlaybackRuntimeSnapshot> {
+        self.playback_runtimes
+            .get(session_id)
+            .map(|entry| entry.snapshot())
     }
 
     pub(crate) fn clear_playback_runtime(
         &self,
         session_id: &str,
-    ) -> Option<(Uuid, Option<String>)> {
+    ) -> Option<PlaybackRuntimeSnapshot> {
         self.playback_runtimes
             .remove(session_id)
-            .map(|(_, entry)| (entry.item_id, entry.item_path))
+            .map(|(_, entry)| entry.snapshot())
     }
 
     pub(crate) async fn acquire_image_render_permit(&self) -> AppResult<ImageRenderPermit> {

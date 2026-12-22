@@ -49,6 +49,7 @@ include!(concat!(
 const EXTRA_CANONICAL_QUERY_NAMES: &[(&str, &str)] = &[
     ("apikey", "ApiKey"),
     ("deviceid", "DeviceId"),
+    ("enablemultipartformdata", "EnableMultipartFormData"),
     ("enabletotalrecordcount", "EnableTotalRecordCount"),
     ("hide", "Hide"),
     ("is4k", "Is4K"),
@@ -98,6 +99,11 @@ const IMPLEMENTED_BOOLEAN_QUERY_ROUTES: &[BooleanQueryRoute] = &[
             "EnableDirectStream",
             "EnableTranscoding",
         ],
+    },
+    BooleanQueryRoute {
+        method: "GET",
+        shape: "/Webhooks/Sample",
+        parameters: &["EnableMultipartFormData"],
     },
 ];
 

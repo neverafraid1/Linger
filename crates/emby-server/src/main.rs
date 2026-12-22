@@ -155,13 +155,16 @@ async fn main() {
     };
     let (fs_event_tx, fs_event_rx) = mpsc::channel::<FsEvent>(DEFAULT_FS_WATCHER_CHANNEL_BUFFER);
     let (library_scan_tx, library_scan_rx) = mpsc::channel::<LibraryScanRequest>(8);
+    let (webhook_tx, webhook_rx) = mpsc::channel::<emby_core::webhook::WebhookEvent>(1024);
     let (app_state, activity_rx, playback_progress_rx) = AppState::new(
         pool.clone(),
         config.clone(),
         fs_event_tx.clone(),
         redis_cache,
     );
-    let app_state = app_state.with_log_broadcast(log_broadcast_tx);
+    let app_state = app_state
+        .with_log_broadcast(log_broadcast_tx)
+        .with_webhook_sender(webhook_tx);
 
     // 8. Load persisted runtime settings from PostgreSQL once and apply them
     // to TranscodeManager, hardware acceleration, and RuntimeConfig.
@@ -412,10 +415,16 @@ async fn main() {
         app_state.clone(),
         worker_shutdown_rx.clone(),
     );
+    let webhook_handle = Arc::clone(&api_state.webhooks).spawn_dispatcher(
+        app_state.clone(),
+        webhook_rx,
+        worker_shutdown_rx.clone(),
+    );
     let flush_handles = [
         ("deleted_media_refresher", deleted_media_handle),
         ("activity_updater", activity_handle),
         ("playback_progress_updater", progress_handle),
+        ("webhook_dispatcher", webhook_handle),
     ];
 
     // 12. 定期维护 sessions：
@@ -491,6 +500,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    app_state.emit_webhook(emby_core::webhook::WebhookEvent::SystemStartup);
 
     // Stop accepting requests and cancel FFmpeg concurrently. A streaming
     // response may hold an Axum connection open until its child exits.

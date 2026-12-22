@@ -44,19 +44,46 @@ pub(super) fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
     player_state
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PauseTransition {
+    Paused,
+    Unpaused,
+}
+
+pub(super) fn effective_is_paused(report: &PlaybackProgressInfo) -> Option<bool> {
+    if let Some(paused) = report.is_paused {
+        return Some(paused);
+    }
+    match report.event_name.as_ref() {
+        Some(emby_dto::enums::ProgressEvent::Pause) => Some(true),
+        Some(emby_dto::enums::ProgressEvent::Unpause) => Some(false),
+        _ => None,
+    }
+}
+
 pub(super) fn write_player_state_runtime(
     session_state: &mut Map<String, Value>,
     report: &PlaybackProgressInfo,
-) {
+) -> Option<PauseTransition> {
     let player_state = session_state
         .entry(PLAYER_STATE_KEY.to_string())
         .or_insert_with(|| json!({}));
     let player_state = ensure_json_object(player_state);
+    let was_paused = player_state
+        .get("IsPaused")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut transition = None;
     if let Some(value) = report.can_seek {
         player_state.insert("CanSeek".into(), json!(value));
     }
-    if let Some(value) = report.is_paused {
+    if let Some(value) = effective_is_paused(report) {
         player_state.insert("IsPaused".into(), json!(value));
+        if !was_paused && value {
+            transition = Some(PauseTransition::Paused);
+        } else if was_paused && !value {
+            transition = Some(PauseTransition::Unpaused);
+        }
     }
     if let Some(value) = report.is_muted {
         player_state.insert("IsMuted".into(), json!(value));
@@ -91,6 +118,7 @@ pub(super) fn write_player_state_runtime(
     if let Some(value) = report.playback_rate {
         player_state.insert("PlaybackRate".into(), json!(value));
     }
+    transition
 }
 
 pub(super) async fn update_playback_runtime_state(
@@ -98,7 +126,7 @@ pub(super) async fn update_playback_runtime_state(
     session_id: &str,
     report: &PlaybackProgressInfo,
     include_current_item_in_queue: bool,
-) -> AppResult<()> {
+) -> AppResult<Option<PauseTransition>> {
     let queue = match play_queue_from_report(report, include_current_item_in_queue) {
         Some(queue) => Some(publicize_play_queue(state, queue).await?),
         None => None,
@@ -111,8 +139,9 @@ pub(super) async fn update_playback_runtime_state(
         // PositionTicks is persisted by the dedicated batched progress writer.
         // Do not read and rewrite the complete capabilities JSON for a normal
         // time-update heartbeat that carries no other session state.
-        return Ok(());
+        return Ok(None);
     }
+    let mut transition = None;
     update_session_runtime_state(state, session_id, |session_state| {
         if let Some(queue) = queue {
             write_play_queue_runtime(session_state, queue);
@@ -123,9 +152,10 @@ pub(super) async fn update_playback_runtime_state(
                 json!(playlist_item_id),
             );
         }
-        write_player_state_runtime(session_state, report);
+        transition = write_player_state_runtime(session_state, report);
     })
-    .await
+    .await?;
+    Ok(transition)
 }
 
 pub(super) async fn publicize_play_queue(
@@ -432,7 +462,7 @@ pub(super) fn play_queue_from_report(
 
 pub(super) fn has_player_state_update(report: &PlaybackProgressInfo) -> bool {
     report.can_seek.is_some()
-        || report.is_paused.is_some()
+        || effective_is_paused(report).is_some()
         || report.is_muted.is_some()
         || report.volume_level.is_some()
         || report.audio_stream_index.is_some()

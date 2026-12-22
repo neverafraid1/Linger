@@ -45,6 +45,7 @@ pub mod images;
 pub mod import_jobs;
 pub mod items;
 pub mod libraries;
+pub mod notifications;
 pub mod people;
 pub mod playlists;
 pub mod playstate;

@@ -24,6 +24,7 @@ import {
   Smartphone,
   Sun,
   Users,
+  Webhook,
   X,
   Zap,
 } from 'lucide-react'
@@ -71,6 +72,7 @@ const navGroups: NavGroup[] = [
     items: [
       { to: '/enhancements', label: '媒体增强', icon: Zap, adminOnly: true },
       { to: '/clouddrive', label: 'CloudDrive2', icon: Cloud, adminOnly: true },
+      { to: '/webhooks', label: 'Webhooks', icon: Webhook, adminOnly: true },
     ],
   },
   {
@@ -96,6 +98,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/libraries': '媒体库',
   '/enhancements': '媒体增强',
   '/clouddrive': 'CloudDrive2',
+  '/webhooks': 'Webhooks',
   '/metadata': '元数据',
   '/users': '用户',
   '/sessions': '活跃会话',
