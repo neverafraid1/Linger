@@ -1,6 +1,5 @@
 //! Extended application state for emby-api, wrapping AppState with TranscodeManager.
 
-use bytes::Bytes;
 use dashmap::DashMap;
 use emby_core::{
     concurrency::{InflightClaimSet, InflightGuard, KeyedAsyncLocks},
@@ -14,29 +13,13 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex as StdMutex},
 };
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
 use tracing_subscriber::{EnvFilter, Registry, reload};
 use uuid::Uuid;
 
 const ACTIVE_SESSION_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
 const SESSION_CAPABILITY_CACHE_LIMIT: usize = 4096;
 const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
-// Detail JSON can be tens of KiB for a title with streams, chapters and cast.
-// Keep the process-local hot layer explicitly bounded instead of allowing an
-// active multi-user server to turn a short Redis TTL into unbounded RSS.
-const LOCAL_ITEM_DETAIL_CACHE_LIMIT: usize = 1024;
-
-#[derive(Clone)]
-struct LocalItemDetailCacheEntry {
-    value: LocalItemDetailCacheValue,
-    expires_at: Instant,
-}
-
-#[derive(Clone)]
-enum LocalItemDetailCacheValue {
-    Json(Value),
-    Encoded(Bytes),
-}
 
 /// A small, bounded set of image decode lanes with newest-first dispatch per
 /// user and round-robin fairness between users. This keeps a fast scroll
@@ -174,10 +157,69 @@ pub fn normalize_log_level(value: &str) -> Result<&'static str, &'static str> {
     }
 }
 
+/// One publisher per server, independent of unrelated administrator events.
+/// A capacity of one keeps only the latest complete list for slow subscribers.
+pub(crate) struct SessionUpdates {
+    changes: watch::Sender<u64>,
+    pub(crate) messages: broadcast::Sender<String>,
+    running: StdMutex<bool>,
+}
+
+impl Default for SessionUpdates {
+    fn default() -> Self {
+        Self {
+            changes: watch::channel(0).0,
+            messages: broadcast::channel(1).0,
+            running: StdMutex::new(false),
+        }
+    }
+}
+
+impl SessionUpdates {
+    fn invalidate(&self) {
+        self.changes.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    /// Serialize startup and retirement to avoid losing a subscriber while
+    /// the last worker is exiting. Only the first subscriber starts a worker.
+    pub(crate) fn subscribe(&self) -> (broadcast::Receiver<String>, Option<watch::Receiver<u64>>) {
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let receiver = self.messages.subscribe();
+        if *running {
+            self.changes.send_modify(|_| {}); // Request an initial snapshot.
+            (receiver, None)
+        } else {
+            *running = true;
+            (receiver, Some(self.changes.subscribe()))
+        }
+    }
+
+    pub(crate) fn retire_if_idle(&self) -> bool {
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if self.messages.receiver_count() != 0 {
+            return false;
+        }
+        *running = false;
+        true
+    }
+}
+
 #[derive(Default)]
 struct ActiveSessionSnapshot {
+    generation: u64,
     refreshed_at: Option<Instant>,
     sessions: Vec<emby_db::models::SessionRow>,
+}
+
+impl ActiveSessionSnapshot {
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
+            && self
+                .refreshed_at
+                .is_some_and(|at| at.elapsed() < ACTIVE_SESSION_SNAPSHOT_TTL)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -262,10 +304,8 @@ pub struct ApiState {
     /// Embedded/test routers can omit it and receive a clear validation error
     /// from operations that require a synchronous scan.
     library_scan_tx: Option<mpsc::Sender<LibraryScanRequest>>,
-    /// The WebSocket keepalive loop is shared by every connected client.
-    /// Keep its active-session view briefly cached so each client does not
-    /// independently execute the same full session query.
-    active_session_snapshot: Arc<RwLock<ActiveSessionSnapshot>>,
+    active_session_snapshot: Arc<Mutex<ActiveSessionSnapshot>>,
+    pub(crate) session_updates: Arc<SessionUpdates>,
     /// Coalesces concurrent on-demand probes for the same media item.
     media_info_probe_locks: Arc<KeyedAsyncLocks<String>>,
     /// Items that have already been handed to the background probe queue.
@@ -280,10 +320,6 @@ pub struct ApiState {
     /// Collapses concurrent expensive shared media-read cache misses, such as
     /// the title-prefix index built during a burst of client logins.
     media_read_cache_locks: Arc<KeyedAsyncLocks<String>>,
-    /// A small first-level cache for hot item detail payloads. Redis remains
-    /// the shared cache; this avoids a network round-trip and JSON decode on
-    /// clients reopening the same title during one process lifetime.
-    item_detail_local_cache: Arc<DashMap<String, LocalItemDetailCacheEntry>>,
     /// Collapses concurrent extraction requests for the same cached subtitle
     /// or attachment. This avoids launching multiple FFmpeg processes for a
     /// single cache miss.
@@ -348,14 +384,14 @@ impl ApiState {
             server_control_tx: None,
             log_filter: None,
             library_scan_tx: None,
-            active_session_snapshot: Arc::new(RwLock::new(ActiveSessionSnapshot::default())),
+            active_session_snapshot: Arc::new(Mutex::new(ActiveSessionSnapshot::default())),
+            session_updates: Arc::default(),
             media_info_probe_locks: Arc::new(KeyedAsyncLocks::default()),
             media_info_probe_pending: Arc::new(InflightClaimSet::new()),
             metadata_refresh_pending: Arc::new(InflightClaimSet::new()),
             remote_image_download_pending: Arc::new(InflightClaimSet::new()),
             rendered_image_locks: Arc::new(KeyedAsyncLocks::default()),
             media_read_cache_locks: Arc::new(KeyedAsyncLocks::default()),
-            item_detail_local_cache: Arc::new(DashMap::new()),
             media_extraction_locks: Arc::new(KeyedAsyncLocks::default()),
             remote_image_download_locks: Arc::new(KeyedAsyncLocks::default()),
             session_runtime_locks: Arc::new(KeyedAsyncLocks::default()),
@@ -473,32 +509,27 @@ impl ApiState {
         true
     }
 
-    pub async fn active_sessions_snapshot(&self) -> AppResult<Vec<emby_db::models::SessionRow>> {
-        {
-            let snapshot = self.active_session_snapshot.read().await;
-            if snapshot
-                .refreshed_at
-                .is_some_and(|refreshed_at| refreshed_at.elapsed() < ACTIVE_SESSION_SNAPSHOT_TTL)
-            {
-                return Ok(snapshot.sessions.clone());
-            }
-        }
+    pub(crate) fn invalidate_active_sessions_snapshot(&self) {
+        // Advance the generation before waking the publisher. A query already
+        // in flight can only populate the old generation, never the new one.
+        self.session_updates.invalidate();
+    }
 
-        let mut snapshot = self.active_session_snapshot.write().await;
-        if snapshot
-            .refreshed_at
-            .is_some_and(|refreshed_at| refreshed_at.elapsed() < ACTIVE_SESSION_SNAPSHOT_TTL)
-        {
+    pub async fn active_sessions_snapshot(&self) -> AppResult<Vec<emby_db::models::SessionRow>> {
+        let mut snapshot = self.active_session_snapshot.lock().await;
+        let generation = *self.session_updates.changes.borrow();
+        if snapshot.is_current(generation) {
             return Ok(snapshot.sessions.clone());
         }
 
         let sessions = emby_db::repo::sessions::get_active(&self.db).await?;
         snapshot.sessions = sessions.clone();
+        snapshot.generation = generation;
         snapshot.refreshed_at = Some(Instant::now());
         Ok(sessions)
     }
 
-    pub(crate) async fn media_info_probe_lock(&self, item_id: Uuid) -> Arc<Mutex<()>> {
+    pub(crate) fn media_info_probe_lock(&self, item_id: Uuid) -> Arc<Mutex<()>> {
         self.media_info_probe_locks.lock_for(item_id.to_string())
     }
 
@@ -517,125 +548,19 @@ impl ApiState {
         self.remote_image_download_pending.try_claim(key)
     }
 
-    pub(crate) async fn rendered_image_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
+    pub(crate) fn rendered_image_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
         self.rendered_image_locks.lock_for(cache_key)
     }
 
-    pub(crate) async fn media_read_cache_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
+    pub(crate) fn media_read_cache_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
         self.media_read_cache_locks.lock_for(cache_key)
     }
 
-    pub(crate) fn cached_item_detail_locally(&self, cache_key: &str) -> Option<Value> {
-        let now = Instant::now();
-        let entry = self.item_detail_local_cache.get(cache_key)?;
-        if entry.expires_at > now {
-            return match &entry.value {
-                LocalItemDetailCacheValue::Json(value) => Some(value.clone()),
-                LocalItemDetailCacheValue::Encoded(_) => None,
-            };
-        }
-        drop(entry);
-        self.item_detail_local_cache
-            .remove_if(cache_key, |_, entry| entry.expires_at <= now);
-        None
-    }
-
-    pub(crate) fn cache_item_detail_locally(&self, cache_key: String, value: Value, ttl: Duration) {
-        self.insert_local_item_detail_cache(cache_key, LocalItemDetailCacheValue::Json(value), ttl);
-    }
-
-    pub(crate) fn cached_item_detail_response_locally(&self, cache_key: &str) -> Option<Bytes> {
-        let now = Instant::now();
-        let entry = self.item_detail_local_cache.get(cache_key)?;
-        if entry.expires_at > now {
-            return match &entry.value {
-                LocalItemDetailCacheValue::Encoded(value) => Some(value.clone()),
-                LocalItemDetailCacheValue::Json(_) => None,
-            };
-        }
-        drop(entry);
-        self.item_detail_local_cache
-            .remove_if(cache_key, |_, entry| entry.expires_at <= now);
-        None
-    }
-
-    pub(crate) fn cache_item_detail_response_locally(
-        &self,
-        cache_key: String,
-        value: Bytes,
-        ttl: Duration,
-    ) {
-        self.insert_local_item_detail_cache(
-            cache_key,
-            LocalItemDetailCacheValue::Encoded(value),
-            ttl,
-        );
-    }
-
-    fn insert_local_item_detail_cache(
-        &self,
-        cache_key: String,
-        value: LocalItemDetailCacheValue,
-        ttl: Duration,
-    ) {
-        if !self.item_detail_local_cache.contains_key(&cache_key)
-            && self.item_detail_local_cache.len() >= LOCAL_ITEM_DETAIL_CACHE_LIMIT
-        {
-            let now = Instant::now();
-            self.item_detail_local_cache
-                .retain(|_, entry| entry.expires_at > now);
-            if self.item_detail_local_cache.len() >= LOCAL_ITEM_DETAIL_CACHE_LIMIT
-                && let Some(key) = self
-                    .item_detail_local_cache
-                    .iter()
-                    .min_by_key(|entry| entry.expires_at)
-                    .map(|entry| entry.key().clone())
-            {
-                self.item_detail_local_cache.remove(&key);
-            }
-        }
-        self.item_detail_local_cache.insert(
-            cache_key,
-            LocalItemDetailCacheEntry {
-                value,
-                expires_at: Instant::now() + ttl,
-            },
-        );
-    }
-
-    /// Keep the bounded first-level detail cache coherent with the existing
-    /// Redis invalidation protocol used by scans and metadata updates.
-    pub async fn invalidate_media_read_cache(&self) {
-        self.item_detail_local_cache.clear();
-        self.inner.invalidate_media_read_cache().await;
-    }
-
-    pub async fn invalidate_user_media_read_cache(&self, user_id: Uuid) {
-        let user_prefix = format!("item-detail:local:user:{user_id}:");
-        self.item_detail_local_cache
-            .retain(|key, _| !key.starts_with(&user_prefix));
-        self.inner.invalidate_user_media_read_cache(user_id).await;
-    }
-
-    pub async fn invalidate_user_authorization_cache(&self, user_id: Uuid) {
-        self.inner
-            .invalidate_user_authorization_cache(user_id)
-            .await;
-        let user_prefix = format!("item-detail:local:user:{user_id}:");
-        self.item_detail_local_cache
-            .retain(|key, _| !key.starts_with(&user_prefix));
-    }
-
-    pub async fn invalidate_all_visible_library_ids(&self) {
-        self.item_detail_local_cache.clear();
-        self.inner.invalidate_all_visible_library_ids().await;
-    }
-
-    pub(crate) async fn media_extraction_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
+    pub(crate) fn media_extraction_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
         self.media_extraction_locks.lock_for(cache_key)
     }
 
-    pub(crate) async fn remote_image_download_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
+    pub(crate) fn remote_image_download_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
         self.remote_image_download_locks.lock_for(cache_key)
     }
 
@@ -649,17 +574,17 @@ impl ApiState {
             .map_err(|_| AppError::InternalError("Metadata refresh queue is unavailable".into()))
     }
 
-    pub(crate) async fn session_runtime_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+    pub(crate) fn session_runtime_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
         self.session_runtime_locks.lock_for(session_id.to_string())
     }
 
-    pub(crate) async fn cached_session_capabilities(&self, session_id: &str) -> Option<Value> {
+    pub(crate) fn cached_session_capabilities(&self, session_id: &str) -> Option<Value> {
         self.session_capabilities
             .get(session_id)
             .map(|entry| entry.value().clone())
     }
 
-    pub(crate) async fn cache_session_capabilities(&self, session_id: &str, capabilities: Value) {
+    pub(crate) fn cache_session_capabilities(&self, session_id: &str, capabilities: Value) {
         // Session rows are retained for history, but this is only a hot
         // playback cache. Bound it so a long-running server does not retain
         // capability JSON for every historical device indefinitely.
@@ -672,7 +597,7 @@ impl ApiState {
             .insert(session_id.to_string(), capabilities);
     }
 
-    pub(crate) async fn cache_playback_runtime(
+    pub(crate) fn cache_playback_runtime(
         &self,
         session_id: &str,
         item_id: Uuid,
@@ -698,18 +623,18 @@ impl ApiState {
         );
     }
 
-    pub(crate) async fn cached_playback_runtime(
+    pub(crate) fn cached_playback_runtime(
         &self,
         session_id: &str,
         item_id: Uuid,
-    ) -> Option<i64> {
+    ) -> Option<Option<i64>> {
         self.playback_runtimes
             .get(session_id)
             .filter(|entry| entry.item_id == item_id)
-            .and_then(|entry| entry.run_time_ticks)
+            .map(|entry| entry.run_time_ticks)
     }
 
-    pub(crate) async fn clear_playback_runtime(&self, session_id: &str) {
+    pub(crate) fn clear_playback_runtime(&self, session_id: &str) {
         self.playback_runtimes.remove(session_id);
     }
 
@@ -815,6 +740,34 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::{mpsc, oneshot};
     use uuid::Uuid;
+
+    #[test]
+    fn session_events_coalesce_and_only_one_publisher_owns_refreshes() {
+        let updates = super::SessionUpdates::default();
+        updates.invalidate();
+        let (first, worker) = updates.subscribe();
+        let mut changes = worker.unwrap();
+        let snapshot = super::ActiveSessionSnapshot {
+            generation: 1,
+            refreshed_at: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        assert!(snapshot.is_current(*changes.borrow()));
+        let (second, duplicate) = updates.subscribe();
+        assert!(duplicate.is_none());
+        for _ in 0..100 {
+            updates.invalidate();
+        }
+        assert!(changes.has_changed().unwrap());
+        assert!(!snapshot.is_current(*changes.borrow()));
+        assert_eq!(*changes.borrow_and_update(), 101);
+        assert!(!changes.has_changed().unwrap());
+        drop(first);
+        assert!(!updates.retire_if_idle());
+        drop(second);
+        assert!(updates.retire_if_idle());
+        assert!(updates.subscribe().1.is_some());
+    }
 
     #[test]
     fn normalizes_supported_log_levels() {

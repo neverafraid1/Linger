@@ -5,7 +5,7 @@
     {
       "label": "cargo: build (dev)",
       "type": "shell",
-      "command": "cargo build --package linger-server",
+      "command": "cargo build --package linlang-server",
       "group": "build",
       "options": { "cwd": "${workspaceFolder}" },
       "presentation": { "reveal": "always", "panel": "shared" },
@@ -14,7 +14,7 @@
     {
       "label": "cargo: build (release)",
       "type": "shell",
-      "command": "cargo build --package linger-server --release",
+      "command": "cargo build --package linlang-server --release",
       "group": "build",
       "options": { "cwd": "${workspaceFolder}" },
       "presentation": { "reveal": "always", "panel": "shared" },
@@ -66,7 +66,7 @@
       "options": {
         "cwd": "${workspaceFolder}",
         "env": {
-          "DATABASE_URL": "postgres://linger:password@localhost:5432/linger_test"
+          "DATABASE_URL": "postgres://linlang:password@localhost:5432/linlang_test"
         }
       },
       "presentation": { "reveal": "always", "panel": "shared" },
@@ -86,7 +86,7 @@
     {
       "label": "server: run (dev)",
       "type": "shell",
-      "command": "cargo run --package linger-server",
+      "command": "cargo run --package linlang-server",
       "group": "none",
       "options": { "cwd": "${workspaceFolder}" },
       "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
@@ -107,7 +107,7 @@
     {
       "label": "db: migrate (test db)",
       "type": "shell",
-      "command": "sqlx migrate run --database-url postgres://linger:password@localhost:5432/linger_test",
+      "command": "sqlx migrate run --database-url postgres://linlang:password@localhost:5432/linlang_test",
       "group": "none",
       "options": { "cwd": "${workspaceFolder}" },
       "presentation": { "reveal": "always", "panel": "shared" },

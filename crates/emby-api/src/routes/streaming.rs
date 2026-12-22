@@ -30,28 +30,7 @@ fn query_token(auth: &AuthenticatedUser) -> String {
 /// 从 media_items 行解析出实际播放路径。
 /// strm 文件的真实路径/URL 存在 extra_data.StrmTarget，普通文件直接用 path。
 fn resolve_play_path(row: &emby_db::models::MediaItemRow) -> Option<String> {
-    let raw = row.path.as_deref()?;
-    // strm 文件：从 extra_data 读取真实目标
-    if raw.to_lowercase().ends_with(".strm") {
-        if let Some(target) = strm_target(row) {
-            return Some(target.to_string());
-        }
-    }
-    Some(raw.to_string())
-}
-
-fn strm_target(row: &emby_db::models::MediaItemRow) -> Option<&str> {
-    row.path
-        .as_deref()?
-        .to_lowercase()
-        .ends_with(".strm")
-        .then(|| {
-            row.extra_data
-                .get("StrmTarget")
-                .and_then(|value| value.as_str())
-        })
-        .flatten()
-        .filter(|target| !target.is_empty())
+    row.play_path().map(str::to_string)
 }
 
 fn bitrate_kbps(bits_per_second: Option<u32>) -> Option<u32> {
@@ -94,9 +73,7 @@ async fn configured_software_encoder_settings(
 }
 
 fn parse_software_encoder_settings(saved: &str) -> SoftwareEncoderSettings {
-    match serde_json::from_str::<Value>(saved)
-        .and_then(serde_json::from_value::<SoftwareEncoderSettings>)
-    {
+    match serde_json::from_str::<SoftwareEncoderSettings>(saved) {
         Ok(settings) => settings,
         Err(error) => {
             tracing::warn!(
@@ -116,34 +93,6 @@ async fn configured_hardware_acceleration(
         return None;
     }
 
-    let setting_key = "configuration_section_Encoding_EnableHardwareEncoding";
-    let raw = match emby_db::repo::settings::get(&state.db, setting_key).await {
-        Ok(Some(raw)) => raw,
-        Ok(None) => return None,
-        Err(error) => {
-            tracing::warn!(
-                setting_key,
-                %error,
-                "Failed to load hardware encoding setting; defaulting to disabled"
-            );
-            return None;
-        }
-    };
-    let enabled = match serde_json::from_str::<Value>(&raw) {
-        Ok(value) => value.as_bool().unwrap_or(false),
-        Err(error) => {
-            tracing::warn!(
-                setting_key,
-                %error,
-                "Failed to parse hardware encoding setting JSON; defaulting to disabled"
-            );
-            false
-        }
-    };
-    if !enabled {
-        return None;
-    }
-
     let capabilities = state.transcode_manager.hardware_acceleration().await?;
     capabilities
         .supports_video_codec(video_codec)
@@ -152,13 +101,9 @@ async fn configured_hardware_acceleration(
 
 pub fn router() -> Router<ApiState> {
     Router::new()
-        // Video streams
+        // Video streams (pre-routing NormalizeEmbyPath canonicalizes casing)
         .route(
             "/Videos/{id}/stream",
-            get(video_stream).head(video_stream_head),
-        )
-        .route(
-            "/videos/{id}/stream",
             get(video_stream).head(video_stream_head),
         )
         .route(
@@ -166,15 +111,7 @@ pub fn router() -> Router<ApiState> {
             get(video_stream_container).head(video_stream_container_head),
         )
         .route(
-            "/videos/{id}/stream.{container}",
-            get(video_stream_container).head(video_stream_container_head),
-        )
-        .route(
             "/Videos/{id}/{stream_file_name}",
-            get(video_stream_file).head(video_stream_file_head),
-        )
-        .route(
-            "/videos/{id}/{stream_file_name}",
             get(video_stream_file).head(video_stream_file_head),
         )
         .route(
@@ -197,7 +134,7 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Videos/{id}/hls/{playlist_id}/{*segment_file}",
-            get(hls_segment_dynamic).head(hls_segment_fallback_head),
+            get(hls_segment_dynamic).head(hls_segment_dynamic_head),
         )
         // Audio streams
         .route("/Audio/{id}/stream", get(audio_stream))
@@ -509,6 +446,23 @@ async fn stream_item(
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
 
+    if let Some(user_name) =
+        crate::routes::access::policy_denied_user_name(state, auth.user_id, "EnableMediaPlayback")
+            .await
+            .map_err(|error| error.into_response())
+            .transpose()
+    {
+        return match user_name {
+            Ok(name) => (
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "text/plain")],
+                format!("User {name} does not have access to MediaPlayback feature."),
+            )
+                .into_response(),
+            Err(response) => response,
+        };
+    }
+
     // Check if direct play (static=true)
     if q.static_param.unwrap_or(false) {
         let direct_content_type =
@@ -525,6 +479,55 @@ async fn stream_item(
         return serve_file_with_range(&path, &direct_content_type, headers).await;
     }
 
+    let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "copy");
+    let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "copy");
+    let needs_video_transcode = !video_codec.eq_ignore_ascii_case("copy");
+    let needs_audio_transcode = !audio_codec.eq_ignore_ascii_case("copy");
+    if needs_video_transcode {
+        match crate::routes::access::policy_denied_user_name(
+            state,
+            auth.user_id,
+            "EnableVideoPlaybackTranscoding",
+        )
+        .await
+        {
+            Ok(Some(user_name)) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    format!(
+                        "User {user_name} does not have access to VideoPlaybackTranscoding feature."
+                    ),
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(error) => return error.into_response(),
+        }
+    }
+    if needs_audio_transcode {
+        match crate::routes::access::policy_denied_user_name(
+            state,
+            auth.user_id,
+            "EnableAudioPlaybackTranscoding",
+        )
+        .await
+        {
+            Ok(Some(user_name)) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    format!(
+                        "User {user_name} does not have access to AudioPlaybackTranscoding feature."
+                    ),
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(error) => return error.into_response(),
+        }
+    }
+
     let start_secs = q.start_time_ticks.map(|t| t as f64 / 10_000_000.0);
     let session_id = q
         .play_session_id
@@ -535,13 +538,12 @@ async fn stream_item(
         .clone()
         .unwrap_or_else(|| auth.device_id.clone());
 
-    let video_codec = q.video_codec.clone().unwrap_or_else(|| "copy".into());
     let encoder_settings = configured_software_encoder_settings(state, &video_codec).await;
     let hw_accel = configured_hardware_acceleration(state, &video_codec).await;
     let params = TranscodeParams {
         input: path,
         video_codec: Some(video_codec),
-        audio_codec: q.audio_codec.or(Some("copy".into())),
+        audio_codec: Some(audio_codec),
         max_width: q.max_width,
         max_height: q.max_height,
         video_bitrate: bitrate_kbps(q.video_bit_rate),
@@ -607,17 +609,10 @@ async fn resolve_streaming_item(
     let row = require_item_media_source_access(state, auth.user_id, item_id, media_source_id)
         .await
         .map_err(|error| error.into_response())?;
-    if !is_media_source_item(&row) {
+    if !row.is_playable() {
         return Err(plain_streaming_error(NON_MEDIA_SOURCE_CAST));
     }
     Ok((row.id, row))
-}
-
-fn is_media_source_item(item: &emby_db::models::MediaItemRow) -> bool {
-    matches!(
-        item.r#type.as_str(),
-        "Movie" | "Episode" | "Video" | "Trailer" | "Audio" | "MusicVideo"
-    )
 }
 
 fn streaming_id_error(id: &str) -> Response {
@@ -661,12 +656,60 @@ fn infer_stream_container(stream_file_name: &str, query_container: Option<&str>)
     ffmpeg_container_name(&container)
 }
 
+fn normalize_requested_video_codec(raw: Option<&str>, default: &str) -> String {
+    normalize_requested_codec(raw, default, &["copy", "h264", "hevc", "av1", "vp9", "vp8"])
+}
+
+fn normalize_requested_audio_codec(raw: Option<&str>, default: &str) -> String {
+    normalize_requested_codec(
+        raw,
+        default,
+        &[
+            "copy",
+            "aac",
+            "mp3",
+            "libopus",
+            "ac3",
+            "eac3",
+            "flac",
+            "libvorbis",
+        ],
+    )
+}
+
+fn normalize_requested_codec(raw: Option<&str>, default: &str, supported: &[&str]) -> String {
+    let Some(raw) = raw else {
+        return default.to_string();
+    };
+    let mut first_valid: Option<String> = None;
+    for candidate in raw.split(',') {
+        let normalized = match candidate.trim().to_ascii_lowercase().as_str() {
+            "" => continue,
+            "avc" | "x264" => "h264".to_string(),
+            "h265" | "x265" => "hevc".to_string(),
+            "libmp3lame" => "mp3".to_string(),
+            "opus" => "libopus".to_string(),
+            "vorbis" => "libvorbis".to_string(),
+            other => other.to_string(),
+        };
+        if supported.iter().any(|s| *s == normalized) {
+            return normalized;
+        }
+        if first_valid.is_none() {
+            first_valid = Some(normalized);
+        }
+    }
+    first_valid.unwrap_or_else(|| default.to_string())
+}
+
 fn ffmpeg_container_name(container: &str) -> String {
     let normalized = container.trim_start_matches('.').to_ascii_lowercase();
     match normalized.as_str() {
-        // Emby clients commonly encode the output container in the stream URL
-        // as `.ts`, while FFmpeg names this muxer `mpegts`.
-        "ts" => "mpegts".to_string(),
+        // Emby clients commonly encode output containers by file extension
+        // (`.ts`, `.mkv`, `.m4v`), while FFmpeg expects muxer names.
+        "ts" | "m2ts" | "mts" => "mpegts".to_string(),
+        "mkv" => "matroska".to_string(),
+        "m4v" => "mp4".to_string(),
         _ => normalized,
     }
 }
@@ -864,6 +907,22 @@ async fn hls_master(
         return (StatusCode::NOT_FOUND, "Item has no file path").into_response();
     }
 
+    let playback_denied =
+        crate::routes::access::policy_denied_user_name(&state, auth.user_id, "EnableMediaPlayback")
+            .await;
+    match playback_denied {
+        Ok(Some(user_name)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "text/plain")],
+                format!("User {user_name} does not have access to MediaPlayback feature."),
+            )
+                .into_response();
+        }
+        Ok(None) => {}
+        Err(error) => return error.into_response(),
+    }
+
     let video_transcoding_enabled = crate::routes::access::policy_denied_user_name(
         &state,
         auth.user_id,
@@ -876,12 +935,7 @@ async fn hls_master(
         Err(error) => return error.into_response(),
     };
     let token = query_token(&auth);
-    let content = build_hls_master_playlist(
-        &row,
-        &token,
-        video_transcoding_enabled,
-        q.media_source_id.as_deref(),
-    );
+    let content = build_hls_master_playlist(&row, &token, video_transcoding_enabled, &q);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
@@ -905,6 +959,25 @@ async fn hls_media_playlist(
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
 
+    match crate::routes::access::policy_denied_user_name(
+        &state,
+        auth.user_id,
+        "EnableMediaPlayback",
+    )
+    .await
+    {
+        Ok(Some(user_name)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "text/plain")],
+                format!("User {user_name} does not have access to MediaPlayback feature."),
+            )
+                .into_response();
+        }
+        Ok(None) => {}
+        Err(error) => return error.into_response(),
+    }
+
     let session_id = q
         .play_session_id
         .clone()
@@ -914,13 +987,59 @@ async fn hls_media_playlist(
         .clone()
         .unwrap_or_else(|| auth.device_id.clone());
 
-    let video_codec = q.video_codec.clone().unwrap_or_else(|| "h264".into());
+    let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "h264");
+    let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac");
+    if !video_codec.eq_ignore_ascii_case("copy") {
+        match crate::routes::access::policy_denied_user_name(
+            &state,
+            auth.user_id,
+            "EnableVideoPlaybackTranscoding",
+        )
+        .await
+        {
+            Ok(Some(user_name)) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    format!(
+                        "User {user_name} does not have access to VideoPlaybackTranscoding feature."
+                    ),
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(error) => return error.into_response(),
+        }
+    }
+    if !audio_codec.eq_ignore_ascii_case("copy") {
+        match crate::routes::access::policy_denied_user_name(
+            &state,
+            auth.user_id,
+            "EnableAudioPlaybackTranscoding",
+        )
+        .await
+        {
+            Ok(Some(user_name)) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    format!(
+                        "User {user_name} does not have access to AudioPlaybackTranscoding feature."
+                    ),
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(error) => return error.into_response(),
+        }
+    }
+
     let encoder_settings = configured_software_encoder_settings(&state, &video_codec).await;
     let hw_accel = configured_hardware_acceleration(&state, &video_codec).await;
     let params = TranscodeParams {
         input: path,
         video_codec: Some(video_codec),
-        audio_codec: q.audio_codec.or(Some("aac".into())),
+        audio_codec: Some(audio_codec),
         max_width: q.max_width,
         max_height: q.max_height,
         video_bitrate: bitrate_kbps(q.video_bit_rate),
@@ -1012,15 +1131,41 @@ async fn wait_for_playlist(
     timeout: std::time::Duration,
 ) -> std::io::Result<String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut poll_delay = std::time::Duration::from_millis(25);
-    loop {
-        match tokio::fs::read_to_string(playlist_path).await {
-            Ok(content) if content.contains("#EXTM3U") => return Ok(content),
-            Ok(content) if tokio::time::Instant::now() >= deadline => return Ok(content),
-            Err(err) if tokio::time::Instant::now() >= deadline => return Err(err),
-            _ => {}
-        }
 
+    // Fast path: playlist is already written and contains the HLS header.
+    if let Ok(content) = tokio::fs::read_to_string(playlist_path).await
+        && content.contains("#EXTM3U")
+    {
+        return Ok(content);
+    }
+
+    // Watch the HLS output directory for atomic create/rename/modify events
+    // (`-hls_flags ...+temp_file` renames `<storage_id>.m3u8.tmp` into place).
+    let fs_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let watcher = playlist_path.parent().and_then(|parent| {
+        use notify::Watcher;
+        let notify_tx = std::sync::Arc::clone(&fs_notify);
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if res.is_ok() {
+                notify_tx.notify_one();
+            }
+        })
+        .ok()?;
+        watcher
+            .watch(parent, notify::RecursiveMode::NonRecursive)
+            .ok()?;
+        Some(watcher)
+    });
+
+    // Re-check once after attaching the watcher so a write racing with watcher
+    // setup cannot cause a lost notification.
+    if let Ok(content) = tokio::fs::read_to_string(playlist_path).await
+        && content.contains("#EXTM3U")
+    {
+        return Ok(content);
+    }
+
+    loop {
         if *exit_rx.borrow() {
             return match tokio::fs::read_to_string(playlist_path).await {
                 Ok(content) if content.contains("#EXTM3U") => Ok(content),
@@ -1034,12 +1179,37 @@ async fn wait_for_playlist(
             };
         }
 
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return tokio::fs::read_to_string(playlist_path).await;
+        if tokio::time::Instant::now() >= deadline {
+            return match tokio::fs::read_to_string(playlist_path).await {
+                Ok(content) if content.contains("#EXTM3U") => Ok(content),
+                Ok(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Timed out waiting for valid HLS playlist header (#EXTM3U)",
+                )),
+                Err(err) => Err(err),
+            };
         }
-        let sleep_for = poll_delay.min(remaining);
+
+        let notified = fs_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if let Ok(content) = tokio::fs::read_to_string(playlist_path).await
+            && content.contains("#EXTM3U")
+        {
+            return Ok(content);
+        }
+
+        // If the OS watcher could not be attached (e.g., inotify limit), fall
+        // back to a bounded safety wake while preserving strict deadline/header checks.
+        let wake_at = if watcher.is_some() {
+            deadline
+        } else {
+            (tokio::time::Instant::now() + std::time::Duration::from_millis(100)).min(deadline)
+        };
+
         tokio::select! {
+            _ = notified => {}
             changed = exit_rx.changed() => {
                 // Re-check once after process exit so a short clip that
                 // finished cleanly still serves its completed playlist.
@@ -1059,9 +1229,8 @@ async fn wait_for_playlist(
                     Err(_) => {}
                 }
             }
-            _ = tokio::time::sleep(sleep_for) => {}
+            _ = tokio::time::sleep_until(wake_at) => {}
         }
-        poll_delay = (poll_delay * 2).min(std::time::Duration::from_millis(150));
     }
 }
 
@@ -1069,25 +1238,84 @@ fn build_hls_master_playlist(
     row: &emby_db::models::MediaItemRow,
     token: &str,
     video_transcoding_enabled: bool,
-    media_source_id: Option<&str>,
+    q: &StreamQuery,
 ) -> String {
-    let bandwidth = hls_bandwidth(row);
+    let bandwidth = q
+        .video_bit_rate
+        .map(u64::from)
+        .unwrap_or_else(|| hls_bandwidth(row));
     let average_bandwidth = (bandwidth as f64 * 0.85).round() as u64;
     let (width, height) = hls_resolution(row).unwrap_or((1920, 1080));
     let frame_rate = hls_frame_rate(row).unwrap_or(24.0);
     let direct_stream_attributes = (!video_transcoding_enabled)
         .then(|| hls_direct_stream_attributes(row))
         .unwrap_or_default();
-    let media_source_query = media_source_id
+
+    let mut query_parts = vec![
+        format!("api_key={token}"),
+        "SegmentContainer=ts".to_string(),
+    ];
+    let play_session_id = q
+        .play_session_id
+        .as_deref()
+        .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| format!("&MediaSourceId={}", urlencoding::encode(value)))
-        .unwrap_or_default();
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+    query_parts.push(format!(
+        "PlaySessionId={}",
+        urlencoding::encode(&play_session_id)
+    ));
+    if let Some(value) = q.device_id.as_deref().filter(|v| !v.is_empty()) {
+        query_parts.push(format!("DeviceId={}", urlencoding::encode(value)));
+    }
+    if let Some(value) = q.media_source_id.as_deref().filter(|v| !v.is_empty()) {
+        query_parts.push(format!("MediaSourceId={}", urlencoding::encode(value)));
+    }
+    if let Some(value) = q.video_codec.as_deref().filter(|v| !v.is_empty()) {
+        query_parts.push(format!("VideoCodec={}", urlencoding::encode(value)));
+    }
+    if let Some(value) = q.audio_codec.as_deref().filter(|v| !v.is_empty()) {
+        query_parts.push(format!("AudioCodec={}", urlencoding::encode(value)));
+    }
+    if let Some(v) = q.video_stream_index {
+        query_parts.push(format!("VideoStreamIndex={v}"));
+    }
+    if let Some(v) = q.audio_stream_index {
+        query_parts.push(format!("AudioStreamIndex={v}"));
+    }
+    if let Some(v) = q.subtitle_stream_index {
+        query_parts.push(format!("SubtitleStreamIndex={v}"));
+    }
+    if let Some(v) = q.max_width {
+        query_parts.push(format!("MaxWidth={v}"));
+    }
+    if let Some(v) = q.max_height {
+        query_parts.push(format!("MaxHeight={v}"));
+    }
+    if let Some(v) = q.video_bit_rate {
+        query_parts.push(format!("VideoBitRate={v}"));
+    }
+    if let Some(v) = q.audio_bit_rate {
+        query_parts.push(format!("AudioBitRate={v}"));
+    }
+    if let Some(v) = q.audio_channels {
+        query_parts.push(format!("AudioChannels={v}"));
+    }
+    if let Some(v) = q.audio_sample_rate {
+        query_parts.push(format!("AudioSampleRate={v}"));
+    }
+    if let Some(v) = q.start_time_ticks {
+        query_parts.push(format!("StartTimeTicks={v}"));
+    }
+
     format!(
         "#EXTM3U\n\
          #EXT-X-VERSION:3\n\
          #EXT-X-INDEPENDENT-SEGMENTS\n\
          #EXT-X-STREAM-INF:BANDWIDTH={bandwidth},AVERAGE-BANDWIDTH={average_bandwidth}{direct_stream_attributes},RESOLUTION={width}x{height},FRAME-RATE={frame_rate:.3}\n\
-         main.m3u8?api_key={token}&SegmentContainer=ts{media_source_query}\n"
+         main.m3u8?{}\n",
+        query_parts.join("&")
     )
 }
 
@@ -1501,16 +1729,37 @@ async fn video_index_bif(
     }
 }
 
+async fn resolve_segment_item_id(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    id: &str,
+    query: &StreamQuery,
+) -> Result<Option<uuid::Uuid>, Response> {
+    if let Some(source) = query
+        .media_source_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return resolve_streaming_item(state, auth, id, Some(source))
+            .await
+            .map(|(version_id, _)| Some(version_id));
+    }
+    // Without a source override the URL already identifies the physical version.
+    resolve_media_resource_id_cached(state, id)
+        .await
+        .map_err(IntoResponse::into_response)
+}
+
 async fn hls_segment_ts(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, segment_id)): Path<(String, String)>,
-    Query(_q): Query<StreamQuery>,
+    Query(q): Query<StreamQuery>,
 ) -> Response {
-    let item_id = match resolve_media_resource_id_cached(&state.inner, &id).await {
+    let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
         Ok(Some(item_id)) => item_id,
         Ok(None) => return streaming_id_error(&id),
-        Err(error) => return error.into_response(),
+        Err(response) => return response,
     };
     serve_hls_segment(
         &state,
@@ -1528,12 +1777,12 @@ async fn hls_segment_aac(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, segment_id)): Path<(String, String)>,
-    Query(_q): Query<StreamQuery>,
+    Query(q): Query<StreamQuery>,
 ) -> Response {
-    let item_id = match resolve_media_resource_id_cached(&state.inner, &id).await {
+    let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
         Ok(Some(item_id)) => item_id,
         Ok(None) => return streaming_id_error(&id),
-        Err(error) => return error.into_response(),
+        Err(response) => return response,
     };
     serve_hls_segment(
         &state,
@@ -1552,12 +1801,12 @@ async fn hls_segment_dynamic(
     Extension(auth): Extension<AuthenticatedUser>,
     OriginalUri(uri): OriginalUri,
     Path((id, playlist_id, segment_file)): Path<(String, String, String)>,
-    Query(_q): Query<StreamQuery>,
+    Query(q): Query<StreamQuery>,
 ) -> Response {
-    let item_id = match resolve_media_resource_id_cached(&state.inner, &id).await {
+    let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
         Ok(Some(item_id)) => item_id,
         Ok(None) => return missing_dynamic_hls_segment_response(),
-        Err(error) => return error.into_response(),
+        Err(response) => return response,
     };
     // A subtitle manifest alone never materializes a dynamic HLS subtitle
     // stream. Emby reports this distinct missing-resource shape for `subs`.
@@ -1587,12 +1836,12 @@ async fn hls_segment_dynamic_head(
     Extension(auth): Extension<AuthenticatedUser>,
     OriginalUri(uri): OriginalUri,
     Path((id, playlist_id, segment_file)): Path<(String, String, String)>,
-    Query(_q): Query<StreamQuery>,
+    Query(q): Query<StreamQuery>,
 ) -> Response {
-    let item_id = match resolve_media_resource_id_cached(&state.inner, &id).await {
+    let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
         Ok(Some(item_id)) => item_id,
         Ok(None) => return missing_dynamic_hls_segment_head_response(),
-        Err(error) => return error.into_response(),
+        Err(response) => return response,
     };
     if playlist_id.eq_ignore_ascii_case("subs") {
         return missing_hls_subtitle_segment_head_response();
@@ -1613,10 +1862,6 @@ async fn hls_segment_dynamic_head(
         true,
     )
     .await
-}
-
-async fn hls_segment_fallback_head(OriginalUri(uri): OriginalUri) -> Response {
-    crate::router::emby_file_not_found_head_response(uri.path())
 }
 
 fn split_hls_segment_file(segment_file: &str) -> Option<(&str, &str)> {
@@ -1829,6 +2074,17 @@ mod tests {
     }
 
     #[test]
+    fn segment_queries_preserve_the_selected_media_source() {
+        for source in ["mediasource_42", "alternate + & version"] {
+            let segment = rewrite_hls_playlist_urls("abc_00000.ts", "tok", Some(source));
+            let (path, query) = segment.split_once('?').unwrap();
+            assert_eq!(path, "hls1/main/abc_00000.ts");
+            let parsed: StreamQuery = serde_urlencoded::from_str(query).unwrap();
+            assert_eq!(parsed.media_source_id.as_deref(), Some(source));
+        }
+    }
+
+    #[test]
     fn rewrite_hls_playlist_urls_leaves_comments_and_existing_keys() {
         let playlist = "#EXTM3U\n#EXT-X-ENDLIST\nabc_00000.ts?api_key=old\n";
         let rewritten = rewrite_hls_playlist_urls(playlist, "tok", None);
@@ -1850,7 +2106,7 @@ mod tests {
         assert_eq!(infer_stream_container("stream.ts", None), "mpegts");
         assert_eq!(infer_stream_container("stream.bin", Some("ts")), "mpegts");
         assert_eq!(ffmpeg_container_name(".TS"), "mpegts");
-        assert_eq!(infer_stream_container("stream.mkv", None), "mkv");
+        assert_eq!(infer_stream_container("stream.mkv", None), "matroska");
     }
 
     #[test]
@@ -1991,7 +2247,7 @@ mod tests {
     #[tokio::test]
     async fn wait_for_playlist_fails_fast_when_ffmpeg_exits_early() {
         let missing = std::env::temp_dir().join(format!(
-            "linger-missing-playlist-{}.m3u8",
+            "linlang-missing-playlist-{}.m3u8",
             uuid::Uuid::new_v4()
         ));
         let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
@@ -2009,7 +2265,7 @@ mod tests {
     #[tokio::test]
     async fn wait_for_playlist_serves_completed_playlist_after_fast_exit() {
         let playlist = std::env::temp_dir().join(format!(
-            "linger-ready-playlist-{}.m3u8",
+            "linlang-ready-playlist-{}.m3u8",
             uuid::Uuid::new_v4()
         ));
         let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
@@ -2026,5 +2282,34 @@ mod tests {
             .unwrap();
         assert!(content.contains("#EXTM3U"));
         let _ = tokio::fs::remove_file(&playlist).await;
+    }
+
+    #[test]
+    fn ffmpeg_container_and_codec_normalization_handles_extensions_lists_and_casing() {
+        assert_eq!(ffmpeg_container_name("mkv"), "matroska");
+        assert_eq!(ffmpeg_container_name(".MKV"), "matroska");
+        assert_eq!(ffmpeg_container_name("ts"), "mpegts");
+        assert_eq!(ffmpeg_container_name("m2ts"), "mpegts");
+        assert_eq!(ffmpeg_container_name("m4v"), "mp4");
+        assert_eq!(
+            normalize_requested_video_codec(Some("H264,HEVC"), "copy"),
+            "h264"
+        );
+        assert_eq!(
+            normalize_requested_video_codec(Some("avc,hevc"), "copy"),
+            "h264"
+        );
+        assert_eq!(
+            normalize_requested_audio_codec(Some("opus,aac"), "copy"),
+            "libopus"
+        );
+        assert_eq!(
+            normalize_requested_audio_codec(Some("Vorbis"), "copy"),
+            "libvorbis"
+        );
+        assert_eq!(
+            normalize_requested_audio_codec(Some("AAC,MP3"), "copy"),
+            "aac"
+        );
     }
 }

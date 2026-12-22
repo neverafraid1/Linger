@@ -90,16 +90,6 @@ pub async fn get_latest_active_by_device(
     Ok(row)
 }
 
-pub async fn get_by_user(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<SessionRow>> {
-    let rows = sqlx::query_as::<_, SessionRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM sessions WHERE user_id = $1 ORDER BY last_activity_date DESC"
-    ))
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
-}
-
 pub async fn get_active_by_user_and_device(
     pool: &PgPool,
     user_id: Uuid,
@@ -206,17 +196,6 @@ pub async fn upsert_with_access_token(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
-}
-
-pub async fn issue_access_token(pool: &PgPool, token: &str, session_id: &str) -> AppResult<()> {
-    sqlx::query(
-        "INSERT INTO session_access_tokens (token, session_id) VALUES ($1, $2) ON CONFLICT (token) DO UPDATE SET session_id = EXCLUDED.session_id",
-    )
-    .bind(token)
-    .bind(session_id)
-    .execute(pool)
-    .await?;
     Ok(())
 }
 
@@ -338,16 +317,6 @@ pub async fn clear_stale_now_playing(pool: &PgPool, older_than: DateTime<Utc>) -
     Ok(result.rows_affected())
 }
 
-pub async fn revoke_access_token(pool: &PgPool, token: &str) -> AppResult<()> {
-    // Emby invalidates the access token but keeps the physical device session
-    // available for the next login to reuse.
-    sqlx::query("DELETE FROM session_access_tokens WHERE token = $1")
-        .bind(token)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 /// Atomically revoke an access token and mark its backing session inactive
 /// in a single CTE statement so logout cannot leave a live token on an
 /// inactive session.
@@ -368,62 +337,6 @@ pub async fn logout_by_access_token(pool: &PgPool, token: &str) -> AppResult<()>
     .execute(pool)
     .await?;
     Ok(())
-}
-
-/// Marks the access-token's session inactive while keeping its history.
-/// Emby removes a logged-out session from active-session queries before
-/// invalidating its token.
-pub async fn deactivate_by_access_token(pool: &PgPool, token: &str) -> AppResult<()> {
-    sqlx::query(
-        r#"UPDATE sessions AS session
-           SET is_active = FALSE,
-               last_activity_date = NOW()
-           FROM session_access_tokens AS access_token
-           WHERE access_token.token = $1
-             AND access_token.session_id = session.id"#,
-    )
-    .bind(token)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Revoke access tokens for a user's sessions that are no longer permitted by
-/// the user's device policy. The session rows remain so a later permitted
-/// login can reuse the physical device session, matching Emby's separate
-/// lifetimes for sessions and access tokens.
-pub async fn revoke_user_tokens_except_devices(
-    pool: &PgPool,
-    user_id: Uuid,
-    enabled_devices: &[String],
-) -> AppResult<u64> {
-    let result = sqlx::query(
-        r#"DELETE FROM session_access_tokens AS tokens
-           USING sessions
-           WHERE tokens.session_id = sessions.id
-             AND sessions.user_id = $1
-             AND NOT (sessions.device_id = ANY($2))"#,
-    )
-    .bind(user_id)
-    .bind(enabled_devices)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected())
-}
-
-/// Revoke every access token issued for a user while retaining the underlying
-/// physical-device session history.
-pub async fn revoke_user_tokens(pool: &PgPool, user_id: Uuid) -> AppResult<u64> {
-    let result = sqlx::query(
-        r#"DELETE FROM session_access_tokens AS tokens
-           USING sessions
-           WHERE tokens.session_id = sessions.id
-             AND sessions.user_id = $1"#,
-    )
-    .bind(user_id)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected())
 }
 
 /// 批量更新多个 session 的 last_activity_date（供后台任务调用）
@@ -447,14 +360,14 @@ pub async fn delete_old(pool: &PgPool, older_than: DateTime<Utc>) -> AppResult<u
     Ok(result.rows_affected())
 }
 
-pub async fn timeout_inactive(pool: &PgPool, cutoff: DateTime<Utc>) -> AppResult<u64> {
-    let result = sqlx::query(
-        "UPDATE sessions SET is_active = FALSE WHERE is_active = TRUE AND last_activity_date < $1",
+pub async fn timeout_inactive(pool: &PgPool, cutoff: DateTime<Utc>) -> AppResult<Vec<String>> {
+    let ids = sqlx::query_scalar::<_, String>(
+        "UPDATE sessions SET is_active = FALSE WHERE is_active = TRUE AND last_activity_date < $1 RETURNING id",
     )
     .bind(cutoff)
-    .execute(pool)
+    .fetch_all(pool)
     .await?;
-    Ok(result.rows_affected())
+    Ok(ids)
 }
 
 pub async fn update_capabilities(

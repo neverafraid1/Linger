@@ -15,27 +15,24 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-pub use counts::{
-    count_by_type, count_by_type_for_user, count_by_type_for_user_in_libraries,
-    refresh_library_item_counts,
-};
+pub use counts::{count_by_type_for_user_in_libraries, refresh_library_item_counts};
 pub use hierarchy::{
     TvFolderCountRow, get_library_root_entity_counts, get_next_up_for_series, get_next_up_global,
     get_series_backdrop_tags, get_series_child_people, get_tv_folder_avg_runtimes,
     get_tv_folder_child_paths, get_tv_folder_counts,
 };
 pub use lookup::{
-    MarkerEpisodeRow, MarkerSeriesRow, ScannerMediaItemRow, count_library_physical_versions,
-    entity_id_for_version, existing_version_ids, find_synthetic_season_by_number,
-    find_synthetic_series_by_name_and_year, get_ancestors, get_by_entity_ids,
-    get_by_entity_media_source_id, get_by_id, get_by_ids, get_by_path, get_by_path_in_library,
-    get_by_presentation_ids, get_by_presentation_media_source_id, get_by_public_id,
-    get_by_public_ids, get_by_strm_target, get_episode_ids_by_seasons, get_episode_ids_by_series,
-    get_item_tree_ids, get_item_tree_paths, get_provider_ids_for_version,
-    get_recursive_refresh_version_ids, get_scanner_items_by_paths, get_similar_items,
-    list_episode_intros, list_library_physical_paths_after, list_marker_episodes,
-    list_marker_series, list_orphaned_synthetic_seasons, list_orphaned_synthetic_series,
-    movie_version_ids_by_provider, version_ids_by_paths,
+    CatchUpEpisodeRow, MarkerEpisodeRow, MarkerSeriesRow, ScannerMediaItemRow,
+    count_library_physical_versions, entity_id_for_version, existing_version_ids,
+    find_synthetic_season_by_number, find_synthetic_series_by_name_and_year, get_ancestors,
+    get_by_entity_ids, get_by_entity_media_source_id, get_by_id, get_by_ids, get_by_path,
+    get_by_path_in_library, get_by_presentation_ids, get_by_public_id, get_by_public_ids,
+    get_episode_ids_by_seasons, get_episode_ids_by_series, get_item_tree_ids, get_item_tree_paths,
+    get_provider_ids_for_version, get_recursive_refresh_version_ids, get_scanner_items_by_paths,
+    get_similar_items, is_version_locked, list_episode_intros, list_library_physical_paths_after,
+    list_library_video_items_after, list_marker_episodes, list_marker_series,
+    list_orphaned_synthetic_seasons, list_orphaned_synthetic_series,
+    list_recent_episodes_for_catch_up_page, movie_version_ids_by_provider, version_ids_by_paths,
 };
 pub use query::{ItemQuery, PagedResult, query_items};
 pub use sort::{SortClause, SortDirection, SortKey, SortSpec};
@@ -44,12 +41,12 @@ pub use versions::{
 };
 pub use write::{
     DeletedMediaCleanup, MediaItemInsert, MediaItemUpdate, add_entity_tags_for_version, delete,
-    delete_by_library, delete_many, insert, prepare_metadata_refresh_reset,
-    remove_entity_tags_for_version, reset_metadata_fields_for_versions,
-    reset_provider_identity_for_version, set_item_public, update_chapters,
-    update_chapters_and_extra_data, update_media_info, update_media_sources,
-    update_media_sources_and_streams, update_metadata, update_scanned_display_name,
-    update_strm_target, update_tv_episode_structure,
+    delete_many, edit_media_streams, insert, invalidate_media_info_for_version,
+    mark_chapters_probed_empty, merge_chapter_images, merge_intro_markers, persist_probed_media,
+    remove_alternate_media_sources, remove_entity_tags_for_version,
+    reset_metadata_fields_for_versions, reset_provider_identity_for_version, set_item_public,
+    update_chapters, update_media_info, update_metadata, update_scanned_display_name,
+    update_strm_target, update_tv_episode_structure, update_version_path,
 };
 
 pub(super) const MEDIA_ITEM_FROM: &str = r#"
@@ -109,7 +106,14 @@ pub(super) const SELECT_COLS: &str = r#"
     media_items.backdrop_image_tags, media_items.people, media_items.genres, media_items.studios,
     media_items.tags, version.chapters, media_items.external_urls, media_items.remote_trailers,
     media_items.locked_fields,
-    COALESCE(media_items.extra_data, '{}'::jsonb) || COALESCE(version.extra_data, '{}'::jsonb) AS extra_data
+    COALESCE(media_items.extra_data, '{}'::jsonb) || COALESCE(version.extra_data, '{}'::jsonb) AS extra_data,
+    media_items.is_locked,
+    media_items.tmdb_collection_id,
+    media_items.tmdb_collection_name,
+    version.strm_target,
+    version.intro_start_ticks,
+    version.intro_end_ticks,
+    version.credits_start_ticks
 "#;
 
 /// Full entity/version projection used whenever a query is decoded into a

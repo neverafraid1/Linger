@@ -15,13 +15,9 @@ use axum::{
 };
 use emby_core::{
     error::{AppError, AppResult},
-    state::non_empty_config_value,
+    state::WsMessage,
 };
-use emby_dto::enums::MediaStreamType;
-use emby_media::{
-    probe::MediaProbeEngine,
-    strm::{MediaSource, read_strm_file},
-};
+use emby_media::strm::{MediaSource, read_strm_file};
 use emby_metadata::provider::{MediaType, MetadataProvider, MetadataSearchResult};
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
@@ -29,8 +25,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_id;
+use crate::middleware::public_ids::resolve_media_resource_id_cached;
 use crate::routes::access::require_item_access;
+use crate::routes::images::save_remote_image;
 use crate::state::ApiState;
 
 mod refresh;
@@ -307,7 +304,7 @@ pub(super) async fn parse_metadata_read_resource_id(
     state: &ApiState,
     id: &str,
 ) -> AppResult<Option<Uuid>> {
-    let resolved = resolve_media_resource_id(&state.db, id).await?;
+    let resolved = resolve_media_resource_id_cached(&state.inner, id).await?;
     if resolved.is_some() || id.parse::<i64>().is_ok() {
         return Ok(resolved);
     }
@@ -339,7 +336,7 @@ pub(super) async fn parse_metadata_download_resource_id(
     state: &ApiState,
     id: &str,
 ) -> AppResult<Uuid> {
-    let resolved = resolve_media_resource_id(&state.db, id).await?;
+    let resolved = resolve_media_resource_id_cached(&state.inner, id).await?;
     match resolved {
         Some(item_id) => Ok(item_id),
         None if id.parse::<i64>().is_ok() => Err(metadata_requested_item_not_found_error()),
@@ -351,7 +348,7 @@ pub(super) async fn parse_metadata_apply_resource_id(
     state: &ApiState,
     id: &str,
 ) -> AppResult<Uuid> {
-    let resolved = resolve_media_resource_id(&state.db, id).await?;
+    let resolved = resolve_media_resource_id_cached(&state.inner, id).await?;
     match resolved {
         Some(item_id) => Ok(item_id),
         None if id.parse::<i64>().is_ok() => Err(metadata_object_reference_error()),

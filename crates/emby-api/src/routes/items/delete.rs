@@ -245,7 +245,7 @@ pub(super) async fn library_deep_delete_enabled(
         .and_then(|library| {
             library
                 .options
-                .get("LingerDeepDelete")
+                .get("LinlangDeepDelete")
                 .and_then(Value::as_bool)
         })
         .unwrap_or(false))
@@ -313,20 +313,15 @@ pub(super) async fn delete_media_versions_and_files(
     }
 
     let cleanup = emby_db::repo::items::delete_many(&state.db, &item_ids).await?;
-    for item_id in &cleanup.version_ids {
-        let chapter_dir = state
-            .config
-            .cache_dir
-            .join("chapters")
-            .join(item_id.to_string());
-        if let Err(error) = tokio::fs::remove_dir_all(&chapter_dir).await
-            && error.kind() != ErrorKind::NotFound
-        {
-            tracing::warn!(path = %chapter_dir.display(), %error, "Failed to delete cached chapter images");
-        }
-    }
+    emby_media::artifacts::remove_deleted_media_artifacts(
+        &state.config,
+        &cleanup.version_ids,
+        &cleanup.media_paths,
+    )
+    .await;
     crate::routes::images::remove_unreferenced_image_paths(state, &cleanup.image_paths).await;
     if !cleanup.version_ids.is_empty() {
+        emby_db::repo::items::refresh_library_item_counts(&state.db, library_id).await?;
         tracing::info!(library_id = %library_id, version_count = cleanup.version_ids.len(), deep_target_count = deep_targets.len(), "Deleted media versions");
         state.invalidate_media_read_cache().await;
         state.broadcast_ws(WsMessage {
@@ -372,6 +367,7 @@ pub(super) async fn delete_item_by_id(
         }
         let removed_images = emby_db::repo::collections::delete(&state.db, item_id).await?;
         crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;
+        state.invalidate_media_read_cache().await;
         return Ok(());
     }
     if let Some(playlist) = emby_db::repo::playlists::get_by_id(&state.db, item_id).await? {
@@ -381,6 +377,7 @@ pub(super) async fn delete_item_by_id(
             ));
         }
         emby_db::repo::playlists::delete(&state.db, item_id).await?;
+        state.invalidate_media_read_cache().await;
         return Ok(());
     }
     delete_media_item_by_id(state, auth, item_id).await
@@ -422,7 +419,7 @@ pub(super) async fn delete_item_version(
 ) -> AppResult<impl IntoResponse> {
     require_content_deletion(&state, &auth).await?;
     let Some(item_id) =
-        crate::middleware::public_ids::resolve_media_resource_id(&state.db, &id).await?
+        crate::middleware::public_ids::resolve_media_resource_id_cached(&state.inner, &id).await?
     else {
         // Emby treats a well-formed, already-removed version as an idempotent
         // delete. This also makes retries safe after a client reconnects.

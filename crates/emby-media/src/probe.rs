@@ -12,10 +12,10 @@ use emby_dto::media_source::{MediaSourceInfo, MediaStream};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
+use crate::command::{REMOTE_IO_TIMEOUT_MICROS, supports_rw_timeout};
 use crate::strm::MediaSource;
 use crate::strm::redact_media_url;
 
-const REMOTE_IO_TIMEOUT_MICROS: &str = "30000000";
 const MAX_MEDIAINFO_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Extracted media information from a probe operation.
@@ -26,6 +26,207 @@ pub struct ProbeResult {
     pub run_time_ticks: Option<i64>,
     /// Detected Dolby Vision profile (if any)
     pub dovi_profile: Option<u8>,
+}
+
+impl ProbeResult {
+    pub fn has_av_stream(&self) -> bool {
+        self.source_info.media_streams.iter().any(|stream| {
+            matches!(
+                stream.stream_type,
+                Some(MediaStreamType::Video | MediaStreamType::Audio)
+            )
+        })
+    }
+
+    /// True when the probe result has at least one usable video or audio stream
+    /// (and, for local files, a positive byte size). Remote STRM origins may
+    /// legitimately omit `Content-Length` or container bitrate, so requiring
+    /// them would cause an infinite live re-probe loop.
+    pub fn is_complete_for_playback(&self) -> bool {
+        if !self.has_av_stream() {
+            return false;
+        }
+        if self.source_info.is_remote {
+            true
+        } else {
+            self.source_info.size.unwrap_or(0) > 0
+        }
+    }
+
+    /// Convert this technical probe result into database-ready column values
+    /// shared by scan ingestion, playback probing, and manual refreshes.
+    pub fn to_db_fields(&self) -> emby_core::media_info::ProbedMediaFields {
+        let source_info = &self.source_info;
+        let video_stream = source_info
+            .media_streams
+            .iter()
+            .find(|stream| stream.stream_type == Some(MediaStreamType::Video));
+        let video_codec = video_stream.and_then(|stream| stream.codec.clone());
+        let audio_codec = source_info
+            .media_streams
+            .iter()
+            .find(|stream| stream.stream_type == Some(MediaStreamType::Audio))
+            .and_then(|stream| stream.codec.clone());
+        let has_av_stream = source_info.media_streams.iter().any(|stream| {
+            matches!(
+                stream.stream_type,
+                Some(MediaStreamType::Video | MediaStreamType::Audio)
+            )
+        });
+        let media_streams = serde_json::to_value(&source_info.media_streams)
+            .unwrap_or_else(|_| serde_json::json!([]));
+        let media_sources = serde_json::json!([
+            serde_json::to_value(source_info).unwrap_or_else(|_| serde_json::json!({}))
+        ]);
+
+        emby_core::media_info::ProbedMediaFields {
+            media_sources,
+            media_streams,
+            video_codec,
+            audio_codec,
+            width: video_stream.and_then(|stream| stream.width),
+            height: video_stream.and_then(|stream| stream.height),
+            frame_rate: video_stream.and_then(|stream| stream.average_frame_rate),
+            container: source_info.container.clone(),
+            size: source_info.size,
+            bitrate: source_info.bitrate,
+            run_time_ticks: self.run_time_ticks,
+            has_av_stream,
+        }
+    }
+}
+
+/// Caller intent driving unified sidecar lookup, gating, remote throttling,
+/// probing, and optional sidecar persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeIntent {
+    /// Background library scan (respects remote STRM opt-in, global probe gate,
+    /// and shared remote STRM interval pacer).
+    Scan,
+    /// Interactive client playback (never delayed by background scan gates or
+    /// remote STRM batch pacing).
+    Playback,
+    /// Administrator manual refresh (reads sidecar if enabled, respects global
+    /// probe gate).
+    ManualRefresh,
+    /// Administrator forced refresh (bypasses sidecar cache and always re-probes
+    /// live media, then updates persisted sidecar if configured).
+    ForceRefresh,
+}
+
+/// Unified probe outcome indicating whether the technical info came from a
+/// pre-existing `-mediainfo.json` sidecar or a fresh FFmpeg probe.
+#[derive(Debug, Clone)]
+pub struct ResolvedProbe {
+    pub result: ProbeResult,
+    pub from_sidecar: bool,
+}
+
+/// Strategy & resource parameters for [`resolve_media_probe`].
+pub struct MediaProbeRequest<'a> {
+    pub intent: ProbeIntent,
+    pub source: &'a MediaSource,
+    pub media_path: Option<&'a Path>,
+    pub data_dir: &'a Path,
+    pub prefer_sidecar: bool,
+    pub persist_mode: emby_core::state::MediaInfoPersistMode,
+    pub allow_live_probe: bool,
+    pub allow_remote_strm_probe: bool,
+    pub remote_strm_interval_ms: u64,
+    pub probe_semaphore: &'a Arc<Semaphore>,
+    pub background_probe_gate: Option<&'a Arc<emby_core::concurrency::DynamicGate>>,
+    pub remote_strm_throttle: Option<&'a Arc<emby_core::concurrency::RemoteStrmThrottle>>,
+    /// Optional scanner-discovered sibling sidecar hint:
+    /// - `None`: caller did not pre-scan the directory; probe standard sibling paths.
+    /// - `Some(None)`: directory scan proved no sibling sidecar exists (avoids redundant FUSE `stat`s).
+    /// - `Some(Some(path))`: exact sibling sidecar discovered during directory walk.
+    pub known_sibling_sidecar: Option<Option<&'a Path>>,
+    /// Whether to check the central `{data_dir}/mediainfo/...` mirror.
+    pub check_central_sidecar: bool,
+    /// Pre-known local disk file size (when caller already stat'd the file).
+    pub known_local_file_size: Option<i64>,
+}
+
+/// Unified media-info resolution pipeline shared by scanner ingestion,
+/// on-demand `PlaybackInfo`, and manual metadata refreshes.
+pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option<ResolvedProbe>> {
+    let resolved_target = req.source.as_ffmpeg_input();
+
+    // 1. Try pre-computed `-mediainfo.json` sidecar unless force-reprobing.
+    if req.intent != ProbeIntent::ForceRefresh
+        && req.prefer_sidecar
+        && let Some(media_path) = req.media_path
+    {
+        if let Some(sidecar) = probe_mediainfo_sidecar_with_hints(
+            media_path,
+            &resolved_target,
+            req.check_central_sidecar.then_some(req.data_dir),
+            req.known_sibling_sidecar,
+            req.known_local_file_size,
+        )
+        .await
+        {
+            if req.intent != ProbeIntent::Playback || sidecar.is_complete_for_playback() {
+                return Ok(Some(ResolvedProbe {
+                    result: sidecar,
+                    from_sidecar: true,
+                }));
+            }
+            tracing::debug!(
+                path = %media_path.display(),
+                "Skipping incomplete mediainfo sidecar during PlaybackInfo; falling back to live probe"
+            );
+        }
+    }
+
+    if !req.allow_live_probe {
+        return Ok(None);
+    }
+    if req.intent == ProbeIntent::Scan && req.source.is_remote() && !req.allow_remote_strm_probe {
+        return Ok(None);
+    }
+
+    // 2. Acquire ALL execution concurrency permits (global background gate +
+    // process-wide FFmpeg probe semaphore) FIRST, then pace remote STRM starts
+    // immediately before launching FFmpeg so queued tasks cannot pile up and
+    // burst once permits free up.
+    let _gate_permit = match req.background_probe_gate {
+        Some(gate) if req.intent != ProbeIntent::Playback => Some(gate.acquire().await),
+        _ => None,
+    };
+    let _probe_permit = req
+        .probe_semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::InternalError("Probe semaphore closed".into()))?;
+    if req.intent != ProbeIntent::Playback
+        && req.source.is_remote()
+        && let Some(throttle) = req.remote_strm_throttle
+    {
+        throttle.pace(req.remote_strm_interval_ms).await;
+    }
+
+    let result = probe_without_semaphore(req.source).await?;
+
+    // 3. Persist sanitized `-mediainfo.json` sidecar if enabled.
+    if req.persist_mode != emby_core::state::MediaInfoPersistMode::Off
+        && let Some(media_path) = req.media_path
+    {
+        if let Err(error) =
+            persist_mediainfo_sidecar(req.persist_mode, req.data_dir, media_path, &result).await
+        {
+            tracing::warn!(
+                path = %media_path.display(),
+                %error,
+                "Failed to persist mediainfo sidecar after probe"
+            );
+        }
+    }
+
+    Ok(Some(ResolvedProbe {
+        result,
+        from_sidecar: false,
+    }))
 }
 
 /// Media probe engine with concurrency limiting.
@@ -57,21 +258,29 @@ impl MediaProbeEngine {
             .acquire()
             .await
             .map_err(|_| AppError::InternalError("Probe semaphore closed".into()))?;
-
-        let input = source.as_ffmpeg_input();
-        let is_remote = source.is_remote();
-        let mut result = tokio::task::spawn_blocking({
-            let input = input.clone();
-            move || probe_sync(&input, is_remote)
-        })
-        .await
-        .map_err(|e| AppError::InternalError(format!("Probe task panicked: {e}")))??;
-
-        if is_remote && result.source_info.size.is_none() {
-            result.source_info.size = remote_content_length(&input).await;
-        }
-        Ok(result)
+        probe_without_semaphore(source).await
     }
+}
+
+async fn probe_without_semaphore(source: &MediaSource) -> AppResult<ProbeResult> {
+    let input = source.as_ffmpeg_input();
+    let is_remote = source.is_remote();
+    let mut result = tokio::task::spawn_blocking({
+        let input = input.clone();
+        move || probe_sync(&input, is_remote)
+    })
+    .await
+    .map_err(|e| AppError::InternalError(format!("Probe task panicked: {e}")))??;
+
+    if is_remote && result.source_info.size.is_none() {
+        result.source_info.size = remote_content_length(&input).await;
+    }
+    if result.source_info.bitrate.is_none()
+        && let (Some(size), Some(ticks)) = (result.source_info.size, result.run_time_ticks)
+    {
+        result.source_info.bitrate = estimate_bitrate_from_size_and_ticks(size, ticks);
+    }
+    Ok(result)
 }
 
 async fn remote_content_length(url: &str) -> Option<i64> {
@@ -197,6 +406,51 @@ fn pixel_bit_depth(pixel_format: &str) -> Option<i32> {
     }
 }
 
+fn estimate_bitrate_from_size_and_ticks(size_bytes: i64, run_time_ticks: i64) -> Option<i32> {
+    if size_bytes <= 0 || run_time_ticks <= 0 {
+        return None;
+    }
+    // 1 second = 10_000_000 ticks; bits/sec = size_bytes * 8 * 10_000_000 / run_time_ticks
+    let bits_per_sec = (size_bytes as i128)
+        .checked_mul(80_000_000)?
+        .checked_div(run_time_ticks as i128)?;
+    (bits_per_sec > 0)
+        .then(|| i32::try_from(bits_per_sec).ok())
+        .flatten()
+}
+
+/// Derive Emby's `VideoRange` (`"HDR"` / `"SDR"`), `VideoRangeType`, and
+/// `ExtendedVideoType` from color transfer characteristics and Dolby Vision profile.
+fn apply_video_range_classification(ms: &mut MediaStream, dovi_profile: Option<u8>) {
+    if let Some(p) = dovi_profile {
+        ms.video_range = Some("HDR".into());
+        ms.video_range_type = Some(format!("DoviProfile{p}"));
+        ms.extended_video_type = Some(emby_dto::enums::ExtendedVideoTypes::DolbyVision);
+        return;
+    }
+    let transfer = ms
+        .color_transfer
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match transfer.as_str() {
+        "smpte2084" | "smpte428" => {
+            ms.video_range = Some("HDR".into());
+            ms.video_range_type = Some("HDR10".into());
+            ms.extended_video_type = Some(emby_dto::enums::ExtendedVideoTypes::Hdr10);
+        }
+        "arib-std-b67" => {
+            ms.video_range = Some("HDR".into());
+            ms.video_range_type = Some("HLG".into());
+            ms.extended_video_type = Some(emby_dto::enums::ExtendedVideoTypes::HyperLogGamma);
+        }
+        _ => {
+            ms.video_range = Some("SDR".into());
+            ms.video_range_type = Some("SDR".into());
+        }
+    }
+}
+
 /// Synchronous probe implementation — runs in a blocking thread.
 fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
     use ffmpeg_next as ffmpeg;
@@ -219,8 +473,12 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
         // libavformat otherwise permits an infinite network read timeout.
         // A dead STRM origin would permanently occupy both a blocking thread
         // and one of the process-wide probe permits.
-        options.set("rw_timeout", REMOTE_IO_TIMEOUT_MICROS);
-        options.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
+        if supports_rw_timeout(input) {
+            options.set("rw_timeout", REMOTE_IO_TIMEOUT_MICROS);
+            options.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
+        } else if matches!(media_protocol_for_input(input), MediaProtocol::Rtsp) {
+            options.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
+        }
         ffmpeg::format::input_with_dictionary(&input, options)
     } else {
         ffmpeg::format::input(&input)
@@ -249,7 +507,7 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
         if disposition.contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
             || matches!(
                 stream_type,
-                MediaStreamType::Attachment | MediaStreamType::Data | MediaStreamType::Unknown
+                MediaStreamType::Data | MediaStreamType::Unknown
             )
         {
             continue;
@@ -290,7 +548,7 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
                         .map(str::to_string);
                     ms.color_primaries = video.color_primaries().name().map(str::to_string);
                     ms.color_space = video.color_space().name().map(str::to_string);
-                    ms.video_range = video.color_range().name().map(str::to_string);
+                    ms.color_range = video.color_range().name().map(str::to_string);
                 }
 
                 // Frame rate
@@ -303,13 +561,18 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
                     ms.real_frame_rate = Some(rate.0 as f32 / rate.1 as f32);
                 }
 
-                // Check metadata for Dolby Vision info
-                if let Some(dv) = stream.metadata().get("dv_profile")
-                    && let Ok(p) = dv.parse::<u8>()
-                {
+                // Check FFmpeg coded side data (`AV_PKT_DATA_DOVI_CONF`) first,
+                // falling back to stream metadata tag `dv_profile`.
+                let detected_dv = detect_dovi_profile_from_stream(&stream).or_else(|| {
+                    stream
+                        .metadata()
+                        .get("dv_profile")
+                        .and_then(|dv| dv.parse::<u8>().ok())
+                });
+                if let Some(p) = detected_dv {
                     dovi_profile = Some(p);
-                    ms.video_range_type = Some(format!("DoviProfile{p}"));
                 }
+                apply_video_range_classification(&mut ms, detected_dv);
             }
             MediaStreamType::Audio => {
                 if let Ok(ctx) =
@@ -355,10 +618,29 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
         .then(|| duration_us.checked_mul(10))
         .flatten();
 
+    let size = if force_direct_http {
+        // Read byte length directly from the already-opened libavformat
+        // AVIOContext so remote STRM probes avoid an extra HTTP HEAD request.
+        unsafe {
+            let pb = (*context.as_ptr()).pb;
+            if !pb.is_null() {
+                let s = ffmpeg::ffi::avio_size(pb);
+                (s > 0).then_some(s)
+            } else {
+                None
+            }
+        }
+    } else {
+        std::fs::metadata(input)
+            .ok()
+            .and_then(|metadata| i64::try_from(metadata.len()).ok())
+    };
+
     let bitrate = if context.bit_rate() > 0 {
         i32::try_from(context.bit_rate()).ok()
     } else {
-        None
+        size.zip(run_time_ticks)
+            .and_then(|(s, ticks)| estimate_bitrate_from_size_and_ticks(s, ticks))
     };
 
     let container = context
@@ -368,10 +650,6 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
         .next()
         .unwrap_or("")
         .to_string();
-
-    let size = std::fs::metadata(input)
-        .ok()
-        .and_then(|metadata| i64::try_from(metadata.len()).ok());
 
     let source_info = MediaSourceInfo {
         id: Some(generate_source_id(input)),
@@ -398,6 +676,37 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
     })
 }
 
+/// Read `AVDOVIDecoderConfigurationRecord.dv_profile` (byte offset 2) from
+/// FFmpeg's `AVCodecParameters::coded_side_data` (`AV_PKT_DATA_DOVI_CONF`).
+fn detect_dovi_profile_from_stream(stream: &ffmpeg_next::Stream<'_>) -> Option<u8> {
+    let params = stream.parameters();
+    // SAFETY: `params.as_ptr()` is owned by `stream` for the lifetime of this
+    // borrow. We bounds-check `nb_coded_side_data`, pointer nullability, and
+    // side-data byte length (`>= 3` for `dv_version_major`, `dv_version_minor`,
+    // `dv_profile`) before reading byte 2.
+    unsafe {
+        let codecpar = params.as_ptr();
+        if codecpar.is_null() {
+            return None;
+        }
+        let count = (*codecpar).nb_coded_side_data;
+        let side_data = (*codecpar).coded_side_data;
+        if count <= 0 || side_data.is_null() {
+            return None;
+        }
+        let entries = std::slice::from_raw_parts(side_data, count as usize);
+        for entry in entries {
+            if entry.type_ == ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_DOVI_CONF
+                && !entry.data.is_null()
+                && entry.size >= 3
+            {
+                return Some(*entry.data.add(2));
+            }
+        }
+        None
+    }
+}
+
 fn media_protocol_for_input(input: &str) -> MediaProtocol {
     let lower = input.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -420,26 +729,20 @@ fn generate_source_id(input: &str) -> String {
     format!("{:016x}", h.finish())
 }
 
-/// Return candidate sibling `-mediainfo.json` sidecar paths for a `.strm` file.
-pub fn strm_mediainfo_sidecar_candidates(strm_path: &Path) -> Vec<PathBuf> {
-    let is_strm = strm_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
-    if !is_strm {
-        return Vec::new();
-    }
-    let Some(parent) = strm_path.parent() else {
+/// Return candidate sibling `-mediainfo.json` sidecar paths for any media file
+/// (`.strm` or local/mounted video file).
+pub fn mediainfo_sidecar_candidates(media_path: &Path) -> Vec<PathBuf> {
+    let Some(parent) = media_path.parent() else {
         return Vec::new();
     };
     let mut candidates = Vec::with_capacity(3);
-    if let Some(stem) = strm_path.file_stem().and_then(|s| s.to_str())
+    if let Some(stem) = media_path.file_stem().and_then(|s| s.to_str())
         && !stem.is_empty()
     {
         candidates.push(parent.join(format!("{stem}-mediainfo.json")));
         candidates.push(parent.join(format!("{stem}.mediainfo.json")));
     }
-    if let Some(file_name) = strm_path.file_name().and_then(|s| s.to_str())
+    if let Some(file_name) = media_path.file_name().and_then(|s| s.to_str())
         && !file_name.is_empty()
     {
         candidates.push(parent.join(format!("{file_name}-mediainfo.json")));
@@ -447,19 +750,86 @@ pub fn strm_mediainfo_sidecar_candidates(strm_path: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+/// Return candidate sibling `-mediainfo.json` sidecar paths for a `.strm` file.
+pub fn strm_mediainfo_sidecar_candidates(strm_path: &Path) -> Vec<PathBuf> {
+    if !is_strm_path(strm_path) {
+        return Vec::new();
+    }
+    mediainfo_sidecar_candidates(strm_path)
+}
+
+fn is_strm_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+}
+
+/// Build the central mirrored `-mediainfo.json` path under `{data_dir}/mediainfo/...`
+/// for a media or `.strm` path, stripping root/parent traversal segments.
+pub fn central_mediainfo_sidecar_path(data_dir: &Path, media_path: &Path) -> Option<PathBuf> {
+    let stem = media_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())?;
+    let mut out = data_dir.join("mediainfo");
+    if let Some(parent) = media_path.parent() {
+        for component in parent.components() {
+            if let std::path::Component::Normal(segment) = component {
+                out.push(segment);
+            }
+        }
+    }
+    out.push(format!("{stem}-mediainfo.json"));
+    Some(out)
+}
+
 /// Attempt to load pre-computed technical media info from a sibling
-/// `-mediainfo.json` sidecar next to a `.strm` file without opening or probing
-/// the remote video target.
+/// `-mediainfo.json` sidecar or the central `{data_dir}/mediainfo/...` mirror
+/// without opening or probing the media target.
 ///
-/// Supports both Emby `MediaSources` / `MediaSourceInfo` JSON (e.g. Symedia /
-/// Emby metadata extractors) and raw `ffprobe -show_format -show_streams` JSON.
-/// Returns `Ok(None)` when no valid sidecar exists; corrupt sidecars log a
-/// warning and fall back cleanly to normal probing.
-pub async fn probe_strm_mediainfo_sidecar(
-    strm_path: &Path,
+/// Supports StrmAssistant root-array `[ { "MediaSourceInfo": ... } ]`,
+/// Emby `MediaSources` / `MediaSourceInfo` JSON, and raw `ffprobe` JSON.
+/// For local non-`.strm` video files, verifies that the cached byte size matches
+/// the current file size on disk so replaced files are automatically re-probed.
+pub async fn probe_mediainfo_sidecar(
+    media_path: &Path,
     resolved_target: &str,
+    central_data_dir: Option<&Path>,
 ) -> Option<ProbeResult> {
-    for candidate in strm_mediainfo_sidecar_candidates(strm_path) {
+    probe_mediainfo_sidecar_with_hints(media_path, resolved_target, central_data_dir, None, None)
+        .await
+}
+
+/// Hint-aware variant of [`probe_mediainfo_sidecar`] used by directory scanners
+/// to avoid redundant `stat` syscalls on FUSE / cloud-drive mounts when the
+/// directory walk already determined which sibling sidecar (if any) exists.
+pub async fn probe_mediainfo_sidecar_with_hints(
+    media_path: &Path,
+    resolved_target: &str,
+    central_data_dir: Option<&Path>,
+    known_sibling_sidecar: Option<Option<&Path>>,
+    known_local_file_size: Option<i64>,
+) -> Option<ProbeResult> {
+    let mut candidates = match known_sibling_sidecar {
+        Some(Some(path)) => vec![path.to_path_buf()],
+        Some(None) => Vec::new(),
+        None => mediainfo_sidecar_candidates(media_path),
+    };
+    if let Some(data_dir) = central_data_dir
+        && let Some(central) = central_mediainfo_sidecar_path(data_dir, media_path)
+        && !candidates.contains(&central)
+    {
+        candidates.push(central);
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let is_strm = is_strm_path(media_path);
+    let mut local_disk_size = known_local_file_size.filter(|size| *size > 0);
+    let mut local_size_checked = is_strm || local_disk_size.is_some();
+
+    for candidate in candidates {
         let meta = match tokio::fs::metadata(&candidate).await {
             Ok(meta) if meta.is_file() => meta,
             Ok(_) => continue,
@@ -468,7 +838,7 @@ pub async fn probe_strm_mediainfo_sidecar(
                 tracing::warn!(
                     path = %candidate.display(),
                     %error,
-                    "Failed to inspect STRM mediainfo sidecar"
+                    "Failed to inspect mediainfo sidecar"
                 );
                 continue;
             }
@@ -477,7 +847,7 @@ pub async fn probe_strm_mediainfo_sidecar(
             tracing::warn!(
                 path = %candidate.display(),
                 bytes = meta.len(),
-                "Ignoring STRM mediainfo sidecar with unexpected file size"
+                "Ignoring mediainfo sidecar with unexpected file size"
             );
             continue;
         }
@@ -488,18 +858,42 @@ pub async fn probe_strm_mediainfo_sidecar(
                 tracing::warn!(
                     path = %candidate.display(),
                     %error,
-                    "Failed to read STRM mediainfo sidecar"
+                    "Failed to read mediainfo sidecar"
                 );
                 continue;
             }
         };
         match parse_mediainfo_sidecar(&raw, resolved_target) {
-            Ok(result) => return Some(result),
+            Ok(result) => {
+                if !local_size_checked {
+                    local_size_checked = true;
+                    local_disk_size = tokio::fs::metadata(media_path)
+                        .await
+                        .ok()
+                        .filter(|meta| meta.is_file())
+                        .and_then(|meta| i64::try_from(meta.len()).ok())
+                        .filter(|size| *size > 0);
+                }
+                if let (Some(disk_size), Some(cached_size)) = (
+                    local_disk_size,
+                    result.source_info.size.filter(|size| *size > 0),
+                ) && disk_size != cached_size
+                {
+                    tracing::debug!(
+                        path = %candidate.display(),
+                        disk_size,
+                        cached_size,
+                        "Ignoring stale mediainfo sidecar after local file size change"
+                    );
+                    continue;
+                }
+                return Some(result);
+            }
             Err(reason) => {
                 tracing::warn!(
                     path = %candidate.display(),
                     %reason,
-                    "Ignoring invalid STRM mediainfo sidecar; falling back to probe"
+                    "Ignoring invalid mediainfo sidecar; falling back to probe"
                 );
             }
         }
@@ -507,15 +901,162 @@ pub async fn probe_strm_mediainfo_sidecar(
     None
 }
 
-/// Parse an Emby `MediaSources`/`MediaSourceInfo` or `ffprobe` JSON sidecar
-/// into a normalized `ProbeResult`.
+/// Attempt to load pre-computed technical media info from a sibling
+/// `-mediainfo.json` sidecar next to a `.strm` file without opening or probing
+/// the remote video target.
+pub async fn probe_strm_mediainfo_sidecar(
+    strm_path: &Path,
+    resolved_target: &str,
+) -> Option<ProbeResult> {
+    if !is_strm_path(strm_path) {
+        return None;
+    }
+    probe_mediainfo_sidecar(strm_path, resolved_target, None).await
+}
+
+/// Remove any centrally mirrored `-mediainfo.json` sidecar for `media_path`
+/// under `{data_dir}/mediainfo/...` (e.g. when a file is replaced or deleted).
+pub async fn delete_central_mediainfo_sidecar(data_dir: &Path, media_path: &Path) {
+    let Some(path) = central_mediainfo_sidecar_path(data_dir, media_path) else {
+        return;
+    };
+    if let Err(error) = tokio::fs::remove_file(&path).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            "Failed to remove stale central mediainfo sidecar"
+        );
+    }
+}
+
+/// Atomically persist a probed `ProbeResult` as a StrmAssistant-compatible
+/// `-mediainfo.json` file (`[{ "MediaSourceInfo": { ... } }]`).
+pub async fn persist_mediainfo_sidecar(
+    mode: emby_core::state::MediaInfoPersistMode,
+    data_dir: &Path,
+    media_path: &Path,
+    probe_result: &ProbeResult,
+) -> Result<Option<PathBuf>, std::io::Error> {
+    use emby_core::state::MediaInfoPersistMode;
+    use tokio::io::AsyncWriteExt;
+
+    if mode == MediaInfoPersistMode::Off {
+        return Ok(None);
+    }
+
+    let has_av = probe_result.source_info.media_streams.iter().any(|stream| {
+        matches!(
+            stream.stream_type,
+            Some(MediaStreamType::Video | MediaStreamType::Audio)
+        )
+    });
+    if !has_av {
+        return Ok(None);
+    }
+
+    let target = match mode {
+        MediaInfoPersistMode::Off => return Ok(None),
+        MediaInfoPersistMode::Central => {
+            let Some(path) = central_mediainfo_sidecar_path(data_dir, media_path) else {
+                return Ok(None);
+            };
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            path
+        }
+        MediaInfoPersistMode::Alongside => {
+            let Some(parent) = media_path.parent() else {
+                return Ok(None);
+            };
+            let Some(stem) = media_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(None);
+            };
+            parent.join(format!("{stem}-mediainfo.json"))
+        }
+    };
+
+    // Never persist raw remote STRM URLs (which may contain expiring signed
+    // query tokens or embedded credentials) into `-mediainfo.json` files.
+    // On read, `parse_emby_media_source_sidecar` always binds `path` and
+    // `protocol` from the live `resolved_target`.
+    let mut sanitized_source = probe_result.source_info.clone();
+    sanitized_source.path = Some(media_path.to_string_lossy().into_owned());
+    sanitized_source.protocol = Some(MediaProtocol::File);
+    sanitized_source.is_remote = is_strm_path(media_path);
+
+    let payload = serde_json::json!([{
+        "MediaSourceInfo": &sanitized_source
+    }]);
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("mediainfo.json");
+    let temporary_path = target.with_file_name(format!(
+        ".{file_name}.linlang-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let write_result = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+            .await?;
+        file.write_all(&bytes).await?;
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&temporary_path, &target).await
+    }
+    .await;
+
+    if let Err(error) = write_result {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+        return Err(error);
+    }
+
+    Ok(Some(target))
+}
+
+/// Parse a StrmAssistant `[ { "MediaSourceInfo": ... } ]`, Emby
+/// `MediaSources`/`MediaSourceInfo`, or `ffprobe` JSON sidecar into a
+/// normalized `ProbeResult`.
 pub fn parse_mediainfo_sidecar(raw: &[u8], resolved_target: &str) -> Result<ProbeResult, String> {
     let value: Value =
         serde_json::from_slice(raw).map_err(|error| format!("invalid JSON: {error}"))?;
+
+    if let Some(array) = value.as_array() {
+        let first = array
+            .first()
+            .ok_or_else(|| "mediainfo sidecar array is empty".to_string())?;
+        if let Some(inner) = first.get("MediaSourceInfo") {
+            return parse_emby_media_source_sidecar(inner, resolved_target);
+        }
+        if first.get("MediaStreams").is_some() {
+            return parse_emby_media_source_sidecar(first, resolved_target);
+        }
+        return Err(
+            "unrecognized mediainfo array entry (expected MediaSourceInfo or MediaStreams)"
+                .to_string(),
+        );
+    }
+
     let object = value
         .as_object()
-        .ok_or_else(|| "mediainfo sidecar root must be a JSON object".to_string())?;
+        .ok_or_else(|| "mediainfo sidecar root must be a JSON object or array".to_string())?;
 
+    if let Some(inner) = object.get("MediaSourceInfo") {
+        return parse_emby_media_source_sidecar(inner, resolved_target);
+    }
     if let Some(sources) = object.get("MediaSources").and_then(Value::as_array) {
         let first = sources
             .first()
@@ -529,7 +1070,7 @@ pub fn parse_mediainfo_sidecar(raw: &[u8], resolved_target: &str) -> Result<Prob
         return parse_ffprobe_json_sidecar(&value, resolved_target);
     }
 
-    Err("unrecognized mediainfo sidecar schema (expected MediaSources, MediaStreams, or ffprobe streams)".to_string())
+    Err("unrecognized mediainfo sidecar schema (expected MediaSourceInfo, MediaSources, MediaStreams, or ffprobe streams)".to_string())
 }
 
 fn parse_emby_media_source_sidecar(
@@ -691,7 +1232,7 @@ fn parse_ffprobe_json_sidecar(value: &Value, resolved_target: &str) -> Result<Pr
                     .get("color_space")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                ms.video_range = obj
+                ms.color_range = obj
                     .get("color_range")
                     .and_then(Value::as_str)
                     .map(str::to_string);
@@ -703,6 +1244,7 @@ fn parse_ffprobe_json_sidecar(value: &Value, resolved_target: &str) -> Result<Pr
                     .get("r_frame_rate")
                     .and_then(Value::as_str)
                     .and_then(parse_ffprobe_rate);
+                let mut stream_dovi = None;
                 if let Some(side_data) = obj.get("side_data_list").and_then(Value::as_array) {
                     for entry in side_data {
                         if let Some(p) = entry
@@ -711,11 +1253,12 @@ fn parse_ffprobe_json_sidecar(value: &Value, resolved_target: &str) -> Result<Pr
                             .and_then(|v| u8::try_from(v).ok())
                         {
                             dovi_profile = Some(p);
-                            ms.video_range_type = Some(format!("DoviProfile{p}"));
+                            stream_dovi = Some(p);
                             break;
                         }
                     }
                 }
+                apply_video_range_classification(&mut ms, stream_dovi);
             }
             MediaStreamType::Audio => {
                 ms.channels = obj
@@ -966,7 +1509,7 @@ mod tests {
     #[tokio::test]
     async fn probe_strm_mediainfo_sidecar_reads_sibling_file_and_ignores_corrupt() {
         let dir = std::env::temp_dir().join(format!(
-            "linger-strm-sidecar-test-{}",
+            "linlang-strm-sidecar-test-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -994,5 +1537,173 @@ mod tests {
         assert_eq!(loaded.source_info.media_streams[0].width, Some(1920));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_strm_assistant_array_sidecar_format_and_sanitizes_central_path() {
+        let raw = br#"[{
+            "MediaSourceInfo": {
+                "Container": "mkv",
+                "Size": 987654321,
+                "Bitrate": 12000000,
+                "RunTimeTicks": 54000000000,
+                "MediaStreams": [
+                    { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160 }
+                ]
+            }
+        }]"#;
+        let parsed = parse_mediainfo_sidecar(raw, "https://cdn.example.invalid/movie.mkv").unwrap();
+        assert_eq!(parsed.run_time_ticks, Some(54_000_000_000));
+        assert_eq!(parsed.source_info.size, Some(987_654_321));
+        assert_eq!(parsed.source_info.media_streams[0].width, Some(3840));
+
+        let central = central_mediainfo_sidecar_path(
+            Path::new("/data"),
+            Path::new("/../../CloudNAS/Movies/Inception (2010)/Inception.strm"),
+        )
+        .unwrap();
+        assert_eq!(
+            central,
+            PathBuf::from(
+                "/data/mediainfo/CloudNAS/Movies/Inception (2010)/Inception-mediainfo.json"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_mediainfo_sidecar_roundtrips_central_and_alongside_and_invalidates_stale_local()
+     {
+        use emby_core::state::MediaInfoPersistMode;
+
+        let root = std::env::temp_dir().join(format!(
+            "linlang-mediainfo-persist-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = root.join("data");
+        let media_dir = root.join("media");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        let mkv_path = media_dir.join("Movie (2025).mkv");
+        std::fs::write(&mkv_path, vec![0u8; 4096]).unwrap();
+        let strm_path = media_dir.join("Remote (2025).strm");
+        std::fs::write(&strm_path, "https://cdn.example.invalid/remote.mkv").unwrap();
+
+        let sample = parse_mediainfo_sidecar(
+            br#"{"MediaSources":[{"Container":"mkv","Size":4096,"Bitrate":8000000,"RunTimeTicks":60000000000,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":1920,"Height":1080}]}]}"#,
+            mkv_path.to_str().unwrap(),
+        )
+        .unwrap();
+
+        // Off writes nothing
+        assert!(
+            persist_mediainfo_sidecar(MediaInfoPersistMode::Off, &data_dir, &mkv_path, &sample)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Central mirror persists & loads for local file
+        let central_written =
+            persist_mediainfo_sidecar(MediaInfoPersistMode::Central, &data_dir, &mkv_path, &sample)
+                .await
+                .unwrap()
+                .expect("central mode should write file");
+        assert!(central_written.starts_with(data_dir.join("mediainfo")));
+
+        let loaded_central =
+            probe_mediainfo_sidecar(&mkv_path, mkv_path.to_str().unwrap(), Some(&data_dir))
+                .await
+                .expect("should load central mirror");
+        assert_eq!(loaded_central.run_time_ticks, Some(60_000_000_000));
+
+        // Changing local video file size invalidates stale sidecar
+        std::fs::write(&mkv_path, vec![1u8; 8192]).unwrap();
+        assert!(
+            probe_mediainfo_sidecar(&mkv_path, mkv_path.to_str().unwrap(), Some(&data_dir))
+                .await
+                .is_none(),
+            "stale local mediainfo sidecar must be ignored when file size changes"
+        );
+
+        // Alongside mode writes sibling StrmAssistant JSON for .strm without invalidating on .strm file size
+        // AND must never leak tokenized/credentialed remote STRM URLs onto disk.
+        let remote_sample = parse_mediainfo_sidecar(
+            br#"{"MediaSources":[{"Container":"mkv","Size":5000000000,"Bitrate":20000000,"RunTimeTicks":72000000000,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc","Width":3840,"Height":2160}]}]}"#,
+            "https://user:supersecret@cdn.example.invalid/remote.mkv?token=signed-secret",
+        )
+        .unwrap();
+        let sibling_written = persist_mediainfo_sidecar(
+            MediaInfoPersistMode::Alongside,
+            &data_dir,
+            &strm_path,
+            &remote_sample,
+        )
+        .await
+        .unwrap()
+        .expect("alongside mode should write sibling file");
+        assert_eq!(
+            sibling_written,
+            media_dir.join("Remote (2025)-mediainfo.json")
+        );
+        let raw_on_disk = std::fs::read_to_string(&sibling_written).unwrap();
+        assert!(
+            !raw_on_disk.contains("supersecret") && !raw_on_disk.contains("signed-secret"),
+            "persisted mediainfo sidecar must never write remote STRM credentials or tokens to disk"
+        );
+
+        let loaded_strm = probe_mediainfo_sidecar(
+            &strm_path,
+            "https://cdn.example.invalid/remote.mkv?token=rotated",
+            Some(&data_dir),
+        )
+        .await
+        .expect("strm sibling sidecar should load even with rotated token");
+        assert_eq!(loaded_strm.source_info.size, Some(5_000_000_000));
+        assert_eq!(loaded_strm.source_info.media_streams[0].width, Some(3840));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ffprobe_sidecar_derives_hdr_sdr_video_range_and_remote_probe_without_size_is_complete() {
+        let hdr_json = br#"{
+            "format": { "format_name": "matroska,webm", "duration": "120.0" },
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 3840,
+                    "height": 2160,
+                    "color_range": "tv",
+                    "color_transfer": "smpte2084",
+                    "color_primaries": "bt2020",
+                    "color_space": "bt2020nc"
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "channels": 2
+                }
+            ]
+        }"#;
+        let parsed = parse_mediainfo_sidecar(hdr_json, "https://cdn.example.invalid/movie.mkv")
+            .expect("should parse HDR ffprobe JSON");
+        let video = &parsed.source_info.media_streams[0];
+        assert_eq!(
+            video.video_range.as_deref(),
+            Some("HDR"),
+            "smpte2084 must produce VideoRange = HDR, not color_range tv/pc"
+        );
+        assert_eq!(
+            video.extended_video_type,
+            Some(emby_dto::enums::ExtendedVideoTypes::Hdr10)
+        );
+        assert!(
+            parsed.is_complete_for_playback(),
+            "Remote probe result with valid AV streams must not be rejected just because HEAD/size/bitrate is absent"
+        );
     }
 }

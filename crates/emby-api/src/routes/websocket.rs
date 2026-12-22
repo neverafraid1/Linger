@@ -2,7 +2,7 @@
 //!
 //! Emby 客户端（Infuse、Emby Theater 等）通过 WebSocket 接收：
 //! - KeepAlive ping/pong
-//! - 播放状态推送（SessionsUpdated）
+//! - 管理员订阅的播放状态推送（Sessions）
 //! - 媒体库更新通知（LibraryChanged）
 //! - 计划任务进度（ScheduledTasksInfo）
 //!
@@ -19,13 +19,14 @@ use axum::{
     routing::get,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::state::ApiState;
-use crate::{middleware::auth::AuthenticatedUser, routes::sessions::can_access_session};
+use crate::{middleware::auth::AuthenticatedUser, routes::sessions::subscribe_sessions};
+use tokio::sync::broadcast;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -58,20 +59,19 @@ async fn ws_handler(
 }
 
 /// Atomically unregisters this WebSocket connection only if it is still the
-/// active channel for `session_id`, even when the connection task is aborted.
+/// active connection for `session_id`, even when the connection task is aborted.
+/// Deliberately does NOT hold a `broadcast::Sender` clone so external eviction
+/// from `state.ws_connections` immediately closes `session_rx`.
 struct WsConnectionGuard {
     state: ApiState,
     session_id: String,
-    tx: tokio::sync::broadcast::Sender<String>,
+    connection_id: u64,
 }
 
 impl Drop for WsConnectionGuard {
     fn drop(&mut self) {
         self.state
-            .ws_connections
-            .remove_if(&self.session_id, |_, connection| {
-                connection.same_channel(&self.tx)
-            });
+            .unregister_ws_connection(&self.session_id, self.connection_id);
     }
 }
 
@@ -86,21 +86,23 @@ async fn handle_socket(
 
     // 订阅全局广播
     let mut broadcast_rx = state.ws_broadcast_tx.subscribe();
-    // Session telemetry is only useful to server administrators. Keeping it
-    // off ordinary playback sockets prevents a progress update from fanning
-    // out to every concurrent viewer.
-    let mut admin_broadcast_rx = state.ws_admin_broadcast_tx.subscribe();
+    let mut admin_broadcast_rx = auth
+        .is_admin
+        .then(|| state.ws_admin_broadcast_tx.subscribe());
+    let mut sessions_rx = None;
     // Remote-control commands are addressed to one active session, never
     // broadcast to every connected client.
     let session_id = auth.session_id.clone();
-    let (session_tx, mut session_rx) = tokio::sync::broadcast::channel(64);
-    state
-        .ws_connections
-        .insert(session_id.clone(), session_tx.clone());
+    let (connection_id, mut session_rx) = state.register_ws_connection(
+        session_id.clone(),
+        auth.user_id,
+        auth.device_id.clone(),
+        &auth.token,
+    );
     let _connection_guard = WsConnectionGuard {
         state: state.clone(),
         session_id,
-        tx: session_tx,
+        connection_id,
     };
 
     let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
@@ -112,7 +114,7 @@ async fn handle_socket(
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        handle_client_message(&mut socket, &auth, &text).await;
+                        handle_client_message(&mut socket, &state, &auth, &mut sessions_rx, &text).await;
                     }
                     Some(Ok(Message::Ping(data))) => {
                         let _ = socket.send(Message::Pong(data)).await;
@@ -144,7 +146,7 @@ async fn handle_socket(
                 }
             }
 
-            message = admin_broadcast_rx.recv(), if auth.is_admin => {
+            message = recv_optional(&mut admin_broadcast_rx) => {
                 match message {
                     Ok(msg) => {
                         if socket.send(Message::Text(msg.into())).await.is_err() {
@@ -158,6 +160,19 @@ async fn handle_socket(
                 }
             }
 
+            message = recv_optional(&mut sessions_rx) => {
+                match message {
+                    Ok(msg) => {
+                        if socket.send(Message::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    // Each message replaces the entire list. Read the latest next.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => sessions_rx = None,
+                }
+            }
+
             message = session_rx.recv() => {
                 match message {
                     Ok(msg) => {
@@ -168,7 +183,10 @@ async fn handle_socket(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         debug!(skipped, "WebSocket session receiver lagged");
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
                 }
             }
 
@@ -183,21 +201,19 @@ async fn handle_socket(
                         break;
                     }
                 }
-                // Session telemetry is an administrator-only view. Ordinary
-                // playback clients already report their own state through the
-                // HTTP heartbeat, so scanning every active session for each
-                // socket adds O(connections × sessions) work with no client
-                // visible benefit.
-                if auth.is_admin {
-                    send_sessions_update(&mut socket, &state, &auth).await;
-                }
             }
         }
     }
 }
 
 /// 处理客户端发来的消息
-async fn handle_client_message(socket: &mut WebSocket, auth: &AuthenticatedUser, text: &str) {
+async fn handle_client_message(
+    socket: &mut WebSocket,
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    sessions_rx: &mut Option<broadcast::Receiver<String>>,
+    text: &str,
+) {
     #[derive(Deserialize)]
     struct ClientMsg {
         #[serde(rename = "MessageType")]
@@ -220,13 +236,10 @@ async fn handle_client_message(socket: &mut WebSocket, auth: &AuthenticatedUser,
                 let _ = socket.send(Message::Text(t.into())).await;
             }
         }
-        Some("SessionsStart") => {
-            // 客户端请求开始接收 sessions 更新
-            debug!("Client requested SessionsStart");
+        Some("SessionsStart") if auth.is_admin => {
+            sessions_rx.get_or_insert_with(|| subscribe_sessions(state));
         }
-        Some("SessionsStop") => {
-            debug!("Client requested SessionsStop");
-        }
+        Some("SessionsStop") => *sessions_rx = None,
         Some("ScheduledTasksInfoStart") if auth.is_admin => {
             debug!("Client requested ScheduledTasksInfoStart");
         }
@@ -238,40 +251,11 @@ async fn handle_client_message(socket: &mut WebSocket, auth: &AuthenticatedUser,
     }
 }
 
-/// 推送当前 sessions 列表
-async fn send_sessions_update(socket: &mut WebSocket, state: &ApiState, auth: &AuthenticatedUser) {
-    let sessions = match state.active_sessions_snapshot().await {
-        Ok(s) => s,
-        Err(error) => {
-            warn!("Failed to load sessions for WebSocket update: {error}");
-            return;
-        }
-    };
-
-    let sessions_json: Vec<Value> = sessions
-        .iter()
-        .filter(|session| can_access_session(auth, session))
-        .map(|s| {
-            json!({
-                "Id": s.id,
-                "UserId": s.user_id,
-                "DeviceId": s.device_id,
-                "DeviceName": s.device_name,
-                "Client": s.client_name,
-                "ApplicationVersion": s.app_version,
-                "LastActivityDate": s.last_activity_date,
-                "IsActive": s.is_active,
-            })
-        })
-        .collect();
-
-    let msg = json!({
-        "MessageType": "Sessions",
-        "Data": sessions_json,
-        "MessageId": Uuid::new_v4().simple().to_string(),
-    });
-
-    if let Ok(text) = serde_json::to_string(&msg) {
-        let _ = socket.send(Message::Text(text.into())).await;
+async fn recv_optional(
+    receiver: &mut Option<broadcast::Receiver<String>>,
+) -> Result<String, broadcast::error::RecvError> {
+    match receiver {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }

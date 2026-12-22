@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::{
     ENTITY_SEARCH_TEXT_SQL, MEDIA_ITEM_FROM, SELECT_COLS, inherited_official_rating_sql,
     inherited_parental_rating_value_sql,
-    sort::{SortSpec, SqlSortTerm},
+    sort::{SortDirection, SortSpec, SqlSortTerm},
 };
 use crate::models::MediaItemRow;
 
@@ -43,7 +43,7 @@ pub(super) fn effective_item_query_limit(query: &ItemQuery) -> Option<i64> {
 /// Query parameters for filtering and sorting media items.
 #[derive(Debug, Default, Clone)]
 pub struct ItemQuery {
-    /// A direct ItemsService state flag was supplied for a capability Linger
+    /// A direct ItemsService state flag was supplied for a capability Linlang
     /// does not persist.  Emby evaluates these nullable state fields rather
     /// than inferring them from an item's DTO type, so any comparison must
     /// return no rows instead of silently ignoring the query parameter.
@@ -57,6 +57,7 @@ pub struct ItemQuery {
     /// deliberately means no results rather than no restriction.
     pub library_ids: Option<Vec<Uuid>>,
     pub parent_id: Option<Uuid>,
+    pub collection_id: Option<Uuid>,
     pub series_id: Option<Uuid>,
     pub season_id: Option<Uuid>,
     pub parent_index_number: Option<i32>,
@@ -69,6 +70,10 @@ pub struct ItemQuery {
     pub name_starts_with: Option<String>,
     pub name_starts_with_or_greater: Option<String>,
     pub name_less_than: Option<String>,
+    /// 启用中文拼音全拼、首字母及简繁混搜（查询 `search_text` GIN 索引）
+    pub enable_chinese_search: bool,
+    /// 启用中文拼音排序及 A–Z 首字母前缀筛选（使用 `pinyin_sort_name`）
+    pub enable_pinyin_sort: bool,
     pub production_year: Option<i32>,
     /// Emby's `Years` query accepts a comma-separated OR list. Keep this
     /// distinct from the single-year internal queries used by recommendations.
@@ -188,28 +193,39 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     let sort_user_id = (sort_spec.needs_user_data() && !entity_fast_path)
         .then_some(q.user_id)
         .flatten();
-    let sql_terms = sort_spec.sql_terms(entity_fast_path, sort_user_id.is_some());
+    let collection_join = if q.collection_id.is_some() {
+        " JOIN collection_items member ON member.item_id = version.id"
+    } else {
+        ""
+    };
+    let sql_terms =
+        if q.collection_id.is_some() && q.sort_by.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            vec![
+                SqlSortTerm::column("member.sort_order", SortDirection::Ascending),
+                SqlSortTerm::column("member.added_at", SortDirection::Ascending),
+            ]
+        } else {
+            sort_spec.sql_terms(
+                entity_fast_path,
+                sort_user_id.is_some(),
+                q.enable_pinyin_sort,
+            )
+        };
     let projected_sort_cols = sql_terms
         .iter()
         .enumerate()
-        .filter(|(_, term)| !term.is_random)
-        .map(|(index, term)| format!(", {} AS {}", term.expr, SqlSortTerm::alias(index)))
+        .map(|(index, term)| {
+            if term.is_random {
+                format!(", RANDOM() AS {}", SqlSortTerm::alias(index))
+            } else {
+                format!(", {} AS {}", term.expr, SqlSortTerm::alias(index))
+            }
+        })
         .collect::<String>();
     let version_group = if collapse_media_versions {
         "CASE WHEN media_items.type IN ('Movie', 'Episode') THEN media_items.id WHEN media_items.type IN ('Series', 'Season') AND version.is_synthetic THEN media_items.id ELSE version.id END"
     } else {
         "CASE WHEN media_items.type IN ('Series', 'Season') AND version.is_synthetic THEN media_items.id ELSE version.id END"
-    };
-    let mut count_qb: QueryBuilder<sqlx::Postgres> = if entity_fast_path {
-        QueryBuilder::new(
-            "SELECT COUNT(*) FROM media_entities media_items WHERE media_items.primary_version_id IS NOT NULL",
-        )
-    } else if collapse_version_groups {
-        QueryBuilder::new(format!(
-            "SELECT COUNT(DISTINCT {version_group}) FROM {MEDIA_ITEM_FROM} WHERE 1=1"
-        ))
-    } else {
-        QueryBuilder::new(format!("SELECT COUNT(*) FROM {MEDIA_ITEM_FROM} WHERE 1=1"))
     };
     let mut select_qb: QueryBuilder<sqlx::Postgres> = if entity_fast_path {
         QueryBuilder::new(format!(
@@ -231,35 +247,38 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                                 version.run_time_ticks, \
                                 {version_group} AS _version_group\
                                 {projected_sort_cols} \
-                         FROM {MEDIA_ITEM_FROM}"
-        ))
-    } else if collapse_version_groups {
-        QueryBuilder::new(format!(
-            "SELECT * FROM (\
-                 SELECT DISTINCT ON (_version_group) * \
-                 FROM (\
-                     SELECT {SELECT_COLS}, \
-                            {version_group} AS _version_group\
-                            {projected_sort_cols} \
-                     FROM {MEDIA_ITEM_FROM}"
+                         FROM {MEDIA_ITEM_FROM}{collection_join}"
         ))
     } else {
-        QueryBuilder::new(format!("SELECT {SELECT_COLS} FROM {MEDIA_ITEM_FROM}"))
+        QueryBuilder::new(format!(
+            "SELECT {SELECT_COLS} FROM {MEDIA_ITEM_FROM}{collection_join}"
+        ))
     };
     if !entity_fast_path {
         if let Some(uid) = sort_user_id {
-            select_qb
-                .push(" LEFT JOIN user_item_data sort_user_data ON sort_user_data.user_id = ")
-                .push_bind(uid)
-                .push(" AND sort_user_data.item_id = version.id");
+            if collapse_media_versions {
+                select_qb
+                    .push(
+                        " LEFT JOIN LATERAL (SELECT BOOL_OR(u.is_favorite) AS is_favorite, \
+                     BOOL_OR(u.played) AS played, MAX(u.last_played_date) AS last_played_date, \
+                     MAX(u.play_count) AS play_count FROM media_versions sibling \
+                     JOIN user_item_data u ON u.item_id = sibling.id WHERE u.user_id = ",
+                    )
+                    .push_bind(uid)
+                    .push(
+                        " AND sibling.entity_id = version.entity_id \
+                     AND (media_items.type IN ('Movie', 'Episode') OR sibling.id = version.id) \
+                     ) sort_user_data ON TRUE",
+                    );
+            } else {
+                select_qb
+                    .push(" LEFT JOIN user_item_data sort_user_data ON sort_user_data.user_id = ")
+                    .push_bind(uid)
+                    .push(" AND sort_user_data.item_id = version.id");
+            }
         }
         select_qb.push(" WHERE 1=1");
     }
-    let series_version_id_expr = if entity_fast_path {
-        "media_items.primary_version_id"
-    } else {
-        "version.id"
-    };
 
     macro_rules! push_filter {
         ($qb:expr) => {
@@ -277,6 +296,9 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                         .push_bind(ids.clone())
                         .push(")");
                 }
+            }
+            if let Some(id) = q.collection_id {
+                $qb.push(" AND member.collection_id = ").push_bind(id);
             }
             if let Some(v) = q.parent_id {
                 $qb.push(" AND media_items.parent_id = ").push_bind(v);
@@ -363,6 +385,15 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
             }
             if let Some(ref v) = q.name_contains {
                 let pattern = escaped_substring_pattern(v);
+                let normalized_chinese = if q.enable_chinese_search {
+                    let norm = emby_core::chinese::normalize_search_query(v);
+                    (!norm.is_empty()).then_some(norm)
+                } else {
+                    None
+                };
+                let normalized_pattern = normalized_chinese
+                    .as_deref()
+                    .map(escaped_substring_pattern);
                 // Build a narrow candidate set from indexed expressions
                 // before joining the wide API projection. When searching top-level
                 // catalog items (Movie/Series), narrow both branches onto the
@@ -381,19 +412,30 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 if entity_fast_path {
                     $qb.push(" AND media_items.id IN (SELECT search_entity.id FROM media_entities search_entity WHERE ")
                         .push(entity_scope_clause)
-                        .push("linger_search_bigrams(")
+                        .push("linlang_search_bigrams(")
                         .push(ENTITY_SEARCH_TEXT_SQL)
-                        .push(") @> linger_search_bigrams(")
+                        .push(") @> linlang_search_bigrams(")
                         .push_bind(v.clone())
                         .push(") AND LOWER(")
                         .push(ENTITY_SEARCH_TEXT_SQL)
                         .push(") LIKE ")
                         .push_bind(pattern.clone())
                         .push(" ESCAPE '\\'");
+                    if let (Some(norm), Some(norm_pattern)) =
+                        (normalized_chinese.clone(), normalized_pattern.clone())
+                    {
+                        $qb.push(" UNION SELECT search_entity.id FROM media_entities search_entity WHERE ")
+                            .push(entity_scope_clause)
+                            .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
+                            .push_bind(norm)
+                            .push(") AND search_entity.search_text LIKE ")
+                            .push_bind(norm_pattern)
+                            .push(" ESCAPE '\\'");
+                    }
                     if !has_no_file_paths {
                         $qb.push(" UNION SELECT search_version.entity_id FROM media_versions search_version WHERE ")
                             .push(version_scope_clause)
-                            .push("linger_search_bigrams(search_version.path) @> linger_search_bigrams(")
+                            .push("linlang_search_bigrams(search_version.path) @> linlang_search_bigrams(")
                             .push_bind(v.clone())
                             .push(") AND LOWER(search_version.path) LIKE ")
                             .push_bind(pattern)
@@ -403,19 +445,30 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 } else {
                     $qb.push(" AND version.id IN (SELECT search_version.id FROM media_entities search_entity JOIN media_versions search_version ON search_version.entity_id = search_entity.id WHERE ")
                         .push(entity_scope_clause)
-                        .push("linger_search_bigrams(")
+                        .push("linlang_search_bigrams(")
                         .push(ENTITY_SEARCH_TEXT_SQL)
-                        .push(") @> linger_search_bigrams(")
+                        .push(") @> linlang_search_bigrams(")
                         .push_bind(v.clone())
                         .push(") AND LOWER(")
                         .push(ENTITY_SEARCH_TEXT_SQL)
                         .push(") LIKE ")
                         .push_bind(pattern.clone())
                         .push(" ESCAPE '\\'");
+                    if let (Some(norm), Some(norm_pattern)) =
+                        (normalized_chinese, normalized_pattern)
+                    {
+                        $qb.push(" UNION SELECT search_version.id FROM media_entities search_entity JOIN media_versions search_version ON search_version.entity_id = search_entity.id WHERE ")
+                            .push(entity_scope_clause)
+                            .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
+                            .push_bind(norm)
+                            .push(") AND search_entity.search_text LIKE ")
+                            .push_bind(norm_pattern)
+                            .push(" ESCAPE '\\'");
+                    }
                     if !has_no_file_paths {
                         $qb.push(" UNION SELECT search_version.id FROM media_versions search_version WHERE ")
                             .push(version_scope_clause)
-                            .push("linger_search_bigrams(search_version.path) @> linger_search_bigrams(")
+                            .push("linlang_search_bigrams(search_version.path) @> linlang_search_bigrams(")
                             .push_bind(v.clone())
                             .push(") AND LOWER(search_version.path) LIKE ")
                             .push_bind(pattern)
@@ -424,26 +477,76 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                     $qb.push(")");
                 }
             }
+            let effective_sort_key_sql = if q.enable_pinyin_sort {
+                "COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name)))"
+            } else {
+                "LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name))"
+            };
             if let Some(ref prefix) = q.name_starts_with {
-                let escaped = prefix
-                    .to_lowercase()
-                    .replace('\\', "\\\\")
-                    .replace('%', "\\%")
-                    .replace('_', "\\_");
-                let pattern = format!("{escaped}%");
-                $qb.push(" AND (LOWER(media_items.name) LIKE ")
-                    .push_bind(pattern.clone())
-                    .push(" ESCAPE '\\' OR LOWER(COALESCE(media_items.sort_name, '')) LIKE ")
-                    .push_bind(pattern)
-                    .push(" ESCAPE '\\')");
+                if q.enable_pinyin_sort && prefix.trim() == "#" {
+                    $qb.push(" AND LEFT(")
+                        .push(effective_sort_key_sql)
+                        .push(", 1) !~ '^[a-z]$'");
+                } else {
+                    let escaped = prefix
+                        .to_lowercase()
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_");
+                    let pattern = format!("{escaped}%");
+                    $qb.push(" AND (LOWER(media_items.name) LIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" ESCAPE '\\' OR LOWER(COALESCE(media_items.sort_name, '')) LIKE ")
+                        .push_bind(pattern)
+                        .push(" ESCAPE '\\'");
+                    if q.enable_pinyin_sort && !emby_core::chinese::contains_hanzi(prefix) {
+                        let norm_prefix = emby_core::chinese::pinyin_sort_key(prefix, None);
+                        if !norm_prefix.is_empty() {
+                            let escaped_norm = norm_prefix
+                                .replace('\\', "\\\\")
+                                .replace('%', "\\%")
+                                .replace('_', "\\_");
+                            $qb.push(" OR ")
+                                .push(effective_sort_key_sql)
+                                .push(" LIKE ")
+                                .push_bind(format!("{escaped_norm}%"))
+                                .push(" ESCAPE '\\'");
+                        }
+                    }
+                    $qb.push(")");
+                }
             }
             if let Some(ref prefix) = q.name_starts_with_or_greater {
-                $qb.push(" AND LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name)) >= ")
-                    .push_bind(prefix.to_lowercase());
+                let bound = if q.enable_pinyin_sort {
+                    let key = emby_core::chinese::pinyin_sort_key(prefix, None);
+                    if key.is_empty() {
+                        prefix.to_lowercase()
+                    } else {
+                        key
+                    }
+                } else {
+                    prefix.to_lowercase()
+                };
+                $qb.push(" AND ")
+                    .push(effective_sort_key_sql)
+                    .push(" >= ")
+                    .push_bind(bound);
             }
             if let Some(ref bound) = q.name_less_than {
-                $qb.push(" AND LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name)) < ")
-                    .push_bind(bound.to_lowercase());
+                let bound = if q.enable_pinyin_sort {
+                    let key = emby_core::chinese::pinyin_sort_key(bound, None);
+                    if key.is_empty() {
+                        bound.to_lowercase()
+                    } else {
+                        key
+                    }
+                } else {
+                    bound.to_lowercase()
+                };
+                $qb.push(" AND ")
+                    .push(effective_sort_key_sql)
+                    .push(" < ")
+                    .push_bind(bound);
             }
             if let Some(min_rating) = q.min_community_rating {
                 $qb.push(" AND media_items.community_rating >= ")
@@ -616,10 +719,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 }
             }
             if let Some(v) = q.is_locked {
-                $qb.push(
-                    " AND (COALESCE(LOWER(media_items.extra_data->>'LockData'), 'false') = 'true') = ",
-                )
-                .push_bind(v);
+                $qb.push(" AND media_items.is_locked = ").push_bind(v);
             }
             if let Some(v) = q.has_subtitles {
                 $qb.push(
@@ -644,7 +744,16 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 .unwrap_or(false);
             if has_person_ids || has_person_names {
                 let can_include_series = item_query_can_include_series(q);
-                $qb.push(" AND (EXISTS (SELECT 1 FROM person_credits AS person WHERE person.entity_id = media_items.id AND (");
+                let lowered_names = q.person_names.as_ref().map(|names| {
+                    names
+                        .iter()
+                        .map(|n| n.to_lowercase())
+                        .collect::<Vec<String>>()
+                });
+                // Use an uncorrelated top-level IN (SELECT ... [UNION SELECT ...])
+                // semi-join so PostgreSQL starts from the actor's few credits in
+                // `person_credits` rather than scanning every row in `media_entities`.
+                $qb.push(" AND media_items.id IN (SELECT person.entity_id FROM person_credits AS person WHERE (");
                 let mut needs_or = false;
                 if let Some(ref ids) = q.person_ids {
                     if !ids.is_empty() {
@@ -654,17 +763,27 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                         needs_or = true;
                     }
                 }
-                if let Some(ref names) = q.person_names {
+                if let Some(ref names) = lowered_names {
                     if !names.is_empty() {
                         if needs_or {
                             $qb.push(" OR ");
                         }
-                        $qb.push("person.name = ANY(")
+                        $qb.push("LOWER(person.name) = ANY(")
                             .push_bind(names.clone())
                             .push(")");
                     }
                 }
                 $qb.push(")");
+                if let Some(v) = q.library_id {
+                    $qb.push(" AND person.library_id = ").push_bind(v);
+                }
+                if let Some(ref lib_ids) = q.library_ids {
+                    if !lib_ids.is_empty() {
+                        $qb.push(" AND person.library_id = ANY(")
+                            .push_bind(lib_ids.clone())
+                            .push(")");
+                    }
+                }
                 if has_person_types {
                     if let Some(ref types) = q.person_types {
                         $qb.push(" AND person.person_type = ANY(")
@@ -672,11 +791,8 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                             .push(")");
                     }
                 }
-                $qb.push(")");
                 if can_include_series {
-                    $qb.push(" OR (media_items.type = 'Series' AND EXISTS (SELECT 1 FROM media_entities AS child JOIN person_credits AS child_person ON child_person.entity_id = child.id WHERE child.series_id = ")
-                        .push(series_version_id_expr)
-                        .push(" AND (");
+                    $qb.push(" UNION SELECT series_version.entity_id FROM person_credits AS child_person JOIN media_entities AS child ON child.id = child_person.entity_id JOIN media_versions AS series_version ON series_version.id = child.series_id WHERE child.series_id IS NOT NULL AND (");
                     let mut needs_or = false;
                     if let Some(ref ids) = q.person_ids {
                         if !ids.is_empty() {
@@ -686,17 +802,27 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                             needs_or = true;
                         }
                     }
-                    if let Some(ref names) = q.person_names {
+                    if let Some(ref names) = lowered_names {
                         if !names.is_empty() {
                             if needs_or {
                                 $qb.push(" OR ");
                             }
-                            $qb.push("child_person.name = ANY(")
+                            $qb.push("LOWER(child_person.name) = ANY(")
                                 .push_bind(names.clone())
                                 .push(")");
                         }
                     }
                     $qb.push(")");
+                    if let Some(v) = q.library_id {
+                        $qb.push(" AND child_person.library_id = ").push_bind(v);
+                    }
+                    if let Some(ref lib_ids) = q.library_ids {
+                        if !lib_ids.is_empty() {
+                            $qb.push(" AND child_person.library_id = ANY(")
+                                .push_bind(lib_ids.clone())
+                                .push(")");
+                        }
+                    }
                     if has_person_types {
                         if let Some(ref types) = q.person_types {
                             $qb.push(" AND child_person.person_type = ANY(")
@@ -704,7 +830,6 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                                 .push(")");
                         }
                     }
-                    $qb.push("))");
                 }
                 $qb.push(")");
             }
@@ -732,95 +857,159 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
             }
             if let Some(ref tags) = q.tags {
                 for tag in tags {
-                    $qb.push(" AND linger_normalized_text_array(media_items.tags) ? ")
+                    $qb.push(" AND linlang_normalized_text_array(media_items.tags) ? ")
                         .push_bind(tag.to_lowercase());
                 }
             }
             if let Some(ref tags) = q.exclude_tags {
                 if !tags.is_empty() {
-                    $qb.push(" AND NOT (linger_normalized_text_array(media_items.tags) ?| ")
+                    $qb.push(" AND NOT (linlang_normalized_text_array(media_items.tags) ?| ")
                         .push_bind(tags.iter().map(|tag| tag.to_lowercase()).collect::<Vec<_>>())
                         .push(")");
                 }
             }
-            if let Some(ref blocked_tags) = q.policy_blocked_tags {
-                if !blocked_tags.is_empty() {
-                    let tags = blocked_tags
-                        .iter()
-                        .map(|tag| tag.to_lowercase())
-                        .collect::<Vec<_>>();
-                    if q.policy_tag_blocking_mode_inclusive {
-                        $qb.push(" AND linger_normalized_text_array(media_items.tags) ?| ")
-                            .push_bind(tags);
-                    } else {
-                        $qb.push(" AND NOT (linger_normalized_text_array(media_items.tags) ?| ")
-                            .push_bind(tags)
-                            .push(")");
-                    }
+            if let Some(tags) = crate::repo::normalize_policy_tags(q.policy_blocked_tags.as_deref())
+            {
+                if q.policy_tag_blocking_mode_inclusive {
+                    $qb.push(" AND linlang_normalized_text_array(media_items.tags) ?| ")
+                        .push_bind(tags);
+                } else {
+                    $qb.push(" AND NOT (linlang_normalized_text_array(media_items.tags) ?| ")
+                        .push_bind(tags)
+                        .push(")");
                 }
             }
         };
     }
 
-    push_filter!(count_qb);
-    push_filter!(select_qb);
-
     // User-specific filters. Items without a user_item_data row are in their
     // default state (not played, not favorite), not absent from false filters.
-    if let Some(uid) = q.user_id
-        && (q.is_played.is_some() || q.is_favorite.is_some() || q.is_resumable.is_some())
-    {
-        macro_rules! push_user_filters {
-            ($qb:expr) => {
-                if let Some(value) = q.is_played {
-                    // Express the default-false state as an anti join.
-                    // A scalar lookup per media row is particularly
-                    // costly for `IsPlayed=false` on a large library;
-                    // PostgreSQL can instead use the user/play-state
-                    // index to build one small semi/anti-join input.
+    // For collapsed multi-version Movie/Episode entities, evaluate user state
+    // across all sibling versions of the entity so a watched/favorited/resumable
+    // primary version never leaks its unplayed secondary version into `=false`
+    // queries.
+    let has_user_filters = q.user_id.is_some()
+        && (q.is_played.is_some() || q.is_favorite.is_some() || q.is_resumable.is_some());
+    let can_include_tv_folder = item_query_can_include_tv_folder(q);
+    let hierarchy_id_col = if entity_fast_path {
+        "media_items.primary_version_id"
+    } else {
+        "version.id"
+    };
+    macro_rules! push_entity_or_version_user_exists {
+        ($qb:expr, $uid:expr, $cond:expr) => {
+            if entity_fast_path {
+                $qb.push(
+                    "EXISTS (SELECT 1 FROM media_versions mv \
+                     JOIN user_item_data user_data ON user_data.item_id = mv.id \
+                     WHERE mv.entity_id = media_items.id AND user_data.user_id = ",
+                )
+                .push_bind($uid)
+                .push(" AND ")
+                .push($cond)
+                .push(")");
+            } else if collapse_media_versions {
+                $qb.push(
+                    "(CASE WHEN media_items.type IN ('Movie', 'Episode') THEN \
+                         EXISTS (SELECT 1 FROM media_versions mv \
+                                 JOIN user_item_data user_data ON user_data.item_id = mv.id \
+                                 WHERE mv.entity_id = media_items.id AND user_data.user_id = ",
+                )
+                .push_bind($uid)
+                .push(" AND ")
+                .push($cond)
+                .push(
+                    ") ELSE EXISTS (SELECT 1 FROM user_item_data user_data \
+                                    WHERE user_data.user_id = ",
+                )
+                .push_bind($uid)
+                .push(" AND user_data.item_id = version.id AND ")
+                .push($cond)
+                .push(") END)");
+            } else {
+                $qb.push("EXISTS (SELECT 1 FROM user_item_data user_data WHERE user_data.user_id = ")
+                    .push_bind($uid)
+                    .push(" AND user_data.item_id = version.id AND ")
+                    .push($cond)
+                    .push(")");
+            }
+        };
+    }
+    macro_rules! push_user_filters {
+        ($qb:expr, $uid:expr) => {
+            if let Some(value) = q.is_played {
+                if can_include_tv_folder {
+                    // For Series and Season folders, played status derives from
+                    // child episodes (all episodes watched and at least one
+                    // episode present), matching `get_tv_folder_counts` and
+                    // Emby's UI badge. Non-folder items use `user_item_data`.
                     $qb.push(" AND ");
-                    if value {
-                        $qb.push("EXISTS (");
-                    } else {
-                        $qb.push("NOT EXISTS (");
+                    if !value {
+                        $qb.push("NOT ");
                     }
-                    $qb.push("SELECT 1 FROM user_item_data user_data WHERE user_data.user_id = ")
-                        .push_bind(uid)
-                        .push(" AND user_data.item_id = version.id AND user_data.played = TRUE)");
-                }
-                if let Some(value) = q.is_favorite {
-                    // `is_favorite` is also non-null with a false
-                    // default, so the same semi/anti-join form preserves
-                    // the wire-visible result while avoiding one scalar
-                    // probe per candidate row.
+                    $qb.push(format!(
+                        "(CASE \
+                             WHEN media_items.type = 'Series' THEN \
+                                 EXISTS (SELECT 1 FROM media_entities ep WHERE ep.type = 'Episode' AND ep.series_id = {hierarchy_id_col}) \
+                                 AND NOT EXISTS ( \
+                                     SELECT 1 FROM media_entities ep \
+                                     WHERE ep.type = 'Episode' AND ep.series_id = {hierarchy_id_col} \
+                                       AND NOT EXISTS ( \
+                                           SELECT 1 FROM media_versions epv \
+                                           JOIN user_item_data epu ON epu.item_id = epv.id \
+                                           WHERE epv.entity_id = ep.id AND epu.user_id = "
+                    ))
+                    .push_bind($uid)
+                    .push(format!(
+                        " AND epu.played = TRUE \
+                                       ) \
+                                 ) \
+                             WHEN media_items.type = 'Season' THEN \
+                                 EXISTS (SELECT 1 FROM media_entities ep WHERE ep.type = 'Episode' AND (ep.parent_id = {hierarchy_id_col} OR ep.season_id = {hierarchy_id_col})) \
+                                 AND NOT EXISTS ( \
+                                     SELECT 1 FROM media_entities ep \
+                                     WHERE ep.type = 'Episode' AND (ep.parent_id = {hierarchy_id_col} OR ep.season_id = {hierarchy_id_col}) \
+                                       AND NOT EXISTS ( \
+                                           SELECT 1 FROM media_versions epv \
+                                           JOIN user_item_data epu ON epu.item_id = epv.id \
+                                           WHERE epv.entity_id = ep.id AND epu.user_id = "
+                    ))
+                    .push_bind($uid)
+                    .push(" AND epu.played = TRUE)) ELSE ");
+                    push_entity_or_version_user_exists!($qb, $uid, "user_data.played = TRUE");
+                    $qb.push(" END)");
+                } else {
                     $qb.push(" AND ");
-                    if value {
-                        $qb.push("EXISTS (");
-                    } else {
-                        $qb.push("NOT EXISTS (");
+                    if !value {
+                        $qb.push("NOT ");
                     }
-                    $qb.push("SELECT 1 FROM user_item_data user_data WHERE user_data.user_id = ")
-                        .push_bind(uid)
-                        .push(
-                            " AND user_data.item_id = version.id AND user_data.is_favorite = TRUE)",
-                        );
+                    push_entity_or_version_user_exists!($qb, $uid, "user_data.played = TRUE");
                 }
-                if let Some(value) = q.is_resumable {
-                    $qb.push(" AND ");
-                    if value {
-                        $qb.push("EXISTS (");
-                    } else {
-                        $qb.push("NOT EXISTS (");
-                    }
-                    $qb.push("SELECT 1 FROM user_item_data user_data WHERE user_data.user_id = ")
-                        .push_bind(uid)
-                        .push(" AND user_data.item_id = version.id AND user_data.playback_position_ticks > 0 AND user_data.played = FALSE AND user_data.hide_from_resume = FALSE)");
+            }
+            if let Some(value) = q.is_favorite {
+                $qb.push(" AND ");
+                if !value {
+                    $qb.push("NOT ");
                 }
-            };
-        }
+                push_entity_or_version_user_exists!($qb, $uid, "user_data.is_favorite = TRUE");
+            }
+            if let Some(value) = q.is_resumable {
+                $qb.push(" AND ");
+                if !value {
+                    $qb.push("NOT ");
+                }
+                push_entity_or_version_user_exists!(
+                    $qb,
+                    $uid,
+                    "user_data.playback_position_ticks > 0 AND user_data.played = FALSE AND user_data.hide_from_resume = FALSE"
+                );
+            }
+        };
+    }
 
-        push_user_filters!(count_qb);
-        push_user_filters!(select_qb);
+    push_filter!(select_qb);
+    if has_user_filters && let Some(uid) = q.user_id {
+        push_user_filters!(select_qb, uid);
     }
 
     if collapse_version_groups && !entity_fast_path {
@@ -843,8 +1032,6 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
         "media_items.id"
     } else if page_before_projection {
         "_selected_version_id"
-    } else if collapse_version_groups {
-        "id"
     } else {
         "version.id"
     };
@@ -857,7 +1044,11 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     let mut inner_order_parts = Vec::with_capacity(sql_terms.len() + 1);
     for (index, term) in sql_terms.iter().enumerate() {
         if term.is_random {
-            inner_order_parts.push("RANDOM()".to_string());
+            if entity_fast_path || page_before_projection || collapse_version_groups {
+                inner_order_parts.push(format!("{} ASC", SqlSortTerm::alias(index)));
+            } else {
+                inner_order_parts.push("RANDOM()".to_string());
+            }
         } else {
             let expr = if use_projected_sort_aliases || (entity_fast_path && !term.is_plain_column)
             {
@@ -901,6 +1092,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
         let mut outer_order_parts = Vec::with_capacity(sql_terms.len() + 1);
         for (index, term) in sql_terms.iter().enumerate() {
             if term.is_random {
+                outer_order_parts.push(format!("page.{} ASC", SqlSortTerm::alias(index)));
                 continue;
             }
             outer_order_parts.push(format!(
@@ -925,17 +1117,49 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     } else if let Some(derived) = derived_total_from_page(start_index, effective_limit, rows.len())
     {
         derived
-    } else if let Some(item_type) = compact_library_total_type(q) {
-        // A full-library movie/episode browse is the high-volume client
-        // path. The scanner maintains this exact grouped total, avoiding a
-        // second COUNT(DISTINCT ...) scan for every paginated request.
-        count_compact_library_items(pool, q.library_id, q.library_ids.as_deref(), item_type).await?
     } else {
-        count_qb
-            .build_query_scalar()
-            .fetch_one(pool)
-            .await
-            .map_err(AppError::DatabaseError)?
+        let min_expected = start_index.saturating_add(i64::try_from(rows.len()).unwrap_or(0));
+        let compact = if let Some(item_type) = compact_library_total_type(q) {
+            // A full-library movie/episode browse is the high-volume client
+            // path. The scanner and API mutations maintain this grouped total;
+            // fall back to a live count if counts have not been populated yet.
+            count_compact_library_items(
+                pool,
+                q.library_id,
+                q.library_ids.as_deref(),
+                item_type,
+                min_expected,
+            )
+            .await?
+        } else {
+            None
+        };
+        if let Some(total) = compact {
+            total
+        } else {
+            let mut count_qb: QueryBuilder<sqlx::Postgres> = if entity_fast_path {
+                QueryBuilder::new(
+                    "SELECT COUNT(*) FROM media_entities media_items WHERE media_items.primary_version_id IS NOT NULL",
+                )
+            } else if collapse_version_groups {
+                QueryBuilder::new(format!(
+                    "SELECT COUNT(DISTINCT {version_group}) FROM {MEDIA_ITEM_FROM}{collection_join} WHERE 1=1"
+                ))
+            } else {
+                QueryBuilder::new(format!(
+                    "SELECT COUNT(*) FROM {MEDIA_ITEM_FROM}{collection_join} WHERE 1=1"
+                ))
+            };
+            push_filter!(count_qb);
+            if has_user_filters && let Some(uid) = q.user_id {
+                push_user_filters!(count_qb, uid);
+            }
+            count_qb
+                .build_query_scalar()
+                .fetch_one(pool)
+                .await
+                .map_err(AppError::DatabaseError)?
+        }
     };
 
     Ok(PagedResult {
@@ -979,6 +1203,24 @@ pub(super) fn item_query_can_include_series(query: &ItemQuery) -> bool {
         .is_none_or(|item_type| item_type == "Series")
 }
 
+pub(super) fn item_query_can_include_tv_folder(query: &ItemQuery) -> bool {
+    if let Some(item_types) = query.item_types.as_deref() {
+        return item_types
+            .iter()
+            .any(|item_type| matches!(item_type.as_str(), "Series" | "Season"));
+    }
+    if let Some(item_type) = query.item_type.as_deref() {
+        return matches!(item_type, "Series" | "Season");
+    }
+    if let Some(excluded) = query.exclude_item_types.as_deref()
+        && excluded.iter().any(|item_type| item_type == "Series")
+        && excluded.iter().any(|item_type| item_type == "Season")
+    {
+        return false;
+    }
+    true
+}
+
 /// Returns true when the query explicitly restricts results to a non-empty
 /// subset of entity-grouped types (Movie/Series/Season/Episode), has no
 /// version-level filters, and orders purely by `media_entities` columns.
@@ -997,7 +1239,8 @@ pub(super) fn can_use_entity_primary_version_fast_path(
     if !sort_spec.is_entity_only() {
         return false;
     }
-    if q.ids.is_some()
+    if q.collection_id.is_some()
+        || q.ids.is_some()
         || q.exclude_ids.is_some()
         || q.is_hd.is_some()
         || q.is_4k.is_some()
@@ -1006,8 +1249,6 @@ pub(super) fn can_use_entity_primary_version_fast_path(
         || q.subtitle_codecs.is_some()
         || q.containers.is_some()
         || q.has_subtitles.is_some()
-        || (q.user_id.is_some()
-            && (q.is_played.is_some() || q.is_favorite.is_some() || q.is_resumable.is_some()))
     {
         return false;
     }
@@ -1075,6 +1316,7 @@ pub(super) fn compact_library_total_type(q: &ItemQuery) -> Option<&str> {
     if !has_library_scope
         || !q.collapse_media_versions
         || q.force_empty
+        || q.collection_id.is_some()
         || q.parent_id.is_some()
         || q.series_id.is_some()
         || q.season_id.is_some()
@@ -1128,9 +1370,8 @@ pub(super) fn compact_library_total_type(q: &ItemQuery) -> Option<&str> {
     matches!(item_type, "Movie" | "Episode").then_some(item_type)
 }
 
-pub(super) fn should_page_before_projection(q: &ItemQuery, collapse_version_groups: bool) -> bool {
+pub(super) fn should_page_before_projection(_q: &ItemQuery, collapse_version_groups: bool) -> bool {
     collapse_version_groups
-        && !SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref()).has_random()
 }
 
 async fn count_compact_library_items(
@@ -1138,9 +1379,10 @@ async fn count_compact_library_items(
     library_id: Option<Uuid>,
     library_ids: Option<&[Uuid]>,
     item_type: &str,
-) -> AppResult<i64> {
-    let count = sqlx::query_scalar(
-        r#"SELECT COALESCE(SUM(item_count), 0)::BIGINT
+    min_expected: i64,
+) -> AppResult<Option<i64>> {
+    let count: Option<i64> = sqlx::query_scalar(
+        r#"SELECT SUM(item_count)::BIGINT
              FROM library_item_counts
             WHERE ($1::uuid IS NULL OR library_id = $1)
               AND ($2::uuid[] IS NULL OR library_id = ANY($2))
@@ -1151,5 +1393,5 @@ async fn count_compact_library_items(
     .bind(item_type)
     .fetch_one(pool)
     .await?;
-    Ok(count)
+    Ok(count.filter(|total| *total >= min_expected))
 }

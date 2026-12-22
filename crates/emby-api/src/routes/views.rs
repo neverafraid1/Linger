@@ -74,7 +74,7 @@ async fn get_user_views(
     }
     // A client often asks for views from several startup components.  Keep a
     // cache miss to one libraries/images query per visible-library set.
-    let cache_lock = state.media_read_cache_lock(cache_key.clone()).await;
+    let cache_lock = state.media_read_cache_lock(cache_key.clone());
     let _cache_lock_guard = cache_lock.lock().await;
     if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
         return Ok(Json(value));
@@ -112,7 +112,7 @@ async fn get_user_views(
 /// A user's displayed libraries are an ordered subset of the libraries their
 /// policy grants. This is deliberately a view preference, not an access
 /// policy: `EnabledFolders` remains the server-side authorization boundary.
-const LIBRARY_DISPLAY_ORDER_KEY: &str = "LingerLibraryDisplayOrder";
+const LIBRARY_DISPLAY_ORDER_KEY: &str = "LinlangLibraryDisplayOrder";
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -144,7 +144,7 @@ fn compact_library_id(id: Uuid) -> String {
 
 fn configured_view_order(configuration: &Value) -> (bool, Vec<Uuid>) {
     let configured = configuration
-        .get("LingerLibraryDisplayConfigured")
+        .get("LinlangLibraryDisplayConfigured")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let Some(values) = configuration.get("OrderedViews").and_then(Value::as_array) else {
@@ -158,7 +158,7 @@ fn configured_view_order(configuration: &Value) -> (bool, Vec<Uuid>) {
         .filter(|id| seen.insert(*id))
         .collect::<Vec<_>>();
     // Existing Emby configurations use a nonempty OrderedViews field without
-    // Linger's marker. Treat it as an intentional display configuration.
+    // Linlang's marker. Treat it as an intentional display configuration.
     (configured || !values.is_empty(), ordered)
 }
 
@@ -361,7 +361,7 @@ async fn update_library_display_preferences(
                         .collect::<Vec<_>>()
                 ),
             );
-            configuration.insert("LingerLibraryDisplayConfigured".into(), Value::Bool(true));
+            configuration.insert("LinlangLibraryDisplayConfigured".into(), Value::Bool(true));
         })
         .await?;
     if !updated {
@@ -387,7 +387,7 @@ async fn ordered_visible_libraries(
 }
 
 fn home_section_id(key: &str) -> String {
-    let digest = sha2::Sha256::digest(format!("linger-home-section:{key}").as_bytes());
+    let digest = sha2::Sha256::digest(format!("linlang-home-section:{key}").as_bytes());
     hex::encode(&digest[..16])
 }
 
@@ -406,7 +406,7 @@ fn home_section_base(
         "ItemTypes": [],
         "ExcludedFolders": [],
         "CardSizeOffset": card_size_offset,
-        "IncludeNextUpInResume": true,
+        "IncludeNextUpInResume": false,
         "Query": {
             "StudioIds": [],
             "TagIds": [],
@@ -561,7 +561,16 @@ async fn get_section_items(
         })));
     }
 
-    let rating_limit = parental_rating_limit(&state, user_id).await?;
+    let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
+    let rating_limit = access.parental_rating_limit;
+    let policy_tags = access
+        .tag_visibility_policy
+        .as_ref()
+        .map(|p| p.tags.as_slice());
+    let policy_inclusive = access
+        .tag_visibility_policy
+        .as_ref()
+        .is_some_and(|p| p.inclusive);
 
     if section_id.eq_ignore_ascii_case(&home_section_id("resume")) {
         let total = if q.enable_total_record_count == Some(false) {
@@ -574,6 +583,8 @@ async fn get_section_items(
                 None,
                 None,
                 rating_limit,
+                policy_tags,
+                policy_inclusive,
             )
             .await? as i32
         };
@@ -584,6 +595,8 @@ async fn get_section_items(
             None,
             None,
             rating_limit,
+            policy_tags,
+            policy_inclusive,
             start,
             limit,
         )
@@ -605,6 +618,7 @@ async fn get_section_items(
                 enable_image_types: q.enable_image_types.as_deref(),
                 image_type_limit: q.image_type_limit,
                 enable_user_data: q.enable_user_data,
+                collapse_media_versions: false,
                 include_tv_counts: false,
             },
         )
@@ -661,6 +675,7 @@ async fn get_section_items(
                 enable_image_types: q.enable_image_types.as_deref(),
                 image_type_limit: q.image_type_limit,
                 enable_user_data: q.enable_user_data,
+                collapse_media_versions: true,
                 include_tv_counts: true,
             },
         )
@@ -824,6 +839,7 @@ async fn get_user_suggestions(
             enable_image_types: q.enable_image_types.as_deref(),
             image_type_limit: q.image_type_limit,
             enable_user_data: q.enable_user_data,
+            collapse_media_versions: true,
             include_tv_counts: false,
         },
     )
@@ -864,7 +880,7 @@ mod tests {
     fn explicit_empty_order_hides_all_libraries() {
         assert_eq!(
             configured_view_order(&json!({
-                "LingerLibraryDisplayConfigured": true,
+                "LinlangLibraryDisplayConfigured": true,
                 "OrderedViews": [],
             })),
             (true, vec![]),
@@ -889,7 +905,7 @@ mod tests {
         let last = Uuid::new_v4();
         let available = vec![first, hidden, last];
         let configuration = json!({
-            "LingerLibraryDisplayOrder": [first.to_string(), hidden.to_string(), last.to_string()],
+            "LinlangLibraryDisplayOrder": [first.to_string(), hidden.to_string(), last.to_string()],
             "OrderedViews": [first.to_string(), last.to_string()],
         });
 

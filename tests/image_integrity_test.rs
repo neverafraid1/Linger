@@ -6,7 +6,7 @@ use uuid::Uuid;
 async fn missing_image_files_are_pruned_and_item_tags_are_repaired() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = create_pool(&database_url, 2)
         .await
         .expect("Cannot connect to test database");
@@ -20,8 +20,8 @@ async fn missing_image_files_are_pruned_and_item_tags_are_repaired() {
     let presentation_id = Uuid::new_v4();
     let existing_image_id = Uuid::new_v4();
     let missing_image_id = Uuid::new_v4();
-    let existing_path = std::env::temp_dir().join(format!("linger-image-{existing_image_id}.jpg"));
-    let missing_path = std::env::temp_dir().join(format!("linger-image-{missing_image_id}.jpg"));
+    let existing_path = std::env::temp_dir().join(format!("linlang-image-{existing_image_id}.jpg"));
+    let missing_path = std::env::temp_dir().join(format!("linlang-image-{missing_image_id}.jpg"));
     tokio::fs::write(&existing_path, b"image")
         .await
         .expect("Cannot create test image");
@@ -120,7 +120,7 @@ async fn missing_image_files_are_pruned_and_item_tags_are_repaired() {
 async fn batch_media_deletion_reclaims_artwork_only_after_the_last_owner() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = create_pool(&database_url, 2)
         .await
         .expect("Cannot connect to test database");
@@ -129,7 +129,7 @@ async fn batch_media_deletion_reclaims_artwork_only_after_the_last_owner() {
         .expect("Test database migration failed");
 
     let library_id = Uuid::new_v4();
-    let shared_path = format!("/tmp/linger-shared-artwork-{}.jpg", Uuid::new_v4());
+    let shared_path = format!("/tmp/linlang-shared-artwork-{}.jpg", Uuid::new_v4());
     sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
         .bind(library_id)
         .bind(format!("Shared artwork {library_id}"))
@@ -208,7 +208,7 @@ async fn batch_media_deletion_reclaims_artwork_only_after_the_last_owner() {
 async fn concurrent_version_deletions_do_not_leave_a_canonical_entity_orphan() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");
@@ -290,7 +290,7 @@ async fn concurrent_version_deletions_do_not_leave_a_canonical_entity_orphan() {
 async fn parent_deletions_clean_polymorphic_images_and_concurrent_image_swaps_do_not_collide() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 8)
         .await
         .expect("Cannot connect to test database");

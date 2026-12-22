@@ -115,35 +115,47 @@ pub async fn get_items(pool: &PgPool, playlist_id: Uuid) -> AppResult<Vec<Playli
     Ok(rows)
 }
 
-/// Return one visible playlist page with the total after library access has
-/// been applied.  Building DTOs for every playlist entry before pagination is
-/// prohibitively expensive for large user playlists.
+/// Return one visible playlist page with the total after library, parental-rating,
+/// and tag visibility policies have been applied. Building DTOs for every
+/// playlist entry before pagination is prohibitively expensive for large user
+/// playlists.
+#[allow(clippy::too_many_arguments)]
 pub async fn get_visible_items_page(
     pool: &PgPool,
     playlist_id: Uuid,
     visible_library_ids: &[Uuid],
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
     start_index: i64,
     limit: i64,
 ) -> AppResult<Vec<VisiblePlaylistItemPageRow>> {
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, VisiblePlaylistItemPageRow>(
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let policy_filter = crate::repo::policy_filter_sql("entity", "$5", "$6", "$7");
+    let rows = sqlx::query_as::<_, VisiblePlaylistItemPageRow>(trusted_sql!(
         r#"SELECT entry.entry_id,
                   entry.item_id,
                   COUNT(*) OVER () AS total_record_count
            FROM playlist_items entry
            JOIN media_versions version ON version.id = entry.item_id
+           JOIN media_entities entity ON entity.id = version.entity_id
            WHERE entry.playlist_id = $1
              AND version.library_id = ANY($2)
+             AND {policy_filter}
            ORDER BY entry.sort_order, entry.entry_id
            OFFSET $3
            LIMIT $4"#,
-    )
+    ))
     .bind(playlist_id)
     .bind(visible_library_ids)
     .bind(start_index.max(0))
     .bind(limit)
+    .bind(parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy_inclusive)
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -153,19 +165,29 @@ pub async fn get_visible_item_count(
     pool: &PgPool,
     playlist_id: Uuid,
     visible_library_ids: &[Uuid],
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
 ) -> AppResult<i64> {
     if visible_library_ids.is_empty() {
         return Ok(0);
     }
-    let count = sqlx::query_scalar(
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let policy_filter = crate::repo::policy_filter_sql("entity", "$3", "$4", "$5");
+    let count = sqlx::query_scalar(trusted_sql!(
         r#"SELECT COUNT(*)
            FROM playlist_items entry
            JOIN media_versions version ON version.id = entry.item_id
+           JOIN media_entities entity ON entity.id = version.entity_id
            WHERE entry.playlist_id = $1
-             AND version.library_id = ANY($2)"#,
-    )
+             AND version.library_id = ANY($2)
+             AND {policy_filter}"#,
+    ))
     .bind(playlist_id)
     .bind(visible_library_ids)
+    .bind(parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy_inclusive)
     .fetch_one(pool)
     .await?;
     Ok(count)

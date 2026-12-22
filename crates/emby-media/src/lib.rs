@@ -1,3 +1,5 @@
+pub mod artifacts;
+pub mod bif;
 pub mod chapters;
 pub mod command;
 pub mod hardware;

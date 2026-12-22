@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::Path;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::*;
@@ -151,8 +152,8 @@ async fn incremental_scan_requests_merge_paths_until_a_full_refresh_arrives() {
     assert!(request.incremental_paths.is_none());
 }
 
-#[test]
-fn incremental_scan_paths_use_containing_directories_and_collapse_nested_work() {
+#[tokio::test]
+async fn incremental_scan_paths_use_containing_directories_and_collapse_nested_work() {
     let roots = vec![PathBuf::from("/media/tv"), PathBuf::from("/media/movies")];
     let changes = std::collections::HashSet::from([
         PathBuf::from("/media/tv/Example Show/Season 01/Episode 01.mkv"),
@@ -163,7 +164,7 @@ fn incremental_scan_paths_use_containing_directories_and_collapse_nested_work() 
     ]);
 
     assert_eq!(
-        incremental_scan_paths(&roots, &changes),
+        incremental_scan_paths_async(&roots, &changes).await,
         vec![
             PathBuf::from("/media/movies/Example Movie"),
             PathBuf::from("/media/tv/Example Show/Season 01"),
@@ -173,21 +174,21 @@ fn incremental_scan_paths_use_containing_directories_and_collapse_nested_work() 
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn incremental_scan_paths_accepts_private_var_watcher_events() {
+#[tokio::test]
+async fn incremental_scan_paths_accepts_private_var_watcher_events() {
     let configured_root = PathBuf::from("/var");
     let canonical_root = std::fs::canonicalize(&configured_root).unwrap();
     if canonical_root == configured_root {
         return;
     }
     let changed_path = canonical_root
-        .join("linger-watcher-alias")
+        .join("linlang-watcher-alias")
         .join("Episode 01.mkv");
     let changes = std::collections::HashSet::from([changed_path]);
 
     assert_eq!(
-        incremental_scan_paths(&[configured_root], &changes),
-        vec![PathBuf::from("/var/linger-watcher-alias")]
+        incremental_scan_paths_async(&[configured_root], &changes).await,
+        vec![PathBuf::from("/var/linlang-watcher-alias")]
     );
 }
 
@@ -595,6 +596,25 @@ fn missing_default_primary_image_is_requeued() {
 }
 
 #[test]
+fn partial_image_options_for_backdrop_still_keeps_primary_enabled() {
+    let options = serde_json::json!({
+        "TypeOptions": [{
+            "Type": "Movie",
+            "ImageFetcherOrder": ["TheMovieDb"],
+            "ImageFetchers": ["TheMovieDb"],
+            "ImageOptions": [{"Type": "Backdrop", "Limit": 3}]
+        }]
+    });
+
+    assert!(item_needs_image_scrape(
+        "Movie",
+        &serde_json::json!({}),
+        &options,
+        &[],
+    ));
+}
+
+#[test]
 fn disabled_primary_image_is_not_requeued() {
     let options = serde_json::json!({
         "TypeOptions": [{
@@ -637,30 +657,48 @@ fn explicit_empty_image_fetchers_do_not_requeue_remote_artwork() {
 #[test]
 fn post_scan_automation_defaults_and_limits_are_stable() {
     let options = serde_json::json!({});
-    assert!(library_option_bool(
+    assert!(!library_option_bool(
         &options,
-        "LingerExtractMediaInfoDuringLibraryScan",
-        true,
+        "LinlangExtractMediaInfoDuringLibraryScan",
+        false,
     ));
     assert!(library_option_bool(
         &options,
-        "LingerRefreshMetadataDuringLibraryScan",
+        "LinlangRefreshMetadataDuringLibraryScan",
         true,
     ));
-    assert_eq!(library_post_scan_task_concurrency(&options), 2);
 
-    assert_eq!(
-        library_post_scan_task_concurrency(&serde_json::json!({
-            "LingerPostScanTaskConcurrency": 0
-        })),
-        1,
-    );
-    assert_eq!(
-        library_post_scan_task_concurrency(&serde_json::json!({
-            "LingerPostScanTaskConcurrency": 99
-        })),
-        16,
-    );
+    let defaults = emby_core::state::EnhancementConfig::default();
+    assert_eq!(defaults.media_info_concurrency, 2);
+    assert_eq!(defaults.metadata_scrape_concurrency, 3);
+    assert_eq!(defaults.marker_detection_concurrency, 1);
+    assert!(!defaults.extract_remote_strm_media_info);
+    assert_eq!(defaults.remote_strm_probe_interval_ms, 1000);
+    assert!(defaults.prefer_strm_mediainfo_sidecar);
+
+    let clamped_low = emby_core::state::EnhancementConfig {
+        media_info_concurrency: 0,
+        metadata_scrape_concurrency: 0,
+        marker_detection_concurrency: 0,
+        remote_strm_probe_interval_ms: 999_999,
+        ..Default::default()
+    }
+    .sanitized();
+    assert_eq!(clamped_low.media_info_concurrency, 1);
+    assert_eq!(clamped_low.metadata_scrape_concurrency, 1);
+    assert_eq!(clamped_low.marker_detection_concurrency, 1);
+    assert_eq!(clamped_low.remote_strm_probe_interval_ms, 60_000);
+
+    let clamped_high = emby_core::state::EnhancementConfig {
+        media_info_concurrency: 99,
+        metadata_scrape_concurrency: 99,
+        marker_detection_concurrency: 99,
+        ..Default::default()
+    }
+    .sanitized();
+    assert_eq!(clamped_high.media_info_concurrency, 16);
+    assert_eq!(clamped_high.metadata_scrape_concurrency, 16);
+    assert_eq!(clamped_high.marker_detection_concurrency, 4);
 }
 
 #[test]
@@ -726,6 +764,9 @@ fn hierarchy_metadata_items_are_identified_before_episode_work() {
         media_read_path: None,
         nfo_path: None,
         image_paths: Vec::new(),
+        mediainfo_sidecar_path: None,
+        sibling_sidecar_checked: false,
+        force_live_probe: false,
         force_title_search: false,
     };
 
@@ -753,6 +794,9 @@ async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() 
         None,
         None,
         Vec::new(),
+        None,
+        true,
+        false,
     )
     .await
     .unwrap();
@@ -793,52 +837,92 @@ async fn metadata_queue_spills_large_media_batches_to_anonymous_storage() {
 }
 
 #[test]
+fn background_probe_requires_an_audio_or_video_stream() {
+    let subtitle = serde_json::json!({"Type": "Subtitle", "IsExternal": true});
+    assert!(media_streams_are_missing(&serde_json::json!([subtitle])));
+    assert!(media_streams_are_missing(&serde_json::json!([
+        {"Type": "Attachment"}
+    ])));
+    for kind in ["Video", "Audio"] {
+        let streams = serde_json::json!([subtitle, {"Type": kind}]);
+        assert!(!media_streams_are_missing(&streams));
+    }
+}
+
+#[test]
 fn remote_strm_media_info_is_deferred_until_playback() {
+    let remote = Some("https://example.invalid/video.mkv");
+    let local_strm = Some("/media/video.mkv");
+    let empty_streams = serde_json::json!([]);
+    let populated_streams = serde_json::json!([{"Type": "Video", "Codec": "h264"}]);
+
+    // Default (remote STRM probe off, no sidecar): deferred until playback
     assert!(!media_info_requires_background_probe(
-        &serde_json::json!([]),
-        &serde_json::json!({ "StrmTarget": "https://example.invalid/video.mkv" }),
+        &empty_streams,
+        remote,
+        false,
+        false,
     ));
+    // Remote STRM probe enabled explicitly: eligible for background probe
     assert!(media_info_requires_background_probe(
-        &serde_json::json!([]),
-        &serde_json::json!({ "StrmTarget": "/media/video.mkv" }),
+        &empty_streams,
+        remote,
+        true,
+        false,
     ));
+    // Remote STRM probe off, but a sidecar candidate exists: eligible for free sidecar load
+    assert!(media_info_requires_background_probe(
+        &empty_streams,
+        remote,
+        false,
+        true,
+    ));
+    // Local STRM target: always eligible when streams are missing
+    assert!(media_info_requires_background_probe(
+        &empty_streams,
+        local_strm,
+        false,
+        false,
+    ));
+    // Already probed: never re-probed
     assert!(!media_info_requires_background_probe(
-        &serde_json::json!([{"Codec": "h264"}]),
-        &serde_json::json!({}),
+        &populated_streams,
+        remote,
+        true,
+        true,
     ));
 }
 
 #[test]
-fn global_scan_probe_guard_overrides_library_option_for_cloud_mounts() {
-    let default_opts = serde_json::json!({});
-    let explicit_on = serde_json::json!({ "LingerExtractMediaInfoDuringLibraryScan": true });
-    let explicit_off = serde_json::json!({ "LingerExtractMediaInfoDuringLibraryScan": false });
+fn strm_target_content_change_ignores_signed_query_token_rotations() {
+    assert!(!strm_target_content_changed(
+        Some("https://cdn.example/video.mkv?sign=old&exp=100"),
+        "https://cdn.example/video.mkv?sign=new&exp=200",
+    ));
+    assert!(!strm_target_content_changed(
+        Some("https://cdn.example/video.mkv#part1"),
+        "https://cdn.example/video.mkv#part2",
+    ));
+    assert!(strm_target_content_changed(
+        Some("https://cdn.example/video_1080p.mkv?sign=old"),
+        "https://cdn.example/video_4k.mkv?sign=new",
+    ));
+    assert!(!strm_target_content_changed(
+        None,
+        "https://cdn.example/video.mkv",
+    ));
+}
 
-    assert!(should_extract_media_info_during_scan(
-        false,
-        true,
-        &default_opts
-    ));
-    assert!(!should_extract_media_info_during_scan(
-        false,
-        true,
-        &explicit_off
-    ));
-    assert!(!should_extract_media_info_during_scan(
-        false,
-        false,
-        &default_opts
-    ));
-    assert!(!should_extract_media_info_during_scan(
-        false,
-        false,
-        &explicit_on
-    ));
-    assert!(!should_extract_media_info_during_scan(
-        true,
-        true,
-        &explicit_on
-    ));
+#[test]
+fn library_scan_probe_guard_honors_per_library_option_and_skip_enrichment() {
+    let default_opts = serde_json::json!({});
+    let explicit_on = serde_json::json!({ "LinlangExtractMediaInfoDuringLibraryScan": true });
+    let explicit_off = serde_json::json!({ "LinlangExtractMediaInfoDuringLibraryScan": false });
+
+    assert!(!should_extract_media_info_during_scan(false, &default_opts));
+    assert!(should_extract_media_info_during_scan(false, &explicit_on));
+    assert!(!should_extract_media_info_during_scan(false, &explicit_off));
+    assert!(!should_extract_media_info_during_scan(true, &explicit_on));
 }
 
 #[test]
@@ -868,7 +952,7 @@ async fn mount_health_check_validates_roots_and_optional_sentinel() {
             .is_ok()
     );
     assert!(
-        check_library_mount_health(std::slice::from_ref(&root), Some(".linger-mount-ok"))
+        check_library_mount_health(std::slice::from_ref(&root), Some(".linlang-mount-ok"))
             .await
             .is_err()
     );
@@ -878,9 +962,9 @@ async fn mount_health_check_validates_roots_and_optional_sentinel() {
             .is_err()
     );
 
-    std::fs::write(root.join(".linger-mount-ok"), b"ok").unwrap();
+    std::fs::write(root.join(".linlang-mount-ok"), b"ok").unwrap();
     assert!(
-        check_library_mount_health(std::slice::from_ref(&root), Some(".linger-mount-ok"))
+        check_library_mount_health(std::slice::from_ref(&root), Some(".linlang-mount-ok"))
             .await
             .is_ok()
     );
@@ -916,7 +1000,7 @@ fn server_test_config(database_url: String, data_dir: PathBuf) -> AppConfig {
         database_url,
         database_max_connections: 8,
         redis_url: None,
-        redis_key_prefix: "linger:server-test".into(),
+        redis_key_prefix: "linlang:server-test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
         ffmpeg_path: PathBuf::from("/usr/bin/ffmpeg"),
@@ -925,30 +1009,35 @@ fn server_test_config(database_url: String, data_dir: PathBuf) -> AppConfig {
         cache_dir: data_dir.join("cache"),
         config_dir: data_dir.join("config"),
         data_dir,
-        io_semaphore_limit: 8,
-        probe_semaphore_limit: 2,
-        background_work_budget: 2,
-        discovery_enabled: false,
-        discovery_bind_addr: "127.0.0.1:0".into(),
-        discovery_advertise_url: None,
-        max_concurrent_transcodes: 2,
-        hardware_acceleration: "none".into(),
-        fs_watcher_debounce_secs: 5,
-        fs_watcher_poll_interval_secs: 0,
-        fs_watcher_channel_buffer: 64,
-        scan_extract_media_info: false,
-        scan_delete_protect_min_items: 50,
-        scan_delete_protect_max_ratio_percent: 20,
-        tmdb_api_key: None,
-        tvdb_api_key: None,
-        fanart_api_key: None,
-        opensubtitles_api_key: None,
-        opensubtitles_username: None,
-        opensubtitles_password: None,
         server_id: uuid::Uuid::new_v4().simple().to_string(),
-        server_name: "Linger Resilience Test".into(),
         web_dir: None,
     }
+}
+
+#[tokio::test]
+async fn deleted_version_removes_artifacts_but_preserves_sibling_sidecar() {
+    let root = tempfile::tempdir().unwrap();
+    let config = server_test_config(String::new(), root.path().to_owned());
+    let id = uuid::Uuid::new_v4();
+    let media = root.path().join("movie.mkv");
+    let sibling = root.path().join("movie-mediainfo.json");
+    let central =
+        emby_media::probe::central_mediainfo_sidecar_path(&config.data_dir, &media).unwrap();
+    std::fs::create_dir_all(central.parent().unwrap()).unwrap();
+    std::fs::write(&central, b"{}").unwrap();
+    std::fs::write(&sibling, b"{}").unwrap();
+    let managed = config.data_dir.join("subtitles").join(id.to_string());
+    let cached = config.cache_dir.join("attachments").join(id.to_string());
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&cached).unwrap();
+    emby_media::artifacts::remove_deleted_media_artifacts(
+        &config,
+        &[id],
+        &[media.to_string_lossy().into_owned()],
+    )
+    .await;
+    assert!(!managed.exists() && !cached.exists() && !central.exists());
+    assert!(sibling.exists());
 }
 
 /// Fault-injection test: simulate a CloudDrive2/FUSE mount suddenly appearing
@@ -959,7 +1048,7 @@ fn server_test_config(database_url: String, data_dir: PathBuf) -> AppConfig {
 async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = create_pool(&database_url, 4).await.unwrap();
     run_migrations(&pool).await.unwrap();
 
@@ -991,7 +1080,7 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     .unwrap();
 
     // 1. Initial scan indexes all 55 movies.
-    run_library_scan(&state, Some(library_id), None, true, false)
+    run_library_scan(&state, Some(library_id), None, true, false, None)
         .await
         .unwrap();
     let initial_count = emby_db::repo::items::query_items(
@@ -1014,7 +1103,7 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     }
 
     // 3. Re-run full scan: mount-loss delete protection must preserve all 55 items.
-    run_library_scan(&state, Some(library_id), None, true, false)
+    run_library_scan(&state, Some(library_id), None, true, false, None)
         .await
         .unwrap();
     let after_loss_count = emby_db::repo::items::query_items(
@@ -1044,7 +1133,7 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
 async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = create_pool(&database_url, 4).await.unwrap();
     run_migrations(&pool).await.unwrap();
 
@@ -1120,6 +1209,7 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
             remote_trailers: serde_json::json!([]),
             locked_fields: serde_json::json!([]),
             extra_data: serde_json::json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1132,7 +1222,7 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
         &session_id,
         Some(user_id),
         &format!("dev-{suffix}"),
-        Some("LingerTest"),
+        Some("LinlangTest"),
         Some("TestDevice"),
         Some("1.0"),
         Some("127.0.0.1"),

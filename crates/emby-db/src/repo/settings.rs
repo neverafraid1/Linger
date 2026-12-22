@@ -2,7 +2,7 @@
 //! Key-value store for runtime-configurable server settings.
 
 use emby_core::error::AppResult;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::HashMap;
 
 /// Get a single setting value by key.
@@ -32,6 +32,20 @@ pub async fn set(pool: &PgPool, key: &str, value: &str) -> AppResult<()> {
     .bind(key)
     .bind(value)
     .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Upsert a single setting inside an existing database transaction.
+pub async fn set_tx(tx: &mut Transaction<'_, Postgres>, key: &str, value: &str) -> AppResult<()> {
+    sqlx::query(
+        r#"INSERT INTO server_settings (key, value, updated_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()"#,
+    )
+    .bind(key)
+    .bind(value)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -72,13 +86,4 @@ pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> App
     }
     tx.commit().await?;
     Ok(())
-}
-
-/// Upsert multiple settings atomically in a single transaction.
-pub async fn set_many(pool: &PgPool, entries: &[(&str, &str)]) -> AppResult<()> {
-    let updates: Vec<(&str, Option<&str>)> = entries
-        .iter()
-        .map(|&(key, value)| (key, Some(value)))
-        .collect();
-    apply_batch(pool, &updates).await
 }

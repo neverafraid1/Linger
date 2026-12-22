@@ -11,9 +11,14 @@ use axum::{
     routing::{get, post},
 };
 use emby_core::{
+    config::{
+        DEFAULT_MAX_CONCURRENT_TRANSCODES, DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT,
+        DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS, DEFAULT_SERVER_NAME,
+        normalize_hardware_acceleration,
+    },
     error::{AppError, AppResult},
-    linger_version,
-    state::{FsEvent, FsEventKind, non_empty_config_value},
+    linlang_version,
+    state::non_empty_config_value,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -71,7 +76,7 @@ pub fn router() -> Router<ApiState> {
         .route("/System/Endpoint", get(get_endpoint_info))
         .route("/System/WakeOnLanInfo", get(get_wol_info))
         .route(
-            "/Linger/MetadataProviders",
+            "/Linlang/MetadataProviders",
             get(get_metadata_provider_settings),
         )
         .route(
@@ -125,31 +130,47 @@ fn operating_system_name() -> &'static str {
 fn configured_secret(
     settings: &std::collections::HashMap<String, String>,
     key: &str,
-    fallback: Option<String>,
 ) -> Option<String> {
-    non_empty_config_value(settings.get(key).cloned()).or_else(|| non_empty_config_value(fallback))
+    non_empty_config_value(settings.get(key).cloned())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct ProviderCredentialStatus {
-    effective: Option<String>,
-    override_configured: bool,
-    using_application_default: bool,
-}
-
-fn provider_credential_status(
+fn resolved_hardware_acceleration_setting(
     settings: &std::collections::HashMap<String, String>,
-    key: &str,
-    application_default: Option<String>,
-) -> ProviderCredentialStatus {
-    let user_override = non_empty_config_value(settings.get(key).cloned());
-    let application_default = non_empty_config_value(application_default);
-    ProviderCredentialStatus {
-        effective: user_override
-            .clone()
-            .or_else(|| application_default.clone()),
-        override_configured: user_override.is_some(),
-        using_application_default: user_override.is_none() && application_default.is_some(),
+) -> &'static str {
+    if let Some(raw) = settings.get("hardware_acceleration") {
+        return normalize_hardware_acceleration(raw);
+    }
+    if settings
+        .get("configuration_section_Encoding_EnableHardwareEncoding")
+        .is_some_and(|v| v == "true")
+    {
+        return "auto";
+    }
+    "none"
+}
+
+async fn apply_hardware_acceleration(state: &ApiState, preference: &str) {
+    let preference = normalize_hardware_acceleration(preference);
+    let capabilities =
+        emby_media::hardware::detect_hardware_acceleration(&state.config.ffmpeg_path, preference)
+            .await;
+    state
+        .transcode_manager
+        .set_hardware_acceleration(capabilities.clone())
+        .await;
+    match capabilities {
+        Some(ref caps) => tracing::info!(
+            backend = caps.backend.as_str(),
+            codecs = ?caps.video_codecs,
+            "Hardware transcoding updated"
+        ),
+        None if preference == "none" => {
+            tracing::info!("Hardware transcoding disabled via settings")
+        }
+        None => tracing::warn!(
+            preference,
+            "No usable hardware acceleration device found; software transcoding will be used"
+        ),
     }
 }
 
@@ -184,8 +205,8 @@ async fn build_system_info(state: &ApiState) -> Value {
         "IsInMaintenanceMode": false,
         "LocalAddresses": [],
         "RemoteAddresses": [],
-        "ServerName": state.config.server_name.clone(),
-        "Version": linger_version(),
+        "ServerName": DEFAULT_SERVER_NAME,
+        "Version": linlang_version(),
         "Id": state.config.server_id.clone()
     })
 }
@@ -208,12 +229,12 @@ async fn get_public_system_info(State(state): State<ApiState>) -> impl IntoRespo
         .await
         .server_name
         .clone()
-        .unwrap_or_else(|| state.config.server_name.clone());
+        .unwrap_or_else(|| DEFAULT_SERVER_NAME.to_string());
     Json(json!({
         "LocalAddresses": [],
         "RemoteAddresses": [],
         "ServerName": server_name,
-        "Version": linger_version(),
+        "Version": linlang_version(),
         "Id": state.config.server_id
     }))
 }
@@ -268,7 +289,7 @@ async fn collect_log_files(state: &ApiState) -> AppResult<Vec<Value>> {
         if let Some(name) = entry.file_name().to_str()
             && (name.ends_with(".log")
                 || name.ends_with(".txt")
-                || name.starts_with("lingerserver.log."))
+                || name.starts_with("linlangserver.log."))
         {
             let meta = entry.metadata().await.map_err(|error| {
                 AppError::InternalError(format!("Cannot inspect log file '{name}': {error}"))
@@ -355,7 +376,7 @@ async fn get_log_by_name(
 }
 
 /// Streams appended log lines after the client has loaded its initial history.
-/// This keeps the management UI from repeatedly downloading the full tail.
+/// Subscribes to the in-process tracing broadcast channel (no disk polling).
 async fn stream_log_lines(
     ws: WebSocketUpgrade,
     State(state): State<ApiState>,
@@ -364,23 +385,114 @@ async fn stream_log_lines(
 ) -> AppResult<Response> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let safe_name = validate_log_name(&name)?.to_owned();
-    let log_path = state.config.data_dir.join("logs").join(safe_name);
+    let logs_dir = state.config.data_dir.join("logs");
+    let log_path = logs_dir.join(&safe_name);
+    // Subscribe BEFORE checking the file tail so no log line emitted during
+    // upgrade can slip between the initial offset and the live stream.
+    let log_rx = state.log_broadcast_tx.subscribe();
     let initial_offset = tokio::fs::metadata(&log_path)
         .await
         .map(|metadata| metadata.len())
         .map_err(|error| {
             AppError::InternalError(format!("Cannot inspect log file '{name}': {error}"))
         })?;
+    let is_active_log = is_active_log_file(&logs_dir, &safe_name).await;
 
     Ok(ws
-        .on_upgrade(move |socket| stream_log_file(socket, log_path, initial_offset))
+        .on_upgrade(move |socket| {
+            stream_log_file(socket, log_path, initial_offset, log_rx, is_active_log)
+        })
         .into_response())
 }
 
-async fn stream_log_file(mut socket: WebSocket, log_path: std::path::PathBuf, mut offset: u64) {
-    let mut interval = tokio::time::interval(Duration::from_millis(500));
-    let mut pending_line = Vec::new();
-    interval.tick().await;
+async fn is_active_log_file(logs_dir: &std::path::Path, file_name: &str) -> bool {
+    if file_name == "linlangserver.log" {
+        return true;
+    }
+    let mut entries = match tokio::fs::read_dir(logs_dir).await {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+    let mut latest: Option<(std::time::SystemTime, String)> = None;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("linlangserver.log") {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .await
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if latest
+            .as_ref()
+            .is_none_or(|(best_time, _)| modified >= *best_time)
+        {
+            latest = Some((modified, name));
+        }
+    }
+    latest.is_some_and(|(_, name)| name == file_name)
+}
+
+async fn send_log_lines(socket: &mut WebSocket, lines: Vec<String>) -> bool {
+    if lines.is_empty() {
+        return true;
+    }
+    let payload = json!({
+        "MessageType": "LogLines",
+        "Data": { "Lines": lines },
+    });
+    let Ok(payload) = serde_json::to_string(&payload) else {
+        return true;
+    };
+    socket.send(Message::Text(payload.into())).await.is_ok()
+}
+
+async fn stream_log_file(
+    mut socket: WebSocket,
+    log_path: std::path::PathBuf,
+    initial_offset: u64,
+    mut log_rx: tokio::sync::broadcast::Receiver<String>,
+    is_active_log: bool,
+) {
+    // Flush any bytes appended between the client's history fetch and the WS upgrade once.
+    if let Ok(metadata) = tokio::fs::metadata(&log_path).await
+        && metadata.len() > initial_offset
+        && let Ok(mut file) = tokio::fs::File::open(&log_path).await
+        && file
+            .seek(std::io::SeekFrom::Start(initial_offset))
+            .await
+            .is_ok()
+    {
+        let max_bytes = (metadata.len() - initial_offset).min(MAX_STREAMED_LOG_BATCH_BYTES);
+        let mut bytes = Vec::with_capacity(max_bytes as usize);
+        if file.take(max_bytes).read_to_end(&mut bytes).await.is_ok() && !bytes.is_empty() {
+            let lines: Vec<String> = String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect();
+            if !send_log_lines(&mut socket, lines).await {
+                return;
+            }
+        }
+    }
+
+    if !is_active_log {
+        // Archived log files are immutable; keep the socket open for pings/close only.
+        while let Some(message) = socket.recv().await {
+            match message {
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Ping(payload)) => {
+                    if socket.send(Message::Pong(payload)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+        return;
+    }
 
     loop {
         tokio::select! {
@@ -393,81 +505,27 @@ async fn stream_log_file(mut socket: WebSocket, log_path: std::path::PathBuf, mu
                 }
                 Some(Ok(_)) => {}
             },
-            _ = interval.tick() => {
-                let length = match tokio::fs::metadata(&log_path).await {
-                    Ok(metadata) => metadata.len(),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => {
-                        tracing::warn!(path = %log_path.display(), %error, "Cannot inspect streamed log file");
-                        continue;
+            received = log_rx.recv() => match received {
+                Ok(first_line) => {
+                    // Drain any immediately queued lines into one WebSocket frame.
+                    let mut lines = vec![first_line];
+                    while lines.len() < 64 {
+                        match log_rx.try_recv() {
+                            Ok(line) => lines.push(line),
+                            Err(_) => break,
+                        }
                     }
-                };
-                if length < offset {
-                    offset = 0;
-                }
-                if length == offset {
-                    continue;
-                }
-
-                let mut file = match tokio::fs::File::open(&log_path).await {
-                    Ok(file) => file,
-                    Err(error) => {
-                        tracing::warn!(path = %log_path.display(), %error, "Cannot open streamed log file");
-                        continue;
+                    if !send_log_lines(&mut socket, lines).await {
+                        break;
                     }
-                };
-                if let Err(error) = file.seek(std::io::SeekFrom::Start(offset)).await {
-                    tracing::warn!(
-                        path = %log_path.display(),
-                        offset,
-                        %error,
-                        "Cannot seek streamed log file"
-                    );
-                    continue;
                 }
-                let max_bytes = (length - offset).min(MAX_STREAMED_LOG_BATCH_BYTES);
-                let mut bytes = Vec::with_capacity(max_bytes as usize);
-                if let Err(error) = file.take(max_bytes).read_to_end(&mut bytes).await {
-                    tracing::warn!(
-                        path = %log_path.display(),
-                        offset,
-                        %error,
-                        "Cannot read streamed log file"
-                    );
-                    continue;
-                }
-                if bytes.is_empty() {
-                    continue;
-                }
-                offset += bytes.len() as u64;
-                pending_line.extend_from_slice(&bytes);
-                // Keep a line split across batches intact. A malformed or
-                // newline-free log entry is still bounded and delivered as a
-                // single line instead of retaining unbounded memory.
-                let message_bytes: Vec<u8> = match pending_line.iter().rposition(|byte| *byte == b'\n') {
-                    Some(last_newline) => pending_line.drain(..=last_newline).collect(),
-                    None if pending_line.len() >= MAX_STREAMED_LOG_BATCH_BYTES as usize => {
-                        std::mem::take(&mut pending_line)
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    let notice = format!("[linlang] log stream lagged; skipped {skipped} lines");
+                    if !send_log_lines(&mut socket, vec![notice]).await {
+                        break;
                     }
-                    None => continue,
-                };
-                let lines: Vec<String> = String::from_utf8_lossy(&message_bytes)
-                    .lines()
-                    .map(ToOwned::to_owned)
-                    .collect();
-                if lines.is_empty() {
-                    continue;
                 }
-                let payload = json!({
-                    "MessageType": "LogLines",
-                    "Data": { "Lines": lines },
-                });
-                let Ok(payload) = serde_json::to_string(&payload) else {
-                    continue;
-                };
-                if socket.send(Message::Text(payload.into())).await.is_err() {
-                    break;
-                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     }
@@ -495,7 +553,7 @@ async fn get_log_compat(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<LogCompatQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let name = q.name.unwrap_or_else(|| "lingerserver.log".into());
+    let name = q.name.unwrap_or_else(|| "linlangserver.log".into());
     get_log_by_name(State(state), Extension(auth), axum::extract::Path(name)).await
 }
 
@@ -824,7 +882,7 @@ async fn get_configuration(
     let server_name = rt
         .server_name
         .clone()
-        .unwrap_or_else(|| state.config.server_name.clone());
+        .unwrap_or_else(|| DEFAULT_SERVER_NAME.to_string());
     let metadata_lang = rt
         .preferred_metadata_language
         .clone()
@@ -909,14 +967,19 @@ async fn get_configuration(
         "SimultaneousStreamLimit": num_setting("simultaneous_stream_limit", 0),
         "MaxConcurrentTranscodes": num_setting(
             "max_concurrent_transcodes",
-            state.config.max_concurrent_transcodes.clamp(1, 64) as i64,
+            DEFAULT_MAX_CONCURRENT_TRANSCODES as i64,
         ),
-        // Keep this in the same persisted setting used by Emby's Encoding
-        // configuration section, so either compatible client controls the
-        // exact switch the playback route reads.
-        "EnableHardwareEncoding": bool_setting(
-            "configuration_section_Encoding_EnableHardwareEncoding",
-            false,
+        "HardwareAcceleration": resolved_hardware_acceleration_setting(&db_settings),
+        "EnableHardwareEncoding": resolved_hardware_acceleration_setting(&db_settings) != "none",
+        "EnableLanDiscovery": bool_setting("discovery_enabled", true),
+        "LanDiscoveryAdvertiseUrl": str_setting("discovery_advertise_url", ""),
+        "ScanDeleteProtectMinItems": num_setting(
+            "scan_delete_protect_min_items",
+            DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS as i64,
+        ),
+        "ScanDeleteProtectMaxRatioPercent": num_setting(
+            "scan_delete_protect_max_ratio_percent",
+            DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT as i64,
         ),
         "DatabaseCacheSizeMB": num_setting("database_cache_size_mb", 128),
         "EnableSqLiteMmio": bool_setting("enable_sqlite_mmio", false),
@@ -951,45 +1014,20 @@ async fn get_metadata_provider_settings(
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let settings = emby_db::repo::settings::get_all(&state.db).await?;
-    let tmdb =
-        provider_credential_status(&settings, "tmdb_api_key", state.config.tmdb_api_key.clone());
-    let tvdb =
-        provider_credential_status(&settings, "tvdb_api_key", state.config.tvdb_api_key.clone());
-    let fanart = provider_credential_status(
-        &settings,
-        "fanart_api_key",
-        state.config.fanart_api_key.clone(),
-    );
-    let opensubtitles = configured_secret(
-        &settings,
-        "opensubtitles_api_key",
-        state.config.opensubtitles_api_key.clone(),
-    );
-    let opensubtitles_password = configured_secret(
-        &settings,
-        "opensubtitles_password",
-        state.config.opensubtitles_password.clone(),
-    );
-    let opensubtitles_username = non_empty_config_value(
-        settings
-            .get("opensubtitles_username")
-            .cloned()
-            .or_else(|| state.config.opensubtitles_username.clone()),
-    );
+    let tmdb = configured_secret(&settings, "tmdb_api_key");
+    let tvdb = configured_secret(&settings, "tvdb_api_key");
+    let fanart = configured_secret(&settings, "fanart_api_key");
+    let opensubtitles = configured_secret(&settings, "opensubtitles_api_key");
+    let opensubtitles_password = configured_secret(&settings, "opensubtitles_password");
+    let opensubtitles_username = configured_secret(&settings, "opensubtitles_username");
     let configured_username = opensubtitles_username.is_some();
     Ok(Json(json!({
-        "TmdbApiKey": masked_secret(&tmdb.effective),
-        "TmdbApiKeyConfigured": tmdb.effective.is_some(),
-        "TmdbApiKeyOverrideConfigured": tmdb.override_configured,
-        "TmdbUsingApplicationDefault": tmdb.using_application_default,
-        "TvdbApiKey": masked_secret(&tvdb.effective),
-        "TvdbApiKeyConfigured": tvdb.effective.is_some(),
-        "TvdbApiKeyOverrideConfigured": tvdb.override_configured,
-        "TvdbUsingApplicationDefault": tvdb.using_application_default,
-        "FanartApiKey": masked_secret(&fanart.effective),
-        "FanartApiKeyConfigured": fanart.effective.is_some(),
-        "FanartApiKeyOverrideConfigured": fanart.override_configured,
-        "FanartUsingApplicationDefault": fanart.using_application_default,
+        "TmdbApiKey": masked_secret(&tmdb),
+        "TmdbApiKeyConfigured": tmdb.is_some(),
+        "TvdbApiKey": masked_secret(&tvdb),
+        "TvdbApiKeyConfigured": tvdb.is_some(),
+        "FanartApiKey": masked_secret(&fanart),
+        "FanartApiKeyConfigured": fanart.is_some(),
         "OpenSubtitlesApiKey": masked_secret(&opensubtitles),
         "OpenSubtitlesApiKeyConfigured": opensubtitles.is_some(),
         "OpenSubtitlesUsername": opensubtitles_username.unwrap_or_default(),
@@ -1070,19 +1108,22 @@ async fn update_configuration(
         None => None,
     };
 
-    if let Some(max_concurrent_transcodes) =
-        body.get("MaxConcurrentTranscodes").and_then(Value::as_i64)
-    {
-        if !(1..=64).contains(&max_concurrent_transcodes) {
-            return Err(AppError::ValidationError(
-                "MaxConcurrentTranscodes must be between 1 and 64".into(),
-            ));
-        }
-        db_updates.push((
-            "max_concurrent_transcodes",
-            Some(max_concurrent_transcodes.to_string()),
-        ));
-    }
+    let max_concurrent_transcodes_update =
+        match body.get("MaxConcurrentTranscodes").and_then(Value::as_i64) {
+            Some(max_concurrent_transcodes) => {
+                if !(1..=64).contains(&max_concurrent_transcodes) {
+                    return Err(AppError::ValidationError(
+                        "MaxConcurrentTranscodes must be between 1 and 64".into(),
+                    ));
+                }
+                db_updates.push((
+                    "max_concurrent_transcodes",
+                    Some(max_concurrent_transcodes.to_string()),
+                ));
+                Some(max_concurrent_transcodes as usize)
+            }
+            None => None,
+        };
 
     if let Some(retention_days) = body
         .get("LogFileRetentionDays")
@@ -1114,6 +1155,112 @@ async fn update_configuration(
         None => None,
     };
 
+    let hardware_acceleration_update: Option<&'static str> =
+        if let Some(raw) = body.get("HardwareAcceleration").and_then(Value::as_str) {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            let normalized = match trimmed.as_str() {
+                "none" => "none",
+                "auto" => "auto",
+                "vaapi" => "vaapi",
+                "qsv" => "qsv",
+                "nvenc" => "nvenc",
+                _ => {
+                    return Err(AppError::ValidationError(
+                        "HardwareAcceleration must be one of: none, auto, vaapi, qsv, nvenc".into(),
+                    ));
+                }
+            };
+            db_updates.push(("hardware_acceleration", Some(normalized.to_string())));
+            db_updates.push((
+                "configuration_section_Encoding_EnableHardwareEncoding",
+                Some(
+                    if normalized != "none" {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                    .to_string(),
+                ),
+            ));
+            Some(normalized)
+        } else if let Some(enabled) = body.get("EnableHardwareEncoding").and_then(Value::as_bool) {
+            let normalized = if enabled { "auto" } else { "none" };
+            db_updates.push(("hardware_acceleration", Some(normalized.to_string())));
+            db_updates.push((
+                "configuration_section_Encoding_EnableHardwareEncoding",
+                Some(if enabled { "true" } else { "false" }.to_string()),
+            ));
+            Some(normalized)
+        } else {
+            None
+        };
+
+    let discovery_enabled_update = body.get("EnableLanDiscovery").and_then(Value::as_bool);
+    if let Some(enabled) = discovery_enabled_update {
+        db_updates.push((
+            "discovery_enabled",
+            Some(if enabled { "true" } else { "false" }.to_string()),
+        ));
+    }
+
+    let discovery_advertise_url_update =
+        match body.get("LanDiscoveryAdvertiseUrl").and_then(Value::as_str) {
+            Some(url) => {
+                let trimmed = url.trim().trim_end_matches('/');
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with("http://")
+                    && !trimmed.starts_with("https://")
+                {
+                    return Err(AppError::ValidationError(
+                        "LanDiscoveryAdvertiseUrl must start with http:// or https://".into(),
+                    ));
+                }
+                if trimmed.is_empty() {
+                    db_updates.push(("discovery_advertise_url", None));
+                    Some(None)
+                } else {
+                    db_updates.push(("discovery_advertise_url", Some(trimmed.to_string())));
+                    Some(Some(trimmed.to_string()))
+                }
+            }
+            None => None,
+        };
+
+    let scan_delete_protect_min_items_update = match body
+        .get("ScanDeleteProtectMinItems")
+        .and_then(Value::as_i64)
+    {
+        Some(value) => {
+            if !(0..=1_000_000).contains(&value) {
+                return Err(AppError::ValidationError(
+                    "ScanDeleteProtectMinItems must be between 0 and 1000000".into(),
+                ));
+            }
+            db_updates.push(("scan_delete_protect_min_items", Some(value.to_string())));
+            Some(value as usize)
+        }
+        None => None,
+    };
+
+    let scan_delete_protect_max_ratio_update = match body
+        .get("ScanDeleteProtectMaxRatioPercent")
+        .and_then(Value::as_i64)
+    {
+        Some(value) => {
+            if !(0..=100).contains(&value) {
+                return Err(AppError::ValidationError(
+                    "ScanDeleteProtectMaxRatioPercent must be between 0 and 100".into(),
+                ));
+            }
+            db_updates.push((
+                "scan_delete_protect_max_ratio_percent",
+                Some(value.to_string()),
+            ));
+            Some(value as u8)
+        }
+        None => None,
+    };
+
     save_str!("ui_culture", "UICulture");
     save_str!("login_disclaimer", "LoginDisclaimer");
     save_str!("custom_css", "CustomCss");
@@ -1135,10 +1282,6 @@ async fn update_configuration(
         "LibraryMonitorDelaySeconds"
     );
     save_num!("simultaneous_stream_limit", "SimultaneousStreamLimit");
-    save_bool!(
-        "configuration_section_Encoding_EnableHardwareEncoding",
-        "EnableHardwareEncoding"
-    );
     save_arr!("local_network_subnets", "LocalNetworkSubnets");
     save_arr!("local_network_addresses", "LocalNetworkAddresses");
     save_arr!("remote_ip_filter", "RemoteIPFilter");
@@ -1195,7 +1338,7 @@ async fn update_configuration(
         .map(|key| {
             if key.is_empty() {
                 db_updates.push(("opensubtitles_api_key", None));
-                non_empty_config_value(state.config.opensubtitles_api_key.clone())
+                None
             } else {
                 db_updates.push(("opensubtitles_api_key", Some(key.to_string())));
                 Some(key.to_string())
@@ -1215,10 +1358,15 @@ async fn update_configuration(
     let opensubtitles_password_update = body
         .get("OpenSubtitlesPassword")
         .and_then(|v| v.as_str())
-        .filter(|password| !password.is_empty() && !password.contains("***"))
+        .filter(|password| !password.contains("***"))
         .map(|password| {
-            db_updates.push(("opensubtitles_password", Some(password.to_string())));
-            password.to_string()
+            if password.is_empty() {
+                db_updates.push(("opensubtitles_password", None));
+                None
+            } else {
+                db_updates.push(("opensubtitles_password", Some(password.to_string())));
+                Some(password.to_string())
+            }
         });
 
     // 2. 单事务提交所有持久化配置
@@ -1258,7 +1406,7 @@ async fn update_configuration(
             rt.opensubtitles_username = value;
         }
         if let Some(value) = opensubtitles_password_update {
-            rt.opensubtitles_password = Some(value);
+            rt.opensubtitles_password = value;
             tracing::info!("OpenSubtitles password updated via admin UI");
         }
         if let Some(value) = http_proxy_update {
@@ -1281,6 +1429,33 @@ async fn update_configuration(
         if let Some(v) = body.get("MetadataCountryCode").and_then(|v| v.as_str()) {
             rt.metadata_country_code = Some(v.to_string());
         }
+        if let Some(v) = hardware_acceleration_update {
+            rt.hardware_acceleration = v.to_string();
+        }
+        if let Some(v) = discovery_enabled_update {
+            rt.discovery_enabled = v;
+        }
+        if let Some(v) = discovery_advertise_url_update {
+            rt.discovery_advertise_url = v;
+        }
+        if let Some(v) = scan_delete_protect_min_items_update {
+            rt.scan_delete_protect_min_items = v;
+        }
+        if let Some(v) = scan_delete_protect_max_ratio_update {
+            rt.scan_delete_protect_max_ratio_percent = v;
+        }
+    }
+
+    if let Some(limit) = max_concurrent_transcodes_update {
+        state.transcode_manager.set_max_concurrent(limit);
+        tracing::info!(
+            max_concurrent_transcodes = limit,
+            "Max concurrent transcodes updated live via admin UI"
+        );
+    }
+
+    if let Some(preference) = hardware_acceleration_update {
+        apply_hardware_acceleration(&state, preference).await;
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -1343,8 +1518,18 @@ async fn read_config_section(state: &ApiState, key: &str) -> AppResult<Value> {
         let Some(raw) = settings.get(&setting_key) else {
             continue;
         };
-        let Ok(stored) = serde_json::from_str::<Value>(raw) else {
-            continue;
+        let stored = match serde_json::from_str::<Value>(raw) {
+            Ok(stored) => stored,
+            Err(error) => {
+                tracing::warn!(
+                    section = key,
+                    field = %field,
+                    setting_key = %setting_key,
+                    %error,
+                    "Ignoring malformed JSON in configuration section setting"
+                );
+                continue;
+            }
         };
         if config_value_matches_default(value, &stored) {
             *value = stored;
@@ -1382,6 +1567,7 @@ async fn update_config_section(
         .ok_or_else(|| AppError::InternalError("Invalid configuration section defaults".into()))?;
 
     let mut updates = Vec::new();
+    let mut hardware_encoding_toggle: Option<bool> = None;
     for (field, value) in body {
         let Some(default) = default_fields.get(field) else {
             continue;
@@ -1391,15 +1577,30 @@ async fn update_config_section(
                 "Invalid value for configuration field {field}"
             )));
         }
+        if key == "Encoding"
+            && field == "EnableHardwareEncoding"
+            && let Some(enabled) = value.as_bool()
+        {
+            hardware_encoding_toggle = Some(enabled);
+        }
         let encoded = serde_json::to_string(value)
             .map_err(|error| AppError::InternalError(error.to_string()))?;
         updates.push((config_section_setting_key(&key, field), encoded));
+    }
+    if let Some(enabled) = hardware_encoding_toggle {
+        let preference = if enabled { "auto" } else { "none" };
+        updates.push(("hardware_acceleration".to_string(), preference.to_string()));
     }
     let refs: Vec<(&str, Option<&str>)> = updates
         .iter()
         .map(|(setting_key, encoded)| (setting_key.as_str(), Some(encoded.as_str())))
         .collect();
     emby_db::repo::settings::apply_batch(&state.db, &refs).await?;
+    if let Some(enabled) = hardware_encoding_toggle {
+        let preference = if enabled { "auto" } else { "none" };
+        state.runtime_config.write().await.hardware_acceleration = preference.to_string();
+        apply_hardware_acceleration(&state, preference).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1488,8 +1689,7 @@ async fn start_task(
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
-    emby_db::repo::tasks::ensure_builtin_tasks(&state.db).await?;
-    match emby_db::repo::tasks::start(&state.db, &id).await? {
+    match emby_db::repo::tasks::dispatch_by_id(&state.inner, &id).await? {
         emby_db::repo::tasks::StartTaskResult::NotFound => {
             return Err(AppError::PlainText {
                 status: StatusCode::NOT_FOUND,
@@ -1502,21 +1702,8 @@ async fn start_task(
                 message: "Cannot run a Task unless it is in the Idle state.".into(),
             });
         }
-        emby_db::repo::tasks::StartTaskResult::Started => {}
+        emby_db::repo::tasks::StartTaskResult::Started => Ok(StatusCode::NO_CONTENT),
     }
-    let task = emby_db::repo::tasks::get_by_id(&state.db, &id)
-        .await?
-        .ok_or_else(|| AppError::InternalError("Scheduled task disappeared after start".into()))?;
-    state
-        .fs_event_tx
-        .send(FsEvent {
-            library_id: None,
-            path: std::path::PathBuf::from("/"),
-            kind: FsEventKind::RunScheduledTask { key: task.key },
-        })
-        .await
-        .map_err(|_| AppError::InternalError("Scheduled task worker is unavailable".into()))?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn stop_task(
@@ -1608,12 +1795,12 @@ async fn get_release_notes(Extension(_auth): Extension<AuthenticatedUser>) -> im
 async fn get_release_notes_versions(
     Extension(_auth): Extension<AuthenticatedUser>,
 ) -> impl IntoResponse {
-    // A standalone Linger installation has no Emby update feed.  Expose the
+    // A standalone Linlang installation has no Emby update feed.  Expose the
     // running compatible release using the exact PackageVersionInfo fields
     // returned by Emby instead of inventing a historical release record.
     Json(json!([{
-        "name": linger_version(),
-        "versionStr": linger_version(),
+        "name": linlang_version(),
+        "versionStr": linlang_version(),
         "classification": "Release",
     }]))
 }
@@ -1826,113 +2013,7 @@ async fn get_available_library_options(
     }))
 }
 
-/// Emby's baseline options supplied to a newly created video library.
-///
-/// Clients may omit `LibraryOptions` when creating a virtual folder, but the
-/// server must still persist the same defaults returned by AvailableOptions.
-pub fn default_library_options(content_type: &str) -> Value {
-    let is_tv = content_type.eq_ignore_ascii_case("tvshows");
-    let default_type_options = if is_tv {
-        vec![
-            default_type_option("Series", vec!["TheMovieDb"], vec!["TheMovieDb"]),
-            default_type_option("Season", vec!["TheMovieDb"], vec!["TheMovieDb"]),
-            default_type_option(
-                "Episode",
-                vec!["TheMovieDb"],
-                vec!["TheMovieDb", "Image Capture"],
-            ),
-        ]
-    } else {
-        vec![default_type_option(
-            "Movie",
-            vec!["TheMovieDb"],
-            vec!["TheMovieDb"],
-        )]
-    };
-
-    json!({
-        "EnableArchiveMediaFiles": false,
-        "EnablePhotos": true,
-        "EnableRealtimeMonitor": true,
-        "EnableMarkerDetection": false,
-        "EnableMarkerDetectionDuringLibraryScan": false,
-        "IntroDetectionFingerprintLength": 10,
-        "EnableChapterImageExtraction": false,
-        "ExtractChapterImagesDuringLibraryScan": false,
-        "DownloadImagesInAdvance": false,
-        "CacheImages": false,
-        "ExcludeFromSearch": false,
-        "EnablePlexIgnore": false,
-        "PathInfos": [],
-        "IgnoreHiddenFiles": false,
-        "IgnoreFileExtensions": [],
-        "SaveLocalMetadata": false,
-        "SaveMetadataHidden": false,
-        "SaveLocalThumbnailSets": false,
-        "ImportPlaylists": true,
-        "EnableAutomaticSeriesGrouping": true,
-        "ShareEmbeddedMusicAlbumImages": true,
-        "EnableEmbeddedTitles": false,
-        "EnableAudioResume": false,
-        "AutoGenerateChapters": true,
-        "MergeTopLevelFolders": false,
-        "AutoGenerateChapterIntervalMinutes": 5,
-        "AutomaticRefreshIntervalDays": 0,
-        "PlaceholderMetadataRefreshIntervalDays": 0,
-        "PreferredMetadataLanguage": "zh-CN",
-        "ContentType": content_type,
-        "MetadataSavers": [],
-        "DisabledLocalMetadataReaders": [],
-        "DisabledLyricsFetchers": [],
-        "SaveLyricsWithMedia": true,
-        "LyricsDownloadMaxAgeDays": 180,
-        "LyricsFetcherOrder": [],
-        "LyricsDownloadLanguages": [],
-        "DisabledSubtitleFetchers": ["Open Subtitles"],
-        "SubtitleFetcherOrder": [],
-        "SkipSubtitlesIfEmbeddedSubtitlesPresent": false,
-        "SkipSubtitlesIfAudioTrackMatches": false,
-        "SubtitleDownloadLanguages": [],
-        "SubtitleDownloadMaxAgeDays": 180,
-        "RequirePerfectSubtitleMatch": true,
-        "SaveSubtitlesWithMedia": true,
-        "ForcedSubtitlesOnly": false,
-        "HearingImpairedSubtitlesOnly": false,
-        "TypeOptions": default_type_options,
-        "CollapseSingleItemFolders": false,
-        "ForceCollapseSingleItemFolders": false,
-        "EnableAdultMetadata": false,
-        "ImportCollections": false,
-        "EnableMultiVersionByFiles": true,
-        "EnableMultiVersionByMetadata": true,
-        "EnableMultiPartItems": true,
-        "MinCollectionItems": 2,
-        "MinResumePct": 2,
-        "MaxResumePct": 90,
-        "MinResumeDurationSeconds": 120,
-        "ThumbnailImagesIntervalSeconds": -1,
-        "SampleIgnoreSize": 314572800
-    })
-}
-
-/// Fill in defaults for records created by early Linger versions without
-/// replacing explicitly saved options, including an empty `TypeOptions` list.
-pub fn effective_library_options(options: &Value, content_type: &str) -> Value {
-    let mut effective = default_library_options(content_type);
-    let Some(configured) = options.as_object() else {
-        return effective;
-    };
-    let Some(target) = effective.as_object_mut() else {
-        return effective;
-    };
-    for (key, value) in configured {
-        if key == "TypeOptions" && value.as_array().is_some_and(Vec::is_empty) {
-            continue;
-        }
-        target.insert(key.clone(), value.clone());
-    }
-    effective
-}
+pub use emby_core::library_options::{default_library_options, effective_library_options};
 
 fn provider(name: &str, default_enabled: bool, features: Vec<&str>) -> serde_json::Value {
     serde_json::json!({
@@ -1955,21 +2036,6 @@ fn available_type_option(
         "ImageFetchers": image_fetchers,
         "SupportedImageTypes": supported_images,
         "DefaultImageOptions": default_image_options,
-    })
-}
-
-fn default_type_option(
-    item_type: &str,
-    metadata_fetchers: Vec<&str>,
-    image_fetchers: Vec<&str>,
-) -> serde_json::Value {
-    serde_json::json!({
-        "Type": item_type,
-        "MetadataFetchers": metadata_fetchers,
-        "MetadataFetcherOrder": [],
-        "ImageFetchers": image_fetchers,
-        "ImageFetcherOrder": [],
-        "ImageOptions": [],
     })
 }
 
@@ -1997,7 +2063,8 @@ mod tests {
     use super::{
         config_section_defaults, config_section_setting_key, config_value_matches_default,
         default_library_options, effective_library_options, endpoint_info, ip_matches_network,
-        normalize_mac_address, provider_credential_status, server_feature_denied_message,
+        normalize_mac_address, resolved_hardware_acceleration_setting,
+        server_feature_denied_message,
     };
     use serde_json::json;
     use std::collections::HashMap;
@@ -2029,27 +2096,28 @@ mod tests {
     }
 
     #[test]
-    fn provider_credential_uses_application_default_without_user_key() {
-        let status = provider_credential_status(
-            &HashMap::new(),
-            "tmdb_api_key",
-            Some("application-key".into()),
+    fn hardware_acceleration_setting_resolves_explicit_and_legacy_values() {
+        assert_eq!(
+            resolved_hardware_acceleration_setting(&HashMap::new()),
+            "none"
         );
-
-        assert_eq!(status.effective.as_deref(), Some("application-key"));
-        assert!(!status.override_configured);
-        assert!(status.using_application_default);
-    }
-
-    #[test]
-    fn provider_credential_prefers_user_override() {
-        let settings = HashMap::from([("tmdb_api_key".into(), "user-key".into())]);
-        let status =
-            provider_credential_status(&settings, "tmdb_api_key", Some("application-key".into()));
-
-        assert_eq!(status.effective.as_deref(), Some("user-key"));
-        assert!(status.override_configured);
-        assert!(!status.using_application_default);
+        assert_eq!(
+            resolved_hardware_acceleration_setting(&HashMap::from([(
+                "configuration_section_Encoding_EnableHardwareEncoding".into(),
+                "true".into()
+            )])),
+            "auto"
+        );
+        assert_eq!(
+            resolved_hardware_acceleration_setting(&HashMap::from([
+                ("hardware_acceleration".into(), "vaapi".into()),
+                (
+                    "configuration_section_Encoding_EnableHardwareEncoding".into(),
+                    "false".into()
+                )
+            ])),
+            "vaapi"
+        );
     }
 
     #[test]

@@ -23,14 +23,12 @@ export interface LibraryOptions {
   EnableMarkerDetection: boolean
   EnableMarkerDetectionDuringLibraryScan: boolean
   IntroDetectionFingerprintLength: number
-  // Linger-specific post-scan automation. The prefix prevents collisions with
-  // Emby's LibraryOptions contract while remaining safe for Emby clients to ignore.
-  LingerExtractMediaInfoDuringLibraryScan: boolean
-  LingerRefreshMetadataDuringLibraryScan: boolean
-  LingerPostScanTaskConcurrency: number
+  // Linlang-specific post-scan automation flags (managed on 「媒体增强」 page).
+  LinlangExtractMediaInfoDuringLibraryScan: boolean
+  LinlangRefreshMetadataDuringLibraryScan: boolean
   // When deleting a .strm item, also delete its resolved local target file.
   // URLs are never fetched or deleted.
-  LingerDeepDelete: boolean
+  LinlangDeepDelete: boolean
   EnableChapterImageExtraction: boolean
   ExtractChapterImagesDuringLibraryScan: boolean
   DownloadImagesInAdvance: boolean
@@ -44,12 +42,12 @@ export interface LibraryOptions {
   // 文件处理
   IgnoreHiddenFiles: boolean
   IgnoreFileExtensions: string[]
-  SampleIgnoreSize: number  // bytes，默认 314572800 (300MB)
+  SampleIgnoreSize: number // bytes，默认 314572800 (300MB)
 
   // 元数据存储
   SaveLocalMetadata: boolean
+  SaveArtworkIntoMediaFolders: boolean
   SaveMetadataHidden: boolean
-  SaveLocalThumbnailSets: boolean
   ImportPlaylists: boolean
 
   // 自动组合
@@ -70,7 +68,7 @@ export interface LibraryOptions {
   AutomaticRefreshIntervalDays: number
   PlaceholderMetadataRefreshIntervalDays: number
 
-  // 元数据语言
+  // 元数据语言与分级地区
   PreferredMetadataLanguage: string
   PreferredImageLanguage: string
   ContentType: string
@@ -102,7 +100,7 @@ export interface LibraryOptions {
   ForcedSubtitlesOnly: boolean
   HearingImpairedSubtitlesOnly: boolean
 
-  // 合集
+  // 合集与成人内容
   EnableAdultMetadata: boolean
   ImportCollections: boolean
   MinCollectionItems: number
@@ -126,10 +124,9 @@ export const DEFAULT_LIBRARY_OPTIONS: LibraryOptions = {
   EnableMarkerDetection: false,
   EnableMarkerDetectionDuringLibraryScan: false,
   IntroDetectionFingerprintLength: 10,
-  LingerExtractMediaInfoDuringLibraryScan: true,
-  LingerRefreshMetadataDuringLibraryScan: true,
-  LingerPostScanTaskConcurrency: 2,
-  LingerDeepDelete: false,
+  LinlangExtractMediaInfoDuringLibraryScan: false,
+  LinlangRefreshMetadataDuringLibraryScan: true,
+  LinlangDeepDelete: false,
   EnableChapterImageExtraction: false,
   ExtractChapterImagesDuringLibraryScan: false,
   DownloadImagesInAdvance: false,
@@ -141,8 +138,8 @@ export const DEFAULT_LIBRARY_OPTIONS: LibraryOptions = {
   IgnoreFileExtensions: [],
   SampleIgnoreSize: 314572800,
   SaveLocalMetadata: false,
+  SaveArtworkIntoMediaFolders: false,
   SaveMetadataHidden: false,
-  SaveLocalThumbnailSets: false,
   ImportPlaylists: true,
   EnableAutomaticSeriesGrouping: true,
   ShareEmbeddedMusicAlbumImages: true,
@@ -158,10 +155,10 @@ export const DEFAULT_LIBRARY_OPTIONS: LibraryOptions = {
   EnableMultiPartItems: true,
   AutomaticRefreshIntervalDays: 0,
   PlaceholderMetadataRefreshIntervalDays: 0,
-  PreferredMetadataLanguage: 'zh-CN',
-  PreferredImageLanguage: 'zh-CN',
+  PreferredMetadataLanguage: '',
+  PreferredImageLanguage: '',
   ContentType: '',
-  MetadataCountryCode: 'US',
+  MetadataCountryCode: '',
   MetadataSavers: [],
   DisabledLocalMetadataReaders: [],
   LocalMetadataReaderOrder: [],
@@ -181,7 +178,7 @@ export const DEFAULT_LIBRARY_OPTIONS: LibraryOptions = {
   ForcedSubtitlesOnly: true,
   HearingImpairedSubtitlesOnly: false,
   EnableAdultMetadata: false,
-  ImportCollections: true,
+  ImportCollections: false,
   MinCollectionItems: 2,
   MinResumePct: 3,
   MaxResumePct: 90,
@@ -230,6 +227,45 @@ export const DEFAULT_TYPE_OPTIONS: Record<string, TypeOption[]> = {
   ],
 }
 
+export const DEFAULT_IMAGE_OPTIONS_BY_TYPE: Record<string, ImageOption[]> = {
+  Movie: [
+    { Type: 'Primary', Limit: 1, MinWidth: 0 },
+    { Type: 'Backdrop', Limit: 1, MinWidth: 1280 },
+    { Type: 'Logo', Limit: 1, MinWidth: 0 },
+    { Type: 'Thumb', Limit: 1, MinWidth: 0 },
+    { Type: 'Banner', Limit: 0, MinWidth: 0 },
+    { Type: 'Disc', Limit: 0, MinWidth: 0 },
+    { Type: 'Art', Limit: 0, MinWidth: 0 },
+  ],
+  Series: [
+    { Type: 'Primary', Limit: 1, MinWidth: 0 },
+    { Type: 'Backdrop', Limit: 1, MinWidth: 1280 },
+    { Type: 'Logo', Limit: 1, MinWidth: 0 },
+    { Type: 'Thumb', Limit: 1, MinWidth: 0 },
+    { Type: 'Banner', Limit: 0, MinWidth: 0 },
+    { Type: 'Art', Limit: 0, MinWidth: 0 },
+  ],
+  Season: [
+    { Type: 'Primary', Limit: 1, MinWidth: 0 },
+    { Type: 'Backdrop', Limit: 0, MinWidth: 1280 },
+    { Type: 'Thumb', Limit: 0, MinWidth: 0 },
+    { Type: 'Banner', Limit: 0, MinWidth: 0 },
+  ],
+  Episode: [
+    { Type: 'Primary', Limit: 1, MinWidth: 0 },
+  ],
+}
+
+export const IMAGE_TYPE_LABELS: Record<string, string> = {
+  Primary: '主图 / 海报',
+  Backdrop: '背景图',
+  Logo: 'Logo',
+  Thumb: '缩略图',
+  Banner: '横幅',
+  Disc: '光盘图',
+  Art: '艺术图',
+}
+
 // 可用的元数据提供者（按内容类型）
 export const METADATA_FETCHERS: Record<string, Record<string, string[]>> = {
   movies: {
@@ -254,60 +290,50 @@ export const IMAGE_FETCHERS: Record<string, Record<string, string[]>> = {
 }
 
 export const LOCAL_METADATA_READERS = ['Nfo']
-export const SUBTITLE_FETCHERS = ['Open Subtitles']
 
 export const METADATA_LANGUAGES = [
-  { value: 'zh-CN', label: 'Chinese Simplified' },
-  { value: 'zh-TW', label: 'Chinese Traditional' },
+  { value: 'zh-CN', label: '简体中文 (zh-CN)' },
+  { value: 'zh-TW', label: '繁体中文 (zh-TW)' },
   { value: 'en', label: 'English' },
-  { value: 'ja', label: 'Japanese' },
-  { value: 'ko', label: 'Korean' },
-  { value: 'fr', label: 'French' },
-  { value: 'de', label: 'German' },
-  { value: 'es', label: 'Spanish' },
-  { value: 'it', label: 'Italian' },
-  { value: 'pt', label: 'Portuguese' },
-  { value: 'ru', label: 'Russian' },
+  { value: 'ja', label: '日本語' },
+  { value: 'ko', label: '한국어' },
+  { value: 'fr', label: 'Français' },
+  { value: 'de', label: 'Deutsch' },
+  { value: 'es', label: 'Español' },
+  { value: 'it', label: 'Italiano' },
+  { value: 'pt', label: 'Português' },
+  { value: 'ru', label: 'Русский' },
 ]
 
-export const COUNTRY_CODES = [
-  { value: 'US', label: '美国' },
-  { value: 'CN', label: '中国' },
-  { value: 'JP', label: '日本' },
-  { value: 'KR', label: '韩国' },
-  { value: 'GB', label: '英国' },
-  { value: 'FR', label: '法国' },
-  { value: 'DE', label: '德国' },
+export const IMAGE_LANGUAGE_OPTIONS = [
+  { value: '', label: '跟随元数据语言' },
+  { value: 'none', label: '优先无字图' },
+  { value: 'zh-CN', label: '简体中文' },
+  { value: 'zh-TW', label: '繁体中文' },
+  { value: 'en', label: 'English' },
+  { value: 'ja', label: '日本語' },
+  { value: 'ko', label: '한국어' },
 ]
 
-export const SUBTITLE_LANGUAGES = [
-  { value: 'zho', label: '中文' },
-  { value: 'eng', label: '英语' },
-  { value: 'jpn', label: '日语' },
-  { value: 'kor', label: '韩语' },
-]
-
-export const SUBTITLE_MAX_AGE_OPTIONS = [
-  { value: 30, label: '30天' },
-  { value: 60, label: '60天' },
-  { value: 90, label: '90天' },
-  { value: 180, label: '180天' },
-  { value: 365, label: '365天' },
-  { value: 0, label: '从不' },
+export const AUTO_REFRESH_INTERVAL_OPTIONS = [
+  { value: '0', label: '从不' },
+  { value: '30', label: '每 30 天' },
+  { value: '60', label: '每 60 天' },
+  { value: '90', label: '每 90 天' },
 ]
 
 export const THUMBNAIL_INTERVAL_OPTIONS = [
-  { value: 10, label: '每10秒' },
+  { value: 10, label: '每 10 秒' },
   { value: -1, label: '章节标记' },
 ]
 
 export const COLLECTION_TYPES = [
-  { value: 'movies', label: '电影', icon: '🎬' },
-  { value: 'tvshows', label: '电视剧', icon: '📺' },
-  { value: 'music', label: '音乐', icon: '🎵', unsupported: true },
-  { value: 'books', label: '图书', icon: '📚', unsupported: true },
-  { value: 'audiobooks', label: '有声书', icon: '🎧', unsupported: true },
-  { value: 'musicvideos', label: '音乐视频', icon: '🎸', unsupported: true },
-  { value: 'homevideos', label: '家庭视频', icon: '🏠', unsupported: true },
-  { value: 'mixed', label: '混合内容', icon: '📦', unsupported: true },
+  { value: 'movies', label: '电影' },
+  { value: 'tvshows', label: '电视剧' },
+  { value: 'music', label: '音乐', unsupported: true },
+  { value: 'books', label: '图书', unsupported: true },
+  { value: 'audiobooks', label: '有声书', unsupported: true },
+  { value: 'musicvideos', label: '音乐视频', unsupported: true },
+  { value: 'homevideos', label: '家庭视频', unsupported: true },
+  { value: 'mixed', label: '混合内容', unsupported: true },
 ]

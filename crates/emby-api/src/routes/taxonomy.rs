@@ -15,8 +15,6 @@ use serde_json::{Value, json};
 use sha2::Digest;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
-#[cfg(test)]
-use std::{io::Cursor, path::PathBuf};
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::middleware::public_ids::resolve_optional_parent_id;
@@ -162,17 +160,29 @@ async fn taxonomy_values_for_query(
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
     let policy_user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
-    let visible = visible_library_ids(state, policy_user_id).await?;
+    let access = crate::routes::access::UserAccessContext::load(state, policy_user_id).await?;
+    let visible = access.visible_library_ids;
+    let rating_limit = access.parental_rating_limit;
+    let policy_tags = access
+        .tag_visibility_policy
+        .as_ref()
+        .map(|p| p.tags.as_slice());
+    let policy_inclusive = access
+        .tag_visibility_policy
+        .as_ref()
+        .is_some_and(|p| p.inclusive);
     let mut cache_library_ids = visible.clone();
     cache_library_ids.sort_unstable();
     let mut cache_types = include_types.clone().unwrap_or_default();
     cache_types.sort();
+    let mut cache_tags = policy_tags.unwrap_or_default().to_vec();
+    cache_tags.sort();
     // Genre and studio aggregation expands every matching JSONB metadata
     // array. The resulting set is small, but the query is O(catalogue size),
     // so cache the complete scoped value set before API paging/search is
     // applied. This mirrors the existing cached People taxonomy path.
     let cache_key = format!(
-        "taxonomy-values:{cache_kind}:libraries={}:parent={}:recursive={}:types={}",
+        "taxonomy-values:{cache_kind}:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}",
         hex::encode(sha2::Sha256::digest(
             cache_library_ids
                 .iter()
@@ -182,11 +192,13 @@ async fn taxonomy_values_for_query(
         parent_id.map(|id| id.to_string()).unwrap_or_default(),
         q.recursive.unwrap_or(true),
         cache_types.join(","),
+        rating_limit,
+        cache_tags.join(","),
     );
     if let Some(values) = cached_taxonomy_values(state, policy_user_id, &cache_key).await {
         return Ok(values);
     }
-    let cache_lock = state.media_read_cache_lock(cache_key.clone()).await;
+    let cache_lock = state.media_read_cache_lock(cache_key.clone());
     let _cache_lock_guard = cache_lock.lock().await;
     if let Some(values) = cached_taxonomy_values(state, policy_user_id, &cache_key).await {
         return Ok(values);
@@ -199,6 +211,9 @@ async fn taxonomy_values_for_query(
         include_types.as_deref(),
         parent_id,
         q.recursive.unwrap_or(true),
+        rating_limit,
+        policy_tags,
+        policy_inclusive,
     )
     .await?;
     state
@@ -331,47 +346,6 @@ where
     Ok(rows.into_iter().collect())
 }
 
-#[cfg(test)]
-fn build_auto_genre_poster(paths: Vec<PathBuf>) -> AppResult<Option<(Vec<u8>, Vec<usize>)>> {
-    let mut tiles = Vec::with_capacity(4);
-    let mut source_indexes = Vec::with_capacity(4);
-    for (index, path) in paths.into_iter().enumerate() {
-        let Ok(source) = image::open(path) else {
-            continue;
-        };
-        let source = source.to_rgb8();
-        let (width, height) = source.dimensions();
-        let side = width.min(height);
-        let left = (width - side) / 2;
-        let top = (height - side) / 2;
-        tiles.push(image::imageops::crop_imm(&source, left, top, side, side).to_image());
-        source_indexes.push(index);
-        if tiles.len() == 4 {
-            break;
-        }
-    }
-    if tiles.is_empty() {
-        return Ok(None);
-    }
-
-    let mut canvas = image::RgbImage::new(600, 600);
-    // Emby keeps a 2x2 genre image even when the library only has one to
-    // three suitable posters. Repeat the available artwork in source order;
-    // `source_indexes` intentionally stays unique for cache invalidation.
-    for index in 0..4 {
-        let crop = &tiles[index % tiles.len()];
-        let tile = image::imageops::resize(crop, 300, 300, image::imageops::FilterType::Lanczos3);
-        let x = if index % 2 == 0 { 0 } else { 300 };
-        let y = if index < 2 { 0 } else { 300 };
-        image::imageops::replace(&mut canvas, &tile, x, y);
-    }
-    let mut output = Cursor::new(Vec::new());
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 90)
-        .encode_image(&image::DynamicImage::ImageRgb8(canvas))
-        .map_err(|error| AppError::InternalError(format!("Cannot encode genre poster: {error}")))?;
-    Ok(Some((output.into_inner(), source_indexes)))
-}
-
 async fn ensure_visible_genre(
     state: &ApiState,
     auth: &AuthenticatedUser,
@@ -402,16 +376,29 @@ async fn visible_taxonomy_value(
 ) -> AppResult<(String, chrono::DateTime<chrono::Utc>)> {
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
-    let visible = visible_library_ids(state, taxonomy_user_id(auth, q.user_id.as_deref())?).await?;
+    let access = crate::routes::access::UserAccessContext::load(
+        state,
+        taxonomy_user_id(auth, q.user_id.as_deref())?,
+    )
+    .await?;
     let found = emby_db::repo::taxonomy::find_visible_value(
         &state.db,
         db_taxonomy_kind(kind),
-        &visible,
+        &access.visible_library_ids,
         &video_item_types(),
         include_types.as_deref(),
         parent_id,
         q.recursive.unwrap_or(true),
         requested_name,
+        access.parental_rating_limit,
+        access
+            .tag_visibility_policy
+            .as_ref()
+            .map(|p| p.tags.as_slice()),
+        access
+            .tag_visibility_policy
+            .as_ref()
+            .is_some_and(|p| p.inclusive),
     )
     .await?
     .ok_or_else(taxonomy_detail_not_found)?;
@@ -496,7 +483,9 @@ fn taxonomy_detail_item(
     object.entry("RemoteTrailers").or_insert_with(|| json!([]));
     object.entry("Taglines").or_insert_with(|| json!([]));
     if include_user_data {
-        object.insert("UserData".into(), default_user_data_json());
+        object
+            .entry("UserData")
+            .or_insert_with(default_user_data_json);
     } else {
         object.remove("UserData");
     }
@@ -553,8 +542,7 @@ fn paged_taxonomy_values(values: Vec<String>, q: &TaxonomyQuery) -> PagedTaxonom
         .search_term
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase);
+        .filter(|value| !value.is_empty());
     let mut unique = BTreeMap::<String, String>::new();
     for value in values {
         let value = value.trim();
@@ -562,8 +550,7 @@ fn paged_taxonomy_values(values: Vec<String>, q: &TaxonomyQuery) -> PagedTaxonom
             continue;
         }
         if search
-            .as_ref()
-            .is_some_and(|term| !value.to_ascii_lowercase().contains(term))
+            .is_some_and(|term| !emby_core::chinese::matches_chinese_search(&[Some(value)], term))
         {
             continue;
         }
@@ -599,13 +586,29 @@ async fn person_taxonomy_page_for_query(
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
     let user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
-    let visible = visible_library_ids(state, user_id).await?;
+    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+    let visible = access.visible_library_ids;
+    let rating_limit = access.parental_rating_limit;
+    let policy_tags = access
+        .tag_visibility_policy
+        .as_ref()
+        .map(|p| p.tags.as_slice());
+    let policy_inclusive = access
+        .tag_visibility_policy
+        .as_ref()
+        .is_some_and(|p| p.inclusive);
     let search = q
         .search_term
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(str::to_lowercase);
+    let enable_chinese_search = state
+        .runtime_config
+        .read()
+        .await
+        .enhancements
+        .enable_chinese_search;
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     let descending = SortDirection::parse_first(q.sort_order.as_deref()).is_descending();
@@ -613,8 +616,10 @@ async fn person_taxonomy_page_for_query(
     cache_library_ids.sort_unstable();
     let mut cache_types = include_types.clone().unwrap_or_default();
     cache_types.sort();
+    let mut cache_tags = policy_tags.unwrap_or_default().to_vec();
+    cache_tags.sort();
     let cache_key = format!(
-        "person-taxonomy:libraries={}:parent={}:recursive={}:types={}:search={}:desc={descending}:start={start}:limit={limit}",
+        "person-taxonomy:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}:search={}:zh={enable_chinese_search}:desc={descending}:start={start}:limit={limit}",
         hex::encode(sha2::Sha256::digest(
             cache_library_ids
                 .iter()
@@ -624,6 +629,8 @@ async fn person_taxonomy_page_for_query(
         parent_id.map(|id| id.to_string()).unwrap_or_default(),
         q.recursive.unwrap_or(true),
         cache_types.join(","),
+        rating_limit,
+        cache_tags.join(","),
         search.as_deref().unwrap_or_default(),
     );
     if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
@@ -648,7 +655,7 @@ async fn person_taxonomy_page_for_query(
     // A people page can aggregate tens of thousands of credits.  Coalesce a
     // cold shared-cache miss so concurrent browse clients do not all execute
     // the same DISTINCT/materialized taxonomy query.
-    let cache_lock = state.media_read_cache_lock(cache_key.clone()).await;
+    let cache_lock = state.media_read_cache_lock(cache_key.clone());
     let _cache_lock_guard = cache_lock.lock().await;
     if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
         let items = value
@@ -676,7 +683,11 @@ async fn person_taxonomy_page_for_query(
         include_types.as_deref(),
         parent_id,
         q.recursive.unwrap_or(true),
+        rating_limit,
+        policy_tags,
+        policy_inclusive,
         search.as_deref(),
+        enable_chinese_search,
         descending,
         start,
         limit,
@@ -803,19 +814,29 @@ async fn list_persons(
     let user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
     let favorite_filter = taxonomy_requested_is_favorite(&q);
     if let Some(is_favorite) = favorite_filter {
-        let visible_libraries = visible_library_ids(&state, user_id).await?;
+        let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
         let search_term = q
             .search_term
             .as_deref()
             .map(str::trim)
             .filter(|term| !term.is_empty());
         let sort_spec = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
+        let enable_chinese_search = state
+            .runtime_config
+            .read()
+            .await
+            .enhancements
+            .enable_chinese_search;
         let rows = emby_db::repo::people::list_page_by_favorite_in_libraries(
             &state.db,
             user_id,
             is_favorite,
-            &visible_libraries,
+            &access.visible_library_ids,
+            access.parental_rating_limit,
+            access.policy_tags(),
+            access.policy_inclusive(),
             search_term,
+            enable_chinese_search,
             sort_spec.is_primary_date_created(),
             sort_spec.primary_direction.is_descending(),
             q.start_index.unwrap_or(0),
@@ -826,8 +847,12 @@ async fn list_persons(
             &state.db,
             user_id,
             is_favorite,
-            &visible_libraries,
+            &access.visible_library_ids,
+            access.parental_rating_limit,
+            access.policy_tags(),
+            access.policy_inclusive(),
             search_term,
+            enable_chinese_search,
         )
         .await?;
         let mut items = rows
@@ -871,7 +896,7 @@ async fn list_persons(
     .into_iter()
     .map(|person| {
         (
-            person.name.to_ascii_lowercase(),
+            person.name.to_lowercase(),
             person_record_to_dto(
                 person_record_from_stored(person),
                 Some(state.config.server_id.as_str()),
@@ -891,7 +916,7 @@ async fn list_persons(
     };
     let mut items = Vec::new();
     for name in &names.items {
-        if let Some(person) = stored_people.get(&name.to_ascii_lowercase()).cloned() {
+        if let Some(person) = stored_people.get(&name.to_lowercase()).cloned() {
             let mut item =
                 project_item_dto(person, ItemProjection::Person, q.fields.as_deref(), None);
             if has_explicit_query_user_id(&q) {
@@ -906,6 +931,7 @@ async fn list_persons(
         } else {
             let mut item = json!({
                 "Name": name,
+                "Id": taxonomy_id("Person", name),
                 "Type": "Person",
                 "ImageTags": {},
                 "BackdropImageTags": [],
@@ -1094,15 +1120,24 @@ async fn list_official_ratings(
     if taxonomy_requested_is_favorite(&q) == Some(true) {
         return Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })));
     }
-    let visible_libraries = visible_library_ids(&state, policy_user_id).await?;
+    let access = crate::routes::access::UserAccessContext::load(&state, policy_user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
     let rows = emby_db::repo::taxonomy::list_official_ratings(
         &state.db,
-        &visible_libraries,
+        &access.visible_library_ids,
         include_types.as_deref(),
         parent_id,
         q.recursive.unwrap_or(true),
+        access.parental_rating_limit,
+        access
+            .tag_visibility_policy
+            .as_ref()
+            .map(|p| p.tags.as_slice()),
+        access
+            .tag_visibility_policy
+            .as_ref()
+            .is_some_and(|p| p.inclusive),
     )
     .await?;
     let page = paged_taxonomy_values(rows, &q);
@@ -1179,7 +1214,7 @@ async fn serve_genre_image(
                 {
                     tracing::warn!(genre_id = %genre.id, %db_error, "Cannot remove stale genre image row");
                 }
-                return missing_genre_image_response(name, image_type, true);
+                return missing_genre_image_response(name, image_type, include_body);
             }
             Err(error) => {
                 tracing::warn!(path = %path, kind = ?error.kind(), %error, "Cannot read stored genre image");
@@ -1279,16 +1314,11 @@ async fn serve_taxonomy_image(
 #[cfg(test)]
 mod tests {
     use super::{
-        TaxonomyQuery, build_auto_genre_poster, default_user_data_json, genre_owner_id,
-        taxonomy_detail_item, taxonomy_requested_is_favorite,
+        TaxonomyQuery, default_user_data_json, genre_owner_id, taxonomy_detail_item,
+        taxonomy_requested_is_favorite,
     };
     use chrono::TimeZone;
-    use image::{GenericImageView, Rgb, RgbImage};
     use serde_json::json;
-    use std::{
-        fs,
-        time::{SystemTime, UNIX_EPOCH},
-    };
 
     #[test]
     fn genre_owner_id_is_stable_and_case_insensitive() {
@@ -1365,100 +1395,5 @@ mod tests {
 
         assert!(detail.get("SupportsSync").is_none());
         assert_eq!(detail["UserData"], default_user_data_json());
-    }
-
-    #[test]
-    fn automatic_genre_poster_is_a_square_four_tile_jpeg() {
-        let dir = std::env::temp_dir().join(format!(
-            "linger-genre-poster-test-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
-        let paths = colors
-            .iter()
-            .enumerate()
-            .map(|(index, color)| {
-                let path = dir.join(format!("{index}.png"));
-                RgbImage::from_pixel(400, 600, Rgb(*color))
-                    .save(&path)
-                    .unwrap();
-                path
-            })
-            .collect::<Vec<_>>();
-
-        let (poster, source_indexes) = build_auto_genre_poster(paths).unwrap().unwrap();
-        let decoded = image::load_from_memory(&poster).unwrap();
-        assert_eq!(decoded.dimensions(), (600, 600));
-        assert!(poster.starts_with(&[0xff, 0xd8, 0xff]));
-        assert_eq!(source_indexes, vec![0, 1, 2, 3]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn automatic_genre_poster_skips_an_unreadable_source_image() {
-        let dir = std::env::temp_dir().join(format!(
-            "linger-genre-poster-invalid-source-test-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let mut paths = Vec::new();
-        for index in 0..5 {
-            let path = dir.join(format!("{index}.png"));
-            if index == 1 {
-                fs::write(&path, b"not a valid image").unwrap();
-            } else {
-                RgbImage::from_pixel(400, 600, Rgb([index as u8, 64, 192]))
-                    .save(&path)
-                    .unwrap();
-            }
-            paths.push(path);
-        }
-
-        let (poster, source_indexes) = build_auto_genre_poster(paths).unwrap().unwrap();
-        assert!(poster.starts_with(&[0xff, 0xd8, 0xff]));
-        assert_eq!(source_indexes, vec![0, 2, 3, 4]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn automatic_genre_poster_repeats_available_source_tiles() {
-        let dir = std::env::temp_dir().join(format!(
-            "linger-genre-poster-repeat-test-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let first = dir.join("first.png");
-        let second = dir.join("second.png");
-        RgbImage::from_pixel(400, 600, Rgb([255, 0, 0]))
-            .save(&first)
-            .unwrap();
-        RgbImage::from_pixel(400, 600, Rgb([0, 255, 0]))
-            .save(&second)
-            .unwrap();
-
-        let (poster, source_indexes) = build_auto_genre_poster(vec![first, second])
-            .unwrap()
-            .unwrap();
-        let decoded = image::load_from_memory(&poster).unwrap().to_rgb8();
-        assert_eq!(source_indexes, vec![0, 1]);
-        for (x, y, expected_channel) in [(150, 150, 0), (450, 150, 1), (150, 450, 0), (450, 450, 1)]
-        {
-            let pixel = decoded.get_pixel(x, y);
-            assert!(
-                pixel[expected_channel] > 180,
-                "tile at ({x}, {y}) was {pixel:?}"
-            );
-        }
-        fs::remove_dir_all(dir).unwrap();
     }
 }

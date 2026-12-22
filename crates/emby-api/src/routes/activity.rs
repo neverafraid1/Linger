@@ -26,7 +26,7 @@ async fn activity_context(state: &ApiState) -> AppResult<ActivityContext> {
         .await
         .server_name
         .clone()
-        .unwrap_or_else(|| state.config.server_name.clone());
+        .unwrap_or_else(|| emby_core::config::DEFAULT_SERVER_NAME.to_string());
     let ui_culture = emby_db::repo::settings::get(&state.db, "ui_culture")
         .await?
         .unwrap_or_else(|| "zh-CN".to_string());

@@ -23,6 +23,19 @@ use crate::media_io::media_mime_type;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
 
+pub(super) fn decode_jsonb_or_default<T>(item_id: Uuid, field: &str, value: Value) -> T
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    if value.is_null() {
+        return T::default();
+    }
+    serde_json::from_value(value).unwrap_or_else(|error| {
+        tracing::warn!(%item_id, field, %error, "Corrupt JSONB column; falling back to default");
+        T::default()
+    })
+}
+
 pub fn row_to_dto(row: emby_db::models::MediaItemRow) -> BaseItemDto {
     row_to_dto_with_server_id(row, None)
 }
@@ -31,6 +44,7 @@ pub fn row_to_dto_with_server_id(
     row: emby_db::models::MediaItemRow,
     server_id: Option<&str>,
 ) -> BaseItemDto {
+    let row_id = row.id;
     let id = row.public_id.to_string();
     let item_type = row.r#type.clone();
     let presentation_unique_key =
@@ -42,9 +56,9 @@ pub fn row_to_dto_with_server_id(
     });
     let is_strm_item = is_strm_item_row(&row);
     let stored_streams: Vec<MediaStream> =
-        serde_json::from_value(row.media_streams.clone()).unwrap_or_default();
+        decode_jsonb_or_default(row_id, "media_streams", row.media_streams.clone());
     let stored_sources: Vec<MediaSourceInfo> =
-        serde_json::from_value(row.media_sources.clone()).unwrap_or_default();
+        decode_jsonb_or_default(row_id, "media_sources", row.media_sources.clone());
     let strm_has_target_info =
         is_strm_item && strm_item_has_target_media_info(&row, &stored_sources, &stored_streams);
     let media_streams = if is_strm_item && !strm_has_target_info {
@@ -59,7 +73,7 @@ pub fn row_to_dto_with_server_id(
         .and_then(|stream| stream.real_frame_rate);
     let people = normalize_people_for_item(
         &item_type,
-        serde_json::from_value(row.people.clone()).unwrap_or_default(),
+        decode_jsonb_or_default(row_id, "people", row.people.clone()),
     );
     let has_subtitles = media_streams
         .iter()
@@ -70,11 +84,11 @@ pub fn row_to_dto_with_server_id(
         Some(media_sources.len() as i32)
     };
     let image_tags: std::collections::HashMap<String, String> =
-        serde_json::from_value(row.image_tags).unwrap_or_default();
+        decode_jsonb_or_default(row_id, "image_tags", row.image_tags);
     let primary_image_tag = image_tags.get("Primary").cloned();
     let has_primary_image = primary_image_tag.is_some();
     let backdrop_image_tags: Vec<String> =
-        serde_json::from_value(row.backdrop_image_tags).unwrap_or_default();
+        decode_jsonb_or_default(row_id, "backdrop_image_tags", row.backdrop_image_tags);
     let series_name = row
         .extra_data
         .get("SeriesName")
@@ -121,11 +135,12 @@ pub fn row_to_dto_with_server_id(
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .or_else(|| row.sort_name.clone());
-    let lock_data = row
-        .extra_data
-        .get("LockData")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let lock_data = row.is_locked
+        || row
+            .extra_data
+            .get("LockData")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
     let series_primary_image_tag = row
         .extra_data
         .get("SeriesPrimaryImageTag")
@@ -313,21 +328,21 @@ pub fn row_to_dto_with_server_id(
         parent_backdrop_image_tags,
         parent_thumb_item_id,
         parent_thumb_image_tag,
-        genres: serde_json::from_value(row.genres).unwrap_or_default(),
+        genres: decode_jsonb_or_default(row_id, "genres", row.genres),
         genre_items,
         studios,
-        tags: serde_json::from_value(row.tags).unwrap_or_default(),
+        tags: decode_jsonb_or_default(row_id, "tags", row.tags),
         tag_items,
         taglines: row
             .tagline
             .into_iter()
             .filter(|value| !value.trim().is_empty())
             .collect(),
-        external_urls: serde_json::from_value(row.external_urls).unwrap_or_default(),
-        remote_trailers: serde_json::from_value(row.remote_trailers).unwrap_or_default(),
-        locked_fields: serde_json::from_value(row.locked_fields).unwrap_or_default(),
+        external_urls: decode_jsonb_or_default(row_id, "external_urls", row.external_urls),
+        remote_trailers: decode_jsonb_or_default(row_id, "remote_trailers", row.remote_trailers),
+        locked_fields: decode_jsonb_or_default(row_id, "locked_fields", row.locked_fields),
         people,
-        chapters: normalized_chapters(&row.chapters),
+        chapters: normalized_chapters_for_item(row_id, &row.chapters),
         media_streams,
         media_sources,
         date_created: Some(emby_date(row.date_created)),
@@ -588,8 +603,16 @@ pub(super) async fn item_detail_payload(
             .await;
             return Ok(value);
         }
-        let cache_lock = state.media_read_cache_lock(cache_key.clone()).await;
+        let cache_lock = state.media_read_cache_lock(cache_key.clone());
         let _cache_lock_guard = cache_lock.lock().await;
+        if let Some(value) = state.cached_item_detail_locally(&cache_key) {
+            crate::routes::media_info::queue_missing_playback_media_info(
+                state,
+                std::slice::from_ref(&row),
+            )
+            .await;
+            return Ok(value);
+        }
         if let Some(value) = state.cached_media_read_json(&cache_key).await {
             state.cache_item_detail_locally(
                 cache_key.clone(),
@@ -675,8 +698,8 @@ pub(super) fn movie_entity_unique_key(
         .map(|id| id.replace('-', ""));
 
     match server_id {
-        Some(server_id) => format!("p-linger-Movie-{entity_id}-{server_id}"),
-        None => format!("p-linger-Movie-{entity_id}"),
+        Some(server_id) => format!("p-linlang-Movie-{entity_id}-{server_id}"),
+        None => format!("p-linlang-Movie-{entity_id}"),
     }
 }
 
@@ -746,18 +769,12 @@ pub fn normalize_media_sources(
     if sources.is_empty() && video_item_media_type(&row.r#type).is_some() {
         sources.push(MediaSourceInfo::default());
     }
-    let chapters = normalized_chapters(&row.chapters);
+    let chapters = normalized_chapters_for_item(row.id, &row.chapters);
 
     let is_strm_item = is_strm_item_row(row);
     let strm_has_target_info =
         is_strm_item && strm_item_has_target_media_info(row, &sources, streams);
-    let default_path = row
-        .extra_data
-        .get("StrmTarget")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| row.path.clone());
+    let default_path = row.play_path().map(String::from);
 
     for (source_index, source) in sources.iter_mut().enumerate() {
         let path = source.path.clone().or_else(|| default_path.clone());
@@ -901,9 +918,12 @@ pub fn normalize_media_sources(
     sources
 }
 
-pub(super) fn normalized_chapters(value: &Value) -> Vec<emby_dto::media_source::ChapterInfo> {
+pub(super) fn normalized_chapters_for_item(
+    item_id: Uuid,
+    value: &Value,
+) -> Vec<emby_dto::media_source::ChapterInfo> {
     let mut chapters: Vec<emby_dto::media_source::ChapterInfo> =
-        serde_json::from_value(value.clone()).unwrap_or_default();
+        decode_jsonb_or_default(item_id, "chapters", value.clone());
     for (index, chapter) in chapters.iter_mut().enumerate() {
         chapter.chapter_index.get_or_insert(index as i32);
     }
@@ -937,11 +957,7 @@ pub(super) fn is_strm_item_row(row: &emby_db::models::MediaItemRow) -> bool {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
-    }) || row
-        .extra_data
-        .get("StrmTarget")
-        .and_then(|v| v.as_str())
-        .is_some()
+    }) || row.strm_target().is_some()
 }
 
 pub(super) fn strm_item_has_target_media_info(

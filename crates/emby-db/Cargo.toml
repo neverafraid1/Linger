@@ -12,13 +12,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
-rand = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
-testcontainers = { workspace = true }
-testcontainers-modules = { workspace = true }
 tokio = { workspace = true }
-proptest = { workspace = true }

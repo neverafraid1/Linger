@@ -1,4 +1,4 @@
-//! Translates Emby's public decimal media IDs back to Linger's internal UUIDs.
+//! Translates Emby's public decimal media IDs back to Linlang's internal UUIDs.
 
 use axum::{
     body::{Body, to_bytes},
@@ -8,8 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use emby_core::error::AppResult;
-use emby_core::state::{AppState, MediaResourceRef};
-use emby_db::PgPool;
+use emby_core::state::{AppState, MediaResourceKind, MediaResourceRef};
 use uuid::Uuid;
 
 const RESOURCE_PATH_SEGMENTS: &[&str] = &[
@@ -68,20 +67,19 @@ pub async fn rewrite_public_ids(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
+    // Axum extracts `Path<T>` parameters before `Router::layer` runs, so path
+    // segments are resolved directly inside handlers via cached helpers. Only
+    // query parameters and JSON request bodies need middleware rewriting here.
     let original = request.uri().clone();
     let path = original.path();
-    let rewritten_path = match rewrite_path(&state, path).await {
-        Ok(rewritten) => rewritten,
-        Err(error) => return error.into_response(),
-    };
     let rewritten_query = match rewrite_query(&state, path, original.query()).await {
         Ok(rewritten) => rewritten,
         Err(error) => return error.into_response(),
     };
-    if rewritten_path != path || rewritten_query.as_deref() != original.query() {
+    if rewritten_query.as_deref() != original.query() {
         let path_and_query = match rewritten_query {
-            Some(query) if !query.is_empty() => format!("{rewritten_path}?{query}"),
-            _ => rewritten_path,
+            Some(query) if !query.is_empty() => format!("{path}?{query}"),
+            _ => path.to_string(),
         };
         if let Ok(uri) = Uri::builder().path_and_query(path_and_query).build() {
             *request.uri_mut() = uri;
@@ -91,28 +89,6 @@ pub async fn rewrite_public_ids(
         return response;
     }
     next.run(request).await
-}
-
-async fn rewrite_path(state: &AppState, path: &str) -> AppResult<String> {
-    let mut segments = path.split('/').map(str::to_string).collect::<Vec<_>>();
-    for index in 1..segments.len() {
-        if !RESOURCE_PATH_SEGMENTS
-            .iter()
-            .any(|segment| segments[index - 1].eq_ignore_ascii_case(segment))
-        {
-            continue;
-        }
-        // Emby reserves these user-scoped system item IDs. They are not
-        // database media resources, even when an early local database once
-        // happened to allocate the same decimal value.
-        if is_user_system_item_path(&segments, index) {
-            continue;
-        }
-        if let Some(value) = resolve_token(state, &segments[index]).await? {
-            segments[index] = value;
-        }
-    }
-    Ok(segments.join("/"))
 }
 
 async fn rewrite_query(
@@ -190,15 +166,6 @@ async fn rewrite_query(
         .or_else(|| Some(query.to_string())))
 }
 
-fn is_user_system_item_path(segments: &[String], index: usize) -> bool {
-    index > 0
-        && segments[index - 1].eq_ignore_ascii_case("Items")
-        && segments
-            .iter()
-            .any(|segment| segment.eq_ignore_ascii_case("Users"))
-        && is_emby_system_item_id(&segments[index])
-}
-
 pub fn is_emby_system_item_id(value: &str) -> bool {
     matches!(value.trim(), "1" | "2" | "3")
 }
@@ -214,11 +181,11 @@ fn path_has_media_resource(path: &str) -> bool {
 }
 
 fn path_has_media_query_parameters(path: &str) -> bool {
-    // Skip internal Linger admin routes (for example import/backup jobs),
+    // Skip internal Linlang admin routes (for example import/backup jobs),
     // which never use Emby numeric media public IDs in query parameters.
     !path
         .split('/')
-        .any(|segment| segment.eq_ignore_ascii_case("linger"))
+        .any(|segment| segment.eq_ignore_ascii_case("linlang"))
 }
 
 fn is_media_query_key(path: &str, key: &str) -> bool {
@@ -301,7 +268,16 @@ fn path_accepts_media_body_ids(path: &str) -> bool {
     if path_has_media_resource(path) {
         return true;
     }
-    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    let mut segments = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .peekable();
+    if segments
+        .peek()
+        .is_some_and(|segment| segment.eq_ignore_ascii_case("emby"))
+    {
+        segments.next();
+    }
     segments
         .next()
         .is_some_and(|segment| segment.eq_ignore_ascii_case("sessions"))
@@ -425,12 +401,6 @@ fn replace_token_value(
     }
 }
 
-async fn resolve_token(state: &AppState, token: &str) -> AppResult<Option<String>> {
-    Ok(resolve_media_resource_id_cached(state, token)
-        .await?
-        .map(|id| id.to_string()))
-}
-
 /// Resolves all numeric IDs in a request with one database query. UUIDs are
 /// already internal IDs and retain the exact rewrite behavior without a query.
 async fn resolve_tokens(
@@ -474,28 +444,6 @@ async fn resolve_tokens(
                 .map(|id| (token.clone(), id.to_string()))
         })
         .collect())
-}
-
-/// Resolves either a legacy internal UUID or an Emby decimal media resource
-/// identifier. Path extractors are populated before Axum middleware runs, so
-/// handlers that receive a `{id}` path parameter must use this helper rather
-/// than relying on URI rewriting alone.
-pub async fn resolve_media_resource_id(pool: &PgPool, token: &str) -> AppResult<Option<Uuid>> {
-    if let Ok(id) = Uuid::parse_str(token) {
-        return Ok(Some(id));
-    }
-    let Ok(public_id) = token.parse::<i64>() else {
-        return Ok(None);
-    };
-    if public_id <= 0 {
-        return Ok(None);
-    }
-    if is_emby_system_item_id(token) {
-        return Ok(None);
-    }
-    Ok(emby_db::repo::public_ids::resolve_resource(pool, public_id)
-        .await?
-        .map(|resource| resource.id))
 }
 
 /// Resolves either an Emby decimal media resource ID or a legacy internal UUID
@@ -644,32 +592,26 @@ pub async fn resolve_optional_parent_id(
     ))
 }
 
-/// Resolves only a playable media item. Use this for playback, subtitle, and
-/// item-mutation routes where accepting a library, playlist, or collection ID
-/// would be semantically invalid even though all public IDs share a sequence.
-pub async fn resolve_media_item_id(pool: &PgPool, token: &str) -> AppResult<Option<Uuid>> {
+/// Cached resolution of a playable media item only. Rejects libraries,
+/// playlists, and collections even though all public IDs share a sequence.
+pub async fn resolve_media_item_id_cached(
+    state: &AppState,
+    token: &str,
+) -> AppResult<Option<Uuid>> {
     if let Ok(id) = Uuid::parse_str(token) {
         return Ok(Some(id));
     }
-    let Ok(public_id) = token.parse::<i64>() else {
+    let Some(resource) = resolve_media_resource_cached(state, token).await? else {
         return Ok(None);
     };
-    if public_id <= 0 {
-        return Ok(None);
-    }
-    if is_emby_system_item_id(token) {
-        return Ok(None);
-    }
-    Ok(emby_db::repo::items::get_by_public_id(pool, public_id)
-        .await?
-        .map(|item| item.id))
+    Ok((resource.kind == MediaResourceKind::MediaVersion).then_some(resource.id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        is_emby_system_item_id, is_media_query_key, is_user_system_item_path,
-        is_well_formed_media_resource_id, path_accepts_media_body_ids, path_has_media_resource,
+        is_emby_system_item_id, is_media_query_key, is_well_formed_media_resource_id,
+        path_accepts_media_body_ids, path_has_media_resource,
     };
 
     #[test]
@@ -733,20 +675,9 @@ mod tests {
     }
 
     #[test]
-    fn user_system_root_ids_are_never_rewritten_as_media_resources() {
+    fn user_system_root_ids_are_recognized() {
         assert!(is_emby_system_item_id("1"));
         assert!(is_emby_system_item_id(" 2 "));
         assert!(!is_emby_system_item_id("4"));
-
-        let user_item_path = vec![
-            "".into(),
-            "Users".into(),
-            "user".into(),
-            "Items".into(),
-            "1".into(),
-        ];
-        assert!(is_user_system_item_path(&user_item_path, 4));
-        let global_item_path = vec!["".into(), "Items".into(), "1".into()];
-        assert!(!is_user_system_item_path(&global_item_path, 2));
     }
 }

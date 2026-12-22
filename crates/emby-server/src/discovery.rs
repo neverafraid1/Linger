@@ -5,7 +5,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 
-use emby_core::state::AppState;
+use emby_core::{
+    config::{DEFAULT_DISCOVERY_BIND_ADDR, DEFAULT_SERVER_NAME},
+    state::AppState,
+};
 use serde_json::json;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
@@ -17,24 +20,18 @@ use crate::workers::wait_for_shutdown;
 const EMBY_DISCOVERY_REQUEST: &str = "who is embyserver?";
 const MAX_DISCOVERY_DATAGRAM_BYTES: usize = 512;
 
-/// Spawn the UDP LAN discovery listener when enabled in configuration.
+/// Spawn the UDP LAN discovery listener on UDP port 7359.
 ///
-/// Binding failure (for example `EADDRINUSE` when coexisting with another Emby
-/// server on host networking) logs a warning and leaves the HTTP server running.
+/// Whether incoming probes are answered (and with which advertise URL) is read
+/// dynamically from `RuntimeConfig`, so admin UI changes take effect immediately
+/// without restarting the server. Binding failure (for example `EADDRINUSE` when
+/// coexisting with another Emby server on host networking) logs a warning and
+/// leaves the HTTP server running.
 pub(crate) async fn start_lan_discovery(
     state: AppState,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
-    if !state.config.discovery_enabled {
-        debug!("LAN UDP discovery disabled by configuration");
-        return None;
-    }
-
-    let bind_addr = state.config.discovery_bind_addr.trim();
-    if bind_addr.is_empty() {
-        warn!("LAN UDP discovery enabled with empty bind address; skipping");
-        return None;
-    }
+    let bind_addr = DEFAULT_DISCOVERY_BIND_ADDR;
 
     let socket = match UdpSocket::bind(bind_addr).await {
         Ok(socket) => socket,
@@ -86,18 +83,22 @@ async fn run_discovery_loop(
             continue;
         }
 
-        let server_name = {
+        let (enabled, server_name, advertise_url) = {
             let rt = state.runtime_config.read().await;
-            rt.server_name
-                .clone()
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| state.config.server_name.clone())
+            (
+                rt.discovery_enabled,
+                rt.server_name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_SERVER_NAME.to_string()),
+                rt.discovery_advertise_url.clone(),
+            )
         };
-        let address = resolve_advertise_address(
-            state.config.discovery_advertise_url.as_deref(),
-            peer,
-            state.config.server_port,
-        );
+        if !enabled {
+            continue;
+        }
+        let address =
+            resolve_advertise_address(advertise_url.as_deref(), peer, state.config.server_port);
         let payload = build_discovery_payload(&address, &state.config.server_id, &server_name);
         if let Err(error) = socket.send_to(payload.as_bytes(), peer).await {
             debug!(%peer, %error, "Failed to send LAN UDP discovery reply");
@@ -197,7 +198,7 @@ mod tests {
                     continue;
                 }
                 let address = resolve_advertise_address(None, peer, 18096);
-                let payload = build_discovery_payload(&address, "server123", "Linger NAS");
+                let payload = build_discovery_payload(&address, "server123", "Linlang NAS");
                 server_socket
                     .send_to(payload.as_bytes(), peer)
                     .await
@@ -223,7 +224,7 @@ mod tests {
                 .unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&reply_buf[..len]).unwrap();
         assert_eq!(parsed["Id"], json!("server123"));
-        assert_eq!(parsed["Name"], json!("Linger NAS"));
+        assert_eq!(parsed["Name"], json!("Linlang NAS"));
         assert_eq!(parsed["Address"], json!("http://127.0.0.1:18096"));
         assert!(parsed["EndpointAddress"].is_null());
 

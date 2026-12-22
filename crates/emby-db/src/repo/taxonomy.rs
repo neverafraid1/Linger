@@ -37,6 +37,8 @@ fn parent_scope_sql(alias: &str, parent_param: &str, recursive_param: &str) -> S
     )
 }
 
+use crate::repo::{normalize_policy_tags, policy_filter_sql};
+
 #[allow(clippy::too_many_arguments)]
 pub async fn list_values(
     pool: &PgPool,
@@ -46,8 +48,13 @@ pub async fn list_values(
     include_item_types: Option<&[String]>,
     parent_id: Option<Uuid>,
     recursive: bool,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
 ) -> AppResult<Vec<String>> {
     let parent_scope = parent_scope_sql("media_items", "$4", "$5");
+    let policy_filter = policy_filter_sql("media_items", "$6", "$7", "$8");
+    let normalized_tags = normalize_policy_tags(policy_tags);
     let values_source = match kind {
         TaxonomyKind::People => format!(
             r#"SELECT BTRIM(credit.name) AS taxonomy_name,
@@ -57,7 +64,8 @@ pub async fn list_values(
                 WHERE media_items.type = ANY($1)
                   AND media_items.library_id = ANY($2)
                   AND ($3::text[] IS NULL OR LOWER(media_items.type) = ANY($3))
-                  AND {parent_scope}"#
+                  AND {parent_scope}
+                  AND {policy_filter}"#
         ),
         TaxonomyKind::Genres | TaxonomyKind::Studios => {
             let column = match kind {
@@ -80,7 +88,8 @@ pub async fn list_values(
                 WHERE media_items.type = ANY($1)
                   AND media_items.library_id = ANY($2)
                   AND ($3::text[] IS NULL OR LOWER(media_items.type) = ANY($3))
-                  AND {parent_scope}"#
+                  AND {parent_scope}
+                  AND {policy_filter}"#
             )
         }
     };
@@ -99,6 +108,9 @@ pub async fn list_values(
         .bind(include_item_types)
         .bind(parent_id)
         .bind(recursive)
+        .bind(parental_rating_limit)
+        .bind(normalized_tags)
+        .bind(policy_inclusive)
         .fetch_all(pool)
         .await?;
     Ok(values.into_iter().map(|(value,)| value).collect())
@@ -114,8 +126,13 @@ pub async fn find_visible_value(
     parent_id: Option<Uuid>,
     recursive: bool,
     requested_name: &str,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
 ) -> AppResult<Option<(String, DateTime<Utc>)>> {
     let parent_scope = parent_scope_sql("media_items", "$4", "$5");
+    let policy_filter = policy_filter_sql("media_items", "$7", "$8", "$9");
+    let normalized_tags = normalize_policy_tags(policy_tags);
     let source_sql = match kind {
         TaxonomyKind::People => format!(
             r#"SELECT BTRIM(credit.name), media_items.date_created
@@ -126,6 +143,7 @@ pub async fn find_visible_value(
                AND ($3::text[] IS NULL OR LOWER(media_items.type) = ANY($3))
                AND {parent_scope}
                AND LOWER(BTRIM(credit.name)) = LOWER($6)
+               AND {policy_filter}
              ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, credit.sort_order
              LIMIT 1"#
         ),
@@ -144,6 +162,7 @@ pub async fn find_visible_value(
                AND ($3::text[] IS NULL OR LOWER(media_items.type) = ANY($3))
                AND {parent_scope}
                AND LOWER(BTRIM(CASE WHEN jsonb_typeof(value) = 'string' THEN value #>> '{{}}' WHEN jsonb_typeof(value) = 'object' THEN COALESCE(value->>'Name', value->>'name', '') ELSE '' END)) = LOWER($6)
+               AND {policy_filter}
              ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, source.ordinality
              LIMIT 1"#,
             )
@@ -156,6 +175,9 @@ pub async fn find_visible_value(
         .bind(parent_id)
         .bind(recursive)
         .bind(requested_name)
+        .bind(parental_rating_limit)
+        .bind(normalized_tags)
+        .bind(policy_inclusive)
         .fetch_optional(pool)
         .await?;
     Ok(found)
@@ -225,6 +247,14 @@ pub async fn clear_genre_auto_primary(pool: &PgPool, id: Uuid) -> AppResult<()> 
     Ok(())
 }
 
+fn escape_like_substring(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn list_person_page(
     pool: &PgPool,
@@ -233,13 +263,105 @@ pub async fn list_person_page(
     include_item_types: Option<&[String]>,
     parent_id: Option<Uuid>,
     recursive: bool,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
     search: Option<&str>,
+    enable_chinese_search: bool,
     descending: bool,
     start: i64,
     limit: i64,
 ) -> AppResult<Vec<(Option<String>, i64)>> {
     let parent_scope = parent_scope_sql("media_items", "$4", "$5");
+    let policy_filter = policy_filter_sql("media_items", "$6", "$7", "$8");
+    let normalized_tags = normalize_policy_tags(policy_tags);
     let order_dir = if descending { "DESC" } else { "ASC" };
+    let search = search.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(term) = search {
+        let search_pattern = escape_like_substring(term);
+        let normalized_search = if enable_chinese_search {
+            let normalized = emby_core::chinese::normalize_search_query(term);
+            (!normalized.is_empty()).then_some(normalized)
+        } else {
+            None
+        };
+        let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
+        let (matched_people_cte, offset_param, limit_param) = if normalized_search.is_some() {
+            (
+                r#"matched_people AS (
+                       SELECT person.identity_key
+                         FROM people person
+                        WHERE (linlang_search_bigrams(person.name) @> linlang_search_bigrams($9)
+                               AND person.name ILIKE $10 ESCAPE '\')
+                           OR (person.search_text <> ''
+                               AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($11)
+                               AND person.search_text LIKE $12 ESCAPE '\')
+                   ),"#,
+                "$13",
+                "$14",
+            )
+        } else {
+            (
+                r#"matched_people AS (
+                       SELECT person.identity_key
+                         FROM people person
+                        WHERE linlang_search_bigrams(person.name) @> linlang_search_bigrams($9)
+                          AND person.name ILIKE $10 ESCAPE '\'
+                   ),"#,
+                "$11",
+                "$12",
+            )
+        };
+        let sql = format!(
+            r#"WITH {matched_people_cte}
+               values_with_source AS (
+                   SELECT BTRIM(credit.name) AS taxonomy_name,
+                          media_items.sort_name, media_items.name, credit.sort_order + 1 AS ordinality
+                     FROM matched_people mp
+                     JOIN person_credits credit
+                       ON credit.identity_key = mp.identity_key
+                      AND credit.library_id = ANY($2)
+                     JOIN media_entities media_items ON media_items.id = credit.entity_id
+                    WHERE media_items.type = ANY($1)
+                      AND media_items.library_id = ANY($2)
+                      AND ($3::text[] IS NULL OR LOWER(media_items.type) = ANY($3))
+                      AND {parent_scope}
+                      AND {policy_filter}
+                      AND BTRIM(credit.name) <> ''
+               ), distinct_values AS MATERIALIZED (
+                   SELECT DISTINCT ON (LOWER(taxonomy_name)) taxonomy_name
+                     FROM values_with_source
+                    ORDER BY LOWER(taxonomy_name), sort_name, name, ordinality
+               ), totals AS (
+                   SELECT COUNT(*)::BIGINT AS total FROM distinct_values
+               )
+               SELECT value.taxonomy_name, totals.total
+                 FROM totals
+                 LEFT JOIN LATERAL (
+                     SELECT taxonomy_name
+                       FROM distinct_values
+                      ORDER BY translate(taxonomy_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" {order_dir}
+                      OFFSET {offset_param} LIMIT {limit_param}
+                 ) value ON TRUE"#
+        );
+        let mut query = sqlx::query_as::<_, (Option<String>, i64)>(sqlx::AssertSqlSafe(sql))
+            .bind(video_item_types)
+            .bind(visible_library_ids)
+            .bind(include_item_types)
+            .bind(parent_id)
+            .bind(recursive)
+            .bind(parental_rating_limit)
+            .bind(normalized_tags)
+            .bind(policy_inclusive)
+            .bind(term)
+            .bind(search_pattern);
+        if let (Some(norm), Some(norm_pattern)) = (normalized_search, normalized_pattern) {
+            query = query.bind(norm).bind(norm_pattern);
+        }
+        let rows = query.bind(start).bind(limit).fetch_all(pool).await?;
+        return Ok(rows);
+    }
+
     let sql = format!(
         r#"WITH values_with_source AS (
                SELECT BTRIM(credit.name) AS taxonomy_name,
@@ -250,36 +372,33 @@ pub async fn list_person_page(
                   AND media_items.library_id = ANY($2)
                   AND ($3::text[] IS NULL OR LOWER(media_items.type) = ANY($3))
                   AND {parent_scope}
+                  AND {policy_filter}
+                  AND BTRIM(credit.name) <> ''
            ), distinct_values AS MATERIALIZED (
                SELECT DISTINCT ON (LOWER(taxonomy_name)) taxonomy_name
                  FROM values_with_source
-                WHERE taxonomy_name <> ''
                 ORDER BY LOWER(taxonomy_name), sort_name, name, ordinality
-           ), filtered_values AS MATERIALIZED (
-               SELECT taxonomy_name
-                 FROM distinct_values
-                WHERE ($6::text IS NULL OR
-                       translate(taxonomy_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
-                           LIKE '%' || $6 || '%')
            ), totals AS (
-               SELECT COUNT(*)::BIGINT AS total FROM filtered_values
+               SELECT COUNT(*)::BIGINT AS total FROM distinct_values
            )
            SELECT value.taxonomy_name, totals.total
              FROM totals
              LEFT JOIN LATERAL (
                  SELECT taxonomy_name
-                   FROM filtered_values
+                   FROM distinct_values
                   ORDER BY translate(taxonomy_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" {order_dir}
-                  OFFSET $7 LIMIT $8
+                  OFFSET $9 LIMIT $10
              ) value ON TRUE"#
     );
-    let rows: Vec<(Option<String>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let rows = sqlx::query_as::<_, (Option<String>, i64)>(sqlx::AssertSqlSafe(sql))
         .bind(video_item_types)
         .bind(visible_library_ids)
         .bind(include_item_types)
         .bind(parent_id)
         .bind(recursive)
-        .bind(search)
+        .bind(parental_rating_limit)
+        .bind(normalized_tags)
+        .bind(policy_inclusive)
         .bind(start)
         .bind(limit)
         .fetch_all(pool)
@@ -287,17 +406,23 @@ pub async fn list_person_page(
     Ok(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn list_official_ratings(
     pool: &PgPool,
     visible_library_ids: &[Uuid],
     include_item_types: Option<&[String]>,
     parent_id: Option<Uuid>,
     recursive: bool,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
 ) -> AppResult<Vec<String>> {
     if visible_library_ids.is_empty() {
         return Ok(Vec::new());
     }
     let parent_scope = parent_scope_sql("media_entities", "$3", "$4");
+    let policy_filter = policy_filter_sql("media_entities", "$5", "$6", "$7");
+    let normalized_tags = normalize_policy_tags(policy_tags);
     let sql = format!(
         r#"SELECT DISTINCT official_rating
            FROM media_entities
@@ -305,6 +430,7 @@ pub async fn list_official_ratings(
              AND library_id = ANY($1)
              AND ($2::text[] IS NULL OR LOWER(type) = ANY($2))
              AND {parent_scope}
+             AND {policy_filter}
            ORDER BY official_rating"#
     );
     let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -312,114 +438,237 @@ pub async fn list_official_ratings(
         .bind(include_item_types)
         .bind(parent_id)
         .bind(recursive)
+        .bind(parental_rating_limit)
+        .bind(normalized_tags)
+        .bind(policy_inclusive)
         .fetch_all(pool)
         .await?;
     Ok(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn list_name_prefixes(
     pool: &PgPool,
     visible_library_ids: &[Uuid],
     include_item_types: Option<&[String]>,
     parent_id: Option<Uuid>,
     recursive: bool,
+    use_pinyin_sort: bool,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
 ) -> AppResult<Vec<String>> {
     if visible_library_ids.is_empty() {
         return Ok(Vec::new());
     }
     let parent_scope = parent_scope_sql("media_entities", "$3", "$4");
-    let sql = format!(
-        r#"SELECT DISTINCT upper(left(trim(coalesce(sort_name, name)), 1)) AS prefix
-           FROM media_entities
-           WHERE trim(coalesce(sort_name, name)) <> ''
-             AND library_id = ANY($1)
-             AND ($2::text[] IS NULL OR LOWER(type) = ANY($2))
-             AND {parent_scope}
-           ORDER BY prefix"#
-    );
+    let policy_filter = policy_filter_sql("media_entities", "$5", "$6", "$7");
+    let normalized_tags = normalize_policy_tags(policy_tags);
+    let sql = if use_pinyin_sort {
+        format!(
+            r#"SELECT DISTINCT CASE
+                   WHEN upper(left(trim(coalesce(nullif(pinyin_sort_name, ''), nullif(btrim(sort_name), ''), name)), 1)) ~ '^[A-Z]$'
+                   THEN upper(left(trim(coalesce(nullif(pinyin_sort_name, ''), nullif(btrim(sort_name), ''), name)), 1))
+                   ELSE '#'
+               END AS prefix
+               FROM media_entities
+               WHERE trim(coalesce(nullif(pinyin_sort_name, ''), nullif(btrim(sort_name), ''), name)) <> ''
+                 AND library_id = ANY($1)
+                 AND ($2::text[] IS NULL OR LOWER(type) = ANY($2))
+                 AND {parent_scope}
+                 AND {policy_filter}
+               ORDER BY prefix"#
+        )
+    } else {
+        format!(
+            r#"SELECT DISTINCT upper(left(trim(coalesce(sort_name, name)), 1)) AS prefix
+               FROM media_entities
+               WHERE trim(coalesce(sort_name, name)) <> ''
+                 AND library_id = ANY($1)
+                 AND ($2::text[] IS NULL OR LOWER(type) = ANY($2))
+                 AND {parent_scope}
+                 AND {policy_filter}
+               ORDER BY prefix"#
+        )
+    };
     let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(visible_library_ids)
         .bind(include_item_types)
         .bind(parent_id)
         .bind(recursive)
+        .bind(parental_rating_limit)
+        .bind(normalized_tags)
+        .bind(policy_inclusive)
         .fetch_all(pool)
         .await?;
     Ok(rows)
 }
 
-#[derive(Debug, sqlx::FromRow)]
-pub struct DictionaryMediaRow {
-    #[sqlx(rename = "type")]
-    pub item_type: String,
-    pub parent_id: Option<Uuid>,
-    pub library_id: Option<Uuid>,
-    pub production_year: Option<i32>,
-    pub video_codec: Option<String>,
-    pub container: Option<String>,
-    pub media_streams: serde_json::Value,
-    pub tags: serde_json::Value,
-}
-
 #[derive(Debug, Clone, Copy)]
-pub enum DictionaryProjection {
+pub enum DictionaryKind {
     Tags,
     Years,
-    Full,
+    Containers,
+    VideoCodecs,
+    SubtitleCodecs,
+    StreamLanguages,
+    ExtendedVideoTypes,
 }
 
+/// Push dictionary extraction (`DISTINCT` + JSONB unnesting) down into
+/// PostgreSQL so filter-dictionary routes never transfer full-catalog JSONB
+/// payloads into application memory.
 #[allow(clippy::too_many_arguments)]
-pub async fn list_dictionary_media_rows(
+pub async fn list_dictionary_values(
     pool: &PgPool,
-    projection: DictionaryProjection,
+    kind: DictionaryKind,
     video_item_types: &[&str],
     visible_library_ids: &[Uuid],
     include_item_types: Option<&[String]>,
     parent_id: Option<Uuid>,
     recursive: bool,
-) -> AppResult<Vec<DictionaryMediaRow>> {
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+) -> AppResult<Vec<String>> {
     if visible_library_ids.is_empty() {
         return Ok(Vec::new());
     }
     let parent_scope = parent_scope_sql("entity", "$4", "$5");
-    let sql = match projection {
-        DictionaryProjection::Tags => format!(
-            r#"SELECT entity.type, entity.parent_id, entity.library_id,
-                      NULL::INTEGER AS production_year,
-                      NULL::TEXT AS video_codec, NULL::TEXT AS container,
-                      '[]'::JSONB AS media_streams, entity.tags
-               FROM media_entities entity
-               WHERE entity.type = ANY($1)
-                 AND entity.library_id = ANY($2)
-                 AND ($3::text[] IS NULL OR LOWER(entity.type) = ANY($3))
-                 AND {parent_scope}"#
+    let policy_filter = policy_filter_sql("entity", "$6", "$7", "$8");
+    let normalized_tags = normalize_policy_tags(policy_tags);
+    let sql = match kind {
+        DictionaryKind::Tags => format!(
+            r#"SELECT DISTINCT BTRIM(tag.value #>> '{{}}') AS val
+                 FROM media_entities entity
+                 CROSS JOIN LATERAL jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(entity.tags) = 'array'
+                          THEN entity.tags ELSE '[]'::jsonb END
+                 ) AS tag(value)
+                WHERE entity.type = ANY($1)
+                  AND entity.library_id = ANY($2)
+                  AND ($3::text[] IS NULL OR LOWER(entity.type) = ANY($3))
+                  AND {parent_scope}
+                  AND {policy_filter}
+                  AND jsonb_typeof(tag.value) = 'string'
+                  AND BTRIM(tag.value #>> '{{}}') <> ''"#
         ),
-        DictionaryProjection::Years => format!(
-            r#"SELECT entity.type, entity.parent_id, entity.library_id, entity.production_year,
-                      NULL::TEXT AS video_codec, NULL::TEXT AS container,
-                      '[]'::JSONB AS media_streams, '[]'::JSONB AS tags
-               FROM media_entities entity
-               WHERE entity.type = ANY($1)
-                 AND entity.library_id = ANY($2)
-                 AND ($3::text[] IS NULL OR LOWER(entity.type) = ANY($3))
-                 AND {parent_scope}"#
+        DictionaryKind::Years => format!(
+            r#"SELECT DISTINCT entity.production_year::TEXT AS val
+                 FROM media_entities entity
+                WHERE entity.type = ANY($1)
+                  AND entity.library_id = ANY($2)
+                  AND ($3::text[] IS NULL OR LOWER(entity.type) = ANY($3))
+                  AND {parent_scope}
+                  AND {policy_filter}
+                  AND entity.production_year IS NOT NULL"#
         ),
-        DictionaryProjection::Full => format!(
-            r#"SELECT entity.type, entity.parent_id, entity.library_id, entity.production_year,
-                      version.video_codec, version.container, version.media_streams, entity.tags
-               FROM media_versions version
-               JOIN media_entities entity ON entity.id = version.entity_id
-               WHERE entity.type = ANY($1)
-                 AND entity.library_id = ANY($2)
-                 AND ($3::text[] IS NULL OR LOWER(entity.type) = ANY($3))
-                 AND {parent_scope}"#
+        DictionaryKind::Containers => format!(
+            r#"SELECT DISTINCT BTRIM(part) AS val
+                 FROM media_versions version
+                 JOIN media_entities entity ON entity.id = version.entity_id
+                 CROSS JOIN LATERAL regexp_split_to_table(version.container, '[,;|]') AS part
+                WHERE entity.type = ANY($1)
+                  AND entity.library_id = ANY($2)
+                  AND ($3::text[] IS NULL OR LOWER(entity.type) = ANY($3))
+                  AND {parent_scope}
+                  AND {policy_filter}
+                  AND version.container IS NOT NULL
+                  AND BTRIM(part) <> ''"#
+        ),
+        DictionaryKind::VideoCodecs => format!(
+            r#"WITH scoped AS (
+                   SELECT version.video_codec, version.media_streams
+                     FROM media_versions version
+                     JOIN media_entities entity ON entity.id = version.entity_id
+                    WHERE entity.type = ANY($1)
+                      AND entity.library_id = ANY($2)
+                      AND ($3::text[] IS NULL OR LOWER(entity.type) = ANY($3))
+                      AND {parent_scope}
+                      AND {policy_filter}
+               )
+               SELECT DISTINCT val FROM (
+                   SELECT BTRIM(video_codec) AS val
+                     FROM scoped
+                    WHERE video_codec IS NOT NULL AND BTRIM(video_codec) <> ''
+                   UNION
+                   SELECT BTRIM(stream.value->>'Codec') AS val
+                     FROM scoped
+                     CROSS JOIN LATERAL jsonb_array_elements(
+                         CASE WHEN jsonb_typeof(scoped.media_streams) = 'array'
+                              THEN scoped.media_streams ELSE '[]'::jsonb END
+                     ) AS stream(value)
+                    WHERE jsonb_typeof(stream.value) = 'object'
+                      AND LOWER(COALESCE(stream.value->>'Type', stream.value->>'StreamType', '')) = 'video'
+                      AND BTRIM(COALESCE(stream.value->>'Codec', '')) <> ''
+               ) AS codecs"#
+        ),
+        DictionaryKind::SubtitleCodecs => format!(
+            r#"SELECT DISTINCT BTRIM(stream.value->>'Codec') AS val
+                 FROM media_versions version
+                 JOIN media_entities entity ON entity.id = version.entity_id
+                 CROSS JOIN LATERAL jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(version.media_streams) = 'array'
+                          THEN version.media_streams ELSE '[]'::jsonb END
+                 ) AS stream(value)
+                WHERE entity.type = ANY($1)
+                  AND entity.library_id = ANY($2)
+                  AND ($3::text[] IS NULL OR LOWER(entity.type) = ANY($3))
+                  AND {parent_scope}
+                  AND {policy_filter}
+                  AND jsonb_typeof(stream.value) = 'object'
+                  AND LOWER(COALESCE(stream.value->>'Type', stream.value->>'StreamType', '')) = 'subtitle'
+                  AND BTRIM(COALESCE(stream.value->>'Codec', '')) <> ''"#
+        ),
+        DictionaryKind::StreamLanguages => format!(
+            r#"SELECT DISTINCT BTRIM(stream.value->>'Language') AS val
+                 FROM media_versions version
+                 JOIN media_entities entity ON entity.id = version.entity_id
+                 CROSS JOIN LATERAL jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(version.media_streams) = 'array'
+                          THEN version.media_streams ELSE '[]'::jsonb END
+                 ) AS stream(value)
+                WHERE entity.type = ANY($1)
+                  AND entity.library_id = ANY($2)
+                  AND ($3::text[] IS NULL OR LOWER(entity.type) = ANY($3))
+                  AND {parent_scope}
+                  AND {policy_filter}
+                  AND jsonb_typeof(stream.value) = 'object'
+                  AND BTRIM(COALESCE(stream.value->>'Language', '')) <> ''"#
+        ),
+        DictionaryKind::ExtendedVideoTypes => format!(
+            r#"SELECT DISTINCT val FROM (
+                   SELECT COALESCE(
+                              NULLIF(BTRIM(stream.value->>'ExtendedVideoType'), ''),
+                              NULLIF(BTRIM(stream.value->>'VideoRangeType'), ''),
+                              NULLIF(BTRIM(stream.value->>'VideoRange'), '')
+                          ) AS val
+                     FROM media_versions version
+                     JOIN media_entities entity ON entity.id = version.entity_id
+                     CROSS JOIN LATERAL jsonb_array_elements(
+                         CASE WHEN jsonb_typeof(version.media_streams) = 'array'
+                              THEN version.media_streams ELSE '[]'::jsonb END
+                     ) AS stream(value)
+                    WHERE entity.type = ANY($1)
+                      AND entity.library_id = ANY($2)
+                      AND ($3::text[] IS NULL OR LOWER(entity.type) = ANY($3))
+                      AND {parent_scope}
+                      AND {policy_filter}
+                      AND jsonb_typeof(stream.value) = 'object'
+                      AND LOWER(COALESCE(stream.value->>'Type', stream.value->>'StreamType', '')) = 'video'
+               ) AS video_types
+               WHERE val IS NOT NULL"#
         ),
     };
-    let rows = sqlx::query_as::<_, DictionaryMediaRow>(sqlx::AssertSqlSafe(sql))
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(video_item_types)
         .bind(visible_library_ids)
         .bind(include_item_types)
         .bind(parent_id)
         .bind(recursive)
+        .bind(parental_rating_limit)
+        .bind(normalized_tags)
+        .bind(policy_inclusive)
         .fetch_all(pool)
         .await?;
     Ok(rows)

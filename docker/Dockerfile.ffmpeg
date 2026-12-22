@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-# FFmpeg is deliberately isolated from the Linger application build. Release
+# FFmpeg is deliberately isolated from the Linlang application build. Release
 # jobs invoke this file only when the selected upstream version has no existing
 # per-architecture runtime payload.
 FROM debian:trixie-slim AS ffmpeg-builder
@@ -120,6 +120,6 @@ RUN test -n "$LIBPLACEBO_VERSION" \
 FROM scratch
 
 ARG FFMPEG_VERSION=9.0
-LABEL io.linger.ffmpeg.version="${FFMPEG_VERSION}"
+LABEL io.linlang.ffmpeg.version="${FFMPEG_VERSION}"
 
 COPY --from=ffmpeg-builder /opt/ffmpeg /opt/ffmpeg

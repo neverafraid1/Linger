@@ -294,6 +294,7 @@ async fn delete_device(
         state.remove_cached_device_sessions(&reported_id).await;
         state.transcode_manager.cancel_by_device(&reported_id);
         state.remove_cached_device_disabled(&reported_id).await;
+        state.invalidate_active_sessions_snapshot();
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -359,6 +360,7 @@ async fn update_device_options(
     };
     emby_db::repo::devices::update_custom_name(&state.db, &device.id, body.custom_name.as_deref())
         .await?;
+    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

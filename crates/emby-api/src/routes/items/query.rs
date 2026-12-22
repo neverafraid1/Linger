@@ -20,21 +20,22 @@ use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
 use super::dto::{
-    ITEM_DETAIL_USER_CACHE_TTL, attach_user_data_to_detail_payload, item_detail_payload,
-    local_user_item_detail_cache_key, row_to_dto_with_server_id, rows_to_list_dtos_off_thread,
-    rows_to_list_dtos_with_server_id, user_item_detail_cache_key,
+    ITEM_DETAIL_USER_CACHE_TTL, attach_user_data_to_detail_payload, dto_with_playable_versions,
+    item_detail_payload, local_user_item_detail_cache_key, row_to_dto_with_server_id,
+    rows_to_list_dtos_off_thread, rows_to_list_dtos_with_server_id,
+    supports_shared_item_detail_cache, user_item_detail_cache_key,
 };
 use super::hierarchy::{
     aggregate_root_item_value, apply_parent_or_library_filter, apply_root_library_browse_type,
-    attach_folder_runtime_ticks, attach_tv_folder_counts, attach_tv_folder_metadata_for_projection,
-    collection_box_sets, collection_child_items, collection_detail_item,
-    collection_type_is_allowed, collections_requested_by_id, is_box_set_only_request,
-    is_playlist_only_request, is_root_items_request, is_user_root_items_request,
-    library_detail_item, merge_requested_collection_items,
+    attach_folder_runtime_ticks, attach_tv_folder_counts, attach_tv_folder_metadata,
+    attach_tv_folder_metadata_for_projection, collection_box_sets, collection_child_items,
+    collection_detail_item, collection_type_is_allowed, collections_requested_by_id,
+    is_box_set_only_request, is_playlist_only_request, is_root_items_request,
+    is_user_root_items_request, library_detail_item, merge_requested_collection_items,
     merge_requested_items_with_virtual_entries, playlist_detail_item, playlist_folder_items,
     requested_item_positions, requested_item_positions_with_virtual_entries, root_browse_mode,
     root_items_response, selected_system_root_items, sort_media_rows_by_requested_ids,
-    user_root_item_value,
+    user_root_item_value, visible_collection_count,
 };
 use super::people::{
     apply_person_filters, can_page_virtual_people_in_database, find_person_item_dto_for_user,
@@ -48,14 +49,15 @@ use super::projection::{
     ItemProjection, project_item_dto_with_image_options, project_items_with_image_options,
 };
 use super::user_data::{
-    apply_user_download_policy_to_items, attach_user_data, attach_user_data_to_items,
+    apply_user_download_policy_to_items, attach_user_data, attach_user_data_for_item_id,
+    attach_user_data_to_items,
 };
 use crate::middleware::auth::AuthenticatedUser;
 use crate::middleware::public_ids::{
-    resolve_media_resource_ids_cached, resolve_optional_parent_id,
+    resolve_media_resource_id_cached, resolve_media_resource_ids_cached, resolve_optional_parent_id,
 };
 use crate::routes::access::{
-    apply_tag_visibility_policy, item_if_accessible, parental_rating_limit,
+    UserAccessContext, apply_tag_visibility_policy, item_if_accessible, parental_rating_limit,
     parse_emby_path_user_id, parse_emby_query_user_id, policy_denied_user_name,
     require_item_access, visible_library_ids,
 };
@@ -138,6 +140,8 @@ pub(super) struct ItemsQuery {
     pub(super) is_played: Option<bool>,
     #[serde(alias = "isFavorite", alias = "isfavorite")]
     pub(super) is_favorite: Option<bool>,
+    #[serde(alias = "isResumable", alias = "isresumable")]
+    pub(super) is_resumable: Option<bool>,
     #[serde(alias = "isFolder", alias = "isfolder")]
     pub(super) is_folder: Option<bool>,
     #[serde(alias = "hasThemeSong", alias = "hasthemesong")]
@@ -443,7 +447,7 @@ pub(super) fn apply_metadata_item_filters(
     // aliases for DTO Type. The reference Emby returns no rows for either
     // value of a missing nullable field (IsMovie, IsSeries, etc.), whereas
     // absent capability flags behave as false (HasTrailer, Is3D, etc.).
-    // Linger currently persists none of these optional capabilities, so
+    // Linlang currently persists none of these optional capabilities, so
     // preserve the observed distinction rather than silently ignoring them.
     let nullable_state_requested = [
         query.is_movie,
@@ -483,7 +487,8 @@ pub(super) fn requested_is_favorite(q: &ItemsQuery) -> Option<bool> {
 }
 
 pub(super) fn requested_is_resumable(q: &ItemsQuery) -> Option<bool> {
-    has_item_filter(q.filters.as_deref(), "IsResumable").then_some(true)
+    q.is_resumable
+        .or_else(|| has_item_filter(q.filters.as_deref(), "IsResumable").then_some(true))
 }
 
 fn csv_or_pipe_values(value: Option<&str>) -> Vec<String> {
@@ -613,6 +618,9 @@ async fn apply_shared_items_query_filters(
                 None,
                 None,
                 true,
+                query.parental_rating_limit,
+                query.policy_blocked_tags.as_deref(),
+                query.policy_tag_blocking_mode_inclusive,
             )
             .await?;
             for name in all_genres {
@@ -643,6 +651,9 @@ async fn apply_shared_items_query_filters(
             None,
             None,
             true,
+            query.parental_rating_limit,
+            query.policy_blocked_tags.as_deref(),
+            query.policy_tag_blocking_mode_inclusive,
         )
         .await?;
         let resolved_studios: Vec<String> = all_studios
@@ -812,49 +823,58 @@ pub(super) fn parse_requested_item_ids(value: Option<&str>) -> AppResult<Request
     Ok(requested)
 }
 
-pub(super) async fn query_items(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(mut q): Query<ItemsQuery>,
-) -> AppResult<impl IntoResponse> {
-    // `LibraryId` is accepted by Emby's Items query surface but does not
-    // restrict either the root browse or recursive result set. Drop it before
-    // every downstream branch so it cannot subtly suppress virtual people or
-    // change pagination while appearing to be ignored.
-    q.library_id = None;
+#[derive(Clone, Copy)]
+struct ItemsQueryContext {
+    visibility_user_id: Uuid,
+    requested_user_id: Option<Uuid>,
+    is_user_scoped: bool,
+    admin_collection_bypass: bool,
+}
+
+async fn execute_items_query(
+    state: &ApiState,
+    ctx: ItemsQueryContext,
+    q: &ItemsQuery,
+) -> AppResult<Value> {
     let recursive = q.recursive.unwrap_or(false);
-    let requested_user_id = parse_emby_query_user_id(q.user_id.as_deref())?;
-    if let Some(user_id) = requested_user_id {
-        if !auth.is_admin && auth.user_id != user_id {
-            return Err(AppError::Forbidden(
-                "Cannot access another user's items".into(),
-            ));
-        }
-    }
-    let root_mode = root_browse_mode(&state, q.parent_id.as_deref()).await?;
+    let has_user_context = ctx.is_user_scoped || ctx.requested_user_id.is_some();
+    let root_mode = root_browse_mode(state, q.parent_id.as_deref()).await?;
     let is_root_request = root_mode.is_some()
-        && if requested_user_id.is_some() {
-            is_user_root_items_request(&q, recursive)
+        && if has_user_context {
+            is_user_root_items_request(q, recursive)
         } else {
-            is_root_items_request(&q, recursive)
+            is_root_items_request(q, recursive)
         };
     if is_root_request {
-        return root_items_response(
-            &state,
-            requested_user_id.unwrap_or(auth.user_id),
-            requested_user_id.is_some(),
+        return Ok(root_items_response(
+            state,
+            ctx.visibility_user_id,
+            has_user_context,
             root_mode.expect("root mode is checked above"),
-            &q,
+            q,
         )
-        .await;
+        .await?
+        .0);
+    }
+    let parent_collection =
+        match resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await? {
+            Some(id) => emby_db::repo::collections::get_by_id(&state.db, id).await?,
+            None => None,
+        };
+    if parent_collection.is_none()
+        && ctx.is_user_scoped
+        && is_recursive_person_only_items_request(q, recursive)
+    {
+        return Ok(user_person_only_items(state, ctx.visibility_user_id, q)
+            .await?
+            .0);
     }
     let requested_item_ids = parse_requested_item_ids(q.ids.as_deref())?;
     let requested_ids = requested_item_ids.resources.clone();
-    let visibility_user_id = requested_user_id.unwrap_or(auth.user_id);
-    if is_playlist_only_request(&q) {
+    if parent_collection.is_none() && is_playlist_only_request(q) {
         let (items, total) = playlist_folder_items(
-            &state,
-            visibility_user_id,
+            state,
+            ctx.visibility_user_id,
             q.start_index.unwrap_or(0),
             q.limit,
             &requested_ids,
@@ -868,29 +888,30 @@ pub(super) async fn query_items(
             q.image_type_limit,
         )
         .await?;
-        let total = paged_total_record_count(&q, total, items.len());
-        return Ok(Json(json!({
+        let total = paged_total_record_count(q, total, items.len());
+        return Ok(json!({
             "Items": items,
             "TotalRecordCount": total,
-        })));
+        }));
     }
-    if is_box_set_only_request(&q) {
+    if parent_collection.is_none() && is_box_set_only_request(q) {
         if !requested_item_ids.entries.is_empty() && requested_ids.is_empty() {
-            return Ok(Json(json!({
+            return Ok(json!({
                 "Items": [],
-                "TotalRecordCount": total_record_count(&q, 0),
-            })));
+                "TotalRecordCount": total_record_count(q, 0),
+            }));
         }
         let (items, total) = collection_box_sets(
-            &state,
-            visibility_user_id,
-            auth.is_admin,
-            requested_user_id.is_some() && q.enable_user_data != Some(false),
-            requested_is_favorite(&q),
+            state,
+            ctx.visibility_user_id,
+            ctx.admin_collection_bypass,
+            has_user_context && q.enable_user_data != Some(false),
+            requested_is_favorite(q),
             q.start_index.unwrap_or(0),
             q.limit,
             &csv_uuids(q.list_item_ids.as_deref())?,
             &requested_ids,
+            q.search_term.as_deref(),
             q.sort_by.as_deref(),
             q.sort_order.as_deref(),
             q.fields.as_deref(),
@@ -899,39 +920,24 @@ pub(super) async fn query_items(
             q.image_type_limit,
         )
         .await?;
-        let total = paged_total_record_count(&q, total, items.len());
-        return Ok(Json(json!({
+        let total = paged_total_record_count(q, total, items.len());
+        return Ok(json!({
             "Items": items,
             "TotalRecordCount": total,
-        })));
-    }
-    if let Some(parent_id) = q
-        .parent_id
-        .as_deref()
-        .and_then(|id| Uuid::parse_str(id).ok())
-    {
-        if let Some((items, total)) =
-            collection_child_items(&state, parent_id, visibility_user_id, auth.is_admin, &q).await?
-        {
-            let total = paged_total_record_count(&q, total, items.len());
-            return Ok(Json(json!({
-                "Items": items,
-                "TotalRecordCount": total,
-            })));
-        }
+        }));
     }
     let sort_by = q.sort_by.clone();
     let sort_order = q.sort_order.clone();
     let start_index = q.start_index.unwrap_or(0);
     let limit = q.limit;
     let search_term = q.search_term.clone();
-    let requested_collections = collections_requested_by_id(&state, &requested_ids).await?;
+    let requested_collections = collections_requested_by_id(state, &requested_ids).await?;
     let requested_collection_ids: Vec<Uuid> = requested_collections
         .iter()
         .map(|collection| collection.id)
         .collect();
     let include_requested_collections =
-        !requested_collection_ids.is_empty() && collection_type_is_allowed(&q);
+        !requested_collection_ids.is_empty() && collection_type_is_allowed(q);
     let requested_media_ids: Vec<Uuid> = requested_ids
         .iter()
         .copied()
@@ -944,56 +950,83 @@ pub(super) async fn query_items(
             requested_media_ids.clone()
         }
     });
-    let is_favorite = requested_is_favorite(&q);
-    let is_played = requested_is_played(&q);
-    let is_resumable = requested_is_resumable(&q);
+    let (enable_chinese_search, enable_pinyin_sort) = {
+        let rt = state.runtime_config.read().await;
+        (
+            rt.enhancements.enable_chinese_search,
+            rt.enhancements.enable_pinyin_sort,
+        )
+    };
+    let is_favorite = requested_is_favorite(q);
+    let is_played = requested_is_played(q);
+    let is_resumable = requested_is_resumable(q);
     let mut query = ItemQuery {
         sort_by: sort_by.clone(),
         sort_order: sort_order.clone(),
         start_index,
         limit,
         skip_total_count: q.enable_total_record_count == Some(false),
-        // Generic /Items stays physical unless it is evaluated in a user's
-        // browse context. Emby only applies playback grouping there.
-        collapse_media_versions: requested_user_id.is_some(),
-        is_folder: requested_is_folder(&q),
+        // Generic /Items stays physical unless evaluated in a user browse context.
+        collapse_media_versions: has_user_context,
+        is_folder: requested_is_folder(q),
+        has_subtitles: q.has_subtitles,
         name_contains: search_term.clone(),
+        enable_chinese_search,
+        enable_pinyin_sort,
         is_played,
         is_favorite,
         is_resumable,
         ids: query_requested_ids,
         ..Default::default()
     };
-    apply_metadata_item_filters(&q, &mut query)?;
+    apply_metadata_item_filters(q, &mut query)?;
 
-    let visible_libraries = visible_library_ids(&state, visibility_user_id).await?;
-    query.library_ids = Some(visible_libraries.clone());
-    query.parental_rating_limit = parental_rating_limit(&state, visibility_user_id).await?;
-    apply_tag_visibility_policy(&state, visibility_user_id, &mut query).await?;
+    let access = UserAccessContext::load(state, ctx.visibility_user_id).await?;
+    access.apply_to_item_query(&mut query);
 
-    if requested_user_id.is_some() {
-        query.user_id = requested_user_id;
+    if ctx.is_user_scoped {
+        query.user_id = Some(ctx.visibility_user_id);
+    } else if ctx.requested_user_id.is_some() {
+        query.user_id = ctx.requested_user_id;
     } else if is_played.is_some() || is_favorite.is_some() || is_resumable.is_some() {
-        query.user_id = Some(visibility_user_id);
+        query.user_id = Some(ctx.visibility_user_id);
     }
+
     let mut root_library_type = None;
-    if let Some(pid) = q.parent_id.as_deref() {
+    if parent_collection.is_none()
+        && let Some(pid) = q.parent_id.as_deref()
+    {
         root_library_type =
-            apply_parent_or_library_filter(&state, &mut query, pid, recursive).await?;
+            apply_parent_or_library_filter(state, &mut query, pid, recursive).await?;
     }
-    apply_shared_items_query_filters(&state, &q, &mut query, &visible_libraries).await?;
+    apply_shared_items_query_filters(state, q, &mut query, &access.visible_library_ids).await?;
+    if let Some(collection) = parent_collection {
+        let (items, total) = collection_child_items(
+            state,
+            collection,
+            ctx.visibility_user_id,
+            ctx.admin_collection_bypass,
+            q,
+            query,
+        )
+        .await?;
+        return Ok(json!({
+            "TotalRecordCount": paged_total_record_count(q, total, items.len()),
+            "Items": items,
+        }));
+    }
+    let search_term_for_root = query.name_contains.clone();
     apply_root_library_browse_type(
         &mut query,
         root_library_type.as_deref(),
-        search_term.as_deref(),
+        search_term_for_root.as_deref(),
         recursive,
     );
 
-    // Emby applies pagination after merging the explicitly requested media
-    // items and BoxSets, rather than paginating each backing store separately.
     let include_requested_virtual_people = requested_item_ids.has_virtual_people()
-        && should_include_requested_virtual_people(&q, false);
-    let include_requested_system_roots = requested_item_ids.has_system_roots();
+        && should_include_requested_virtual_people(q, ctx.is_user_scoped);
+    let include_requested_system_roots =
+        !ctx.is_user_scoped && requested_item_ids.has_system_roots();
     if include_requested_collections
         || include_requested_virtual_people
         || include_requested_system_roots
@@ -1002,7 +1035,7 @@ pub(super) async fn query_items(
         query.limit = None;
     }
 
-    let include_people = should_include_people_in_mixed_items(&q, &query);
+    let include_people = !ctx.is_user_scoped && should_include_people_in_mixed_items(q, &query);
     if include_people && let Some(limit) = limit {
         query.start_index = 0;
         query.limit = Some(start_index.saturating_add(limit).max(0));
@@ -1018,16 +1051,16 @@ pub(super) async fn query_items(
         .iter()
         .map(|row| (row.id, row.public_id.to_string()))
         .collect();
-    let projection = if search_term
+    let has_search_term = search_term_for_root
         .as_deref()
-        .is_some_and(|term| !term.trim().is_empty())
-    {
+        .is_some_and(|term| !term.trim().is_empty());
+    let projection = if has_search_term {
         ItemProjection::Search
     } else {
         ItemProjection::Browse
     };
     let mut items = rows_to_list_dtos_off_thread(
-        &state,
+        state,
         rows,
         Some(server_id),
         projection,
@@ -1035,28 +1068,26 @@ pub(super) async fn query_items(
     )
     .await?;
     attach_tv_folder_metadata_for_projection(
-        &state,
+        state,
         &mut items,
         projection,
         q.fields.as_deref(),
         q.enable_images,
     )
     .await?;
+    if has_search_term {
+        attach_folder_runtime_ticks(state, &mut items).await?;
+    }
     if q.enable_user_data != Some(false) {
         if let Some(user_id) = query.user_id {
-            attach_user_data_to_items(&state, &mut items, user_id).await?;
-            attach_tv_folder_counts(&state, &mut items, user_id).await?;
+            attach_user_data_to_items(state, &mut items, user_id, query.collapse_media_versions)
+                .await?;
+            attach_tv_folder_counts(state, &mut items, user_id).await?;
         }
     } else {
-        apply_user_download_policy_to_items(&state, &mut items, visibility_user_id).await?;
+        apply_user_download_policy_to_items(state, &mut items, ctx.visibility_user_id).await?;
     }
-    if search_term
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|term| !term.is_empty())
-    {
-        attach_folder_runtime_ticks(&state, &mut items).await?;
-    }
+
     if include_people {
         let mut projected: Vec<Value> = project_items_with_image_options(
             items,
@@ -1069,7 +1100,7 @@ pub(super) async fn query_items(
         let requested_count = start_index.saturating_add(limit.unwrap_or(i64::MAX)).max(0);
         let (people, people_total) = if can_page_virtual_people_in_database(&query) {
             projected_people_page_for_mixed_items(
-                &state,
+                state,
                 &query,
                 q.fields.as_deref(),
                 q.enable_images,
@@ -1081,8 +1112,8 @@ pub(super) async fn query_items(
             .await?
         } else {
             let people = projected_people_for_mixed_items(
-                &state,
-                visibility_user_id,
+                state,
+                ctx.visibility_user_id,
                 search_term.as_deref(),
                 &query,
                 q.fields.as_deref(),
@@ -1102,31 +1133,19 @@ pub(super) async fn query_items(
         {
             remove_person_aspect_ratio(&mut projected);
         }
-        if search_term
-            .as_deref()
-            .map(str::trim)
-            .map_or(true, |term| term.is_empty())
-        {
+        if !has_search_term {
             remove_series_runtime_ticks(&mut projected);
         }
         let start = start_index.max(0) as usize;
         let take = limit.unwrap_or(i64::MAX).max(0) as usize;
         let items: Vec<Value> = projected.into_iter().skip(start).take(take).collect();
-        let total = paged_total_record_count(&q, total as i32, items.len());
-        return Ok(Json(json!({
+        let total = paged_total_record_count(q, total as i32, items.len());
+        return Ok(json!({
             "Items": items,
             "TotalRecordCount": total
-        })));
+        }));
     }
 
-    let projection = if search_term
-        .as_deref()
-        .is_some_and(|term| !term.trim().is_empty())
-    {
-        ItemProjection::Search
-    } else {
-        ItemProjection::Browse
-    };
     let mut items = project_items_with_image_options(
         items,
         projection,
@@ -1135,19 +1154,15 @@ pub(super) async fn query_items(
         q.enable_image_types.as_deref(),
         q.image_type_limit,
     );
-    if search_term
-        .as_deref()
-        .map(str::trim)
-        .map_or(true, |term| term.is_empty())
-    {
+    if !ctx.is_user_scoped && !has_search_term {
         remove_series_runtime_ticks(&mut items);
     }
     if include_requested_virtual_people || include_requested_system_roots {
         let requested_person_ids = requested_item_ids.virtual_person_ids();
         let mut virtual_items = if include_requested_virtual_people {
             projected_requested_virtual_people(
-                &state,
-                visibility_user_id,
+                state,
+                ctx.visibility_user_id,
                 &requested_person_ids,
                 &query,
                 q.fields.as_deref(),
@@ -1161,22 +1176,23 @@ pub(super) async fn query_items(
         };
         if include_requested_system_roots {
             virtual_items.extend(selected_system_root_items(
-                &state,
+                state,
                 &requested_item_ids.entries,
-                &q,
+                q,
             ));
         }
         let (collections, _) = if include_requested_collections {
             collection_box_sets(
-                &state,
-                visibility_user_id,
-                auth.is_admin,
-                requested_user_id.is_some() && q.enable_user_data != Some(false),
-                requested_is_favorite(&q),
+                state,
+                ctx.visibility_user_id,
+                ctx.admin_collection_bypass,
+                has_user_context && q.enable_user_data != Some(false),
+                requested_is_favorite(q),
                 0,
                 None,
                 &csv_uuids(q.list_item_ids.as_deref())?,
                 &requested_collection_ids,
+                q.search_term.as_deref(),
                 None,
                 None,
                 q.fields.as_deref(),
@@ -1202,23 +1218,24 @@ pub(super) async fn query_items(
             start_index,
             limit,
         );
-        let total = paged_total_record_count(&q, total, items.len());
-        return Ok(Json(json!({
+        let total = paged_total_record_count(q, total, items.len());
+        return Ok(json!({
             "Items": items,
             "TotalRecordCount": total,
-        })));
+        }));
     }
     if let Some(positions) = requested_positions {
         let (collections, _) = collection_box_sets(
-            &state,
-            visibility_user_id,
-            auth.is_admin,
-            requested_user_id.is_some() && q.enable_user_data != Some(false),
-            requested_is_favorite(&q),
+            state,
+            ctx.visibility_user_id,
+            ctx.admin_collection_bypass,
+            has_user_context && q.enable_user_data != Some(false),
+            requested_is_favorite(q),
             0,
             None,
             &csv_uuids(q.list_item_ids.as_deref())?,
             &requested_collection_ids,
+            q.search_term.as_deref(),
             None,
             None,
             q.fields.as_deref(),
@@ -1229,17 +1246,50 @@ pub(super) async fn query_items(
         .await?;
         let (items, total) =
             merge_requested_collection_items(items, collections, &positions, start_index, limit);
-        let total = paged_total_record_count(&q, total, items.len());
-        return Ok(Json(json!({
+        let total = paged_total_record_count(q, total, items.len());
+        return Ok(json!({
             "Items": items,
             "TotalRecordCount": total,
-        })));
+        }));
     }
-    let total = paged_total_record_count(&q, result.total_count as i32, items.len());
-    Ok(Json(json!({
+    let total = paged_total_record_count(q, result.total_count as i32, items.len());
+    Ok(json!({
         "Items": items,
         "TotalRecordCount": total
-    })))
+    }))
+}
+
+pub(super) async fn query_items(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Query(mut q): Query<ItemsQuery>,
+) -> AppResult<impl IntoResponse> {
+    // `LibraryId` is accepted by Emby's Items query surface but does not
+    // restrict either the root browse or recursive result set. Drop it before
+    // every downstream branch so it cannot subtly suppress virtual people or
+    // change pagination while appearing to be ignored.
+    q.library_id = None;
+    let requested_user_id = parse_emby_query_user_id(q.user_id.as_deref())?;
+    if let Some(user_id) = requested_user_id
+        && !auth.is_admin
+        && auth.user_id != user_id
+    {
+        return Err(AppError::Forbidden(
+            "Cannot access another user's items".into(),
+        ));
+    }
+    let value = execute_items_query(
+        &state,
+        ItemsQueryContext {
+            visibility_user_id: requested_user_id.unwrap_or(auth.user_id),
+            requested_user_id,
+            is_user_scoped: false,
+            admin_collection_bypass: auth.is_admin,
+        },
+        &q,
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 pub(super) async fn get_item_counts(
@@ -1268,22 +1318,37 @@ pub(super) async fn get_item_counts(
     }
 
     let visibility_user_id = user_id.unwrap_or(auth.user_id);
-    let visible_libraries = visible_library_ids(&state, visibility_user_id).await?;
+    let access = crate::routes::access::UserAccessContext::load(&state, visibility_user_id).await?;
+    let visible_libraries = access.visible_library_ids.clone();
+    let rating_limit = access.parental_rating_limit;
+    let policy_tags = access.policy_tags();
+    let policy_inclusive = access.policy_inclusive();
     let mut library_ids = visible_libraries.clone();
     library_ids.sort_unstable();
+    let admin_bypass = auth.is_admin && user_id.is_none();
     let favorite_scope = match q.is_favorite {
         Some(true) => "true",
         Some(false) => "false",
         None => "all",
     };
+    let mut cache_tags: Vec<String> = policy_tags
+        .unwrap_or_default()
+        .iter()
+        .map(|tag| tag.trim().to_lowercase())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    cache_tags.sort();
+    cache_tags.dedup();
     let cache_key = format!(
-        "item-counts:{visibility_user_id}:favorite={favorite_scope}:libraries={}",
+        "item-counts:{visibility_user_id}:admin={admin_bypass}:favorite={favorite_scope}:libraries={}:rating={:?}:tags={}:inc={policy_inclusive}",
         hex::encode(sha2::Sha256::digest(
             library_ids
                 .iter()
                 .flat_map(|id| id.as_bytes().iter().copied())
                 .collect::<Vec<u8>>()
-        ))
+        )),
+        rating_limit,
+        cache_tags.join(","),
     );
     if let Some(value) = state
         .cached_user_media_read_json(visibility_user_id, &cache_key)
@@ -1294,7 +1359,7 @@ pub(super) async fn get_item_counts(
     // Item counts are requested by several client startup views at once. A
     // per-key lock turns a cold Redis miss into one aggregate query instead
     // of making every concurrent login scan the same visible libraries.
-    let cache_lock = state.media_read_cache_lock(cache_key.clone()).await;
+    let cache_lock = state.media_read_cache_lock(cache_key.clone());
     let _cache_lock_guard = cache_lock.lock().await;
     if let Some(value) = state
         .cached_user_media_read_json(visibility_user_id, &cache_key)
@@ -1308,6 +1373,9 @@ pub(super) async fn get_item_counts(
         Some(&visible_libraries),
         user_id,
         q.is_favorite,
+        rating_limit,
+        policy_tags,
+        policy_inclusive,
     )
     .await?;
     let mut result = ItemCounts::default();
@@ -1326,6 +1394,9 @@ pub(super) async fn get_item_counts(
             _ => result.item_count += c as i32,
         }
     }
+    result.box_set_count +=
+        visible_collection_count(&state, visibility_user_id, admin_bypass, q.is_favorite, &[])
+            .await?;
     let value = serde_json::to_value(result)
         .map_err(|error| AppError::InternalError(format!("Cannot encode item counts: {error}")))?;
     let ttl = if q.is_favorite.is_some() { 10 } else { 60 };
@@ -1351,7 +1422,17 @@ pub(super) async fn get_item_prefixes(
             "Cannot access another user's item prefixes".into(),
         ));
     }
-    let visible_libraries = visible_library_ids(&state, user_id).await?;
+    let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
+    let visible_libraries = access.visible_library_ids;
+    let rating_limit = access.parental_rating_limit;
+    let policy_tags = access
+        .tag_visibility_policy
+        .as_ref()
+        .map(|p| p.tags.as_slice());
+    let policy_inclusive = access
+        .tag_visibility_policy
+        .as_ref()
+        .is_some_and(|p| p.inclusive);
     let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
     let recursive = q.recursive.unwrap_or(true);
     let include_types = q.include_item_types.as_deref().map(|raw| {
@@ -1365,9 +1446,17 @@ pub(super) async fn get_item_prefixes(
     library_ids.sort_unstable();
     let mut cache_types = include_types.clone().unwrap_or_default();
     cache_types.sort();
-    // Prefixes depend only on visible libraries + optional parent/type scope.
+    let mut cache_tags = policy_tags.unwrap_or_default().to_vec();
+    cache_tags.sort();
+    let use_pinyin_sort = state
+        .runtime_config
+        .read()
+        .await
+        .enhancements
+        .enable_pinyin_sort;
+    // Prefixes depend on visible libraries, policy filters, optional parent/type scope, and pinyin sort flag.
     let cache_key = format!(
-        "item-prefixes:libraries={}:parent={}:recursive={}:types={}",
+        "item-prefixes:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}:pinyin={use_pinyin_sort}",
         hex::encode(sha2::Sha256::digest(
             library_ids
                 .iter()
@@ -1377,11 +1466,13 @@ pub(super) async fn get_item_prefixes(
         parent_id.map(|id| id.to_string()).unwrap_or_default(),
         recursive,
         cache_types.join(","),
+        rating_limit,
+        cache_tags.join(","),
     );
     if let Some(value) = state.cached_media_read_json(&cache_key).await {
         return Ok(Json(value).into_response());
     }
-    let cache_lock = state.media_read_cache_lock(cache_key.clone()).await;
+    let cache_lock = state.media_read_cache_lock(cache_key.clone());
     let _cache_lock_guard = cache_lock.lock().await;
     if let Some(value) = state.cached_media_read_json(&cache_key).await {
         return Ok(Json(value).into_response());
@@ -1392,6 +1483,10 @@ pub(super) async fn get_item_prefixes(
         include_types.as_deref(),
         parent_id,
         recursive,
+        use_pinyin_sort,
+        rating_limit,
+        policy_tags,
+        policy_inclusive,
     )
     .await?;
     let items: Vec<Value> = rows
@@ -1487,7 +1582,7 @@ pub(super) async fn leave_shared_item(
 }
 
 pub(super) async fn require_existing_item_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    let uid = crate::middleware::public_ids::resolve_media_resource_id(&state.db, id)
+    let uid = resolve_media_resource_id_cached(&state.inner, id)
         .await?
         .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
     emby_db::repo::items::get_by_id(&state.db, uid)
@@ -1497,7 +1592,7 @@ pub(super) async fn require_existing_item_id(state: &ApiState, id: &str) -> AppR
 }
 
 pub(super) async fn parse_item_resource_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    crate::middleware::public_ids::resolve_media_resource_id(&state.db, id)
+    resolve_media_resource_id_cached(&state.inner, id)
         .await?
         .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
 }
@@ -1582,20 +1677,26 @@ pub(super) async fn user_person_only_items(
     user_id: Uuid,
     q: &ItemsQuery,
 ) -> AppResult<Json<Value>> {
+    let enable_chinese_search = state
+        .runtime_config
+        .read()
+        .await
+        .enhancements
+        .enable_chinese_search;
     let mut query = ItemQuery {
         user_id: Some(user_id),
         sort_by: q.sort_by.clone(),
         sort_order: q.sort_order.clone(),
         is_folder: requested_is_folder(q),
         name_contains: q.search_term.clone(),
+        enable_chinese_search,
         is_played: requested_is_played(q),
         is_favorite: requested_is_favorite(q),
         ..Default::default()
     };
     apply_metadata_item_filters(q, &mut query)?;
-    query.library_ids = Some(visible_library_ids(state, user_id).await?);
-    query.parental_rating_limit = parental_rating_limit(state, user_id).await?;
-    apply_tag_visibility_policy(state, user_id, &mut query).await?;
+    let access = UserAccessContext::load(state, user_id).await?;
+    access.apply_to_item_query(&mut query);
 
     if can_page_virtual_people_in_database(&query) {
         let library_ids = query.library_ids.as_deref().unwrap_or_default();
@@ -1617,7 +1718,11 @@ pub(super) async fn user_person_only_items(
                     user_id,
                     is_favorite,
                     library_ids,
+                    query.parental_rating_limit,
+                    query.policy_blocked_tags.as_deref(),
+                    query.policy_tag_blocking_mode_inclusive,
                     search_term,
+                    enable_chinese_search,
                     sort_by_date_created,
                     descending,
                     start,
@@ -1630,6 +1735,7 @@ pub(super) async fn user_person_only_items(
                     &state.db,
                     library_ids,
                     search_term,
+                    enable_chinese_search,
                     sort_by_date_created,
                     descending,
                     start,
@@ -1658,13 +1764,22 @@ pub(super) async fn user_person_only_items(
                         user_id,
                         is_favorite,
                         library_ids,
+                        query.parental_rating_limit,
+                        query.policy_blocked_tags.as_deref(),
+                        query.policy_tag_blocking_mode_inclusive,
                         search_term,
+                        enable_chinese_search,
                     )
                     .await? as i32
                 }
                 None => {
-                    emby_db::repo::people::count_in_libraries(&state.db, library_ids, search_term)
-                        .await? as i32
+                    emby_db::repo::people::count_in_libraries(
+                        &state.db,
+                        library_ids,
+                        search_term,
+                        enable_chinese_search,
+                    )
+                    .await? as i32
                 }
             }
         };
@@ -1718,20 +1833,26 @@ pub(super) async fn get_user_items(
             "Cannot access another user's items".into(),
         ));
     }
-    // The normal virtualized-library browse asks for the same 50-item pages
-    // again as the user scrolls back.  Keep those complete per-user responses
-    // in Redis: their user state is invalidated with every play/favourite or
-    // policy change, while a short TTL and Redis LRU cap the total footprint.
-    let cache_key = user_items_page_cache_key(user_id, &q);
+    let (enable_pinyin_sort, enable_chinese_search) = {
+        let rt = state.runtime_config.read().await;
+        (
+            rt.enhancements.enable_pinyin_sort,
+            rt.enhancements.enable_chinese_search,
+        )
+    };
+    let cache_key = state
+        .redis
+        .is_some()
+        .then(|| user_items_page_cache_key(user_id, &q, enable_pinyin_sort, enable_chinese_search))
+        .flatten();
     if let Some(cache_key) = cache_key.as_deref()
         && let Some(value) = state.cached_user_media_read_json(user_id, cache_key).await
     {
         return Ok(Json(value));
     }
-    let cache_lock = match cache_key.as_deref() {
-        Some(cache_key) => Some(state.media_read_cache_lock(cache_key.to_owned()).await),
-        None => None,
-    };
+    let cache_lock = cache_key
+        .as_deref()
+        .map(|key| state.media_read_cache_lock(key.to_owned()));
     let _cache_lock_guard = match cache_lock.as_ref() {
         Some(cache_lock) => Some(cache_lock.lock().await),
         None => None,
@@ -1741,297 +1862,17 @@ pub(super) async fn get_user_items(
     {
         return Ok(Json(value));
     }
-    let recursive = q.recursive.unwrap_or(false);
-    let root_mode = root_browse_mode(&state, q.parent_id.as_deref()).await?;
-    if root_mode.is_some() && is_user_root_items_request(&q, recursive) {
-        return root_items_response(
-            &state,
-            user_id,
-            true,
-            root_mode.expect("root mode is checked above"),
-            &q,
-        )
-        .await;
-    }
-    if is_recursive_person_only_items_request(&q, recursive) {
-        return user_person_only_items(&state, user_id, &q).await;
-    }
-    let requested_item_ids = parse_requested_item_ids(q.ids.as_deref())?;
-    let requested_ids = requested_item_ids.resources.clone();
-    if is_playlist_only_request(&q) {
-        let (items, total) = playlist_folder_items(
-            &state,
-            user_id,
-            q.start_index.unwrap_or(0),
-            q.limit,
-            &requested_ids,
-            !requested_item_ids.entries.is_empty(),
-            q.search_term.as_deref(),
-            q.sort_by.as_deref(),
-            q.sort_order.as_deref(),
-            q.is_folder,
-            q.enable_images,
-            q.enable_image_types.as_deref(),
-            q.image_type_limit,
-        )
-        .await?;
-        let total = paged_total_record_count(&q, total, items.len());
-        return Ok(Json(json!({
-            "Items": items,
-            "TotalRecordCount": total,
-        })));
-    }
-    if is_box_set_only_request(&q) {
-        if !requested_item_ids.entries.is_empty() && requested_ids.is_empty() {
-            return Ok(Json(json!({
-                "Items": [],
-                "TotalRecordCount": total_record_count(&q, 0),
-            })));
-        }
-        let (items, total) = collection_box_sets(
-            &state,
-            user_id,
-            false,
-            q.enable_user_data != Some(false),
-            requested_is_favorite(&q),
-            q.start_index.unwrap_or(0),
-            q.limit,
-            &csv_uuids(q.list_item_ids.as_deref())?,
-            &requested_ids,
-            q.sort_by.as_deref(),
-            q.sort_order.as_deref(),
-            q.fields.as_deref(),
-            q.enable_images,
-            q.enable_image_types.as_deref(),
-            q.image_type_limit,
-        )
-        .await?;
-        let total = paged_total_record_count(&q, total, items.len());
-        return Ok(Json(json!({
-            "Items": items,
-            "TotalRecordCount": total,
-        })));
-    }
-    if let Some(parent_id) = q
-        .parent_id
-        .as_deref()
-        .and_then(|id| Uuid::parse_str(id).ok())
-    {
-        if let Some((items, total)) =
-            collection_child_items(&state, parent_id, user_id, false, &q).await?
-        {
-            let total = paged_total_record_count(&q, total, items.len());
-            return Ok(Json(json!({
-                "Items": items,
-                "TotalRecordCount": total,
-            })));
-        }
-    }
-    let requested_collections = collections_requested_by_id(&state, &requested_ids).await?;
-    let requested_collection_ids: Vec<Uuid> = requested_collections
-        .iter()
-        .map(|collection| collection.id)
-        .collect();
-    let include_requested_collections =
-        !requested_collection_ids.is_empty() && collection_type_is_allowed(&q);
-    let requested_media_ids: Vec<Uuid> = requested_ids
-        .iter()
-        .copied()
-        .filter(|id| !requested_collection_ids.contains(id))
-        .collect();
-    let query_requested_ids = (!requested_item_ids.entries.is_empty()).then(|| {
-        if requested_media_ids.is_empty() {
-            vec![Uuid::nil()]
-        } else {
-            requested_media_ids.clone()
-        }
-    });
-    let start_index = q.start_index.unwrap_or(0);
-    let limit = q.limit;
-    let is_favorite = requested_is_favorite(&q);
-    let is_played = requested_is_played(&q);
-    let is_resumable = requested_is_resumable(&q);
-    let mut query = ItemQuery {
-        user_id: Some(user_id),
-        sort_by: q.sort_by.clone(),
-        sort_order: q.sort_order.clone(),
-        start_index,
-        limit,
-        collapse_media_versions: true,
-        is_folder: requested_is_folder(&q),
-        has_subtitles: q.has_subtitles,
-        name_contains: q.search_term.clone(),
-        is_played,
-        is_favorite,
-        is_resumable,
-        ids: query_requested_ids,
-        ..Default::default()
-    };
-    apply_metadata_item_filters(&q, &mut query)?;
-    let visible_libraries = visible_library_ids(&state, user_id).await?;
-    query.library_ids = Some(visible_libraries.clone());
-    query.parental_rating_limit = parental_rating_limit(&state, user_id).await?;
-    apply_tag_visibility_policy(&state, user_id, &mut query).await?;
-    let mut root_library_type = None;
-    if let Some(pid) = q.parent_id.as_deref() {
-        root_library_type =
-            apply_parent_or_library_filter(&state, &mut query, pid, recursive).await?;
-    }
-    apply_shared_items_query_filters(&state, &q, &mut query, &visible_libraries).await?;
-    let search_term_for_root = query.name_contains.clone();
-    apply_root_library_browse_type(
-        &mut query,
-        root_library_type.as_deref(),
-        search_term_for_root.as_deref(),
-        recursive,
-    );
-    let include_requested_virtual_people = requested_item_ids.has_virtual_people()
-        && should_include_requested_virtual_people(&q, true);
-    if include_requested_collections || include_requested_virtual_people {
-        query.start_index = 0;
-        query.limit = None;
-    }
-    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
-    let server_id = state.config.server_id.as_str();
-    let mut rows = result.items;
-    sort_media_rows_by_requested_ids(&mut rows, &requested_ids);
-    let requested_positions = include_requested_collections
-        .then(|| requested_item_positions(&requested_ids, &requested_collections, &rows));
-    let requested_media_public_ids: HashMap<Uuid, String> = rows
-        .iter()
-        .map(|row| (row.id, row.public_id.to_string()))
-        .collect();
-    let projection = if search_term_for_root
-        .as_deref()
-        .is_some_and(|term| !term.trim().is_empty())
-    {
-        ItemProjection::Search
-    } else {
-        ItemProjection::Browse
-    };
-    let mut items = rows_to_list_dtos_off_thread(
+    let value = execute_items_query(
         &state,
-        rows,
-        Some(server_id),
-        projection,
-        q.fields.as_deref(),
+        ItemsQueryContext {
+            visibility_user_id: user_id,
+            requested_user_id: Some(user_id),
+            is_user_scoped: true,
+            admin_collection_bypass: false,
+        },
+        &q,
     )
     .await?;
-    attach_tv_folder_metadata_for_projection(
-        &state,
-        &mut items,
-        projection,
-        q.fields.as_deref(),
-        q.enable_images,
-    )
-    .await?;
-    if search_term_for_root
-        .as_deref()
-        .is_some_and(|term| !term.trim().is_empty())
-    {
-        attach_folder_runtime_ticks(&state, &mut items).await?;
-    }
-    if q.enable_user_data != Some(false) {
-        attach_user_data_to_items(&state, &mut items, user_id).await?;
-        attach_tv_folder_counts(&state, &mut items, user_id).await?;
-    } else {
-        apply_user_download_policy_to_items(&state, &mut items, user_id).await?;
-    }
-    let items = project_items_with_image_options(
-        items,
-        projection,
-        q.fields.as_deref(),
-        q.enable_images,
-        q.enable_image_types.as_deref(),
-        q.image_type_limit,
-    );
-    if include_requested_virtual_people {
-        let requested_person_ids = requested_item_ids.virtual_person_ids();
-        let people = projected_requested_virtual_people(
-            &state,
-            user_id,
-            &requested_person_ids,
-            &query,
-            q.fields.as_deref(),
-            q.enable_images,
-            q.enable_image_types.as_deref(),
-            q.image_type_limit,
-        )
-        .await?;
-        let (collections, _) = if include_requested_collections {
-            collection_box_sets(
-                &state,
-                user_id,
-                false,
-                q.enable_user_data != Some(false),
-                requested_is_favorite(&q),
-                0,
-                None,
-                &csv_uuids(q.list_item_ids.as_deref())?,
-                &requested_collection_ids,
-                None,
-                None,
-                q.fields.as_deref(),
-                q.enable_images,
-                q.enable_image_types.as_deref(),
-                q.image_type_limit,
-            )
-            .await?
-        } else {
-            (Vec::new(), 0)
-        };
-        let positions = requested_item_positions_with_virtual_entries(
-            &requested_item_ids.entries,
-            &requested_collections,
-            &requested_media_public_ids,
-            &people,
-        );
-        let (items, total) = merge_requested_items_with_virtual_entries(
-            items,
-            collections,
-            people,
-            &positions,
-            start_index,
-            limit,
-        );
-        let total = paged_total_record_count(&q, total, items.len());
-        return Ok(Json(json!({
-            "Items": items,
-            "TotalRecordCount": total,
-        })));
-    }
-    if let Some(positions) = requested_positions {
-        let (collections, _) = collection_box_sets(
-            &state,
-            user_id,
-            false,
-            q.enable_user_data != Some(false),
-            requested_is_favorite(&q),
-            0,
-            None,
-            &csv_uuids(q.list_item_ids.as_deref())?,
-            &requested_collection_ids,
-            None,
-            None,
-            q.fields.as_deref(),
-            q.enable_images,
-            q.enable_image_types.as_deref(),
-            q.image_type_limit,
-        )
-        .await?;
-        let (items, total) =
-            merge_requested_collection_items(items, collections, &positions, start_index, limit);
-        let total = paged_total_record_count(&q, total, items.len());
-        return Ok(Json(json!({
-            "Items": items,
-            "TotalRecordCount": total,
-        })));
-    }
-    let total = paged_total_record_count(&q, result.total_count as i32, items.len());
-    let value = json!({
-        "Items": items,
-        "TotalRecordCount": total
-    });
     if let Some(cache_key) = cache_key.as_deref() {
         state
             .cache_user_media_read_json(user_id, cache_key, &value, Duration::from_secs(30))
@@ -2040,7 +1881,12 @@ pub(super) async fn get_user_items(
     Ok(Json(value))
 }
 
-pub(super) fn user_items_page_cache_key(user_id: Uuid, q: &ItemsQuery) -> Option<String> {
+pub(super) fn user_items_page_cache_key(
+    user_id: Uuid,
+    q: &ItemsQuery,
+    enable_pinyin_sort: bool,
+    enable_chinese_search: bool,
+) -> Option<String> {
     let parent_id = q.parent_id.as_deref()?.trim();
     if parent_id.is_empty()
         || q.recursive != Some(true)
@@ -2070,15 +1916,22 @@ pub(super) fn user_items_page_cache_key(user_id: Uuid, q: &ItemsQuery) -> Option
     }
     let encoded = serde_json::to_vec(q).ok()?;
     Some(format!(
-        "user-library-page:{user_id}:{}",
+        "user-library-page:{user_id}:pinyin={enable_pinyin_sort}:zh={enable_chinese_search}:{}",
         hex::encode(sha2::Sha256::digest(encoded))
     ))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub(super) struct UserItemDetailQuery {
+    pub(super) fields: Option<String>,
 }
 
 pub(super) async fn get_user_item(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
+    Query(detail_query): Query<UserItemDetailQuery>,
 ) -> AppResult<Response> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     if !auth.is_admin && auth.user_id != user_id {
@@ -2086,6 +1939,11 @@ pub(super) async fn get_user_item(
             "Cannot access another user's items".into(),
         ));
     }
+    let requested_fields = detail_query
+        .fields
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     match id_str.as_str() {
         "1" => return Ok(Json(aggregate_root_item_value(&state, user_id).await?).into_response()),
         "2" => return Ok(Json(user_root_item_value(&state, user_id).await?).into_response()),
@@ -2113,7 +1971,7 @@ pub(super) async fn get_user_item(
                 return Ok(Json(project_item_dto_with_image_options(
                     dto,
                     ItemProjection::Detail,
-                    None,
+                    requested_fields,
                     None,
                     None,
                     None,
@@ -2145,8 +2003,22 @@ pub(super) async fn get_user_item(
     let row = item_if_accessible(&state, user_id, item_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
-    let user_cache_key = user_item_detail_cache_key(item_id);
-    let local_user_cache_key = local_user_item_detail_cache_key(user_id, item_id);
+    let user_cache_key = match requested_fields {
+        Some(fields) => format!(
+            "{}:fields={}",
+            user_item_detail_cache_key(item_id),
+            hex::encode(sha2::Sha256::digest(fields.as_bytes()))
+        ),
+        None => user_item_detail_cache_key(item_id),
+    };
+    let local_user_cache_key = match requested_fields {
+        Some(fields) => format!(
+            "{}:fields={}",
+            local_user_item_detail_cache_key(user_id, item_id),
+            hex::encode(sha2::Sha256::digest(fields.as_bytes()))
+        ),
+        None => local_user_item_detail_cache_key(user_id, item_id),
+    };
     if let Some(value) = state.cached_item_detail_response_locally(&local_user_cache_key) {
         return Ok(([(header::CONTENT_TYPE, "application/json")], value).into_response());
     }
@@ -2164,8 +2036,11 @@ pub(super) async fn get_user_item(
         );
         return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
-    let user_cache_lock = state.media_read_cache_lock(user_cache_key.clone()).await;
+    let user_cache_lock = state.media_read_cache_lock(local_user_cache_key.clone());
     let _user_cache_lock_guard = user_cache_lock.lock().await;
+    if let Some(value) = state.cached_item_detail_response_locally(&local_user_cache_key) {
+        return Ok(([(header::CONTENT_TYPE, "application/json")], value).into_response());
+    }
     if let Some(value) = state
         .cached_user_media_read_json(user_id, &user_cache_key)
         .await
@@ -2180,26 +2055,42 @@ pub(super) async fn get_user_item(
         );
         return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
-    let mut payload = item_detail_payload(&state, row).await?;
     let downloads_allowed = policy_denied_user_name(&state, user_id, "EnableContentDownloading")
         .await?
         .is_none();
-    attach_user_data_to_detail_payload(&state, &mut payload, user_id, item_id, downloads_allowed)
+    let payload = if requested_fields.is_none() && supports_shared_item_detail_cache(&row.r#type) {
+        let mut payload = item_detail_payload(&state, row).await?;
+        attach_user_data_to_detail_payload(
+            &state,
+            &mut payload,
+            user_id,
+            item_id,
+            downloads_allowed,
+        )
         .await?;
-    // Series and seasons expose per-user watched counters. They are added
-    // after the shared payload so cache contents remain strictly user-neutral.
-    if matches!(
-        payload.get("Type").and_then(Value::as_str),
-        Some("Series" | "Season")
-    ) {
-        let mut dto: BaseItemDto = serde_json::from_value(payload.clone()).map_err(|error| {
-            AppError::InternalError(format!("Cannot decode cached item detail: {error}"))
-        })?;
-        attach_tv_folder_counts(&state, std::slice::from_mut(&mut dto), user_id).await?;
-        payload = serde_json::to_value(dto).map_err(|error| {
-            AppError::InternalError(format!("Cannot encode item detail: {error}"))
-        })?;
-    }
+        payload
+    } else {
+        // Series/Season, explicit `Fields=` requests, and other non-shared-cached
+        // item types build their DTO once, attach user data + per-user TV folder
+        // counts directly on the typed struct, and project to JSON in a single pass.
+        let is_tv_folder = matches!(row.r#type.as_str(), "Series" | "Season");
+        let mut dto =
+            dto_with_playable_versions(&state, row, Some(state.config.server_id.as_str())).await?;
+        attach_tv_folder_metadata(&state, std::slice::from_mut(&mut dto)).await?;
+        attach_user_data_for_item_id(&state, &mut dto, user_id, item_id, downloads_allowed).await?;
+        if is_tv_folder {
+            attach_tv_folder_counts(&state, std::slice::from_mut(&mut dto), user_id).await?;
+        }
+        serde_json::to_value(project_item_dto_with_image_options(
+            dto,
+            ItemProjection::Detail,
+            requested_fields,
+            None,
+            None,
+            None,
+        ))
+        .map_err(|error| AppError::InternalError(format!("Cannot encode item detail: {error}")))?
+    };
     state
         .cache_user_media_read_json(
             user_id,
@@ -2267,9 +2158,9 @@ pub(super) async fn get_latest_items(
     let mut parent_media_type = None;
     let mut parent_media_series_id = None;
     let mut parent_media_id = None;
-    if let Some(pid) = q.parent_id.as_deref() {
-        let parent_id = Uuid::parse_str(pid)
-            .map_err(|_| AppError::ValidationError("Invalid parent ID".into()))?;
+    if let Some(parent_id) =
+        resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?
+    {
         if let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, parent_id).await? {
             library_type = Some(library.r#type);
             query.library_id = Some(parent_id);
@@ -2349,10 +2240,9 @@ pub(super) async fn get_latest_items(
     {
         return Ok(Json(value).into_response());
     }
-    let cache_lock = match cache_key.as_deref() {
-        Some(cache_key) => Some(state.media_read_cache_lock(cache_key.to_string()).await),
-        None => None,
-    };
+    let cache_lock = cache_key
+        .as_deref()
+        .map(|key| state.media_read_cache_lock(key.to_string()));
     let _cache_lock_guard = match cache_lock.as_ref() {
         Some(cache_lock) => Some(cache_lock.lock().await),
         None => None,
@@ -2381,7 +2271,7 @@ pub(super) async fn get_latest_items(
     )
     .await?;
     if q.enable_user_data != Some(false) {
-        attach_user_data_to_items(&state, &mut items, user_id).await?;
+        attach_user_data_to_items(&state, &mut items, user_id, true).await?;
         attach_tv_folder_counts(&state, &mut items, user_id).await?;
     } else {
         apply_user_download_policy_to_items(&state, &mut items, user_id).await?;
@@ -2509,7 +2399,16 @@ pub(super) async fn get_resume_items(
         })));
     }
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
-    let rating_limit = parental_rating_limit(&state, user_id).await?;
+    let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
+    let rating_limit = access.parental_rating_limit;
+    let policy_tags = access
+        .tag_visibility_policy
+        .as_ref()
+        .map(|p| p.tags.as_slice());
+    let policy_inclusive = access
+        .tag_visibility_policy
+        .as_ref()
+        .is_some_and(|p| p.inclusive);
     let total = if q.enable_total_record_count == Some(false) {
         0
     } else {
@@ -2520,6 +2419,8 @@ pub(super) async fn get_resume_items(
             parent_id,
             include_types_opt.as_deref(),
             rating_limit,
+            policy_tags,
+            policy_inclusive,
         )
         .await? as i32
     };
@@ -2530,6 +2431,8 @@ pub(super) async fn get_resume_items(
         parent_id,
         include_types_opt.as_deref(),
         rating_limit,
+        policy_tags,
+        policy_inclusive,
         start,
         take,
     )
@@ -2552,6 +2455,7 @@ pub(super) async fn get_resume_items(
             enable_image_types: q.enable_image_types.as_deref(),
             image_type_limit: q.image_type_limit,
             enable_user_data: q.enable_user_data,
+            collapse_media_versions: false,
             include_tv_counts: false,
         },
     )
@@ -2579,6 +2483,7 @@ pub(super) async fn get_local_trailers(
         parent_id: Some(item_id),
         item_type: Some("Trailer".into()),
         parental_rating_limit: parental_rating_limit(&state, user_id).await?,
+        skip_total_count: true,
         ..Default::default()
     };
     apply_tag_visibility_policy(&state, user_id, &mut query).await?;
@@ -2609,6 +2514,7 @@ pub(super) async fn get_special_features(
         parent_id: Some(item_id),
         item_type: Some("Clip".into()),
         parental_rating_limit: parental_rating_limit(&state, user_id).await?,
+        skip_total_count: true,
         ..Default::default()
     };
     apply_tag_visibility_policy(&state, user_id, &mut query).await?;

@@ -153,7 +153,7 @@ pub(super) fn name_long_id_pairs_from_json(value: &Value, namespace: &str) -> Ve
                 .map(str::trim)
                 .filter(|name| !name.is_empty())?
                 .to_string();
-            // Always derive Linger's own deterministic numeric ID from the
+            // Always derive Linlang's own deterministic numeric ID from the
             // canonical name rather than echoing a foreign source server's
             // imported `Id` (which `GenreIds`/`StudioIds` cannot resolve).
             let id = stable_numeric_id(&format!("{namespace}:{name}"));
@@ -180,10 +180,25 @@ pub struct PersonRecord {
 }
 
 pub(crate) fn person_record_from_stored(stored: emby_db::repo::people::PersonRow) -> PersonRecord {
-    let provider_ids = serde_json::from_value(stored.provider_ids).ok();
-    let external_urls = serde_json::from_value(stored.external_urls).unwrap_or_default();
-    let production_locations =
-        serde_json::from_value(stored.production_locations).unwrap_or_default();
+    let person_id = stored.id;
+    let provider_ids = if stored.provider_ids.is_null() {
+        None
+    } else {
+        match serde_json::from_value(stored.provider_ids) {
+            Ok(parsed) => Some(parsed),
+            Err(error) => {
+                tracing::warn!(%person_id, field = "provider_ids", %error, "Corrupt person JSONB column");
+                None
+            }
+        }
+    };
+    let external_urls =
+        super::dto::decode_jsonb_or_default(person_id, "external_urls", stored.external_urls);
+    let production_locations = super::dto::decode_jsonb_or_default(
+        person_id,
+        "production_locations",
+        stored.production_locations,
+    );
     PersonRecord {
         person: BaseItemPerson {
             name: Some(stored.name),
@@ -440,7 +455,7 @@ pub(super) async fn apply_person_filters(
         query.person_ids = Some(identity_keys);
     } else if !requested_ids.is_empty() {
         // Preserve the normal no-match behavior for an unknown PersonId.
-        query.person_ids = Some(vec!["__linger_missing_person__".into()]);
+        query.person_ids = Some(vec!["__linlang_missing_person__".into()]);
     }
     if !names.is_empty() {
         query.person_names = Some(names);
@@ -788,20 +803,23 @@ pub(super) fn should_include_people_in_mixed_items(q: &ItemsQuery, query: &ItemQ
     }
 }
 
-pub(super) fn person_matches_query(record: &PersonRecord, search_term: Option<&str>) -> bool {
-    let Some(term) = search_term
-        .map(str::trim)
-        .filter(|term| !term.is_empty())
-        .map(str::to_ascii_lowercase)
-    else {
+pub(super) fn person_matches_query(
+    record: &PersonRecord,
+    search_term: Option<&str>,
+    enable_chinese_search: bool,
+) -> bool {
+    let Some(term) = search_term.map(str::trim).filter(|term| !term.is_empty()) else {
         return true;
     };
-    record
-        .person
-        .name
-        .as_deref()
-        .map(|name| name.to_ascii_lowercase().contains(&term))
-        .unwrap_or(false)
+    let Some(name) = record.person.name.as_deref() else {
+        return false;
+    };
+    if enable_chinese_search {
+        emby_core::chinese::matches_chinese_search(&[Some(name)], term)
+    } else {
+        name.to_ascii_lowercase()
+            .contains(&term.to_ascii_lowercase())
+    }
 }
 
 pub(super) fn compare_optional_text(
@@ -1056,10 +1074,11 @@ pub(super) async fn projected_people_for_mixed_items(
     image_type_limit: Option<i32>,
 ) -> AppResult<Vec<Value>> {
     let server_id = state.config.server_id.as_str();
+    let enable_chinese_search = item_query.enable_chinese_search;
     let people = person_records_for_user(state, user_id)
         .await?
         .into_iter()
-        .filter(|record| person_matches_query(record, search_term))
+        .filter(|record| person_matches_query(record, search_term, enable_chinese_search))
         .map(|record| person_record_to_dto(record, Some(server_id)))
         .filter(|dto| virtual_person_matches_item_query(dto, item_query))
         .map(|dto| {
@@ -1137,6 +1156,7 @@ pub(super) async fn projected_people_page_for_mixed_items(
     );
     let sort_by_date_created = sort_spec.is_primary_date_created();
     let descending = sort_spec.primary_direction.is_descending();
+    let enable_chinese_search = item_query.enable_chinese_search;
     let rows = match item_query.is_favorite {
         Some(is_favorite) => {
             emby_db::repo::people::list_page_by_favorite_in_libraries(
@@ -1144,7 +1164,11 @@ pub(super) async fn projected_people_page_for_mixed_items(
                 user_id,
                 is_favorite,
                 library_ids,
+                item_query.parental_rating_limit,
+                item_query.policy_blocked_tags.as_deref(),
+                item_query.policy_tag_blocking_mode_inclusive,
                 search_term,
+                enable_chinese_search,
                 sort_by_date_created,
                 descending,
                 0,
@@ -1157,6 +1181,7 @@ pub(super) async fn projected_people_page_for_mixed_items(
                 &state.db,
                 library_ids,
                 search_term,
+                enable_chinese_search,
                 sort_by_date_created,
                 descending,
                 0,
@@ -1185,13 +1210,22 @@ pub(super) async fn projected_people_page_for_mixed_items(
                     user_id,
                     is_favorite,
                     library_ids,
+                    item_query.parental_rating_limit,
+                    item_query.policy_blocked_tags.as_deref(),
+                    item_query.policy_tag_blocking_mode_inclusive,
                     search_term,
+                    enable_chinese_search,
                 )
                 .await?
             }
             None => {
-                emby_db::repo::people::count_in_libraries(&state.db, library_ids, search_term)
-                    .await?
+                emby_db::repo::people::count_in_libraries(
+                    &state.db,
+                    library_ids,
+                    search_term,
+                    enable_chinese_search,
+                )
+                .await?
             }
         }
     } else {

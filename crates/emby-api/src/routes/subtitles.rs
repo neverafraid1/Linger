@@ -12,11 +12,15 @@ use emby_core::{
     error::{AppError, AppResult},
     state::non_empty_config_value,
 };
-use emby_media::process::configure_media_process;
+use emby_media::{
+    command::{REMOTE_IO_TIMEOUT_MICROS, supports_rw_timeout},
+    process::force_direct_media_network,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::media_io::TempFileGuard;
 use crate::middleware::{auth::AuthenticatedUser, public_ids::resolve_media_resource_id_cached};
 use crate::opensubtitles::{OpenSubtitlesClient, OpenSubtitlesConfig, OpenSubtitlesSearch};
 use crate::routes::access::require_item_media_source_access;
@@ -416,9 +420,8 @@ async fn extract_embedded_subtitle_to_cache(
         ))
     })?;
     let output_path = dir.join(format!("embedded-{index}.{extension}"));
-    let cache_lock = state
-        .media_extraction_lock(format!("subtitle:{}:{}:{}", row.id, index, extension))
-        .await;
+    let cache_lock =
+        state.media_extraction_lock(format!("subtitle:{}:{}:{}", row.id, index, extension));
     let _cache_lock_guard = cache_lock.lock().await;
     match tokio::fs::metadata(&output_path).await {
         Ok(metadata) if metadata.len() > 0 => return Ok(output_path),
@@ -432,38 +435,30 @@ async fn extract_embedded_subtitle_to_cache(
     let _extraction_permit = state.acquire_media_extraction_permit().await?;
 
     let temp_path = dir.join(format!(".embedded-{index}-{}.tmp", Uuid::new_v4().simple()));
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
     let map = format!("0:{index}");
-    let ffmpeg_path = state.ffmpeg_path().await;
-    let environment = state.ffmpeg_environment().await;
-    let mut command = tokio::process::Command::new(&ffmpeg_path);
-    configure_media_process(
+    let mut command = tokio::process::Command::new(&state.config.ffmpeg_path);
+    command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+    if supports_rw_timeout(&input) {
+        command.args(["-rw_timeout", REMOTE_IO_TIMEOUT_MICROS]);
+    }
+    force_direct_media_network(
         command
-            .args([
-                "-hide_banner",
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                &input,
-                "-map",
-                &map,
-                "-c:s",
-                encoder,
-                "-f",
-                muxer,
-            ])
+            .args(["-i", &input, "-map", &map, "-c:s", encoder, "-f", muxer])
             .arg(&temp_path)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true),
-        &environment,
     );
-    let output = command.output().await.map_err(|error| {
-        AppError::InternalError(format!("ffmpeg subtitle extraction failed: {error}"))
-    })?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
+        .await
+        .map_err(|_| {
+            AppError::InternalError("ffmpeg subtitle extraction timed out after 60s".into())
+        })?
+        .map_err(|error| {
+            AppError::InternalError(format!("ffmpeg subtitle extraction failed: {error}"))
+        })?;
     if !output.status.success() {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(AppError::InternalError(format!(
             "ffmpeg subtitle extraction exited with {}: {}",
@@ -475,18 +470,12 @@ async fn extract_embedded_subtitle_to_cache(
         .await
         .map_err(AppError::IoError)?;
     if metadata.len() == 0 {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         return Err(AppError::NotFound(
             "Embedded subtitle extraction produced no data".into(),
         ));
     }
-    if let Err(error) = tokio::fs::rename(&temp_path, &output_path).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(AppError::IoError(std::io::Error::new(
-            error.kind(),
-            format!("Cannot publish embedded subtitle: {error}"),
-        )));
-    }
+    tokio::fs::rename(&temp_path, &output_path).await?;
+    temp_guard.disarm();
     Ok(output_path)
 }
 
@@ -579,9 +568,7 @@ async fn extract_attachment_to_cache(
         ))
     })?;
     let output_path = dir.join(&filename);
-    let cache_lock = state
-        .media_extraction_lock(format!("attachment:{}:{index}", row.id))
-        .await;
+    let cache_lock = state.media_extraction_lock(format!("attachment:{}:{index}", row.id));
     let _cache_lock_guard = cache_lock.lock().await;
     match tokio::fs::metadata(&output_path).await {
         Ok(metadata) if metadata.len() > 0 => return Ok(output_path),
@@ -603,107 +590,55 @@ async fn extract_attachment_to_cache(
         Uuid::new_v4().simple(),
         extension
     ));
-    let output = temp_path.to_string_lossy().to_string();
-    let dump_spec = format!("-dump_attachment:{index}");
-    let ffmpeg_path = state.ffmpeg_path().await;
-    let environment = state.ffmpeg_environment().await;
-    let mut command = tokio::process::Command::new(&ffmpeg_path);
-    configure_media_process(
-        command
-            .args([
-                "-hide_banner",
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-y",
-                &dump_spec,
-                &output,
-                "-i",
-                &input,
-            ])
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+    // FFmpeg dumps attachments while opening the input. With no normal
+    // output specified it can then exit nonzero despite a complete dump.
+    for dump in [true, false] {
+        let mut command = tokio::process::Command::new(&state.config.ffmpeg_path);
+        command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+        if supports_rw_timeout(&input) {
+            command.args(["-rw_timeout", REMOTE_IO_TIMEOUT_MICROS]);
+        }
+        if dump {
+            command
+                .arg(format!("-dump_attachment:{index}"))
+                .arg(&temp_path)
+                .args(["-i", &input]);
+        } else {
+            command
+                .args(["-i", &input, "-map", &format!("0:{index}"), "-c", "copy"])
+                .arg(&temp_path);
+        }
+        force_direct_media_network(&mut command)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .kill_on_drop(true),
-        &environment,
-    );
-    let status = command.status().await.map_err(|e| {
-        AppError::InternalError(format!("ffmpeg attachment extraction failed: {e}"))
-    })?;
-
-    let output_exists = tokio::fs::try_exists(&temp_path)
-        .await
-        .map_err(AppError::IoError)?;
-    if !status.success() || !output_exists {
-        let map = format!("0:{index}");
-        let ffmpeg_path = state.ffmpeg_path().await;
-        let mut command = tokio::process::Command::new(&ffmpeg_path);
-        configure_media_process(
-            command
-                .args([
-                    "-hide_banner",
-                    "-nostdin",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-i",
-                    &input,
-                    "-map",
-                    &map,
-                    "-c",
-                    "copy",
-                    &output,
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true),
-            &environment,
-        );
-        let fallback = command.status().await.map_err(|e| {
-            AppError::InternalError(format!("ffmpeg attachment fallback failed: {e}"))
-        })?;
-        if !fallback.success() {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(AppError::NotFound(
-                "Attachment stream could not be extracted".into(),
-            ));
+            .kill_on_drop(true);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(60), command.status())
+            .await
+            .map_err(|_| {
+                AppError::InternalError("ffmpeg attachment extraction timed out after 60s".into())
+            })??;
+        if (dump || status.success()) && has_attachment_data(&temp_path).await? {
+            tokio::fs::rename(&temp_path, &output_path).await?;
+            temp_guard.disarm();
+            return Ok(output_path);
         }
     }
+    Err(AppError::NotFound(
+        "Attachment stream could not be extracted".into(),
+    ))
+}
 
-    let extracted_size = match tokio::fs::metadata(&temp_path).await {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(AppError::IoError(error));
-        }
-    };
-    if extracted_size > 0 {
-        if let Err(error) = tokio::fs::rename(&temp_path, &output_path).await {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(AppError::IoError(std::io::Error::new(
-                error.kind(),
-                format!("Cannot publish extracted attachment: {error}"),
-            )));
-        }
-        Ok(output_path)
-    } else {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        Err(AppError::NotFound(
-            "Attachment stream could not be extracted".into(),
-        ))
+async fn has_attachment_data(path: &std::path::Path) -> std::io::Result<bool> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) => Ok(metadata.is_file() && metadata.len() > 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
 fn resolve_play_path(row: &emby_db::models::MediaItemRow) -> Option<String> {
-    let raw = row.path.as_deref()?;
-    if raw.to_lowercase().ends_with(".strm") {
-        if let Some(target) = row.extra_data.get("StrmTarget").and_then(|v| v.as_str()) {
-            if !target.is_empty() {
-                return Some(target.to_string());
-            }
-        }
-    }
-    Some(raw.to_string())
+    row.play_path().map(str::to_string)
 }
 
 fn attachment_file_name(row: &emby_db::models::MediaItemRow, index: i32) -> String {
@@ -785,14 +720,25 @@ async fn read_subtitle_payload(
     let requested_format = requested_format.to_string();
     tokio::task::spawn_blocking(move || {
         let requested = requested_format.to_lowercase();
-        let (data, mime) = if matches!(requested.as_str(), "vtt" | "webvtt")
-            && source_subtitle_ext(&path) == Some("srt")
-        {
-            let text = String::from_utf8(data)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-            (srt_to_webvtt(&text).into_bytes(), "text/vtt")
-        } else {
-            (data, subtitle_mime(&requested_format))
+        let target_format = match requested.as_str() {
+            "vtt" | "webvtt" => Some(emby_media::subtitle::SubtitleFormat::Vtt),
+            "srt" | "subrip" => Some(emby_media::subtitle::SubtitleFormat::Srt),
+            "ass" | "ssa" => Some(emby_media::subtitle::SubtitleFormat::Ass),
+            _ => None,
+        };
+        let source_format = source_subtitle_ext(&path)
+            .and_then(emby_media::subtitle::SubtitleFormat::from_extension);
+        let (data, mime) = match (source_format, target_format) {
+            (Some(from), Some(to)) if from != to => {
+                let text = String::from_utf8(data)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                let converted =
+                    emby_media::subtitle::convert(&text, from, to).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+                    })?;
+                (converted.into_bytes(), to.mime_type())
+            }
+            _ => (data, subtitle_mime(&requested_format)),
         };
         Ok((apply_subtitle_window(data, &requested_format, window), mime))
     })
@@ -962,35 +908,80 @@ fn format_subtitle_timestamp(ticks: i64, shape: SubtitleTimestampShape) -> Strin
     }
 }
 
-fn source_subtitle_ext(path: &str) -> Option<&str> {
+fn source_subtitle_ext(path: &str) -> Option<&'static str> {
     std::path::Path::new(path)
         .extension()
         .and_then(|v| v.to_str())
         .map(|v| v.to_ascii_lowercase())
         .as_deref()
         .map(|v| match v {
-            "srt" => "srt",
+            "srt" | "subrip" => "srt",
             "vtt" | "webvtt" => "vtt",
+            "ass" => "ass",
+            "ssa" => "ssa",
             _ => "other",
         })
 }
 
-fn srt_to_webvtt(input: &str) -> String {
-    let normalized = input.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    if normalized.trim_start().starts_with("WEBVTT") {
-        return normalized;
-    }
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct UploadSubtitleRequest {
+    language: Option<String>,
+    format: Option<String>,
+    is_forced: Option<bool>,
+    is_hearing_impaired: Option<bool>,
+    data: Option<String>,
+}
 
-    let mut out = String::from("WEBVTT\n\n");
-    for line in normalized.lines() {
-        if line.contains("-->") {
-            out.push_str(&line.replace(',', "."));
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct SubtitleDeleteQuery {
+    media_source_id: Option<String>,
+}
+
+fn sanitize_subtitle_format(raw: Option<&str>) -> String {
+    let ext = raw
+        .unwrap_or("srt")
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "srt" | "vtt" | "webvtt" | "ass" | "ssa" | "sub" | "smi" | "ttml" => ext,
+        _ => "srt".into(),
     }
-    out
+}
+
+fn decode_uploaded_subtitle(body: &[u8]) -> AppResult<(Vec<u8>, String, String, bool, bool)> {
+    // Emby/Jellyfin UploadSubtitle submits JSON `{ Language, Format, IsForced,
+    // IsHearingImpaired, Data: "<base64>" }`. Also accept raw subtitle bytes
+    // for simple curl/tool uploads.
+    if let Ok(req) = serde_json::from_slice::<UploadSubtitleRequest>(body)
+        && let Some(encoded) = req.data.as_deref()
+    {
+        use base64::Engine as _;
+        let cleaned: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|error| {
+                AppError::ValidationError(format!("Invalid base64 subtitle Data: {error}"))
+            })?;
+        let format = sanitize_subtitle_format(req.format.as_deref());
+        let language = req
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("und")
+            .to_string();
+        return Ok((
+            bytes,
+            format,
+            language,
+            req.is_forced.unwrap_or(false),
+            req.is_hearing_impaired.unwrap_or(false),
+        ));
+    }
+    Ok((body.to_vec(), "srt".into(), "und".into(), false, false))
 }
 
 async fn upload_subtitle(
@@ -1008,22 +999,39 @@ async fn upload_subtitle(
     let row = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
-    let file_name = format!("uploaded-{}.srt", chrono::Utc::now().timestamp_millis());
+    let (subtitle_bytes, format, language, is_forced, is_hearing_impaired) =
+        decode_uploaded_subtitle(&body)?;
+    let file_name = format!(
+        "uploaded-{}.{format}",
+        chrono::Utc::now().timestamp_millis()
+    );
     let path = subtitle_storage_path(&state, &item_id.to_string(), &file_name).await?;
-    tokio::fs::write(&path, &body).await.map_err(|e| {
-        AppError::IoError(std::io::Error::new(
-            e.kind(),
-            format!("Cannot save subtitle: {e}"),
-        ))
-    })?;
-    let next_index =
-        match append_subtitle_stream(&state, item_id, &path, &file_name, "srt", "und").await {
-            Ok(index) => index,
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&path).await;
-                return Err(error);
-            }
-        };
+    tokio::fs::write(&path, &subtitle_bytes)
+        .await
+        .map_err(|e| {
+            AppError::IoError(std::io::Error::new(
+                e.kind(),
+                format!("Cannot save subtitle: {e}"),
+            ))
+        })?;
+    let next_index = match append_subtitle_stream(
+        &state,
+        item_id,
+        &path,
+        &file_name,
+        &format,
+        &language,
+        is_forced,
+        is_hearing_impaired,
+    )
+    .await
+    {
+        Ok(index) => index,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(error);
+        }
+    };
     Ok(Json(json!({
         "Result": "Success",
         "ItemId": row.public_id.to_string(),
@@ -1048,11 +1056,19 @@ async fn delete_subtitle_by_index(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, index)): Path<(String, i32)>,
+    Query(q): Query<SubtitleDeleteQuery>,
 ) -> AppResult<impl IntoResponse> {
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    delete_subtitle_stream(&state, auth.user_id, &id, None, index).await?;
+    delete_subtitle_stream(
+        &state,
+        auth.user_id,
+        &id,
+        q.media_source_id.as_deref(),
+        index,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1060,11 +1076,19 @@ async fn delete_subtitle_by_index_post(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, index)): Path<(String, i32)>,
+    Query(q): Query<SubtitleDeleteQuery>,
 ) -> AppResult<impl IntoResponse> {
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    delete_subtitle_stream(&state, auth.user_id, &id, None, index).await?;
+    delete_subtitle_stream(
+        &state,
+        auth.user_id,
+        &id,
+        q.media_source_id.as_deref(),
+        index,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1083,6 +1107,17 @@ async fn download_remote_subtitle(
     Path((id, subtitle_id)): Path<(String, String)>,
     Query(q): Query<RemoteSubtitleQuery>,
 ) -> AppResult<impl IntoResponse> {
+    if let Some(user_name) = crate::routes::access::policy_denied_user_name(
+        &state,
+        auth.user_id,
+        "EnableSubtitleDownloading",
+    )
+    .await?
+    {
+        return Err(AppError::Forbidden(format!(
+            "User {user_name} does not have access to SubtitleDownloading feature."
+        )));
+    }
     let item_id = resolve_media_resource_id_cached(&state, &id)
         .await?
         .ok_or_else(|| AppError::PlainText {
@@ -1124,6 +1159,8 @@ async fn download_remote_subtitle(
         &downloaded.file_name,
         &downloaded.format,
         "und",
+        q.is_forced.unwrap_or(false),
+        q.is_hearing_impaired.unwrap_or(false),
     )
     .await
     {
@@ -1167,6 +1204,7 @@ async fn download_provider_subtitle(
     Ok(response)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn append_subtitle_stream(
     state: &ApiState,
     item_id: Uuid,
@@ -1174,41 +1212,30 @@ async fn append_subtitle_stream(
     file_name: &str,
     format: &str,
     language: &str,
+    is_forced: bool,
+    is_hearing_impaired: bool,
 ) -> AppResult<i64> {
-    // Subtitle streams are stored as one JSON array. Serialize the
-    // read-modify-write sequence so simultaneous downloads cannot both choose
-    // the same stream index and overwrite each other's update.
-    let metadata_lock = state
-        .media_extraction_lock(format!("subtitle-metadata:{item_id}"))
-        .await;
-    let _metadata_guard = metadata_lock.lock().await;
-    let row = emby_db::repo::items::get_by_id(&state.db, item_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {item_id} not found")))?;
-    let mut streams = row.media_streams.as_array().cloned().unwrap_or_default();
-    let next_index = streams
-        .iter()
-        .filter_map(|s| s.get("Index").and_then(|v| v.as_i64()))
-        .max()
-        .unwrap_or(-1)
-        + 1;
-    streams.push(json!({
-        "Index": next_index,
-        "Type": "Subtitle",
-        "Codec": format,
-        "DisplayTitle": file_name,
-        "Path": path.to_string_lossy(),
-        "IsExternal": true,
-        "IsTextSubtitleStream": true,
-        "Language": language,
-    }));
-    let media_sources = with_updated_media_source_streams(&row.media_sources, &streams);
-    emby_db::repo::items::update_media_sources_and_streams(
-        &state.db,
-        item_id,
-        &media_sources,
-        &Value::Array(streams),
-    )
+    let next_index = emby_db::repo::items::edit_media_streams(&state.db, item_id, |streams| {
+        let next_index = streams
+            .iter()
+            .filter_map(|s| s.get("Index").and_then(|v| v.as_i64()))
+            .max()
+            .unwrap_or(-1)
+            + 1;
+        streams.push(json!({
+            "Index": next_index,
+            "Type": "Subtitle",
+            "Codec": format,
+            "DisplayTitle": file_name,
+            "Path": path.to_string_lossy(),
+            "IsExternal": true,
+            "IsForced": is_forced,
+            "IsHearingImpaired": is_hearing_impaired,
+            "IsTextSubtitleStream": true,
+            "Language": language,
+        }));
+        Ok(next_index)
+    })
     .await?;
     state.invalidate_media_read_cache().await;
     Ok(next_index)
@@ -1226,37 +1253,15 @@ async fn delete_subtitle_stream(
         .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
     let selected =
         require_item_media_source_access(state, user_id, item_id, media_source_id).await?;
-    let metadata_lock = state
-        .media_extraction_lock(format!("subtitle-metadata:{}", selected.id))
-        .await;
-    let _metadata_guard = metadata_lock.lock().await;
-    let row = emby_db::repo::items::get_by_id(&state.db, selected.id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
-    let delete_path =
-        external_subtitle_path(&row.media_streams, index).ok_or_else(|| AppError::PlainText {
-            status: StatusCode::BAD_REQUEST,
-            message: "Value cannot be null. (Parameter 'path')".into(),
-        })?;
-    let streams = row
-        .media_streams
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|stream| {
-            let stream_index = stream.get("Index").and_then(|v| v.as_i64()).unwrap_or(-1);
-            let stream_type = stream.get("Type").and_then(|v| v.as_str()).unwrap_or("");
-            stream_index != index as i64 || !stream_type.eq_ignore_ascii_case("Subtitle")
-        })
-        .collect::<Vec<_>>();
-    let media_sources = with_updated_media_source_streams(&row.media_sources, &streams);
-    emby_db::repo::items::update_media_sources_and_streams(
-        &state.db,
-        selected.id,
-        &media_sources,
-        &Value::Array(streams),
-    )
+    let delete_path = emby_db::repo::items::edit_media_streams(&state.db, selected.id, |streams| {
+        let (position, path) =
+            external_subtitle_path(streams, index).ok_or_else(|| AppError::PlainText {
+                status: StatusCode::BAD_REQUEST,
+                message: "Value cannot be null. (Parameter 'path')".into(),
+            })?;
+        streams.remove(position);
+        Ok(path)
+    })
     .await?;
     state.invalidate_media_read_cache().await;
     match tokio::fs::remove_file(&delete_path).await {
@@ -1273,26 +1278,16 @@ async fn delete_subtitle_stream(
     Ok(())
 }
 
-fn external_subtitle_path(streams: &Value, index: i32) -> Option<std::path::PathBuf> {
-    streams.as_array()?.iter().find_map(|stream| {
+fn external_subtitle_path(streams: &[Value], index: i32) -> Option<(usize, std::path::PathBuf)> {
+    streams.iter().enumerate().find_map(|(position, stream)| {
         let stream_index = stream.get("Index").and_then(Value::as_i64)?;
         let stream_type = stream.get("Type").and_then(Value::as_str)?;
         (stream_index == i64::from(index) && stream_type.eq_ignore_ascii_case("Subtitle"))
             .then(|| stream.get("Path").and_then(Value::as_str))
             .flatten()
             .filter(|path| !path.is_empty())
-            .map(std::path::PathBuf::from)
+            .map(|path| (position, std::path::PathBuf::from(path)))
     })
-}
-
-fn with_updated_media_source_streams(media_sources: &Value, streams: &[Value]) -> Value {
-    let mut sources = media_sources.as_array().cloned().unwrap_or_default();
-    for source in &mut sources {
-        if let Some(object) = source.as_object_mut() {
-            object.insert("MediaStreams".into(), Value::Array(streams.to_vec()));
-        }
-    }
-    Value::Array(sources)
 }
 
 async fn search_remote_subtitles(
@@ -1397,35 +1392,26 @@ mod media_source_tests {
 async fn build_opensubtitles_client(state: &ApiState) -> AppResult<OpenSubtitlesClient> {
     let rt = state.runtime_config.read().await;
     OpenSubtitlesClient::new(OpenSubtitlesConfig {
-        api_key: non_empty_config_value(rt.opensubtitles_api_key.clone())
-            .or_else(|| non_empty_config_value(state.config.opensubtitles_api_key.clone()))
-            .unwrap_or_default(),
-        username: non_empty_config_value(rt.opensubtitles_username.clone())
-            .or_else(|| non_empty_config_value(state.config.opensubtitles_username.clone())),
-        password: non_empty_config_value(rt.opensubtitles_password.clone())
-            .or_else(|| non_empty_config_value(state.config.opensubtitles_password.clone())),
+        api_key: non_empty_config_value(rt.opensubtitles_api_key.clone()).unwrap_or_default(),
+        username: non_empty_config_value(rt.opensubtitles_username.clone()),
+        password: non_empty_config_value(rt.opensubtitles_password.clone()),
         http_proxy: rt.http_proxy.clone(),
     })
 }
 
 async fn opensubtitles_is_configured(state: &ApiState) -> bool {
     let rt = state.runtime_config.read().await;
-    if non_empty_config_value(rt.opensubtitles_api_key.clone())
-        .or_else(|| non_empty_config_value(state.config.opensubtitles_api_key.clone()))
-        .is_some()
-    {
+    if non_empty_config_value(rt.opensubtitles_api_key.clone()).is_some() {
         return true;
     }
-    let username = non_empty_config_value(rt.opensubtitles_username.clone())
-        .or_else(|| non_empty_config_value(state.config.opensubtitles_username.clone()));
-    let password = non_empty_config_value(rt.opensubtitles_password.clone())
-        .or_else(|| non_empty_config_value(state.config.opensubtitles_password.clone()));
+    let username = non_empty_config_value(rt.opensubtitles_username.clone());
+    let password = non_empty_config_value(rt.opensubtitles_password.clone());
     username.is_some() && password.is_some()
 }
 
 fn unavailable_remote_subtitle_error() -> AppError {
     // Current Emby returns this plain 500 when no subtitle provider can resolve
-    // a requested remote subtitle. Do not leak Linger's provider credentials.
+    // a requested remote subtitle. Do not leak Linlang's provider credentials.
     AppError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Index was outside the bounds of the array.".into(),
@@ -1450,7 +1436,7 @@ async fn subtitle_storage_path(
         .and_then(|v| v.to_str())
         .map(sanitize_attachment_filename)
         .unwrap_or_else(|| "subtitle.srt".into());
-    let dir = state.config.cache_dir.join("subtitles").join(item_id);
+    let dir = state.config.data_dir.join("subtitles").join(item_id);
     tokio::fs::create_dir_all(&dir).await.map_err(|e| {
         AppError::IoError(std::io::Error::new(
             e.kind(),
@@ -1494,10 +1480,30 @@ mod tests {
 
     #[test]
     fn srt_to_webvtt_rewrites_timestamp_separator() {
-        let vtt = srt_to_webvtt("1\r\n00:00:01,250 --> 00:00:02,500\r\nhello\r\n");
+        let vtt = emby_media::subtitle::convert(
+            "1\r\n00:00:01,250 --> 00:00:02,500\r\nhello\r\n",
+            emby_media::subtitle::SubtitleFormat::Srt,
+            emby_media::subtitle::SubtitleFormat::Vtt,
+        )
+        .unwrap();
         assert!(vtt.starts_with("WEBVTT\n\n"));
         assert!(vtt.contains("00:00:01.250 --> 00:00:02.500"));
         assert!(vtt.contains("hello"));
+    }
+
+    #[tokio::test]
+    async fn attachment_dump_requires_nonempty_data_and_cleans_up_on_early_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("font.ttf");
+        assert!(!has_attachment_data(&path).await.unwrap());
+        {
+            let _guard = TempFileGuard::new(path.clone());
+            std::fs::write(&path, []).unwrap();
+            assert!(!has_attachment_data(&path).await.unwrap());
+            std::fs::write(&path, b"font").unwrap();
+            assert!(has_attachment_data(&path).await.unwrap());
+        }
+        assert!(!path.exists());
     }
 
     #[test]
@@ -1563,22 +1569,6 @@ mod tests {
     }
 
     #[test]
-    fn subtitle_changes_keep_each_media_source_stream_list_in_sync() {
-        let sources = json!([
-            {"Id": "source-1", "MediaStreams": [{"Index": 0, "Type": "Video"}]},
-            {"Id": "source-2", "MediaStreams": [{"Index": 0, "Type": "Video"}]},
-        ]);
-        let streams = vec![
-            json!({"Index": 0, "Type": "Video"}),
-            json!({"Index": 1, "Type": "Subtitle", "IsExternal": true}),
-        ];
-
-        let updated = with_updated_media_source_streams(&sources, &streams);
-        assert_eq!(updated[0]["MediaStreams"], json!(streams));
-        assert_eq!(updated[1]["MediaStreams"], json!(streams));
-    }
-
-    #[test]
     fn only_path_backed_subtitles_are_deletable() {
         let streams = json!([
             {"Index": 2, "Type": "Subtitle", "Codec": "subrip"},
@@ -1590,12 +1580,15 @@ mod tests {
             },
         ]);
 
-        assert!(external_subtitle_path(&streams, 2).is_none());
+        let streams = streams.as_array().unwrap();
+        assert!(external_subtitle_path(streams, 2).is_none());
         assert_eq!(
-            external_subtitle_path(&streams, 3).as_deref(),
+            external_subtitle_path(streams, 3)
+                .map(|(_, path)| path)
+                .as_deref(),
             Some(std::path::Path::new("/tmp/external.srt"))
         );
-        assert!(external_subtitle_path(&streams, 99).is_none());
+        assert!(external_subtitle_path(streams, 99).is_none());
     }
 
     #[test]
@@ -1623,5 +1616,28 @@ mod tests {
             }
             error => panic!("unexpected remote subtitle error: {error:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn read_subtitle_payload_converts_ass_to_webvtt() {
+        let ass_path = std::env::temp_dir().join(format!(
+            "linlang-sub-test-{}.ass",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ass_content = "[Script Info]\nTitle: Test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\\b1}Hello\\NWorld\n";
+        tokio::fs::write(&ass_path, ass_content).await.unwrap();
+        let (bytes, mime) =
+            read_subtitle_payload(ass_path.to_str().unwrap(), "vtt", SubtitleWindow::default())
+                .await
+                .unwrap();
+        let _ = tokio::fs::remove_file(&ass_path).await;
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(mime, "text/vtt");
+        assert!(
+            text.starts_with("WEBVTT"),
+            "ASS requested as .vtt must be converted to WebVTT, got: {text}"
+        );
+        assert!(text.contains("00:00:01.000 --> 00:00:03.500"));
+        assert!(text.contains("Hello\nWorld"));
     }
 }

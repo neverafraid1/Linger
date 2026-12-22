@@ -1,6 +1,6 @@
-# Linger
+# Linlang
 
-Linger 是一款轻量、高速、兼容 **Emby** 客户端的视频媒体服务器，适合在 NAS 或个人服务器上自建影视库。
+Linlang 是一款轻量、高速、兼容 **Emby** 客户端的视频媒体服务器，适合在 NAS 或个人服务器上自建影视库。
 
 它专注于媒体库管理与客户端协议兼容，不内置网页播放器，配合你习惯的 Emby 客户端（如 CapyPlayer、Infuse、Hills、VidHub、SenPlayer 等）即可获得流畅的观影体验。
 
@@ -19,7 +19,7 @@ Linger 是一款轻量、高速、兼容 **Emby** 客户端的视频媒体服务
 镜像发布在 GitHub Container Registry（支持 `amd64` / `arm64`）：
 
 ```text
-ghcr.io/neverafraid1/linger:latest
+ghcr.io/neverafraid1/linlang:latest
 ```
 
 ### 1. 创建 `docker-compose.yml`
@@ -29,20 +29,17 @@ ghcr.io/neverafraid1/linger:latest
 ```yaml
 services:
   app:
-    container_name: linger
-    image: ghcr.io/neverafraid1/linger:latest
+    container_name: linlang
+    image: ghcr.io/neverafraid1/linlang:latest
     ports:
       - "8096:8096"
     environment:
-      DATABASE_URL: postgres://linger:change-me-please@db:5432/linger
+      DATABASE_URL: postgres://linlang:change-me-please@db:5432/linlang
       TZ: Asia/Shanghai
-      # 网盘挂载（非 .strm）建议改为 false，避免扫描时逐文件读盘探测
-      SCAN_EXTRACT_MEDIA_INFO: "true"
-      # 开启硬解时改为 auto，并取消下方 devices 注释
-      HARDWARE_ACCELERATION: "none"
     volumes:
       - /path/to/your/media:/media:ro
-      - linger-data:/data
+      - linlang-data:/data
+    # 开启硬件转码时取消下方注释，映射宿主机显卡设备后再到 Web 管理端开启
     # devices:
     #   - /dev/dri:/dev/dri
     ulimits:
@@ -55,17 +52,17 @@ services:
     restart: unless-stopped
 
   db:
-    container_name: linger-db
+    container_name: linlang-db
     image: postgres:18-trixie
     environment:
-      POSTGRES_USER: linger
+      POSTGRES_USER: linlang
       POSTGRES_PASSWORD: change-me-please
-      POSTGRES_DB: linger
+      POSTGRES_DB: linlang
       TZ: Asia/Shanghai
     volumes:
-      - linger-postgres18-data:/var/lib/postgresql
+      - linlang-postgres18-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U linger -d linger"]
+      test: ["CMD-SHELL", "pg_isready -U linlang -d linlang"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -73,8 +70,8 @@ services:
     restart: unless-stopped
 
 volumes:
-  linger-data:
-  linger-postgres18-data:
+  linlang-data:
+  linlang-postgres18-data:
 ```
 
 > 请确保 `app.environment.DATABASE_URL` 中的密码与 `db.environment.POSTGRES_PASSWORD` 保持一致。
@@ -85,18 +82,19 @@ volumes:
 docker compose up -d
 ```
 
-### 3. 初始化并连接客户端
+### 3. 访问 Web 管理端与连接客户端
 
-1. 浏览器打开 `http://<你的服务器IP>:8096/web/`，按页面提示创建管理员账号。
-2. 在管理端添加媒体库（容器内路径对应 `/media/...`），或使用 **从 Emby 导入** 功能直接迁移现有 Emby 的媒体库与用户。
-3. 在手机、电视或电脑上的 Emby 客户端中填入服务器地址 `http://<你的服务器IP>:8096` 并登录即可观影。
+1. **打开管理端**：在浏览器访问 `http://<你的服务器IP>:8096/`（会自动跳转到 `/web/`），按提示创建首个管理员账号。
+   - 如通过 **Lucky / Nginx / Caddy** 等反向代理公网访问，直接打开 `https://<你的域名>/` 或 `https://<你的域名>/web/` 即可；建议在反代中开启 **WebSocket 透传**，以获得实时日志与后台导入/刮削进度推送。
+2. **添加媒体库**：登录后进入 **「媒体库」** 添加目录（容器内路径对应 `/media/...`），或点击 **「从 Emby 导入」** 一键迁移现有 Emby 的媒体库与用户；如需在线刮削，可在 **「系统设置 → 元数据与字幕」** 中填写 TMDB / TVDB / Fanart API Key。
+3. **连接客户端**：在手机、电视或电脑上的 Emby 客户端中填入服务器地址（局域网 `http://<IP>:8096` 或你的反代地址）并登录即可观影。
 
 ---
 
 ## 常见用法
 
-- **网盘挂载目录（非 `.strm`）**：在 `.env` 中设置 `SCAN_EXTRACT_MEDIA_INFO=false`，扫描入库时跳过逐文件探测，改为播放时按需读取，大幅减少网盘请求。
-- **开启硬件转码**：在 `docker-compose.yml` 中映射宿主机显卡设备（如 `/dev/dri`），并将 `.env` 中的 `HARDWARE_ACCELERATION` 设为 `auto`。
+- **网盘挂载与 `.strm` 优化**：入库扫描默认不逐文件探测媒体信息（播放时按需获取），避免网盘风控；如需在入库时自动提取媒体信息、自动刮削、探测片头片尾或生成视频缩略图，可在 Web 管理端 **「媒体增强」** 页面统一控制全局并发限流并按媒体库开关。
+- **开启硬件转码**：在 `docker-compose.yml` 中映射宿主机显卡设备（如 `/dev/dri`），然后在 Web 管理端 **「系统设置 → 转码 → 硬件加速」** 中选择自动检测或指定驱动保存即可生效。
 - **更新版本**：
   ```bash
   docker compose pull && docker compose up -d

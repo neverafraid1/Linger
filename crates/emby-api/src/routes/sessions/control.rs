@@ -435,7 +435,7 @@ pub(super) async fn update_capabilities(
     Query(q): Query<CapabilitiesQuery>,
 ) -> AppResult<impl IntoResponse> {
     let session_id = canonical_session_id(q.id.as_deref().unwrap_or(&auth.session_id));
-    let runtime_lock = state.session_runtime_lock(&session_id).await;
+    let runtime_lock = state.session_runtime_lock(&session_id);
     let _runtime_guard = runtime_lock.lock().await;
     let Some(_) = emby_db::repo::sessions::get_by_id(&state.db, &session_id).await? else {
         return Ok(StatusCode::NO_CONTENT);
@@ -460,7 +460,8 @@ pub(super) async fn update_capabilities(
         return Ok(StatusCode::NO_CONTENT);
     }
     emby_db::repo::sessions::update_capabilities(&state.db, &session_id, &caps).await?;
-    state.cache_session_capabilities(&session_id, caps).await;
+    state.cache_session_capabilities(&session_id, caps);
+    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -744,7 +745,7 @@ pub(super) async fn add_session_user(
         session_state.insert(ADDITIONAL_USERS_STATE_KEY.into(), json!(users));
     })
     .await?;
-    broadcast_sessions_update(&state, &id);
+    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -772,6 +773,6 @@ pub(super) async fn remove_session_user(
         session_state.insert(ADDITIONAL_USERS_STATE_KEY.into(), json!(users));
     })
     .await?;
-    broadcast_sessions_update(&state, &id);
+    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }

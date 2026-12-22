@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
+import { ArrowDownToLine, RefreshCw } from 'lucide-react'
 import { api, type LogFile } from '../api'
+import { Button } from '../components/ui/button'
+import { Badge, PageHeader } from '../components/ui/primitives'
+import { Select } from '../components/ui/select'
+import { Switch } from '../components/ui/switch'
+import { formatBytes } from '../lib/format'
+import { getCachedView, setCachedView } from '../lib/viewCache'
+import { cn } from '../lib/utils'
+
+const LOG_FILES_CACHE_KEY = 'page:logs:files'
 
 async function fetchLogList(): Promise<LogFile[]> {
   const data = await api.getLogs()
@@ -11,14 +21,6 @@ async function fetchLogTail(name: string, limit: number): Promise<{ lines: strin
   const startIndex = Math.max(0, summary.TotalRecordCount - limit)
   const page = await api.getLogLines(name, startIndex, limit)
   return { lines: page.Items || [], total: page.TotalRecordCount }
-}
-
-function colorLine(line: string): string {
-  if (/\bERROR\b|\bFATAL\b/i.test(line)) return 'var(--danger)'
-  if (/\bWARN\b|\bWARNING\b/i.test(line)) return '#fb8c00'
-  if (/\bDEBUG\b/i.test(line)) return 'var(--text2)'
-  if (/\bTRACE\b/i.test(line)) return 'var(--text3)'
-  return 'var(--text)'
 }
 
 type LogLevel = 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'TRACE'
@@ -41,38 +43,41 @@ function logLevel(line: string): LogLevel | undefined {
   return undefined
 }
 
-function formatSize(bytes: number): string {
-  if (bytes > 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  if (bytes > 1024) return `${(bytes / 1024).toFixed(0)} KB`
-  return `${bytes} B`
+function lineToneClass(line: string): string {
+  if (/\bERROR\b|\bFATAL\b/i.test(line)) return 'text-danger'
+  if (/\bWARN\b|\bWARNING\b/i.test(line)) return 'text-warning'
+  if (/\bDEBUG\b/i.test(line)) return 'text-ink-muted'
+  if (/\bTRACE\b/i.test(line)) return 'text-ink-faint'
+  return 'text-ink'
 }
 
 export default function LogsPage() {
-  const [logFiles, setLogFiles] = useState<LogFile[]>([])
-  const [selectedLog, setSelectedLog] = useState<string>('')
+  const cachedFiles = getCachedView<LogFile[]>(LOG_FILES_CACHE_KEY)
+  const [logFiles, setLogFiles] = useState<LogFile[]>(() => cachedFiles || [])
+  const [selectedLog, setSelectedLog] = useState(() => cachedFiles?.[0]?.Name || '')
   const [lines, setLines] = useState<string[]>([])
   const [totalLines, setTotalLines] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [autoScroll, setAutoScroll] = useState(true)
+  const [liveStream, setLiveStream] = useState(true)
+  const [followBottom, setFollowBottom] = useState(true)
   const [streamState, setStreamState] = useState<'paused' | 'connecting' | 'live' | 'reconnecting'>('paused')
   const [levelFilter, setLevelFilter] = useState<'' | LogLevel>('')
   const [lineCount, setLineCount] = useState(500)
   const containerRef = useRef<HTMLDivElement>(null)
   const contentRequest = useRef(0)
-  const autoScrollRef = useRef(autoScroll)
-  autoScrollRef.current = autoScroll
+  const followBottomRef = useRef(followBottom)
+  followBottomRef.current = followBottom
+  const lineCountRef = useRef(lineCount)
+  lineCountRef.current = lineCount
 
-  // 加载日志文件列表
   useEffect(() => {
     fetchLogList()
       .then(files => {
         setLogFiles(files)
-        if (files.length > 0 && !selectedLog) {
-          setSelectedLog(files[0].Name)
-        } else if (files.length === 0) {
-          setLoading(false)
-        }
+        setCachedView(LOG_FILES_CACHE_KEY, files)
+        setSelectedLog(current => (current && files.some(f => f.Name === current) ? current : files[0]?.Name || ''))
+        if (files.length === 0) setLoading(false)
       })
       .catch(e => {
         setError(e instanceof Error ? e.message : '加载日志列表失败')
@@ -99,23 +104,19 @@ export default function LogsPage() {
     }
   }, [lineCount, selectedLog])
 
-  // 切换日志文件时重新加载
   useEffect(() => {
     if (!selectedLog) return
     setLoading(true)
     setLines([])
     setTotalLines(0)
-    loadContent()
+    void loadContent()
   }, [lineCount, selectedLog, loadContent])
 
-  // 仅在实时模式下保持一个 WebSocket。历史内容仍通过 HTTP 读取一次，
-  // 之后服务端只推送追加的日志行，避免周期性传输整段日志尾部。
   useEffect(() => {
-    if (!autoScroll || !selectedLog) {
+    if (!liveStream || !selectedLog) {
       setStreamState('paused')
       return
     }
-
     let socket: WebSocket | undefined
     let reconnectTimer: number | undefined
     let closed = false
@@ -129,24 +130,29 @@ export default function LogsPage() {
       const path = `/System/Logs/${encodeURIComponent(selectedLog)}/Stream?api_key=${encodeURIComponent(token)}`
       socket = new WebSocket(`${protocol}//${window.location.host}${path}`)
       socket.onopen = () => {
+        if (closed) {
+          socket?.close()
+          return
+        }
         attempts = 0
         setStreamState('live')
       }
       socket.onmessage = event => {
         try {
           const message = JSON.parse(event.data) as { MessageType?: string; Data?: { Lines?: unknown } }
-          const nextLines = message.MessageType === 'LogLines' && Array.isArray(message.Data?.Lines)
-            ? message.Data.Lines.filter((line): line is string => typeof line === 'string')
-            : []
+          const nextLines =
+            message.MessageType === 'LogLines' && Array.isArray(message.Data?.Lines)
+              ? message.Data.Lines.filter((line): line is string => typeof line === 'string')
+              : []
           if (nextLines.length === 0) return
-          setLines(current => [...current, ...nextLines].slice(-lineCount))
+          setLines(current => [...current, ...nextLines].slice(-lineCountRef.current))
           setTotalLines(current => current + nextLines.length)
           setError('')
-        } catch {
-          // Ignore malformed messages without interrupting the live stream.
-        }
+        } catch {}
       }
-      socket.onerror = () => socket?.close()
+      socket.onerror = () => {
+        if (socket?.readyState === WebSocket.OPEN) socket.close()
+      }
       socket.onclose = () => {
         if (closed) return
         attempts += 1
@@ -159,128 +165,128 @@ export default function LogsPage() {
     return () => {
       closed = true
       if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
-      socket?.close()
+      if (socket) {
+        if (socket.readyState === WebSocket.CONNECTING) {
+          const pending = socket
+          pending.onopen = () => pending.close()
+          pending.onmessage = null
+          pending.onerror = null
+          pending.onclose = null
+        } else {
+          socket.close()
+        }
+      }
     }
-  }, [autoScroll, lineCount, selectedLog])
+  }, [liveStream, selectedLog])
 
-  // 自动滚动到底部
   useEffect(() => {
-    if (autoScrollRef.current && containerRef.current) {
+    if (followBottomRef.current && containerRef.current) {
       containerRef.current.scrollTop = containerRef.current.scrollHeight
     }
   }, [lines])
 
-  const filtered = levelFilter
-    ? lines.filter(line => logLevel(line) === levelFilter)
-    : lines
-  const displayed = filtered
+  const displayed = levelFilter ? lines.filter(line => logLevel(line) === levelFilter) : lines
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 48px)' }}>
-      {/* 工具栏 */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10, flexWrap: 'wrap' }}>
-        <h1 className="page-title" style={{ marginBottom: 0, flex: 'none' }}>日志</h1>
+    <div className="flex flex-col h-[calc(100vh-112px)]">
+      <PageHeader
+        title="日志"
+        className="mb-3"
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            {logFiles.length > 0 && (
+              <div className="w-56">
+                <Select
+                  value={selectedLog}
+                  onValueChange={v => { setSelectedLog(v); setLevelFilter('') }}
+                  options={logFiles.map(f => ({ value: f.Name, label: `${f.Name} (${formatBytes(f.Size)})` }))}
+                />
+              </div>
+            )}
+            <div className="w-28">
+              <Select
+                value={levelFilter}
+                onValueChange={v => setLevelFilter(v as '' | LogLevel)}
+                options={LOG_LEVEL_OPTIONS}
+              />
+            </div>
+            <div className="w-28">
+              <Select
+                value={String(lineCount)}
+                onValueChange={v => setLineCount(Number(v))}
+                options={[
+                  { value: '100', label: '100 行' },
+                  { value: '200', label: '200 行' },
+                  { value: '500', label: '500 行' },
+                  { value: '1000', label: '1000 行' },
+                  { value: '2000', label: '2000 行' },
+                ]}
+              />
+            </div>
+            <label className="inline-flex h-9 items-center gap-2 rounded-lg border border-line bg-surface px-2.5 text-xs text-ink-muted cursor-pointer">
+              <Switch
+                checked={liveStream}
+                onCheckedChange={checked => {
+                  setLiveStream(checked)
+                  if (checked) setFollowBottom(true)
+                }}
+                aria-label="实时追踪"
+              />
+              <span>实时</span>
+            </label>
+            <Button variant="secondary" size="icon" title="刷新" onClick={() => void loadContent()}>
+              <RefreshCw className="h-4 w-4" />
+            </Button>
+            {!followBottom && (
+              <Button
+                variant="secondary"
+                size="icon"
+                title="滚动到底部"
+                onClick={() => {
+                  setFollowBottom(true)
+                  if (containerRef.current) {
+                    containerRef.current.scrollTop = containerRef.current.scrollHeight
+                  }
+                }}
+              >
+                <ArrowDownToLine className="h-4 w-4" />
+              </Button>
+            )}
+          </div>
+        }
+      />
 
-        {/* 日志文件选择 */}
-        <select
-          value={selectedLog}
-          onChange={e => { setSelectedLog(e.target.value); setLevelFilter('') }}
-          style={{ width: 220 }}
-        >
-          {logFiles.map(f => (
-            <option key={f.Name} value={f.Name}>
-              {f.Name} ({formatSize(f.Size)})
-            </option>
-          ))}
-        </select>
-
-        <select
-          value={levelFilter}
-          onChange={e => setLevelFilter(e.target.value as '' | LogLevel)}
-          style={{ width: 110 }}
-        >
-          {LOG_LEVEL_OPTIONS.map(option => (
-            <option key={option.value || 'all'} value={option.value}>{option.label}</option>
-          ))}
-        </select>
-
-        {/* 显示行数 */}
-        <select value={lineCount} onChange={e => setLineCount(Number(e.target.value))} style={{ width: 120 }}>
-          <option value={100}>最后 100 行</option>
-          <option value={200}>最后 200 行</option>
-          <option value={500}>最后 500 行</option>
-          <option value={1000}>最后 1000 行</option>
-          <option value={2000}>最后 2000 行</option>
-        </select>
-
-        {/* 实时滚动开关 */}
-        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', userSelect: 'none' }}>
-          <button
-            type="button"
-            onClick={() => setAutoScroll(v => !v)}
-            style={{
-              width: 40, height: 22, borderRadius: 11, border: 'none', cursor: 'pointer',
-              background: autoScroll ? 'var(--accent)' : 'var(--bg3)',
-              position: 'relative', transition: 'background 0.2s', flexShrink: 0,
-            }}
-          >
-            <span style={{
-              position: 'absolute', top: 2, left: autoScroll ? 20 : 2,
-              width: 18, height: 18, borderRadius: '50%', background: '#fff',
-              transition: 'left 0.2s', boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
-            }} />
-          </button>
-          <span style={{ fontSize: 13, color: autoScroll ? 'var(--accent)' : 'var(--text2)' }}>
-            实时
-          </span>
-        </label>
-
-        <button className="btn-ghost" style={{ padding: '5px 12px' }} onClick={loadContent}>↻</button>
-
-        {!autoScroll && (
-          <button
-            className="btn-ghost"
-            style={{ padding: '5px 12px' }}
-            onClick={() => containerRef.current && (containerRef.current.scrollTop = containerRef.current.scrollHeight)}
-          >
-            ↓ 底部
-          </button>
-        )}
-
-        <span className="text-muted" style={{ marginLeft: 'auto', fontSize: 12 }}>
-          {levelFilter
-            ? `${displayed.length} / ${lines.length} 行（共 ${totalLines} 行）`
-            : `${displayed.length} / ${totalLines} 行`}
-          {autoScroll && <span style={{ marginLeft: 8, color: 'var(--accent)' }}>● 实时</span>}
-          {autoScroll && streamState !== 'live' && <span style={{ marginLeft: 8 }}>连接中</span>}
+      <div className="mb-2 flex items-center justify-between text-xs text-ink-faint tabular-nums">
+        <span>
+          {levelFilter ? `${displayed.length} / ${lines.length} 行` : `${displayed.length} 行`}（总计 {totalLines}）
         </span>
+        {liveStream && (
+          <Badge tone={streamState === 'live' ? 'success' : 'warning'}>
+            {streamState === 'live' ? '实时连接' : '连接中'}
+          </Badge>
+        )}
       </div>
 
-      {/* 日志内容 */}
       <div
         ref={containerRef}
-        style={{
-          flex: 1, overflow: 'auto',
-          background: 'var(--bg2)', border: '1px solid var(--border)',
-          borderRadius: 'var(--radius)', padding: '10px 14px',
-          fontFamily: 'monospace', fontSize: 12, lineHeight: 1.7,
-        }}
+        className="flex-1 overflow-auto rounded-xl border border-line bg-code px-4 py-3 font-mono text-xs leading-relaxed"
         onScroll={() => {
           if (!containerRef.current) return
           const { scrollTop, scrollHeight, clientHeight } = containerRef.current
           const atBottom = scrollHeight - scrollTop - clientHeight < 40
-          if (!atBottom && autoScrollRef.current) setAutoScroll(false)
+          if (!atBottom && followBottomRef.current) setFollowBottom(false)
+          else if (atBottom && !followBottomRef.current) setFollowBottom(true)
         }}
       >
         {loading ? (
-          <div className="text-muted">加载中...</div>
+          <div className="text-ink-faint">加载中...</div>
         ) : error ? (
-          <div style={{ color: 'var(--danger)' }}>{error}</div>
+          <div className="text-danger">{error}</div>
         ) : displayed.length === 0 ? (
-          <div className="text-muted">{levelFilter ? '没有匹配的日志行' : '日志为空'}</div>
+          <div className="text-ink-faint">{levelFilter ? '无匹配日志' : '日志为空'}</div>
         ) : (
           displayed.map((line, i) => (
-            <div key={i} style={{ color: colorLine(line), whiteSpace: 'pre-wrap', wordBreak: 'break-all', padding: '1px 0' }}>
+            <div key={i} className={cn('whitespace-pre-wrap break-all py-0.5', lineToneClass(line))}>
               {line}
             </div>
           ))

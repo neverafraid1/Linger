@@ -1,15 +1,15 @@
-# Linger 开发指南
+# Linlang 开发指南
 
 本文面向贡献者。项目简介与快速部署见仓库根目录的 [`README.md`](../README.md)。
 
 ## 架构与目录
 
-Linger 是 Rust 2024 工作区：`emby-core` 负责配置和共享状态，`emby-dto` 定义 API 类型，
+Linlang 是 Rust 2024 工作区：`emby-core` 负责配置和共享状态，`emby-dto` 定义 API 类型，
 `emby-db` 封装 PostgreSQL，`emby-api` 提供 Axum 路由；扫描、元数据、媒体处理和服务入口
 分别位于 `crates/` 下的对应 crate。集成测试在 `tests/`，数据库迁移在 `migrations/`。
 
 管理端使用 React、TypeScript 和 Vite，源码位于 `admin-ui/src/`。Docker 定义在 `docker/`，
-兼容性审计和运维专题文档位于 `docs/`。
+使用与运维专题文档位于 `docs/`。
 
 ```text
 Emby 客户端或 Web 管理端
@@ -34,10 +34,10 @@ docker compose -f docker/docker-compose.dev.yml up -d db redis
 启动后端：
 
 ```sh
-DATABASE_URL=postgres://linger:password@localhost:5432/linger \
+DATABASE_URL=postgres://linlang:password@localhost:5432/linlang \
 REDIS_URL=redis://localhost:6379/0 \
 WEB_DIR=web \
-cargo run --package linger-server
+cargo run --package linlang-server
 ```
 
 启动或构建管理端：
@@ -57,7 +57,7 @@ cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked
 cargo test --workspace --exclude emby-integration-tests --locked
 
-DATABASE_URL=postgres://linger:password@localhost:5432/linger_test \
+DATABASE_URL=postgres://linlang:password@localhost:5432/linlang_test \
   cargo test --package emby-integration-tests -- --include-ignored
 ```
 
@@ -71,7 +71,7 @@ DATABASE_URL=postgres://linger:password@localhost:5432/linger_test \
 ```sh
 docker build --build-arg BUILD_MODE=debug \
   -f docker/Dockerfile \
-  -t ghcr.io/neverafraid1/linger:latest .
+  -t ghcr.io/neverafraid1/linlang:latest .
 ```
 
 发布流程、标签和多架构镜像规则见 [`releasing.md`](releasing.md)。贡献规范见根目录

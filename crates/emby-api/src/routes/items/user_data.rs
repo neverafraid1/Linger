@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::hierarchy::collection_box_sets;
+use super::hierarchy::visible_collection_count;
 use super::query::parse_item_resource_id;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::access::{require_item_access, visible_library_ids};
@@ -87,7 +87,8 @@ pub(super) async fn attach_user_data_with_capabilities(
         return Ok(());
     };
     let item_id =
-        crate::middleware::public_ids::resolve_media_resource_id(&state.db, public_id).await?;
+        crate::middleware::public_ids::resolve_media_resource_id_cached(&state.inner, public_id)
+            .await?;
     if item_id.is_none() {
         if let Ok(person_public_id) = public_id.parse::<i64>()
             && let Some(person) =
@@ -130,6 +131,7 @@ pub async fn attach_user_data_to_items(
     state: &ApiState,
     items: &mut [BaseItemDto],
     user_id: Uuid,
+    collapse_versions: bool,
 ) -> AppResult<()> {
     let downloads_allowed =
         crate::routes::access::policy_denied_user_name(state, user_id, "EnableContentDownloading")
@@ -142,11 +144,21 @@ pub async fn attach_user_data_to_items(
         .collect();
     public_ids.sort_unstable();
     public_ids.dedup();
-    let user_data =
-        emby_db::repo::playstate::get_for_user_and_public_ids(&state.db, user_id, &public_ids)
-            .await?;
-    let person_favorites =
-        emby_db::repo::people::favorite_public_ids(&state.db, user_id, &public_ids).await?;
+    let user_data = emby_db::repo::playstate::get_for_user_and_public_ids(
+        &state.db,
+        user_id,
+        &public_ids,
+        collapse_versions,
+    )
+    .await?;
+    let has_people = items
+        .iter()
+        .any(|item| item.item_type.as_deref() == Some("Person"));
+    let person_favorites = if has_people {
+        emby_db::repo::people::favorite_public_ids(&state.db, user_id, &public_ids).await?
+    } else {
+        std::collections::HashSet::new()
+    };
 
     for item in items {
         let item_user_data = item
@@ -233,24 +245,7 @@ pub(super) async fn resolve_favorite_resource(
     if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
         // Reuse the normal BoxSet visibility rules so a direct favourite
         // request cannot disclose or pin a collection the user cannot browse.
-        let (_, count) = collection_box_sets(
-            state,
-            user_id,
-            false,
-            false,
-            None,
-            0,
-            Some(1),
-            &[],
-            &[collection.id],
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?;
+        let count = visible_collection_count(state, user_id, false, None, &[collection.id]).await?;
         if count == 0 {
             return Err(AppError::NotFound(format!("Item {id} not found")));
         }
@@ -394,25 +389,26 @@ pub(super) async fn hide_from_resume(
     } else {
         auth.user_id
     };
-    let item_id = crate::middleware::public_ids::resolve_media_resource_id(&state.db, &id_str)
+    let item_id =
+        crate::middleware::public_ids::resolve_media_resource_id_cached(&state.inner, &id_str)
+            .await?
+            .ok_or_else(|| AppError::PlainText {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: "Unrecognized Guid format.".into(),
+            })?;
+    let item = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
         .ok_or_else(|| AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        })?;
-    if emby_db::repo::items::get_by_id(&state.db, item_id)
-        .await?
-        .is_none()
-    {
-        return Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Object reference not set to an instance of an object.".into(),
-        });
-    }
-    if !auth.is_admin {
-        require_item_access(&state, user_id, item_id).await?;
+        })?;
+    if !auth.is_admin
+        && !crate::routes::access::can_access_library(&state, user_id, item.library_id).await?
+    {
+        return Err(AppError::NotFound(format!("Item {item_id} not found")));
     }
     emby_db::repo::playstate::set_hide_from_resume(&state.db, user_id, item_id, hide).await?;
+    state.invalidate_user_media_read_cache(user_id).await;
     Ok(Json(
         crate::routes::sessions::build_user_item_data_json(&state, user_id, item_id).await?,
     ))

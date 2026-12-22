@@ -60,17 +60,15 @@ pub(super) async fn report_playback_started(
                 state.invalidate_user_media_read_cache(user_id).await;
                 activity::record_playback_event(&state, &auth, user_id, item_id, true).await?;
             }
-            state
-                .cache_playback_runtime(
-                    &auth.session_id,
-                    item_id,
-                    item.and_then(|item| item.run_time_ticks),
-                )
-                .await;
+            state.cache_playback_runtime(
+                &auth.session_id,
+                item_id,
+                item.and_then(|item| item.run_time_ticks),
+            );
         }
     }
     update_playback_runtime_state(&state, &auth.session_id, &body, true).await?;
-    broadcast_sessions_update(&state, &auth.session_id);
+    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -91,42 +89,72 @@ pub(super) async fn report_playback_progress(
     );
     if let Some(item_id_str) = &body.item_id {
         if let Some(item_id) = resolve_playback_report_item_id(&state, item_id_str).await? {
-            // Playback start already authorizes the item. Progress is a
-            // high-frequency heartbeat, and the batched database update below
-            // only accepts it when this session is still playing this exact
-            // item. Rechecking item/library access here would add two reads to
-            // every heartbeat without changing the persisted result.
+            // Playback start already authorizes the item and caches its runtime
+            // (including `Some(None)` for unprobed remote STRM items). If a
+            // client skips `/Sessions/Playing` and goes straight to `/Progress`,
+            // authorize once on cache miss, cache the runtime, and mark the
+            // session's now-playing item so batched progress persists reliably.
             let pos = body.position_ticks.unwrap_or(0);
-            let run_time_ticks = state
-                .cached_playback_runtime(&auth.session_id, item_id)
-                .await;
-            let run_time_ticks = if run_time_ticks.is_some() {
-                run_time_ticks
-            } else {
-                emby_db::repo::items::get_by_id(&state.db, item_id)
-                    .await?
-                    .and_then(|item| item.run_time_ticks)
+            let run_time_ticks = match state.cached_playback_runtime(&auth.session_id, item_id) {
+                Some(cached) => cached,
+                None => {
+                    let item = if let Some(user_id) = playback_user {
+                        Some(require_item_access(&state, user_id, item_id).await?)
+                    } else {
+                        emby_db::repo::items::get_by_id(&state.db, item_id).await?
+                    };
+                    let runtime = item.and_then(|item| item.run_time_ticks);
+                    state.cache_playback_runtime(&auth.session_id, item_id, runtime);
+                    emby_db::repo::sessions::update_now_playing(
+                        &state.db,
+                        &auth.session_id,
+                        Some(item_id),
+                        Some(pos),
+                    )
+                    .await?;
+                    runtime
+                }
             };
-            if (pos > 0 || body.played_to_completion == Some(true))
-                && state
-                    .playback_progress_tx
-                    .try_send(PlaybackProgressUpdate {
-                        session_id: auth.session_id.clone(),
-                        user_id: playback_user.unwrap_or(Uuid::nil()),
-                        item_id,
-                        position_ticks: pos,
-                        run_time_ticks,
-                        played_to_completion: body.played_to_completion,
-                        reported_at: chrono::Utc::now(),
-                    })
-                    .is_err()
+            if body.played_to_completion == Some(true)
+                && let Some(user_id) = playback_user
             {
-                tracing::debug!(session_id = %auth.session_id, "playback progress queue unavailable");
+                // Completion marks an episode/movie as watched and must never
+                // be dropped when the lossy progress heartbeat channel is full.
+                emby_db::repo::playstate::record_playback_progress(
+                    &state.db,
+                    user_id,
+                    item_id,
+                    pos,
+                    run_time_ticks,
+                    Some(true),
+                    chrono::Utc::now(),
+                )
+                .await?;
+                state.invalidate_user_media_read_cache(user_id).await;
+            } else if pos > 0
+                && let Err(error) = state.playback_progress_tx.try_send(PlaybackProgressUpdate {
+                    session_id: auth.session_id.clone(),
+                    user_id: playback_user.unwrap_or(Uuid::nil()),
+                    item_id,
+                    position_ticks: pos,
+                    run_time_ticks,
+                    played_to_completion: body.played_to_completion,
+                    reported_at: chrono::Utc::now(),
+                })
+            {
+                match error {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                        tracing::debug!(session_id = %auth.session_id, "playback progress queue full; coalescing heartbeat");
+                    }
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                        tracing::warn!(session_id = %auth.session_id, "playback progress worker channel closed");
+                    }
+                }
             }
         }
     }
     update_playback_runtime_state(&state, &auth.session_id, &body, false).await?;
-    broadcast_sessions_update(&state, &auth.session_id);
+    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -172,7 +200,7 @@ pub(super) async fn report_playback_stopped(
             let pos = body.position_ticks.unwrap_or(0);
             // Always remove the in-memory runtime entry, including API-key
             // sessions that are not bound to a user.
-            state.clear_playback_runtime(&auth.session_id).await;
+            state.clear_playback_runtime(&auth.session_id);
             if let Some(user_id) = playback_user {
                 emby_db::repo::playstate::record_playback_progress(
                     &state.db,
@@ -196,7 +224,7 @@ pub(super) async fn report_playback_stopped(
         session_state.remove(CURRENT_PLAYLIST_ITEM_ID_KEY);
     })
     .await?;
-    broadcast_sessions_update(&state, &auth.session_id);
+    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -213,8 +241,18 @@ pub(super) async fn mark_played(
             "Cannot update another user's data".into(),
         ));
     }
-    require_item_access(&state, user_id, item_id).await?;
-    emby_db::repo::playstate::mark_played(&state.db, user_id, item_id, chrono::Utc::now()).await?;
+    let item = require_item_access(&state, user_id, item_id).await?;
+    let target_ids = if matches!(item.r#type.as_str(), "Series" | "Season") {
+        let mut ids = emby_db::repo::items::get_item_tree_ids(&state.db, item_id).await?;
+        if !ids.contains(&item_id) {
+            ids.push(item_id);
+        }
+        ids
+    } else {
+        vec![item_id]
+    };
+    emby_db::repo::playstate::mark_played_many(&state.db, user_id, &target_ids, chrono::Utc::now())
+        .await?;
     state.invalidate_user_media_read_cache(user_id).await;
     let data = build_user_item_data_json(&state, user_id, item_id).await?;
     Ok(Json(data))
@@ -233,8 +271,17 @@ pub(super) async fn mark_unplayed(
             "Cannot update another user's data".into(),
         ));
     }
-    require_item_access(&state, user_id, item_id).await?;
-    emby_db::repo::playstate::mark_unplayed(&state.db, user_id, item_id).await?;
+    let item = require_item_access(&state, user_id, item_id).await?;
+    let target_ids = if matches!(item.r#type.as_str(), "Series" | "Season") {
+        let mut ids = emby_db::repo::items::get_item_tree_ids(&state.db, item_id).await?;
+        if !ids.contains(&item_id) {
+            ids.push(item_id);
+        }
+        ids
+    } else {
+        vec![item_id]
+    };
+    emby_db::repo::playstate::mark_unplayed_many(&state.db, user_id, &target_ids).await?;
     state.invalidate_user_media_read_cache(user_id).await;
     let data = build_user_item_data_json(&state, user_id, item_id).await?;
     Ok(Json(data))
@@ -272,12 +319,10 @@ pub(super) async fn report_user_playing(
     )
     .await?;
     state.invalidate_user_media_read_cache(user_id).await;
-    state
-        .cache_playback_runtime(&auth.session_id, item_id, item.run_time_ticks)
-        .await;
+    state.cache_playback_runtime(&auth.session_id, item_id, item.run_time_ticks);
     activity::record_playback_event(&state, &auth, user_id, item_id, true).await?;
     update_playback_runtime_state(&state, &auth.session_id, &report, true).await?;
-    broadcast_sessions_update(&state, &auth.session_id);
+    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -308,7 +353,7 @@ pub(super) async fn report_user_stopped(
             .stop_for_device(play_session_id, &auth.device_id)
             .await;
     }
-    state.clear_playback_runtime(&auth.session_id).await;
+    state.clear_playback_runtime(&auth.session_id);
     emby_db::repo::playstate::record_playback_progress(
         &state.db,
         user_id,
@@ -328,7 +373,7 @@ pub(super) async fn report_user_stopped(
         session_state.remove(CURRENT_PLAYLIST_ITEM_ID_KEY);
     })
     .await?;
-    broadcast_sessions_update(&state, &auth.session_id);
+    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -379,7 +424,7 @@ pub(super) async fn report_user_progress(
     )
     .await?;
     update_playback_runtime_state(&state, &auth.session_id, &report, false).await?;
-    broadcast_sessions_update(&state, &auth.session_id);
+    state.invalidate_active_sessions_snapshot();
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -321,7 +321,7 @@ pub(super) async fn serve_image(
                         );
                     }
                 };
-                // Images written by Linger record their immutable byte length
+                // Images written by Linlang record their immutable byte length
                 // with the content tag. Reusing it avoids a second filesystem
                 // metadata lookup for the common poster GET path. Older rows
                 // without a size retain the validation and fallback behavior.

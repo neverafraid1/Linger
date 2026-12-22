@@ -14,11 +14,16 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
-use tracing::debug;
+use tracing::{debug, warn};
 
 const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REDIS_OPERATION_TIMEOUT: Duration = Duration::from_millis(100);
+const REDIS_CRITICAL_TIMEOUT: Duration = Duration::from_millis(500);
 const REDIS_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Best-effort cache unavailability error (Redis timed out, failed, or circuit-open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedisCacheError;
 
 #[derive(Clone)]
 pub struct RedisCache {
@@ -53,7 +58,10 @@ impl RedisCache {
 
     /// Reads a cache value. `Err` means Redis itself is unavailable, while
     /// `Ok(None)` is an authoritative cache miss.
-    pub async fn get_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, ()> {
+    pub async fn get_json<T: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, RedisCacheError> {
         let mut connection = self.connection.clone();
         let value = self
             .execute("read", connection.get::<_, Option<String>>(self.key(key)))
@@ -121,20 +129,61 @@ impl RedisCache {
             .await;
     }
 
-    pub async fn remove_from_set(&self, key: &str, member: &str) {
-        let mut connection = self.connection.clone();
-        let _ = self
-            .execute(
-                "set removal",
-                connection.srem::<_, _, ()>(self.key(key), member),
-            )
-            .await;
+    /// Security-critical delete (e.g. session/policy/device revocation):
+    /// bypasses the read circuit breaker, uses a longer timeout with one retry,
+    /// and logs failures at `warn!` so operators have immediate visibility.
+    pub async fn delete_critical(&self, key: &str) -> Result<(), RedisCacheError> {
+        let full_key = self.key(key);
+        self.execute_critical("critical delete", || {
+            let mut connection = self.connection.clone();
+            let k = full_key.clone();
+            async move { connection.del::<_, ()>(k).await }
+        })
+        .await
+    }
+
+    pub async fn remove_from_set_critical(
+        &self,
+        key: &str,
+        member: &str,
+    ) -> Result<(), RedisCacheError> {
+        let full_key = self.key(key);
+        let member = member.to_string();
+        self.execute_critical("critical set removal", || {
+            let mut connection = self.connection.clone();
+            let k = full_key.clone();
+            let m = member.clone();
+            async move { connection.srem::<_, _, ()>(k, m).await }
+        })
+        .await
     }
 
     /// Atomically delete every cache value referenced by an invalidation set,
     /// remove those logical keys from optional parent indexes, and finally
     /// delete the invalidation set itself.
     pub async fn delete_indexed_members(&self, key: &str, parent_indexes: &[&str]) {
+        let _ = self
+            .delete_indexed_members_inner(key, parent_indexes, false)
+            .await;
+    }
+
+    /// Security-critical variant of [`Self::delete_indexed_members`] for user
+    /// session, device session, and library visibility revocations.
+    pub async fn delete_indexed_members_critical(
+        &self,
+        key: &str,
+        parent_indexes: &[&str],
+    ) -> Result<(), RedisCacheError> {
+        self.delete_indexed_members_inner(key, parent_indexes, true)
+            .await
+    }
+
+    async fn delete_indexed_members_inner(
+        &self,
+        key: &str,
+        parent_indexes: &[&str],
+        critical: bool,
+    ) -> Result<(), RedisCacheError> {
         const SCRIPT: &str = r#"
             local members = redis.call('SMEMBERS', KEYS[1])
             for _, member in ipairs(members) do
@@ -147,34 +196,94 @@ impl RedisCache {
             return #members
         "#;
 
-        let mut connection = self.connection.clone();
-        let mut command = redis::cmd("EVAL");
-        command
-            .arg(SCRIPT)
-            .arg(parent_indexes.len() + 1)
-            .arg(self.key(key));
-        for index in parent_indexes {
-            command.arg(self.key(index));
+        let primary = self.key(key);
+        let parents: Vec<String> = parent_indexes.iter().map(|idx| self.key(idx)).collect();
+        let prefix = format!("{}:", self.key_prefix);
+
+        let build_and_run = || {
+            let mut connection = self.connection.clone();
+            let primary = primary.clone();
+            let parents = parents.clone();
+            let prefix = prefix.clone();
+            async move {
+                let mut command = redis::cmd("EVAL");
+                command.arg(SCRIPT).arg(parents.len() + 1).arg(primary);
+                for index in &parents {
+                    command.arg(index);
+                }
+                command.arg(prefix);
+                command
+                    .query_async::<i64>(&mut connection)
+                    .await
+                    .map(|_| ())
+            }
+        };
+
+        if critical {
+            self.execute_critical("critical indexed deletion", build_and_run)
+                .await
+        } else {
+            self.execute("indexed deletion", build_and_run()).await
         }
-        command.arg(format!("{}:", self.key_prefix));
-        let _ = self
-            .execute(
-                "indexed deletion",
-                command.query_async::<i64>(&mut connection),
-            )
-            .await;
+    }
+
+    /// Security-critical full-prefix flush (used after backup restoration) so
+    /// cached sessions, user policies, device flags, and read caches under this
+    /// instance's key prefix cannot outlive a restore.
+    pub async fn delete_all_prefixed_critical(&self) -> Result<(), RedisCacheError> {
+        let pattern = prefix_scan_pattern(&self.key_prefix);
+        let mut cursor: u64 = 0;
+        loop {
+            let pat = pattern.clone();
+            let current_cursor = cursor;
+            let (next_cursor, keys): (u64, Vec<String>) = self
+                .execute_critical("critical prefix scan", || {
+                    let mut connection = self.connection.clone();
+                    let pat = pat.clone();
+                    async move {
+                        redis::cmd("SCAN")
+                            .arg(current_cursor)
+                            .arg("MATCH")
+                            .arg(&pat)
+                            .arg("COUNT")
+                            .arg(200)
+                            .query_async(&mut connection)
+                            .await
+                    }
+                })
+                .await?;
+            if !keys.is_empty() {
+                self.execute_critical("critical prefix unlink", || {
+                    let mut connection = self.connection.clone();
+                    let batch = keys.clone();
+                    async move {
+                        let mut cmd = redis::cmd("UNLINK");
+                        for key in &batch {
+                            cmd.arg(key);
+                        }
+                        cmd.query_async::<i64>(&mut connection).await.map(|_| ())
+                    }
+                })
+                .await?;
+            }
+            if next_cursor == 0 {
+                break;
+            }
+            cursor = next_cursor;
+        }
+        Ok(())
     }
 
     fn key(&self, key: &str) -> String {
         format!("{}:{key}", self.key_prefix)
     }
 
-    async fn execute<T, F>(&self, action: &'static str, operation: F) -> Result<T, ()>
+    async fn execute<T, F>(&self, action: &'static str, operation: F) -> Result<T, RedisCacheError>
     where
         F: Future<Output = redis::RedisResult<T>>,
     {
         if !self.begin_operation() {
-            return Err(());
+            return Err(RedisCacheError);
         }
         match timeout(REDIS_OPERATION_TIMEOUT, operation).await {
             Ok(Ok(value)) => {
@@ -184,7 +293,7 @@ impl RedisCache {
             Ok(Err(error)) => {
                 self.finish_operation(false);
                 debug!(%error, action, "Redis cache operation failed; falling back to source of truth");
-                Err(())
+                Err(RedisCacheError)
             }
             Err(_) => {
                 self.finish_operation(false);
@@ -192,9 +301,47 @@ impl RedisCache {
                     action,
                     "Redis cache operation timed out; falling back to source of truth"
                 );
-                Err(())
+                Err(RedisCacheError)
             }
         }
+    }
+
+    async fn execute_critical<T, Mk, F>(
+        &self,
+        action: &'static str,
+        make_op: Mk,
+    ) -> Result<T, RedisCacheError>
+    where
+        Mk: Fn() -> F,
+        F: Future<Output = redis::RedisResult<T>>,
+    {
+        for attempt in 0..2 {
+            match timeout(REDIS_CRITICAL_TIMEOUT, make_op()).await {
+                Ok(Ok(value)) => {
+                    self.finish_operation(true);
+                    return Ok(value);
+                }
+                Ok(Err(error)) => {
+                    self.finish_operation(false);
+                    if attempt == 1 {
+                        warn!(%error, action, "Security-critical Redis invalidation failed after retry");
+                    }
+                }
+                Err(_) => {
+                    self.finish_operation(false);
+                    if attempt == 1 {
+                        warn!(
+                            action,
+                            "Security-critical Redis invalidation timed out after retry"
+                        );
+                    }
+                }
+            }
+            if attempt == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        Err(RedisCacheError)
     }
 
     fn begin_operation(&self) -> bool {
@@ -220,21 +367,62 @@ impl RedisCache {
     }
 }
 
+fn prefix_scan_pattern(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 2);
+    for ch in prefix.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push_str(":*");
+    pattern
+}
+
 fn redis_timeout_error(message: &'static str) -> redis::RedisError {
     redis::RedisError::from((redis::ErrorKind::Io, message))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RedisCache;
+    use super::{RedisCache, prefix_scan_pattern};
     use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn prefix_scan_only_treats_the_key_suffix_as_a_glob() {
+        assert_eq!(prefix_scan_pattern("linlang"), "linlang:*");
+        assert_eq!(prefix_scan_pattern(r"部署:*?[]\a"), r"部署:\*\?\[\]\\a:*");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires REDIS_TEST_URL"]
+    async fn critical_prefix_flush_does_not_delete_neighboring_namespaces() {
+        let url = std::env::var("REDIS_TEST_URL").unwrap();
+        let base = format!("linlang:cache-test:{}", uuid::Uuid::new_v4().simple());
+        let cache = RedisCache::connect(&url, &format!(r"{base}:*?[ab]\x"))
+            .await
+            .unwrap();
+        let neighbor = RedisCache::connect(&url, &format!("{base}:otherax"))
+            .await
+            .unwrap();
+        for namespace in [&cache, &neighbor] {
+            namespace
+                .set_json("key", &true, Duration::from_secs(30))
+                .await;
+            assert_eq!(namespace.get_json::<bool>("key").await.unwrap(), Some(true));
+        }
+        cache.delete_all_prefixed_critical().await.unwrap();
+        assert_eq!(cache.get_json::<bool>("key").await.unwrap(), None);
+        assert_eq!(neighbor.get_json::<bool>("key").await.unwrap(), Some(true));
+        neighbor.delete_critical("key").await.unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "requires REDIS_TEST_URL"]
     async fn indexed_value_write_and_invalidation_are_consistent() {
         let redis_url = std::env::var("REDIS_TEST_URL").expect("REDIS_TEST_URL must be set");
-        let prefix = format!("linger:cache-test:{}", uuid::Uuid::new_v4().simple());
+        let prefix = format!("linlang:cache-test:{}", uuid::Uuid::new_v4().simple());
         let cache = RedisCache::connect(&redis_url, &prefix).await.unwrap();
         cache
             .set_json_indexed(

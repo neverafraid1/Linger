@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_id;
+use crate::middleware::public_ids::resolve_media_resource_id_cached;
 use crate::routes::access::visible_library_ids;
 use crate::routes::items::{
     ItemProjection, attach_tv_folder_metadata_for_projection, attach_user_data_to_items,
@@ -60,7 +60,7 @@ async fn get_playlist_instant_mix(Path(id): Path<String>) -> AppResult<impl Into
 }
 
 async fn parse_playlist_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    resolve_media_resource_id(&state.db, id)
+    resolve_media_resource_id_cached(&state.inner, id)
         .await?
         .ok_or_else(|| AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -135,6 +135,7 @@ async fn create_playlist(
         &item_ids,
     )
     .await?;
+    state.invalidate_media_read_cache().await;
     let public_id = emby_db::repo::playlists::get_by_id(&state.db, id)
         .await?
         .ok_or_else(|| AppError::InternalError("Playlist disappeared after creation".into()))?
@@ -185,11 +186,15 @@ async fn get_playlist_items(
     };
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
-    let visible_library_ids = visible_library_ids(&state, auth.user_id).await?;
+    let visibility_user_id = requested_user_id.unwrap_or(auth.user_id);
+    let access = crate::routes::access::UserAccessContext::load(&state, visibility_user_id).await?;
     let entries = emby_db::repo::playlists::get_visible_items_page(
         &state.db,
         uid,
-        &visible_library_ids,
+        &access.visible_library_ids,
+        access.parental_rating_limit,
+        access.policy_tags(),
+        access.policy_inclusive(),
         start,
         limit,
     )
@@ -197,10 +202,16 @@ async fn get_playlist_items(
     let total = if let Some(entry) = entries.first() {
         entry.total_record_count.try_into().unwrap_or(i32::MAX)
     } else {
-        let total: i64 =
-            emby_db::repo::playlists::get_visible_item_count(&state.db, uid, &visible_library_ids)
-                .await?
-                .max(0);
+        let total: i64 = emby_db::repo::playlists::get_visible_item_count(
+            &state.db,
+            uid,
+            &access.visible_library_ids,
+            access.parental_rating_limit,
+            access.policy_tags(),
+            access.policy_inclusive(),
+        )
+        .await?
+        .max(0);
         // Emby keeps the count for Limit=0, but an ordinary page past the
         // end is represented as an empty result with a zero count.
         if limit > 0 && start >= total {
@@ -238,7 +249,7 @@ async fn get_playlist_items(
     .await?;
     if q.enable_user_data != Some(false) {
         if let Some(user_id) = requested_user_id {
-            attach_user_data_to_items(&state, &mut dtos, user_id).await?;
+            attach_user_data_to_items(&state, &mut dtos, user_id, false).await?;
         }
     }
     let dtos: Vec<Value> = entry_dtos
@@ -295,7 +306,9 @@ async fn add_playlist_items(
             &parse_playlist_item_ids(&state, Some(ids_str)).await?,
         )
         .await?;
-        emby_db::repo::playlists::add_items(&state.db, uid, &item_ids).await?
+        let added = emby_db::repo::playlists::add_items(&state.db, uid, &item_ids).await?;
+        state.invalidate_media_read_cache().await;
+        added
     } else {
         0
     };
@@ -384,6 +397,7 @@ async fn remove_playlist_items(
     if let Some(ids_str) = q.entry_ids.as_deref() {
         let entry_ids = parse_entry_id_list(Some(ids_str))?;
         emby_db::repo::playlists::remove_entries(&state.db, uid, &entry_ids).await?;
+        state.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -392,24 +406,41 @@ async fn remove_playlist_items_post(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-    Json(body): Json<Value>,
+    Query(q): Query<RemoveItemsQuery>,
+    body: axum::body::Bytes,
 ) -> AppResult<impl IntoResponse> {
-    // Body may contain EntryIds array
-    let entry_ids = body
-        .get("EntryIds")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_string)
-                        .or_else(|| value.as_i64().map(|value| value.to_string()))
-                })
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .or_else(|| body.get("Ids").and_then(|v| v.as_str()).map(String::from));
+    let body_json: Option<Value> = if body.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_slice(&body).map_err(|error| {
+            AppError::ValidationError(format!("Invalid playlist delete payload: {error}"))
+        })?)
+    };
+    let body_entry_ids = body_json.as_ref().and_then(|body| {
+        body.get("EntryIds")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_string)
+                            .or_else(|| value.as_i64().map(|value| value.to_string()))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .or_else(|| {
+                body.get("EntryIds")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
+            .or_else(|| body.get("Ids").and_then(|v| v.as_str()).map(String::from))
+    });
+    let entry_ids = q
+        .entry_ids
+        .filter(|s| !s.trim().is_empty())
+        .or(body_entry_ids);
 
     remove_playlist_items(
         State(state),
@@ -443,6 +474,7 @@ async fn move_playlist_item(
             let moved = ordered.remove(from);
             ordered.insert(to, moved);
             emby_db::repo::playlists::reorder_entries(&state.db, playlist_id, &ordered).await?;
+            state.invalidate_media_read_cache().await;
         }
     }
     Ok(StatusCode::NO_CONTENT)

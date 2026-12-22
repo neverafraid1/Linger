@@ -53,6 +53,8 @@ pub fn merge(sources: &[(u32, MetadataResult)]) -> MetadataResult {
         merge_opt!(official_rating);
         merge_opt!(series_name);
         merge_opt!(primary_image_url);
+        merge_opt!(collection_id);
+        merge_opt!(collection_name);
 
         // Numeric optional fields
         macro_rules! merge_num {

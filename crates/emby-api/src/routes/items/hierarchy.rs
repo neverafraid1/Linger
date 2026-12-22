@@ -31,7 +31,7 @@ use super::user_data::{
     apply_user_download_policy_to_items, attach_user_data_to_items, collection_user_data,
 };
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::{parental_rating_limit, parse_emby_path_user_id, visible_library_ids};
+use crate::routes::access::{parse_emby_path_user_id, visible_library_ids};
 use crate::routes::images::library_primary_image_tags;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
@@ -45,6 +45,7 @@ pub struct ItemListOptions<'a> {
     pub enable_image_types: Option<&'a str>,
     pub image_type_limit: Option<i32>,
     pub enable_user_data: Option<bool>,
+    pub collapse_media_versions: bool,
     pub include_tv_counts: bool,
 }
 
@@ -66,7 +67,8 @@ pub async fn finalize_item_list(
     )
     .await?;
     if options.enable_user_data != Some(false) {
-        attach_user_data_to_items(state, &mut items, user_id).await?;
+        attach_user_data_to_items(state, &mut items, user_id, options.collapse_media_versions)
+            .await?;
         if options.include_tv_counts {
             attach_tv_folder_counts(state, &mut items, user_id).await?;
         }
@@ -136,11 +138,13 @@ pub async fn attach_tv_folder_metadata_for_projection(
             need_backdrops = true;
         }
         if matches!(item_type, "Season" | "Episode")
-            && allow_images
-            && (allowed.contains("SeriesPrimaryImageTag")
-                || allowed.contains("ParentLogoImageTag")
-                || allowed.contains("ParentBackdropItemId")
-                || allowed.contains("ParentThumbImageTag"))
+            && ((allow_images
+                && (allowed.contains("SeriesPrimaryImageTag")
+                    || allowed.contains("ParentPrimaryImageTag")
+                    || allowed.contains("ParentLogoImageTag")
+                    || allowed.contains("ParentBackdropItemId")
+                    || allowed.contains("ParentThumbImageTag")))
+                || allowed.contains("SeriesName"))
         {
             need_parent_artwork = true;
         }
@@ -339,13 +343,8 @@ async fn attach_parent_series_artwork(
     series_public_ids.sort_unstable();
     series_public_ids.dedup();
 
-    let series_uuids =
-        emby_db::repo::public_ids::resolve_media_versions(&state.db, &series_public_ids).await?;
-    if series_uuids.is_empty() {
-        return Ok(());
-    }
-    let unique_ids: Vec<Uuid> = series_uuids.values().copied().collect();
-    let series_rows = emby_db::repo::items::get_by_ids(&state.db, &unique_ids).await?;
+    let series_rows =
+        emby_db::repo::items::get_by_public_ids(&state.db, &series_public_ids).await?;
     let series_by_public_id: HashMap<i64, (String, HashMap<String, String>, Vec<String>)> =
         series_rows
             .into_iter()
@@ -577,33 +576,41 @@ pub(crate) async fn attach_tv_folder_counts(
         let Some(count) = counts.get(item_id) else {
             continue;
         };
-        match item.item_type.as_deref() {
+        let total_episodes = match item.item_type.as_deref() {
             Some("Season") => {
                 item.child_count = Some(count.child_count as i32);
                 item.recursive_item_count = Some(count.recursive_item_count as i32);
+                count.recursive_item_count
             }
             Some("Series") => {
                 item.child_count = Some(count.series_season_count as i32);
                 item.recursive_item_count = Some(count.series_episode_count as i32);
+                count.series_episode_count
             }
             _ => continue,
-        }
-        set_unplayed_item_count(item, count.unplayed_item_count as i32);
+        };
+        set_tv_folder_user_data(item, total_episodes, count.unplayed_item_count as i32);
     }
     Ok(())
 }
 
-pub(super) fn set_unplayed_item_count(item: &mut BaseItemDto, count: i32) {
+pub(super) fn set_tv_folder_user_data(
+    item: &mut BaseItemDto,
+    total_episodes: i64,
+    unplayed_count: i32,
+) {
+    let all_played = total_episodes > 0 && unplayed_count == 0;
     let value = item.user_data.get_or_insert_with(|| {
         json!({
             "PlaybackPositionTicks": 0,
             "PlayCount": 0,
             "IsFavorite": false,
-            "Played": false,
+            "Played": all_played,
         })
     });
     if let Some(object) = value.as_object_mut() {
-        object.insert("UnplayedItemCount".into(), json!(count));
+        object.insert("UnplayedItemCount".into(), json!(unplayed_count));
+        object.insert("Played".into(), json!(all_played));
     }
 }
 
@@ -613,8 +620,11 @@ pub async fn apply_parent_or_library_filter(
     id: &str,
     recursive: bool,
 ) -> AppResult<Option<String>> {
-    let parsed =
-        Uuid::parse_str(id).map_err(|_| AppError::ValidationError("Invalid parent ID".into()))?;
+    let Some(parsed) =
+        crate::middleware::public_ids::resolve_optional_parent_id(&state.inner, Some(id)).await?
+    else {
+        return Ok(None);
+    };
     let cached_kind = state
         .inner
         .media_resource_kinds
@@ -799,7 +809,7 @@ pub(super) async fn root_browse_mode(
     match parent_id {
         "1" => return Ok(Some(RootBrowseMode::AggregateFolder)),
         "2" => return Ok(Some(RootBrowseMode::UserRootFolder)),
-        // Live TV's virtual view is intentionally outside Linger's video
+        // Live TV's virtual view is intentionally outside Linlang's video
         // scope. Let its dedicated unsupported path retain normal handling.
         "3" => return Ok(None),
         _ => {}
@@ -857,7 +867,7 @@ pub(super) fn filter_global_root_items(items: &mut Vec<Value>, query: &ItemsQuer
         .iter()
         .any(|item_type| item_type.eq_ignore_ascii_case("Folder"))
     {
-        // The only remaining reference item is the Live TV view. Linger does
+        // The only remaining reference item is the Live TV view. Linlang does
         // not support that explicitly excluded subsystem, so the video-only
         // root is empty.
         items.clear();
@@ -1111,7 +1121,7 @@ pub(super) async fn library_root_child_counts(
     if let Some(counts) = cached_library_root_child_counts(state, &cache_key).await {
         return Ok(counts);
     }
-    let cache_lock = state.media_read_cache_lock(cache_key.clone()).await;
+    let cache_lock = state.media_read_cache_lock(cache_key.clone());
     let _cache_lock_guard = cache_lock.lock().await;
     if let Some(counts) = cached_library_root_child_counts(state, &cache_key).await {
         return Ok(counts);
@@ -1414,6 +1424,37 @@ pub(super) fn paginate_projected_items(
     (items.into_iter().skip(start).take(take).collect(), total)
 }
 
+/// Count through the same visibility and favorite filters as BoxSet browsing.
+/// A zero limit skips sorting, artwork and DTO projection.
+pub(super) async fn visible_collection_count(
+    state: &ApiState,
+    viewer_user_id: Uuid,
+    is_admin: bool,
+    is_favorite: Option<bool>,
+    collection_ids: &[Uuid],
+) -> AppResult<i32> {
+    let (_, total) = collection_box_sets(
+        state,
+        viewer_user_id,
+        is_admin,
+        false,
+        is_favorite,
+        0,
+        Some(0),
+        &[],
+        collection_ids,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    Ok(total)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn collection_box_sets(
     state: &ApiState,
@@ -1425,6 +1466,7 @@ pub(super) async fn collection_box_sets(
     limit: Option<i64>,
     list_item_ids: &[Uuid],
     collection_ids: &[Uuid],
+    search_term: Option<&str>,
     sort_by: Option<&str>,
     sort_order: Option<&str>,
     fields: Option<&str>,
@@ -1442,6 +1484,7 @@ pub(super) async fn collection_box_sets(
         limit,
         list_item_ids,
         collection_ids,
+        search_term,
         sort_by,
         sort_order,
         ItemProjection::Browse,
@@ -1471,6 +1514,7 @@ pub(super) async fn collection_detail_item(
         &[collection_id],
         None,
         None,
+        None,
         ItemProjection::Detail,
         None,
         None,
@@ -1493,9 +1537,16 @@ pub(super) async fn playlist_detail_item(
     if !is_admin && playlist.user_id != viewer_user_id {
         return Ok(None);
     }
-    let visible = visible_library_ids(state, viewer_user_id).await?;
-    let child_count =
-        emby_db::repo::playlists::get_visible_item_count(&state.db, playlist.id, &visible).await?;
+    let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
+    let child_count = emby_db::repo::playlists::get_visible_item_count(
+        &state.db,
+        playlist.id,
+        &access.visible_library_ids,
+        access.parental_rating_limit,
+        access.policy_tags(),
+        access.policy_inclusive(),
+    )
+    .await?;
     let dto = BaseItemDto {
         id: Some(playlist.public_id.to_string()),
         name: Some(playlist.name.clone()),
@@ -1572,6 +1623,7 @@ async fn collection_box_sets_with_projection(
     limit: Option<i64>,
     list_item_ids: &[Uuid],
     collection_ids: &[Uuid],
+    search_term: Option<&str>,
     sort_by: Option<&str>,
     sort_order: Option<&str>,
     projection: ItemProjection,
@@ -1582,8 +1634,25 @@ async fn collection_box_sets_with_projection(
 ) -> AppResult<(Vec<Value>, i32)> {
     use emby_db::repo::items::{SortKey, SortSpec};
 
-    let visible_library_ids = visible_library_ids(state, viewer_user_id).await?;
-    let rows = emby_db::repo::collections::get_all(&state.db).await?;
+    let (enable_chinese_search, enable_pinyin_sort) = {
+        let rt = state.runtime_config.read().await;
+        (
+            rt.enhancements.enable_chinese_search,
+            rt.enhancements.enable_pinyin_sort,
+        )
+    };
+    let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
+    let rows = if search_term
+        .map(str::trim)
+        .is_some_and(|term| !term.is_empty())
+    {
+        emby_db::repo::collections::list_filtered(&state.db, search_term, enable_chinese_search)
+            .await?
+    } else if !collection_ids.is_empty() {
+        emby_db::repo::collections::get_by_ids(&state.db, collection_ids).await?
+    } else {
+        emby_db::repo::collections::get_all(&state.db).await?
+    };
     let rows: Vec<_> = rows
         .into_iter()
         .filter(|collection| {
@@ -1603,9 +1672,45 @@ async fn collection_box_sets_with_projection(
             is_favorite.is_none_or(|expected| favorite_ids.contains(&collection.id) == expected)
         })
         .collect();
-    if sort_by.is_some() || sort_order.is_some() {
+    let row_ids: Vec<Uuid> = rows.iter().map(|collection| collection.id).collect();
+    let summaries = collection_browse_summaries(state, &row_ids, &access, list_item_ids).await?;
+    rows.retain(|collection| {
+        let summary = summaries.get(&collection.id).copied().unwrap_or_default();
+        (list_item_ids.is_empty() || summary.contains_requested_item)
+            && (is_admin || summary.visible_child_count > 0)
+    });
+    if limit == Some(0) {
+        return Ok((Vec::new(), rows.len() as i32));
+    }
+    // Precompute sort keys once per collection, reusing persisted
+    // `pinyin_sort_name` from PostgreSQL instead of recomputing pinyin inside
+    // every comparator invocation.
+    let sort_keys: HashMap<Uuid, String> = rows
+        .iter()
+        .map(|collection| {
+            let key = if enable_pinyin_sort {
+                if !collection.pinyin_sort_name.is_empty() {
+                    collection.pinyin_sort_name.clone()
+                } else {
+                    emby_core::chinese::pinyin_sort_key(&collection.name, None)
+                }
+            } else {
+                collection.name.to_lowercase()
+            };
+            (collection.id, key)
+        })
+        .collect();
+    if sort_by.is_some() || sort_order.is_some() || enable_pinyin_sort {
         let sort_spec = SortSpec::parse(sort_by, sort_order);
         rows.sort_by(|left, right| {
+            let left_key = sort_keys
+                .get(&left.id)
+                .map(String::as_str)
+                .unwrap_or(left.name.as_str());
+            let right_key = sort_keys
+                .get(&right.id)
+                .map(String::as_str)
+                .unwrap_or(right.name.as_str());
             for clause in &sort_spec.clauses {
                 let desc = clause.direction.is_descending();
                 let ord = match clause.key {
@@ -1629,7 +1734,7 @@ async fn collection_box_sets_with_projection(
                         if desc { r.cmp(&l) } else { l.cmp(&r) }
                     }
                     _ => {
-                        let ord = left.name.to_lowercase().cmp(&right.name.to_lowercase());
+                        let ord = left_key.cmp(right_key);
                         if desc { ord.reverse() } else { ord }
                     }
                 };
@@ -1637,7 +1742,7 @@ async fn collection_box_sets_with_projection(
                     return ord;
                 }
             }
-            let ord = left.name.to_lowercase().cmp(&right.name.to_lowercase());
+            let ord = left_key.cmp(right_key);
             if sort_spec.primary_direction.is_descending() {
                 ord.reverse()
             } else {
@@ -1646,18 +1751,10 @@ async fn collection_box_sets_with_projection(
         });
     }
     let row_ids: Vec<Uuid> = rows.iter().map(|collection| collection.id).collect();
-    let summaries =
-        collection_browse_summaries(state, &row_ids, &visible_library_ids, list_item_ids).await?;
     let image_tags = collection_image_tags_for_ids(state, &row_ids).await?;
     let mut items = Vec::new();
     for collection in rows {
         let summary = summaries.get(&collection.id).copied().unwrap_or_default();
-        if !list_item_ids.is_empty() && !summary.contains_requested_item {
-            continue;
-        }
-        if summary.visible_child_count == 0 && !is_admin {
-            continue;
-        }
         let (image_tags, backdrop_tags) = image_tags
             .get(&collection.id)
             .cloned()
@@ -1677,7 +1774,7 @@ async fn collection_box_sets_with_projection(
             etag: Some(collection_etag),
             date_created: Some(emby_date(collection.created_at)),
             date_modified: Some(emby_date(collection.date_modified)),
-            can_delete: Some(true),
+            can_delete: Some(is_admin || collection.user_id == Some(viewer_user_id)),
             can_download: Some(false),
             supports_sync: Some(true),
             display_order: Some("PremiereDate".into()),
@@ -1728,14 +1825,17 @@ pub(super) type CollectionBrowseSummary = emby_db::repo::collections::Collection
 pub(super) async fn collection_browse_summaries(
     state: &ApiState,
     collection_ids: &[Uuid],
-    visible_library_ids: &[Uuid],
+    access: &crate::routes::access::UserAccessContext,
     requested_item_ids: &[Uuid],
 ) -> AppResult<HashMap<Uuid, CollectionBrowseSummary>> {
     let rows = emby_db::repo::collections::get_browse_summaries(
         &state.db,
         collection_ids,
-        visible_library_ids,
+        &access.visible_library_ids,
         requested_item_ids,
+        access.parental_rating_limit,
+        access.policy_tags(),
+        access.policy_inclusive(),
     )
     .await?;
     Ok(rows
@@ -1792,120 +1892,46 @@ pub(super) fn collection_external_urls(collection: &emby_db::models::CollectionR
 
 pub(super) async fn collection_child_items(
     state: &ApiState,
-    collection_id: Uuid,
+    collection: emby_db::models::CollectionRow,
     viewer_user_id: Uuid,
     is_admin: bool,
-    query: &ItemsQuery,
-) -> AppResult<Option<(Vec<Value>, i32)>> {
-    let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, collection_id).await?
-    else {
-        return Ok(None);
-    };
+    q: &ItemsQuery,
+    mut query: ItemQuery,
+) -> AppResult<(Vec<Value>, i32)> {
+    let collection_id = collection.id;
     if !is_admin && collection.user_id.is_some() && collection.user_id != Some(viewer_user_id) {
         return Err(AppError::NotFound(format!(
             "Item {collection_id} not found"
         )));
     }
-    let visible: HashSet<Uuid> = visible_library_ids(state, viewer_user_id)
-        .await?
-        .into_iter()
-        .collect();
-    let ordered_ids = emby_db::repo::collections::get_item_ids(&state.db, collection_id).await?;
-    let mut rows = emby_db::repo::items::get_by_ids(&state.db, &ordered_ids).await?;
-    rows.retain(|item| visible.contains(&item.library_id));
-    filter_rows_by_parental_rating(
+    query.collection_id = Some(collection_id);
+    query.user_id = Some(viewer_user_id);
+    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
+    let items = rows_to_list_dtos_off_thread(
         state,
-        &mut rows,
-        parental_rating_limit(state, viewer_user_id).await?,
-    )
-    .await?;
-    rows.sort_by_key(|item| {
-        ordered_ids
-            .iter()
-            .position(|id| id == &item.id)
-            .unwrap_or(usize::MAX)
-    });
-    let mut items = rows_to_list_dtos_off_thread(
-        state,
-        rows,
+        result.items,
         Some(state.config.server_id.as_str()),
         ItemProjection::Browse,
-        query.fields.as_deref(),
+        q.fields.as_deref(),
     )
     .await?;
-    attach_tv_folder_metadata_for_projection(
+    let items = finalize_item_list(
         state,
-        &mut items,
-        ItemProjection::Browse,
-        query.fields.as_deref(),
-        query.enable_images,
+        items,
+        viewer_user_id,
+        ItemListOptions {
+            projection: ItemProjection::Browse,
+            fields: q.fields.as_deref(),
+            enable_images: q.enable_images,
+            enable_image_types: q.enable_image_types.as_deref(),
+            image_type_limit: q.image_type_limit,
+            enable_user_data: q.enable_user_data,
+            collapse_media_versions: query.collapse_media_versions,
+            include_tv_counts: true,
+        },
     )
     .await?;
-    attach_user_data_to_items(state, &mut items, viewer_user_id).await?;
-    if query
-        .sort_by
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        let mut raw_values: Vec<Value> = items
-            .into_iter()
-            .filter_map(|item| serde_json::to_value(item).ok())
-            .collect();
-        super::people::sort_projected_items(
-            &mut raw_values,
-            query.sort_by.as_deref(),
-            query.sort_order.as_deref(),
-        );
-        items = raw_values
-            .into_iter()
-            .filter_map(|value| serde_json::from_value(value).ok())
-            .collect();
-    }
-    let projected = project_items_with_image_options(
-        items,
-        ItemProjection::Browse,
-        query.fields.as_deref(),
-        query.enable_images,
-        query.enable_image_types.as_deref(),
-        query.image_type_limit,
-    );
-    Ok(Some(paginate_projected_items(
-        projected,
-        query.start_index.unwrap_or(0),
-        query.limit,
-    )))
-}
-
-pub(super) async fn filter_rows_by_parental_rating(
-    state: &ApiState,
-    rows: &mut Vec<emby_db::models::MediaItemRow>,
-    rating_limit: Option<i32>,
-) -> AppResult<()> {
-    if rating_limit.is_none() {
-        return Ok(());
-    }
-    let series_ids: Vec<Uuid> = rows
-        .iter()
-        .filter_map(|item| item.series_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let series_ratings: HashMap<Uuid, Option<String>> =
-        emby_db::repo::items::get_by_ids(&state.db, &series_ids)
-            .await?
-            .into_iter()
-            .map(|series| (series.id, series.official_rating))
-            .collect();
-    rows.retain(|item| {
-        emby_db::repo::items::matches_inherited_parental_rating_limit(
-            item.official_rating.as_deref(),
-            item.series_id
-                .and_then(|id| series_ratings.get(&id))
-                .and_then(|rating| rating.as_deref()),
-            rating_limit,
-        )
-    });
-    Ok(())
+    Ok((items, result.total_count as i32))
 }
 
 pub async fn next_up_episode_rows(

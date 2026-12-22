@@ -5,13 +5,13 @@ use std::time::Duration;
 
 /// 创建 PostgreSQL 连接池。迁移由 [`run_migrations`] 显式执行。
 ///
-/// Linger 作为单进程常驻 Rust 服务，直接通过 `sqlx::PgPool` 维护持久化连接池即可
+/// Linlang 作为单进程常驻 Rust 服务，直接通过 `sqlx::PgPool` 维护持久化连接池即可
 /// （无需额外 PgBouncer 代理，避免破坏服务端 prepared statement 缓存与增加网络跳数）。
 /// 调大单连接 prepared statement 缓存至 256 并关闭 `test_before_acquire`，避免每次
 /// 借用连接前多做一次 Ping 往返。
 pub async fn create_pool(database_url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
     let connect_options = PgConnectOptions::from_str(database_url)?
-        .application_name("linger")
+        .application_name("linlang")
         .statement_cache_capacity(256);
 
     let pool = PgPoolOptions::new()
@@ -42,10 +42,4 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateE
     };
     let migrator = sqlx::migrate::Migrator::new(migration_path).await?;
     migrator.run(pool).await
-}
-
-/// 检查数据库连接是否正常
-pub async fn health_check(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT 1").execute(pool).await?;
-    Ok(())
 }

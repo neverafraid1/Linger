@@ -543,18 +543,11 @@ fn library_paths(paths: &Value) -> Vec<String> {
 }
 
 pub(crate) fn stored_path_info(path: &str, supplied: Option<&Value>) -> Value {
-    let mut info = serde_json::Map::new();
-    info.insert("Path".into(), json!(path));
-    for key in ["NetworkPath", "Username", "Password"] {
-        if let Some(value) = supplied
-            .and_then(Value::as_object)
-            .and_then(|object| object.get(key))
-            .filter(|value| value.is_string())
-        {
-            info.insert(key.into(), value.clone());
-        }
+    let mut info = json!({ "Path": path });
+    if let Some(supplied) = supplied {
+        update_path_info(&mut info, supplied);
     }
-    Value::Object(info)
+    info
 }
 
 fn stored_path_infos(paths: &[String], options: &Value) -> Vec<Value> {
@@ -568,6 +561,28 @@ fn stored_path_infos(paths: &[String], options: &Value) -> Vec<Value> {
         .enumerate()
         .map(|(index, path)| stored_path_info(path, existing.get(index)))
         .collect()
+}
+
+fn update_path_info(existing: &mut Value, patch: &Value) {
+    // Public PathInfos omit credentials. Only an explicit null or empty
+    // credential clears a stored value, and either one can be rotated alone.
+    let Some(info) = existing.as_object_mut() else {
+        return;
+    };
+    for key in ["NetworkPath", "Username", "Password"] {
+        match patch.get(key) {
+            Some(Value::Null) => {
+                info.remove(key);
+            }
+            Some(Value::String(value)) if key != "NetworkPath" && value.is_empty() => {
+                info.remove(key);
+            }
+            Some(value @ Value::String(_)) => {
+                info.insert(key.into(), value.clone());
+            }
+            _ => {}
+        }
+    }
 }
 
 fn public_path_infos(paths: &[String], options: &Value) -> Vec<Value> {
@@ -592,19 +607,19 @@ pub(crate) fn options_with_path_infos(options: &Value, path_infos: Vec<Value>) -
     updated
 }
 
-pub(crate) fn validate_library_paths(paths: &[String]) -> AppResult<()> {
+pub(crate) async fn validate_library_paths(paths: &[String]) -> AppResult<()> {
     for path in paths {
-        validate_library_directory(path, create_path_error)?;
+        validate_library_directory(path, create_path_error).await?;
     }
     Ok(())
 }
 
-fn validate_added_library_path(path: &str) -> AppResult<()> {
-    validate_library_directory(path, added_path_not_found_error)
+async fn validate_added_library_path(path: &str) -> AppResult<()> {
+    validate_library_directory(path, added_path_not_found_error).await
 }
 
-fn validate_library_directory(path: &str, not_found: fn(&str) -> AppError) -> AppResult<()> {
-    match std::fs::metadata(path) {
+async fn validate_library_directory(path: &str, not_found: fn(&str) -> AppError) -> AppResult<()> {
+    match tokio::fs::metadata(path).await {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(not_found(path)),
         Err(error)
@@ -714,7 +729,7 @@ async fn create_virtual_folder(
         })
         .unwrap_or_else(|| "movies".into());
     let paths = body.get("Paths").map(library_paths).unwrap_or_default();
-    validate_library_paths(&paths)?;
+    validate_library_paths(&paths).await?;
     let options = options_with_path_infos(
         &create_library_options(body.get("LibraryOptions"), &collection_type),
         paths
@@ -820,7 +835,7 @@ async fn add_virtual_folder_path(
             .and_then(Value::as_str)
             .ok_or_else(|| required_path_error("path"))?,
     };
-    validate_added_library_path(path)?;
+    validate_added_library_path(path).await?;
 
     let updated = emby_db::repo::libraries::update_locked_with(&state.db, library.id, |locked| {
         let mut paths = library_paths(&locked.paths);
@@ -947,7 +962,7 @@ async fn update_virtual_folder_path(
             return Ok(None);
         };
         let mut path_infos = stored_path_infos(&paths, &locked.options);
-        path_infos[index] = stored_path_info(path, Some(path_info));
+        update_path_info(&mut path_infos[index], path_info);
         let options = options_with_path_infos(&locked.options, path_infos);
         Ok(Some((None, Some(options))))
     })
@@ -995,7 +1010,8 @@ mod tests {
     use super::{
         RefreshLibraryQuery, create_library_options, emby_date, libraries_for_media_path,
         media_update_kind, options_with_path_infos, public_path_infos, refresh_requested,
-        stored_path_infos, updated_library_options, virtual_folder_library_options,
+        stored_path_infos, update_path_info, updated_library_options,
+        virtual_folder_library_options,
     };
     use chrono::{TimeZone, Timelike, Utc};
     use emby_core::state::FsEventKind;
@@ -1068,6 +1084,30 @@ mod tests {
         let persisted = options_with_path_infos(&json!({ "Other": true }), stored);
         assert_eq!(persisted["PathInfos"][1]["Path"], json!("/tmp"));
         assert_eq!(persisted["Other"], json!(true));
+    }
+
+    #[test]
+    fn media_path_edits_preserve_omitted_credentials_and_allow_explicit_changes() {
+        let mut info = json!({
+            "Path": "/media", "NetworkPath": "//old", "Username": "user", "Password": "secret"
+        });
+        update_path_info(
+            &mut info,
+            &json!({ "Path": "/media", "NetworkPath": "//new" }),
+        );
+        assert_eq!(info["NetworkPath"], "//new");
+        assert_eq!(info["Username"], "user");
+        assert_eq!(info["Password"], "secret");
+
+        update_path_info(&mut info, &json!({ "Password": "replacement" }));
+        assert_eq!(info["Username"], "user");
+        assert_eq!(info["Password"], "replacement");
+        update_path_info(&mut info, &json!({ "Username": "other" }));
+        assert_eq!(info["Username"], "other");
+        assert_eq!(info["Password"], "replacement");
+
+        update_path_info(&mut info, &json!({ "Username": "", "Password": null }));
+        assert_eq!(info, json!({ "Path": "/media", "NetworkPath": "//new" }));
     }
 
     #[test]

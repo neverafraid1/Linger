@@ -9,7 +9,7 @@ use axum::{
     routing::get,
 };
 use emby_core::error::{AppError, AppResult};
-use emby_media::process::configure_media_process;
+use emby_media::process::force_direct_media_network;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -586,7 +586,7 @@ async fn get_default_codec_config(
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
-    // Linger currently has no independently configured hardware codec defaults.
+    // Linlang currently has no independently configured hardware codec defaults.
     // Returning an empty configuration is more accurate than claiming a generic
     // H.264 default that the transcoder does not actually apply.
     Ok(Json(json!([])))
@@ -796,7 +796,7 @@ async fn saved_encoding_options(
     Ok(effective)
 }
 
-/// Keep configuration migrations forward-compatible: earlier Linger releases
+/// Keep configuration migrations forward-compatible: earlier Linlang releases
 /// persisted partial editor objects, while Emby returns every nested default.
 /// Only fields already present in the current default schema are restored.
 fn merge_saved_encoding_options(defaults: &mut Value, saved: &Value) {
@@ -1263,14 +1263,12 @@ async fn video_codec_info(state: &ApiState) -> Vec<Value> {
     match state
         .video_codec_info
         .get_or_try_init(|| async {
-            let ffmpeg_path = state.ffmpeg_path().await;
-            let environment = state.ffmpeg_environment().await;
-            let mut command = Command::new(&ffmpeg_path);
-            configure_media_process(
+            let ffmpeg_path = &state.config.ffmpeg_path;
+            let mut command = Command::new(ffmpeg_path);
+            force_direct_media_network(
                 command
                     .args(["-hide_banner", "-encoders"])
                     .kill_on_drop(true),
-                &environment,
             );
             let output = command.output().await.map_err(|error| {
                 format!(

@@ -1,6 +1,5 @@
 //! Supported media file format definitions.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 /// All supported video file extensions (lowercase, without dot).
@@ -73,11 +72,6 @@ pub fn is_image_file(path: &Path) -> bool {
 /// Returns true if the path is a media item (video or strm).
 pub fn is_media_file(path: &Path) -> bool {
     is_video_file(path) || is_strm_file(path)
-}
-
-/// Build a HashSet of video extensions for O(1) lookup.
-pub fn video_extension_set() -> HashSet<&'static str> {
-    VIDEO_EXTENSIONS.iter().copied().collect()
 }
 
 #[cfg(test)]

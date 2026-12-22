@@ -1,0 +1,959 @@
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react'
+import {
+  Check,
+  Download,
+  Film,
+  RefreshCw,
+  Search,
+  Star,
+  Trash2,
+  Tv,
+  Upload,
+} from 'lucide-react'
+import { api, isAdminEventsConnected, subscribeAdminEvents, type BaseItem, type RemoteSubtitle } from '../api'
+import { formatBytes, formatRuntime, itemImageUrl } from '../lib/format'
+import SafeImage from './SafeImage'
+import { useFeedback } from './Feedback'
+import { Button } from './ui/button'
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog'
+import { Field, Input } from './ui/input'
+import { AlertBanner, Badge, LoadingState } from './ui/primitives'
+import { Select } from './ui/select'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
+import { cn } from '../lib/utils'
+
+export function matchesMetadataRefreshEvent(data: Record<string, unknown> | undefined, targetId: string): boolean {
+  if (!data) return false
+  const publicId = typeof data.PublicId === 'string' ? data.PublicId : ''
+  const itemId = typeof data.ItemId === 'string' ? data.ItemId : ''
+  return targetId === publicId || targetId === itemId || targetId === itemId.replace(/-/g, '')
+}
+
+export interface MediaStreamInfo {
+  Type?: string
+  Codec?: string
+  Language?: string
+  Width?: number
+  Height?: number
+  Channels?: number
+  SampleRate?: number
+  AverageFrameRate?: number
+  IsDefault?: boolean
+  IsExternal?: boolean
+  Index?: number
+  Title?: string
+}
+
+export interface MediaItem {
+  Id: string
+  Name: string
+  Type: string
+  ProductionYear?: number
+  CommunityRating?: number
+  OfficialRating?: string
+  Overview?: string
+  RunTimeTicks?: number
+  ImageTags?: Record<string, string>
+  BackdropImageTags?: string[]
+  IsFolder?: boolean
+  IndexNumber?: number
+  ParentIndexNumber?: number
+  SeriesName?: string
+  SeriesId?: string
+  Genres?: string[]
+  Studios?: Array<{ Name: string }>
+  People?: Array<{ Name: string; Role?: string; Type?: string }>
+  ProviderIds?: Record<string, string>
+  Container?: string
+  Width?: number
+  Height?: number
+  Size?: number
+  Path?: string
+  TagLine?: string
+  Tagline?: string
+  Taglines?: string[]
+  MediaStreams?: MediaStreamInfo[]
+  ChildCount?: number
+  RecursiveItemCount?: number
+  EndDate?: string
+  Status?: string
+  DateModified?: string
+  UserData?: { IsFavorite?: boolean; Played?: boolean }
+}
+
+export type DetailTab = 'info' | 'media' | 'people' | 'subtitles' | 'scrape'
+
+export const ITEM_FIELDS = [
+  'Overview',
+  'RunTimeTicks',
+  'OfficialRating',
+  'CommunityRating',
+  'Genres',
+  'Studios',
+  'People',
+  'ProviderIds',
+  'MediaStreams',
+  'MediaSources',
+  'Path',
+  'Container',
+  'Size',
+  'Width',
+  'Height',
+  'Tagline',
+  'ChildCount',
+  'RecursiveItemCount',
+  'EndDate',
+  'Status',
+  'DateModified',
+].join(',')
+
+const TYPE_LABELS: Record<string, string> = {
+  Movie: '电影', Series: '剧集', Episode: '单集', Season: '季',
+  MusicAlbum: '专辑', Audio: '音乐', Folder: '文件夹', CollectionFolder: '媒体库',
+}
+
+const LANG_MAP: Record<string, string> = {
+  und: '',
+  zho: '中文', chi: '中文', zh: '中文',
+  eng: '英语', en: '英语',
+  jpn: '日语', ja: '日语',
+  kor: '韩语', ko: '韩语',
+  fra: '法语', fre: '法语', fr: '法语',
+  deu: '德语', ger: '德语', de: '德语',
+  spa: '西班牙语', es: '西班牙语',
+  por: '葡萄牙语', pt: '葡萄牙语',
+  rus: '俄语', ru: '俄语',
+  ita: '意大利语', it: '意大利语',
+  ara: '阿拉伯语', ar: '阿拉伯语',
+  tha: '泰语', th: '泰语',
+  vie: '越南语', vi: '越南语',
+}
+
+function formatLanguage(lang?: string): string {
+  if (!lang) return ''
+  const mapped = LANG_MAP[lang.toLowerCase()]
+  if (mapped === '') return ''
+  return mapped || lang.toUpperCase()
+}
+
+function toMediaItem(itemId: string, candidate?: Partial<MediaItem> | Partial<BaseItem> | null): MediaItem | null {
+  if (!candidate) return null
+  return {
+    ...(candidate as Partial<MediaItem>),
+    Id: candidate.Id || itemId,
+    Name: candidate.Name || '',
+    Type: candidate.Type || 'Movie',
+  }
+}
+
+export interface ItemDetailModalProps {
+  itemId: string
+  initialItem?: Partial<MediaItem> | Partial<BaseItem> | null
+  initialTab?: DetailTab
+  onClose: () => void
+  onRefresh?: () => void
+}
+
+export default function ItemDetailModal({
+  itemId,
+  initialItem,
+  initialTab = 'info',
+  onClose,
+  onRefresh,
+}: ItemDetailModalProps) {
+  const { confirm } = useFeedback()
+  const isAdmin = api.getCachedUserSummary()?.isAdmin === true
+  const clampTab = useCallback(
+    (tab: DetailTab): DetailTab => (!isAdmin && tab === 'scrape' ? 'info' : tab),
+    [isAdmin],
+  )
+  const [item, setItem] = useState<MediaItem | null>(() => toMediaItem(itemId, initialItem))
+  const [detailLoading, setDetailLoading] = useState(true)
+  const [detailError, setDetailError] = useState('')
+  const [activeTab, setActiveTab] = useState<DetailTab>(() => clampTab(initialTab))
+  const [scraping, setScraping] = useState(false)
+  const [scrapeMsg, setScrapeMsg] = useState('')
+  const [scrapeError, setScrapeError] = useState('')
+  const [searchResults, setSearchResults] = useState<Array<{
+    Name: string; ProductionYear?: number; ImageUrl?: string; Overview?: string; SearchProviderName?: string; ProviderIds: Record<string, string>
+  }>>([])
+  const [searching, setSearching] = useState(false)
+  const [searchName, setSearchName] = useState('')
+  const [searchYear, setSearchYear] = useState('')
+  const [tmdbId, setTmdbId] = useState('')
+  const [tvdbId, setTvdbId] = useState('')
+  const [imdbId, setImdbId] = useState('')
+  const [subtitleLanguage, setSubtitleLanguage] = useState('chi')
+  const [subtitleResults, setSubtitleResults] = useState<RemoteSubtitle[]>([])
+  const [subtitleBusy, setSubtitleBusy] = useState(false)
+  const [subtitleMessage, setSubtitleMessage] = useState('')
+  const [subtitleError, setSubtitleError] = useState('')
+  const [recursiveRefresh, setRecursiveRefresh] = useState(false)
+  const mounted = useRef(true)
+  const detailRequestSeq = useRef(0)
+  const initialItemRef = useRef(initialItem)
+  initialItemRef.current = initialItem
+  const tabBodyRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  useEffect(() => {
+    setActiveTab(clampTab(initialTab))
+  }, [clampTab, initialTab, itemId])
+
+  useEffect(() => {
+    if (tabBodyRef.current) tabBodyRef.current.scrollTop = 0
+  }, [activeTab])
+
+  const loadDetail = useCallback(async (showSpinner = false) => {
+    const seq = ++detailRequestSeq.current
+    if (showSpinner) setDetailLoading(true)
+    setDetailError('')
+    try {
+      const full = await api.getItem(itemId, ITEM_FIELDS)
+      if (!mounted.current || seq !== detailRequestSeq.current) return
+      setItem(full as unknown as MediaItem)
+    } catch (error) {
+      if (!mounted.current || seq !== detailRequestSeq.current) return
+      setDetailError(error instanceof Error ? error.message : '加载媒体详情失败')
+    } finally {
+      if (mounted.current && seq === detailRequestSeq.current) setDetailLoading(false)
+    }
+  }, [itemId])
+
+  useEffect(() => {
+    const preview = toMediaItem(itemId, initialItemRef.current)
+    if (preview) setItem(preview)
+    else setItem(null)
+    setScrapeMsg('')
+    setScrapeError('')
+    setSubtitleMessage('')
+    setSubtitleError('')
+    setSubtitleResults([])
+    setSearchResults([])
+    void loadDetail(!preview)
+  }, [itemId, loadDetail])
+
+  useEffect(() => {
+    if (!item) return
+    let cancelled = false
+    const initialIdentifyName = (item.Type === 'Episode' || item.Type === 'Season')
+      ? (item.SeriesName || item.Name)
+      : item.Name
+    setSearchName(initialIdentifyName)
+    setSearchYear(item.ProductionYear?.toString() || '')
+    setTmdbId(item.ProviderIds?.Tmdb || '')
+    setTvdbId(item.ProviderIds?.Tvdb || '')
+    setImdbId(item.ProviderIds?.Imdb || '')
+    setSearchResults([])
+    setRecursiveRefresh(item.Type === 'Series' || item.Type === 'Season')
+
+    if ((item.Type === 'Episode' || item.Type === 'Season') && item.SeriesId) {
+      api.getItem(item.SeriesId, ITEM_FIELDS)
+        .then(series => {
+          if (cancelled) return
+          setSearchName(series.Name || initialIdentifyName)
+          setSearchYear(series.ProductionYear?.toString() || item.ProductionYear?.toString() || '')
+        })
+        .catch(() => undefined)
+    }
+    return () => { cancelled = true }
+  }, [item?.Id, item?.Type, item?.SeriesId, item?.SeriesName, item?.ProviderIds?.Tmdb, item?.ProviderIds?.Tvdb, item?.ProviderIds?.Imdb])
+
+  const notifyRefresh = useCallback(() => {
+    void loadDetail(false)
+    onRefresh?.()
+  }, [loadDetail, onRefresh])
+
+  const backdropUrl = item?.BackdropImageTags?.[0]
+    ? itemImageUrl(item.Id, 'Backdrop', { tag: item.BackdropImageTags[0], maxWidth: 1200, quality: 80 })
+    : null
+  const posterUrl = item?.ImageTags?.Primary
+    ? itemImageUrl(item.Id, 'Primary', { tag: item.ImageTags.Primary, maxHeight: 400, quality: 85 })
+    : null
+  const canProbeMedia = isAdmin && !!item && (item.Type === 'Movie' || item.Type === 'Episode') && Boolean(item.Path)
+  const canRefreshChildren = !!item && (item.Type === 'Series' || item.Type === 'Season')
+
+  async function runAndWaitForRefresh(
+    trigger: () => Promise<void>,
+    options: {
+      watchMediaStreams?: boolean
+      successText?: string
+      timeoutText?: string
+      target?: MediaItem
+    } = {},
+  ) {
+    const target = options.target || item
+    if (!target) return
+    const startOverview = target.Overview
+    const startRating = target.CommunityRating
+    const startStreamCount = target.MediaStreams?.length || 0
+    const startDateModified = target.DateModified
+
+    let resolveEvent: ((result: { status: string; error: string }) => void) | null = null
+    const eventPromise = new Promise<{ status: string; error: string }>(resolve => {
+      resolveEvent = resolve
+    })
+    const unsubscribe = subscribeAdminEvents(event => {
+      if (event.MessageType !== 'MetadataRefreshCompleted') return
+      if (!matchesMetadataRefreshEvent(event.Data, target.Id)) return
+      resolveEvent?.({
+        status: typeof event.Data?.Status === 'string' ? event.Data.Status : 'Completed',
+        error: typeof event.Data?.Error === 'string' ? event.Data.Error : '',
+      })
+    })
+
+    let lastCheckError = ''
+    const checkItemUpdated = async (): Promise<boolean> => {
+      try {
+        const updated = await api.getItem(
+          target.Id,
+          'Overview,CommunityRating,ProviderIds,ImageTags,MediaStreams,MediaSources,Path,Container,Size,Width,Height,RunTimeTicks,DateModified',
+        )
+        if (!mounted.current) return true
+        const providerChanged = Boolean(
+          updated.ProviderIds
+          && Object.keys(updated.ProviderIds).length > 0
+          && JSON.stringify(updated.ProviderIds) !== JSON.stringify(target.ProviderIds || {}),
+        )
+        const modified = Boolean(updated.DateModified && updated.DateModified !== startDateModified)
+        const metadataChanged = modified || updated.Overview !== startOverview || updated.CommunityRating !== startRating || providerChanged
+        const streamCount = updated.MediaStreams?.length || 0
+        const mediaChanged = modified || streamCount !== startStreamCount
+        return options.watchMediaStreams ? mediaChanged : metadataChanged
+      } catch (reason) {
+        lastCheckError = reason instanceof Error ? reason.message : String(reason)
+        return false
+      }
+    }
+
+    try {
+      await trigger()
+      if (!mounted.current) return
+
+      let finished = false
+      const wsResult = await new Promise<{ status: string; error: string } | null>(resolve => {
+        let settled = false
+        let fallbackTimer: number | undefined
+        const done = (value: { status: string; error: string } | null) => {
+          if (settled) return
+          settled = true
+          finished = true
+          if (timeoutTimer !== undefined) window.clearTimeout(timeoutTimer)
+          if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer)
+          resolve(value)
+        }
+
+        const timeoutTimer = window.setTimeout(() => done(null), 20_000)
+        void eventPromise.then(done)
+
+        const scheduleFallback = (attempt: number) => {
+          if (settled || finished || !mounted.current) return
+          if (isAdminEventsConnected()) {
+            fallbackTimer = window.setTimeout(() => scheduleFallback(attempt), 3000)
+            return
+          }
+          if (attempt >= 8) {
+            done(null)
+            return
+          }
+          fallbackTimer = window.setTimeout(async () => {
+            if (settled || !mounted.current) return
+            if (await checkItemUpdated()) {
+              done({ status: 'Completed', error: '' })
+              return
+            }
+            scheduleFallback(attempt + 1)
+          }, attempt === 0 ? 1000 : 2000)
+        }
+
+        scheduleFallback(0)
+      })
+
+      if (!mounted.current) return
+
+      if (wsResult) {
+        if (wsResult.status === 'Failed') {
+          setScrapeMsg('')
+          setScrapeError(wsResult.error || '后台处理失败，请检查服务器日志')
+          notifyRefresh()
+          return
+        }
+        setScrapeMsg(options.successText || (options.watchMediaStreams ? '媒体探测完成' : '刮削完成'))
+        notifyRefresh()
+        return
+      }
+
+      if (await checkItemUpdated()) {
+        if (!mounted.current) return
+        setScrapeMsg(options.successText || (options.watchMediaStreams ? '媒体探测完成' : '刮削完成'))
+        notifyRefresh()
+        return
+      }
+
+      if (!mounted.current) return
+      if (lastCheckError) {
+        setScrapeMsg('')
+        setScrapeError(`无法确认刷新状态：${lastCheckError}`)
+      } else {
+        setScrapeMsg(options.timeoutText || (options.watchMediaStreams
+          ? '扫描请求已提交，但暂未检测到媒体流变化；请检查文件路径/权限或服务器日志'
+          : '刷新请求已提交，暂未检测到元数据变化'))
+      }
+      notifyRefresh()
+    } finally {
+      unsubscribe()
+    }
+  }
+
+  async function handleScrape(replaceAll = false) {
+    if (!item) return
+    setScraping(true); setScrapeMsg('刮削中，请稍候...'); setScrapeError('')
+    try {
+      await runAndWaitForRefresh(
+        () => api.refreshItemMetadata(item.Id, replaceAll, canRefreshChildren && recursiveRefresh),
+      )
+    } catch (e: unknown) {
+      setScrapeError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setScraping(false)
+    }
+  }
+
+  async function handleSearch() {
+    if (!item || !searchName.trim()) return
+    setSearching(true)
+    setScrapeError('')
+    try {
+      const type = ['Series', 'Season', 'Episode'].includes(item.Type) ? 'Series' : 'Movie'
+      const year = searchYear ? parseInt(searchYear) : undefined
+      const results = await api.searchRemote(type, searchName, year, item.Id)
+      setSearchResults(results)
+      if (results.length === 0) {
+        setScrapeError('未找到匹配结果。请修改搜索词、年份后重试。')
+      }
+    } catch (e) {
+      setScrapeError(e instanceof Error ? e.message : '搜索失败')
+    } finally {
+      setSearching(false)
+    }
+  }
+
+  async function handleApply(providerIds: Record<string, string>, fromSeriesSearch = false) {
+    if (!item) return
+    setScraping(true); setScrapeMsg('刮削中，请稍候...'); setScrapeError('')
+    try {
+      await runAndWaitForRefresh(
+        () => api.applySearchResult(item.Id, providerIds, fromSeriesSearch ? 'Series' : undefined),
+      )
+    } catch (e: unknown) {
+      setScrapeError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setScraping(false)
+    }
+  }
+
+  async function handleMediaProbe() {
+    if (!item || !canProbeMedia) return
+    setScraping(true); setScrapeMsg('扫描中，请稍候...'); setScrapeError('')
+    try {
+      await runAndWaitForRefresh(
+        () => api.refreshItemMetadata(item.Id, false),
+        {
+          watchMediaStreams: true,
+          successText: '媒体探测完成',
+        },
+      )
+    } catch (e: unknown) {
+      setScrapeError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setScraping(false)
+    }
+  }
+
+  async function handleApplyIds() {
+    const providerIds: Record<string, string> = {}
+    if (tmdbId.trim()) providerIds['Tmdb'] = tmdbId.trim()
+    if (tvdbId.trim()) providerIds['Tvdb'] = tvdbId.trim()
+    if (imdbId.trim()) providerIds['Imdb'] = imdbId.trim()
+    if (Object.keys(providerIds).length === 0) return
+    await handleApply(providerIds)
+  }
+
+  const videoStream = item?.MediaStreams?.find(s => s.Type === 'Video')
+  const audioStreams = item?.MediaStreams?.filter(s => s.Type === 'Audio') || []
+  const subtitleStreams = item?.MediaStreams?.filter(s => s.Type === 'Subtitle') || []
+
+  async function refreshSubtitles(message: string) {
+    setSubtitleMessage(message)
+    setSubtitleResults([])
+    notifyRefresh()
+  }
+
+  async function handleSubtitleSearch() {
+    if (!item) return
+    setSubtitleBusy(true); setSubtitleError(''); setSubtitleMessage('')
+    try {
+      const results = await api.searchRemoteSubtitles(item.Id, subtitleLanguage)
+      setSubtitleResults(results)
+      if (results.length === 0) setSubtitleMessage('没有找到匹配的字幕')
+    } catch (error) {
+      setSubtitleError(error instanceof Error ? error.message : '字幕搜索失败')
+    } finally {
+      setSubtitleBusy(false)
+    }
+  }
+
+  async function handleSubtitleDownload(result: RemoteSubtitle) {
+    if (!item) return
+    setSubtitleBusy(true); setSubtitleError(''); setSubtitleMessage('')
+    try {
+      await api.downloadRemoteSubtitle(item.Id, result.Id)
+      await refreshSubtitles('字幕已下载并添加到媒体信息')
+    } catch (error) {
+      setSubtitleError(error instanceof Error ? error.message : '字幕下载失败')
+    } finally {
+      setSubtitleBusy(false)
+    }
+  }
+
+  async function handleSubtitleUpload(event: ChangeEvent<HTMLInputElement>) {
+    if (!item) return
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setSubtitleBusy(true); setSubtitleError(''); setSubtitleMessage('')
+    try {
+      await api.uploadSubtitle(item.Id, file)
+      await refreshSubtitles('字幕已上传并添加到媒体信息')
+    } catch (error) {
+      setSubtitleError(error instanceof Error ? error.message : '字幕上传失败')
+    } finally {
+      setSubtitleBusy(false)
+    }
+  }
+
+  async function handleSubtitleDelete(index?: number) {
+    if (!item || index === undefined) return
+    const ok = await confirm({ title: '删除外部字幕', confirmLabel: '删除', danger: true })
+    if (!ok) return
+    setSubtitleBusy(true); setSubtitleError(''); setSubtitleMessage('')
+    try {
+      await api.deleteSubtitle(item.Id, index)
+      await refreshSubtitles('字幕已删除')
+    } catch (error) {
+      setSubtitleError(error instanceof Error ? error.message : '字幕删除失败')
+    } finally {
+      setSubtitleBusy(false)
+    }
+  }
+
+  const tagline = item?.TagLine || item?.Tagline || item?.Taglines?.[0]
+
+  return (
+    <Dialog open onOpenChange={open => { if (!open) onClose() }}>
+      <DialogContent className="w-[min(820px,calc(100vw-32px))] h-[min(760px,88vh)] p-0 flex flex-col overflow-hidden">
+        {!item ? (
+          <div className="flex flex-1 flex-col">
+            <div className="px-6 pt-5 pb-3 border-b border-line shrink-0">
+              <DialogHeader className="mb-0">
+                <DialogTitle>媒体详情</DialogTitle>
+              </DialogHeader>
+            </div>
+            <div className="flex-1 flex items-center justify-center p-6">
+              {detailError ? <AlertBanner tone="error">{detailError}</AlertBanner> : <LoadingState />}
+            </div>
+          </div>
+        ) : (
+          <>
+            {backdropUrl && (
+              <div
+                className="relative h-40 shrink-0 bg-cover bg-center"
+                style={{ backgroundImage: `url(${backdropUrl})` }}
+              >
+                <div className="absolute inset-0 bg-gradient-to-b from-slate-950/20 via-transparent to-surface" />
+              </div>
+            )}
+
+            <div className="px-6 pt-5 pb-3 border-b border-line shrink-0">
+              <div className="flex gap-4">
+                <SafeImage
+                  src={posterUrl}
+                  alt={item.Name}
+                  className="h-36 w-24 shrink-0 rounded-lg border border-line object-cover"
+                  fallback={
+                    <div className="flex h-36 w-24 shrink-0 items-center justify-center rounded-lg border border-line bg-subtle text-ink-faint">
+                      {item.Type === 'Series' ? <Tv className="h-7 w-7" /> : <Film className="h-7 w-7" />}
+                    </div>
+                  }
+                />
+                <div className="min-w-0 flex-1 pr-7">
+                  <DialogHeader className="mb-1.5 pr-0">
+                    <DialogTitle className="text-lg">{item.Name}</DialogTitle>
+                  </DialogHeader>
+                  {tagline && <p className="mb-2 text-xs italic text-ink-muted">{tagline}</p>}
+                  <div className="mb-2 flex flex-wrap gap-1.5">
+                    {item.ProductionYear && <Badge>{item.ProductionYear}</Badge>}
+                    {item.OfficialRating && <Badge>{item.OfficialRating}</Badge>}
+                    {item.CommunityRating && (
+                      <Badge tone="accent">
+                        <Star className="h-3 w-3 fill-current" />
+                        {item.CommunityRating.toFixed(1)}
+                      </Badge>
+                    )}
+                    {item.RunTimeTicks && <Badge>{formatRuntime(item.RunTimeTicks, 'zh')}</Badge>}
+                    <Badge>{TYPE_LABELS[item.Type] || item.Type}</Badge>
+                    {item.Container && <Badge>{item.Container.toUpperCase()}</Badge>}
+                  </div>
+                  {item.Genres && item.Genres.length > 0 && (
+                    <div className="mb-2 flex flex-wrap gap-1">
+                      {item.Genres.map(g => <Badge key={g}>{g}</Badge>)}
+                    </div>
+                  )}
+                  {item.Overview && (
+                    <p className="line-clamp-3 text-xs leading-relaxed text-ink-muted">{item.Overview}</p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <Tabs
+              value={activeTab}
+              onValueChange={v => setActiveTab(v as DetailTab)}
+              className="flex min-h-0 flex-1 flex-col"
+            >
+              <div className="px-6 border-b border-line shrink-0 bg-surface">
+                <TabsList className="border-b-0">
+                  <TabsTrigger value="info">基本信息</TabsTrigger>
+                  <TabsTrigger value="media">媒体信息</TabsTrigger>
+                  <TabsTrigger value="people">演职人员</TabsTrigger>
+                  {(item.Type === 'Movie' || item.Type === 'Episode') && (
+                    <TabsTrigger value="subtitles">字幕</TabsTrigger>
+                  )}
+                  {isAdmin && <TabsTrigger value="scrape">识别</TabsTrigger>}
+                </TabsList>
+              </div>
+
+              <div ref={tabBodyRef} className="flex-1 overflow-y-auto px-6 py-5">
+                {detailError && <AlertBanner tone="error">{detailError}</AlertBanner>}
+
+                <TabsContent value="info">
+                  <div className="divide-y divide-line text-[13px]">
+                    {[
+                      ['ID', item.Id, true],
+                      ['类型', TYPE_LABELS[item.Type] || item.Type, false],
+                      ['年份', item.ProductionYear || '-', false],
+                      ['评分', item.CommunityRating ? `${item.CommunityRating.toFixed(1)} / 10` : '-', false],
+                      ['分级', item.OfficialRating || '-', false],
+                      ['时长', item.RunTimeTicks ? formatRuntime(item.RunTimeTicks, 'zh') : '-', false],
+                      ['文件大小', formatBytes(item.Size, { zeroAsEmpty: true, empty: '-' }), false],
+                      ['文件路径', item.Path || '-', true],
+                      ['TMDB', item.ProviderIds?.Tmdb || '-', true],
+                      ['IMDB', item.ProviderIds?.Imdb || '-', true],
+                      ['TVDB', item.ProviderIds?.Tvdb || '-', true],
+                      ...(item.Studios && item.Studios.length > 0
+                        ? [['制作公司', item.Studios.map(s => s.Name).join(', '), false]]
+                        : []),
+                    ].map(([label, value, mono]) => (
+                      <div key={label as string} className="grid grid-cols-[96px_minmax(0,1fr)] gap-3 py-2">
+                        <span className="text-ink-faint">{label as string}</span>
+                        <span className={cn('text-ink break-all', mono && 'font-mono text-xs')}>
+                          {String(value)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="media" className="space-y-4">
+                  {detailLoading && !item.MediaStreams ? (
+                    <LoadingState />
+                  ) : (
+                    <>
+                      {videoStream && (
+                        <div className="space-y-1.5">
+                          <div className="text-xs font-semibold text-ink-muted">视频</div>
+                          <div className="flex flex-wrap gap-4 rounded-xl border border-line bg-canvas/40 px-4 py-2.5 text-[13px]">
+                            {videoStream.Codec && <span><span className="text-ink-faint">编码 </span>{videoStream.Codec.toUpperCase()}</span>}
+                            {videoStream.Width && videoStream.Height && (
+                              <span><span className="text-ink-faint">分辨率 </span>{videoStream.Width}×{videoStream.Height}</span>
+                            )}
+                            {videoStream.AverageFrameRate && (
+                              <span><span className="text-ink-faint">帧率 </span>{videoStream.AverageFrameRate.toFixed(2)} fps</span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {audioStreams.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-xs font-semibold text-ink-muted">音频</div>
+                          <div className="space-y-1.5">
+                            {audioStreams.map((s, i) => (
+                              <div key={i} className="flex flex-wrap items-center gap-4 rounded-xl border border-line bg-canvas/40 px-4 py-2.5 text-[13px]">
+                                {s.Codec && <span><span className="text-ink-faint">编码 </span>{s.Codec.toUpperCase()}</span>}
+                                {s.Channels && <span><span className="text-ink-faint">声道 </span>{s.Channels}</span>}
+                                {s.SampleRate && <span><span className="text-ink-faint">采样率 </span>{s.SampleRate} Hz</span>}
+                                {formatLanguage(s.Language) && <span><span className="text-ink-faint">语言 </span>{formatLanguage(s.Language)}</span>}
+                                {s.IsDefault && <Badge tone="accent">默认</Badge>}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {subtitleStreams.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-xs font-semibold text-ink-muted">字幕</div>
+                          <div className="space-y-1.5">
+                            {subtitleStreams.map((s, i) => (
+                              <div key={i} className="flex flex-wrap items-center gap-4 rounded-xl border border-line bg-canvas/40 px-4 py-2.5 text-[13px]">
+                                {s.Codec && <span>{s.Codec.toUpperCase()}</span>}
+                                {formatLanguage(s.Language) && <span>{formatLanguage(s.Language)}</span>}
+                                {s.Title && <span className="text-ink-muted">{s.Title}</span>}
+                                {s.IsDefault && <Badge tone="accent">默认</Badge>}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {!videoStream && audioStreams.length === 0 && subtitleStreams.length === 0 && (
+                        <div className="py-6 text-center text-xs text-ink-faint">暂无媒体流信息</div>
+                      )}
+
+                      {canProbeMedia && (
+                        <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-line">
+                          <Button variant="secondary" size="sm" disabled={scraping} onClick={() => void handleMediaProbe()}>
+                            <RefreshCw className={cn('h-3.5 w-3.5', scraping && 'animate-spin')} />
+                            {videoStream || audioStreams.length > 0 ? '重新探测媒体信息' : '探测媒体信息'}
+                          </Button>
+                          {scrapeMsg && <span className="text-xs text-accent">{scrapeMsg}</span>}
+                          {scrapeError && <span className="text-xs text-danger">{scrapeError}</span>}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </TabsContent>
+
+                <TabsContent value="people">
+                  {detailLoading && !item.People ? (
+                    <LoadingState />
+                  ) : item.People && item.People.length > 0 ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                      {item.People.slice(0, 24).map((p, i) => (
+                        <div key={i} className="rounded-xl border border-line bg-canvas/40 px-3 py-2.5">
+                          <div className="truncate text-[13px] font-medium text-ink">{p.Name}</div>
+                          <div className="truncate text-xs text-ink-faint">{p.Role || p.Type || '-'}</div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="py-8 text-center text-xs text-ink-faint">暂无演职人员</div>
+                  )}
+                </TabsContent>
+
+                <TabsContent value="subtitles" className="space-y-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="w-32">
+                      <Select
+                        value={subtitleLanguage}
+                        onValueChange={setSubtitleLanguage}
+                        aria-label="字幕语言"
+                        options={[
+                          { value: 'chi', label: '简体中文' },
+                          { value: 'zht', label: '繁体中文' },
+                          { value: 'eng', label: '英语' },
+                          { value: 'jpn', label: '日语' },
+                          { value: 'kor', label: '韩语' },
+                        ]}
+                      />
+                    </div>
+                    <Button variant="primary" size="sm" onClick={() => void handleSubtitleSearch()} disabled={subtitleBusy}>
+                      <Search className="h-3.5 w-3.5" />
+                      搜索字幕
+                    </Button>
+                    {isAdmin && (
+                      <label className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line-strong bg-subtle px-3 text-xs font-medium text-ink cursor-pointer hover:bg-muted-bg">
+                        <Upload className="h-3.5 w-3.5" />
+                        上传 SRT
+                        <input type="file" accept=".srt,application/x-subrip,text/plain" hidden onChange={handleSubtitleUpload} disabled={subtitleBusy} />
+                      </label>
+                    )}
+                  </div>
+
+                  {subtitleError && <AlertBanner tone="error">{subtitleError}</AlertBanner>}
+                  {subtitleMessage && <AlertBanner tone="info">{subtitleMessage}</AlertBanner>}
+
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold text-ink-muted">已有字幕 ({subtitleStreams.length})</div>
+                    {subtitleStreams.length === 0 ? (
+                      <div className="text-xs text-ink-faint">暂无字幕</div>
+                    ) : (
+                      <div className="rounded-xl border border-line bg-canvas/40 divide-y divide-line">
+                        {subtitleStreams.map((stream, index) => (
+                          <div key={`${stream.Index ?? index}-${stream.Title || ''}`} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                            <div className="min-w-0">
+                              <div className="truncate text-[13px] font-medium text-ink">
+                                {stream.Title || `${formatLanguage(stream.Language) || '未知语言'}字幕`}
+                              </div>
+                              <div className="text-xs text-ink-faint">
+                                {formatLanguage(stream.Language) || '未知语言'} · {(stream.Codec || 'subtitle').toUpperCase()} · {stream.IsExternal ? '外部' : '内嵌'}
+                              </div>
+                            </div>
+                            {isAdmin && stream.IsExternal && (
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                className="hover:text-danger hover:bg-danger-soft"
+                                title="删除外部字幕"
+                                onClick={() => void handleSubtitleDelete(stream.Index)}
+                                disabled={subtitleBusy}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {subtitleResults.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-xs font-semibold text-ink-muted">搜索结果 ({subtitleResults.length})</div>
+                      <div className="rounded-xl border border-line bg-canvas/40 divide-y divide-line">
+                        {subtitleResults.map(result => (
+                          <div key={result.Id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                            <div className="min-w-0">
+                              <div className="truncate text-[13px] font-medium text-ink">{result.Name}</div>
+                              <div className="text-xs text-ink-faint">
+                                {formatLanguage(result.Language) || result.Language || '未知语言'} · {result.Format.toUpperCase()}
+                                {result.DownloadCount ? ` · ${result.DownloadCount} 次下载` : ''}
+                                {result.IsHearingImpaired ? ' · 听障' : ''}
+                              </div>
+                            </div>
+                            <Button variant="ghost" size="icon-sm" title="下载" onClick={() => void handleSubtitleDownload(result)} disabled={subtitleBusy}>
+                              <Download className="h-4 w-4" />
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </TabsContent>
+
+                {isAdmin && <TabsContent value="scrape" className="space-y-5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canRefreshChildren && (
+                      <label className="mr-2 inline-flex items-center gap-2 text-xs text-ink-muted cursor-pointer">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 accent-sky-500"
+                          checked={recursiveRefresh}
+                          onChange={e => setRecursiveRefresh(e.target.checked)}
+                        />
+                        包含子项目
+                      </label>
+                    )}
+                    <Button variant="secondary" size="sm" disabled={scraping} onClick={() => void handleScrape(false)}>
+                      <RefreshCw className={cn('h-3.5 w-3.5', scraping && 'animate-spin')} />
+                      刷新元数据
+                    </Button>
+                    <Button variant="danger-subtle" size="sm" disabled={scraping} onClick={() => void handleScrape(true)}>
+                      重新刮削
+                    </Button>
+                  </div>
+
+                  {scrapeMsg && <AlertBanner tone="info">{scrapeMsg}</AlertBanner>}
+                  {scrapeError && <AlertBanner tone="error">{scrapeError}</AlertBanner>}
+
+                  <div className="space-y-3 rounded-xl border border-line bg-canvas/40 p-4">
+                    <div className="text-xs font-semibold text-ink-muted">指定 Provider ID</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <Field label="TheMovieDb">
+                        <Input value={tmdbId} onChange={e => setTmdbId(e.target.value)} placeholder="TMDB ID" />
+                      </Field>
+                      <Field label="TheTVDB">
+                        <Input value={tvdbId} onChange={e => setTvdbId(e.target.value)} placeholder="TVDB ID" />
+                      </Field>
+                      <Field label="IMDb">
+                        <Input value={imdbId} onChange={e => setImdbId(e.target.value)} placeholder="tt0000000" />
+                      </Field>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={scraping || (!tmdbId.trim() && !tvdbId.trim() && !imdbId.trim())}
+                      onClick={() => void handleApplyIds()}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      应用 ID 并刮削
+                    </Button>
+                  </div>
+
+                  <div className="space-y-3 rounded-xl border border-line bg-canvas/40 p-4">
+                    <div className="text-xs font-semibold text-ink-muted">搜索匹配</div>
+                    <div className="flex gap-2">
+                      <Input
+                        value={searchName}
+                        onChange={e => setSearchName(e.target.value)}
+                        placeholder="名称"
+                        className="flex-1"
+                        onKeyDown={e => e.key === 'Enter' && void handleSearch()}
+                      />
+                      <Input
+                        value={searchYear}
+                        onChange={e => setSearchYear(e.target.value)}
+                        placeholder="年份"
+                        className="w-24"
+                        onKeyDown={e => e.key === 'Enter' && void handleSearch()}
+                      />
+                      <Button variant="secondary" disabled={searching} onClick={() => void handleSearch()}>
+                        {searching ? '搜索中...' : '搜索'}
+                      </Button>
+                    </div>
+
+                    {searchResults.length > 0 && (
+                      <div className="max-h-72 space-y-2 overflow-y-auto pt-1">
+                        {searchResults.map((r, i) => (
+                          <div key={i} className="flex items-center gap-3 rounded-lg border border-line bg-surface p-2.5">
+                            <SafeImage
+                              src={r.ImageUrl}
+                              alt={r.Name}
+                              className="h-14 w-9 shrink-0 rounded object-cover"
+                              fallback={<div className="h-14 w-9 shrink-0 rounded bg-subtle" />}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[13px] font-semibold text-ink">{r.Name}</div>
+                              <div className="text-xs text-ink-faint">
+                                {r.ProductionYear && <span>{r.ProductionYear}</span>}
+                                {r.ProviderIds?.Tmdb && <span className="ml-2 font-mono">TMDB:{r.ProviderIds.Tmdb}</span>}
+                              </div>
+                              {r.Overview && <div className="mt-0.5 truncate text-xs text-ink-muted">{r.Overview}</div>}
+                            </div>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={scraping}
+                              onClick={() => void handleApply(r.ProviderIds, item.Type === 'Episode' || item.Type === 'Season')}
+                            >
+                              应用
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </TabsContent>}
+              </div>
+            </Tabs>
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}

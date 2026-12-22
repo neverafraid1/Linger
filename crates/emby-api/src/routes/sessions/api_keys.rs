@@ -84,6 +84,13 @@ pub(super) async fn create_api_key(
     let name = q.app.unwrap_or_else(|| "API Key".into());
     let peer_addr = connect_info.map(|Extension(ConnectInfo(addr))| addr);
     let ip_address = request_ip_address(&headers, peer_addr);
+    let server_name = state
+        .runtime_config
+        .read()
+        .await
+        .server_name
+        .clone()
+        .unwrap_or_else(|| emby_core::config::DEFAULT_SERVER_NAME.to_string());
     emby_db::repo::api_keys::insert(
         &state.db,
         &key,
@@ -91,7 +98,7 @@ pub(super) async fn create_api_key(
         EMBY_COMPAT_VERSION,
         &state.config.server_id,
         stable_numeric_id(&state.config.server_id),
-        &state.config.server_name,
+        &server_name,
         &ip_address,
     )
     .await?;
@@ -128,7 +135,7 @@ pub(super) fn api_key_to_json(
         "AppName": row.name.clone(),
         "AppVersion": row.app_version.clone(),
         "IpAddress": row.ip_address.clone(),
-        "DeviceName": row.device_name.clone().unwrap_or_else(|| state.config.server_name.clone()),
+        "DeviceName": row.device_name.clone().unwrap_or_else(|| emby_core::config::DEFAULT_SERVER_NAME.to_string()),
         "UserId": 0,
         "DateCreated": emby_date(row.created_at),
         "IsActive": true,

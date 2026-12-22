@@ -299,7 +299,7 @@ pub(super) fn session_capability_icon_url(capabilities: &Value) -> Option<String
     json_string(json_field(capabilities, "IconUrl"))
 }
 
-pub(crate) fn can_access_session(
+pub(super) fn can_access_session(
     auth: &AuthenticatedUser,
     row: &emby_db::models::SessionRow,
 ) -> bool {
@@ -469,18 +469,16 @@ pub(super) async fn update_session_runtime_state<F>(
 where
     F: FnOnce(&mut Map<String, Value>),
 {
-    let runtime_lock = state.session_runtime_lock(session_id).await;
+    let runtime_lock = state.session_runtime_lock(session_id);
     let _runtime_guard = runtime_lock.lock().await;
-    let mut capabilities = match state.cached_session_capabilities(session_id).await {
+    let mut capabilities = match state.cached_session_capabilities(session_id) {
         Some(capabilities) => capabilities,
         None => {
             let Some(row) = emby_db::repo::sessions::get_by_id(&state.db, session_id).await? else {
                 return Ok(());
             };
             let capabilities = row.capabilities;
-            state
-                .cache_session_capabilities(session_id, capabilities.clone())
-                .await;
+            state.cache_session_capabilities(session_id, capabilities.clone());
             capabilities
         }
     };
@@ -490,9 +488,7 @@ where
         return Ok(());
     }
     emby_db::repo::sessions::update_capabilities(&state.db, session_id, &capabilities).await?;
-    state
-        .cache_session_capabilities(session_id, capabilities)
-        .await;
+    state.cache_session_capabilities(session_id, capabilities);
     Ok(())
 }
 
@@ -501,9 +497,9 @@ pub(super) async fn update_session_capabilities_value(
     session_id: &str,
     mut capabilities: Value,
 ) -> AppResult<()> {
-    let runtime_lock = state.session_runtime_lock(session_id).await;
+    let runtime_lock = state.session_runtime_lock(session_id);
     let _runtime_guard = runtime_lock.lock().await;
-    let current_capabilities = match state.cached_session_capabilities(session_id).await {
+    let current_capabilities = match state.cached_session_capabilities(session_id) {
         Some(capabilities) => capabilities,
         None => {
             let Some(row) = emby_db::repo::sessions::get_by_id(&state.db, session_id).await? else {
@@ -519,9 +515,8 @@ pub(super) async fn update_session_capabilities_value(
         return Ok(());
     }
     emby_db::repo::sessions::update_capabilities(&state.db, session_id, &capabilities).await?;
-    state
-        .cache_session_capabilities(session_id, capabilities)
-        .await;
+    state.cache_session_capabilities(session_id, capabilities);
+    state.invalidate_active_sessions_snapshot();
     Ok(())
 }
 
@@ -540,7 +535,7 @@ pub(super) fn send_session_ws_message(
         return;
     };
     if let Some(connection) = state.ws_connections.get(session_id) {
-        let _ = connection.send(message);
+        let _ = connection.tx.send(message);
     }
 }
 
@@ -631,14 +626,67 @@ pub(super) fn send_play_command(
     send_session_ws_message(state, session_id, "Play", data);
 }
 
-pub(super) fn broadcast_sessions_update(state: &ApiState, session_id: &str) {
-    state.broadcast_admin_ws(WsMessage {
+pub(crate) fn subscribe_sessions(state: &ApiState) -> tokio::sync::broadcast::Receiver<String> {
+    let (receiver, worker) = state.session_updates.subscribe();
+    if let Some(changes) = worker {
+        tokio::spawn(publish_sessions(state.clone(), changes));
+    }
+    receiver
+}
+
+async fn publish_sessions(state: ApiState, mut changes: tokio::sync::watch::Receiver<u64>) {
+    use tokio::time::{Duration, MissedTickBehavior, interval};
+
+    let updates = &state.session_updates;
+    let mut refresh = interval(Duration::from_secs(30));
+    let mut limit = interval(Duration::from_millis(500));
+    refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    limit.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = updates.messages.closed() => {
+                if updates.retire_if_idle() {
+                    return;
+                }
+                continue;
+            }
+            _ = changes.changed() => {}
+            _ = refresh.tick() => {}
+        }
+        // Coalesce a burst into one tick. Writes during assembly stay pending.
+        limit.tick().await;
+        changes.borrow_and_update();
+        if state.ws_admin_broadcast_tx.receiver_count() == 0
+            || updates.messages.receiver_count() == 0
+        {
+            continue;
+        }
+        if let Err(error) = send_sessions_snapshot(&state).await {
+            tracing::warn!(%error, "Cannot load or assemble WebSocket sessions");
+        }
+    }
+}
+
+async fn send_sessions_snapshot(state: &ApiState) -> AppResult<()> {
+    let messages = &state.session_updates.messages;
+    let rows = state.active_sessions_snapshot().await?;
+    if messages.receiver_count() == 0 {
+        return Ok(());
+    }
+    let sessions = session_rows_to_emby_json(state, &rows).await?;
+    if messages.receiver_count() == 0 {
+        return Ok(());
+    }
+    let message = WsMessage {
         message_type: "Sessions".into(),
-        data: json!({
-            "SessionIds": [session_id],
-        }),
+        data: Value::Array(sessions),
         message_id: Uuid::new_v4().simple().to_string(),
-    });
+    };
+    let json = serde_json::to_string(&message)
+        .map_err(|error| AppError::InternalError(format!("Cannot serialize sessions: {error}")))?;
+    let _ = messages.send(json);
+    Ok(())
 }
 
 pub(super) fn session_row_to_emby_json(
@@ -659,6 +707,9 @@ pub(super) fn session_row_to_emby_json(
                 item.clone(),
                 Some(&state.config.server_id),
             ))
+            .inspect_err(|error| {
+                tracing::warn!(%item_id, %error, "Cannot serialize now-playing item");
+            })
             .ok()
         })
     });
@@ -671,6 +722,12 @@ pub(super) fn session_row_to_emby_json(
         .copied()
         .unwrap_or_else(|| stable_numeric_id(&row.device_id));
     let play_state = session_player_state(row);
+    let supports_remote_control = row
+        .capabilities
+        .get("SupportsMediaControl")
+        .or_else(|| row.capabilities.get("supportsMediaControl"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut session = json!({
         "PlayState": play_state,
         "AdditionalUsers": additional_users,
@@ -688,7 +745,7 @@ pub(super) fn session_row_to_emby_json(
         "DeviceId": row.device_id,
         "ApplicationVersion": row.app_version.clone().or_else(|| row.client_version.clone()).unwrap_or_default(),
         "SupportedCommands": supported_commands,
-        "SupportsRemoteControl": false,
+        "SupportsRemoteControl": supports_remote_control,
     });
     if let Some(icon_url) = session_capability_icon_url(&row.capabilities) {
         session["AppIconUrl"] = json!(icon_url);

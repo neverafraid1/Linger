@@ -31,23 +31,43 @@ pub async fn insert(
     short_overview: Option<&str>,
     overview: Option<&str>,
 ) -> AppResult<i64> {
-    let id: i64 = sqlx::query_scalar(
-        r#"WITH user_mapping AS (
-                INSERT INTO activity_log_user_ids (user_id)
-                SELECT $3
-                WHERE $3 IS NOT NULL
-                ON CONFLICT (user_id) DO UPDATE
-                    SET user_id = EXCLUDED.user_id
-                RETURNING activity_user_id
+    let activity_user_id: Option<i64> = if let Some(uid) = user_id {
+        if let Some(existing) = sqlx::query_scalar::<_, i64>(
+            "SELECT activity_user_id FROM activity_log_user_ids WHERE user_id = $1",
+        )
+        .bind(uid)
+        .fetch_optional(pool)
+        .await?
+        {
+            Some(existing)
+        } else {
+            sqlx::query(
+                "INSERT INTO activity_log_user_ids (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
             )
-           INSERT INTO activity_log
+            .bind(uid)
+            .execute(pool)
+            .await?;
+            sqlx::query_scalar::<_, i64>(
+                "SELECT activity_user_id FROM activity_log_user_ids WHERE user_id = $1",
+            )
+            .bind(uid)
+            .fetch_optional(pool)
+            .await?
+        }
+    } else {
+        None
+    };
+
+    let id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO activity_log
                 (name, type, user_id, activity_user_id, item_id, severity, short_overview, overview)
-           VALUES ($1, $2, $3, (SELECT activity_user_id FROM user_mapping), $4, $5, $6, $7)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            RETURNING id"#,
     )
     .bind(name)
     .bind(log_type)
     .bind(user_id)
+    .bind(activity_user_id)
     .bind(item_id)
     .bind(severity)
     .bind(short_overview)

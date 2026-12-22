@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use emby_core::error::{AppError, AppResult};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::Client;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -32,6 +32,7 @@ pub struct TmdbProvider {
     use_bearer: bool,
     rate_limiter: Arc<Semaphore>,
     language: String,
+    country_code: String,
 }
 
 impl TmdbProvider {
@@ -55,6 +56,7 @@ impl TmdbProvider {
             use_bearer,
             rate_limiter: Arc::new(Semaphore::new(max_concurrent.max(1))),
             language: "zh-CN".into(),
+            country_code: "US".into(),
         }
     }
 
@@ -66,7 +68,19 @@ impl TmdbProvider {
     }
 
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
-        self.language = language.into();
+        let lang = language.into();
+        if !lang.trim().is_empty() {
+            self.language = lang;
+        }
+        self
+    }
+
+    pub fn with_country(mut self, country_code: impl Into<String>) -> Self {
+        let country = country_code.into();
+        let trimmed = country.trim();
+        if !trimmed.is_empty() {
+            self.country_code = trimmed.to_ascii_uppercase();
+        }
         self
     }
 
@@ -303,7 +317,38 @@ impl TmdbProvider {
             tvdb_id: Option<i64>,
         }
 
-        let detail: TmdbSeasonDetail = self.get(&endpoint, &params).await?;
+        let mut detail: TmdbSeasonDetail = self.get(&endpoint, &params).await?;
+        for fallback_lang in fallback_languages(language) {
+            let needs_title = detail.name.as_deref().is_none_or(|v| v.trim().is_empty());
+            let needs_overview = detail
+                .overview
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty());
+            if !needs_title && !needs_overview {
+                break;
+            }
+            if let Ok(fallback) = self
+                .get::<TmdbSeasonDetail>(&endpoint, &[("language", fallback_lang)])
+                .await
+            {
+                if needs_title
+                    && fallback
+                        .name
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                {
+                    detail.name = fallback.name;
+                }
+                if needs_overview
+                    && fallback
+                        .overview
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                {
+                    detail.overview = fallback.overview;
+                }
+            }
+        }
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tmdb".into(), detail.id.to_string());
         provider_ids.insert("TmdbSeries".into(), series_id.to_string());
@@ -379,7 +424,43 @@ impl TmdbProvider {
             tvdb_id: Option<i64>,
         }
 
-        let detail: TmdbEpisodeDetail = self.get(&endpoint, &params).await?;
+        let mut detail: TmdbEpisodeDetail = self.get(&endpoint, &params).await?;
+        for fallback_lang in fallback_languages(language) {
+            let needs_title = detail.name.as_deref().is_none_or(|v| v.trim().is_empty());
+            let needs_overview = detail
+                .overview
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty());
+            if !needs_title && !needs_overview {
+                break;
+            }
+            #[derive(Deserialize, Default)]
+            struct FallbackEpisodeText {
+                name: Option<String>,
+                overview: Option<String>,
+            }
+            if let Ok(fallback) = self
+                .get::<FallbackEpisodeText>(&endpoint, &[("language", fallback_lang)])
+                .await
+            {
+                if needs_title
+                    && fallback
+                        .name
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                {
+                    detail.name = fallback.name;
+                }
+                if needs_overview
+                    && fallback
+                        .overview
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                {
+                    detail.overview = fallback.overview;
+                }
+            }
+        }
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tmdb".into(), detail.id.to_string());
         provider_ids.insert("TmdbSeries".into(), series_id.to_string());
@@ -602,6 +683,132 @@ impl MetadataProvider for TmdbProvider {
 
     async fn search(&self, query: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
         let media_type = query.media_type.unwrap_or(MediaType::Movie);
+        let search_language = query.language.as_deref().unwrap_or(&self.language);
+
+        // Support direct manual identification by ProviderIds (Tmdb / Imdb),
+        // even when Name is left blank in Emby / WebUI Identify dialogs.
+        if let Some(tmdb_id) = query
+            .provider_ids
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("tmdb"))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            match self
+                .get_metadata(tmdb_id, media_type, Some(search_language))
+                .await
+            {
+                Ok(meta) => {
+                    let external_id = meta
+                        .provider_ids
+                        .get("Tmdb")
+                        .cloned()
+                        .unwrap_or_else(|| tmdb_id.to_string());
+                    return Ok(vec![MetadataSearchResult {
+                        provider_name: self.name().into(),
+                        external_id,
+                        name: meta.title.unwrap_or_default(),
+                        original_name: meta.original_title,
+                        year: meta.year,
+                        premiere_date: meta.premiere_date,
+                        overview: meta.overview,
+                        image_url: meta.primary_image_url,
+                        provider_ids: meta.provider_ids,
+                    }]);
+                }
+                Err(error) if query.name.trim().is_empty() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if let Some(imdb_id) = query
+            .provider_ids
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("imdb"))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            #[derive(Deserialize)]
+            struct FindResponse {
+                #[serde(default)]
+                movie_results: Vec<TmdbFindItem>,
+                #[serde(default)]
+                tv_results: Vec<TmdbFindItem>,
+                #[serde(default)]
+                person_results: Vec<TmdbFindItem>,
+            }
+            #[derive(Deserialize)]
+            struct TmdbFindItem {
+                id: i64,
+                title: Option<String>,
+                name: Option<String>,
+                original_title: Option<String>,
+                original_name: Option<String>,
+                overview: Option<String>,
+                release_date: Option<String>,
+                first_air_date: Option<String>,
+                poster_path: Option<String>,
+                profile_path: Option<String>,
+            }
+            let path = format!("/find/{}", urlencoding::encode(imdb_id));
+            match self
+                .get::<FindResponse>(
+                    &path,
+                    &[
+                        ("external_source", "imdb_id"),
+                        ("language", search_language),
+                    ],
+                )
+                .await
+            {
+                Ok(found) => {
+                    let list = match media_type {
+                        MediaType::Movie => found.movie_results,
+                        MediaType::Series => found.tv_results,
+                        MediaType::Person => found.person_results,
+                        MediaType::Season | MediaType::Episode => found.tv_results,
+                    };
+                    if !list.is_empty() || query.name.trim().is_empty() {
+                        return Ok(list
+                            .into_iter()
+                            .map(|item| {
+                                let name = item.title.or(item.name).unwrap_or_default();
+                                let original_name = item.original_title.or(item.original_name);
+                                let premiere_date = item.release_date.or(item.first_air_date);
+                                let year = premiere_date
+                                    .as_deref()
+                                    .and_then(|d| d.split('-').next())
+                                    .and_then(|y| y.parse().ok());
+                                let image_url = item
+                                    .poster_path
+                                    .as_deref()
+                                    .or(item.profile_path.as_deref())
+                                    .map(|p| Self::image_url(p, "original"));
+                                let mut provider_ids = HashMap::new();
+                                provider_ids.insert("Tmdb".into(), item.id.to_string());
+                                provider_ids.insert("Imdb".into(), imdb_id.to_string());
+                                MetadataSearchResult {
+                                    provider_name: self.name().into(),
+                                    external_id: item.id.to_string(),
+                                    name,
+                                    original_name,
+                                    year,
+                                    premiere_date,
+                                    overview: item.overview,
+                                    image_url,
+                                    provider_ids,
+                                }
+                            })
+                            .collect());
+                    }
+                }
+                Err(error) if query.name.trim().is_empty() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if query.name.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
         let endpoint = match media_type {
             MediaType::Movie => "/search/movie",
             MediaType::Series => "/search/tv",
@@ -611,10 +818,11 @@ impl MetadataProvider for TmdbProvider {
 
         let normalized_query = query.name.replace('：', ":");
         let year_str;
-        let search_language = query.language.as_deref().unwrap_or(&self.language);
+        let include_adult = if query.include_adult { "true" } else { "false" };
         let mut params = vec![
             ("query", normalized_query.as_str()),
             ("language", search_language),
+            ("include_adult", include_adult),
         ];
         if let Some(y) = query.year {
             year_str = y.to_string();
@@ -756,6 +964,12 @@ impl MetadataProvider for TmdbProvider {
             external_ids: Option<TmdbExternalIds>,
             content_ratings: Option<TmdbContentRatings>,
             release_dates: Option<TmdbReleaseDates>,
+            belongs_to_collection: Option<TmdbBelongsToCollection>,
+        }
+        #[derive(Deserialize)]
+        struct TmdbBelongsToCollection {
+            id: i64,
+            name: Option<String>,
         }
         #[derive(Deserialize)]
         struct TmdbGenre {
@@ -820,7 +1034,54 @@ impl MetadataProvider for TmdbProvider {
             certification: String,
         }
 
-        let detail: TmdbDetail = self.get(&endpoint, &params).await?;
+        let mut detail: TmdbDetail = self.get(&endpoint, &params).await?;
+
+        if matches!(media_type, MediaType::Movie | MediaType::Series) {
+            #[derive(Deserialize, Default)]
+            struct FallbackDetailText {
+                title: Option<String>,
+                name: Option<String>,
+                overview: Option<String>,
+                tagline: Option<String>,
+            }
+            for fallback_lang in fallback_languages(lang) {
+                let current_title = detail.title.as_deref().or(detail.name.as_deref());
+                let needs_title = current_title.is_none_or(|v| v.trim().is_empty());
+                let needs_overview = detail
+                    .overview
+                    .as_deref()
+                    .is_none_or(|v| v.trim().is_empty());
+                let needs_tagline = detail
+                    .tagline
+                    .as_deref()
+                    .is_none_or(|v| v.trim().is_empty());
+                if !needs_title && !needs_overview {
+                    break;
+                }
+                if let Ok(fallback) = self
+                    .get::<FallbackDetailText>(&endpoint, &[("language", fallback_lang)])
+                    .await
+                {
+                    if needs_title {
+                        if let Some(t) = fallback.title.filter(|v| !v.trim().is_empty()) {
+                            detail.title = Some(t);
+                        } else if let Some(n) = fallback.name.filter(|v| !v.trim().is_empty()) {
+                            detail.name = Some(n);
+                        }
+                    }
+                    if needs_overview
+                        && let Some(ov) = fallback.overview.filter(|v| !v.trim().is_empty())
+                    {
+                        detail.overview = Some(ov);
+                    }
+                    if needs_tagline
+                        && let Some(tl) = fallback.tagline.filter(|v| !v.trim().is_empty())
+                    {
+                        detail.tagline = Some(tl);
+                    }
+                }
+            }
+        }
 
         let title = detail.title.or(detail.name);
         let original_title = detail.original_title.or(detail.original_name);
@@ -915,24 +1176,43 @@ impl MetadataProvider for TmdbProvider {
             })
             .collect();
 
-        // Official rating
+        // Official rating respecting preferred MetadataCountryCode with clean fallback chain.
+        let country_priority = certification_country_chain(&self.country_code);
         let official_rating = detail
             .content_ratings
-            .and_then(|cr| cr.results.into_iter().find(|r| r.iso_3166_1 == "US"))
-            .map(|r| r.rating)
+            .as_ref()
+            .and_then(|cr| {
+                let pairs: Vec<(&str, &str)> = cr
+                    .results
+                    .iter()
+                    .map(|r| (r.iso_3166_1.as_str(), r.rating.as_str()))
+                    .collect();
+                pick_rating_for_countries(&pairs, &country_priority)
+            })
             .or_else(|| {
-                detail.release_dates.and_then(|rd| {
-                    rd.results
-                        .into_iter()
-                        .find(|r| r.iso_3166_1 == "US")
-                        .and_then(|r| {
+                detail.release_dates.as_ref().and_then(|rd| {
+                    let pairs: Vec<(&str, &str)> = rd
+                        .results
+                        .iter()
+                        .filter_map(|r| {
                             r.release_dates
-                                .into_iter()
-                                .find(|d| !d.certification.is_empty())
+                                .iter()
+                                .map(|d| d.certification.trim())
+                                .find(|cert| !cert.is_empty())
+                                .map(|cert| (r.iso_3166_1.as_str(), cert))
                         })
-                        .map(|d| d.certification)
+                        .collect();
+                    pick_rating_for_countries(&pairs, &country_priority)
                 })
             });
+
+        let (collection_id, collection_name) = match detail.belongs_to_collection {
+            Some(collection) => (
+                Some(collection.id.to_string()),
+                collection.name.filter(|v| !v.trim().is_empty()),
+            ),
+            None => (None, None),
+        };
 
         let runtime_minutes = detail.runtime.or_else(|| {
             detail
@@ -1007,6 +1287,8 @@ impl MetadataProvider for TmdbProvider {
             writers,
             actors,
             provider_ids,
+            collection_id,
+            collection_name,
             primary_image_url: (media_type == MediaType::Person)
                 .then(|| {
                     detail
@@ -1209,6 +1491,70 @@ impl MetadataProvider for TmdbProvider {
     }
 }
 
+fn fallback_languages(primary: &str) -> Vec<&'static str> {
+    let normalized = primary.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "zh-cn" | "zh-sg" | "zh" | "zh-hans" => vec!["zh-TW", "zh-HK", "en-US"],
+        "zh-tw" | "zh-hk" | "zh-hant" => vec!["zh-CN", "en-US"],
+        other if other.starts_with("en") => Vec::new(),
+        _ => vec!["en-US"],
+    }
+}
+
+fn certification_country_chain(country_code: &str) -> Vec<String> {
+    let primary = country_code.trim().to_ascii_uppercase();
+    let mut chain = Vec::new();
+    let mut push_unique = |code: &str| {
+        if !code.is_empty() && !chain.iter().any(|existing: &String| existing == code) {
+            chain.push(code.to_string());
+        }
+    };
+    if !primary.is_empty() {
+        push_unique(&primary);
+    }
+    match primary.as_str() {
+        "CN" => {
+            for code in ["HK", "TW", "SG", "US"] {
+                push_unique(code);
+            }
+        }
+        "HK" => {
+            for code in ["TW", "CN", "SG", "US"] {
+                push_unique(code);
+            }
+        }
+        "TW" => {
+            for code in ["HK", "CN", "SG", "US"] {
+                push_unique(code);
+            }
+        }
+        "SG" => {
+            for code in ["HK", "TW", "CN", "US"] {
+                push_unique(code);
+            }
+        }
+        _ => push_unique("US"),
+    }
+    chain
+}
+
+fn pick_rating_for_countries(
+    pairs: &[(&str, &str)],
+    country_priority: &[String],
+) -> Option<String> {
+    for target in country_priority {
+        if let Some((_, rating)) = pairs.iter().find(|(country, rating)| {
+            country.eq_ignore_ascii_case(target) && !rating.trim().is_empty()
+        }) {
+            return Some(rating.trim().to_string());
+        }
+    }
+    pairs
+        .iter()
+        .find(|(_, rating)| !rating.trim().is_empty())
+        .map(|(_, rating)| rating.trim().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1218,7 +1564,39 @@ mod tests {
 
     use crate::provider::{MetadataSearchQuery, MetadataSearchResult};
 
-    use super::{TmdbProvider, normalized_search_key};
+    use super::{
+        TmdbProvider, certification_country_chain, fallback_languages, normalized_search_key,
+        pick_rating_for_countries,
+    };
+
+    #[test]
+    fn fallback_languages_cover_chinese_and_non_english_locales() {
+        assert_eq!(fallback_languages("zh-CN"), vec!["zh-TW", "zh-HK", "en-US"]);
+        assert_eq!(fallback_languages("zh-TW"), vec!["zh-CN", "en-US"]);
+        assert_eq!(fallback_languages("ja-JP"), vec!["en-US"]);
+        assert!(fallback_languages("en-US").is_empty());
+    }
+
+    #[test]
+    fn certification_picker_respects_country_and_fallback_chain() {
+        let chain = certification_country_chain("CN");
+        assert_eq!(chain, vec!["CN", "HK", "TW", "SG", "US"]);
+        assert_eq!(
+            pick_rating_for_countries(&[("US", "PG-13"), ("HK", "IIB"), ("JP", "G")], &chain),
+            Some("IIB".to_string())
+        );
+        assert_eq!(
+            pick_rating_for_countries(&[("KR", "15"), ("JP", "PG12")], &chain),
+            Some("15".to_string())
+        );
+        assert_eq!(
+            pick_rating_for_countries(
+                &[("US", " "), ("JP", "G")],
+                &certification_country_chain("US")
+            ),
+            Some("G".to_string())
+        );
+    }
 
     #[test]
     fn can_replace_the_instance_rate_limiter() {

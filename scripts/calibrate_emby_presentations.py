@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Persist Emby's movie presentation groups in a local Linger test library.
+"""Persist Emby's movie presentation groups in a local Linlang test library.
 
 This is an explicit one-time calibration tool for a shared media tree. The
 server never calls Emby at runtime. By default it only reports path coverage;
@@ -28,14 +28,14 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--reference-url", default=env("REFERENCE_EMBY_URL"))
     parser.add_argument("--reference-api-key", default=env("REFERENCE_EMBY_API_KEY"))
     parser.add_argument("--reference-library-id", default=env("REFERENCE_LIBRARY_ID"))
-    parser.add_argument("--linger-library-name", default=env("LINGER_LIBRARY_NAME"))
+    parser.add_argument("--linlang-library-name", default=env("LINLANG_LIBRARY_NAME"))
     parser.add_argument(
         "--reference-path-prefix", default=env("REFERENCE_MEDIA_PREFIX", "/strm/115open")
     )
-    parser.add_argument("--linger-path-prefix", default=env("LINGER_MEDIA_PREFIX", "/media"))
-    parser.add_argument("--db-container", default=env("LINGER_DB_CONTAINER", "linger-db"))
-    parser.add_argument("--db-user", default=env("LINGER_DB_USER", "linger"))
-    parser.add_argument("--db-name", default=env("LINGER_DB_NAME", "linger"))
+    parser.add_argument("--linlang-path-prefix", default=env("LINLANG_MEDIA_PREFIX", "/media"))
+    parser.add_argument("--db-container", default=env("LINLANG_DB_CONTAINER", "linlang-db"))
+    parser.add_argument("--db-user", default=env("LINLANG_DB_USER", "linlang"))
+    parser.add_argument("--db-name", default=env("LINLANG_DB_NAME", "linlang"))
     parser.add_argument("--strict", action="store_true", help="fail when either side has unmatched paths")
     parser.add_argument("--apply", action="store_true", help="persist the verified grouping")
     return parser.parse_args()
@@ -139,7 +139,7 @@ def local_rows(args: argparse.Namespace, library_name: str) -> tuple[str, list[d
         args, f"SELECT id::text FROM libraries WHERE name = {sql_literal(library_name)} ORDER BY id;"
     ).splitlines() if line]
     if len(library_rows) != 1:
-        raise RuntimeError(f"expected one Linger library named {library_name!r}, found {len(library_rows)}")
+        raise RuntimeError(f"expected one Linlang library named {library_name!r}, found {len(library_rows)}")
     library_id = library_rows[0]
     rows_json = psql(
         args,
@@ -169,7 +169,7 @@ def verified_assignments(
         puk = item.get("PresentationUniqueKey")
         if not isinstance(path, str) or not isinstance(puk, str) or not puk.strip():
             raise RuntimeError("reference physical movie item is missing Path or PresentationUniqueKey")
-        mapped = remap_path(path, args.reference_path_prefix, args.linger_path_prefix)
+        mapped = remap_path(path, args.reference_path_prefix, args.linlang_path_prefix)
         if mapped is None:
             raise RuntimeError(f"reference path is outside --reference-path-prefix: {path}")
         prior = by_reference_path.setdefault(mapped, puk)
@@ -183,7 +183,7 @@ def verified_assignments(
         if not isinstance(item_id, str) or not isinstance(path, str):
             continue
         if path in by_local_path:
-            raise RuntimeError(f"duplicate Linger movie path: {path}")
+            raise RuntimeError(f"duplicate Linlang movie path: {path}")
         by_local_path[path] = item_id
 
     assignments = [
@@ -193,16 +193,16 @@ def verified_assignments(
     ]
     stats = {
         "reference_physical_movies": len(by_reference_path),
-        "linger_physical_movies": len(by_local_path),
+        "linlang_physical_movies": len(by_local_path),
         "matched_paths": len(assignments),
         "reference_only_paths": len(set(by_reference_path) - set(by_local_path)),
-        "linger_only_paths": len(set(by_local_path) - set(by_reference_path)),
+        "linlang_only_paths": len(set(by_local_path) - set(by_reference_path)),
         "reference_presentations_for_matches": len({puk for _, puk in assignments}),
     }
-    if args.strict and (stats["reference_only_paths"] or stats["linger_only_paths"]):
+    if args.strict and (stats["reference_only_paths"] or stats["linlang_only_paths"]):
         raise RuntimeError(f"strict path coverage failed: {json.dumps(stats, ensure_ascii=True)}")
     if not assignments:
-        raise RuntimeError("no reference paths matched Linger movie paths")
+        raise RuntimeError("no reference paths matched Linlang movie paths")
     return assignments, stats
 
 
@@ -234,7 +234,7 @@ def apply(args: argparse.Namespace, library_id: str, assignments: list[tuple[str
             GROUP BY stage.puk, provider.provider
             HAVING COUNT(DISTINCT provider.external_id) > 1
         ) THEN
-            RAISE EXCEPTION 'refusing to merge Linger entities with conflicting provider identities';
+            RAISE EXCEPTION 'refusing to merge Linlang entities with conflicting provider identities';
         END IF;
     END $$;
 
@@ -349,7 +349,7 @@ def apply(args: argparse.Namespace, library_id: str, assignments: list[tuple[str
 def main() -> int:
     args = arguments()
     try:
-        library_name = require(args.linger_library_name, "--linger-library-name")
+        library_name = require(args.linlang_library_name, "--linlang-library-name")
         library_id, rows = local_rows(args, library_name)
         assignments, stats = verified_assignments(args, rows)
         result: dict[str, Any] = {"dry_run": not args.apply, **stats}

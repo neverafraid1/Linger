@@ -183,7 +183,7 @@ pub(super) fn validate_path_mappings(
         }
         if !Path::new(&mapping.to).is_absolute() {
             return Err(AppError::ValidationError(
-                "PathMappings.To must be an absolute Linger path".into(),
+                "PathMappings.To must be an absolute Linlang path".into(),
             ));
         }
     }
@@ -246,7 +246,7 @@ pub(super) fn imported_library_options(
     options = library::options_with_path_infos(&options, path_infos);
     if let Some(options) = options.as_object_mut() {
         options.insert(
-            "LingerEmbyImport".into(),
+            "LinlangEmbyImport".into(),
             json!({
                 "ServerId": server_id,
                 "LibraryId": source.id,
@@ -268,7 +268,7 @@ pub(super) async fn upsert_imported_library(
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     let path_value = json!(paths);
     let existing = libraries.iter().find(|library| {
-        let marker = library.options.get("LingerEmbyImport");
+        let marker = library.options.get("LinlangEmbyImport");
         let marker_matches = marker
             .and_then(|value| value.get("ServerId"))
             .and_then(Value::as_str)
@@ -313,7 +313,7 @@ pub(super) async fn imported_library_id_map(
 ) -> AppResult<HashMap<String, Uuid>> {
     let mut result = HashMap::new();
     for library in emby_db::repo::libraries::get_all(&state.db).await? {
-        let Some(marker) = library.options.get("LingerEmbyImport") else {
+        let Some(marker) = library.options.get("LinlangEmbyImport") else {
             continue;
         };
         if marker.get("ServerId").and_then(Value::as_str) != Some(server_id) {
@@ -494,7 +494,7 @@ pub(super) async fn import_source_item(
         extra_data.insert("AirTime".into(), json!(air_time));
     }
     extra_data.insert(
-        "LingerEmbyImport".into(),
+        "LinlangEmbyImport".into(),
         json!({
             "ServerId": source_server_id,
             "ItemId": string_field(source_item, "Id"),
@@ -544,7 +544,7 @@ pub(super) async fn import_source_item(
         let mut chapters = chapters.clone();
         // An Emby ImagePath points into the source server's private cache.
         // Chapter artwork is copied through the image API below, so never
-        // persist that inaccessible filesystem path in Linger.
+        // persist that inaccessible filesystem path in Linlang.
         if let Some(chapters) = chapters.as_array_mut() {
             for chapter in chapters {
                 if let Some(chapter) = chapter.as_object_mut() {

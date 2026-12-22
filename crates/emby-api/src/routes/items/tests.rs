@@ -114,7 +114,7 @@ fn movie_versions_share_a_presentation_key_by_canonical_entity() {
 
     assert_eq!(
         first,
-        "p-linger-Movie-6fc7ca7d-1f7a-48f2-8db9-e40b07e02724-20b52ebe827649b5b1cee76f4f2f31a0"
+        "p-linlang-Movie-6fc7ca7d-1f7a-48f2-8db9-e40b07e02724-20b52ebe827649b5b1cee76f4f2f31a0"
     );
     assert_eq!(first, second);
 }
@@ -129,11 +129,11 @@ fn movie_presentation_key_uses_canonical_entity_identity() {
     );
     assert_eq!(
         movie_entity_unique_key("movie-1", entity_id, "Movie", Some("server")),
-        "p-linger-Movie-6fc7ca7d-1f7a-48f2-8db9-e40b07e02724-server"
+        "p-linlang-Movie-6fc7ca7d-1f7a-48f2-8db9-e40b07e02724-server"
     );
     assert_eq!(
         movie_entity_unique_key("movie-1", entity_id, "Movie", None),
-        "p-linger-Movie-6fc7ca7d-1f7a-48f2-8db9-e40b07e02724"
+        "p-linlang-Movie-6fc7ca7d-1f7a-48f2-8db9-e40b07e02724"
     );
     assert_eq!(
         movie_entity_unique_key(
@@ -142,7 +142,7 @@ fn movie_presentation_key_uses_canonical_entity_identity() {
             "Movie",
             Some("server"),
         ),
-        "p-linger-Movie-6987ca7d-1f7a-48f2-8db9-e40b07e02724-server"
+        "p-linlang-Movie-6987ca7d-1f7a-48f2-8db9-e40b07e02724-server"
     );
 }
 
@@ -851,7 +851,7 @@ fn server_collections_are_visible_but_other_users_private_collections_are_not() 
 
 #[tokio::test]
 async fn deep_delete_removes_only_a_regular_local_strm_target() {
-    let root = std::env::temp_dir().join(format!("linger-deep-delete-{}", Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("linlang-deep-delete-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&root).await.unwrap();
     let target = root.join("movie.mkv");
     let strm = root.join("movie.strm");

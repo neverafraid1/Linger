@@ -10,7 +10,7 @@ use crate::common::TestApp;
 fn test_database_url() -> String {
     std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into())
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into())
 }
 
 #[tokio::test]
@@ -79,7 +79,7 @@ async fn strm_playback_info_uses_mediainfo_sidecar_without_remote_probe() {
         .expect("Test database migration failed");
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let temp_dir = std::env::temp_dir().join(format!("linger-strm-playback-{suffix}"));
+    let temp_dir = std::env::temp_dir().join(format!("linlang-strm-playback-{suffix}"));
     std::fs::create_dir_all(&temp_dir).unwrap();
 
     // Point the STRM file at an unreachable local port so any attempted remote
@@ -121,7 +121,7 @@ async fn strm_playback_info_uses_mediainfo_sidecar_without_remote_probe() {
         &session_id,
         Some(user_id),
         &format!("dev-{suffix}"),
-        Some("LingerTest"),
+        Some("LinlangTest"),
         Some("TestDevice"),
         Some("1.0"),
         Some("127.0.0.1"),
@@ -190,6 +190,7 @@ async fn strm_playback_info_uses_mediainfo_sidecar_without_remote_probe() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({ "StrmTarget": unreachable_url }),
+            ..Default::default()
         },
     )
     .await
@@ -378,6 +379,7 @@ async fn emby_compat_case_insensitive_routes_trailing_slash_websocket_and_unproj
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -539,6 +541,7 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -592,6 +595,7 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -645,6 +649,7 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -698,6 +703,7 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -983,6 +989,7 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1036,6 +1043,7 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1089,6 +1097,7 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1141,6 +1150,7 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1196,6 +1206,7 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
                 remote_trailers: json!([]),
                 locked_fields: json!([]),
                 extra_data: json!({}),
+                ..Default::default()
             },
         )
         .await
@@ -1610,6 +1621,7 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1665,6 +1677,7 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1717,6 +1730,7 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1774,6 +1788,7 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1826,6 +1841,7 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1878,6 +1894,7 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -1930,6 +1947,7 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -2303,6 +2321,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
                 "CriticRating": 91.0,
                 "ProductionLocations": ["Japan"]
             }),
+            ..Default::default()
         },
     )
     .await
@@ -2398,6 +2417,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
             remote_trailers: json!([]),
             locked_fields: json!([]),
             extra_data: json!({}),
+            ..Default::default()
         },
     )
     .await
@@ -2609,6 +2629,67 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
         assert_eq!(lib_det["ChildCount"], 1);
     }
 
+    // 7. Unified server settings persist HardwareAcceleration, LAN discovery,
+    // and scan delete protection in DB (no env var indirection)
+    let bad_hw = app
+        .post("/System/Configuration")
+        .header("X-Emby-Token", &token)
+        .json(&json!({ "HardwareAcceleration": "bogus" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hw.status(), 400);
+
+    let save_cfg = app
+        .post("/System/Configuration")
+        .header("X-Emby-Token", &token)
+        .json(&json!({
+            "HardwareAcceleration": "vaapi",
+            "EnableLanDiscovery": false,
+            "LanDiscoveryAdvertiseUrl": "http://192.168.1.20:8096/",
+            "ScanDeleteProtectMinItems": 80,
+            "ScanDeleteProtectMaxRatioPercent": 35
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_cfg.status(), 204);
+
+    let loaded_cfg: serde_json::Value = app
+        .get("/System/Configuration")
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(loaded_cfg["HardwareAcceleration"], "vaapi");
+    assert_eq!(loaded_cfg["EnableHardwareEncoding"], true);
+    assert_eq!(loaded_cfg["EnableLanDiscovery"], false);
+    assert_eq!(
+        loaded_cfg["LanDiscoveryAdvertiseUrl"],
+        "http://192.168.1.20:8096"
+    );
+    assert_eq!(loaded_cfg["ScanDeleteProtectMinItems"], 80);
+    assert_eq!(loaded_cfg["ScanDeleteProtectMaxRatioPercent"], 35);
+
+    // Reset hardware/discovery/protection back to defaults so shared test DB stays clean
+    let reset_cfg = app
+        .post("/System/Configuration")
+        .header("X-Emby-Token", &token)
+        .json(&json!({
+            "HardwareAcceleration": "none",
+            "EnableLanDiscovery": true,
+            "LanDiscoveryAdvertiseUrl": "",
+            "ScanDeleteProtectMinItems": 50,
+            "ScanDeleteProtectMaxRatioPercent": 20
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_cfg.status(), 204);
+
     emby_db::repo::playlists::delete(&pool, pl_id)
         .await
         .unwrap();
@@ -2619,6 +2700,312 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
         .await
         .unwrap();
     emby_db::repo::libraries::delete(&pool, tv_lib)
+        .await
+        .unwrap();
+    emby_db::repo::users::delete(&pool, user_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires running PostgreSQL (run with --include-ignored)"]
+async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() {
+    let db_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let pool = emby_db::pool::create_pool(&db_url, 5)
+        .await
+        .expect("Cannot connect to test database");
+    emby_db::pool::run_migrations(&pool)
+        .await
+        .expect("Test database migration failed");
+
+    let instance_id = uuid::Uuid::new_v4();
+    let test_data = std::env::temp_dir().join(format!("linlang-refactor-{instance_id}"));
+    let config = emby_core::config::AppConfig {
+        database_url: db_url,
+        database_max_connections: 10,
+        redis_url: None,
+        redis_key_prefix: "linlang:test".into(),
+        server_host: "127.0.0.1".into(),
+        server_port: 0,
+        server_id: instance_id.to_string(),
+        transcode_dir: test_data.join("transcodes"),
+        cache_dir: test_data.join("cache"),
+        config_dir: test_data.join("config"),
+        data_dir: test_data,
+        ffmpeg_path: std::path::PathBuf::from("/usr/bin/ffmpeg"),
+        ffprobe_path: std::path::PathBuf::from("/usr/bin/ffprobe"),
+        web_dir: None,
+    };
+    let (fs_event_tx, _fs_event_rx) = tokio::sync::mpsc::channel(16);
+    let (app_state, _activity_rx, _playback_rx) =
+        emby_core::state::AppState::new(pool.clone(), config.clone(), fs_event_tx, None);
+    let transcode_manager = std::sync::Arc::new(emby_media::transcode::TranscodeManager::new(
+        config.ffmpeg_path.clone(),
+        config.transcode_dir.clone(),
+    ));
+    let api_state = emby_api::state::ApiState::new(app_state.clone(), transcode_manager.clone());
+    let service = emby_api::router::build_service(api_state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, service.into_make_service()).await;
+    });
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let user_id = emby_db::repo::users::insert(
+        &pool,
+        &format!("refactor-{suffix}"),
+        "",
+        &json!({ "IsAdministrator": true, "EnableAllFolders": true }),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let token = format!("refactor-tok-{suffix}");
+    emby_db::repo::sessions::upsert_with_access_token(
+        &pool,
+        &format!("refactor-sess-{suffix}"),
+        Some(user_id),
+        &format!("refactor-dev-{suffix}"),
+        Some("RefactorTest"),
+        Some("TestDevice"),
+        Some("1.0"),
+        Some("127.0.0.1"),
+        None,
+        &json!({}),
+        &token,
+    )
+    .await
+    .unwrap();
+
+    let lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("Refactor Movies {suffix}"),
+        "movies",
+        &json!([format!("/media/refactor_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let lib_pub = emby_db::repo::libraries::get_by_id(&pool, lib_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+
+    let unique_tag = format!("sql-push-tag-{suffix}");
+    let movie_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: format!("Refactor Movie {suffix}"),
+            original_title: None,
+            sort_name: Some(format!("refactor movie {suffix}")),
+            item_type: "Movie".into(),
+            parent_id: None,
+            series_id: None,
+            season_id: None,
+            index_number: None,
+            parent_index_number: None,
+            production_year: Some(2029),
+            community_rating: Some(8.4),
+            official_rating: None,
+            date_created: chrono::Utc::now(),
+            date_modified: None,
+            premiere_date: None,
+            end_date: None,
+            run_time_ticks: Some(60_000_000_000),
+            is_folder: false,
+            is_synthetic: false,
+            path: Some(format!("/media/refactor_{suffix}/movie.mkv")),
+            source_group: None,
+            library_id: lib_id,
+            overview: Some("Initial overview".into()),
+            tagline: None,
+            video_codec: Some("av1".into()),
+            audio_codec: Some("aac".into()),
+            width: Some(3840),
+            height: Some(2160),
+            average_frame_rate: None,
+            container: Some("mkv".into()),
+            size: Some(1234),
+            media_sources: json!([]),
+            media_streams: json!([
+                {
+                    "Type": "Video",
+                    "Index": 0,
+                    "Codec": "av1",
+                    "VideoRange": "HDR10",
+                    "ExtendedVideoType": "Hdr10"
+                },
+                {
+                    "Type": "Audio",
+                    "Index": 1,
+                    "Codec": "aac",
+                    "Language": "jpn"
+                },
+                {
+                    "Type": "Subtitle",
+                    "Index": 2,
+                    "Codec": "ass",
+                    "Language": "chi"
+                }
+            ]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([unique_tag]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let movie_pub = emby_db::repo::items::get_by_id(&pool, movie_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+
+    // 1. AppState local cache invalidation (eliminates AppState/ApiState split-brain)
+    app_state.cache_item_detail_locally(
+        "split-brain-key".into(),
+        json!({"stale": true}),
+        std::time::Duration::from_secs(60),
+    );
+    assert!(
+        app_state
+            .cached_item_detail_locally("split-brain-key")
+            .is_some()
+    );
+    app_state.invalidate_media_read_cache().await;
+    assert!(
+        app_state
+            .cached_item_detail_locally("split-brain-key")
+            .is_none()
+    );
+
+    // 2. LockData persists via POST /Items/{id}, updates DB lock state, and busts local cache
+    let before: serde_json::Value = client
+        .get(format!("{base_url}/Users/{user_id}/Items/{movie_pub}"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(before["LockData"], json!(false));
+    assert!(
+        !emby_db::repo::items::is_version_locked(&pool, movie_id)
+            .await
+            .unwrap()
+    );
+
+    let lock_resp = client
+        .post(format!("{base_url}/Items/{movie_pub}"))
+        .header("X-Emby-Token", &token)
+        .json(&json!({ "LockData": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lock_resp.status(), 204);
+    assert!(
+        emby_db::repo::items::is_version_locked(&pool, movie_id)
+            .await
+            .unwrap()
+    );
+
+    let after_lock: serde_json::Value = client
+        .get(format!("{base_url}/Users/{user_id}/Items/{movie_pub}"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_lock["LockData"], json!(true));
+
+    let unlock_resp = client
+        .post(format!("{base_url}/Items/{movie_pub}"))
+        .header("X-Emby-Token", &token)
+        .json(&json!({ "LockData": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlock_resp.status(), 204);
+    assert!(
+        !emby_db::repo::items::is_version_locked(&pool, movie_id)
+            .await
+            .unwrap()
+    );
+
+    // 3. MaxConcurrentTranscodes live hot-reload without server restart
+    let reload_resp = client
+        .post(format!("{base_url}/System/Configuration"))
+        .header("X-Emby-Token", &token)
+        .json(&json!({ "MaxConcurrentTranscodes": 9 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload_resp.status(), 204);
+    assert_eq!(transcode_manager.max_concurrent(), 9);
+
+    let restore_resp = client
+        .post(format!("{base_url}/System/Configuration"))
+        .header("X-Emby-Token", &token)
+        .json(&json!({ "MaxConcurrentTranscodes": 5 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_resp.status(), 204);
+    assert_eq!(transcode_manager.max_concurrent(), 5);
+
+    // 4. All 7 SQL-pushed filter dictionaries
+    let dict_checks = [
+        ("/Tags", unique_tag.as_str()),
+        ("/Years", "2029"),
+        ("/Containers", "mkv"),
+        ("/VideoCodecs", "av1"),
+        ("/SubtitleCodecs", "ass"),
+        ("/StreamLanguages", "jpn"),
+        ("/ExtendedVideoTypes", "Hdr10"),
+    ];
+    for (endpoint, expected_name) in dict_checks {
+        let resp = client
+            .get(format!(
+                "{base_url}{endpoint}?ParentId={lib_pub}&UserId={user_id}"
+            ))
+            .header("X-Emby-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "endpoint {endpoint} failed");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let items = body["Items"].as_array().unwrap();
+        assert!(
+            items.iter().any(|entry| {
+                entry["Name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(expected_name))
+            }),
+            "endpoint {endpoint} did not include {expected_name}: {body}"
+        );
+    }
+
+    emby_db::repo::libraries::delete(&pool, lib_id)
         .await
         .unwrap();
     emby_db::repo::users::delete(&pool, user_id).await.unwrap();

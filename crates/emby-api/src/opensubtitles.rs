@@ -9,6 +9,42 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+const OPENSUBTITLES_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const OPENSUBTITLES_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn shared_opensubtitles_http_client(proxy: Option<&str>) -> AppResult<reqwest::Client> {
+    static CLIENTS: OnceLock<Mutex<HashMap<Option<String>, reqwest::Client>>> = OnceLock::new();
+    let cache_key = proxy
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let clients = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = clients
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(client) = guard.get(&cache_key) {
+        return Ok(client.clone());
+    }
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(OPENSUBTITLES_CONNECT_TIMEOUT)
+        .timeout(OPENSUBTITLES_REQUEST_TIMEOUT);
+    if let Some(proxy_url) = cache_key.as_deref() {
+        builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|e| {
+            AppError::InternalError(format!("Invalid HTTP proxy for OpenSubtitles: {e}"))
+        })?);
+    }
+    let client = builder.build().map_err(|e| {
+        AppError::InternalError(format!("Cannot create OpenSubtitles HTTP client: {e}"))
+    })?;
+    if guard.len() >= 8 {
+        guard.clear();
+    }
+    guard.insert(cache_key, client.clone());
+    Ok(client)
+}
 
 const API_BASE: &str = "https://api.opensubtitles.com/api/v1";
 const XMLRPC_API: &str = "https://api.opensubtitles.org/xml-rpc";
@@ -21,7 +57,7 @@ fn opensubtitles_error(message: impl Into<String>) -> AppError {
 }
 
 fn opensubtitles_user_agent() -> String {
-    format!("Linger {}", emby_core::linger_version())
+    format!("Linlang {}", emby_core::linlang_version())
 }
 
 async fn response_bytes_limited(
@@ -141,15 +177,7 @@ struct DownloadResponse {
 
 impl OpenSubtitlesClient {
     pub fn new(config: OpenSubtitlesConfig) -> AppResult<Self> {
-        let mut builder = reqwest::Client::builder();
-        if let Some(proxy) = config.http_proxy.as_deref().filter(|p| !p.is_empty()) {
-            builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|e| {
-                AppError::InternalError(format!("Invalid HTTP proxy for OpenSubtitles: {e}"))
-            })?);
-        }
-        let http = builder.build().map_err(|e| {
-            AppError::InternalError(format!("Cannot create OpenSubtitles HTTP client: {e}"))
-        })?;
+        let http = shared_opensubtitles_http_client(config.http_proxy.as_deref())?;
         Ok(Self { http, config })
     }
 
@@ -476,7 +504,7 @@ impl OpenSubtitlesClient {
         headers.insert(
             USER_AGENT,
             HeaderValue::from_str(&opensubtitles_user_agent()).map_err(|_| {
-                AppError::ValidationError("Invalid Linger version for User-Agent".into())
+                AppError::ValidationError("Invalid Linlang version for User-Agent".into())
             })?,
         );
         if let Some(token) = bearer {

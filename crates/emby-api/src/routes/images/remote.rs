@@ -10,15 +10,14 @@ pub(super) async fn upload_image(
         return Err(AppError::Forbidden("Admin access required".into()));
     }
 
-    let item_id = parse_image_owner_id(&state, &id).await?;
-    let owner = resolve_image_owner_result(&state, item_id).await?;
-    let body = decode_uploaded_image_body(&body);
+    let owner = resolve_image_owner_from_str(&state, &id).await?;
+    let body = decode_uploaded_image_body(&body)?;
     save_image_bytes(
         &state,
         owner.storage_type,
         owner.storage_id,
         &image_type,
-        0,
+        None,
         &body,
         None,
     )
@@ -36,9 +35,8 @@ pub(super) async fn upload_image_by_index(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let item_id = parse_image_owner_id(&state, &id).await?;
-    let owner = resolve_image_owner_result(&state, item_id).await?;
-    let body = decode_uploaded_image_body(&body);
+    let owner = resolve_image_owner_from_str(&state, &id).await?;
+    let body = decode_uploaded_image_body(&body)?;
     save_image_bytes(
         &state,
         owner.storage_type,
@@ -61,9 +59,7 @@ pub(super) async fn delete_image(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let item_id = parse_image_owner_id(&state, &id).await?;
-
-    let owner = resolve_image_owner_result(&state, item_id).await?;
+    let owner = resolve_image_owner_from_str(&state, &id).await?;
     delete_image_rows(
         &state,
         owner.storage_type,
@@ -84,8 +80,7 @@ pub(super) async fn delete_image_by_index(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let item_id = parse_image_owner_id(&state, &id).await?;
-    let owner = resolve_image_owner_result(&state, item_id).await?;
+    let owner = resolve_image_owner_from_str(&state, &id).await?;
     delete_image_rows(
         &state,
         owner.storage_type,
@@ -107,8 +102,7 @@ pub(super) async fn delete_image_post(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let item_id = parse_image_owner_id(&state, &id).await?;
-    let owner = resolve_image_owner_result(&state, item_id).await?;
+    let owner = resolve_image_owner_from_str(&state, &id).await?;
     delete_image_rows(
         &state,
         owner.storage_type,
@@ -129,8 +123,7 @@ pub(super) async fn delete_image_by_index_post(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let item_id = parse_image_owner_id(&state, &id).await?;
-    let owner = resolve_image_owner_result(&state, item_id).await?;
+    let owner = resolve_image_owner_from_str(&state, &id).await?;
     delete_image_rows(
         &state,
         owner.storage_type,
@@ -179,34 +172,72 @@ pub(super) async fn update_image_from_url(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let request_id = parse_image_owner_id(&state, &id).await?;
-    let owner = resolve_image_owner_result(&state, request_id).await?;
-    let _download_permit = state.acquire_remote_image_download_permit().await?;
-    let resp = send_remote_image_request(&state, reqwest::Method::GET, &q.url).await?;
-    if !resp.status().is_success() {
-        return Err(AppError::InternalError(format!(
-            "Image URL returned HTTP {}",
-            resp.status()
-        )));
-    }
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let bytes = read_remote_image_bytes(resp).await?;
-    save_image_bytes(
+    let owner = resolve_image_owner_from_str(&state, &id).await?;
+    save_remote_image(
         &state,
         owner.storage_type,
         owner.storage_id,
         &image_type,
-        index,
-        &bytes,
-        content_type.as_deref(),
+        Some(index),
+        &q.url,
     )
     .await?;
     clear_taxonomy_auto_image(&state, owner.storage_type, owner.storage_id, &image_type).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn save_remote_image(
+    state: &ApiState,
+    owner_type: &'static str,
+    owner_id: Uuid,
+    image_type: &str,
+    index: Option<i32>,
+    url: &str,
+) -> AppResult<()> {
+    let lock = state.remote_image_download_lock(format!(
+        "remote-image:{owner_type}:{owner_id}:{}:{url}",
+        image_type.to_ascii_lowercase()
+    ));
+    let _guard = lock.lock().await;
+    let _permit = state.acquire_remote_image_download_permit().await?;
+    let response = send_remote_image_request(state, reqwest::Method::GET, url).await?;
+    if !response.status().is_success() {
+        return Err(AppError::PlainText {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("远程图片服务器返回 HTTP {}", response.status()),
+        });
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = read_remote_image_bytes(response).await?;
+    save_image_bytes(
+        state,
+        owner_type,
+        owner_id,
+        image_type,
+        index,
+        &bytes,
+        content_type.as_deref(),
+    )
+    .await
+}
+
+fn remote_image_request_error(error: reqwest::Error) -> AppError {
+    let (status, message) = if error.is_timeout() {
+        (StatusCode::GATEWAY_TIMEOUT, "远程图片下载超时")
+    } else if error.is_connect() {
+        (StatusCode::BAD_GATEWAY, "无法连接远程图片服务器")
+    } else {
+        (StatusCode::BAD_GATEWAY, "远程图片传输失败")
+    };
+    tracing::warn!(error = %error.without_url(), "Remote image request failed");
+    AppError::PlainText {
+        status,
+        message: message.into(),
+    }
 }
 
 pub(crate) async fn read_remote_image_bytes(resp: reqwest::Response) -> AppResult<Vec<u8>> {
@@ -222,8 +253,7 @@ pub(crate) async fn read_remote_image_bytes(resp: reqwest::Response) -> AppResul
     let mut stream = resp.bytes_stream();
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(|error| AppError::InternalError(format!("Failed to read image: {error}")))?;
+        let chunk = chunk.map_err(remote_image_request_error)?;
         if body.len().saturating_add(chunk.len()) > MAX_REMOTE_IMAGE_BYTES {
             return Err(AppError::ValidationError(format!(
                 "Remote image exceeds the {MAX_REMOTE_IMAGE_BYTES}-byte limit"
@@ -243,17 +273,23 @@ pub(crate) async fn send_remote_image_request(
     url: &str,
 ) -> AppResult<reqwest::Response> {
     let client = image_http_client(state).await?;
+    let has_proxy = state
+        .runtime_config
+        .read()
+        .await
+        .http_proxy
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
     let mut current = reqwest::Url::parse(url)
         .map_err(|error| AppError::ValidationError(format!("Invalid image URL: {error}")))?;
     for redirect_count in 0..=MAX_REMOTE_IMAGE_REDIRECTS {
-        validate_remote_image_url(&current).await?;
+        validate_remote_image_url(&current, has_proxy).await?;
         let response = client
             .request(method.clone(), current.clone())
             .send()
             .await
-            .map_err(|error| {
-                AppError::InternalError(format!("Remote image request failed: {error}"))
-            })?;
+            .map_err(remote_image_request_error)?;
         if !response.status().is_redirection() {
             return Ok(response);
         }
@@ -276,7 +312,10 @@ pub(crate) async fn send_remote_image_request(
     unreachable!("redirect loop has a bounded return path")
 }
 
-pub(super) async fn validate_remote_image_url(url: &reqwest::Url) -> AppResult<()> {
+pub(super) async fn validate_remote_image_url(
+    url: &reqwest::Url,
+    has_proxy: bool,
+) -> AppResult<()> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(AppError::ValidationError(
             "Image URL must use HTTP or HTTPS".into(),
@@ -293,8 +332,24 @@ pub(super) async fn validate_remote_image_url(url: &reqwest::Url) -> AppResult<(
     let host = url
         .host_str()
         .ok_or_else(|| AppError::ValidationError("Image URL must contain a host".into()))?;
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+    {
+        return Err(AppError::ValidationError(
+            "Image URL resolves to a private or reserved address".into(),
+        ));
+    }
     if let Ok(address) = host.parse::<IpAddr>() {
         validate_remote_ip(address)
+    } else if has_proxy {
+        // When an explicit HTTP proxy is configured, domain DNS resolution
+        // happens on the proxy side (local DNS may be unreachable or return
+        // proxy-side synthetic addresses). Literal private IPs and local
+        // hostnames are still blocked above.
+        Ok(())
     } else {
         let addresses: Vec<_> = tokio::net::lookup_host((host, port))
             .await
@@ -330,6 +385,8 @@ pub(super) fn validate_remote_ip(address: IpAddr) -> AppResult<()> {
 
 pub(super) fn is_public_ipv4(address: Ipv4Addr) -> bool {
     let [a, b, c, _] = address.octets();
+    // Note: 198.18.0.0/15 is intentionally permitted because transparent proxy
+    // tools (Clash / Mihomo / Surge Fake-IP) map public domains into that range.
     !(a == 0
         || a == 10
         || a == 127
@@ -339,7 +396,6 @@ pub(super) fn is_public_ipv4(address: Ipv4Addr) -> bool {
         || (a == 192 && b == 0 && c == 0)
         || (a == 192 && b == 0 && c == 2)
         || (a == 192 && b == 168)
-        || (a == 198 && (b == 18 || b == 19))
         || (a == 198 && b == 51 && c == 100)
         || (a == 203 && b == 0 && c == 113)
         || a >= 224)

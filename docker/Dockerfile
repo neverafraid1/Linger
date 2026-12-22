@@ -3,7 +3,7 @@
 # `release` is the publishing default. Use `debug` for fast local container
 # iterations: docker build --build-arg BUILD_MODE=debug ...
 ARG BUILD_MODE=release
-ARG FFMPEG_RUNTIME_IMAGE=ghcr.io/neverafraid1/linger:latest
+ARG FFMPEG_RUNTIME_IMAGE=ghcr.io/neverafraid1/linlang:latest
 
 # ============================================================
 # Stage 1: Build the bundled Web UI
@@ -73,8 +73,8 @@ RUN mkdir -p crates/emby-core/src crates/emby-dto/src crates/emby-db/src \
     echo "pub fn placeholder() {}" > crates/emby-api/src/lib.rs && \
     echo "fn main() {}" > crates/emby-server/src/main.rs && \
     echo "" > tests/integration.rs && \
-    if [ "$BUILD_MODE" = "debug" ]; then cargo build --bin linger-server; \
-    elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --bin linger-server; \
+    if [ "$BUILD_MODE" = "debug" ]; then cargo build --bin linlang-server; \
+    elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --bin linlang-server; \
     else echo "Unsupported BUILD_MODE: $BUILD_MODE" >&2; exit 1; fi
 
 # Copy actual source code
@@ -82,10 +82,10 @@ COPY . .
 
 # Only the final binary depends on the release tag. Keeping this below the
 # dependency cache stages avoids rebuilding Debian packages for each release.
-ARG LINGER_VERSION=dev
-ENV LINGER_VERSION=${LINGER_VERSION}
-ARG LINGER_GIT_REVISION=local
-ENV LINGER_GIT_REVISION=${LINGER_GIT_REVISION}
+ARG LINLANG_VERSION=dev
+ENV LINLANG_VERSION=${LINLANG_VERSION}
+ARG LINLANG_GIT_REVISION=local
+ENV LINLANG_GIT_REVISION=${LINLANG_GIT_REVISION}
 
 # Pin the compiler used for the server build. Formatting belongs to local/CI
 # validation and is intentionally not installed into the image build stage.
@@ -96,14 +96,14 @@ ENV RUSTUP_TOOLCHAIN=1.100.1
 # linking across every codec dependency while preserving the release profile.
 RUN find crates tests -type f -name '*.rs' -exec touch {} + && \
     mkdir -p /out && \
-    if [ "$BUILD_MODE" = "debug" ]; then cargo build --bin linger-server && cp target/debug/linger-server /out/linger-server; \
-    elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --bin linger-server && cp target/release/linger-server /out/linger-server; \
+    if [ "$BUILD_MODE" = "debug" ]; then cargo build --bin linlang-server && cp target/debug/linlang-server /out/linlang-server; \
+    elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --bin linlang-server && cp target/release/linlang-server /out/linlang-server; \
     else echo "Unsupported BUILD_MODE: $BUILD_MODE" >&2; exit 1; fi
 
 # The release workflow overrides this named context with a small, versioned
 # FFmpeg payload. Local builds reuse the FFmpeg bundled in the latest image.
 # FFmpeg compilation lives exclusively in docker/Dockerfile.ffmpeg, so an
-# ordinary Linger image build can never compile codec/filter/scale sources.
+# ordinary Linlang image build can never compile codec/filter/scale sources.
 FROM ${FFMPEG_RUNTIME_IMAGE} AS ffmpeg-runtime
 
 FROM pgvector/pgvector:pg18-trixie AS postgres-tools
@@ -119,10 +119,10 @@ FROM debian:trixie-slim AS runtime
 # and Vulkan remain available on ARM through the generic dependencies below.
 ARG TARGETARCH
 
-LABEL org.opencontainers.image.title="Linger" \
-      org.opencontainers.image.description="Linger 是使用 Rust 编写、兼容 Emby 客户端的视频媒体服务器，支持电影、剧集、本地视频和 STRM 媒体库。" \
+LABEL org.opencontainers.image.title="Linlang" \
+      org.opencontainers.image.description="Linlang 是使用 Rust 编写、兼容 Emby 客户端的视频媒体服务器，支持电影、剧集、本地视频和 STRM 媒体库。" \
       org.opencontainers.image.licenses="SSPL-1.0" \
-      org.opencontainers.image.source="https://github.com/neverafraid1/Linger"
+      org.opencontainers.image.source="https://github.com/neverafraid1/Linlang"
 
 # Keep only the Debian libav ABI required by in-process format/codec probing and
 # the shared codec libraries used by the independently built current FFmpeg.
@@ -175,15 +175,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
-RUN useradd -m -u 1000 -s /bin/bash linger
+RUN useradd -m -u 1000 -s /bin/bash linlang
 
 WORKDIR /app
 
 # Copy compiled binary
-COPY --from=builder --chown=linger:linger /out/linger-server /app/linger-server
+COPY --from=builder --chown=linlang:linlang /out/linlang-server /app/linlang-server
 
 # Copy migrations
-COPY --from=builder --chown=linger:linger /app/migrations /app/migrations
+COPY --from=builder --chown=linlang:linlang /app/migrations /app/migrations
 
 # Copy the upstream FFmpeg executables and runtime libraries through stable
 # command paths. Headers, examples, and pkg-config files stay in the builder.
@@ -202,17 +202,17 @@ RUN printf '%s\n' \
     && chmod 755 /usr/local/bin/ffmpeg /usr/local/bin/ffprobe
 
 # Copy the bundled Web UI. The server exposes it at /web/.
-COPY --from=web-builder --chown=linger:linger /app/web /app/web
+COPY --from=web-builder --chown=linlang:linlang /app/web /app/web
 
 # License text is part of the distribution. Documentation and source files are
 # intentionally omitted from the runtime image.
-COPY --chown=linger:linger LICENSE /usr/share/doc/linger/LICENSE
+COPY --chown=linlang:linlang LICENSE /usr/share/doc/linlang/LICENSE
 
 # Create data directories
 RUN mkdir -p /data/config /data/cache /data/transcodes /data/images \
-    && chown -R linger:linger /data
+    && chown -R linlang:linlang /data
 
-USER linger
+USER linlang
 
 # Default environment
 ENV SERVER_HOST=0.0.0.0
@@ -231,4 +231,4 @@ EXPOSE 8096
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD curl -f "http://localhost:${SERVER_PORT}/System/Info/Public" || exit 1
 
-ENTRYPOINT ["/app/linger-server"]
+ENTRYPOINT ["/app/linlang-server"]

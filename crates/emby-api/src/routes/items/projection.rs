@@ -368,6 +368,9 @@ pub(super) fn projection_keys(
                     "MediaType",
                 ],
             );
+            if !requested.is_empty() {
+                add_requested_field_keys(&mut keys, &requested);
+            }
             if include_user_data {
                 keys.insert("UserData");
             }
@@ -420,6 +423,7 @@ pub(super) fn projection_keys(
                     "TagItems",
                     "UserData",
                     "ChildCount",
+                    "RecursiveItemCount",
                     "DisplayPreferencesId",
                     "PresentationUniqueKey",
                     "Status",

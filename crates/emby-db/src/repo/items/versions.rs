@@ -184,11 +184,11 @@ pub(super) async fn create_provisional_entity(
         r#"INSERT INTO media_entities (
                name, sort_name, type, parent_id, series_id, season_id,
                index_number, parent_index_number, date_created, date_modified,
-               is_folder, library_id
+               is_folder, library_id, search_text, pinyin_sort_name
            )
            SELECT name, sort_name, type, parent_id, series_id, season_id,
                   index_number, parent_index_number, NOW(), NOW(),
-                  is_folder, library_id
+                  is_folder, library_id, search_text, pinyin_sort_name
              FROM media_entities
             WHERE id = $1
            RETURNING id"#,
@@ -302,10 +302,6 @@ pub(super) async fn split_version_into_singleton_presentation(
     Ok((presentation_id, entity_id))
 }
 
-/// Persist metadata and return the version that remains addressable after
-/// identity resolution. For normal files this is `id`; a duplicate synthetic
-/// Series/Season is collapsed into the canonical hierarchy version.
-
 /// Resolve a scraped identity without changing the local presentation boundary.
 /// Matching metadata is shared by moving only the current presentation's
 /// versions to the canonical entity; other directory groups remain intact.
@@ -313,14 +309,19 @@ pub(super) async fn canonical_entity_for_version(
     transaction: &mut Transaction<'_, Postgres>,
     version_id: Uuid,
     provider_ids: Option<&JsonValue>,
+    replace_provider_ids: bool,
 ) -> AppResult<CanonicalVersion> {
     let identities = provider_ids.map(trusted_provider_ids).unwrap_or_default();
-    if identities.is_empty() {
-        let entity_id = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
-            .bind(version_id)
-            .fetch_one(&mut **transaction)
-            .await
-            .map_err(AppError::DatabaseError)?;
+    if identities.is_empty() && !replace_provider_ids {
+        // Obey bottom-up lock order (`media_versions` -> `media_entities`) so
+        // manual edits updating `run_time_ticks` never deadlock against
+        // concurrent scanner deletes.
+        let entity_id =
+            sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1 FOR UPDATE")
+                .bind(version_id)
+                .fetch_one(&mut **transaction)
+                .await
+                .map_err(AppError::DatabaseError)?;
         return Ok(CanonicalVersion {
             entity_id,
             version_id,
@@ -334,45 +335,15 @@ pub(super) async fn canonical_entity_for_version(
         lock_version_scope_advisory(transaction, version_id).await?;
     lock_provider_identities(transaction, library_id, &item_type, &identities).await?;
 
-    // Tier 2a: lock all sibling versions in this presentation in ascending id
-    // order before touching presentations or entities.
-    let presentation_versions = lock_presentation_versions(transaction, presentation_id).await?;
+    // Resolve current entity and any matching target synthetic version under
+    // Tier 1 advisory locks BEFORE taking any Tier 2a row locks so all
+    // participating `media_versions` rows can be locked together in ascending
+    // UUID order.
     let mut current_entity_id: Uuid =
         sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
             .bind(version_id)
             .fetch_one(&mut **transaction)
             .await?;
-
-    let mut strongest_current_match = None;
-    let mut strongest_current_conflict = None;
-    for (identity_index, (provider, external_id)) in identities.iter().enumerate() {
-        let (matches, conflicts): (bool, bool) = sqlx::query_as(
-            r#"SELECT
-                   EXISTS (
-                       SELECT 1 FROM media_entity_provider_ids
-                        WHERE entity_id = $1
-                          AND provider = $2
-                          AND external_id = $3
-                   ),
-                   EXISTS (
-                       SELECT 1 FROM media_entity_provider_ids
-                        WHERE entity_id = $1
-                          AND provider = $2
-                          AND external_id <> $3
-                   )"#,
-        )
-        .bind(current_entity_id)
-        .bind(provider)
-        .bind(external_id)
-        .fetch_one(&mut **transaction)
-        .await?;
-        if matches && strongest_current_match.is_none() {
-            strongest_current_match = Some(identity_index);
-        }
-        if conflicts && strongest_current_conflict.is_none() {
-            strongest_current_conflict = Some(identity_index);
-        }
-    }
 
     let mut matching_entity_id = None;
     for (identity_index, (provider, external_id)) in identities.iter().enumerate() {
@@ -425,9 +396,6 @@ pub(super) async fn canonical_entity_for_version(
         }
     }
 
-    // Complete Tier 2a (target synthetic version if merging synthetic Series/
-    // Season hierarchy), then Tier 2b (presentation), then Tier 2c (entities
-    // in ascending UUID order) before performing any mutating UPDATE/DELETE.
     let target_synthetic_version_id = if is_synthetic
         && matches!(item_type.as_str(), "Series" | "Season")
         && let Some(target_entity_id) = matching_entity_id
@@ -440,8 +408,7 @@ pub(super) async fn canonical_entity_for_version(
                     WHERE entity_id = $1
                       AND is_synthetic = TRUE
                     ORDER BY public_id ASC
-                    LIMIT 1
-                    FOR UPDATE"#,
+                    LIMIT 1"#,
             )
             .bind(target_entity_id)
             .fetch_optional(&mut **transaction)
@@ -457,14 +424,93 @@ pub(super) async fn canonical_entity_for_version(
         None
     };
 
+    // Tier 2a: lock all sibling versions in this presentation together with
+    // `target_synthetic_version_id` (when merging duplicate synthetic
+    // Series/Seasons) in a single ascending `id` order query.
+    let mut version_ids_to_lock: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM media_versions WHERE presentation_id = $1")
+            .bind(presentation_id)
+            .fetch_all(&mut **transaction)
+            .await?;
+    if let Some(target_id) = target_synthetic_version_id {
+        version_ids_to_lock.push(target_id);
+    }
+    version_ids_to_lock.sort_unstable();
+    version_ids_to_lock.dedup();
+    let locked_versions: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, presentation_id FROM media_versions WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    )
+    .bind(&version_ids_to_lock)
+    .fetch_all(&mut **transaction)
+    .await?;
+    if let Some(target_id) = target_synthetic_version_id
+        && !locked_versions.iter().any(|(id, _)| *id == target_id)
+    {
+        return Err(AppError::InternalError(
+            "Synthetic hierarchy metadata target version disappeared while locking".into(),
+        ));
+    }
+    let presentation_versions: Vec<Uuid> = locked_versions
+        .iter()
+        .filter(|(_, pid)| *pid == presentation_id)
+        .map(|(id, _)| *id)
+        .collect();
+    current_entity_id = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
+        .bind(version_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+
+    // Tier 2b -> 2c: lock presentation, then all participating entities
+    // (including any child entities that will be repointed on synthetic
+    // hierarchy merge) in ascending UUID order before mutating anything.
     lock_presentations_ordered(transaction, &[presentation_id]).await?;
     let mut entities_to_lock = vec![current_entity_id];
     if let Some(target_entity_id) = matching_entity_id
         && target_entity_id != current_entity_id
     {
         entities_to_lock.push(target_entity_id);
+        if is_synthetic && matches!(item_type.as_str(), "Series" | "Season") {
+            let child_entities: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM media_entities WHERE parent_id = $1 OR series_id = $1 OR season_id = $1",
+            )
+            .bind(version_id)
+            .fetch_all(&mut **transaction)
+            .await?;
+            entities_to_lock.extend(child_entities);
+        }
     }
     lock_entities_ordered(transaction, &entities_to_lock).await?;
+
+    let mut strongest_current_match = None;
+    let mut strongest_current_conflict = None;
+    for (identity_index, (provider, external_id)) in identities.iter().enumerate() {
+        let (matches, conflicts): (bool, bool) = sqlx::query_as(
+            r#"SELECT
+                   EXISTS (
+                       SELECT 1 FROM media_entity_provider_ids
+                        WHERE entity_id = $1
+                          AND provider = $2
+                          AND external_id = $3
+                   ),
+                   EXISTS (
+                       SELECT 1 FROM media_entity_provider_ids
+                        WHERE entity_id = $1
+                          AND provider = $2
+                          AND external_id <> $3
+                   )"#,
+        )
+        .bind(current_entity_id)
+        .bind(provider)
+        .bind(external_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+        if matches && strongest_current_match.is_none() {
+            strongest_current_match = Some(identity_index);
+        }
+        if conflicts && strongest_current_conflict.is_none() {
+            strongest_current_conflict = Some(identity_index);
+        }
+    }
 
     let must_detach_conflicting_identity = strongest_current_conflict
         .is_some_and(|conflict| strongest_current_match.is_none_or(|matching| conflict < matching));
@@ -481,18 +527,46 @@ pub(super) async fn canonical_entity_for_version(
             )
             .await?;
         } else {
-            // This presentation may currently share metadata with other
-            // directories. Detach the whole group without touching them.
-            let provisional_entity_id =
-                create_provisional_entity(transaction, current_entity_id).await?;
-            move_presentation_to_entity(
-                transaction,
-                presentation_id,
-                current_entity_id,
-                provisional_entity_id,
+            let shared_elsewhere = sqlx::query_scalar::<_, bool>(
+                r#"SELECT EXISTS (
+                       SELECT 1
+                         FROM media_versions other
+                        WHERE other.entity_id = $1
+                          AND other.presentation_id <> $2
+                   )"#,
             )
+            .bind(current_entity_id)
+            .bind(presentation_id)
+            .fetch_one(&mut **transaction)
             .await?;
-            current_entity_id = provisional_entity_id;
+            if shared_elsewhere {
+                // This presentation currently shares metadata with other
+                // directories. Detach the whole group without touching them.
+                let provisional_entity_id =
+                    create_provisional_entity(transaction, current_entity_id).await?;
+                move_presentation_to_entity(
+                    transaction,
+                    presentation_id,
+                    current_entity_id,
+                    provisional_entity_id,
+                )
+                .await?;
+                current_entity_id = provisional_entity_id;
+            } else {
+                // Unshared singleton item: clear the conflicting provider
+                // bindings in-place so existing `images` rows, artwork tags,
+                // and unedited metadata are preserved intact.
+                sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = $1")
+                    .bind(current_entity_id)
+                    .execute(&mut **transaction)
+                    .await?;
+                sqlx::query(
+                    "UPDATE media_entities SET provider_ids = '{}'::jsonb, tmdb_collection_id = NULL, tmdb_collection_name = NULL, date_modified = NOW() WHERE id = $1",
+                )
+                .bind(current_entity_id)
+                .execute(&mut **transaction)
+                .await?;
+            }
         }
     }
 
@@ -551,6 +625,14 @@ pub(super) async fn canonical_entity_for_version(
         current_entity_id = target_entity_id;
     }
 
+    // Resolve the target under the existing identity locks first. Rebuild its
+    // bindings in the same transaction as the JSON replacement, including {}.
+    if replace_provider_ids {
+        sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = $1")
+            .bind(current_entity_id)
+            .execute(&mut **transaction)
+            .await?;
+    }
     let mut rejected_providers = HashSet::new();
     for (provider, external_id) in identities {
         let target_conflict = sqlx::query_scalar::<_, bool>(
@@ -699,6 +781,89 @@ async fn merge_synthetic_hierarchy_references(
     Ok(())
 }
 
+/// Move references before deleting the old versions. Multiple sources can
+/// share a survivor, so rank progress including the survivor itself and
+/// aggregate flags independently. The old rows cascade on version deletion.
+pub(super) async fn migrate_version_references(
+    tx: &mut Transaction<'_, Postgres>,
+    old_ids: &[Uuid],
+    new_ids: &[Uuid],
+) -> AppResult<()> {
+    if old_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"WITH mapping AS (
+               SELECT * FROM UNNEST($1::uuid[], $2::uuid[]) AS m(old_id, new_id)
+               UNION SELECT id, id FROM UNNEST($2::uuid[]) AS target(id)
+           ), locked AS (
+               SELECT u.*, m.new_id FROM user_item_data u
+               JOIN mapping m ON m.old_id = u.item_id
+               ORDER BY u.user_id, u.item_id FOR UPDATE OF u
+           )
+           INSERT INTO user_item_data (
+               user_id, item_id, playback_position_ticks, play_count, is_favorite,
+               played, last_played_date, rating, hide_from_resume, playback_position_updated_at
+           )
+           SELECT DISTINCT ON (user_id, new_id)
+                  user_id, new_id, playback_position_ticks, MAX(play_count) OVER siblings,
+                  BOOL_OR(is_favorite) OVER siblings, BOOL_OR(played) OVER siblings,
+                  last_played_date, COALESCE(rating, MAX(rating) OVER siblings),
+                  hide_from_resume, playback_position_updated_at
+           FROM locked
+           WINDOW siblings AS (PARTITION BY user_id, new_id)
+           ORDER BY user_id, new_id, last_played_date DESC NULLS LAST,
+                    playback_position_updated_at DESC NULLS LAST, (item_id = new_id) DESC, item_id
+           ON CONFLICT (user_id, item_id) DO UPDATE SET
+               playback_position_ticks = EXCLUDED.playback_position_ticks,
+               play_count = EXCLUDED.play_count,
+               is_favorite = EXCLUDED.is_favorite,
+               played = EXCLUDED.played,
+               last_played_date = EXCLUDED.last_played_date,
+               rating = EXCLUDED.rating,
+               hide_from_resume = EXCLUDED.hide_from_resume,
+               playback_position_updated_at = EXCLUDED.playback_position_updated_at"#,
+    )
+    .bind(old_ids)
+    .bind(new_ids)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"INSERT INTO collection_items (collection_id, item_id, sort_order, added_at)
+           SELECT DISTINCT ON (c.collection_id, m.new_id)
+                  c.collection_id, m.new_id, c.sort_order, c.added_at
+             FROM collection_items c
+             JOIN UNNEST($1::uuid[], $2::uuid[]) AS m(old_id, new_id) ON c.item_id = m.old_id
+            ORDER BY c.collection_id, m.new_id, c.sort_order, c.added_at
+           ON CONFLICT (collection_id, item_id) DO UPDATE SET
+               sort_order = EXCLUDED.sort_order, added_at = EXCLUDED.added_at
+           WHERE (EXCLUDED.sort_order, EXCLUDED.added_at)
+               < (collection_items.sort_order, collection_items.added_at)"#,
+    )
+    .bind(old_ids)
+    .bind(new_ids)
+    .execute(&mut **tx)
+    .await?;
+
+    for (table, column) in [
+        ("playlist_items", "item_id"),
+        ("sessions", "now_playing_item_id"),
+        ("activity_log", "item_id"),
+    ] {
+        sqlx::query(trusted_sql!(
+            "UPDATE {table} t SET {column} = m.new_id
+             FROM UNNEST($1::uuid[], $2::uuid[]) AS m(old_id, new_id)
+             WHERE t.{column} = m.old_id"
+        ))
+        .bind(old_ids)
+        .bind(new_ids)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Remove the duplicate, non-playable hierarchy node after its children have
 /// been repointed. Synthetic containers are singleton presentations, so
 /// retaining both versions would expose the same Series/Season twice.
@@ -724,70 +889,7 @@ async fn remove_redundant_synthetic_hierarchy_version(
         ));
     }
 
-    sqlx::query(
-        r#"INSERT INTO user_item_data (
-               user_id, item_id, playback_position_ticks, play_count,
-               is_favorite, played, last_played_date, rating, hide_from_resume
-           )
-           SELECT user_id, $2, playback_position_ticks, play_count,
-                  is_favorite, played, last_played_date, rating, hide_from_resume
-             FROM user_item_data
-            WHERE item_id = $1
-           ON CONFLICT (user_id, item_id) DO UPDATE SET
-               playback_position_ticks = GREATEST(
-                   user_item_data.playback_position_ticks,
-                   EXCLUDED.playback_position_ticks
-               ),
-               play_count = GREATEST(user_item_data.play_count, EXCLUDED.play_count),
-               is_favorite = user_item_data.is_favorite OR EXCLUDED.is_favorite,
-               played = user_item_data.played OR EXCLUDED.played,
-               last_played_date = GREATEST(
-                   user_item_data.last_played_date,
-                   EXCLUDED.last_played_date
-               ),
-               rating = COALESCE(EXCLUDED.rating, user_item_data.rating),
-               hide_from_resume = user_item_data.hide_from_resume OR EXCLUDED.hide_from_resume"#,
-    )
-    .bind(source_version_id)
-    .bind(target_version_id)
-    .execute(&mut **transaction)
-    .await?;
-    sqlx::query("DELETE FROM user_item_data WHERE item_id = $1")
-        .bind(source_version_id)
-        .execute(&mut **transaction)
-        .await?;
-
-    sqlx::query(
-        r#"INSERT INTO collection_items (collection_id, item_id, sort_order)
-           SELECT collection_id, $2, sort_order
-             FROM collection_items
-            WHERE item_id = $1
-           ON CONFLICT (collection_id, item_id) DO UPDATE SET
-               sort_order = LEAST(collection_items.sort_order, EXCLUDED.sort_order)"#,
-    )
-    .bind(source_version_id)
-    .bind(target_version_id)
-    .execute(&mut **transaction)
-    .await?;
-    sqlx::query("DELETE FROM collection_items WHERE item_id = $1")
-        .bind(source_version_id)
-        .execute(&mut **transaction)
-        .await?;
-    sqlx::query("UPDATE playlist_items SET item_id = $2 WHERE item_id = $1")
-        .bind(source_version_id)
-        .bind(target_version_id)
-        .execute(&mut **transaction)
-        .await?;
-    sqlx::query("UPDATE sessions SET now_playing_item_id = $2 WHERE now_playing_item_id = $1")
-        .bind(source_version_id)
-        .bind(target_version_id)
-        .execute(&mut **transaction)
-        .await?;
-    sqlx::query("UPDATE activity_log SET item_id = $2 WHERE item_id = $1")
-        .bind(source_version_id)
-        .bind(target_version_id)
-        .execute(&mut **transaction)
-        .await?;
+    migrate_version_references(transaction, &[source_version_id], &[target_version_id]).await?;
 
     sqlx::query("DELETE FROM images WHERE owner_type = 'Entity' AND owner_id = $1")
         .bind(source_entity_id)
@@ -911,6 +1013,35 @@ pub async fn merge_versions_into_primary(
     lock_presentations_ordered(&mut tx, &all_presentation_ids).await?;
     lock_entities_ordered(&mut tx, &all_entity_ids).await?;
 
+    // Multiple versions sharing one presentation must have a non-null
+    // `source_group` to satisfy `media_versions_singleton_presentation_unique`
+    // (`UNIQUE (presentation_id) WHERE source_group IS NULL`). Reuse the
+    // primary presentation's group if it already has one, otherwise assign a
+    // deterministic manual group key.
+    let existing_group: Option<String> =
+        sqlx::query_scalar("SELECT source_group FROM media_presentations WHERE id = $1")
+            .bind(primary_presentation_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let merged_source_group = existing_group
+        .filter(|group| !group.trim().is_empty())
+        .unwrap_or_else(|| format!("manual:{primary_presentation_id}"));
+
+    sqlx::query(
+        "UPDATE media_presentations SET source_group = $2, date_modified = NOW() WHERE id = $1 AND source_group IS NULL",
+    )
+    .bind(primary_presentation_id)
+    .bind(&merged_source_group)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE media_versions SET source_group = $2, date_modified = NOW() WHERE presentation_id = $1 AND source_group IS NULL",
+    )
+    .bind(primary_presentation_id)
+    .bind(&merged_source_group)
+    .execute(&mut *tx)
+    .await?;
+
     let secondary_ids: Vec<Uuid> = requested_ids
         .iter()
         .copied()
@@ -928,11 +1059,12 @@ pub async fn merge_versions_into_primary(
         .collect();
 
     sqlx::query(
-        "UPDATE media_versions SET entity_id = $2, presentation_id = $3, date_modified = NOW() WHERE id = ANY($1)",
+        "UPDATE media_versions SET entity_id = $2, presentation_id = $3, source_group = $4, date_modified = NOW() WHERE id = ANY($1)",
     )
     .bind(&secondary_ids)
     .bind(primary_entity_id)
     .bind(primary_presentation_id)
+    .bind(&merged_source_group)
     .execute(&mut *tx)
     .await?;
     if !secondary_presentation_ids.is_empty() {

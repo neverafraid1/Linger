@@ -1,7 +1,10 @@
-import { FormEvent, useEffect, useState } from 'react'
+import { type FormEvent, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api'
-import lingerMark from '../assets/linger-mark.svg'
+import linlangMark from '../assets/linlang-mark.svg'
+import { Button } from '../components/ui/button'
+import { Field, Input } from '../components/ui/input'
+import { AlertBanner, LoadingState } from '../components/ui/primitives'
 
 export default function SetupPage() {
   const navigate = useNavigate()
@@ -13,11 +16,14 @@ export default function SetupPage() {
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
-    void api.getInitialSetupStatus().then(status => {
-      if (!status.NeedsInitialAdmin) navigate('/login', { replace: true })
-    }).catch(reason => {
-      setError(reason instanceof Error ? reason.message : '无法检查初始化状态')
-    }).finally(() => setLoading(false))
+    void api.getInitialSetupStatus()
+      .then(status => {
+        if (!status.NeedsInitialAdmin) navigate('/login', { replace: true })
+      })
+      .catch(reason => {
+        setError(reason instanceof Error ? reason.message : '无法检查初始化状态')
+      })
+      .finally(() => setLoading(false))
   }, [navigate])
 
   async function handleSubmit(event: FormEvent) {
@@ -40,35 +46,53 @@ export default function SetupPage() {
   }
 
   return (
-    <div style={{
-      minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center',
-      background: 'var(--bg)', padding: 20,
-    }}>
-      <div style={{ width: 360 }}>
-        <div style={{ textAlign: 'center', marginBottom: 32 }}>
-          <img src={lingerMark} alt="Linger" style={{ display: 'block', width: 48, height: 48, margin: '0 auto 10px' }} />
-          <h1 style={{ fontSize: 24, fontWeight: 700, color: 'var(--accent)' }}>Linger</h1>
-          <p style={{ color: 'var(--text2)', marginTop: 4 }}>创建管理员账户</p>
+    <div className="flex min-h-screen items-center justify-center bg-canvas px-4 py-10 [background-image:radial-gradient(640px_320px_at_50%_0%,rgba(56,189,248,0.09),transparent_70%)]">
+      <div className="w-full max-w-[368px]">
+        <div className="mb-7 flex flex-col items-center text-center">
+          <img src={linlangMark} alt="Linlang" className="mb-3 h-12 w-12 rounded-xl shadow-md" />
+          <h1 className="text-[22px] font-bold tracking-tight text-ink">初始化管理员</h1>
         </div>
-        <div className="card">
-          {loading ? <div className="text-muted">加载中...</div> : <form onSubmit={handleSubmit}>
-            <div className="form-group">
-              <label>用户名</label>
-              <input value={username} onChange={event => setUsername(event.target.value)} autoFocus required autoComplete="username" />
-            </div>
-            <div className="form-group">
-              <label>密码</label>
-              <input type="password" value={password} onChange={event => setPassword(event.target.value)} minLength={8} required autoComplete="new-password" />
-            </div>
-            <div className="form-group">
-              <label>确认密码</label>
-              <input type="password" value={confirmation} onChange={event => setConfirmation(event.target.value)} minLength={8} required autoComplete="new-password" />
-            </div>
-            {error && <p className="error-msg">{error}</p>}
-            <button type="submit" className="btn-primary" style={{ width: '100%', marginTop: 8, padding: 10 }} disabled={saving}>
-              {saving ? '创建中...' : '创建管理员'}
-            </button>
-          </form>}
+
+        <div className="rounded-2xl border border-line-strong bg-surface p-6 shadow-lg">
+          {loading ? (
+            <LoadingState />
+          ) : (
+            <form onSubmit={handleSubmit} className="space-y-4">
+              {error && <AlertBanner tone="error">{error}</AlertBanner>}
+              <Field label="用户名">
+                <Input
+                  value={username}
+                  onChange={event => setUsername(event.target.value)}
+                  autoFocus
+                  required
+                  autoComplete="username"
+                />
+              </Field>
+              <Field label="密码" hint="至少 8 位">
+                <Input
+                  type="password"
+                  value={password}
+                  onChange={event => setPassword(event.target.value)}
+                  minLength={8}
+                  required
+                  autoComplete="new-password"
+                />
+              </Field>
+              <Field label="确认密码">
+                <Input
+                  type="password"
+                  value={confirmation}
+                  onChange={event => setConfirmation(event.target.value)}
+                  minLength={8}
+                  required
+                  autoComplete="new-password"
+                />
+              </Field>
+              <Button type="submit" variant="primary" className="w-full h-10 mt-2" disabled={saving}>
+                {saving ? '创建中...' : '创建管理员'}
+              </Button>
+            </form>
+          )}
         </div>
       </div>
     </div>

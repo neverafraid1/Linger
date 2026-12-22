@@ -31,6 +31,58 @@ pub struct TagVisibilityPolicy {
     pub inclusive: bool,
 }
 
+/// Request-scoped snapshot of a user's access constraints so browse routes
+/// fetch `UserPolicy` and visible libraries at most once per request.
+#[derive(Clone, Debug)]
+pub struct UserAccessContext {
+    pub visible_library_ids: Vec<Uuid>,
+    pub parental_rating_limit: Option<i32>,
+    pub tag_visibility_policy: Option<TagVisibilityPolicy>,
+}
+
+impl UserAccessContext {
+    pub async fn load(state: &ApiState, user_id: Uuid) -> AppResult<Self> {
+        if user_id.is_nil() {
+            let visible_library_ids = visible_library_ids(state, user_id).await?;
+            return Ok(Self {
+                visible_library_ids,
+                parental_rating_limit: None,
+                tag_visibility_policy: None,
+            });
+        }
+        let policy = user_policy(state, user_id).await?;
+        let visible_library_ids = visible_library_ids_with_policy(state, user_id, &policy).await?;
+        let parental_rating_limit = policy_parental_rating_limit(&policy);
+        let tag_visibility_policy = extract_tag_visibility_policy(&policy);
+        Ok(Self {
+            visible_library_ids,
+            parental_rating_limit,
+            tag_visibility_policy,
+        })
+    }
+
+    pub fn apply_to_item_query(&self, query: &mut emby_db::repo::items::ItemQuery) {
+        query.library_ids = Some(self.visible_library_ids.clone());
+        query.parental_rating_limit = self.parental_rating_limit;
+        if let Some(policy) = &self.tag_visibility_policy {
+            query.policy_tag_blocking_mode_inclusive = policy.inclusive;
+            query.policy_blocked_tags = Some(policy.tags.clone());
+        }
+    }
+
+    pub fn policy_tags(&self) -> Option<&[String]> {
+        self.tag_visibility_policy
+            .as_ref()
+            .map(|policy| policy.tags.as_slice())
+    }
+
+    pub fn policy_inclusive(&self) -> bool {
+        self.tag_visibility_policy
+            .as_ref()
+            .is_some_and(|policy| policy.inclusive)
+    }
+}
+
 /// Parses an optional `UserId` query value with the observable Emby rules.
 ///
 /// An explicit empty value is treated exactly like an omitted one. A nonempty
@@ -77,12 +129,16 @@ pub async fn tag_visibility_policy(
         return Ok(None);
     }
     let policy = user_policy(state, user_id).await?;
+    Ok(extract_tag_visibility_policy(&policy))
+}
+
+fn extract_tag_visibility_policy(policy: &Value) -> Option<TagVisibilityPolicy> {
     if policy
         .get("IsAdministrator")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        return Ok(None);
+        return None;
     }
     let blocked_tags = policy
         .get("BlockedTags")
@@ -96,16 +152,16 @@ pub async fn tag_visibility_policy(
         })
         .unwrap_or_default();
     if blocked_tags.is_empty() {
-        return Ok(None);
+        return None;
     }
     let inclusive = policy
         .get("IsTagBlockingModeInclusive")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    Ok(Some(TagVisibilityPolicy {
+    Some(TagVisibilityPolicy {
         tags: blocked_tags,
         inclusive,
-    }))
+    })
 }
 
 fn policy_ids(policy: &Value, key: &str) -> Vec<Uuid> {
@@ -131,24 +187,32 @@ fn is_emby_compact_guid(value: &str) -> bool {
 /// Returns every library the user may browse. Administrators always retain
 /// access to all libraries, matching the server-side policy behavior.
 pub async fn visible_library_ids(state: &ApiState, user_id: Uuid) -> AppResult<Vec<Uuid>> {
-    // An unbound API key is an implicit server administrator. Its visibility
-    // changes whenever a library is added or removed, so keep this path live.
     if !user_id.is_nil()
         && let Some(library_ids) = state.cached_visible_library_ids(user_id).await
     {
         return Ok(library_ids);
     }
 
-    let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    let all_ids: Vec<Uuid> = libraries.iter().map(|library| library.id).collect();
-
-    // Unbound API keys are authenticated as server administrators. They do
-    // not have a users row whose policy could be evaluated.
     if user_id.is_nil() {
-        return Ok(all_ids);
+        let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
+        return Ok(libraries.into_iter().map(|library| library.id).collect());
     }
 
     let policy = user_policy(state, user_id).await?;
+    visible_library_ids_with_policy(state, user_id, &policy).await
+}
+
+async fn visible_library_ids_with_policy(
+    state: &ApiState,
+    user_id: Uuid,
+    policy: &Value,
+) -> AppResult<Vec<Uuid>> {
+    if let Some(library_ids) = state.cached_visible_library_ids(user_id).await {
+        return Ok(library_ids);
+    }
+
+    let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
+    let all_ids: Vec<Uuid> = libraries.iter().map(|library| library.id).collect();
 
     if policy
         .get("IsAdministrator")
@@ -166,7 +230,7 @@ pub async fn visible_library_ids(state: &ApiState, user_id: Uuid) -> AppResult<V
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let enabled: std::collections::HashSet<Uuid> =
-        policy_ids(&policy, "EnabledFolders").into_iter().collect();
+        policy_ids(policy, "EnabledFolders").into_iter().collect();
 
     let library_ids: Vec<Uuid> = all_ids
         .into_iter()
@@ -217,24 +281,6 @@ fn policy_parental_rating_limit(policy: &Value) -> Option<i32> {
         .and_then(|value| i32::try_from(value).ok())
 }
 
-/// Enforces a boolean user-policy capability for media operations. Missing
-/// values retain Emby's permissive default; unbound server API keys are admins.
-pub async fn require_policy_flag(
-    state: &ApiState,
-    user_id: Uuid,
-    flag: &str,
-    message: &str,
-) -> AppResult<()> {
-    if policy_denied_user_name(state, user_id, flag)
-        .await?
-        .is_none()
-    {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden(message.into()))
-    }
-}
-
 /// Returns the user name when a policy capability denies the operation. This
 /// lets endpoints whose Emby contract uses a text/plain feature error preserve
 /// that response shape instead of emitting the generic API error envelope.
@@ -260,7 +306,11 @@ pub async fn policy_denied_user_name(
 }
 
 fn policy_flag_enabled(policy: &Value, flag: &str) -> bool {
-    policy.get(flag).and_then(Value::as_bool).unwrap_or(true)
+    let effective = crate::routes::users::effective_user_policy(policy);
+    effective
+        .get(flag)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 pub async fn require_item_row_access(
@@ -368,7 +418,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn missing_policy_flag_keeps_emby_permissive_default() {
+    fn missing_policy_flag_uses_effective_user_policy_defaults() {
+        // Permissive Emby defaults remain enabled when omitted.
         assert!(policy_flag_enabled(&json!({}), "EnableContentDownloading"));
         assert!(policy_flag_enabled(
             &json!({"EnableContentDownloading": true}),
@@ -378,6 +429,16 @@ mod tests {
             &json!({"EnableContentDownloading": false}),
             "EnableContentDownloading"
         ));
+
+        // Restrictive Emby defaults (e.g. deletion, subtitle management) and
+        // unknown capability flags must default to false when omitted.
+        assert!(!policy_flag_enabled(&json!({}), "EnableContentDeletion"));
+        assert!(policy_flag_enabled(
+            &json!({"EnableContentDeletion": true}),
+            "EnableContentDeletion"
+        ));
+        assert!(!policy_flag_enabled(&json!({}), "EnableSubtitleManagement"));
+        assert!(!policy_flag_enabled(&json!({}), "UnknownFutureCapability"));
     }
 
     #[test]

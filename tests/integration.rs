@@ -4,7 +4,7 @@
 //! 运行方式：
 //!
 //! ```sh
-//! DATABASE_URL=postgres://linger:password@localhost:5432/linger_test \
+//! DATABASE_URL=postgres://linlang:password@localhost:5432/linlang_test \
 //!   cargo test --package emby-integration-tests -- --include-ignored
 //!
 //! # 只运行某个测试：
@@ -16,12 +16,16 @@ mod common;
 
 // 系统端点
 mod system_test;
-// 认证流程
+// 认证流程与访问策略契约
+mod access_policy_test;
 mod auth_test;
 // Items / UserLibrary
+mod db_multiversion_test;
 mod image_integrity_test;
 mod items_test;
 mod media_versions_test;
+mod module4_metadata_images_test;
+mod module5_compat_backup_test;
 mod person_credits_test;
 // Sessions / Playstate / Auth Keys
 mod sessions_test;

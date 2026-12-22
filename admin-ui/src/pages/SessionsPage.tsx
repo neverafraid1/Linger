@@ -1,172 +1,130 @@
 import { useEffect, useState, useCallback } from 'react'
-import { api, Session } from '../api'
+import { MonitorSmartphone, Pause, Play, RefreshCw, Send, SlidersHorizontal, Square, Volume2, VolumeX } from 'lucide-react'
+import { api, type Session } from '../api'
+import { useFeedback } from '../components/Feedback'
+import { Button } from '../components/ui/button'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
+import { Field, Input, Textarea } from '../components/ui/input'
+import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader } from '../components/ui/primitives'
+import { formatDuration, formatRelativeTime } from '../lib/format'
+import { getCachedView, setCachedView } from '../lib/viewCache'
+import { cn } from '../lib/utils'
 
-function avatarColor(name: string): string {
-  const colors = [
-    '#e53935', '#d81b60', '#8e24aa', '#5e35b1',
-    '#1e88e5', '#00897b', '#43a047', '#fb8c00',
-    '#f4511e', '#6d4c41', '#546e7a', '#00acc1',
-  ]
-  let hash = 0
-  for (let i = 0; i < name.length; i++) hash = name.charCodeAt(i) + ((hash << 5) - hash)
-  return colors[Math.abs(hash) % colors.length]
-}
+const SESSIONS_CACHE_KEY = 'page:sessions'
 
-function UserAvatar({ name, size = 36 }: { name: string; size?: number }) {
-  const bg = avatarColor(name)
-  return (
-    <div style={{
-      width: size, height: size, borderRadius: '50%',
-      background: bg, color: '#fff',
-      display: 'flex', alignItems: 'center', justifyContent: 'center',
-      fontWeight: 700, fontSize: size * 0.42, flexShrink: 0,
-      userSelect: 'none',
-    }}>
-      {name.charAt(0).toUpperCase()}
-    </div>
-  )
-}
-
-function formatRelativeTime(dateStr: string): string {
-  const diff = Date.now() - new Date(dateStr).getTime()
-  const secs = Math.floor(diff / 1000)
-  if (secs < 60) return `${secs} 秒前`
-  const mins = Math.floor(secs / 60)
-  if (mins < 60) return `${mins} 分钟前`
-  const hours = Math.floor(mins / 60)
-  if (hours < 24) return `${hours} 小时前`
-  return new Date(dateStr).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
-}
-
-function formatDuration(ticks?: number): string {
-  if (!ticks) return ''
-  const totalSecs = Math.floor(ticks / 10000000)
-  const h = Math.floor(totalSecs / 3600)
-  const m = Math.floor((totalSecs % 3600) / 60)
-  const s = totalSecs % 60
-  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-  return `${m}:${String(s).padStart(2, '0')}`
-}
-
-function SessionCard({ session, onControl }: { session: Session; onControl: (session: Session) => void }) {
-  const userName = session.UserName || '未知用户'
-  const isPlaying = !!session.NowPlayingItem
-  const playState = session.PlayState
-  const item = session.NowPlayingItem
-  const progress = item?.RunTimeTicks && playState?.PositionTicks
-    ? (playState.PositionTicks / item.RunTimeTicks) * 100
-    : null
-
-  return (
-    <div className="card" style={{ padding: '14px 18px' }}>
-      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
-        <UserAvatar name={userName} size={36} />
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 3 }}>
-            <span style={{ fontWeight: 600, fontSize: 14 }}>{userName}</span>
-            <span className="text-muted" style={{ fontSize: 12 }}>·</span>
-            <span className="text-muted" style={{ fontSize: 12 }}>{session.Client || '未知客户端'}</span>
-            {session.DeviceName && <>
-              <span className="text-muted" style={{ fontSize: 12 }}>·</span>
-              <span className="text-muted" style={{ fontSize: 12 }}>{session.DeviceName}</span>
-            </>}
-            {session.ApplicationVersion && <>
-              <span className="text-muted" style={{ fontSize: 12 }}>·</span>
-              <span className="text-muted" style={{ fontSize: 11 }}>v{session.ApplicationVersion}</span>
-            </>}
-            {session.RemoteEndPoint && <>
-              <span className="text-muted" style={{ fontSize: 12 }}>·</span>
-              <span className="text-muted" style={{ fontFamily: 'monospace', fontSize: 11 }}>{session.RemoteEndPoint}</span>
-            </>}
-          </div>
-
-          {isPlaying && item ? (
-            <div style={{ marginTop: 6 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 5 }}>
-                <span style={{
-                  color: playState?.IsPaused ? 'var(--text2)' : 'var(--accent)',
-                  fontSize: 12, fontWeight: 500,
-                }}>
-                  {playState?.IsPaused ? '⏸ 已暂停' : '▶ 正在播放'}
-                </span>
-                <span style={{ fontSize: 13 }}>
-                  {item.SeriesName ? `${item.SeriesName} · ` : ''}
-                  <strong>{item.Name}</strong>
-                  {item.ProductionYear ? ` (${item.ProductionYear})` : ''}
-                </span>
-              </div>
-              {progress !== null && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <div style={{ flex: 1, height: 3, background: 'var(--bg3)', borderRadius: 2, overflow: 'hidden', maxWidth: 280 }}>
-                    <div style={{
-                      height: '100%',
-                      background: playState?.IsPaused ? 'var(--text2)' : 'var(--accent)',
-                      width: `${Math.min(progress, 100)}%`,
-                      transition: 'width 1s linear',
-                    }} />
-                  </div>
-                  <span className="text-muted" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
-                    {formatDuration(playState?.PositionTicks)} / {formatDuration(item.RunTimeTicks)}
-                  </span>
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="text-muted" style={{ fontSize: 12, marginTop: 3 }}>空闲</div>
-          )}
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-          <div className="text-muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{formatRelativeTime(session.LastActivityDate)}</div>
-          {session.SupportsRemoteControl !== false && <button className="btn-ghost" style={{ padding: '4px 8px', fontSize: 12 }} onClick={() => onControl(session)}>控制</button>}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function SessionControlModal({ session, onClose, onDone }: { session: Session; onClose: () => void; onDone: () => void }) {
-  const [header, setHeader] = useState('来自 Linger 的消息')
+function SessionControlModal({
+  session,
+  onClose,
+  onDone,
+}: {
+  session: Session
+  onClose: () => void
+  onDone: () => void
+}) {
+  const { toast } = useFeedback()
+  const [header, setHeader] = useState('来自 Linlang')
   const [text, setText] = useState('')
   const [sending, setSending] = useState('')
-  const [message, setMessage] = useState('')
 
   async function run(label: string, operation: () => Promise<unknown>) {
-    setSending(label); setMessage('')
-    try { await operation(); setMessage('命令已发送'); onDone() }
-    catch (error) { setMessage(error instanceof Error ? error.message : '命令发送失败') }
-    finally { setSending('') }
+    setSending(label)
+    try {
+      await operation()
+      toast.success('指令已发送')
+      onDone()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '发送失败')
+    } finally {
+      setSending('')
+    }
   }
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" style={{ width: 580, maxWidth: '94vw' }} onClick={event => event.stopPropagation()}>
-        <h3>控制 {session.DeviceName || session.Client || '会话'}</h3>
-        <div className="card" style={{ padding: 12, marginBottom: 16 }}>
-          <div className="text-muted text-sm">会话 ID</div><div className="font-mono text-sm" style={{ overflowWrap: 'anywhere' }}>{session.Id}</div>
-          <div className="text-muted text-sm" style={{ marginTop: 8 }}>客户端: {session.Client || '-'} · 设备: {session.DeviceName || '-'} · IP: {session.RemoteEndPoint || '-'}</div>
+    <Dialog open onOpenChange={open => { if (!open) onClose() }}>
+      <DialogContent className="w-[min(520px,calc(100vw-32px))]">
+        <DialogHeader>
+          <DialogTitle>{session.DeviceName || session.Client || '会话控制'}</DialogTitle>
+        </DialogHeader>
+
+        <div className="space-y-4">
+          <div className="rounded-xl border border-line bg-canvas/40 px-3.5 py-2.5 text-xs text-ink-muted space-y-1">
+            <div className="font-mono break-all text-ink">{session.Id}</div>
+            <div>
+              {session.Client || '-'} · {session.DeviceName || '-'} · {session.RemoteEndPoint || '-'}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-ink-muted">播放</div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" size="sm" disabled={!!sending} onClick={() => void run('pause', () => api.sendSessionPlayState(session.Id, 'Pause'))}>
+                <Pause className="h-3.5 w-3.5" />
+                暂停
+              </Button>
+              <Button variant="secondary" size="sm" disabled={!!sending} onClick={() => void run('unpause', () => api.sendSessionPlayState(session.Id, 'Unpause'))}>
+                <Play className="h-3.5 w-3.5" />
+                继续
+              </Button>
+              <Button variant="danger-subtle" size="sm" disabled={!!sending} onClick={() => void run('stop', () => api.sendSessionPlayState(session.Id, 'Stop'))}>
+                <Square className="h-3.5 w-3.5" />
+                停止
+              </Button>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-ink-muted">音量</div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" size="sm" disabled={!!sending} onClick={() => void run('down', () => api.sendSessionCommand(session.Id, 'VolumeDown'))}>
+                音量 -
+              </Button>
+              <Button variant="secondary" size="sm" disabled={!!sending} onClick={() => void run('up', () => api.sendSessionCommand(session.Id, 'VolumeUp'))}>
+                音量 +
+              </Button>
+              <Button variant="secondary" size="sm" disabled={!!sending} onClick={() => void run('mute', () => api.sendSessionCommand(session.Id, 'Mute'))}>
+                <VolumeX className="h-3.5 w-3.5" />
+                静音
+              </Button>
+              <Button variant="secondary" size="sm" disabled={!!sending} onClick={() => void run('unmute', () => api.sendSessionCommand(session.Id, 'Unmute'))}>
+                <Volume2 className="h-3.5 w-3.5" />
+                取消静音
+              </Button>
+            </div>
+          </div>
+
+          <div className="space-y-3 pt-1 border-t border-line">
+            <div className="text-xs font-medium text-ink-muted">发送通知</div>
+            <Field label="标题">
+              <Input value={header} onChange={e => setHeader(e.target.value)} />
+            </Field>
+            <Field label="内容">
+              <Textarea value={text} onChange={e => setText(e.target.value)} />
+            </Field>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!!sending || !text.trim()}
+              onClick={() => void run('message', () => api.sendSessionMessage(session.Id, header, text))}
+            >
+              <Send className="h-3.5 w-3.5" />
+              发送
+            </Button>
+          </div>
         </div>
-        {message && <div className="alert alert-info">{message}</div>}
-        <fieldset><legend>播放状态</legend><div className="flex gap-2" style={{ flexWrap: 'wrap' }}>
-          <button className="btn-ghost" disabled={!!sending} onClick={() => void run('pause', () => api.sendSessionPlayState(session.Id, 'Pause'))}>暂停</button>
-          <button className="btn-ghost" disabled={!!sending} onClick={() => void run('unpause', () => api.sendSessionPlayState(session.Id, 'Unpause'))}>继续</button>
-          <button className="btn-danger" disabled={!!sending} onClick={() => void run('stop', () => api.sendSessionPlayState(session.Id, 'Stop'))}>停止</button>
-        </div></fieldset>
-        <fieldset><legend>音量</legend><div className="flex gap-2" style={{ flexWrap: 'wrap' }}>
-          <button className="btn-ghost" disabled={!!sending} onClick={() => void run('down', () => api.sendSessionCommand(session.Id, 'VolumeDown'))}>音量 -</button>
-          <button className="btn-ghost" disabled={!!sending} onClick={() => void run('up', () => api.sendSessionCommand(session.Id, 'VolumeUp'))}>音量 +</button>
-          <button className="btn-ghost" disabled={!!sending} onClick={() => void run('mute', () => api.sendSessionCommand(session.Id, 'Mute'))}>静音</button>
-          <button className="btn-ghost" disabled={!!sending} onClick={() => void run('unmute', () => api.sendSessionCommand(session.Id, 'Unmute'))}>取消静音</button>
-        </div></fieldset>
-        <fieldset><legend>发送消息</legend><div className="form-group"><label>标题</label><input value={header} onChange={event => setHeader(event.target.value)} /></div><div className="form-group" style={{ marginBottom: 0 }}><label>内容</label><textarea value={text} onChange={event => setText(event.target.value)} /></div><div style={{ marginTop: 12 }}><button className="btn-primary" disabled={!!sending || !text.trim()} onClick={() => void run('message', () => api.sendSessionMessage(session.Id, header, text))}>{sending === 'message' ? '发送中...' : '发送'}</button></div></fieldset>
-        <div className="modal-actions"><button className="btn-ghost" onClick={onClose}>关闭</button></div>
-      </div>
-    </div>
+
+        <DialogFooter>
+          <Button variant="ghost" onClick={onClose}>关闭</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
 export default function SessionsPage() {
-  const [sessions, setSessions] = useState<Session[]>([])
-  const [loading, setLoading] = useState(true)
+  const cached = getCachedView<Session[]>(SESSIONS_CACHE_KEY)
+  const [sessions, setSessions] = useState<Session[]>(() => cached || [])
+  const [loading, setLoading] = useState(!cached)
+  const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
   const [error, setError] = useState('')
   const [controlledSession, setControlledSession] = useState<Session | null>(null)
 
@@ -174,41 +132,116 @@ export default function SessionsPage() {
     setLoading(true)
     setError('')
     api.getSessions()
-      .then(setSessions)
+      .then(list => {
+        setSessions(list)
+        setCachedView(SESSIONS_CACHE_KEY, list)
+        setHasLoaded(true)
+      })
       .catch(e => setError(e instanceof Error ? e.message : '加载失败'))
       .finally(() => setLoading(false))
   }, [])
 
-  useEffect(() => {
-    loadSessions()
-  }, [loadSessions])
+  useEffect(() => { loadSessions() }, [loadSessions])
 
   return (
     <div>
-      <div className="flex justify-between items-center mb-6">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <h1 className="page-title" style={{ marginBottom: 0 }}>活跃会话</h1>
-          <span className="badge badge-green">{sessions.length}</span>
-        </div>
-        <button className="btn-ghost" onClick={loadSessions}>↻ 刷新</button>
-      </div>
+      <PageHeader
+        title="活跃会话"
+        count={sessions.length}
+        actions={
+          <Button variant="secondary" size="sm" onClick={loadSessions} disabled={loading}>
+            <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
+            刷新
+          </Button>
+        }
+      />
 
-      {error && <p className="error-msg mb-4">{error}</p>}
+      {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
-      {loading ? (
-        <div className="text-muted">加载中...</div>
+      {loading && !hasLoaded ? (
+        <LoadingState />
       ) : sessions.length === 0 ? (
-        <div className="card" style={{ textAlign: 'center', padding: 48 }}>
-          <div style={{ fontSize: 32, marginBottom: 12 }}>📡</div>
-          <p className="text-muted">暂无活跃会话</p>
-        </div>
+        <Card>
+          <EmptyState icon={<MonitorSmartphone className="h-5 w-5" />} title="暂无活跃会话" />
+        </Card>
       ) : (
-        <div style={{ display: 'grid', gap: 10 }}>
-          {sessions.map(s => <SessionCard key={s.Id} session={s} onControl={setControlledSession} />)}
+        <div className={cn('space-y-2.5 transition-opacity duration-150', loading && 'opacity-60')}>
+          {sessions.map(session => {
+            const userName = session.UserName || '未知用户'
+            const item = session.NowPlayingItem
+            const ps = session.PlayState
+            const progress =
+              item?.RunTimeTicks && ps?.PositionTicks
+                ? Math.min(100, (ps.PositionTicks / item.RunTimeTicks) * 100)
+                : null
+            return (
+              <Card key={session.Id} className="p-4">
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-bold text-accent">
+                    {userName.charAt(0).toUpperCase()}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-muted">
+                      <span className="text-sm font-semibold text-ink">{userName}</span>
+                      <span>{session.Client || '未知客户端'}</span>
+                      {session.DeviceName && <span>· {session.DeviceName}</span>}
+                      {session.ApplicationVersion && <span className="font-mono">v{session.ApplicationVersion}</span>}
+                      {session.RemoteEndPoint && <span className="font-mono text-ink-faint">{session.RemoteEndPoint}</span>}
+                    </div>
+
+                    {item ? (
+                      <div className="mt-2 space-y-1.5">
+                        <div className="flex items-center gap-2 text-[13px]">
+                          <Badge tone={ps?.IsPaused ? 'neutral' : 'success'}>
+                            {ps?.IsPaused ? '已暂停' : '播放中'}
+                          </Badge>
+                          <span className="font-medium text-ink truncate">
+                            {item.SeriesName ? `${item.SeriesName} · ` : ''}
+                            {item.Name}
+                            {item.ProductionYear ? ` (${item.ProductionYear})` : ''}
+                          </span>
+                        </div>
+                        {progress !== null && (
+                          <div className="flex items-center gap-2.5">
+                            <div className="h-1 flex-1 max-w-[260px] overflow-hidden rounded-full bg-subtle">
+                              <div className="h-full rounded-full bg-accent" style={{ width: `${progress}%` }} />
+                            </div>
+                            <span className="text-[11px] text-ink-faint tabular-nums">
+                              {formatDuration(ps?.PositionTicks)} / {formatDuration(item.RunTimeTicks)}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="mt-1 text-xs text-ink-faint">空闲</div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-xs text-ink-faint tabular-nums">
+                      {formatRelativeTime(session.LastActivityDate, { includeTimeOnFallback: true })}
+                    </span>
+                    {session.SupportsRemoteControl !== false && (
+                      <Button variant="secondary" size="sm" onClick={() => setControlledSession(session)}>
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        控制
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </Card>
+            )
+          })}
         </div>
       )}
 
-      {controlledSession && <SessionControlModal session={controlledSession} onClose={() => setControlledSession(null)} onDone={loadSessions} />}
+      {controlledSession && (
+        <SessionControlModal
+          session={controlledSession}
+          onClose={() => setControlledSession(null)}
+          onDone={loadSessions}
+        />
+      )}
     </div>
   )
 }

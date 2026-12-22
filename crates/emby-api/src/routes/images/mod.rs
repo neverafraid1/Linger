@@ -10,6 +10,9 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose};
 use emby_core::error::{AppError, AppResult};
+use emby_metadata::images::{
+    MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES, decode_image_with_limits,
+};
 use futures_util::StreamExt;
 use image::{GenericImageView, imageops::FilterType};
 use serde::{Deserialize, Deserializer, de::Error as _};
@@ -32,19 +35,13 @@ use crate::state::ApiState;
 
 // Match Emby's cache directive.  Artwork URLs include an image tag, and
 // conditional requests use the ETag below when a client revalidates.
-// Every image URL emitted by Linger carries the content tag.  A changed image
+// Every image URL emitted by Linlang carries the content tag.  A changed image
 // gets a new tag, so the old representation is safe to cache without asking
 // the server again while a client scrolls back through a library.
 pub(super) const IMAGE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// A remote metadata image should be far smaller than a video asset. Bound
 /// administrator URL imports so a bad upstream cannot allocate unbounded RAM.
 pub(super) const MAX_REMOTE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-pub(super) const MAX_STORED_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
-pub(super) const MAX_RENDER_DIMENSION: u32 = 8192;
-// Posters are decoded at their source resolution before they can be resized.
-// Keep one deliberately generous lane, but never let a quick media-library
-// scroll retain multiple 256 MiB allocator arenas in the server process.
-pub(super) const MAX_IMAGE_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 pub(super) const MAX_REMOTE_IMAGE_REDIRECTS: usize = 5;
 
 mod person;
@@ -63,7 +60,7 @@ use serve::*;
 use store::*;
 
 pub(crate) use person::serve_person_image;
-pub(crate) use remote::{read_remote_image_bytes, send_remote_image_request};
+pub(crate) use remote::{read_remote_image_bytes, save_remote_image, send_remote_image_request};
 pub use render::{LibraryImageInfo, library_image_metadata, library_primary_image_tags};
 pub(crate) use render::{
     format_to_mime, not_modified_image_response, quoted_etag, read_image_source_for_render,
@@ -71,14 +68,28 @@ pub(crate) use render::{
 };
 pub(crate) use store::{image_http_client, remove_unreferenced_image_paths, save_image_bytes};
 
+/// Base64-encoded 64 MiB uploads expand by ~33% over the wire, so allow up to
+/// 90 MiB on the image upload routes while `save_image_bytes` enforces the
+/// 64 MiB decoded storage limit.
+pub(super) const MAX_UPLOAD_IMAGE_BODY_BYTES: usize = 90 * 1024 * 1024;
+
 pub fn router() -> Router<ApiState> {
+    let upload_routes = Router::new()
+        .route("/Items/{id}/Images/{image_type}", post(upload_image))
+        .route(
+            "/Items/{id}/Images/{image_type}/{index}",
+            post(upload_image_by_index),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            MAX_UPLOAD_IMAGE_BODY_BYTES,
+        ));
+
     Router::new()
         .route("/Items/{id}/Images", get(list_item_images))
         .route(
             "/Items/{id}/Images/{image_type}",
             get(get_item_image)
                 .head(head_item_image)
-                .post(upload_image)
                 .delete(delete_image),
         )
         .route(
@@ -89,7 +100,6 @@ pub fn router() -> Router<ApiState> {
             "/Items/{id}/Images/{image_type}/{index}",
             get(get_item_image_by_index)
                 .head(head_item_image_by_index)
-                .post(upload_image_by_index)
                 .delete(delete_image_by_index),
         )
         .route(
@@ -114,6 +124,7 @@ pub fn router() -> Router<ApiState> {
         )
         // 用户图片由 users.rs 处理，这里不重复注册
         .route("/Images/Remote", get(get_remote_image))
+        .merge(upload_routes)
 }
 
 #[derive(Clone, Default)]

@@ -4,28 +4,16 @@ use emby_core::error::AppResult;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-pub async fn count_by_type(
-    pool: &PgPool,
-    library_id: Option<Uuid>,
-) -> AppResult<Vec<(String, i64)>> {
-    count_by_type_for_user(pool, library_id, None, None).await
-}
-
-pub async fn count_by_type_for_user(
-    pool: &PgPool,
-    library_id: Option<Uuid>,
-    user_id: Option<Uuid>,
-    is_favorite: Option<bool>,
-) -> AppResult<Vec<(String, i64)>> {
-    count_by_type_for_user_in_libraries(pool, library_id, None, user_id, is_favorite).await
-}
-
+#[allow(clippy::too_many_arguments)]
 pub async fn count_by_type_for_user_in_libraries(
     pool: &PgPool,
     library_id: Option<Uuid>,
     library_ids: Option<&[Uuid]>,
     user_id: Option<Uuid>,
     is_favorite: Option<bool>,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
 ) -> AppResult<Vec<(String, i64)>> {
     #[derive(sqlx::FromRow)]
     struct TypeCount {
@@ -33,7 +21,12 @@ pub async fn count_by_type_for_user_in_libraries(
         count: i64,
     }
 
-    if is_favorite.is_none() {
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let has_policy_filters = parental_rating_limit.is_some() || normalized_tags.is_some();
+
+    if !has_policy_filters
+        && (is_favorite.is_none() || (user_id.is_none() && is_favorite == Some(false)))
+    {
         let rows: Vec<(String, i64)> = sqlx::query_as(
             r#"SELECT item_type, SUM(item_count)::BIGINT
                FROM library_item_counts
@@ -48,34 +41,73 @@ pub async fn count_by_type_for_user_in_libraries(
         return Ok(rows);
     }
 
+    if is_favorite == Some(true) && user_id.is_none() {
+        // Without a user context, no item can be marked favorite.
+        return Ok(Vec::new());
+    }
+    if parental_rating_limit.is_some_and(|limit| limit < 0) {
+        return Ok(Vec::new());
+    }
+    if library_ids.is_some_and(|ids| ids.is_empty()) {
+        return Ok(Vec::new());
+    }
+
     use sqlx::QueryBuilder;
 
     let mut query = QueryBuilder::new(
         "SELECT mi.type, COUNT(DISTINCT CASE WHEN mi.type IN ('Movie', 'Episode') THEN mi.id ELSE version.id END) as count FROM media_entities mi JOIN media_versions version ON version.entity_id = mi.id",
     );
-    if let (Some(user_id), Some(_)) = (user_id, is_favorite) {
-        query
-            .push(" LEFT JOIN user_item_data uid ON uid.item_id = version.id AND uid.user_id = ")
-            .push_bind(user_id);
-    }
-    query.push(" WHERE (mi.is_folder = FALSE OR mi.type IN ('Series', 'BoxSet', 'MusicAlbum', 'MusicArtist'))");
+    query.push(
+        " WHERE (mi.is_folder = FALSE OR mi.type IN ('Series', 'BoxSet', 'MusicAlbum', 'MusicArtist'))",
+    );
     if let Some(library_id) = library_id {
         query.push(" AND mi.library_id = ").push_bind(library_id);
     }
     if let Some(library_ids) = library_ids {
-        if library_ids.is_empty() {
-            query.push(" AND FALSE");
+        query
+            .push(" AND mi.library_id = ANY(")
+            .push_bind(library_ids.to_vec())
+            .push(")");
+    }
+    if let Some(limit) = parental_rating_limit {
+        query
+            .push(" AND (")
+            .push(super::inherited_parental_rating_value_sql("mi"))
+            .push(") <= ")
+            .push_bind(limit);
+    }
+    if let Some(tags) = normalized_tags {
+        if policy_inclusive {
+            query
+                .push(" AND linlang_normalized_text_array(mi.tags) ?| ")
+                .push_bind(tags);
         } else {
             query
-                .push(" AND mi.library_id = ANY(")
-                .push_bind(library_ids.to_vec())
+                .push(" AND NOT (linlang_normalized_text_array(mi.tags) ?| ")
+                .push_bind(tags)
                 .push(")");
         }
     }
-    if let Some(is_favorite) = is_favorite {
+    if let (Some(expected_favorite), Some(user_id)) = (is_favorite, user_id) {
+        query.push(" AND ");
+        if !expected_favorite {
+            query.push("NOT ");
+        }
         query
-            .push(" AND COALESCE(uid.is_favorite, FALSE) = ")
-            .push_bind(is_favorite);
+            .push(
+                "(CASE WHEN mi.type IN ('Movie', 'Episode') THEN \
+                     EXISTS (SELECT 1 FROM media_versions mv \
+                             JOIN user_item_data uid ON uid.item_id = mv.id \
+                             WHERE mv.entity_id = mi.id AND uid.user_id = ",
+            )
+            .push_bind(user_id)
+            .push(
+                " AND uid.is_favorite = TRUE) \
+                 ELSE EXISTS (SELECT 1 FROM user_item_data uid \
+                              WHERE uid.user_id = ",
+            )
+            .push_bind(user_id)
+            .push(" AND uid.item_id = version.id AND uid.is_favorite = TRUE) END)");
     }
     query.push(" GROUP BY mi.type");
 

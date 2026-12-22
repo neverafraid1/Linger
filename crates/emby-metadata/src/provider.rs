@@ -74,6 +74,8 @@ pub struct MetadataSearchQuery {
     pub provider_ids: HashMap<String, String>,
 
     pub language: Option<String>,
+    /// Whether to include adult content when searching (EnableAdultMetadata).
+    pub include_adult: bool,
 }
 
 /// A search result from a metadata provider.
@@ -128,6 +130,10 @@ pub struct MetadataResult {
 
     // External IDs
     pub provider_ids: HashMap<String, String>,
+
+    // Collection membership (TMDB belongs_to_collection for movies)
+    pub collection_id: Option<String>,
+    pub collection_name: Option<String>,
 
     /// A provider-specific primary image URL. Used by canonical person
     /// materialization; title artwork continues to use `get_images`.

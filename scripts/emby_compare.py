@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare a local Linger instance against a reference Emby server.
+"""Compare a local Linlang instance against a reference Emby server.
 
 Secrets are read from environment variables or .emby-compare.env.local.
 The generated report redacts tokens and API keys.
@@ -45,7 +45,7 @@ REFERENCE_URL = os.environ.get("REFERENCE_EMBY_URL", "http://127.0.0.1:8096").rs
 REFERENCE_API_KEY = os.environ.get("REFERENCE_EMBY_API_KEY", "")
 LOCAL_URL = os.environ.get("LOCAL_EMBY_URL", "http://127.0.0.1:8096").rstrip("/")
 DATABASE_URL = os.environ.get(
-    "COMPARE_DATABASE_URL", "postgres://linger:password@127.0.0.1:55432/linger"
+    "COMPARE_DATABASE_URL", "postgres://linlang:password@127.0.0.1:55432/linlang"
 )
 LOCAL_ADMIN_USER = os.environ.get("LOCAL_ADMIN_USER", "compare-admin")
 LOCAL_ADMIN_PASSWORD = os.environ.get("LOCAL_ADMIN_PASSWORD", "admin123")
@@ -238,7 +238,7 @@ def prepare_media_dir() -> pathlib.Path:
 
 
 def seed_admin() -> None:
-    # Most contract audits run against an already-started local Linger server.
+    # Most contract audits run against an already-started local Linlang server.
     # Avoid rebuilding the password-hash helper for every script invocation:
     # it is both needless and can contend with the server's development build.
     try:
@@ -249,7 +249,7 @@ def seed_admin() -> None:
 
     if LOCAL_ADMIN_PASSWORD != "admin123":
         raise RuntimeError("gen_hash example currently seeds password admin123")
-    password_hash = run(["cargo", "run", "--quiet", "--package", "linger-server", "--example", "gen_hash"])
+    password_hash = run(["cargo", "run", "--quiet", "--package", "linlang-server", "--example", "gen_hash"])
     policy = {
         "IsAdministrator": True,
         "IsHidden": False,

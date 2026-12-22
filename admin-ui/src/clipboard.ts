@@ -3,7 +3,7 @@
  *
  * The asynchronous Clipboard API is normally restricted to HTTPS/localhost.
  * The temporary textarea fallback keeps copy buttons usable when an
- * administrator opens Linger through a LAN IP over plain HTTP.
+ * administrator opens Linlang through a LAN IP over plain HTTP.
  */
 export async function copyText(text: string): Promise<void> {
   // Do not await an API that is known to be unavailable on an HTTP LAN

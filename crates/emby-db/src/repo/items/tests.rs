@@ -49,6 +49,13 @@ fn compact_library_total_is_only_used_for_unfiltered_grouped_browses() {
     query.user_id = Some(Uuid::new_v4());
     assert_eq!(compact_library_total_type(&query), Some("Movie"));
 
+    query.collection_id = Some(Uuid::new_v4());
+    assert_eq!(compact_library_total_type(&query), None);
+    assert!(!super::query::can_use_entity_primary_version_fast_path(
+        &query, true
+    ));
+    query.collection_id = None;
+
     query.name_contains = Some("iron man".into());
     assert_eq!(compact_library_total_type(&query), None);
 
@@ -74,7 +81,7 @@ fn compact_library_total_is_only_used_for_unfiltered_grouped_browses() {
 }
 
 #[test]
-fn pages_before_full_projection_only_for_deterministic_video_browses() {
+fn pages_before_full_projection_for_collapsed_video_browses_including_random() {
     let mut query = ItemQuery {
         item_type: Some("Episode".into()),
         collapse_media_versions: true,
@@ -86,10 +93,10 @@ fn pages_before_full_projection_only_for_deterministic_video_browses() {
     assert!(should_page_before_projection(&query, true));
 
     query.sort_by = Some("Random".into());
-    assert!(!should_page_before_projection(&query, true));
+    assert!(should_page_before_projection(&query, true));
 
     query.sort_by = Some("Random,SortName".into());
-    assert!(!should_page_before_projection(&query, true));
+    assert!(should_page_before_projection(&query, true));
 
     query.sort_by = None;
     query.item_type = Some("Series".into());
@@ -156,6 +163,20 @@ fn entity_primary_version_fast_path_guards_version_filters_and_sorts() {
     assert!(!can_use_entity_primary_version_fast_path(&query, true));
 
     query.is_hd = None;
+    query.user_id = Some(uuid::Uuid::new_v4());
+    query.is_played = Some(false);
+    assert!(can_use_entity_primary_version_fast_path(&query, true));
+
+    query.is_played = None;
+    query.is_favorite = Some(true);
+    assert!(can_use_entity_primary_version_fast_path(&query, true));
+
+    query.is_favorite = None;
+    query.is_resumable = Some(false);
+    assert!(can_use_entity_primary_version_fast_path(&query, true));
+
+    query.is_resumable = None;
+    query.user_id = None;
     query.item_types = Some(vec!["Series".into()]);
     assert!(item_query_has_no_file_paths(&query));
     assert!(item_query_is_catalog_only(&query));
@@ -250,4 +271,26 @@ fn derived_total_from_page_skips_count_only_when_exact() {
     assert_eq!(derived_total_from_page(50, Some(50), 12), Some(62));
     assert_eq!(derived_total_from_page(50, Some(50), 0), None);
     assert_eq!(derived_total_from_page(50, None, 12), None);
+}
+
+#[test]
+fn probe_preserves_external_subtitles_and_syncs_source_streams() {
+    use serde_json::json;
+    let mut sources = json!([{"Id": "first"}, {"Id": "second"}]);
+    let probed = json!([{"Index": 0, "Type": "Video"}, {"Index": 1, "Type": "Audio"}]);
+    let merged = super::write::merge_external_subtitles(
+        &probed,
+        vec![
+            json!({"Index": 0, "Type": "Subtitle", "IsExternal": true, "Path": "sidecar.srt"}),
+            json!({"Index": 9, "Type": "Subtitle", "Path": "upload.srt"}),
+            json!({"Index": 3, "Type": "Subtitle", "Path": "sidecar.srt"}),
+            json!({"Index": 4, "Type": "Subtitle"}),
+        ],
+    );
+    assert_eq!(merged.as_array().unwrap().len(), 4);
+    assert_eq!(merged[2]["Index"], 2);
+    assert_eq!(merged[3]["Index"], 9);
+    super::write::sync_source_streams(&mut sources, &merged);
+    assert_eq!(sources[0]["MediaStreams"], merged);
+    assert_eq!(sources[1]["MediaStreams"], merged);
 }

@@ -1,32 +1,45 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronDown, ChevronUp } from 'lucide-react'
-import { api, Library } from '../api'
+import { api, type Library } from '../api'
+import { invalidateViewCache } from '../lib/viewCache'
+import { useFeedback } from './Feedback'
+import { Button } from './ui/button'
+import { AlertBanner, Badge, LoadingState } from './ui/primitives'
 
 function libraryKey(library: Library): string {
   return library.Guid || library.Id
 }
 
-export default function LibraryDisplayPreferencesEditor({ userId, onSaved }: {
+export default function LibraryDisplayPreferencesEditor({
+  userId,
+  onSaved,
+}: {
   userId: string
   onSaved?: () => void
 }) {
+  const { toast } = useFeedback()
   const [libraries, setLibraries] = useState<Library[]>([])
   const [orderedViews, setOrderedViews] = useState<string[]>([])
   const [displayOrder, setDisplayOrder] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const [message, setMessage] = useState('')
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true); setError(''); setMessage('')
+    setLoading(true)
+    setError('')
     api.getUserLibraryDisplayPreferences(userId)
       .then(result => {
         if (cancelled) return
-        setLibraries(result.Items || [])
-        setOrderedViews(result.OrderedViews || [])
-        setDisplayOrder(result.DisplayOrder?.length ? result.DisplayOrder : (result.Items || []).map(libraryKey))
+        const items = result.Items || []
+        const allIds = items.map(libraryKey)
+        const allIdSet = new Set(allIds)
+        const configuredOrder = (result.DisplayOrder || []).filter(id => allIdSet.has(id))
+        const mergedOrder = [...configuredOrder, ...allIds.filter(id => !configuredOrder.includes(id))]
+        setLibraries(items)
+        setOrderedViews((result.OrderedViews || []).filter(id => allIdSet.has(id)))
+        setDisplayOrder(mergedOrder)
       })
       .catch(reason => {
         if (!cancelled) setError(reason instanceof Error ? reason.message : '无法读取媒体库显示偏好')
@@ -43,21 +56,21 @@ export default function LibraryDisplayPreferencesEditor({ userId, onSaved }: {
   }, [libraries, displayOrder])
 
   function toggleLibrary(id: string, enabled: boolean) {
-    setMessage('')
     if (enabled) {
-      setDisplayOrder(current => current.includes(id) ? current : [...current, id])
+      setDisplayOrder(current => (current.includes(id) ? current : [...current, id]))
     }
     setOrderedViews(current => {
       const next = enabled
         ? current.includes(id) ? current : [...current, id]
         : current.filter(value => value !== id)
       const positions = new Map(displayOrder.map((libraryId, index) => [libraryId, index]))
-      return next.sort((left, right) => (positions.get(left) ?? Number.MAX_SAFE_INTEGER) - (positions.get(right) ?? Number.MAX_SAFE_INTEGER))
+      return next.sort(
+        (left, right) => (positions.get(left) ?? Number.MAX_SAFE_INTEGER) - (positions.get(right) ?? Number.MAX_SAFE_INTEGER),
+      )
     })
   }
 
   function move(id: string, direction: -1 | 1) {
-    setMessage('')
     const index = orderedViews.indexOf(id)
     const nextIndex = index + direction
     if (index < 0 || nextIndex < 0 || nextIndex >= orderedViews.length) return
@@ -78,10 +91,12 @@ export default function LibraryDisplayPreferencesEditor({ userId, onSaved }: {
   }
 
   async function save() {
-    setSaving(true); setError(''); setMessage('')
+    setSaving(true)
+    setError('')
     try {
       await api.updateUserLibraryDisplayPreferences(userId, orderedViews, displayOrder)
-      setMessage('媒体库显示设置已保存')
+      invalidateViewCache(['page:home', 'page:media:'])
+      toast.success('媒体库显示顺序已保存')
       onSaved?.()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '保存失败')
@@ -90,35 +105,46 @@ export default function LibraryDisplayPreferencesEditor({ userId, onSaved }: {
     }
   }
 
-  if (loading) return <div className="text-muted">加载媒体库...</div>
+  if (loading) return <LoadingState />
 
   return (
-    <div>
-      <p className="text-muted text-sm" style={{ marginTop: 0, lineHeight: 1.6 }}>
-        勾选决定哪些已授权媒体库显示；已勾选条目的相对顺序即客户端和首页的显示顺序。取消勾选不会丢失原有位置。此设置不会授予额外访问权限。
-      </p>
-      {error && <div className="alert alert-error mb-3">{error}</div>}
-      {message && <div className="alert alert-success mb-3">{message}</div>}
-      {libraries.length === 0 ? <div className="text-muted text-sm">没有可配置的媒体库</div> : (
-        <div style={{ display: 'grid', gap: 7 }}>
+    <div className="space-y-4">
+      {error && <AlertBanner tone="error">{error}</AlertBanner>}
+      {libraries.length === 0 ? (
+        <div className="py-6 text-center text-sm text-ink-muted">暂无可配置的媒体库</div>
+      ) : (
+        <div className="rounded-xl border border-line bg-canvas/40 divide-y divide-line">
           {displayLibraries.map(library => {
             const id = libraryKey(library)
             const index = orderedViews.indexOf(id)
             const enabled = index >= 0
             return (
-              <div key={id} className="list-item" style={{ padding: '8px 10px', gap: 10 }}>
-                <input type="checkbox" checked={enabled} onChange={event => toggleLibrary(id, event.target.checked)} />
-                <span style={{ flex: 1, minWidth: 0 }}>{library.Name}</span>
-                <span className="text-muted text-sm">{library.CollectionType || 'mixed'}</span>
-                <button type="button" className="icon-btn" title="上移" disabled={!enabled || index === 0} onClick={() => move(id, -1)}><ChevronUp size={16} /></button>
-                <button type="button" className="icon-btn" title="下移" disabled={!enabled || index === orderedViews.length - 1} onClick={() => move(id, 1)}><ChevronDown size={16} /></button>
+              <div key={id} className="flex items-center gap-3 px-3.5 py-2.5">
+                <input
+                  type="checkbox"
+                  checked={enabled}
+                  onChange={event => toggleLibrary(id, event.target.checked)}
+                  className="h-4 w-4 accent-sky-500 cursor-pointer"
+                />
+                <span className="flex-1 text-sm font-medium text-ink truncate">{library.Name}</span>
+                <Badge>{library.CollectionType || 'mixed'}</Badge>
+                <div className="flex items-center gap-0.5">
+                  <Button variant="ghost" size="icon-sm" title="上移" disabled={!enabled || index === 0} onClick={() => move(id, -1)}>
+                    <ChevronUp className="h-4 w-4" />
+                  </Button>
+                  <Button variant="ghost" size="icon-sm" title="下移" disabled={!enabled || index === orderedViews.length - 1} onClick={() => move(id, 1)}>
+                    <ChevronDown className="h-4 w-4" />
+                  </Button>
+                </div>
               </div>
             )
           })}
         </div>
       )}
-      <div className="flex justify-end mt-4">
-        <button type="button" className="btn-primary" disabled={saving} onClick={() => void save()}>{saving ? '保存中...' : '保存媒体库显示设置'}</button>
+      <div className="flex justify-end">
+        <Button variant="primary" disabled={saving} onClick={() => void save()}>
+          {saving ? '保存中...' : '保存'}
+        </Button>
       </div>
     </div>
   )

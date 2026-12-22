@@ -1,15 +1,15 @@
 import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import {
   Activity,
-  ChevronDown,
   Clock3,
   Film,
-  Folder,
+  FolderKanban,
   Home,
   KeyRound,
   LayoutDashboard,
+  ListOrdered,
   ListVideo,
   LogOut,
   Menu,
@@ -24,132 +24,183 @@ import {
   Sun,
   Users,
   X,
+  Zap,
 } from 'lucide-react'
-import { api } from '../api'
-import lingerMark from '../assets/linger-mark.svg'
+import { api, type User } from '../api'
+import linlangMark from '../assets/linlang-mark.svg'
+import { getCachedView, setCachedView } from '../lib/viewCache'
+import { cn } from '../lib/utils'
+import { AlertBanner } from './ui/primitives'
+import { Button } from './ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from './ui/dropdown-menu'
 
-type NavItem = { to: string; label: string; icon: LucideIcon }
+type NavItem = { to: string; label: string; icon: LucideIcon; adminOnly?: boolean }
 type NavGroup = { label: string; items: NavItem[] }
 
 const navGroups: NavGroup[] = [
   {
-    label: '媒体',
+    label: '概览',
     items: [
+      { to: '/dashboard', label: '控制台', icon: LayoutDashboard, adminOnly: true },
       { to: '/home', label: '首页', icon: Home },
-      { to: '/library-display', label: '媒体库显示', icon: Folder },
-      { to: '/media', label: '媒体内容', icon: Film },
+      { to: '/media', label: '媒体浏览', icon: Film },
       { to: '/collections', label: '合集', icon: PlaySquare },
       { to: '/playlists', label: '播放列表', icon: ListVideo },
-      { to: '/search', label: '搜索', icon: Search },
     ],
   },
   {
-    label: 'Linger Server',
+    label: '管理',
     items: [
-      { to: '/dashboard', label: '控制台', icon: LayoutDashboard },
-      { to: '/settings', label: '通用', icon: Settings },
-      { to: '/users', label: '用户', icon: Users },
-      { to: '/libraries', label: '媒体库', icon: Folder },
-      { to: '/metadata', label: '元数据管理器', icon: PenLine },
-      { to: '/sessions', label: '活跃会话', icon: MonitorSmartphone },
-      { to: '/tasks', label: '计划任务', icon: Clock3 },
+      { to: '/libraries', label: '媒体库', icon: FolderKanban, adminOnly: true },
+      { to: '/enhancements', label: '媒体增强', icon: Zap, adminOnly: true },
+      { to: '/metadata', label: '元数据', icon: PenLine, adminOnly: true },
+      { to: '/users', label: '用户', icon: Users, adminOnly: true },
+      { to: '/sessions', label: '活跃会话', icon: MonitorSmartphone, adminOnly: true },
+      { to: '/devices', label: '设备', icon: Smartphone, adminOnly: true },
     ],
   },
   {
-    label: '设备',
+    label: '系统',
     items: [
-      { to: '/devices', label: '设备', icon: Smartphone },
-    ],
-  },
-  {
-    label: '高级',
-    items: [
-      { to: '/apikeys', label: 'API 密钥', icon: KeyRound },
-      { to: '/activity', label: '活动', icon: Activity },
-      { to: '/logs', label: '日志', icon: ScrollText },
+      { to: '/tasks', label: '计划任务', icon: Clock3, adminOnly: true },
+      { to: '/logs', label: '日志', icon: ScrollText, adminOnly: true },
+      { to: '/activity', label: '活动', icon: Activity, adminOnly: true },
+      { to: '/apikeys', label: 'API 密钥', icon: KeyRound, adminOnly: true },
+      { to: '/settings', label: '系统设置', icon: Settings, adminOnly: true },
     ],
   },
 ]
 
-const adminOnlyPaths = new Set([
-  '/dashboard', '/settings', '/users', '/libraries', '/metadata',
-  '/sessions', '/tasks', '/apikeys', '/activity', '/logs',
-])
-
-function initialCollapsedGroups(): Set<string> {
-  try {
-    const value = JSON.parse(localStorage.getItem('admin-nav-collapsed') || '[]')
-    return new Set(Array.isArray(value) ? value.filter(item => typeof item === 'string') : [])
-  } catch {
-    return new Set()
-  }
+const ROUTE_TITLES: Record<string, string> = {
+  '/dashboard': '控制台',
+  '/home': '首页',
+  '/media': '媒体浏览',
+  '/collections': '合集',
+  '/playlists': '播放列表',
+  '/search': '搜索',
+  '/library-display': '媒体库显示',
+  '/libraries': '媒体库',
+  '/enhancements': '媒体增强',
+  '/metadata': '元数据',
+  '/users': '用户',
+  '/sessions': '活跃会话',
+  '/devices': '设备',
+  '/tasks': '计划任务',
+  '/logs': '日志',
+  '/activity': '活动',
+  '/apikeys': 'API 密钥',
+  '/settings': '系统设置',
 }
 
 export default function Layout() {
   const navigate = useNavigate()
   const location = useLocation()
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const mainRef = useRef<HTMLElement>(null)
   const [theme, setTheme] = useState<'dark' | 'light'>(
-    () => (localStorage.getItem('theme') as 'dark' | 'light') || 'dark'
+    () => (localStorage.getItem('theme') as 'dark' | 'light') || 'dark',
   )
-  const [collapsedGroups, setCollapsedGroups] = useState(initialCollapsedGroups)
   const [mobileOpen, setMobileOpen] = useState(false)
-  const [serverVersion, setServerVersion] = useState('')
-  const [isAdmin, setIsAdmin] = useState(false)
+  const [serverVersion, setServerVersion] = useState(() => getCachedView<string>('layout:version') || '')
+  const [currentUser, setCurrentUser] = useState<User | null>(() => {
+    const cached = api.getCachedUserSummary()
+    if (!cached) return null
+    return {
+      Id: cached.id,
+      Name: cached.name,
+      HasPassword: true,
+      HasConfiguredPassword: true,
+      Policy: { IsAdministrator: cached.isAdmin } as User['Policy'],
+    }
+  })
+  const [userError, setUserError] = useState('')
+  const [quickSearch, setQuickSearch] = useState('')
+
+  const isAdmin = currentUser?.Policy?.IsAdministrator === true
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
+    document.documentElement.style.backgroundColor = theme === 'light' ? '#f6f7f9' : '#0b0e14'
     localStorage.setItem('theme', theme)
   }, [theme])
 
   useEffect(() => {
-    void api.getSystemInfo().then(info => setServerVersion(info.Version || '')).catch(() => {})
+    void api.getSystemInfo()
+      .then(info => {
+        const version = info.Version || ''
+        setServerVersion(version)
+        setCachedView('layout:version', version)
+      })
+      .catch(error => console.warn('Failed to load system info:', error))
+  }, [])
+
+  const loadCurrentUser = useCallback(() => {
+    const userId = api.getCurrentUserId()
+    if (!userId) return
+    setUserError('')
+    void api.getUser(userId)
+      .then(user => {
+        setCurrentUser(user)
+        setUserError('')
+      })
+      .catch(error => {
+        setUserError(error instanceof Error ? error.message : '无法加载当前用户')
+      })
   }, [])
 
   useEffect(() => {
-    const userId = api.getCurrentUserId()
-    if (!userId) return
-    void api.getUser(userId)
-      .then(user => setIsAdmin(user.Policy?.IsAdministrator === true))
-      .catch(() => setIsAdmin(false))
+    loadCurrentUser()
+    window.addEventListener('linlang:user-updated', loadCurrentUser)
+    return () => window.removeEventListener('linlang:user-updated', loadCurrentUser)
+  }, [loadCurrentUser])
+
+  useEffect(() => {
+    setMobileOpen(false)
+    mainRef.current?.scrollTo({ top: 0 })
+  }, [location.pathname])
+
+  useEffect(() => {
+    if (location.pathname === '/search') {
+      const q = new URLSearchParams(location.search).get('q') || ''
+      setQuickSearch(q)
+    }
+  }, [location.pathname, location.search])
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        searchInputRef.current?.focus()
+        searchInputRef.current?.select()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const visibleNavGroups = useMemo(
+  const visibleGroups = useMemo(
     () => navGroups
       .map(group => ({
         ...group,
-        items: group.items.filter(item => isAdmin || !adminOnlyPaths.has(item.to)),
+        items: group.items.filter(item => isAdmin || !item.adminOnly),
       }))
       .filter(group => group.items.length > 0),
     [isAdmin],
   )
 
-  useEffect(() => {
-    setMobileOpen(false)
-  }, [location.pathname])
+  const pageTitle = ROUTE_TITLES[location.pathname] || 'Linlang'
 
-  const activeGroup = useMemo(
-    () => visibleNavGroups.find(group => group.items.some(item => item.to === location.pathname))?.label,
-    [location.pathname, visibleNavGroups]
-  )
-
-  useEffect(() => {
-    if (!activeGroup || !collapsedGroups.has(activeGroup)) return
-    setCollapsedGroups(current => {
-      const next = new Set(current)
-      next.delete(activeGroup)
-      localStorage.setItem('admin-nav-collapsed', JSON.stringify(Array.from(next)))
-      return next
-    })
-  }, [activeGroup, collapsedGroups])
-
-  function toggleGroup(label: string) {
-    setCollapsedGroups(current => {
-      const next = new Set(current)
-      if (next.has(label)) next.delete(label)
-      else next.add(label)
-      localStorage.setItem('admin-nav-collapsed', JSON.stringify(Array.from(next)))
-      return next
-    })
+  function handleQuickSearch(event: FormEvent) {
+    event.preventDefault()
+    const term = quickSearch.trim()
+    navigate(term ? `/search?q=${encodeURIComponent(term)}` : '/search')
   }
 
   async function handleLogout() {
@@ -157,66 +208,184 @@ export default function Layout() {
     navigate('/login')
   }
 
+  const userName = currentUser?.Name || '用户'
+
   return (
-    <div className="admin-shell">
-      {mobileOpen && <button className="admin-sidebar-scrim" aria-label="关闭导航" onClick={() => setMobileOpen(false)} />}
-      <aside className={`admin-sidebar ${mobileOpen ? 'open' : ''}`}>
-        <div className="admin-brand">
-          <img className="admin-brand-mark" src={lingerMark} alt="Linger" />
-          <div className="admin-brand-copy">
-            <div>Linger{serverVersion && <span className="admin-brand-version"> {serverVersion}</span>}</div>
-            <small>管理控制台</small>
-          </div>
-          <button className="admin-mobile-close" title="关闭导航" onClick={() => setMobileOpen(false)}><X size={19} /></button>
+    <div className="flex h-screen overflow-hidden bg-canvas text-ink">
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-950/60 backdrop-blur-[2px] lg:hidden"
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
+
+      <aside
+        className={cn(
+          'fixed inset-y-0 left-0 z-50 flex w-[232px] shrink-0 flex-col border-r border-line bg-sidebar transition-transform duration-200 lg:static lg:translate-x-0',
+          mobileOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full',
+        )}
+      >
+        <div className="flex h-14 items-center justify-between border-b border-line px-4">
+          <button
+            type="button"
+            onClick={() => navigate(isAdmin ? '/dashboard' : '/home')}
+            className="flex items-center gap-2.5 min-w-0 text-left focus:outline-none"
+          >
+            <img src={linlangMark} alt="Linlang" className="h-7 w-7 shrink-0 rounded-lg" />
+            <div className="flex items-baseline gap-1.5 min-w-0">
+              <span className="text-[15px] font-bold tracking-tight text-ink">Linlang</span>
+              {serverVersion && (
+                <span className="font-mono text-[11px] text-ink-faint truncate">v{serverVersion}</span>
+              )}
+            </div>
+          </button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="lg:hidden"
+            aria-label="关闭导航"
+            onClick={() => setMobileOpen(false)}
+          >
+            <X className="h-4 w-4" />
+          </Button>
         </div>
 
-        <nav className="admin-nav" aria-label="管理导航">
-          {visibleNavGroups.map(group => {
-            const collapsed = collapsedGroups.has(group.label)
-            return (
-              <section key={group.label} className="admin-nav-group">
-                <button
-                  className="admin-nav-group-toggle"
-                  type="button"
-                  aria-expanded={!collapsed}
-                  onClick={() => toggleGroup(group.label)}
-                >
-                  <span>{group.label}</span>
-                  <ChevronDown size={16} className={collapsed ? 'collapsed' : ''} />
-                </button>
-                {!collapsed && group.items.map(item => {
+        <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-5" aria-label="主导航">
+          {visibleGroups.map(group => (
+            <div key={group.label}>
+              <div className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-ink-faint">
+                {group.label}
+              </div>
+              <div className="space-y-0.5">
+                {group.items.map(item => {
                   const Icon = item.icon
                   return (
-                    <NavLink key={item.to} to={item.to} className={({ isActive }) => `admin-nav-item${isActive ? ' active' : ''}`}>
-                      <Icon size={19} strokeWidth={2} />
-                      <span>{item.label}</span>
+                    <NavLink
+                      key={item.to}
+                      to={item.to}
+                      className={({ isActive }) =>
+                        cn(
+                          'relative flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors',
+                          isActive
+                            ? 'bg-accent-soft text-accent font-semibold before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-r-full before:bg-accent'
+                            : 'text-ink-muted hover:bg-subtle hover:text-ink',
+                        )
+                      }
+                    >
+                      <Icon className="h-[17px] w-[17px] shrink-0" strokeWidth={1.85} />
+                      <span className="truncate">{item.label}</span>
                     </NavLink>
                   )
                 })}
-              </section>
-            )
-          })}
+              </div>
+            </div>
+          ))}
         </nav>
-
-        <div className="admin-sidebar-footer">
-          <button onClick={() => setTheme(current => current === 'dark' ? 'light' : 'dark')} title={theme === 'dark' ? '切换到亮色模式' : '切换到暗色模式'}>
-            {theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}
-            <span>{theme === 'dark' ? '亮色模式' : '暗色模式'}</span>
-          </button>
-          <button onClick={handleLogout}>
-            <LogOut size={19} />
-            <span>退出登录</span>
-          </button>
-        </div>
       </aside>
 
-      <div className="admin-main-column">
-        <header className="admin-mobile-header">
-          <button className="icon-btn" title="打开导航" onClick={() => setMobileOpen(true)}><Menu size={20} /></button>
-          <img className="admin-mobile-mark" src={lingerMark} alt="" />
-          <strong>Linger{serverVersion && ` ${serverVersion}`}</strong>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-canvas/85 px-4 backdrop-blur-md lg:px-7">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="lg:hidden"
+              aria-label="打开导航"
+              onClick={() => setMobileOpen(true)}
+            >
+              <Menu className="h-5 w-5" />
+            </Button>
+            <span className="text-sm font-semibold text-ink truncate">{pageTitle}</span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <form onSubmit={handleQuickSearch} className="relative hidden sm:block w-56 md:w-64">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint" />
+              <input
+                ref={searchInputRef}
+                value={quickSearch}
+                onChange={event => setQuickSearch(event.target.value)}
+                placeholder="搜索媒体..."
+                aria-label="搜索媒体"
+                className="h-8 w-full rounded-lg border border-line bg-surface pl-8 pr-11 text-xs text-ink placeholder:text-ink-faint transition-colors hover:border-line-strong focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+              />
+              <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded border border-line bg-subtle px-1 py-0.5 font-mono text-[10px] text-ink-faint">
+                ⌘K
+              </kbd>
+            </form>
+
+            <Button
+              variant="ghost"
+              size="icon"
+              className="sm:hidden"
+              aria-label="搜索"
+              onClick={() => navigate('/search')}
+            >
+              <Search className="h-4 w-4" />
+            </Button>
+
+            <Button
+              variant="ghost"
+              size="icon"
+              title={theme === 'dark' ? '浅色模式' : '深色模式'}
+              aria-label={theme === 'dark' ? '浅色模式' : '深色模式'}
+              onClick={() => setTheme(current => (current === 'dark' ? 'light' : 'dark'))}
+            >
+              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </Button>
+
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label="账户菜单"
+                  className="flex h-8 items-center gap-2 rounded-lg border border-line bg-surface pl-1.5 pr-2.5 text-xs font-medium text-ink transition-colors hover:bg-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/30"
+                >
+                  <span className="flex h-5 w-5 items-center justify-center rounded-full bg-accent-soft text-[11px] font-bold text-accent">
+                    {userName.charAt(0).toUpperCase()}
+                  </span>
+                  <span className="hidden sm:inline max-w-[96px] truncate">{userName}</span>
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuLabel>
+                  <div className="font-semibold text-ink truncate">{userName}</div>
+                  <div className="text-[11px] text-ink-faint">{isAdmin ? '管理员' : '普通用户'}</div>
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={() => navigate('/library-display')}>
+                  <ListOrdered className="h-4 w-4 text-ink-muted" />
+                  媒体库显示顺序
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem danger onSelect={() => void handleLogout()}>
+                  <LogOut className="h-4 w-4" />
+                  退出登录
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
         </header>
-        <main className="admin-main"><Outlet /></main>
+
+        <main ref={mainRef} className="admin-main flex-1 overflow-y-auto [scrollbar-gutter:stable] px-4 py-5 lg:px-7 lg:py-6">
+          <div className="mx-auto w-full max-w-[1380px]">
+            {userError && (
+              <AlertBanner
+                tone="error"
+                action={
+                  <Button variant="secondary" size="sm" onClick={loadCurrentUser}>
+                    重试
+                  </Button>
+                }
+              >
+                加载账户信息失败：{userError}
+              </AlertBanner>
+            )}
+            <div key={location.pathname} className="page-enter">
+              <Outlet />
+            </div>
+          </div>
+        </main>
       </div>
     </div>
   )

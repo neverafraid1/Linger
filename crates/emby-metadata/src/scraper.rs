@@ -1,4 +1,4 @@
-//! 刮削引擎 — 多刮削源、优先级合并、NFO 写入、章节图提取。
+//! 刮削引擎 — 多刮削源、优先级合并、NFO 写入。
 //!
 //! 调用流程：
 //!   1. 读取 TypeOptions 确定刮削源顺序（NFO > TMDB > TVDB，可配置）
@@ -8,17 +8,17 @@
 //!   5. 下载图片（poster / backdrop）
 //!   6. 更新数据库
 //!   7. 如果 SaveLocalMetadata=true，写入 NFO 文件
-//!   8. 如果 ExtractChapterImagesDuringLibraryScan=true，提取章节图
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use futures::{StreamExt, stream};
+use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::images::download_image;
+use crate::images::{StoredImageBlob, download_image};
 use crate::merge::merge;
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
@@ -26,24 +26,97 @@ use crate::provider::{
 };
 use emby_db::repo::{
     episode_catalog::{RemoteEpisodeCatalogEntry, replace_series_catalog},
+    images::StagedImage,
     items::{
         MediaItemUpdate, canonical_hierarchy_version_id, entity_id_for_version, update_metadata,
     },
     people::{PersonStub, claim_metadata_refreshes, complete_metadata_refresh, upsert_stubs},
 };
-use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media, write_nfo};
+use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo};
+
+/// Structured outcome of a [`scrape_item_full`] attempt so callers (such as
+/// manual refreshes, scanners, and catch-up tasks) can distinguish real
+/// updates (plus any touched TMDB collection) from locked skips and misses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScrapeOutcome {
+    Updated {
+        tmdb_collection_id: Option<String>,
+        tmdb_collection_name: Option<String>,
+    },
+    SkippedLocked,
+    NoMatch,
+}
+
+/// Returns true when an episode name looks like an unlocalized placeholder
+/// (e.g. `第 5 集`, `第05话`, `Episode 5`, `Ep. 05`, `E05`, `S01E05`, or pure digits).
+pub fn is_placeholder_episode_title(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+
+    // Chinese placeholders: 第 5 集 / 第05话 / 第12話 / 第3回 / 第1期
+    if let Some(rest) = trimmed.strip_prefix('第') {
+        let rest = rest.trim();
+        let rest = rest
+            .strip_suffix('集')
+            .or_else(|| rest.strip_suffix('话'))
+            .or_else(|| rest.strip_suffix('話'))
+            .or_else(|| rest.strip_suffix('回'))
+            .or_else(|| rest.strip_suffix('期'))
+            .map(str::trim);
+        if let Some(digits) = rest
+            && !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["episode", "ep.", "ep", "e"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits = rest.trim_start_matches([' ', '.', '#', '-', '_']).trim();
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+
+    // S01E05 / S1E12 style
+    if let Some(rest) = lower.strip_prefix('s')
+        && let Some((season_part, ep_part)) = rest.split_once('e')
+        && !season_part.is_empty()
+        && !ep_part.is_empty()
+        && season_part.chars().all(|c| c.is_ascii_digit())
+        && ep_part.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Per-image-type download constraint from `TypeOptions[].ImageOptions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageOptionConfig {
+    pub image_type: String,
+    pub limit: usize,
+    pub min_width: u32,
+}
 
 /// 刮削选项，从媒体库 LibraryOptions 读取
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ScrapeOptions {
     /// 是否读取本地元数据（NFO reader）。Emby 默认启用；可由媒体库配置禁用。
     pub read_local_metadata: bool,
     /// 是否将元数据写入 NFO 文件（SaveLocalMetadata）
     pub save_local_metadata: bool,
-    /// 是否提取章节图（ExtractChapterImagesDuringLibraryScan）
-    pub extract_chapter_images: bool,
-    /// 章节图提取间隔秒数（ThumbnailImagesIntervalSeconds，0=仅提取已有章节）
-    pub chapter_interval_secs: u32,
+    /// 是否将下载到的图片同步保存到媒体文件夹（SaveArtworkIntoMediaFolders）
+    pub save_artwork_into_media_folders: bool,
     /// 刮削源顺序，如 ["TheMovieDb", "TheTvDb"]（来自 TypeOptions）。
     /// 当 `metadata_fetchers_configured` 为 false 时，空数组表示调用方没有
     /// 指定下载器，保留旧的默认源行为；为 true 时则表示用户明确关闭全部。
@@ -53,25 +126,235 @@ pub struct ScrapeOptions {
     /// 与元数据下载器相同，需要区分缺省和用户明确关闭全部的空数组。
     pub image_fetcher_order: Vec<String>,
     pub image_fetchers_configured: bool,
+    /// 图片类型抓取数量与最小宽度配置（来自 TypeOptions[].ImageOptions）。
+    /// 空数组表示使用 Emby 默认策略。
+    pub image_options: Vec<ImageOptionConfig>,
+    /// 首选图片语言（来自 PreferredImageLanguage；"none" 表示无字图优先）。
+    pub preferred_image_language: Option<String>,
+    /// 媒体库级国家/地区代码（来自 MetadataCountryCode，决定分级地区）。
+    pub metadata_country_code: Option<String>,
+    /// 是否允许搜索成人内容元数据（EnableAdultMetadata）。
+    pub enable_adult_metadata: bool,
+    /// 电影刮削后是否自动导入 TMDB 合集（ImportCollections）。
+    pub import_collections: bool,
+    /// 自动创建合集所需最少电影数量（MinCollectionItems，默认 2）。
+    pub min_collection_items: usize,
     /// Scanner-only repair mode: ignore a previously scraped provider identity
     /// after the parser's stable title/search hint changes.
     pub force_title_search: bool,
+    /// Forced metadata refresh: replace unlocked fields with freshly fetched
+    /// metadata only after remote/NFO retrieval succeeds.
+    pub replace_metadata: bool,
+    /// Forced image refresh: download fresh artwork first, then atomically
+    /// replace stored entity artwork and clean up old unreferenced blobs.
+    pub replace_images: bool,
+    /// Catch-up fill-missing mode: populate only empty/placeholder fields and
+    /// missing images without overwriting non-empty existing metadata.
+    pub fill_missing_only: bool,
+    /// Under `fill_missing_only`, replace a non-Chinese episode title when a
+    /// remote provider supplies a Chinese title containing Hanzi.
+    pub refresh_non_chinese_title: bool,
+    /// Defer automatic TMDB collection syncing so batch scanners can sync each
+    /// touched collection ID once per scan instead of once per movie.
+    pub defer_collection_sync: bool,
 }
 
-impl Default for ScrapeOptions {
-    fn default() -> Self {
+impl ScrapeOptions {
+    /// Build canonical scrape options from a library's `LibraryOptions` JSON
+    /// for the given Emby item type (`"Movie"`, `"Series"`, `"Season"`, `"Episode"`).
+    pub fn from_library_options(lib_opts: &serde_json::Value, item_type: &str) -> Self {
+        let type_options = matching_type_options(lib_opts, item_type);
+        let (metadata_fetcher_order, metadata_fetchers_configured) = type_options
+            .map(|opts| configured_fetcher_order(opts, "MetadataFetcherOrder", "MetadataFetchers"))
+            .unwrap_or_default();
+        let (image_fetcher_order, image_fetchers_configured) = type_options
+            .map(|opts| configured_fetcher_order(opts, "ImageFetcherOrder", "ImageFetchers"))
+            .unwrap_or_default();
+        let image_options = type_options
+            .and_then(|opts| opts.get("ImageOptions"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| {
+                        let image_type = entry
+                            .get("Type")
+                            .and_then(serde_json::Value::as_str)?
+                            .trim()
+                            .to_string();
+                        if image_type.is_empty() {
+                            return None;
+                        }
+                        let limit = entry
+                            .get("Limit")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(1)
+                            .min(10);
+                        let min_width = entry
+                            .get("MinWidth")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        Some(ImageOptionConfig {
+                            image_type,
+                            limit,
+                            min_width,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let disabled_readers = string_array(lib_opts, "DisabledLocalMetadataReaders");
+        let local_reader_order = string_array(lib_opts, "LocalMetadataReaderOrder");
+        let nfo_reader_enabled = !disabled_readers
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("Nfo"))
+            && (local_reader_order.is_empty()
+                || local_reader_order
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case("Nfo")));
+        let preferred_image_language = lib_opts
+            .get("PreferredImageLanguage")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let metadata_country_code = lib_opts
+            .get("MetadataCountryCode")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_ascii_uppercase());
+        let min_collection_items = lib_opts
+            .get("MinCollectionItems")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(2)
+            .clamp(1, 50);
+
         Self {
-            read_local_metadata: false,
-            save_local_metadata: false,
-            extract_chapter_images: false,
-            chapter_interval_secs: 0,
-            metadata_fetcher_order: Vec::new(),
-            metadata_fetchers_configured: false,
-            image_fetcher_order: Vec::new(),
-            image_fetchers_configured: false,
+            read_local_metadata: nfo_reader_enabled,
+            save_local_metadata: lib_opts
+                .get("SaveLocalMetadata")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            save_artwork_into_media_folders: lib_opts
+                .get("SaveArtworkIntoMediaFolders")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            metadata_fetcher_order,
+            metadata_fetchers_configured,
+            image_fetcher_order,
+            image_fetchers_configured,
+            image_options,
+            preferred_image_language,
+            metadata_country_code,
+            enable_adult_metadata: lib_opts
+                .get("EnableAdultMetadata")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            import_collections: lib_opts
+                .get("ImportCollections")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            min_collection_items,
             force_title_search: false,
+            replace_metadata: false,
+            replace_images: false,
+            fill_missing_only: false,
+            refresh_non_chinese_title: false,
+            defer_collection_sync: false,
         }
     }
+
+    pub fn image_limit(&self, image_type: &str) -> usize {
+        if let Some(opt) = self
+            .image_options
+            .iter()
+            .find(|o| o.image_type.eq_ignore_ascii_case(image_type))
+        {
+            return opt.limit;
+        }
+        match image_type {
+            "Primary" | "Backdrop" | "Logo" | "Thumb" | "Banner" => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn image_min_width(&self, image_type: &str) -> u32 {
+        if let Some(opt) = self
+            .image_options
+            .iter()
+            .find(|o| o.image_type.eq_ignore_ascii_case(image_type))
+        {
+            return opt.min_width;
+        }
+        0
+    }
+}
+
+pub fn matching_type_options<'a>(
+    lib_opts: &'a serde_json::Value,
+    item_type: &str,
+) -> Option<&'a serde_json::Value> {
+    lib_opts
+        .get("TypeOptions")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|opts| {
+                    opts.get("Type")
+                        .and_then(|v| v.as_str())
+                        .map(|t| t.eq_ignore_ascii_case(item_type))
+                        .unwrap_or(false)
+                })
+                .or_else(|| arr.first())
+        })
+}
+
+pub fn configured_fetcher_order(
+    type_options: &serde_json::Value,
+    order_key: &str,
+    enabled_key: &str,
+) -> (Vec<String>, bool) {
+    let explicit_order = type_options
+        .get(order_key)
+        .and_then(serde_json::Value::as_array)
+        .map(|_| string_array(type_options, order_key));
+    let enabled = type_options
+        .get(enabled_key)
+        .and_then(serde_json::Value::as_array)
+        .map(|_| string_array(type_options, enabled_key));
+    let is_explicitly_configured = explicit_order.is_some() || enabled.is_some();
+
+    let selected = match (explicit_order, enabled) {
+        (Some(order), Some(enabled)) if !order.is_empty() => order
+            .into_iter()
+            .filter(|name| {
+                enabled
+                    .iter()
+                    .any(|configured| configured.eq_ignore_ascii_case(name))
+            })
+            .collect(),
+        (Some(_), Some(enabled)) | (None, Some(enabled)) => enabled,
+        (Some(order), None) => order,
+        (None, None) => Vec::new(),
+    };
+
+    (selected, is_explicitly_configured)
+}
+
+pub fn string_array(value: &serde_json::Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 单个刮削源
@@ -81,50 +364,79 @@ pub struct ScrapeSource<'a> {
     pub provider: &'a dyn MetadataProvider,
 }
 
-/// 刮削一个媒体项（完整流程）。
+/// Shared factory for TMDB / TVDB / FanArt providers wired to the process-wide
+/// `AppState` rate limiters and TVDB token cache.
+#[derive(Clone, Default)]
+pub struct ProviderBundle {
+    pub tmdb: Option<Arc<crate::tmdb::TmdbProvider>>,
+    pub tvdb: Option<Arc<crate::tvdb::TvdbProvider>>,
+    pub fanart: Option<Arc<crate::fanart::FanartProvider>>,
+}
+
+impl ProviderBundle {
+    pub fn from_app_state(
+        state: &emby_core::state::AppState,
+        rt: &emby_core::state::RuntimeConfig,
+        language: &str,
+        country_code: &str,
+    ) -> Self {
+        let proxy_url = rt.http_proxy.as_deref();
+        let tmdb = emby_core::state::non_empty_config_value(rt.tmdb_api_key.clone()).map(|key| {
+            Arc::new(
+                crate::tmdb::TmdbProvider::with_proxy(key, 5, proxy_url)
+                    .with_shared_rate_limiter(state.tmdb_semaphore.clone())
+                    .with_language(language)
+                    .with_country(country_code),
+            )
+        });
+        let tvdb = emby_core::state::non_empty_config_value(rt.tvdb_api_key.clone()).map(|key| {
+            Arc::new(
+                crate::tvdb::TvdbProvider::with_proxy(key, 3, proxy_url)
+                    .with_shared_rate_limiter(state.tvdb_semaphore.clone())
+                    .with_shared_token(state.tvdb_token.clone()),
+            )
+        });
+        let fanart =
+            emby_core::state::non_empty_config_value(rt.fanart_api_key.clone()).map(|key| {
+                Arc::new(
+                    crate::fanart::FanartProvider::with_proxy(key, 3, proxy_url)
+                        .with_shared_rate_limiter(state.fanart_semaphore.clone()),
+                )
+            });
+        Self { tmdb, tvdb, fanart }
+    }
+
+    pub fn scrape_sources(&self) -> Vec<ScrapeSource<'_>> {
+        let mut sources = Vec::with_capacity(3);
+        if let Some(ref tmdb) = self.tmdb {
+            sources.push(ScrapeSource {
+                name: "TheMovieDb",
+                priority: 1,
+                provider: tmdb.as_ref(),
+            });
+        }
+        if let Some(ref tvdb) = self.tvdb {
+            sources.push(ScrapeSource {
+                name: "TheTvDb",
+                priority: 2,
+                provider: tvdb.as_ref(),
+            });
+        }
+        if let Some(ref fanart) = self.fanart {
+            sources.push(ScrapeSource {
+                name: "FanArt",
+                priority: 3,
+                provider: fanart.as_ref(),
+            });
+        }
+        sources
+    }
+}
+
+/// 完整刮削流程，支持多刮削源、NFO 读写与图片下载。
 ///
 /// - `providers`: 按优先级排列的刮削源列表（priority 越小越优先）
 /// - `media_path`: 本地条目文件路径（用于读写 NFO、本地图片匹配）
-/// - `media_read_path`: 真实媒体读取路径（用于章节图提取；STRM 时为解析后的目标）
-/// - `ffmpeg_path` / `ffprobe_path`: FFmpeg 路径（章节图提取用）
-pub async fn scrape_item(
-    pool: &PgPool,
-    item_id: Uuid,
-    name: &str,
-    year: Option<i32>,
-    item_type: &str,
-    provider: &dyn MetadataProvider,
-    cache_dir: &Path,
-    language: Option<&str>,
-    proxy_url: Option<&str>,
-) -> anyhow::Result<()> {
-    scrape_item_full(
-        pool,
-        item_id,
-        name,
-        year,
-        item_type,
-        &[ScrapeSource {
-            name: provider.name(),
-            priority: provider.priority(),
-            provider,
-        }],
-        None,
-        None,
-        &[],
-        None,
-        None,
-        None,
-        &[],
-        cache_dir,
-        language,
-        proxy_url,
-        &ScrapeOptions::default(),
-    )
-    .await
-}
-
-/// 完整刮削流程，支持多刮削源、NFO 读写、章节图提取。
 #[allow(clippy::too_many_arguments)]
 pub async fn scrape_item_full(
     pool: &PgPool,
@@ -136,15 +448,20 @@ pub async fn scrape_item_full(
     media_path: Option<&Path>,
     nfo_path: Option<&Path>,
     local_image_paths: &[PathBuf],
-    media_read_path: Option<&Path>,
-    ffmpeg_path: Option<&Path>,
-    ffprobe_path: Option<&Path>,
-    ffmpeg_environment: &[(String, String)],
     cache_dir: &Path,
     language: Option<&str>,
     proxy_url: Option<&str>,
     options: &ScrapeOptions,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ScrapeOutcome> {
+    if emby_db::repo::items::is_version_locked(pool, item_id).await? {
+        info!(
+            item_id = %item_id,
+            name = %name,
+            "Skipping metadata scrape because item has LockData enabled"
+        );
+        return Ok(ScrapeOutcome::SkippedLocked);
+    }
+
     let mut item_id = item_id;
     let media_type = match item_type {
         "Movie" => MediaType::Movie,
@@ -162,7 +479,7 @@ pub async fn scrape_item_full(
     if options.read_local_metadata {
         let discovered_nfo = nfo_path
             .map(Path::to_path_buf)
-            .or_else(|| media_path.map(nfo_path_for_media));
+            .or_else(|| media_path.map(|path| nfo_path_for_media_item(path, item_type)));
         if let Some(nfo_path) = discovered_nfo.as_ref() {
             let exists = match tokio::fs::try_exists(nfo_path).await {
                 Ok(exists) => exists,
@@ -218,6 +535,7 @@ pub async fn scrape_item_full(
         .or(fallback_search_year);
     let mut remote_provider_resolved = false;
 
+    let mut last_provider_error: Option<String> = None;
     for (source_index, src) in ordered_providers.iter().enumerate() {
         if !src.provider.supports(media_type) {
             continue;
@@ -332,6 +650,7 @@ pub async fn scrape_item_full(
                         "{} get_metadata failed for '{}' (id={}): {e}",
                         src.name, name, ext_id
                     );
+                    last_provider_error = Some(format!("{} get_metadata failed: {e}", src.name));
                     None
                 }
             }
@@ -343,6 +662,7 @@ pub async fn scrape_item_full(
                 media_type: Some(media_type),
                 provider_ids: discovered_provider_ids,
                 language: Some(lang.to_string()),
+                include_adult: options.enable_adult_metadata,
                 ..Default::default()
             };
             match src.provider.search(&query).await {
@@ -358,8 +678,17 @@ pub async fn scrape_item_full(
                             .await
                         {
                             Ok(m) => Some(m),
+                            Err(emby_core::error::AppError::NotFound(message)) => {
+                                debug!(
+                                    "{} has no metadata for '{}' (id={}): {}",
+                                    src.name, name, first.external_id, message
+                                );
+                                None
+                            }
                             Err(e) => {
                                 warn!("{} get_metadata failed: {e}", src.name);
+                                last_provider_error =
+                                    Some(format!("{} get_metadata failed: {e}", src.name));
                                 None
                             }
                         }
@@ -370,6 +699,7 @@ pub async fn scrape_item_full(
                 }
                 Err(e) => {
                     warn!("{} search failed for '{}': {e}", src.name, name);
+                    last_provider_error = Some(format!("{} search failed: {e}", src.name));
                     None
                 }
             }
@@ -390,12 +720,15 @@ pub async fn scrape_item_full(
     if all_results.is_empty() {
         // Without a trusted provider identity there is no safe way to join a
         // newly found file to another work. Local artwork can still be stored
-        // against its provisional entity.
+        // against its provisional entity, while existing metadata & artwork
+        // remain untouched even during forced refreshes.
         let (mut image_tags_map, mut backdrop_tag_values) =
             existing_image_tags(pool, item_id).await?;
+        let had_images = (image_tags_map.len(), backdrop_tag_values.len());
         apply_local_images(
             pool,
             item_id,
+            media_type,
             media_path,
             local_image_paths,
             &mut image_tags_map,
@@ -403,22 +736,17 @@ pub async fn scrape_item_full(
         )
         .await;
         debug!("No metadata found for '{}'", name);
-        if image_tags_map.is_empty() && backdrop_tag_values.is_empty() {
-            return Ok(());
+        if (image_tags_map.len(), backdrop_tag_values.len()) == had_images {
+            if let Some(error) = last_provider_error {
+                return Err(anyhow::anyhow!(error));
+            }
+            return Ok(ScrapeOutcome::NoMatch);
         }
-        update_metadata(
-            pool,
-            item_id,
-            &MediaItemUpdate {
-                image_tags: (!image_tags_map.is_empty()).then(|| serde_json::json!(image_tags_map)),
-                backdrop_image_tags: (!backdrop_tag_values.is_empty())
-                    .then(|| serde_json::json!(backdrop_tag_values)),
-                ..Default::default()
-            },
-        )
-        .await?;
         info!("Imported local images for '{}'", name);
-        return Ok(());
+        return Ok(ScrapeOutcome::Updated {
+            tmdb_collection_id: None,
+            tmdb_collection_name: None,
+        });
     }
 
     // ── Step 3: 合并所有结果 ──────────────────────────────────────────
@@ -443,33 +771,59 @@ pub async fn scrape_item_full(
         },
     )
     .await?;
-    let image_entity_id = entity_id_for_version(pool, item_id).await?.ok_or_else(|| {
-        anyhow::anyhow!("Media version {item_id} disappeared during metadata scrape")
-    })?;
-    // Metadata-only refreshes preserve cached artwork. Load it only after the
-    // canonical merge; successful remote scrapes previously checked the
-    // provisional entity first and immediately discarded that result.
-    let (mut image_tags_map, mut backdrop_tag_values) = existing_image_tags(pool, item_id).await?;
+    let existing_row = emby_db::repo::items::get_by_id(pool, item_id)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!("Media version {item_id} disappeared during metadata scrape")
+        })?;
+    // Re-check `is_locked` AFTER binding to the canonical entity: a newly
+    // discovered second version can bind onto an already-locked work, or a user
+    // could enable LockData while upstream HTTP requests were in flight.
+    if existing_row.is_locked() {
+        info!(
+            item_id = %item_id,
+            entity_id = %existing_row.entity_id,
+            name = %name,
+            "Canonical entity has LockData enabled; keeping version binding without overwriting locked metadata or artwork"
+        );
+        return Ok(ScrapeOutcome::SkippedLocked);
+    }
+    let image_entity_id = existing_row.entity_id;
 
-    apply_local_images(
-        pool,
-        item_id,
-        media_path,
-        local_image_paths,
-        &mut image_tags_map,
-        &mut backdrop_tag_values,
-    )
-    .await;
+    // Metadata-only refreshes preserve cached artwork. For `replace_images`,
+    // keep the existing DB rows intact until fresh artwork downloads succeed so
+    // an upstream failure never leaves the item without posters or backdrops.
+    let (mut image_tags_map, mut backdrop_tag_values) = if options.replace_images {
+        (HashMap::new(), Vec::new())
+    } else {
+        existing_image_tags(pool, item_id).await?
+    };
+    let mut staged_images = Vec::new();
+
+    if !options.replace_images {
+        apply_local_images(
+            pool,
+            item_id,
+            media_type,
+            media_path,
+            local_image_paths,
+            &mut image_tags_map,
+            &mut backdrop_tag_values,
+        )
+        .await;
+    }
 
     // ── Step 4: 写入本地图片，并用远端图片补齐缺失类型 ────────────────
     let client = build_http_client(proxy_url)?;
+    let image_lang = options.preferred_image_language.as_deref().unwrap_or(lang);
     let image_providers = order_sources(
         providers,
         &options.image_fetcher_order,
         !options.image_fetchers_configured,
     );
+    let mut downloaded_backdrop_urls: HashSet<String> = HashSet::new();
     for src in &image_providers {
-        if image_requirements_satisfied(&image_tags_map, &backdrop_tag_values) {
+        if image_requirements_satisfied(&image_tags_map, &backdrop_tag_values, options) {
             break;
         }
         let Some(ext_id) = image_external_id(pool, item_id, media_type, src.name, &merged).await?
@@ -494,14 +848,30 @@ pub async fn scrape_item_full(
             }
         };
 
-        for image_type in ["Primary", "Logo", "Thumb", "Banner"] {
-            if image_tags_map.contains_key(image_type) {
+        for image_type in ["Primary", "Logo", "Thumb", "Banner", "Disc", "Art"] {
+            if options.image_limit(image_type) == 0 || image_tags_map.contains_key(image_type) {
                 continue;
             }
-            if let Some(img) = best_remote_image(&images, image_type, lang) {
+            let min_width = options.image_min_width(image_type);
+            if let Some(img) = best_remote_image(&images, image_type, image_lang, min_width) {
                 match download_image(&client, &img.url, cache_dir).await {
                     Ok(stored) => {
-                        if let Err(error) = upsert_image(
+                        if options.save_artwork_into_media_folders {
+                            save_local_artwork_copy(
+                                media_path,
+                                item_type,
+                                image_type,
+                                0,
+                                &stored.path,
+                                &stored.format,
+                                options.replace_images,
+                            )
+                            .await;
+                        }
+                        if options.replace_images {
+                            staged_images.push(stage_image(image_type, 0, &stored, img));
+                            image_tags_map.insert(image_type.to_string(), stored.tag);
+                        } else if let Err(error) = upsert_image(
                             pool,
                             image_entity_id,
                             image_type,
@@ -523,15 +893,43 @@ pub async fn scrape_item_full(
             }
         }
 
-        if backdrop_tag_values.is_empty() {
-            if let Some(img) = best_remote_image(&images, "Backdrop", lang) {
+        let backdrop_limit = options.image_limit("Backdrop");
+        if backdrop_tag_values.len() < backdrop_limit {
+            let min_width = options.image_min_width("Backdrop");
+            let candidates = ranked_remote_images(&images, "Backdrop", image_lang, min_width);
+            for img in candidates {
+                if backdrop_tag_values.len() >= backdrop_limit {
+                    break;
+                }
+                if !downloaded_backdrop_urls.insert(img.url.clone()) {
+                    continue;
+                }
                 match download_image(&client, &img.url, cache_dir).await {
                     Ok(stored) => {
-                        if let Err(error) = upsert_image(
+                        if backdrop_tag_values.contains(&stored.tag) {
+                            continue;
+                        }
+                        let next_index = i32::try_from(backdrop_tag_values.len()).unwrap_or(0);
+                        if options.save_artwork_into_media_folders {
+                            save_local_artwork_copy(
+                                media_path,
+                                item_type,
+                                "Backdrop",
+                                next_index,
+                                &stored.path,
+                                &stored.format,
+                                options.replace_images,
+                            )
+                            .await;
+                        }
+                        if options.replace_images {
+                            staged_images.push(stage_image("Backdrop", next_index, &stored, img));
+                            backdrop_tag_values.push(stored.tag);
+                        } else if let Err(error) = upsert_image(
                             pool,
                             image_entity_id,
                             "Backdrop",
-                            0,
+                            next_index,
                             &stored.path,
                             &stored.tag,
                             img.width,
@@ -550,13 +948,19 @@ pub async fn scrape_item_full(
         }
     }
 
-    let image_tags = serde_json::to_value(&image_tags_map).unwrap_or(serde_json::json!({}));
-    let backdrop_tags = serde_json::to_value(&backdrop_tag_values).unwrap_or(serde_json::json!([]));
+    if !staged_images.is_empty() {
+        let removed_paths =
+            emby_db::repo::images::replace_entity_images(pool, image_entity_id, &staged_images)
+                .await?;
+        if let Err(error) =
+            crate::images::remove_unreferenced_image_paths(pool, cache_dir, &removed_paths).await
+        {
+            warn!(%error, "Cannot remove replaced item artwork after commit");
+        }
+    }
 
     // ── Step 5: 构建数据库更新 ────────────────────────────────────────
     let external_urls = build_external_urls(&merged, media_type);
-    let series_image_tags = image_tags.clone();
-    let series_backdrop_tags = backdrop_tags.clone();
 
     let people_arr: Vec<serde_json::Value> = merged
         .actors
@@ -603,9 +1007,9 @@ pub async fn scrape_item_full(
         }))
         .collect();
 
-    let genres = serde_json::to_value(&merged.genres).unwrap_or(serde_json::json!([]));
-    let studios = serde_json::to_value(&merged.studios).unwrap_or(serde_json::json!([]));
-    let tags = serde_json::to_value(&merged.tags).unwrap_or(serde_json::json!([]));
+    let genres_val = serde_json::to_value(&merged.genres).unwrap_or(serde_json::json!([]));
+    let studios_val = serde_json::to_value(&merged.studios).unwrap_or(serde_json::json!([]));
+    let tags_val = serde_json::to_value(&merged.tags).unwrap_or(serde_json::json!([]));
 
     let premiere_date = parse_metadata_date(merged.premiere_date.as_deref());
     let end_date = parse_metadata_date(merged.end_date.as_deref());
@@ -613,34 +1017,203 @@ pub async fn scrape_item_full(
         .runtime_minutes
         .filter(|minutes| *minutes > 0)
         .map(|minutes| minutes as i64 * 60 * 10_000_000);
-    let extra_data = metadata_extra_data(&merged);
+    let locked = &existing_row.locked_fields;
+    let is_locked = |field: &str| is_metadata_field_locked(locked, field);
+    let extra_data = metadata_extra_data(&merged, is_locked("ProductionLocations"));
+    let existing_overview_empty = existing_row
+        .overview
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .is_empty();
+    let existing_tagline_empty = existing_row
+        .tagline
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .is_empty();
+    let existing_official_rating_empty = existing_row
+        .official_rating
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .is_empty();
+    let existing_original_title_empty = existing_row
+        .original_title
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .is_empty();
+    let existing_json_array_empty =
+        |value: &serde_json::Value| value.as_array().is_none_or(Vec::is_empty);
 
-    let update = MediaItemUpdate {
-        name: merged.title.clone(),
-        original_title: merged.original_title.clone(),
-        sort_name: merged
+    let resolved_name = if is_locked("Name") {
+        None
+    } else if options.fill_missing_only {
+        let should_replace_title = is_placeholder_episode_title(&existing_row.name)
+            || (options.refresh_non_chinese_title
+                && !emby_core::chinese::contains_hanzi(&existing_row.name)
+                && merged
+                    .title
+                    .as_deref()
+                    .is_some_and(emby_core::chinese::contains_hanzi));
+        if should_replace_title {
+            merged.title.clone()
+        } else {
+            None
+        }
+    } else {
+        merged.title.clone()
+    };
+
+    let resolved_sort_name = if is_locked("SortName") {
+        None
+    } else if options.fill_missing_only {
+        resolved_name.as_ref().map(|t| t.to_lowercase())
+    } else {
+        merged
             .sort_title
             .clone()
-            .or_else(|| merged.title.as_ref().map(|t| t.to_lowercase())),
-        overview: merged.overview.clone(),
-        tagline: merged.tagline.clone(),
-        production_year: merged.year,
-        community_rating: merged.community_rating,
-        official_rating: merged.official_rating.clone(),
-        premiere_date,
-        end_date,
-        run_time_ticks,
-        index_number: merged.episode_number,
-        parent_index_number: merged.season_number,
+            .or_else(|| resolved_name.as_ref().map(|t| t.to_lowercase()))
+    };
+
+    let resolved_original_title = if is_locked("OriginalTitle")
+        || (options.fill_missing_only && !existing_original_title_empty)
+    {
+        None
+    } else {
+        merged.original_title.clone()
+    };
+
+    let resolved_overview =
+        if is_locked("Overview") || (options.fill_missing_only && !existing_overview_empty) {
+            None
+        } else {
+            merged.overview.clone()
+        };
+
+    let resolved_tagline =
+        if is_locked("Tagline") || (options.fill_missing_only && !existing_tagline_empty) {
+            None
+        } else {
+            merged.tagline.clone()
+        };
+
+    let resolved_official_rating = if is_locked("OfficialRating")
+        || (options.fill_missing_only && !existing_official_rating_empty)
+    {
+        None
+    } else {
+        merged.official_rating.clone()
+    };
+
+    let resolved_community_rating = if is_locked("CommunityRating")
+        || (options.fill_missing_only && existing_row.community_rating.is_some())
+    {
+        None
+    } else {
+        merged.community_rating
+    };
+
+    let resolved_production_year =
+        if options.fill_missing_only && existing_row.production_year.is_some() {
+            None
+        } else {
+            merged.year
+        };
+
+    let resolved_premiere_date =
+        if options.fill_missing_only && existing_row.premiere_date.is_some() {
+            None
+        } else {
+            premiere_date
+        };
+
+    let resolved_end_date = if options.fill_missing_only && existing_row.end_date.is_some() {
+        None
+    } else {
+        end_date
+    };
+
+    let resolved_run_time_ticks = if is_locked("Runtime") || existing_row.run_time_ticks.is_some() {
+        None
+    } else {
+        run_time_ticks
+    };
+
+    let choose_array = |field: &str, existing: &serde_json::Value, incoming: serde_json::Value| {
+        if is_locked(field) {
+            return None;
+        }
+        let incoming_empty = incoming.as_array().is_none_or(Vec::is_empty);
+        let existing_empty = existing_json_array_empty(existing);
+        if options.fill_missing_only {
+            return (existing_empty && !incoming_empty).then_some(incoming);
+        }
+        if !options.replace_metadata && !existing_empty && incoming_empty {
+            return None;
+        }
+        Some(incoming)
+    };
+
+    let resolved_people = choose_array(
+        "Cast",
+        &existing_row.people,
+        serde_json::Value::Array(people_arr.clone()),
+    );
+    let resolved_genres = choose_array("Genres", &existing_row.genres, genres_val);
+    let resolved_studios = choose_array("Studios", &existing_row.studios, studios_val);
+    let resolved_tags = choose_array("Tags", &existing_row.tags, tags_val);
+
+    let update = MediaItemUpdate {
+        name: resolved_name.clone(),
+        original_title: resolved_original_title,
+        sort_name: resolved_sort_name,
+        overview: resolved_overview,
+        tagline: resolved_tagline,
+        production_year: resolved_production_year,
+        community_rating: resolved_community_rating,
+        official_rating: resolved_official_rating,
+        premiere_date: resolved_premiere_date,
+        end_date: resolved_end_date,
+        run_time_ticks: resolved_run_time_ticks,
+        index_number: if options.fill_missing_only {
+            existing_row
+                .index_number
+                .is_none()
+                .then_some(merged.episode_number)
+                .flatten()
+        } else {
+            merged.episode_number
+        },
+        parent_index_number: if options.fill_missing_only {
+            existing_row
+                .parent_index_number
+                .is_none()
+                .then_some(merged.season_number)
+                .flatten()
+        } else {
+            merged.season_number
+        },
         provider_ids: Some(provider_ids_json),
-        image_tags: Some(image_tags),
-        backdrop_image_tags: Some(backdrop_tags),
-        people: Some(serde_json::Value::Array(people_arr.clone())),
-        genres: Some(genres),
-        studios: Some(studios),
-        tags: Some(tags),
+        people: resolved_people.clone(),
+        genres: resolved_genres,
+        studios: resolved_studios,
+        tags: resolved_tags,
         external_urls: Some(external_urls),
         extra_data,
+        tmdb_collection_id: merged
+            .collection_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        tmdb_collection_name: merged
+            .collection_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
         ..Default::default()
     };
 
@@ -648,16 +1221,18 @@ pub async fn scrape_item_full(
     let hierarchy_item_id = canonical_hierarchy_version_id(pool, metadata_item_id)
         .await?
         .unwrap_or(metadata_item_id);
-    materialize_people(
-        pool,
-        metadata_item_id,
-        &merged,
-        &ordered_providers,
-        cache_dir,
-        lang,
-        proxy_url,
-    )
-    .await;
+    if resolved_people.is_some() {
+        materialize_people(
+            pool,
+            metadata_item_id,
+            &merged,
+            &ordered_providers,
+            cache_dir,
+            lang,
+            proxy_url,
+        )
+        .await;
+    }
     if item_type == "Series" {
         if let Err(error) = persist_series_episode_catalog(
             pool,
@@ -670,81 +1245,82 @@ pub async fn scrape_item_full(
         {
             warn!("Failed to refresh remote episode catalogue for '{name}': {error}");
         }
-        if let Some(series_name) = merged.title.as_deref() {
-            propagate_series_metadata(
-                pool,
-                hierarchy_item_id,
-                series_name,
-                &series_image_tags,
-                &series_backdrop_tags,
-            )
-            .await?;
+        if let Some(series_name) = resolved_name.as_deref() {
+            propagate_series_name(pool, hierarchy_item_id, series_name).await?;
         }
     }
     if item_type == "Season" {
-        if let Some(season_name) = merged.title.as_deref() {
+        if let Some(season_name) = resolved_name.as_deref() {
             propagate_season_name(pool, hierarchy_item_id, season_name).await?;
         }
     }
     info!("Scraped '{}' successfully", name);
 
-    // ── Step 6: 写入 NFO（SaveLocalMetadata）─────────────────────────
-    if options.save_local_metadata {
+    // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
+    if options.save_local_metadata && !options.fill_missing_only {
         if let Some(mpath) = media_path {
-            let nfo_path = nfo_path_for_media(mpath);
+            let nfo_path = nfo_path_for_media_item(mpath, item_type);
             let nfo_data = build_nfo_data(&merged, item_type, &people_arr);
-            write_nfo(&nfo_path, &nfo_data).await?;
-            info!("Wrote NFO: {}", nfo_path.display());
-        }
-    }
-
-    // ── Step 7: 提取章节图（ExtractChapterImagesDuringLibraryScan）────
-    if options.extract_chapter_images {
-        let chapter_media_path = media_read_path.or(media_path);
-        if let (Some(mpath), Some(ffmpeg), Some(ffprobe)) =
-            (chapter_media_path, ffmpeg_path, ffprobe_path)
-        {
-            match emby_media::chapters::extract_chapter_images(
-                ffmpeg,
-                mpath,
-                ffprobe,
-                ffmpeg_environment,
-                cache_dir,
-                item_id,
-                if options.chapter_interval_secs > 0 {
-                    Some(options.chapter_interval_secs)
-                } else {
-                    None
-                },
-            )
-            .await
-            {
-                Ok(chapters) if !chapters.is_empty() => {
-                    // 把章节信息写入数据库 extra_data
-                    let chapters_json: Vec<serde_json::Value> = chapters.iter().map(|c| serde_json::json!({
-                        "StartPositionTicks": c.start_position_ticks,
-                        "Name": c.title,
-                        "ImageTag": c.image_tag,
-                        "MarkerType": "Chapter",
-                        "ChapterIndex": c.index,
-                        "ImagePath": c.image_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    })).collect();
-
-                    sqlx::query("UPDATE media_versions SET chapters = $2 WHERE id = $1")
-                        .bind(item_id)
-                        .bind(serde_json::Value::Array(chapters_json))
-                        .execute(pool)
-                        .await?;
-
-                    info!("Extracted {} chapter images for '{}'", chapters.len(), name);
-                }
-                Ok(_) => debug!("No chapters found for '{}'", name),
-                Err(e) => warn!("Chapter extraction failed for '{}': {e}", name),
+            if let Err(error) = write_nfo(&nfo_path, &nfo_data).await {
+                warn!(path = %nfo_path.display(), %error, "Failed to write local NFO (metadata already saved in DB)");
+            } else {
+                info!("Wrote NFO: {}", nfo_path.display());
             }
         }
     }
 
-    Ok(())
+    // ── Step 7: 电影自动合集（ImportCollections + MinCollectionItems）──
+    let touched_collection_id = merged
+        .collection_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let touched_collection_name = merged
+        .collection_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    if item_type == "Movie"
+        && options.import_collections
+        && !options.defer_collection_sync
+        && let Some(collection_tmdb_id) = touched_collection_id.as_deref()
+    {
+        if let Err(error) = sync_movie_tmdb_collection(
+            pool,
+            metadata_item_id,
+            collection_tmdb_id,
+            touched_collection_name.as_deref(),
+            options.min_collection_items,
+            cache_dir,
+            lang,
+            image_lang,
+            proxy_url,
+        )
+        .await
+        {
+            warn!(
+                collection_tmdb_id,
+                "Failed to sync automatic TMDB collection for '{}': {error}", name
+            );
+        }
+    }
+
+    Ok(ScrapeOutcome::Updated {
+        tmdb_collection_id: touched_collection_id,
+        tmdb_collection_name: touched_collection_name,
+    })
+}
+
+fn is_metadata_field_locked(locked_fields: &serde_json::Value, field: &str) -> bool {
+    locked_fields.as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry
+                .as_str()
+                .is_some_and(|locked| locked.eq_ignore_ascii_case(field))
+        })
+    })
 }
 
 // ── 辅助函数 ──────────────────────────────────────────────────────────
@@ -1290,7 +1866,10 @@ fn normalize_series_status(status: &str) -> String {
     }
 }
 
-fn metadata_extra_data(meta: &MetadataResult) -> Option<serde_json::Value> {
+fn metadata_extra_data(
+    meta: &MetadataResult,
+    production_locations_locked: bool,
+) -> Option<serde_json::Value> {
     let mut object = serde_json::Map::new();
     if let Some(status) = meta
         .status
@@ -1300,7 +1879,7 @@ fn metadata_extra_data(meta: &MetadataResult) -> Option<serde_json::Value> {
     {
         object.insert("Status".into(), serde_json::Value::String(status));
     }
-    if !meta.production_locations.is_empty() {
+    if !production_locations_locked && !meta.production_locations.is_empty() {
         object.insert(
             "ProductionLocations".into(),
             serde_json::json!(meta.production_locations),
@@ -1412,6 +1991,7 @@ fn build_nfo_data(
     NfoWriteData {
         item_type: match item_type {
             "Series" => "tvshow".into(),
+            "Season" => "season".into(),
             "Episode" => "episodedetails".into(),
             _ => "movie".into(),
         },
@@ -1472,6 +2052,7 @@ fn stable_tag(value: &str) -> String {
 async fn apply_local_images(
     pool: &PgPool,
     item_id: Uuid,
+    media_type: MediaType,
     media_path: Option<&Path>,
     local_image_paths: &[PathBuf],
     image_tags: &mut HashMap<String, String>,
@@ -1492,7 +2073,7 @@ async fn apply_local_images(
         }
     };
     for path in local_image_paths {
-        let Some(image_type) = local_image_type(media_path, path) else {
+        let Some(image_type) = local_image_type(media_type, media_path, path) else {
             continue;
         };
         let tag = compute_tag(path).await;
@@ -1518,7 +2099,11 @@ async fn apply_local_images(
     }
 }
 
-fn local_image_type(media_path: Option<&Path>, image_path: &Path) -> Option<&'static str> {
+fn local_image_type(
+    media_type: MediaType,
+    media_path: Option<&Path>,
+    image_path: &Path,
+) -> Option<&'static str> {
     let stem = image_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1537,21 +2122,32 @@ fn local_image_type(media_path: Option<&Path>, image_path: &Path) -> Option<&'st
         && let Some(suffix) = stem.strip_prefix(&media_stem)
         && let Some(suffix) = suffix.strip_prefix(['-', '.'])
     {
-        return named_image_type(suffix);
+        let image_type = named_image_type(suffix);
+        if media_type == MediaType::Episode && image_type == Some("Thumb") {
+            return Some("Primary");
+        }
+        return image_type;
     }
     named_image_type(&stem)
 }
 
 fn named_image_type(stem: &str) -> Option<&'static str> {
+    if stem.starts_with("season") && stem.ends_with("-poster") {
+        return Some("Primary");
+    }
     let base = stem
         .trim_end_matches(|character: char| character.is_ascii_digit())
         .trim_end_matches(['-', '_', '.']);
     match base {
-        "poster" | "folder" | "cover" | "tvshow" | "season" => Some("Primary"),
-        "fanart" | "backdrop" | "background" => Some("Backdrop"),
+        "poster" | "folder" | "cover" | "tvshow" | "season" | "show" | "movie" | "default" => {
+            Some("Primary")
+        }
+        "fanart" | "backdrop" | "background" | "extrafanart" => Some("Backdrop"),
         "logo" | "clearlogo" => Some("Logo"),
-        "thumb" | "thumbnail" => Some("Thumb"),
+        "thumb" | "thumbnail" | "landscape" => Some("Thumb"),
         "banner" => Some("Banner"),
+        "disc" | "discart" | "cdart" => Some("Disc"),
+        "art" | "clearart" => Some("Art"),
         _ => None,
     }
 }
@@ -1609,43 +2205,47 @@ async fn image_external_id(
     Ok(id)
 }
 
-fn image_requirements_satisfied(
+pub fn image_requirements_satisfied(
     image_tags: &HashMap<String, String>,
     backdrop_tags: &[String],
+    options: &ScrapeOptions,
 ) -> bool {
-    ["Primary", "Logo", "Thumb", "Banner"]
+    let single_types_satisfied = ["Primary", "Logo", "Thumb", "Banner", "Disc", "Art"]
         .iter()
-        .all(|image_type| image_tags.contains_key(*image_type))
-        && !backdrop_tags.is_empty()
+        .all(|image_type| {
+            options.image_limit(image_type) == 0 || image_tags.contains_key(*image_type)
+        });
+    single_types_satisfied && backdrop_tags.len() >= options.image_limit("Backdrop")
 }
 
 async fn existing_image_tags(
     pool: &PgPool,
     item_id: Uuid,
 ) -> anyhow::Result<(HashMap<String, String>, Vec<String>)> {
-    let Some(entity_id) =
-        sqlx::query_scalar::<_, Uuid>("SELECT entity_id FROM media_versions WHERE id = $1")
-            .bind(item_id)
-            .fetch_optional(pool)
-            .await?
+    let Some((image_tags, backdrop_tags)) =
+        emby_db::repo::images::get_entity_image_tags(pool, item_id).await?
     else {
         return Ok((HashMap::new(), Vec::new()));
     };
-    emby_db::repo::images::prune_missing_files_for_entity(pool, entity_id).await?;
-
-    let values = sqlx::query_as::<_, (serde_json::Value, serde_json::Value)>(
-        "SELECT image_tags, backdrop_image_tags FROM media_entities WHERE id = $1",
-    )
-    .bind(entity_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((image_tags, backdrop_tags)) = values else {
-        return Ok((HashMap::new(), Vec::new()));
+    let parsed_image_tags = if image_tags.is_null() {
+        HashMap::new()
+    } else {
+        serde_json::from_value(image_tags).map_err(|error| {
+            anyhow::anyhow!(
+                "Corrupt image_tags JSONB for item {item_id}; aborting scrape to avoid wiping existing artwork: {error}"
+            )
+        })?
     };
-    Ok((
-        serde_json::from_value(image_tags).unwrap_or_default(),
-        serde_json::from_value(backdrop_tags).unwrap_or_default(),
-    ))
+    let parsed_backdrop_tags = if backdrop_tags.is_null() {
+        Vec::new()
+    } else {
+        serde_json::from_value(backdrop_tags).map_err(|error| {
+            anyhow::anyhow!(
+                "Corrupt backdrop_image_tags JSONB for item {item_id}; aborting scrape to avoid wiping existing backdrops: {error}"
+            )
+        })?
+    };
+    Ok((parsed_image_tags, parsed_backdrop_tags))
 }
 
 fn tmdb_id_matches_media_type(id: &str, media_type: MediaType) -> bool {
@@ -1660,28 +2260,457 @@ fn best_remote_image<'a>(
     images: &'a [RemoteImageResult],
     image_type: &str,
     language: &str,
+    min_width: u32,
 ) -> Option<&'a RemoteImageResult> {
-    images
+    ranked_remote_images(images, image_type, language, min_width)
+        .into_iter()
+        .next()
+}
+
+fn ranked_remote_images<'a>(
+    images: &'a [RemoteImageResult],
+    image_type: &str,
+    language: &str,
+    min_width: u32,
+) -> Vec<&'a RemoteImageResult> {
+    let mut matching: Vec<&RemoteImageResult> = images
         .iter()
         .filter(|img| img.image_type.eq_ignore_ascii_case(image_type))
-        .max_by(|a, b| {
-            remote_image_score(a, language)
-                .partial_cmp(&remote_image_score(b, language))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        .filter(|img| min_width == 0 || img.width.is_none_or(|width| width >= min_width))
+        .collect();
+    matching.sort_by(|a, b| {
+        remote_image_score(b, language)
+            .partial_cmp(&remote_image_score(a, language))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    matching
 }
 
 fn remote_image_score(image: &RemoteImageResult, language: &str) -> f64 {
     let mut score = image.rating.unwrap_or(0.0);
-    let preferred = language.to_ascii_lowercase();
+    let preferred = language.trim().to_ascii_lowercase();
     let preferred_base = preferred.split('-').next().unwrap_or(&preferred);
-    match image.language.as_deref().map(str::to_ascii_lowercase) {
-        Some(lang) if lang == preferred || lang == preferred_base => score += 1000.0,
-        Some(lang) if lang == "en" => score += 50.0,
-        None => score += 100.0,
-        _ => {}
+    if preferred == "none" {
+        match image.language.as_deref().map(str::to_ascii_lowercase) {
+            None => score += 1000.0,
+            Some(lang) if lang == "en" => score += 50.0,
+            _ => {}
+        }
+    } else {
+        match image.language.as_deref().map(str::to_ascii_lowercase) {
+            Some(lang) if lang == preferred => score += 1000.0,
+            Some(lang) if lang == preferred_base => score += 900.0,
+            None => score += 100.0,
+            Some(lang) if lang == "en" => score += 50.0,
+            _ => {}
+        }
+    }
+    if let Some(width) = image.width {
+        score += (width.min(3840) as f64) / 10_000.0;
     }
     score
+}
+
+fn local_artwork_destination(
+    media_path: &Path,
+    item_type: &str,
+    image_type: &str,
+    image_index: i32,
+    format: &str,
+    is_directory: bool,
+    shared_movie_folder: bool,
+) -> Option<PathBuf> {
+    let ext = format.trim().trim_start_matches('.');
+    let ext = if ext.is_empty() { "jpg" } else { ext };
+    if item_type.eq_ignore_ascii_case("Episode") {
+        let parent = media_path.parent()?;
+        if image_type.eq_ignore_ascii_case("Primary") {
+            let stem = media_path.file_stem()?.to_str()?;
+            return Some(parent.join(format!("{stem}-thumb.{ext}")));
+        }
+        return None;
+    }
+    let is_folder_target = is_directory
+        || item_type.eq_ignore_ascii_case("Series")
+        || item_type.eq_ignore_ascii_case("Season");
+    let target_dir = if is_folder_target {
+        media_path
+    } else {
+        media_path.parent()?
+    };
+    let base_name = match image_type {
+        "Primary" => format!("poster.{ext}"),
+        "Backdrop" => {
+            if image_index <= 0 {
+                format!("fanart.{ext}")
+            } else {
+                format!("fanart{image_index}.{ext}")
+            }
+        }
+        "Logo" => format!("clearlogo.{ext}"),
+        "Thumb" => format!("landscape.{ext}"),
+        "Banner" => format!("banner.{ext}"),
+        "Disc" => format!("disc.{ext}"),
+        "Art" => format!("clearart.{ext}"),
+        _ => return None,
+    };
+    let file_name = if !is_folder_target && shared_movie_folder {
+        let stem = media_path.file_stem()?.to_str()?;
+        format!("{stem}-{base_name}")
+    } else {
+        base_name
+    };
+    Some(target_dir.join(file_name))
+}
+
+async fn parent_has_multiple_videos(media_path: &Path) -> bool {
+    let Some(parent) = media_path.parent() else {
+        return false;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
+        return false;
+    };
+    let mut video_count = 0usize;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let is_strm = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
+        if is_strm || emby_scanner::formats::is_video_file(&path) {
+            video_count += 1;
+            if video_count >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn save_local_artwork_copy(
+    media_path: Option<&Path>,
+    item_type: &str,
+    image_type: &str,
+    image_index: i32,
+    blob_path: &Path,
+    format: &str,
+    overwrite: bool,
+) {
+    let Some(media_path) = media_path else {
+        return;
+    };
+    let is_directory = tokio::fs::metadata(media_path)
+        .await
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false);
+    let shared_movie_folder = if !is_directory
+        && !item_type.eq_ignore_ascii_case("Series")
+        && !item_type.eq_ignore_ascii_case("Season")
+        && !item_type.eq_ignore_ascii_case("Episode")
+    {
+        parent_has_multiple_videos(media_path).await
+    } else {
+        false
+    };
+    let Some(dest) = local_artwork_destination(
+        media_path,
+        item_type,
+        image_type,
+        image_index,
+        format,
+        is_directory,
+        shared_movie_folder,
+    ) else {
+        return;
+    };
+    if !overwrite && tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+        return;
+    }
+    let bytes = match tokio::fs::read(blob_path).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warn!(
+                src = %blob_path.display(),
+                %error,
+                "Cannot read cached artwork blob for local folder export"
+            );
+            return;
+        }
+    };
+    use tokio::io::AsyncWriteExt;
+    if overwrite {
+        let file_name = dest
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("artwork");
+        let temp_path = dest.with_file_name(format!(
+            ".{file_name}.linlang-{}.tmp",
+            Uuid::new_v4().simple()
+        ));
+        let write_result = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .await?;
+            file.write_all(&bytes).await?;
+            file.flush().await?;
+            drop(file);
+            tokio::fs::rename(&temp_path, &dest).await
+        }
+        .await;
+        if let Err(error) = write_result {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            warn!(
+                dest = %dest.display(),
+                %error,
+                "Cannot overwrite local artwork copy alongside media file"
+            );
+        }
+        return;
+    }
+    // Atomic no-clobber write avoids concurrent race conditions when sibling
+    // files or parallel scrapes target the same artwork filename.
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .await
+    {
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(&bytes).await {
+                warn!(
+                    dest = %dest.display(),
+                    %error,
+                    "Cannot write local artwork copy alongside media file"
+                );
+                let _ = tokio::fs::remove_file(&dest).await;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            warn!(
+                dest = %dest.display(),
+                %error,
+                "Cannot save local artwork copy alongside media file"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_library_tmdb_collection(
+    pool: &PgPool,
+    library_id: Uuid,
+    tmdb_collection_id: &str,
+    fallback_name: Option<&str>,
+    min_collection_items: usize,
+    cache_dir: &Path,
+    language: &str,
+    image_language: &str,
+    proxy_url: Option<&str>,
+    shared_tmdb: Option<&crate::tmdb::TmdbProvider>,
+) -> anyhow::Result<()> {
+    let movie_ids = emby_db::repo::collections::list_library_movie_version_ids_by_tmdb_collection(
+        pool,
+        library_id,
+        tmdb_collection_id,
+    )
+    .await?;
+    let existing =
+        emby_db::repo::collections::find_by_tmdb_collection_id(pool, tmdb_collection_id).await?;
+    if existing.is_none() && movie_ids.len() < min_collection_items.max(1) {
+        return Ok(());
+    }
+
+    let collection_name = fallback_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("合集");
+    let (collection_id, created) = emby_db::repo::collections::upsert_tmdb_collection(
+        pool,
+        tmdb_collection_id,
+        collection_name,
+        None,
+        &movie_ids,
+    )
+    .await?;
+
+    if existing.as_ref().is_some_and(|row| row.is_locked) {
+        return Ok(());
+    }
+
+    let existing_overview_missing = existing
+        .as_ref()
+        .and_then(|row| row.overview.as_deref())
+        .map(str::trim)
+        .unwrap_or_default()
+        .is_empty();
+    let existing_image_tags =
+        emby_db::repo::images::list_owner_image_tags(pool, "Collection", &[collection_id]).await?;
+    let has_primary_image = existing_image_tags
+        .iter()
+        .any(|(_, image_type, _)| image_type.eq_ignore_ascii_case("Primary"));
+    let has_backdrop_image = existing_image_tags
+        .iter()
+        .any(|(_, image_type, _)| image_type.eq_ignore_ascii_case("Backdrop"));
+
+    if !created && !existing_overview_missing && has_primary_image {
+        return Ok(());
+    }
+
+    let owned_tmdb;
+    let tmdb = if let Some(provider) = shared_tmdb {
+        provider
+    } else {
+        // Best-effort collection metadata + artwork enrichment when TMDB API key is configured
+        // (DB runtime settings with environment fallback, matching AppConfig::from_env).
+        let settings = match emby_db::repo::settings::get_all(pool).await {
+            Ok(settings) => settings,
+            Err(error) => {
+                warn!(collection_id = %collection_id, %error, "Failed to read settings for TMDB collection enrichment");
+                HashMap::new()
+            }
+        };
+        let tmdb_key = settings
+            .get("tmdb_api_key")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                std::env::var("TMDB_API_KEY")
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            });
+        let Some(tmdb_key) = tmdb_key else {
+            return Ok(());
+        };
+        owned_tmdb =
+            crate::tmdb::TmdbProvider::with_proxy(tmdb_key, 2, proxy_url).with_language(language);
+        &owned_tmdb
+    };
+    if created || existing_overview_missing {
+        match tmdb
+            .get_collection_metadata(tmdb_collection_id, Some(language))
+            .await
+        {
+            Ok(meta) => {
+                let resolved_name = meta.title.as_deref().filter(|v| !v.trim().is_empty());
+                let resolved_overview = meta.overview.as_deref().filter(|v| !v.trim().is_empty());
+                let provider_ids = serde_json::json!({ "Tmdb": tmdb_collection_id });
+                if let Err(error) = emby_db::repo::collections::update_manual_metadata(
+                    pool,
+                    collection_id,
+                    resolved_name,
+                    resolved_overview,
+                    resolved_overview.is_some(),
+                    Some(&provider_ids),
+                    None,
+                )
+                .await
+                {
+                    warn!(collection_id = %collection_id, tmdb_collection_id, %error, "Failed to update automatic TMDB collection metadata");
+                }
+            }
+            Err(error) => {
+                warn!(collection_id = %collection_id, tmdb_collection_id, %error, "Failed to fetch TMDB collection metadata");
+            }
+        }
+    }
+    if !has_primary_image || !has_backdrop_image {
+        match tmdb.get_collection_images(tmdb_collection_id).await {
+            Ok(images) => match build_http_client(proxy_url) {
+                Ok(client) => {
+                    for (image_type, already_present) in [
+                        ("Primary", has_primary_image),
+                        ("Backdrop", has_backdrop_image),
+                    ] {
+                        if already_present {
+                            continue;
+                        }
+                        if let Some(img) = best_remote_image(&images, image_type, image_language, 0)
+                        {
+                            match download_image(&client, &img.url, cache_dir).await {
+                                Ok(stored) => {
+                                    if let Err(error) = upsert_owned_image(
+                                        pool,
+                                        "Collection",
+                                        collection_id,
+                                        image_type,
+                                        0,
+                                        &stored.path,
+                                        &stored.tag,
+                                        img.width,
+                                        img.height,
+                                    )
+                                    .await
+                                    {
+                                        warn!(collection_id = %collection_id, image_type, %error, "Failed to store TMDB collection image");
+                                    }
+                                }
+                                Err(error) => {
+                                    warn!(collection_id = %collection_id, image_type, %error, "Failed to download TMDB collection image");
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!(collection_id = %collection_id, %error, "Failed to build HTTP client for TMDB collection images");
+                }
+            },
+            Err(error) => {
+                warn!(collection_id = %collection_id, tmdb_collection_id, %error, "Failed to fetch TMDB collection images");
+            }
+        }
+    }
+    info!(
+        collection_id = %collection_id,
+        tmdb_collection_id,
+        created,
+        members = movie_ids.len(),
+        "Synced automatic TMDB movie collection"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_movie_tmdb_collection(
+    pool: &PgPool,
+    movie_version_id: Uuid,
+    tmdb_collection_id: &str,
+    fallback_name: Option<&str>,
+    min_collection_items: usize,
+    cache_dir: &Path,
+    language: &str,
+    image_language: &str,
+    proxy_url: Option<&str>,
+) -> anyhow::Result<()> {
+    let library_id: Option<Uuid> = sqlx::query_scalar(
+        r#"SELECT entity.library_id
+           FROM media_versions version
+           JOIN media_entities entity ON entity.id = version.entity_id
+           WHERE version.id = $1"#,
+    )
+    .bind(movie_version_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    let Some(library_id) = library_id else {
+        return Ok(());
+    };
+    sync_library_tmdb_collection(
+        pool,
+        library_id,
+        tmdb_collection_id,
+        fallback_name,
+        min_collection_items,
+        cache_dir,
+        language,
+        image_language,
+        proxy_url,
+        None,
+    )
+    .await
 }
 
 async fn item_provider_ids(
@@ -1816,106 +2845,96 @@ async fn tvdb_hierarchy_provider_key(
     })
 }
 
-async fn propagate_series_metadata(
+async fn propagate_series_name(
     pool: &PgPool,
     series_id: Uuid,
     series_name: &str,
-    image_tags: &serde_json::Value,
-    backdrop_tags: &serde_json::Value,
 ) -> sqlx::Result<()> {
-    let primary_tag = image_tags
-        .get("Primary")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let thumb_tag = series_thumb_tag(image_tags);
-    let logo_tag = image_tags
-        .get("Logo")
-        .and_then(|value| value.as_str())
-        .map(str::to_string);
-    let backdrop_tags: Vec<String> =
-        serde_json::from_value(backdrop_tags.clone()).unwrap_or_default();
-    let mut propagated = serde_json::Map::new();
-    propagated.insert("SeriesName".into(), serde_json::json!(series_name));
-    if let Some(primary_tag) = primary_tag {
-        propagated.insert(
-            "SeriesPrimaryImageItemId".into(),
-            serde_json::json!(series_id),
-        );
-        propagated.insert(
-            "SeriesPrimaryImageTag".into(),
-            serde_json::json!(&primary_tag),
-        );
-        propagated.insert(
-            "ParentPrimaryImageItemId".into(),
-            serde_json::json!(series_id),
-        );
-        propagated.insert(
-            "ParentPrimaryImageTag".into(),
-            serde_json::json!(primary_tag),
-        );
-    }
-    if let Some(thumb_tag) = thumb_tag {
-        propagated.insert("ParentThumbItemId".into(), serde_json::json!(series_id));
-        propagated.insert("ParentThumbImageTag".into(), serde_json::json!(thumb_tag));
-    }
-    if let Some(logo_tag) = logo_tag {
-        propagated.insert("ParentLogoItemId".into(), serde_json::json!(series_id));
-        propagated.insert("ParentLogoImageTag".into(), serde_json::json!(logo_tag));
-    }
-    if !backdrop_tags.is_empty() {
-        propagated.insert("ParentBackdropItemId".into(), serde_json::json!(series_id));
-        propagated.insert(
-            "ParentBackdropImageTags".into(),
-            serde_json::json!(backdrop_tags),
-        );
-    }
-    let managed_keys = vec![
-        "SeriesName",
-        "SeriesPrimaryImageItemId",
-        "SeriesPrimaryImageTag",
-        "ParentPrimaryImageItemId",
-        "ParentPrimaryImageTag",
-        "ParentThumbItemId",
-        "ParentThumbImageTag",
-        "ParentLogoItemId",
-        "ParentLogoImageTag",
-        "ParentBackdropItemId",
-        "ParentBackdropImageTags",
-    ];
-    let propagated = serde_json::Value::Object(propagated);
-
-    sqlx::query(
+    let mut tx = pool.begin().await?;
+    let updated_rows: Vec<(
+        Uuid,
+        String,
+        Option<String>,
+        Option<String>,
+        serde_json::Value,
+    )> = sqlx::query_as(
         r#"UPDATE media_entities
-           SET extra_data = (
-                   CASE
-                       WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
-                       THEN COALESCE(extra_data, '{}'::jsonb)
-                       ELSE '{}'::jsonb
-                   END - $2::text[]
-               ) || $3::jsonb,
-               date_modified = NOW()
-           WHERE series_id = $1
-             AND extra_data IS DISTINCT FROM ((
+               SET extra_data = jsonb_set(
                        CASE
                            WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
                            THEN COALESCE(extra_data, '{}'::jsonb)
                            ELSE '{}'::jsonb
-                       END - $2::text[]
-                   ) || $3::jsonb)"#,
+                       END,
+                       '{SeriesName}',
+                       to_jsonb($2::text),
+                       true
+                   ),
+                   date_modified = NOW()
+               WHERE series_id = $1
+                 AND (
+                       (CASE
+                            WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
+                            THEN COALESCE(extra_data, '{}'::jsonb)
+                            ELSE '{}'::jsonb
+                        END) ->> 'SeriesName'
+                   ) IS DISTINCT FROM $2
+               RETURNING id, name, original_title, sort_name, extra_data"#,
     )
     .bind(series_id)
-    .bind(managed_keys)
-    .bind(propagated)
-    .execute(pool)
+    .bind(series_name)
+    .fetch_all(&mut *tx)
     .await?;
+    refresh_entity_search_keys_tx(&mut tx, &updated_rows).await?;
+    tx.commit().await?;
     Ok(())
 }
 
-fn series_thumb_tag(image_tags: &serde_json::Value) -> Option<String> {
-    image_tags
-        .get("Thumb")
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
+async fn refresh_entity_search_keys_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rows: &[(
+        Uuid,
+        String,
+        Option<String>,
+        Option<String>,
+        serde_json::Value,
+    )],
+) -> sqlx::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut search_texts = Vec::with_capacity(rows.len());
+    let mut sort_names = Vec::with_capacity(rows.len());
+    for (id, name, original_title, sort_name, extra_data) in rows {
+        let (search_text, pinyin_sort_name) =
+            emby_db::repo::search_index::entity_search_and_sort_keys(
+                name,
+                original_title.as_deref(),
+                sort_name.as_deref(),
+                extra_data,
+            );
+        ids.push(*id);
+        search_texts.push(search_text);
+        sort_names.push(pinyin_sort_name);
+    }
+    sqlx::query(
+        r#"UPDATE media_entities AS target
+           SET search_text = updates.search_text,
+               pinyin_sort_name = updates.pinyin_sort_name
+           FROM UNNEST($1::uuid[], $2::text[], $3::text[])
+                AS updates(id, search_text, pinyin_sort_name)
+           WHERE target.id = updates.id
+             AND (
+                 target.search_text IS DISTINCT FROM updates.search_text
+                 OR target.pinyin_sort_name IS DISTINCT FROM updates.pinyin_sort_name
+             )"#,
+    )
+    .bind(&ids)
+    .bind(&search_texts)
+    .bind(&sort_names)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 async fn propagate_season_name(
@@ -1923,33 +2942,38 @@ async fn propagate_season_name(
     season_id: Uuid,
     season_name: &str,
 ) -> sqlx::Result<()> {
-    sqlx::query(
-        r#"UPDATE media_entities entity
-           SET extra_data = jsonb_set(
-                       CASE
-                           WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
-                           THEN COALESCE(extra_data, '{}'::jsonb)
-                           ELSE '{}'::jsonb
-                       END,
-                       '{SeasonName}',
-                       to_jsonb($2::text),
-                       true
-                   ),
-                   date_modified = NOW()
-           WHERE (entity.id = (SELECT entity_id FROM media_versions WHERE id = $1)
-                  OR entity.season_id = $1)
-             AND (
-                   (CASE
-                        WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
-                        THEN COALESCE(extra_data, '{}'::jsonb)
-                        ELSE '{}'::jsonb
-                    END) ->> 'SeasonName'
-               ) IS DISTINCT FROM $2"#,
-    )
-    .bind(season_id)
-    .bind(season_name)
-    .execute(pool)
-    .await?;
+    let mut tx = pool.begin().await?;
+    let updated_rows: Vec<(Uuid, String, Option<String>, Option<String>, serde_json::Value)> =
+        sqlx::query_as(
+            r#"UPDATE media_entities entity
+               SET extra_data = jsonb_set(
+                           CASE
+                               WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
+                               THEN COALESCE(extra_data, '{}'::jsonb)
+                               ELSE '{}'::jsonb
+                           END,
+                           '{SeasonName}',
+                           to_jsonb($2::text),
+                           true
+                       ),
+                       date_modified = NOW()
+               WHERE (entity.id = (SELECT entity_id FROM media_versions WHERE id = $1)
+                      OR entity.season_id = $1)
+                 AND (
+                       (CASE
+                            WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
+                            THEN COALESCE(extra_data, '{}'::jsonb)
+                            ELSE '{}'::jsonb
+                        END) ->> 'SeasonName'
+                   ) IS DISTINCT FROM $2
+               RETURNING entity.id, entity.name, entity.original_title, entity.sort_name, entity.extra_data"#,
+        )
+        .bind(season_id)
+        .bind(season_name)
+        .fetch_all(&mut *tx)
+        .await?;
+    refresh_entity_search_keys_tx(&mut tx, &updated_rows).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1963,13 +2987,12 @@ mod tests {
 
     use super::{
         ScrapeOptions, ScrapeSource, clean_title_and_year, image_requirements_satisfied,
-        local_image_type, metadata_result_priority, order_sources, person_id, series_thumb_tag,
+        local_image_type, metadata_result_priority, order_sources, person_id,
     };
     use crate::provider::{
         MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
         PersonInfo, RemoteImageResult,
     };
-    use serde_json::json;
 
     struct TestProvider(&'static str);
 
@@ -2057,45 +3080,293 @@ mod tests {
     }
 
     #[test]
-    fn series_thumb_requires_a_real_thumb_image() {
-        assert_eq!(series_thumb_tag(&json!({ "Primary": "poster-tag" })), None);
-        assert_eq!(
-            series_thumb_tag(&json!({ "Primary": "poster-tag", "Thumb": "thumb-tag" })),
-            Some("thumb-tag".into())
-        );
-    }
-
-    #[test]
     fn classifies_named_and_numbered_local_sidecar_images() {
         let media = Path::new("/media/Movie.mkv");
         assert_eq!(
-            local_image_type(Some(media), Path::new("/media/Movie-poster.jpg")),
+            local_image_type(
+                MediaType::Movie,
+                Some(media),
+                Path::new("/media/Movie-poster.jpg")
+            ),
             Some("Primary")
         );
         assert_eq!(
-            local_image_type(Some(media), Path::new("/media/Movie.fanart-2.png")),
+            local_image_type(
+                MediaType::Movie,
+                Some(media),
+                Path::new("/media/Movie.fanart-2.png")
+            ),
             Some("Backdrop")
         );
         assert_eq!(
-            local_image_type(Some(media), Path::new("/media/logo.png")),
+            local_image_type(MediaType::Movie, Some(media), Path::new("/media/logo.png")),
             Some("Logo")
         );
         assert_eq!(
-            local_image_type(Some(media), Path::new("/media/Movie-trailer.jpg")),
+            local_image_type(
+                MediaType::Movie,
+                Some(media),
+                Path::new("/media/Movie-trailer.jpg")
+            ),
             None
+        );
+        assert_eq!(
+            local_image_type(
+                MediaType::Episode,
+                Some(Path::new("/tv/Show/Season 01/Show S01E01.mkv")),
+                Path::new("/tv/Show/Season 01/Show S01E01-thumb.jpg")
+            ),
+            Some("Primary")
+        );
+        assert_eq!(
+            local_image_type(
+                MediaType::Movie,
+                Some(media),
+                Path::new("/media/Movie-thumb.jpg")
+            ),
+            Some("Thumb")
+        );
+        assert_eq!(
+            local_image_type(MediaType::Series, None, Path::new("/tv/Show/show.jpg")),
+            Some("Primary")
+        );
+        assert_eq!(
+            local_image_type(
+                MediaType::Season,
+                None,
+                Path::new("/tv/Show/season01-poster.jpg")
+            ),
+            Some("Primary")
+        );
+        assert_eq!(
+            local_image_type(MediaType::Movie, None, Path::new("/media/discart.png")),
+            Some("Disc")
+        );
+        assert_eq!(
+            local_image_type(MediaType::Movie, None, Path::new("/media/extrafanart.jpg")),
+            Some("Backdrop")
         );
     }
 
     #[test]
     fn remote_image_fetch_stops_only_after_every_supported_type_is_filled() {
+        let defaults = ScrapeOptions::default();
         let tags = HashMap::from([
             ("Primary".into(), "primary".into()),
             ("Logo".into(), "logo".into()),
             ("Thumb".into(), "thumb".into()),
             ("Banner".into(), "banner".into()),
         ]);
-        assert!(!image_requirements_satisfied(&tags, &[]));
-        assert!(image_requirements_satisfied(&tags, &["backdrop".into()]));
+        assert!(!image_requirements_satisfied(&tags, &[], &defaults));
+        assert!(image_requirements_satisfied(
+            &tags,
+            &["backdrop".into()],
+            &defaults
+        ));
+
+        let multi_backdrop = ScrapeOptions {
+            image_options: vec![
+                super::ImageOptionConfig {
+                    image_type: "Primary".into(),
+                    limit: 1,
+                    min_width: 0,
+                },
+                super::ImageOptionConfig {
+                    image_type: "Backdrop".into(),
+                    limit: 2,
+                    min_width: 1280,
+                },
+                super::ImageOptionConfig {
+                    image_type: "Logo".into(),
+                    limit: 0,
+                    min_width: 0,
+                },
+                super::ImageOptionConfig {
+                    image_type: "Thumb".into(),
+                    limit: 0,
+                    min_width: 0,
+                },
+                super::ImageOptionConfig {
+                    image_type: "Banner".into(),
+                    limit: 0,
+                    min_width: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        let only_primary = HashMap::from([("Primary".into(), "p".into())]);
+        assert!(!image_requirements_satisfied(
+            &only_primary,
+            &["b1".into()],
+            &multi_backdrop
+        ));
+        assert!(image_requirements_satisfied(
+            &only_primary,
+            &["b1".into(), "b2".into()],
+            &multi_backdrop
+        ));
+
+        // Partial Emby-style override (only Backdrop configured) keeps default Primary limit = 1.
+        let partial_override = ScrapeOptions {
+            image_options: vec![super::ImageOptionConfig {
+                image_type: "Backdrop".into(),
+                limit: 3,
+                min_width: 1280,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(partial_override.image_limit("Primary"), 1);
+        assert_eq!(partial_override.image_limit("Backdrop"), 3);
+        assert_eq!(partial_override.image_limit("Disc"), 0);
+    }
+
+    #[test]
+    fn image_ranking_respects_min_width_and_textless_preference() {
+        let small = RemoteImageResult {
+            url: "https://example.test/small.jpg".into(),
+            thumbnail_url: None,
+            image_type: "Backdrop".into(),
+            width: Some(640),
+            height: Some(360),
+            language: None,
+            provider_name: "TheMovieDb".into(),
+            rating: Some(9.0),
+            vote_count: Some(10),
+        };
+        let hd_zh = RemoteImageResult {
+            url: "https://example.test/zh.jpg".into(),
+            thumbnail_url: None,
+            image_type: "Backdrop".into(),
+            width: Some(1920),
+            height: Some(1080),
+            language: Some("zh".into()),
+            provider_name: "TheMovieDb".into(),
+            rating: Some(6.0),
+            vote_count: Some(5),
+        };
+        let hd_textless = RemoteImageResult {
+            url: "https://example.test/none.jpg".into(),
+            thumbnail_url: None,
+            image_type: "Backdrop".into(),
+            width: Some(1920),
+            height: Some(1080),
+            language: None,
+            provider_name: "TheMovieDb".into(),
+            rating: Some(7.0),
+            vote_count: Some(8),
+        };
+
+        let images = [small, hd_zh, hd_textless];
+        let ranked_zh = super::ranked_remote_images(&images, "Backdrop", "zh-CN", 1280);
+        assert_eq!(ranked_zh.len(), 2);
+        assert_eq!(ranked_zh[0].url, "https://example.test/zh.jpg");
+
+        let ranked_none = super::ranked_remote_images(&images, "Backdrop", "none", 1280);
+        assert_eq!(ranked_none.len(), 2);
+        assert_eq!(ranked_none[0].url, "https://example.test/none.jpg");
+    }
+
+    #[test]
+    fn local_artwork_destination_handles_movie_series_season_and_episode() {
+        use std::path::PathBuf;
+        assert_eq!(
+            super::local_artwork_destination(
+                Path::new("/media/movies/Matrix (1999)/Matrix.mkv"),
+                "Movie",
+                "Primary",
+                0,
+                "jpg",
+                false,
+                false
+            ),
+            Some(PathBuf::from("/media/movies/Matrix (1999)/poster.jpg"))
+        );
+        assert_eq!(
+            super::local_artwork_destination(
+                Path::new("/media/movies/Matrix.mkv"),
+                "Movie",
+                "Primary",
+                0,
+                "jpg",
+                false,
+                true
+            ),
+            Some(PathBuf::from("/media/movies/Matrix-poster.jpg"))
+        );
+        assert_eq!(
+            super::local_artwork_destination(
+                Path::new("/media/movies/Matrix (1999)/Matrix.mkv"),
+                "Movie",
+                "Backdrop",
+                1,
+                "jpg",
+                false,
+                false
+            ),
+            Some(PathBuf::from("/media/movies/Matrix (1999)/fanart1.jpg"))
+        );
+        assert_eq!(
+            super::local_artwork_destination(
+                Path::new("/media/movies/Matrix.mkv"),
+                "Movie",
+                "Backdrop",
+                0,
+                "jpg",
+                false,
+                true
+            ),
+            Some(PathBuf::from("/media/movies/Matrix-fanart.jpg"))
+        );
+        assert_eq!(
+            super::local_artwork_destination(
+                Path::new("/media/tv/Breaking Bad"),
+                "Series",
+                "Logo",
+                0,
+                "png",
+                false,
+                false
+            ),
+            Some(PathBuf::from("/media/tv/Breaking Bad/clearlogo.png"))
+        );
+        assert_eq!(
+            super::local_artwork_destination(
+                Path::new("/media/tv/Breaking Bad/Season 1"),
+                "Season",
+                "Primary",
+                0,
+                "jpg",
+                false,
+                false
+            ),
+            Some(PathBuf::from("/media/tv/Breaking Bad/Season 1/poster.jpg"))
+        );
+        assert_eq!(
+            super::local_artwork_destination(
+                Path::new("/media/tv/Breaking Bad/Season 1/S01E01.mkv"),
+                "Episode",
+                "Primary",
+                0,
+                "jpg",
+                false,
+                false
+            ),
+            Some(PathBuf::from(
+                "/media/tv/Breaking Bad/Season 1/S01E01-thumb.jpg"
+            ))
+        );
+        assert_eq!(
+            super::local_artwork_destination(
+                Path::new("/media/tv/Breaking Bad/Season 1/S01E01.mkv"),
+                "Episode",
+                "Backdrop",
+                0,
+                "jpg",
+                false,
+                false
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2164,7 +3435,25 @@ async fn compute_tag(path: &Path) -> String {
     format!("{:016x}", h.finish())
 }
 
-/// 插入或更新 images 表
+fn stage_image(
+    image_type: &str,
+    image_index: i32,
+    stored: &StoredImageBlob,
+    remote: &RemoteImageResult,
+) -> StagedImage {
+    StagedImage {
+        image_type: image_type.to_owned(),
+        image_index,
+        path: stored.path.to_string_lossy().into_owned(),
+        tag: stored.tag.clone(),
+        width: remote.width.and_then(|w| i32::try_from(w).ok()),
+        height: remote.height.and_then(|h| i32::try_from(h).ok()),
+        format: stored.format.clone(),
+        size: Some(stored.size),
+    }
+}
+
+/// 插入或更新 images 表（Entity 归属）
 async fn upsert_image(
     pool: &PgPool,
     entity_id: Uuid,
@@ -2174,7 +3463,33 @@ async fn upsert_image(
     tag: &str,
     width: Option<u32>,
     height: Option<u32>,
-) -> Result<(), sqlx::Error> {
+) -> emby_core::error::AppResult<()> {
+    upsert_owned_image(
+        pool,
+        "Entity",
+        entity_id,
+        image_type,
+        image_index,
+        path,
+        tag,
+        width,
+        height,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_owned_image(
+    pool: &PgPool,
+    owner_type: &str,
+    owner_id: Uuid,
+    image_type: &str,
+    image_index: i32,
+    path: &Path,
+    tag: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> emby_core::error::AppResult<()> {
     let path_str = path.to_string_lossy().to_string();
     let size = tokio::fs::metadata(path)
         .await
@@ -2186,18 +3501,19 @@ async fn upsert_image(
         .unwrap_or("jpg")
         .to_lowercase();
 
-    sqlx::query(
-        r#"INSERT INTO images (owner_type, owner_id, image_type, image_index, path, tag, width, height, size, format)
-           VALUES ('Entity', $1, $2, $3, $4, $5, $6, $7, $8, $9)
-           ON CONFLICT (owner_type, owner_id, image_type, image_index)
-           DO UPDATE SET path=$4, tag=$5, width=$6, height=$7, size=$8, format=$9"#,
+    emby_db::repo::images::upsert_owner_image(
+        pool,
+        owner_type,
+        owner_id,
+        image_type,
+        (image_type != "Backdrop").then_some(image_index),
+        &path_str,
+        tag,
+        width.and_then(|value| i32::try_from(value).ok()),
+        height.and_then(|value| i32::try_from(value).ok()),
+        size,
+        &ext,
     )
-    .bind(entity_id).bind(image_type).bind(image_index)
-    .bind(&path_str).bind(tag)
-    .bind(width.and_then(|value| i32::try_from(value).ok()))
-    .bind(height.and_then(|value| i32::try_from(value).ok()))
-    .bind(size).bind(&ext)
-    .execute(pool)
     .await?;
     Ok(())
 }

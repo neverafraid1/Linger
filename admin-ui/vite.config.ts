@@ -1,8 +1,9 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   // 设置 base 为 /web/，让资源路径正确
   base: '/web/',
   // 构建输出到 ../web，服务器直接托管
@@ -27,11 +28,13 @@ export default defineConfig({
       '/Encoding': 'http://localhost:8096',
       '/Environment': 'http://localhost:8096',
       '/Genres': 'http://localhost:8096',
-      '/Linger': 'http://localhost:8096',
+      '/Linlang': 'http://localhost:8096',
       '/Localization': 'http://localhost:8096',
       '/Persons': 'http://localhost:8096',
       '/Playlists': 'http://localhost:8096',
       '/ScheduledTasks': 'http://localhost:8096',
+      '/Setup': 'http://localhost:8096',
+      '/Shows': 'http://localhost:8096',
       '/Studios': 'http://localhost:8096',
       '/socket': { target: 'ws://localhost:8096', ws: true },
     }

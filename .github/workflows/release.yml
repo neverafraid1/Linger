@@ -21,9 +21,9 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository_owner }}/linger
+  IMAGE_NAME: ${{ github.repository_owner }}/linlang
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
-  PACKAGE_DESCRIPTION: "Linger 是使用 Rust 编写、兼容 Emby 客户端的视频媒体服务器，支持电影、剧集、本地视频和 STRM 媒体库。"
+  PACKAGE_DESCRIPTION: "Linlang 是使用 Rust 编写、兼容 Emby 客户端的视频媒体服务器，支持电影、剧集、本地视频和 STRM 媒体库。"
 
 jobs:
   verify:
@@ -108,7 +108,7 @@ jobs:
           # Prefer FFmpeg's canonical Git server. GitHub mirrors the same tags
           # and covers routes where git.ffmpeg.org is unreachable or throttled.
           # If neither endpoint responds, retain the version used by the last
-          # successful release instead of blocking an unrelated Linger release.
+          # successful release instead of blocking an unrelated Linlang release.
           fallback_version="9.0"
           version="$(resolve_version https://git.ffmpeg.org/ffmpeg.git || true)"
           if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
@@ -181,7 +181,7 @@ jobs:
           if docker pull --platform "$PLATFORM" "$cache_image" >/dev/null 2>&1; then
             cached_version="$(
               docker image inspect \
-                --format '{{ index .Config.Labels "io.linger.ffmpeg.version" }}' \
+                --format '{{ index .Config.Labels "io.linlang.ffmpeg.version" }}' \
                 "$cache_image" 2>/dev/null || true
             )"
             if [[ "$cached_version" == "$FFMPEG_VERSION" ]]; then
@@ -197,7 +197,7 @@ jobs:
           if docker pull --platform "$PLATFORM" "$previous_image" >/dev/null 2>&1; then
             previous_version="$(
               docker image inspect \
-                --format '{{ index .Config.Labels "io.linger.ffmpeg.version" }}' \
+                --format '{{ index .Config.Labels "io.linlang.ffmpeg.version" }}' \
                 "$previous_image" 2>/dev/null || true
             )"
             if [[ "$previous_version" == "$FFMPEG_VERSION" ]]; then
@@ -262,11 +262,11 @@ jobs:
             org.opencontainers.image.description=${{ env.PACKAGE_DESCRIPTION }}
             org.opencontainers.image.licenses=SSPL-1.0
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            io.linger.ffmpeg.version=${{ needs.resolve_ffmpeg.outputs.version }}
+            io.linlang.ffmpeg.version=${{ needs.resolve_ffmpeg.outputs.version }}
           build-args: |
             BUILD_MODE=release
-            LINGER_VERSION=${{ env.RELEASE_TAG }}
-            LINGER_GIT_REVISION=${{ steps.source.outputs.revision }}
+            LINLANG_VERSION=${{ env.RELEASE_TAG }}
+            LINLANG_GIT_REVISION=${{ steps.source.outputs.revision }}
           # Use GitHub Actions Cache instead of a private GHCR cache package to
           # stay within the free 10 GiB LRU-evicted Actions cache tier and avoid
           # private Packages storage charges.
@@ -318,32 +318,32 @@ jobs:
           container_id="$(docker create "$PUBLISHED_IMAGE")"
           trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true; rm -rf "$verify_dir"' EXIT
 
-          docker cp "${container_id}:/app/linger-server" "${verify_dir}/linger-server"
-          binary_description="$(file "${verify_dir}/linger-server")"
+          docker cp "${container_id}:/app/linlang-server" "${verify_dir}/linlang-server"
+          binary_description="$(file "${verify_dir}/linlang-server")"
           echo "$binary_description"
           if grep -q 'not stripped' <<< "$binary_description" \
             || ! grep -qw 'stripped' <<< "$binary_description"; then
             echo '::error::Published server binary still contains symbols or debug information.'
             exit 1
           fi
-          if readelf --dynamic "${verify_dir}/linger-server" \
+          if readelf --dynamic "${verify_dir}/linlang-server" \
             | grep -Eq 'Shared library: \[lib(avdevice|avfilter|swscale|swresample)'; then
             echo '::error::Server directly links an unused FFmpeg feature library.'
             exit 1
           fi
 
           docker run --rm --entrypoint /bin/sh "$PUBLISHED_IMAGE" -ec '
-            test -f /usr/share/doc/linger/LICENSE
-            grep -q "Server Side Public License" /usr/share/doc/linger/LICENSE
-            test ! -e /usr/share/doc/linger/README.md
-            test ! -e /usr/share/doc/linger/docker-compose.yml
+            test -f /usr/share/doc/linlang/LICENSE
+            grep -q "Server Side Public License" /usr/share/doc/linlang/LICENSE
+            test ! -e /usr/share/doc/linlang/README.md
+            test ! -e /usr/share/doc/linlang/docker-compose.yml
             for path in /usr/local/cargo /app/target /app/crates /app/admin-ui; do
               if [ -e "$path" ]; then
                 echo "Unexpected build or source path in published image: $path" >&2
                 exit 1
               fi
             done
-            unexpected_files="$(find /app /usr/share/doc/linger -type f \
+            unexpected_files="$(find /app /usr/share/doc/linlang -type f \
               \( -name "*.rs" -o -name "*.rlib" -o -name "*.rmeta" \
                  -o -name "*.ts" -o -name "*.tsx" -o -name "*.map" \) -print)"
             if [ -n "$unexpected_files" ]; then

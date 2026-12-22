@@ -7,6 +7,7 @@ pub mod devices;
 pub mod display;
 pub mod emby_migration;
 pub mod encoding;
+pub mod enhancements;
 pub mod environment;
 pub mod images;
 pub mod items;

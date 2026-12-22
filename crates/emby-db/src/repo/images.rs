@@ -1,6 +1,6 @@
 //! Image record integrity and denormalized item image tags.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::ErrorKind;
 
 use futures_util::{StreamExt, stream};
@@ -11,8 +11,6 @@ use uuid::Uuid;
 #[derive(Debug, sqlx::FromRow)]
 struct StoredImagePath {
     id: Uuid,
-    owner_id: Uuid,
-    owner_type: String,
     path: String,
 }
 
@@ -39,7 +37,7 @@ pub async fn prune_missing_files_for_entity(
     entity_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
     let rows: Vec<StoredImagePath> = sqlx::query_as(
-        r#"SELECT i.id, i.owner_id, i.owner_type, i.path
+        r#"SELECT i.id, i.path
            FROM images i
            WHERE i.owner_type = 'Entity' AND i.owner_id = $1
            ORDER BY i.image_type, i.image_index"#,
@@ -73,24 +71,23 @@ pub async fn prune_missing_files_for_entity(
         return Ok(0);
     }
 
-    let image_ids: Vec<Uuid> = missing.iter().map(|row| row.id).collect();
-    let affected_items: HashSet<Uuid> = missing
-        .iter()
-        .filter(|row| row.owner_type == "Entity")
-        .map(|row| row.owner_id)
-        .collect();
-
-    let mut transaction = pool.begin().await?;
-    let removed = sqlx::query("DELETE FROM images WHERE id = ANY($1)")
-        .bind(&image_ids)
-        .execute(&mut *transaction)
-        .await?
-        .rows_affected();
-
-    for entity_id in affected_items {
-        sync_entity_image_tags_in_transaction(&mut transaction, entity_id).await?;
-    }
-    transaction.commit().await?;
+    let (image_ids, paths): (Vec<_>, Vec<_>) =
+        missing.into_iter().map(|row| (row.id, row.path)).unzip();
+    let mut tx = pool.begin().await?;
+    lock_image_owner(&mut tx, "Entity", entity_id).await?;
+    let types: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM images i USING UNNEST($1::uuid[], $2::text[]) AS missing(id, path)
+         WHERE i.id = missing.id AND i.path = missing.path AND i.owner_type = 'Entity'
+           AND i.owner_id = $3 RETURNING i.image_type",
+    )
+    .bind(&image_ids)
+    .bind(&paths)
+    .bind(entity_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let removed = types.len() as u64;
+    finish_image_deletion(&mut tx, "Entity", entity_id, types).await?;
+    tx.commit().await?;
     Ok(removed)
 }
 
@@ -98,118 +95,127 @@ pub async fn prune_missing_files_for_entity(
 pub async fn delete_missing_file_record(
     pool: &PgPool,
     image_id: Uuid,
+    observed_path: &str,
     owner_type: &str,
     owner_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    let mut transaction = pool.begin().await?;
-    let removed =
-        sqlx::query("DELETE FROM images WHERE id = $1 AND owner_type = $2 AND owner_id = $3")
-            .bind(image_id)
-            .bind(owner_type)
-            .bind(owner_id)
-            .execute(&mut *transaction)
-            .await?
-            .rows_affected()
-            > 0;
-
-    if removed && owner_type == "Entity" {
-        sync_entity_image_tags_in_transaction(&mut transaction, owner_id).await?;
-    }
-    transaction.commit().await?;
+    let mut tx = pool.begin().await?;
+    lock_image_owner(&mut tx, owner_type, owner_id).await?;
+    let types: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM images WHERE id = $1 AND owner_type = $2 AND owner_id = $3 AND path = $4 RETURNING image_type",
+    )
+    .bind(image_id)
+    .bind(owner_type)
+    .bind(owner_id)
+    .bind(observed_path)
+    .fetch_all(&mut *tx)
+    .await?;
+    let removed = !types.is_empty();
+    finish_image_deletion(&mut tx, owner_type, owner_id, types).await?;
+    tx.commit().await?;
     Ok(removed)
 }
 
-pub async fn sync_item_image_tags(pool: &PgPool, item_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        r#"WITH target AS (
-               SELECT entity_id FROM media_versions WHERE id = $1
-           ), image_rows AS (
-               SELECT image.owner_id, image.image_type, image.image_index, image.tag
-               FROM images AS image
-               JOIN target ON target.entity_id = image.owner_id
-               WHERE image.owner_type = 'Entity'
-           ), primary_tags AS (
-               SELECT owner_id,
-                      jsonb_object_agg(image_type, tag ORDER BY image_index) AS image_tags
-               FROM (
-                   SELECT DISTINCT ON (owner_id, image_type) owner_id, image_type, image_index, tag
-                   FROM image_rows
-                   WHERE lower(image_type) <> 'backdrop'
-                   ORDER BY owner_id, image_type, image_index
-               ) AS first_per_type
-               GROUP BY owner_id
-           ), backdrop_tags AS (
-               SELECT owner_id, jsonb_agg(tag ORDER BY image_index) AS backdrop_image_tags
-               FROM image_rows
-               WHERE lower(image_type) = 'backdrop'
-               GROUP BY owner_id
-           )
-           UPDATE media_entities AS entity
-           SET image_tags = COALESCE(primary_tags.image_tags, '{}'::jsonb),
-               backdrop_image_tags = COALESCE(backdrop_tags.backdrop_image_tags, '[]'::jsonb),
-               date_modified = NOW()
-           FROM target
-           LEFT JOIN primary_tags ON primary_tags.owner_id = target.entity_id
-           LEFT JOIN backdrop_tags ON backdrop_tags.owner_id = target.entity_id
-           WHERE entity.id = target.entity_id"#,
+/// Prune stale artwork files for the entity owning `version_id` and return its
+/// current `(image_tags, backdrop_image_tags)` JSONB columns.
+pub async fn get_entity_image_tags(
+    pool: &PgPool,
+    version_id: Uuid,
+) -> emby_core::error::AppResult<Option<(serde_json::Value, serde_json::Value)>> {
+    let Some(entity_id) =
+        sqlx::query_scalar::<_, Uuid>("SELECT entity_id FROM media_versions WHERE id = $1")
+            .bind(version_id)
+            .fetch_optional(pool)
+            .await?
+    else {
+        return Ok(None);
+    };
+    prune_missing_files_for_entity(pool, entity_id).await?;
+    let values = sqlx::query_as::<_, (serde_json::Value, serde_json::Value)>(
+        "SELECT image_tags, backdrop_image_tags FROM media_entities WHERE id = $1",
     )
-    .bind(item_id)
-    .execute(pool)
+    .bind(entity_id)
+    .fetch_optional(pool)
     .await?;
+    Ok(values)
+}
+
+/// Serialize all `Entity` image table mutations and denormalized `media_entities`
+/// tag refreshes for the same canonical entity so concurrent image writes/deletes
+/// cannot lose tags or race on `media_entities.image_tags`.
+async fn lock_entity_images_advisory(
+    transaction: &mut Transaction<'_, Postgres>,
+    entity_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("entity-images:{entity_id}"))
+        .execute(&mut **transaction)
+        .await?;
     Ok(())
 }
 
-/// Refresh denormalized artwork tags for a canonical media entity.
-pub async fn sync_entity_image_tags(pool: &PgPool, entity_id: Uuid) -> Result<(), sqlx::Error> {
-    sync_entity_image_tags_many(pool, &[entity_id]).await
+/// Serialize mutations before reading indices, always locking the owner before its images.
+async fn lock_image_owner(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_type: &str,
+    owner_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let sql = match owner_type {
+        "Entity" => {
+            lock_entity_images_advisory(tx, owner_id).await?;
+            "SELECT id FROM media_entities WHERE id = $1 FOR NO KEY UPDATE"
+        }
+        "Collection" => "SELECT id FROM collections WHERE id = $1 FOR NO KEY UPDATE",
+        "Library" => "SELECT id FROM libraries WHERE id = $1 FOR NO KEY UPDATE",
+        "Genre" => "SELECT id FROM taxonomy_items WHERE id = $1 FOR NO KEY UPDATE",
+        "User" => "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE",
+        _ => {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("owner-images:{owner_type}:{owner_id}"))
+                .execute(&mut **tx)
+                .await?;
+            return Ok(());
+        }
+    };
+    sqlx::query(sql).bind(owner_id).fetch_one(&mut **tx).await?;
+    Ok(())
 }
 
-/// Refresh artwork tags for a bounded batch of canonical entities.  Importers
-/// can touch tens of thousands of Emby records; issuing one transaction per
-/// image would turn an otherwise sequential file copy into a database storm.
-pub async fn sync_entity_image_tags_many(
-    pool: &PgPool,
-    entity_ids: &[Uuid],
+async fn finish_image_deletion(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_type: &str,
+    owner_id: Uuid,
+    types: Vec<String>,
 ) -> Result<(), sqlx::Error> {
-    if entity_ids.is_empty() {
+    if types.is_empty() {
         return Ok(());
     }
+    // Stage dense ranks as -1, -2, ... so neither update can collide with a live index.
     sqlx::query(
-        r#"WITH selected AS (
-               SELECT DISTINCT UNNEST($1::uuid[]) AS entity_id
-           ), image_rows AS (
-               SELECT image.owner_id, image.image_type, image.image_index, image.tag
-               FROM images AS image
-               JOIN selected ON selected.entity_id = image.owner_id
-               WHERE image.owner_type = 'Entity'
-           ), primary_tags AS (
-               SELECT owner_id,
-                      jsonb_object_agg(image_type, tag ORDER BY image_index) AS image_tags
-               FROM (
-                   SELECT DISTINCT ON (owner_id, image_type) owner_id, image_type, image_index, tag
-                   FROM image_rows
-                   WHERE lower(image_type) <> 'backdrop'
-                   ORDER BY owner_id, image_type, image_index
-               ) AS first_per_type
-               GROUP BY owner_id
-           ), backdrop_tags AS (
-               SELECT owner_id, jsonb_agg(tag ORDER BY image_index) AS backdrop_image_tags
-               FROM image_rows
-               WHERE lower(image_type) = 'backdrop'
-               GROUP BY owner_id
+        r#"WITH ranked AS (
+               SELECT id, row_number() OVER (PARTITION BY image_type ORDER BY image_index) AS n
+               FROM images WHERE owner_type = $1 AND owner_id = $2 AND image_type = ANY($3)
            )
-           UPDATE media_entities AS entity
-           SET image_tags = COALESCE(primary_tags.image_tags, '{}'::jsonb),
-               backdrop_image_tags = COALESCE(backdrop_tags.backdrop_image_tags, '[]'::jsonb),
-               date_modified = NOW()
-           FROM selected
-           LEFT JOIN primary_tags ON primary_tags.owner_id = selected.entity_id
-           LEFT JOIN backdrop_tags ON backdrop_tags.owner_id = selected.entity_id
-           WHERE entity.id = selected.entity_id"#,
+           UPDATE images i SET image_index = -ranked.n
+           FROM ranked WHERE i.id = ranked.id AND i.image_index <> ranked.n - 1"#,
     )
-    .bind(entity_ids)
-    .execute(pool)
+    .bind(owner_type)
+    .bind(owner_id)
+    .bind(&types)
+    .execute(&mut **tx)
     .await?;
+    sqlx::query(
+        "UPDATE images SET image_index = -image_index - 1
+         WHERE owner_type = $1 AND owner_id = $2 AND image_type = ANY($3) AND image_index < 0",
+    )
+    .bind(owner_type)
+    .bind(owner_id)
+    .bind(&types)
+    .execute(&mut **tx)
+    .await?;
+    if owner_type == "Entity" {
+        sync_entity_image_tags_in_transaction(tx, owner_id).await?;
+    }
     Ok(())
 }
 
@@ -330,68 +336,24 @@ pub async fn delete_owner_images(
     image_type: &str,
     image_index: Option<i32>,
 ) -> emby_core::error::AppResult<Vec<String>> {
-    if owner_type == "Entity" {
-        let mut tx = pool.begin().await?;
-        let paths: Vec<String> = if let Some(index) = image_index {
-            sqlx::query_scalar(
-                "DELETE FROM images WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 AND image_index = $4 RETURNING path",
-            )
-            .bind(owner_type)
-            .bind(owner_id)
-            .bind(image_type)
-            .bind(index)
-            .fetch_all(&mut *tx)
-            .await?
-        } else {
-            sqlx::query_scalar(
-                "DELETE FROM images WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 RETURNING path",
-            )
-            .bind(owner_type)
-            .bind(owner_id)
-            .bind(image_type)
-            .fetch_all(&mut *tx)
-            .await?
-        };
-        sync_entity_image_tags_in_transaction(&mut tx, owner_id).await?;
-        tx.commit().await?;
-        return Ok(paths);
-    }
-
-    let paths: Vec<String> = if let Some(index) = image_index {
-        sqlx::query_scalar(
-            "DELETE FROM images WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 AND image_index = $4 RETURNING path",
-        )
-        .bind(owner_type)
-        .bind(owner_id)
-        .bind(image_type)
-        .bind(index)
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query_scalar(
-            "DELETE FROM images WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 RETURNING path",
-        )
-        .bind(owner_type)
-        .bind(owner_id)
-        .bind(image_type)
-        .fetch_all(pool)
-        .await?
-    };
-    Ok(paths)
-}
-
-pub async fn delete_all_owner_images(
-    pool: &PgPool,
-    owner_type: &str,
-    owner_id: Uuid,
-) -> emby_core::error::AppResult<Vec<String>> {
-    let paths: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM images WHERE owner_type = $1 AND owner_id = $2 RETURNING path",
+    let mut tx = pool.begin().await?;
+    lock_image_owner(&mut tx, owner_type, owner_id).await?;
+    let paths = sqlx::query_scalar(
+        "DELETE FROM images WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3
+         AND ($4::int IS NULL OR image_index = $4) RETURNING path",
     )
     .bind(owner_type)
     .bind(owner_id)
-    .fetch_all(pool)
+    .bind(image_type)
+    .bind(image_index)
+    .fetch_all(&mut *tx)
     .await?;
+    if image_index.is_some() && !paths.is_empty() {
+        finish_image_deletion(&mut tx, owner_type, owner_id, vec![image_type.to_owned()]).await?;
+    } else if owner_type == "Entity" {
+        sync_entity_image_tags_in_transaction(&mut tx, owner_id).await?;
+    }
+    tx.commit().await?;
     Ok(paths)
 }
 
@@ -432,12 +394,10 @@ pub async fn swap_owner_image_index(
 ) -> emby_core::error::AppResult<bool> {
     let temp_index = i32::MIN;
     let mut tx = pool.begin().await?;
-    // Serialize swaps for this owner/image_type so concurrent swaps cannot
-    // collide on the temporary sentinel index or deadlock on reversed pairs.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("owner-images:{owner_type}:{owner_id}:{image_type}"))
-        .execute(&mut *tx)
-        .await?;
+    if index < 0 || new_index < 0 {
+        return Ok(false);
+    }
+    lock_image_owner(&mut tx, owner_type, owner_id).await?;
     let _: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM images WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 ORDER BY image_index FOR UPDATE",
     )
@@ -556,45 +516,66 @@ pub async fn get_dimensions_by_path(
     Ok(row)
 }
 
+/// Passing None appends under the owner lock. Explicit indices replace only that slot.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_owner_image(
     pool: &PgPool,
     owner_type: &str,
     owner_id: Uuid,
     image_type: &str,
-    image_index: i32,
+    image_index: impl Into<Option<i32>>,
     path: &str,
     tag: &str,
     width: Option<i32>,
     height: Option<i32>,
-    size: i64,
+    size: impl Into<Option<i64>>,
     format: &str,
-) -> emby_core::error::AppResult<()> {
+) -> emby_core::error::AppResult<i32> {
+    let mut tx = pool.begin().await?;
+    lock_image_owner(&mut tx, owner_type, owner_id).await?;
+    let index = match image_index.into() {
+        Some(index) if index < 0 => {
+            return Err(emby_core::error::AppError::ValidationError(
+                "Invalid image index".into(),
+            ));
+        }
+        Some(index) => index,
+        None => {
+            sqlx::query_scalar(
+                "SELECT COALESCE(MAX(image_index) + 1, 0) FROM images
+             WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3",
+            )
+            .bind(owner_type)
+            .bind(owner_id)
+            .bind(image_type)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+    };
+    let image = StagedImage {
+        image_type: image_type.to_owned(),
+        image_index: index,
+        path: path.to_owned(),
+        tag: tag.to_owned(),
+        width,
+        height,
+        size: size.into(),
+        format: format.to_owned(),
+    };
+    write_image(&mut tx, owner_type, owner_id, &image).await?;
     if owner_type == "Entity" {
-        let mut tx = pool.begin().await?;
-        sqlx::query(
-            r#"INSERT INTO images (owner_type, owner_id, image_type, image_index, path, tag, width, height, size, format)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-               ON CONFLICT (owner_type, owner_id, image_type, image_index)
-               DO UPDATE SET path=$5, tag=$6, width=$7, height=$8, size=$9, format=$10"#,
-        )
-        .bind(owner_type)
-        .bind(owner_id)
-        .bind(image_type)
-        .bind(image_index)
-        .bind(path)
-        .bind(tag)
-        .bind(width)
-        .bind(height)
-        .bind(size)
-        .bind(format)
-        .execute(&mut *tx)
-        .await?;
         sync_entity_image_tags_in_transaction(&mut tx, owner_id).await?;
-        tx.commit().await?;
-        return Ok(());
     }
+    tx.commit().await?;
+    Ok(index)
+}
 
+async fn write_image(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_type: &str,
+    owner_id: Uuid,
+    image: &StagedImage,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"INSERT INTO images (owner_type, owner_id, image_type, image_index, path, tag, width, height, size, format)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -603,17 +584,55 @@ pub async fn upsert_owner_image(
     )
     .bind(owner_type)
     .bind(owner_id)
-    .bind(image_type)
-    .bind(image_index)
-    .bind(path)
-    .bind(tag)
-    .bind(width)
-    .bind(height)
-    .bind(size)
-    .bind(format)
-    .execute(pool)
+    .bind(&image.image_type)
+    .bind(image.image_index)
+    .bind(&image.path)
+    .bind(&image.tag)
+    .bind(image.width)
+    .bind(image.height)
+    .bind(image.size)
+    .bind(&image.format)
+    .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+pub struct StagedImage {
+    pub image_type: String,
+    pub image_index: i32,
+    pub path: String,
+    pub tag: String,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub size: Option<i64>,
+    pub format: String,
+}
+
+/// Replace only types with successful downloads and publish their tags atomically.
+pub async fn replace_entity_images(
+    pool: &PgPool,
+    entity_id: Uuid,
+    images: &[StagedImage],
+) -> Result<Vec<String>, sqlx::Error> {
+    let types: Vec<_> = images
+        .iter()
+        .map(|image| image.image_type.as_str())
+        .collect();
+    let mut tx = pool.begin().await?;
+    lock_image_owner(&mut tx, "Entity", entity_id).await?;
+    let paths = sqlx::query_scalar(
+        "DELETE FROM images WHERE owner_type = 'Entity' AND owner_id = $1 AND image_type = ANY($2) RETURNING path",
+    )
+    .bind(entity_id)
+    .bind(&types)
+    .fetch_all(&mut *tx)
+    .await?;
+    for image in images {
+        write_image(&mut tx, "Entity", entity_id, image).await?;
+    }
+    sync_entity_image_tags_in_transaction(&mut tx, entity_id).await?;
+    tx.commit().await?;
+    Ok(paths)
 }
 
 /// List every cached artwork path currently referenced by either `images` or `people`

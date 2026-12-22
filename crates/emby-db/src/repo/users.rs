@@ -202,21 +202,39 @@ pub async fn update_policy_and_revoke_sessions(
 
     if revoke_all_tokens {
         sqlx::query(
-            r#"DELETE FROM session_access_tokens AS tokens
-               USING sessions
-               WHERE tokens.session_id = sessions.id
-                 AND sessions.user_id = $1"#,
+            r#"WITH revoked AS (
+                   DELETE FROM session_access_tokens AS tokens
+                   USING sessions
+                   WHERE tokens.session_id = sessions.id
+                     AND sessions.user_id = $1
+                   RETURNING tokens.session_id
+               )
+               UPDATE sessions
+               SET is_active = FALSE,
+                   now_playing_item_id = NULL,
+                   now_playing_position_ticks = NULL
+               WHERE user_id = $1
+                  OR id IN (SELECT session_id FROM revoked)"#,
         )
         .bind(id)
         .execute(&mut *tx)
         .await?;
     } else if let Some(allowed_devices) = enabled_devices {
         sqlx::query(
-            r#"DELETE FROM session_access_tokens AS tokens
-               USING sessions
-               WHERE tokens.session_id = sessions.id
-                 AND sessions.user_id = $1
-                 AND NOT (sessions.device_id = ANY($2))"#,
+            r#"WITH revoked AS (
+                   DELETE FROM session_access_tokens AS tokens
+                   USING sessions
+                   WHERE tokens.session_id = sessions.id
+                     AND sessions.user_id = $1
+                     AND NOT (sessions.device_id = ANY($2))
+                   RETURNING tokens.session_id
+               )
+               UPDATE sessions
+               SET is_active = FALSE,
+                   now_playing_item_id = NULL,
+                   now_playing_position_ticks = NULL
+               WHERE (user_id = $1 AND NOT (device_id = ANY($2)))
+                  OR id IN (SELECT session_id FROM revoked)"#,
         )
         .bind(id)
         .bind(allowed_devices)
@@ -224,19 +242,6 @@ pub async fn update_policy_and_revoke_sessions(
         .await?;
     }
     tx.commit().await?;
-    Ok(())
-}
-
-pub async fn update_configuration(
-    pool: &PgPool,
-    id: Uuid,
-    configuration: &JsonValue,
-) -> AppResult<()> {
-    sqlx::query("UPDATE users SET configuration = $2 WHERE id = $1")
-        .bind(id)
-        .bind(configuration)
-        .execute(pool)
-        .await?;
     Ok(())
 }
 
@@ -299,50 +304,8 @@ where
     Ok(true)
 }
 
-/// Atomically update a user's optional display name and configuration in one statement.
-pub async fn update_name_and_configuration(
-    pool: &PgPool,
-    id: Uuid,
-    name: Option<&str>,
-    configuration: &JsonValue,
-) -> AppResult<()> {
-    sqlx::query("UPDATE users SET name = COALESCE($2, name), configuration = $3 WHERE id = $1")
-        .bind(id)
-        .bind(name)
-        .bind(configuration)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-pub async fn update_name(pool: &PgPool, id: Uuid, name: &str) -> AppResult<()> {
-    sqlx::query("UPDATE users SET name = $2 WHERE id = $1")
-        .bind(id)
-        .bind(name)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-pub async fn set_disabled(pool: &PgPool, id: Uuid, disabled: bool) -> AppResult<()> {
-    sqlx::query("UPDATE users SET is_disabled = $2 WHERE id = $1")
-        .bind(id)
-        .bind(disabled)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 pub async fn touch_login(pool: &PgPool, id: Uuid) -> AppResult<()> {
     sqlx::query("UPDATE users SET last_login_at = NOW(), last_activity_at = NOW() WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-pub async fn touch_activity(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    sqlx::query("UPDATE users SET last_activity_at = NOW() WHERE id = $1")
         .bind(id)
         .execute(pool)
         .await?;

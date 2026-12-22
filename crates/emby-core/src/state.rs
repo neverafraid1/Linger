@@ -1,11 +1,19 @@
-use crate::{cache::RedisCache, config::AppConfig};
+use crate::{
+    cache::{RedisCache, RedisCacheError},
+    concurrency::{DynamicGate, RemoteStrmThrottle},
+    config::{
+        AppConfig, DEFAULT_IO_SEMAPHORE_LIMIT, DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT,
+        DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS, auto_probe_concurrency,
+    },
+};
+use bytes::Bytes;
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Notify, RwLock, Semaphore, mpsc, watch};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, watch};
 use uuid::Uuid;
 
 // Media-read payloads are intentionally short lived (currently at most one
@@ -17,6 +25,36 @@ const LOCAL_SHARED_SESSION_TTL: Duration = Duration::from_secs(5);
 const LOCAL_SESSION_CACHE_LIMIT: usize = 16_384;
 const LOCAL_DEVICE_DISABLED_CACHE_LIMIT: usize = 16_384;
 const LOCAL_PUBLIC_RESOURCE_ID_CACHE_LIMIT: usize = 262_144;
+// Detail JSON can be tens of KiB for a title with streams, chapters and cast.
+// Keep the process-local hot layer explicitly bounded and owned by AppState so
+// background workers (scans, metadata queue, playstate flusher) invalidate it
+// coherently alongside Redis.
+const LOCAL_ITEM_DETAIL_CACHE_LIMIT: usize = 1024;
+const LOG_BROADCAST_CAPACITY: usize = 512;
+
+#[derive(Clone)]
+struct LocalItemDetailCacheEntry {
+    value: LocalItemDetailCacheValue,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+enum LocalItemDetailCacheValue {
+    Json(serde_json::Value),
+    Encoded(Bytes),
+}
+
+/// Live per-session WebSocket registration. Keeping the only broadcast `Sender`
+/// inside `AppState::ws_connections` (never cloned into the socket task) ensures
+/// revoking a session, user, or device immediately closes the socket's receiver.
+#[derive(Clone)]
+pub struct WsSessionConnection {
+    pub connection_id: u64,
+    pub user_id: Uuid,
+    pub device_id: String,
+    token_hash: [u8; 32],
+    pub tx: broadcast::Sender<String>,
+}
 
 /// Identifies which backing table owns an externally addressable Emby resource
 /// ID allocated from the shared `public_media_id_seq` sequence.
@@ -34,8 +72,90 @@ pub struct MediaResourceRef {
     pub id: Uuid,
 }
 
+pub const ENHANCEMENTS_SETTING_KEY: &str = "linlang_enhancements_v1";
+
+/// Where probed technical media info should be persisted as `-mediainfo.json`
+/// (StrmAssistant / Emby compatible format).
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaInfoPersistMode {
+    /// Do not write `-mediainfo.json` files.
+    #[default]
+    Off,
+    /// Mirror `-mediainfo.json` under `{data_dir}/mediainfo/...` (safe for read-only media mounts).
+    Central,
+    /// Write `<stem>-mediainfo.json` alongside each media / `.strm` file (StrmAssistant / Symedia compatible).
+    Alongside,
+}
+
+/// Global media-enhancement / background-automation policy (shared across all libraries).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct EnhancementConfig {
+    /// 全局后台媒体信息探测最大并发数 (1..=16)
+    pub media_info_concurrency: usize,
+    /// 全局后台元数据刮削最大并发数 (1..=16)
+    pub metadata_scrape_concurrency: usize,
+    /// 全局片头片尾/缩略图 FFmpeg 最大并发数 (1..=4)
+    pub marker_detection_concurrency: usize,
+    /// 入库扫描时是否允许主动探测远程 STRM 媒体信息（受并发与间隔限流保护，默认关闭）
+    pub extract_remote_strm_media_info: bool,
+    /// 远程 STRM 探测最小请求间隔（毫秒，0..=60000，防网盘风控）
+    pub remote_strm_probe_interval_ms: u64,
+    /// 优先读取旁路或集中目录中的 `-mediainfo.json` 缓存（免重复探测）
+    pub prefer_strm_mediainfo_sidecar: bool,
+    /// 探测成功后是否将媒体信息持久化为 `-mediainfo.json`（默认关闭）
+    pub persist_media_info_mode: MediaInfoPersistMode,
+    /// 启用中文拼音全拼、首字母缩写及简繁混搜（默认开启）
+    pub enable_chinese_search: bool,
+    /// 启用中文按拼音首字母排序与客户端 A–Z 索引条定位（默认开启）
+    pub enable_pinyin_sort: bool,
+    /// 启用近期连载剧集定时追更元数据刷新（默认关闭）
+    pub enable_episode_catch_up: bool,
+    /// 追更刷新回溯天数（最近入库或播出的单集，范围 1..=90，默认 14）
+    pub episode_catch_up_lookback_days: u32,
+    /// 媒体库首选中文时，自动尝试补全不含中文字符的单集标题（默认开启）
+    pub episode_catch_up_refresh_non_chinese_titles: bool,
+}
+
+impl Default for EnhancementConfig {
+    fn default() -> Self {
+        Self {
+            media_info_concurrency: 2,
+            metadata_scrape_concurrency: 3,
+            marker_detection_concurrency: 1,
+            extract_remote_strm_media_info: false,
+            remote_strm_probe_interval_ms: 1000,
+            prefer_strm_mediainfo_sidecar: true,
+            persist_media_info_mode: MediaInfoPersistMode::Off,
+            enable_chinese_search: true,
+            enable_pinyin_sort: true,
+            enable_episode_catch_up: false,
+            episode_catch_up_lookback_days: 14,
+            episode_catch_up_refresh_non_chinese_titles: true,
+        }
+    }
+}
+
+impl EnhancementConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.media_info_concurrency = self.media_info_concurrency.clamp(1, 16);
+        self.metadata_scrape_concurrency = self.metadata_scrape_concurrency.clamp(1, 16);
+        self.marker_detection_concurrency = self.marker_detection_concurrency.clamp(1, 4);
+        self.remote_strm_probe_interval_ms = self.remote_strm_probe_interval_ms.min(60_000);
+        self.episode_catch_up_lookback_days = self.episode_catch_up_lookback_days.clamp(1, 90);
+        self
+    }
+
+    pub fn from_json_str(raw: &str) -> Self {
+        serde_json::from_str::<Self>(raw)
+            .unwrap_or_default()
+            .sanitized()
+    }
+}
+
 /// 运行时可修改的配置（通过 API 写入数据库，热更新无需重启）
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RuntimeConfig {
     pub tmdb_api_key: Option<String>,
     pub tvdb_api_key: Option<String>,
@@ -48,74 +168,50 @@ pub struct RuntimeConfig {
     pub metadata_country_code: Option<String>,
     /// HTTP 代理地址，如 "http://127.0.0.1:7890"
     pub http_proxy: Option<String>,
-    /// 管理端动态指定的 FFmpeg 可执行文件。留空时使用启动配置。
-    pub ffmpeg_path: Option<PathBuf>,
-    /// 管理端动态指定的 FFprobe 可执行文件。留空时使用启动配置。
-    pub ffprobe_path: Option<PathBuf>,
-    /// 管理端动态指定的 FFdetect 可执行文件。Linger 暂未调用 ffdetect，
-    /// 但保留它以完整保存 Emby 的 FFmpeg 配置对象。
-    pub ffdetect_path: Option<PathBuf>,
-    /// Runtime FFmpeg child-process environment overrides configured through
-    /// `/Encoding/FfmpegOptions` on Linux.
-    pub ffmpeg_linux_variables: FfmpegLinuxVariables,
+    /// 硬件转码偏好: none / auto / vaapi / qsv / nvenc
+    pub hardware_acceleration: String,
+    /// 是否启用局域网 UDP 7359 自动发现
+    pub discovery_enabled: bool,
+    /// 局域网自动发现通告地址（留空时按路由表自动推导本机局域网 IP + 端口）
+    pub discovery_advertise_url: Option<String>,
+    /// 挂载异常/大批量误删保护的最小基线条目数
+    pub scan_delete_protect_min_items: usize,
+    /// 单次全量扫描允许自动删除的最大占比（0-100，设为 100 关闭比例保护）
+    pub scan_delete_protect_max_ratio_percent: u8,
+    /// 全局媒体增强与后台自动化策略
+    pub enhancements: EnhancementConfig,
 }
 
-/// Linux environment settings used by Emby for its FFmpeg family of processes.
-///
-/// The `Original*` fields in the Emby API are diagnostic values from the
-/// server's inherited environment, so only user-configurable values are
-/// persisted here.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "PascalCase")]
-pub struct FfmpegLinuxVariables {
-    #[serde(default)]
-    pub use_custom_ld_library_path: bool,
-    #[serde(default)]
-    pub custom_ld_library_path: String,
-    #[serde(default)]
-    pub use_custom_lib_va_drivers_path: bool,
-    #[serde(default)]
-    pub custom_lib_va_drivers_path: String,
-    #[serde(default)]
-    pub use_custom_lib_va_driver_name: bool,
-    #[serde(default)]
-    pub custom_lib_va_driver_name: String,
-    #[serde(default)]
-    pub use_custom_ocl_icd_vendors: bool,
-    #[serde(default)]
-    pub custom_ocl_icd_vendors: String,
+impl RuntimeConfig {
+    pub fn effective_metadata_country(&self) -> &str {
+        self.metadata_country_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("US")
+    }
 }
 
-impl FfmpegLinuxVariables {
-    /// Returns only active, non-empty overrides. Empty values keep the
-    /// inherited process environment instead of manufacturing a blank value.
-    pub fn active_environment(&self) -> Vec<(String, String)> {
-        [
-            (
-                self.use_custom_ld_library_path,
-                "LD_LIBRARY_PATH",
-                &self.custom_ld_library_path,
-            ),
-            (
-                self.use_custom_lib_va_drivers_path,
-                "LIBVA_DRIVERS_PATH",
-                &self.custom_lib_va_drivers_path,
-            ),
-            (
-                self.use_custom_lib_va_driver_name,
-                "LIBVA_DRIVER_NAME",
-                &self.custom_lib_va_driver_name,
-            ),
-            (
-                self.use_custom_ocl_icd_vendors,
-                "OCL_ICD_VENDORS",
-                &self.custom_ocl_icd_vendors,
-            ),
-        ]
-        .into_iter()
-        .filter(|(enabled, _, value)| *enabled && !value.trim().is_empty())
-        .map(|(_, name, value)| (name.to_string(), value.clone()))
-        .collect()
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            tmdb_api_key: None,
+            tvdb_api_key: None,
+            fanart_api_key: None,
+            opensubtitles_api_key: None,
+            opensubtitles_username: None,
+            opensubtitles_password: None,
+            server_name: None,
+            preferred_metadata_language: None,
+            metadata_country_code: None,
+            http_proxy: None,
+            hardware_acceleration: "none".to_string(),
+            discovery_enabled: true,
+            discovery_advertise_url: None,
+            scan_delete_protect_min_items: DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,
+            scan_delete_protect_max_ratio_percent: DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT,
+            enhancements: EnhancementConfig::default(),
+        }
     }
 }
 
@@ -125,12 +221,6 @@ pub fn non_empty_config_value(value: Option<String>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Trait for transcode management operations (avoids circular dependency with emby-media).
-pub trait TranscodeManagerOps: Send + Sync {
-    fn cancel(&self, session_id: &str) -> bool;
-    fn cancel_by_device(&self, device_id: &str);
-    fn list_active_json(&self) -> Vec<serde_json::Value>;
-}
 /// 活跃会话信息（内存缓存）
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionCache {
@@ -261,6 +351,11 @@ pub struct AppState {
     /// `public_resource_ids` and on bare-UUID lookups).
     pub media_resource_kinds: Arc<DashMap<Uuid, MediaResourceKind>>,
 
+    /// A small first-level cache for hot item detail payloads owned by
+    /// AppState so every caller (API routes, scanner, background workers)
+    /// invalidates it coherently with Redis.
+    item_detail_local_cache: Arc<DashMap<String, LocalItemDetailCacheEntry>>,
+
     /// A migration invokes its own index-only scan and then writes source
     /// metadata. Normal enrichment must not race those writes.
     active_library_imports: Arc<DashMap<Uuid, ()>>,
@@ -268,12 +363,23 @@ pub struct AppState {
     /// 文件 I/O 并发信号量（扫描时限流）
     pub io_semaphore: Arc<Semaphore>,
 
-    /// 媒体探测并发信号量
+    /// 媒体探测底层并发信号量（保护进程最大 FFmpeg 探测槽位，下限 16 以允许 WebUI 完整调节后台探测并发）
     pub probe_semaphore: Arc<Semaphore>,
 
-    /// 进程级后台重任务共享并发预算（保护前台浏览、直放与按需起播延迟）。
-    /// 锁序严格位于 `io_semaphore` 之后、`probe_semaphore` 之前。
-    pub background_budget: Arc<Semaphore>,
+    /// 进程级全局后台媒体信息探测并发门控（由「媒体增强」热更新，扫描/手动刷新共享）
+    pub background_probe_gate: Arc<DynamicGate>,
+
+    /// 进程级全局元数据刮削并发门控（由「媒体增强」热更新，扫描/追更/手动刷新共享）
+    pub metadata_scrape_gate: Arc<DynamicGate>,
+
+    /// 进程级全局片头片尾与视频缩略图分析并发门控（由「媒体增强」热更新，片头/缩略图共享）
+    pub analysis_gate: Arc<DynamicGate>,
+
+    /// 进程级远程 STRM 后台探测最小请求间隔限流器（跨扫描共享，取得执行许可后限流）
+    pub remote_strm_throttle: Arc<RemoteStrmThrottle>,
+
+    /// 防止手动/后台中文搜索索引重建并发重入
+    pub search_index_rebuild_running: Arc<AtomicBool>,
 
     /// Metadata providers are constructed for scans as well as on-demand API
     /// requests.  Keep their request capacity here rather than on each client
@@ -316,17 +422,20 @@ pub struct AppState {
     /// 会话最新的位置，避免每个客户端心跳直接写 PostgreSQL。
     pub playback_progress_tx: mpsc::Sender<PlaybackProgressUpdate>,
 
-    /// WebSocket 连接管理：session_id -> broadcast sender
-    /// 用于向特定会话推送消息
-    pub ws_connections: Arc<DashMap<String, tokio::sync::broadcast::Sender<String>>>,
+    /// WebSocket 连接管理：session_id -> live connection record
+    /// 用于向特定会话推送消息并在会话/用户/设备失效时立即断开连接
+    pub ws_connections: Arc<DashMap<String, WsSessionConnection>>,
+    ws_connection_seq: Arc<AtomicU64>,
 
     /// 全局 WebSocket 广播通道（向所有连接的客户端广播）
     pub ws_broadcast_tx: Arc<tokio::sync::broadcast::Sender<String>>,
 
-    /// Session telemetry is operational data. Only administrators need the
-    /// live server-wide stream; sending it to every playback client becomes
-    /// quadratic as concurrent viewers increase.
-    pub ws_admin_broadcast_tx: Arc<tokio::sync::broadcast::Sender<String>>,
+    /// Administrative events such as metadata refreshes and migration progress.
+    pub ws_admin_broadcast_tx: Arc<broadcast::Sender<String>>,
+
+    /// Live tracing log lines broadcast in-process to admin log streams,
+    /// avoiding per-connection disk polling on the active log file.
+    pub log_broadcast_tx: Arc<broadcast::Sender<String>>,
 
     /// 运行时可修改配置（通过 API 写入，热更新无需重启）
     pub runtime_config: Arc<RwLock<RuntimeConfig>>,
@@ -346,13 +455,19 @@ impl AppState {
         let config = Arc::new(config);
         let (activity_tx, activity_rx) = mpsc::channel(8192);
         let (playback_progress_tx, playback_progress_rx) = mpsc::channel(4096);
-        let (ws_broadcast_tx, _) = tokio::sync::broadcast::channel(256);
-        let (ws_admin_broadcast_tx, _) = tokio::sync::broadcast::channel(256);
+        let (ws_broadcast_tx, _) = broadcast::channel(256);
+        let (ws_admin_broadcast_tx, _) = broadcast::channel(256);
+        let (log_broadcast_tx, _) = broadcast::channel(LOG_BROADCAST_CAPACITY);
+        let defaults = EnhancementConfig::default();
         let state = Self {
             db,
-            io_semaphore: Arc::new(Semaphore::new(config.io_semaphore_limit.max(1))),
-            probe_semaphore: Arc::new(Semaphore::new(config.probe_semaphore_limit.max(1))),
-            background_budget: Arc::new(Semaphore::new(config.background_work_budget.max(1))),
+            io_semaphore: Arc::new(Semaphore::new(DEFAULT_IO_SEMAPHORE_LIMIT)),
+            probe_semaphore: Arc::new(Semaphore::new(auto_probe_concurrency().max(16))),
+            background_probe_gate: Arc::new(DynamicGate::new(defaults.media_info_concurrency)),
+            metadata_scrape_gate: Arc::new(DynamicGate::new(defaults.metadata_scrape_concurrency)),
+            analysis_gate: Arc::new(DynamicGate::new(defaults.marker_detection_concurrency)),
+            remote_strm_throttle: Arc::new(RemoteStrmThrottle::new()),
+            search_index_rebuild_running: Arc::new(AtomicBool::new(false)),
             // These retain the established provider-specific caps while making
             // them process-wide across scans, manual refreshes, and searches.
             tmdb_semaphore: Arc::new(Semaphore::new(5)),
@@ -370,6 +485,7 @@ impl AppState {
             user_policies: Arc::new(DashMap::new()),
             public_resource_ids: Arc::new(DashMap::new()),
             media_resource_kinds: Arc::new(DashMap::new()),
+            item_detail_local_cache: Arc::new(DashMap::new()),
             active_library_imports: Arc::new(DashMap::new()),
             fs_event_tx,
             library_watchers_notify: Arc::new(Notify::new()),
@@ -378,11 +494,18 @@ impl AppState {
             activity_tx,
             playback_progress_tx,
             ws_connections: Arc::new(DashMap::new()),
+            ws_connection_seq: Arc::new(AtomicU64::new(1)),
             ws_broadcast_tx: Arc::new(ws_broadcast_tx),
             ws_admin_broadcast_tx: Arc::new(ws_admin_broadcast_tx),
+            log_broadcast_tx: Arc::new(log_broadcast_tx),
             runtime_config: Arc::new(RwLock::new(RuntimeConfig::default())),
         };
         (state, activity_rx, playback_progress_rx)
+    }
+
+    pub fn with_log_broadcast(mut self, log_broadcast_tx: Arc<broadcast::Sender<String>>) -> Self {
+        self.log_broadcast_tx = log_broadcast_tx;
+        self
     }
 
     pub fn begin_library_import(&self, library_id: Uuid) -> LibraryImportGuard {
@@ -403,6 +526,18 @@ impl AppState {
 
     pub fn notify_scheduled_tasks(&self) {
         self.scheduled_tasks_notify.notify_one();
+    }
+
+    /// Apply runtime [`EnhancementConfig`] concurrency limits live to all
+    /// process-wide dynamic background gates.
+    pub fn sync_enhancement_gates(&self, enhancements: &EnhancementConfig) {
+        let sanitized = enhancements.clone().sanitized();
+        self.background_probe_gate
+            .set_limit(sanitized.media_info_concurrency);
+        self.metadata_scrape_gate
+            .set_limit(sanitized.metadata_scrape_concurrency);
+        self.analysis_gate
+            .set_limit(sanitized.marker_detection_concurrency);
     }
 
     /// Registers an in-process cancellation watch channel for a running task.
@@ -499,7 +634,7 @@ impl AppState {
                 // this process cannot know whether another instance revoked
                 // the session. Force the caller to validate PostgreSQL rather
                 // than accepting an indefinitely stale local entry.
-                Err(()) => {
+                Err(_) => {
                     self.session_local_expiry.remove(token);
                     return None;
                 }
@@ -508,24 +643,107 @@ impl AppState {
         self.sessions.get(token).map(|session| session.clone())
     }
 
+    /// Registers an active WebSocket for `session_id` and returns its unique
+    /// connection ID plus the session-scoped broadcast receiver. Any previous
+    /// WebSocket on the same `session_id` has its sender dropped immediately.
+    pub fn register_ws_connection(
+        &self,
+        session_id: String,
+        user_id: Uuid,
+        device_id: String,
+        token: &str,
+    ) -> (u64, broadcast::Receiver<String>) {
+        let connection_id = self.ws_connection_seq.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = broadcast::channel(64);
+        let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        self.ws_connections.insert(
+            session_id,
+            WsSessionConnection {
+                connection_id,
+                user_id,
+                device_id,
+                token_hash,
+                tx,
+            },
+        );
+        (connection_id, rx)
+    }
+
+    /// Unregisters a WebSocket only if `connection_id` is still the active
+    /// connection for `session_id`.
+    pub fn unregister_ws_connection(&self, session_id: &str, connection_id: u64) {
+        self.ws_connections
+            .remove_if(session_id, |_, conn| conn.connection_id == connection_id);
+    }
+
     pub async fn remove_cached_session(&self, token: &str) {
         let session = self.sessions.remove(token).map(|(_, session)| session);
         self.session_local_expiry.remove(token);
+        if let Some(ref session) = session {
+            self.ws_connections.remove(&session.session_id);
+        }
+        let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        self.ws_connections
+            .retain(|_, conn| conn.token_hash != token_hash);
         if let Some(redis) = &self.redis {
             let key = session_cache_key(token);
-            redis.delete(&key).await;
+            let _ = redis.delete_critical(&key).await;
             if let Some(session) = session {
-                redis
-                    .remove_from_set(&user_session_index_key(session.user_id), &key)
+                let _ = redis
+                    .remove_from_set_critical(&user_session_index_key(session.user_id), &key)
                     .await;
-                redis
-                    .remove_from_set(&device_session_index_key(&session.device_id), &key)
+                let _ = redis
+                    .remove_from_set_critical(&device_session_index_key(&session.device_id), &key)
                     .await;
             }
         }
     }
 
+    /// Evict cached sessions matching any of the given session IDs (used when
+    /// inactive sessions are timed out in PostgreSQL) and drop their WebSocket
+    /// channels so timed-out sessions cannot stay cached in memory.
+    pub async fn evict_cached_sessions_by_ids(&self, session_ids: &[String]) {
+        if session_ids.is_empty() {
+            return;
+        }
+        let id_set: std::collections::HashSet<&str> =
+            session_ids.iter().map(String::as_str).collect();
+        for sid in session_ids {
+            self.ws_connections.remove(sid);
+        }
+        let tokens: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|entry| id_set.contains(entry.value().session_id.as_str()))
+            .map(|entry| entry.key().clone())
+            .collect();
+        for token in tokens {
+            self.remove_cached_session(&token).await;
+        }
+    }
+
+    /// Clear all process-local and shared access/read caches (used after full
+    /// backup restoration so stale permissions or catalog entries cannot linger).
+    pub async fn invalidate_all_caches(&self) -> Result<(), RedisCacheError> {
+        self.sessions.clear();
+        self.session_local_expiry.clear();
+        self.ws_connections.clear();
+        self.device_disabled.clear();
+        self.user_policies.clear();
+        self.public_resource_ids.clear();
+        self.media_resource_kinds.clear();
+        self.visible_library_ids.clear();
+        self.item_detail_local_cache.clear();
+        // The full prefix sweep also removes the Redis invalidation indexes.
+        if let Some(redis) = &self.redis {
+            redis.delete_all_prefixed_critical().await?;
+        }
+        Ok(())
+    }
+
     pub async fn remove_cached_device_sessions(&self, device_id: &str) {
+        self.ws_connections
+            .retain(|_, conn| conn.device_id != device_id);
         let tokens: Vec<_> = self
             .sessions
             .iter()
@@ -537,11 +755,13 @@ impl AppState {
         }
         if let Some(redis) = &self.redis {
             let index_key = device_session_index_key(device_id);
-            redis.delete_indexed_members(&index_key, &[]).await;
+            let _ = redis.delete_indexed_members_critical(&index_key, &[]).await;
         }
     }
 
     pub async fn remove_cached_user_sessions(&self, user_id: Uuid) {
+        self.ws_connections
+            .retain(|_, conn| conn.user_id != user_id);
         let tokens: Vec<_> = self
             .sessions
             .iter()
@@ -554,27 +774,17 @@ impl AppState {
 
         if let Some(redis) = &self.redis {
             let index_key = user_session_index_key(user_id);
-            redis.delete_indexed_members(&index_key, &[]).await;
+            let _ = redis.delete_indexed_members_critical(&index_key, &[]).await;
         }
     }
 
     pub async fn cached_visible_library_ids(&self, user_id: Uuid) -> Option<Vec<Uuid>> {
         if let Some(redis) = &self.redis {
-            match redis
+            return redis
                 .get_json::<Vec<Uuid>>(&format!("visible-libraries:{user_id}"))
                 .await
-            {
-                Ok(Some(library_ids)) => {
-                    self.visible_library_ids
-                        .insert(user_id, library_ids.clone());
-                    return Some(library_ids);
-                }
-                Ok(None) => {
-                    self.visible_library_ids.remove(&user_id);
-                    return None;
-                }
-                Err(()) => return None,
-            }
+                .ok()
+                .flatten();
         }
         self.visible_library_ids
             .get(&user_id)
@@ -582,8 +792,6 @@ impl AppState {
     }
 
     pub async fn cache_visible_library_ids(&self, user_id: Uuid, library_ids: Vec<Uuid>) {
-        self.visible_library_ids
-            .insert(user_id, library_ids.clone());
         if let Some(redis) = &self.redis {
             let key = format!("visible-libraries:{user_id}");
             redis
@@ -594,26 +802,21 @@ impl AppState {
                     &[("visible-library-keys", Duration::from_secs(300))],
                 )
                 .await;
+            return;
         }
+        self.visible_library_ids.insert(user_id, library_ids);
     }
 
     /// Gets a current UserPolicy snapshot. When Redis is configured it is the
-    /// cross-instance authority, matching the existing session and library
-    /// visibility caches; a miss drops any stale in-process entry.
+    /// sole cross-instance authority; otherwise the process-local DashMap is used.
     pub async fn cached_user_policy(&self, user_id: Uuid) -> Option<serde_json::Value> {
         if let Some(redis) = &self.redis {
             let key = format!("user-policy:{user_id}");
-            match redis.get_json::<serde_json::Value>(&key).await {
-                Ok(Some(policy)) => {
-                    self.user_policies.insert(user_id, policy.clone());
-                    return Some(policy);
-                }
-                Ok(None) => {
-                    self.user_policies.remove(&user_id);
-                    return None;
-                }
-                Err(()) => return None,
-            }
+            return redis
+                .get_json::<serde_json::Value>(&key)
+                .await
+                .ok()
+                .flatten();
         }
         self.user_policies
             .get(&user_id)
@@ -621,7 +824,6 @@ impl AppState {
     }
 
     pub async fn cache_user_policy(&self, user_id: Uuid, policy: serde_json::Value) {
-        self.user_policies.insert(user_id, policy.clone());
         if let Some(redis) = &self.redis {
             redis
                 .set_json(
@@ -630,17 +832,102 @@ impl AppState {
                     Duration::from_secs(300),
                 )
                 .await;
+            return;
         }
+        self.user_policies.insert(user_id, policy);
     }
 
     pub async fn invalidate_all_visible_library_ids(&self) {
         self.visible_library_ids.clear();
         if let Some(redis) = &self.redis {
-            redis
-                .delete_indexed_members("visible-library-keys", &[])
+            let _ = redis
+                .delete_indexed_members_critical("visible-library-keys", &[])
                 .await;
         }
         self.invalidate_media_read_cache().await;
+    }
+
+    pub fn cached_item_detail_locally(&self, cache_key: &str) -> Option<serde_json::Value> {
+        let now = Instant::now();
+        let entry = self.item_detail_local_cache.get(cache_key)?;
+        if entry.expires_at > now {
+            return match &entry.value {
+                LocalItemDetailCacheValue::Json(value) => Some(value.clone()),
+                LocalItemDetailCacheValue::Encoded(_) => None,
+            };
+        }
+        drop(entry);
+        self.item_detail_local_cache
+            .remove_if(cache_key, |_, entry| entry.expires_at <= now);
+        None
+    }
+
+    pub fn cache_item_detail_locally(
+        &self,
+        cache_key: String,
+        value: serde_json::Value,
+        ttl: Duration,
+    ) {
+        self.insert_local_item_detail_cache(cache_key, LocalItemDetailCacheValue::Json(value), ttl);
+    }
+
+    pub fn cached_item_detail_response_locally(&self, cache_key: &str) -> Option<Bytes> {
+        let now = Instant::now();
+        let entry = self.item_detail_local_cache.get(cache_key)?;
+        if entry.expires_at > now {
+            return match &entry.value {
+                LocalItemDetailCacheValue::Encoded(value) => Some(value.clone()),
+                LocalItemDetailCacheValue::Json(_) => None,
+            };
+        }
+        drop(entry);
+        self.item_detail_local_cache
+            .remove_if(cache_key, |_, entry| entry.expires_at <= now);
+        None
+    }
+
+    pub fn cache_item_detail_response_locally(
+        &self,
+        cache_key: String,
+        value: Bytes,
+        ttl: Duration,
+    ) {
+        self.insert_local_item_detail_cache(
+            cache_key,
+            LocalItemDetailCacheValue::Encoded(value),
+            ttl,
+        );
+    }
+
+    fn insert_local_item_detail_cache(
+        &self,
+        cache_key: String,
+        value: LocalItemDetailCacheValue,
+        ttl: Duration,
+    ) {
+        if !self.item_detail_local_cache.contains_key(&cache_key)
+            && self.item_detail_local_cache.len() >= LOCAL_ITEM_DETAIL_CACHE_LIMIT
+        {
+            let now = Instant::now();
+            self.item_detail_local_cache
+                .retain(|_, entry| entry.expires_at > now);
+            if self.item_detail_local_cache.len() >= LOCAL_ITEM_DETAIL_CACHE_LIMIT
+                && let Some(key) = self
+                    .item_detail_local_cache
+                    .iter()
+                    .min_by_key(|entry| entry.expires_at)
+                    .map(|entry| entry.key().clone())
+            {
+                self.item_detail_local_cache.remove(&key);
+            }
+        }
+        self.item_detail_local_cache.insert(
+            cache_key,
+            LocalItemDetailCacheEntry {
+                value,
+                expires_at: Instant::now() + ttl,
+            },
+        );
     }
 
     pub async fn cached_media_read_json(&self, key: &str) -> Option<serde_json::Value> {
@@ -702,11 +989,15 @@ impl AppState {
     }
 
     pub async fn invalidate_media_read_cache(&self) {
+        self.item_detail_local_cache.clear();
         let Some(redis) = &self.redis else { return };
         redis.delete_indexed_members("media-read-keys", &[]).await;
     }
 
     pub async fn invalidate_user_media_read_cache(&self, user_id: Uuid) {
+        let user_prefix = format!("item-detail:local:user:{user_id}:");
+        self.item_detail_local_cache
+            .retain(|key, _| !key.starts_with(&user_prefix));
         let Some(redis) = &self.redis else { return };
         let index_key = format!("user-media-read-keys:{user_id}");
         redis
@@ -720,8 +1011,12 @@ impl AppState {
         self.user_policies.remove(&user_id);
         self.invalidate_user_media_read_cache(user_id).await;
         if let Some(redis) = &self.redis {
-            redis.delete(&format!("visible-libraries:{user_id}")).await;
-            redis.delete(&format!("user-policy:{user_id}")).await;
+            let _ = redis
+                .delete_critical(&format!("visible-libraries:{user_id}"))
+                .await;
+            let _ = redis
+                .delete_critical(&format!("user-policy:{user_id}"))
+                .await;
         }
     }
 
@@ -746,26 +1041,16 @@ impl AppState {
 
     pub async fn cached_device_disabled(&self, device_id: &str) -> Option<bool> {
         if let Some(redis) = &self.redis {
-            match redis
+            return redis
                 .get_json::<bool>(&format!("device-disabled:{device_id}"))
                 .await
-            {
-                Ok(Some(disabled)) => {
-                    self.insert_device_disabled_locally(device_id.to_string(), disabled);
-                    return Some(disabled);
-                }
-                Ok(None) => {
-                    self.device_disabled.remove(device_id);
-                    return None;
-                }
-                Err(()) => return None,
-            }
+                .ok()
+                .flatten();
         }
         self.device_disabled.get(device_id).map(|value| *value)
     }
 
     pub async fn cache_device_disabled(&self, device_id: String, disabled: bool) {
-        self.insert_device_disabled_locally(device_id.clone(), disabled);
         if let Some(redis) = &self.redis {
             redis
                 .set_json(
@@ -774,7 +1059,9 @@ impl AppState {
                     Duration::from_secs(300),
                 )
                 .await;
+            return;
         }
+        self.insert_device_disabled_locally(device_id, disabled);
     }
 
     fn insert_device_disabled_locally(&self, device_id: String, disabled: bool) {
@@ -789,7 +1076,9 @@ impl AppState {
     pub async fn remove_cached_device_disabled(&self, device_id: &str) {
         self.device_disabled.remove(device_id);
         if let Some(redis) = &self.redis {
-            redis.delete(&format!("device-disabled:{device_id}")).await;
+            let _ = redis
+                .delete_critical(&format!("device-disabled:{device_id}"))
+                .await;
         }
     }
 
@@ -800,41 +1089,11 @@ impl AppState {
         }
     }
 
-    /// Broadcast operational session state only to administrator WebSockets.
+    /// Broadcast operational events only to administrator WebSockets.
     pub fn broadcast_admin_ws(&self, msg: WsMessage) {
         if let Ok(json) = serde_json::to_string(&msg) {
             let _ = self.ws_admin_broadcast_tx.send(json);
         }
-    }
-
-    pub async fn ffmpeg_path(&self) -> PathBuf {
-        self.runtime_config
-            .read()
-            .await
-            .ffmpeg_path
-            .clone()
-            .unwrap_or_else(|| self.config.ffmpeg_path.clone())
-    }
-
-    pub async fn ffprobe_path(&self) -> PathBuf {
-        self.runtime_config
-            .read()
-            .await
-            .ffprobe_path
-            .clone()
-            .unwrap_or_else(|| self.config.ffprobe_path.clone())
-    }
-
-    pub async fn ffdetect_path(&self) -> Option<PathBuf> {
-        self.runtime_config.read().await.ffdetect_path.clone()
-    }
-
-    pub async fn ffmpeg_environment(&self) -> Vec<(String, String)> {
-        self.runtime_config
-            .read()
-            .await
-            .ffmpeg_linux_variables
-            .active_environment()
     }
 }
 
@@ -883,31 +1142,10 @@ fn user_media_read_cache_key(user_id: Uuid, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FfmpegLinuxVariables, LOCAL_SESSION_CACHE_LIMIT, SessionCache, prune_local_session_cache,
-        session_cache_key, user_media_read_cache_key,
+        LOCAL_SESSION_CACHE_LIMIT, SessionCache, prune_local_session_cache, session_cache_key,
+        user_media_read_cache_key,
     };
     use uuid::Uuid;
-
-    #[test]
-    fn ffmpeg_environment_keeps_only_enabled_nonempty_variables() {
-        let variables = FfmpegLinuxVariables {
-            use_custom_ld_library_path: true,
-            custom_ld_library_path: "/opt/linger/lib".into(),
-            use_custom_lib_va_drivers_path: true,
-            custom_lib_va_drivers_path: " ".into(),
-            use_custom_lib_va_driver_name: true,
-            custom_lib_va_driver_name: "i965".into(),
-            ..Default::default()
-        };
-
-        assert_eq!(
-            variables.active_environment(),
-            vec![
-                ("LD_LIBRARY_PATH".into(), "/opt/linger/lib".into()),
-                ("LIBVA_DRIVER_NAME".into(), "i965".into()),
-            ]
-        );
-    }
 
     #[test]
     fn session_cache_key_does_not_expose_the_access_token() {

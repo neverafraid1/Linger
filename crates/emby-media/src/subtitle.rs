@@ -74,8 +74,13 @@ pub fn convert(content: &str, from: SubtitleFormat, to: SubtitleFormat) -> AppRe
 // ============================================================
 
 fn parse_srt(content: &str) -> AppResult<Vec<SubtitleCue>> {
+    let normalized = content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(content)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let mut cues = Vec::new();
-    let mut lines = content.lines().peekable();
+    let mut lines = normalized.lines().peekable();
 
     while let Some(line) = lines.next() {
         let line = line.trim();
@@ -364,11 +369,16 @@ fn render_vtt(cues: &[SubtitleCue]) -> String {
 // ============================================================
 
 fn parse_ass(content: &str) -> AppResult<Vec<SubtitleCue>> {
+    let normalized = content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(content)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let mut cues = Vec::new();
     let mut in_events = false;
     let mut format_indices: Vec<String> = Vec::new();
 
-    for line in content.lines() {
+    for line in normalized.lines() {
         let line = line.trim();
         if line.eq_ignore_ascii_case("[Events]") {
             in_events = true;
@@ -451,7 +461,9 @@ fn strip_ass_tags(s: &str) -> String {
             _ => {}
         }
     }
-    out.replace("\\N", "\n").replace("\\n", "\n")
+    out.replace("\\N", "\n")
+        .replace("\\n", "\n")
+        .replace("\\h", " ")
 }
 
 fn render_ass(cues: &[SubtitleCue]) -> String {
@@ -550,5 +562,19 @@ mod tests {
         assert!(srt_ts_to_ms("00:00:00,abc").is_err());
         assert!(srt_ts_to_ms("18446744073709:00:00,000").is_err());
         assert!(ass_ts_to_ms("0:00:00.invalid").is_err());
+    }
+
+    #[test]
+    fn srt_and_ass_strip_utf8_bom_and_ass_hard_spaces() {
+        let bom_srt = "\u{feff}1\r\n00:00:01,000 --> 00:00:02,000\r\nFirst cue\r\n\r\n";
+        let cues = parse_srt(bom_srt).unwrap();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].index, 1);
+        assert_eq!(cues[0].text, "First cue");
+
+        let bom_ass = "\u{feff}[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Hello\\hWorld\\NNext\r\n";
+        let ass_cues = parse_ass(bom_ass).unwrap();
+        assert_eq!(ass_cues.len(), 1);
+        assert_eq!(ass_cues[0].text, "Hello World\nNext");
     }
 }

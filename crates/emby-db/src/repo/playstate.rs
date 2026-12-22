@@ -25,22 +25,10 @@ pub async fn get(
     Ok(row)
 }
 
-pub async fn get_all_for_user(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<UserItemDataRow>> {
-    let rows = sqlx::query_as::<_, UserItemDataRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM user_item_data WHERE user_id = $1"
-    ))
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
-}
-
 /// Returns the most recently played items for recommendation-style views.
 ///
-/// Keep this separate from `get_all_for_user`: recommendation requests must
-/// not materialize a user's entire playback history before selecting a few
-/// candidate people. The `(user_id, last_played_date DESC)` index supports
-/// this query directly.
+/// The `(user_id, last_played_date DESC)` index supports this query directly
+/// without materializing a user's entire playback history.
 pub async fn get_recently_played_for_user(
     pool: &PgPool,
     user_id: Uuid,
@@ -70,6 +58,7 @@ pub async fn get_for_user_and_public_ids(
     pool: &PgPool,
     user_id: Uuid,
     public_ids: &[i64],
+    collapse_versions: bool,
 ) -> AppResult<HashMap<i64, UserItemDataRow>> {
     if public_ids.is_empty() {
         return Ok(HashMap::new());
@@ -89,16 +78,30 @@ pub async fn get_for_user_and_public_ids(
         hide_from_resume: bool,
     }
 
+    // Playback position belongs to the requested file. Only the two boolean
+    // flags share the entity scope used by collapsed Movie/Episode filters.
     let rows = sqlx::query_as::<_, Row>(
-        r#"SELECT version.public_id, data.user_id, data.item_id,
-                  data.playback_position_ticks, data.play_count, data.is_favorite,
-                  data.played, data.last_played_date, data.rating, data.hide_from_resume
-           FROM user_item_data data
-           JOIN media_versions version ON version.id = data.item_id
-           WHERE data.user_id = $1 AND version.public_id = ANY($2)"#,
+        r#"SELECT version.public_id, $1::uuid AS user_id, version.id AS item_id,
+                  COALESCE(data.playback_position_ticks, 0) AS playback_position_ticks,
+                  COALESCE(data.play_count, 0) AS play_count,
+                  COALESCE(flags.is_favorite, data.is_favorite, FALSE) AS is_favorite,
+                  COALESCE(flags.played, data.played, FALSE) AS played,
+                  data.last_played_date, data.rating, COALESCE(data.hide_from_resume, FALSE) AS hide_from_resume
+           FROM media_versions version
+           LEFT JOIN user_item_data data ON data.item_id = version.id AND data.user_id = $1
+           LEFT JOIN LATERAL (
+               SELECT BOOL_OR(u.is_favorite) AS is_favorite, BOOL_OR(u.played) AS played
+               FROM media_versions sibling
+               JOIN user_item_data u ON u.item_id = sibling.id AND u.user_id = $1
+               WHERE $3 AND version.entity_type IN ('Movie', 'Episode')
+                 AND sibling.entity_id = version.entity_id
+           ) flags ON TRUE
+           WHERE version.public_id = ANY($2)
+             AND (data.item_id IS NOT NULL OR flags.is_favorite OR flags.played)"#,
     )
     .bind(user_id)
     .bind(public_ids)
+    .bind(collapse_versions)
     .fetch_all(pool)
     .await?;
 
@@ -123,30 +126,6 @@ pub async fn get_for_user_and_public_ids(
         .collect())
 }
 
-/// Copies persisted media state when an administrator creates a user with the
-/// `UserData` copy option.
-pub async fn copy_for_user(
-    pool: &PgPool,
-    source_user_id: Uuid,
-    target_user_id: Uuid,
-) -> AppResult<()> {
-    sqlx::query(
-        r#"INSERT INTO user_item_data (
-                user_id, item_id, playback_position_ticks, play_count,
-                is_favorite, played, last_played_date, rating, hide_from_resume
-            )
-            SELECT $2, item_id, playback_position_ticks, play_count,
-                   is_favorite, played, last_played_date, rating, hide_from_resume
-            FROM user_item_data
-            WHERE user_id = $1"#,
-    )
-    .bind(source_user_id)
-    .bind(target_user_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// Applies the fields Emby persists from a direct `UserData` edit without
 /// creating or clearing playback history.
 pub async fn update_from_user_data(
@@ -159,12 +138,22 @@ pub async fn update_from_user_data(
 ) -> AppResult<()> {
     sqlx::query(
         r#"INSERT INTO user_item_data (
-                user_id, item_id, playback_position_ticks, play_count, played
-           ) VALUES ($1,$2,$3,COALESCE($5, 0),$4)
+                user_id, item_id, playback_position_ticks, play_count, played,
+                last_played_date, playback_position_updated_at, hide_from_resume
+           ) VALUES (
+                $1, $2, $3, COALESCE($5, 0), $4,
+                CASE WHEN $3 > 0 THEN NOW() ELSE NULL END, NOW(), FALSE
+           )
            ON CONFLICT (user_id, item_id) DO UPDATE SET
                playback_position_ticks = $3,
                played = $4,
-               play_count = COALESCE($5, user_item_data.play_count)"#,
+               play_count = COALESCE($5, user_item_data.play_count),
+               last_played_date = COALESCE(
+                   user_item_data.last_played_date,
+                   CASE WHEN $3 > 0 THEN NOW() ELSE NULL END
+               ),
+               playback_position_updated_at = NOW(),
+               hide_from_resume = CASE WHEN $3 > 0 THEN FALSE ELSE user_item_data.hide_from_resume END"#,
     )
     .bind(user_id)
     .bind(item_id)
@@ -198,12 +187,14 @@ pub async fn record_playback_progress(
     sqlx::query(
         r#"INSERT INTO user_item_data (
                 user_id, item_id, playback_position_ticks, played,
-                playback_position_updated_at
-           ) VALUES ($1,$2,$3,$4,$5)
+                last_played_date, playback_position_updated_at, hide_from_resume
+           ) VALUES ($1,$2,$3,$4,$5,$5,FALSE)
            ON CONFLICT (user_id, item_id) DO UPDATE SET
                playback_position_ticks = EXCLUDED.playback_position_ticks,
                played = EXCLUDED.played,
-               playback_position_updated_at = EXCLUDED.playback_position_updated_at
+               last_played_date = COALESCE(user_item_data.last_played_date, EXCLUDED.last_played_date),
+               playback_position_updated_at = EXCLUDED.playback_position_updated_at,
+               hide_from_resume = FALSE
            WHERE user_item_data.playback_position_updated_at IS NULL
               OR EXCLUDED.playback_position_updated_at >= user_item_data.playback_position_updated_at"#,
     )
@@ -297,14 +288,16 @@ pub async fn record_playback_progress_batch(
             ), persisted AS (
                 INSERT INTO user_item_data (
                     user_id, item_id, playback_position_ticks, played,
-                    playback_position_updated_at
+                    last_played_date, playback_position_updated_at, hide_from_resume
                 )
-                SELECT user_id, item_id, position_ticks, played, reported_at
+                SELECT user_id, item_id, position_ticks, played, reported_at, reported_at, FALSE
                 FROM valid
                 ON CONFLICT (user_id, item_id) DO UPDATE SET
                     playback_position_ticks = EXCLUDED.playback_position_ticks,
                     played = EXCLUDED.played,
-                    playback_position_updated_at = EXCLUDED.playback_position_updated_at
+                    last_played_date = COALESCE(user_item_data.last_played_date, EXCLUDED.last_played_date),
+                    playback_position_updated_at = EXCLUDED.playback_position_updated_at,
+                    hide_from_resume = FALSE
                 WHERE user_item_data.playback_position_updated_at IS NULL
                    OR EXCLUDED.playback_position_updated_at >= user_item_data.playback_position_updated_at
                 RETURNING user_id
@@ -377,12 +370,13 @@ pub async fn record_playback_started(
     sqlx::query(
         r#"INSERT INTO user_item_data (
                 user_id, item_id, playback_position_ticks, played, play_count,
-                last_played_date, playback_position_updated_at
-           ) VALUES ($1,$2,0,FALSE,1,$3,$3)
+                last_played_date, playback_position_updated_at, hide_from_resume
+           ) VALUES ($1,$2,0,FALSE,1,$3,$3,FALSE)
            ON CONFLICT (user_id, item_id) DO UPDATE SET
                play_count = user_item_data.play_count + 1,
                last_played_date = $3,
-               playback_position_updated_at = $3"#,
+               playback_position_updated_at = $3,
+               hide_from_resume = FALSE"#,
     )
     .bind(user_id)
     .bind(item_id)
@@ -398,18 +392,35 @@ pub async fn mark_played(
     item_id: Uuid,
     played_date: DateTime<Utc>,
 ) -> AppResult<()> {
+    mark_played_many(pool, user_id, &[item_id], played_date).await
+}
+
+pub async fn mark_played_many(
+    pool: &PgPool,
+    user_id: Uuid,
+    item_ids: &[Uuid],
+    played_date: DateTime<Utc>,
+) -> AppResult<()> {
+    if item_ids.is_empty() {
+        return Ok(());
+    }
     sqlx::query(
         r#"INSERT INTO user_item_data (
-                user_id, item_id, playback_position_ticks, played, play_count, last_played_date
-           ) VALUES ($1,$2,0,TRUE,1,$3)
+                user_id, item_id, playback_position_ticks, played, play_count,
+                last_played_date, playback_position_updated_at, hide_from_resume
+           )
+           SELECT $1, item_id, 0, TRUE, 1, $3, NOW(), FALSE
+           FROM UNNEST($2::uuid[]) AS item_id
            ON CONFLICT (user_id, item_id) DO UPDATE SET
                played = TRUE,
                playback_position_ticks = 0,
                play_count = GREATEST(user_item_data.play_count, 1),
-               last_played_date = $3"#,
+               last_played_date = $3,
+               playback_position_updated_at = NOW(),
+               hide_from_resume = FALSE"#,
     )
     .bind(user_id)
-    .bind(item_id)
+    .bind(item_ids)
     .bind(played_date)
     .execute(pool)
     .await?;
@@ -417,17 +428,30 @@ pub async fn mark_played(
 }
 
 pub async fn mark_unplayed(pool: &PgPool, user_id: Uuid, item_id: Uuid) -> AppResult<()> {
+    mark_unplayed_many(pool, user_id, &[item_id]).await
+}
+
+pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[Uuid]) -> AppResult<()> {
+    if item_ids.is_empty() {
+        return Ok(());
+    }
     sqlx::query(
-        r#"INSERT INTO user_item_data (user_id, item_id, played, playback_position_ticks)
-           VALUES ($1,$2,FALSE,0)
+        r#"INSERT INTO user_item_data (
+                user_id, item_id, played, playback_position_ticks,
+                playback_position_updated_at, hide_from_resume
+           )
+           SELECT $1, item_id, FALSE, 0, NOW(), FALSE
+           FROM UNNEST($2::uuid[]) AS item_id
            ON CONFLICT (user_id, item_id) DO UPDATE SET
                played = FALSE,
                playback_position_ticks = 0,
                play_count = 0,
-               last_played_date = NULL"#,
+               last_played_date = NULL,
+               playback_position_updated_at = NOW(),
+               hide_from_resume = FALSE"#,
     )
     .bind(user_id)
-    .bind(item_id)
+    .bind(item_ids)
     .execute(pool)
     .await?;
     Ok(())
@@ -447,25 +471,6 @@ pub async fn set_favorite(
     .bind(user_id)
     .bind(item_id)
     .bind(is_favorite)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn set_rating(
-    pool: &PgPool,
-    user_id: Uuid,
-    item_id: Uuid,
-    rating: Option<f32>,
-) -> AppResult<()> {
-    sqlx::query(
-        r#"INSERT INTO user_item_data (user_id, item_id, rating)
-           VALUES ($1,$2,$3)
-           ON CONFLICT (user_id, item_id) DO UPDATE SET rating = $3"#,
-    )
-    .bind(user_id)
-    .bind(item_id)
-    .bind(rating)
     .execute(pool)
     .await?;
     Ok(())
@@ -552,22 +557,6 @@ pub async fn set_hide_from_resume(
     Ok(())
 }
 
-pub async fn get_resume_items(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<Uuid>> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        r#"SELECT item_id FROM user_item_data
-           WHERE user_id=$1
-             AND playback_position_ticks > 0
-             AND played = FALSE
-             AND last_played_date IS NOT NULL
-             AND hide_from_resume = FALSE
-           ORDER BY last_played_date DESC NULLS LAST"#,
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(ids)
-}
-
 /// Reads one page of resumable items after applying the user's library and
 /// parental-rating visibility policy in PostgreSQL.  Resume lists can grow
 /// very large for long-lived accounts, so callers must not materialize every
@@ -580,6 +569,8 @@ pub async fn get_resume_item_page(
     parent_id: Option<Uuid>,
     include_item_types: Option<&[String]>,
     parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
     start_index: i64,
     limit: i64,
 ) -> AppResult<Vec<crate::models::MediaItemRow>> {
@@ -587,6 +578,7 @@ pub async fn get_resume_item_page(
         return Ok(Vec::new());
     }
 
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
     let rating_expression = crate::repo::items::inherited_parental_rating_value_sql("media_items");
     let sql = format!(
         r#"SELECT {}
@@ -602,8 +594,11 @@ pub async fn get_resume_item_page(
              AND ($3::UUID IS NULL OR media_items.library_id = $3 OR media_items.parent_id = $3 OR media_items.series_id = $3 OR media_items.season_id = $3)
              AND ($4::TEXT[] IS NULL OR LOWER(media_items.type) = ANY($4))
              AND ($5::INTEGER IS NULL OR ($5::INTEGER >= 0 AND ({rating_expression}) <= $5))
+             AND ($6::TEXT[] IS NULL OR cardinality($6) = 0 OR
+                  CASE WHEN $7 THEN linlang_normalized_text_array(media_items.tags) ?| $6
+                       ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $6) END)
            ORDER BY data.last_played_date DESC NULLS LAST, version.id ASC
-           OFFSET $6 LIMIT $7"#,
+           OFFSET $8 LIMIT $9"#,
         crate::repo::items::media_item_select_cols(),
     );
     let rows = sqlx::query_as::<_, crate::models::MediaItemRow>(sqlx::AssertSqlSafe(sql))
@@ -612,6 +607,8 @@ pub async fn get_resume_item_page(
         .bind(parent_id)
         .bind(include_item_types)
         .bind(parental_rating_limit)
+        .bind(normalized_tags)
+        .bind(policy_inclusive)
         .bind(start_index.max(0))
         .bind(limit)
         .fetch_all(pool)
@@ -622,6 +619,7 @@ pub async fn get_resume_item_page(
 /// Counts the same visible resume scope as [`get_resume_item_page`].  Keep
 /// this separate so `EnableTotalRecordCount=false` can avoid an unnecessary
 /// full count on large histories.
+#[allow(clippy::too_many_arguments)]
 pub async fn count_resume_items(
     pool: &PgPool,
     user_id: Uuid,
@@ -629,11 +627,14 @@ pub async fn count_resume_items(
     parent_id: Option<Uuid>,
     include_item_types: Option<&[String]>,
     parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
 ) -> AppResult<i64> {
     if library_ids.is_empty() {
         return Ok(0);
     }
 
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
     let rating_expression = crate::repo::items::inherited_parental_rating_value_sql("media_items");
     let sql = format!(
         r#"SELECT COUNT(*)
@@ -648,7 +649,10 @@ pub async fn count_resume_items(
              AND media_items.library_id = ANY($2)
              AND ($3::UUID IS NULL OR media_items.library_id = $3 OR media_items.parent_id = $3 OR media_items.series_id = $3 OR media_items.season_id = $3)
              AND ($4::TEXT[] IS NULL OR LOWER(media_items.type) = ANY($4))
-             AND ($5::INTEGER IS NULL OR ($5::INTEGER >= 0 AND ({rating_expression}) <= $5))"#,
+             AND ($5::INTEGER IS NULL OR ($5::INTEGER >= 0 AND ({rating_expression}) <= $5))
+             AND ($6::TEXT[] IS NULL OR cardinality($6) = 0 OR
+                  CASE WHEN $7 THEN linlang_normalized_text_array(media_items.tags) ?| $6
+                       ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $6) END)"#,
     );
     let total = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
         .bind(user_id)
@@ -656,26 +660,9 @@ pub async fn count_resume_items(
         .bind(parent_id)
         .bind(include_item_types)
         .bind(parental_rating_limit)
+        .bind(normalized_tags)
+        .bind(policy_inclusive)
         .fetch_one(pool)
         .await?;
     Ok(total)
-}
-
-pub async fn get_played_item_ids(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<Uuid>> {
-    let ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT item_id FROM user_item_data WHERE user_id=$1 AND played=TRUE")
-            .bind(user_id)
-            .fetch_all(pool)
-            .await?;
-    Ok(ids)
-}
-
-pub async fn get_favorite_item_ids(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<Uuid>> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT item_id FROM user_item_data WHERE user_id=$1 AND is_favorite=TRUE",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(ids)
 }

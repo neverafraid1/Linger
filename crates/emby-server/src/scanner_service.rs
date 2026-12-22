@@ -9,11 +9,9 @@ use std::time::Duration;
 
 use emby_api::state::LibraryScanRequest;
 use emby_core::config::AppConfig;
-use emby_core::state::{AppState, FsEvent, non_empty_config_value};
-use emby_media::probe::MediaProbeEngine;
-use emby_metadata::fanart::FanartProvider;
-use emby_metadata::tmdb::TmdbProvider;
-use emby_metadata::tvdb::TvdbProvider;
+use emby_core::state::{AppState, FsEvent};
+use emby_media::artifacts::{remove_deleted_media_artifacts, remove_version_caches};
+use emby_metadata::scraper::ProviderBundle;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -24,9 +22,56 @@ use crate::metadata_queue::*;
 use crate::mount_guard::*;
 use crate::workers::{
     DeletedMediaEvent, MAX_LIBRARY_CHANGED_ITEM_IDS, PendingLibraryRemovals,
-    flush_deleted_media_events, start_deleted_media_refresher,
+    flush_deleted_media_events, start_deleted_media_refresher, wait_for_shutdown,
 };
 use crate::{intro_detection, video_previews};
+
+/// Resets an `AtomicBool` flag on drop so even a task panic cannot permanently
+/// lock out subsequent background triggers.
+struct AtomicFlagResetGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Runs a scheduled background task under a panic-catching supervisor so that
+/// even an unexpected panic marks the persisted task row as Failed and wakes
+/// the scheduler instead of stranding the task in `Running` until restart.
+fn spawn_supervised_scheduled_task<F>(state: AppState, key: String, task_fut: F)
+where
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let handle = tokio::spawn(task_fut);
+        let outcome = match handle.await {
+            Ok(result) => result,
+            Err(join_err) => {
+                let msg = if join_err.is_panic() {
+                    "Scheduled background task panicked"
+                } else {
+                    "Scheduled background task was cancelled"
+                };
+                error!(task_key = %key, %join_err, "{msg}");
+                Err(msg.to_string())
+            }
+        };
+        if let Err(error) = &outcome {
+            warn!(task_key = %key, "Scheduled task failed: {error}");
+        }
+        if let Err(error) = emby_db::repo::tasks::finish_by_key(
+            &state.db,
+            &key,
+            outcome.as_ref().err().map(String::as_str),
+        )
+        .await
+        {
+            warn!(task_key = %key, "Cannot record scheduled task completion: {error}");
+        }
+        state.notify_scheduled_tasks();
+    });
+}
 
 // Bound each delete transaction so row locks, WAL retention and rollback work
 // cannot monopolize PostgreSQL while active clients are reading the catalog.
@@ -40,16 +85,16 @@ pub(crate) async fn start_fs_watcher(
     fs_event_rx: mpsc::Receiver<FsEvent>,
     mut library_scan_rx: mpsc::Receiver<LibraryScanRequest>,
     app_state: AppState,
-    config: &AppConfig,
+    _config: &AppConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    let debounce_secs = config.fs_watcher_debounce_secs;
-    let fs_event_buffer = config.fs_watcher_channel_buffer;
+    let debounce_secs = emby_core::config::DEFAULT_FS_WATCHER_DEBOUNCE_SECS;
+    let fs_event_buffer = emby_core::config::DEFAULT_FS_WATCHER_CHANNEL_BUFFER;
     let (debounced_tx, mut debounced_rx) = mpsc::channel::<FsEvent>(fs_event_buffer.max(1));
     let (deleted_media_tx, deleted_media_rx) =
         mpsc::channel::<DeletedMediaEvent>(fs_event_buffer.max(1));
     let deleted_media_handle =
-        start_deleted_media_refresher(deleted_media_rx, app_state.clone(), shutdown_rx);
+        start_deleted_media_refresher(deleted_media_rx, app_state.clone(), shutdown_rx.clone());
 
     // Debounce loop
     tokio::spawn(async move {
@@ -83,14 +128,14 @@ pub(crate) async fn start_fs_watcher(
                     continue;
                 }
                 let state = state_for_events.clone();
-                let running = Arc::clone(&intro_event_running);
+                let guard = AtomicFlagResetGuard(Arc::clone(&intro_event_running));
                 tokio::spawn(async move {
+                    let _guard = guard;
                     if let Err(error) =
                         intro_detection::detect_intro_markers(&state, event.library_id).await
                     {
                         warn!("Intro marker detection failed: {error:#}");
                     }
-                    running.store(false, Ordering::Release);
                 });
                 continue;
             }
@@ -98,13 +143,17 @@ pub(crate) async fn start_fs_watcher(
             if let emby_core::state::FsEventKind::RunScheduledTask { key } = event.kind {
                 if key == emby_db::repo::tasks::INTRO_MARKERS_TASK_KEY {
                     let state = state_for_events.clone();
-                    tokio::spawn(async move {
+                    let task_state = state.clone();
+                    let task_key = key.clone();
+                    spawn_supervised_scheduled_task(state, key, async move {
                         let is_cancelling =
-                            match emby_db::repo::tasks::is_cancelling(&state.db, &key).await {
+                            match emby_db::repo::tasks::is_cancelling(&task_state.db, &task_key)
+                                .await
+                            {
                                 Ok(cancelling) => cancelling,
                                 Err(error) => {
                                     warn!(
-                                        task_key = %key,
+                                        task_key = %task_key,
                                         %error,
                                         "Failed to check scheduled task cancellation state"
                                     );
@@ -112,66 +161,42 @@ pub(crate) async fn start_fs_watcher(
                                 }
                             };
                         if is_cancelling {
-                            if let Err(error) =
-                                emby_db::repo::tasks::finish_by_key(&state.db, &key, None).await
-                            {
-                                warn!(
-                                    "Cannot record cancelled intro marker task completion: {error}"
-                                );
-                            }
-                            state.notify_scheduled_tasks();
-                            return;
+                            return Ok(());
                         }
-                        let outcome = intro_detection::detect_intro_markers_for_task(
-                            &state,
+                        intro_detection::detect_intro_markers_for_task(
+                            &task_state,
                             None,
-                            Some(&key),
+                            Some(&task_key),
                         )
                         .await
-                        .map_err(|error| error.to_string());
-                        if let Err(error) = &outcome {
-                            warn!("Scheduled intro marker detection failed: {error}");
-                        }
-                        if let Err(error) = emby_db::repo::tasks::finish_by_key(
-                            &state.db,
-                            &key,
-                            outcome.as_ref().err().map(String::as_str),
-                        )
-                        .await
-                        {
-                            warn!("Cannot record scheduled task completion: {error}");
-                        }
-                        state.notify_scheduled_tasks();
+                        .map_err(|error| error.to_string())
                     });
                 } else if key == emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY {
                     queue_scan_request(&pending_for_events, None, Some(key)).await;
                     notify_for_events.notify_one();
                 } else if key == emby_db::repo::tasks::REFRESH_CHAPTER_IMAGES_TASK_KEY {
                     let state = state_for_events.clone();
-                    tokio::spawn(async move {
-                        let outcome =
-                            video_previews::extract_video_preview_thumbnails(&state, &key)
-                                .await
-                                .map_err(|error| error.to_string());
-                        if let Err(error) = &outcome {
-                            warn!("Scheduled video preview extraction failed: {error}");
-                        }
-                        if let Err(error) = emby_db::repo::tasks::finish_by_key(
-                            &state.db,
-                            &key,
-                            outcome.as_ref().err().map(String::as_str),
-                        )
-                        .await
-                        {
-                            warn!("Cannot record scheduled video preview completion: {error}");
-                        }
-                        state.notify_scheduled_tasks();
+                    let task_state = state.clone();
+                    let task_key = key.clone();
+                    spawn_supervised_scheduled_task(state, key, async move {
+                        video_previews::extract_video_preview_thumbnails(&task_state, &task_key)
+                            .await
+                            .map_err(|error| error.to_string())
+                    });
+                } else if key == emby_db::repo::tasks::REFRESH_RECENT_EPISODES_TASK_KEY {
+                    let state = state_for_events.clone();
+                    let task_state = state.clone();
+                    let task_key = key.clone();
+                    spawn_supervised_scheduled_task(state, key, async move {
+                        crate::episode_catch_up::refresh_recent_episodes(&task_state, &task_key)
+                            .await
+                            .map_err(|error| error.to_string())
                     });
                 } else {
                     if let Err(error) = emby_db::repo::tasks::finish_by_key(
                         &state_for_events.db,
                         &key,
-                        Some("Scheduled task is not implemented by Linger."),
+                        Some("Scheduled task is not implemented by Linlang."),
                     )
                     .await
                     {
@@ -182,8 +207,15 @@ pub(crate) async fn start_fs_watcher(
                 continue;
             }
 
-            // 文件删除事件：直接从数据库移除，不需要全量扫描
-            if matches!(&event.kind, emby_core::state::FsEventKind::Deleted) {
+            // 文件删除事件（或平台在重命名源路径上发出的已不存在路径 Modified 事件）：
+            // 直接从数据库移除，不需要全量扫描
+            let treat_as_deleted = matches!(&event.kind, emby_core::state::FsEventKind::Deleted)
+                || (matches!(&event.kind, emby_core::state::FsEventKind::Modified)
+                    && matches!(
+                        tokio::fs::symlink_metadata(&event.path).await,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    ));
+            if treat_as_deleted {
                 // Process indexed deletes on this bounded receiver instead of
                 // spawning one task per file. A bulk directory removal can
                 // otherwise create hundreds of thousands of parked tasks.
@@ -248,7 +280,30 @@ pub(crate) async fn start_fs_watcher(
             scan_notify.notified().await;
             while let Some(request) = take_scan_request(&pending_scans).await {
                 let include_active_imports = !request.completions.is_empty();
-                let outcome = if !include_active_imports
+                let tracks_refresh_task = request
+                    .task_keys
+                    .iter()
+                    .any(|key| key == emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY);
+                let (cancel_rx, _cancel_guard) = if tracks_refresh_task {
+                    let (rx, guard) = state_for_scan
+                        .register_task_cancellation(emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY);
+                    (Some(rx), Some(guard))
+                } else {
+                    (None, None)
+                };
+                let already_cancelling = if tracks_refresh_task {
+                    emby_db::repo::tasks::is_cancelling(
+                        &state_for_scan.db,
+                        emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY,
+                    )
+                    .await
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+                let outcome = if already_cancelling {
+                    Ok(())
+                } else if !include_active_imports
                     && request
                         .library_id
                         .is_some_and(|id| state_for_scan.is_library_import_active(id))
@@ -263,6 +318,7 @@ pub(crate) async fn start_fs_watcher(
                         request.incremental_paths.as_ref(),
                         request.skip_enrichment,
                         include_active_imports,
+                        cancel_rx,
                     )
                     .await
                 };
@@ -299,17 +355,21 @@ pub(crate) async fn start_fs_watcher(
     // ── 注册实际的文件系统监听（事件驱动，库配置变更时立即刷新）──
     let watcher_config = emby_scanner::watcher::WatcherConfig {
         debounce_secs,
-        poll_interval_secs: config.fs_watcher_poll_interval_secs,
-        channel_buffer: config.fs_watcher_channel_buffer,
+        poll_interval_secs: emby_core::config::DEFAULT_FS_WATCHER_POLL_INTERVAL_SECS,
+        channel_buffer: fs_event_buffer,
     };
     let watcher_state = app_state.clone();
     let watcher_tx = app_state.fs_event_tx.clone();
+    let mut watcher_shutdown_rx = shutdown_rx;
     tokio::spawn(async move {
         let mut manager = emby_scanner::watcher::FsWatcherManager::new(watcher_config, watcher_tx);
         let mut registered = std::collections::HashMap::<uuid::Uuid, Vec<PathBuf>>::new();
         let mut scheduled_refreshes = std::collections::HashMap::new();
         let mut initial_reconciliation = true;
         loop {
+            if *watcher_shutdown_rx.borrow() {
+                break;
+            }
             // Enable the notification listener before querying PostgreSQL so a
             // concurrent library update cannot be missed between the read and wait.
             let notified = watcher_state.library_watchers_notify.notified();
@@ -323,18 +383,30 @@ pub(crate) async fn start_fs_watcher(
                 initial_reconciliation,
             )
             .await;
-            reconcile_scheduled_refreshes(&watcher_state, &mut scheduled_refreshes).await;
+            reconcile_scheduled_refreshes(
+                &watcher_state,
+                &mut scheduled_refreshes,
+                &watcher_shutdown_rx,
+            )
+            .await;
 
             if watchers_ok {
                 initial_reconciliation = false;
-                notified.await;
+                tokio::select! {
+                    _ = wait_for_shutdown(&mut watcher_shutdown_rx) => break,
+                    _ = notified => {}
+                }
             } else {
                 // Retry after a short backoff only when the DB read failed.
                 tokio::select! {
+                    _ = wait_for_shutdown(&mut watcher_shutdown_rx) => break,
                     _ = notified => {}
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
             }
+        }
+        for (_, entry) in scheduled_refreshes.drain() {
+            entry.task.abort();
         }
     });
 
@@ -407,7 +479,7 @@ pub(crate) async fn reconcile_library_watchers(
         if registered.get(&library_id) == Some(&paths) {
             continue;
         }
-        manager.watch_library(library_id, &paths);
+        manager.watch_library_async(library_id, paths.clone()).await;
         // Native watchers only receive changes made after registration. Queue
         // one reconciliation scan so files written in the registration window
         // are not permanently missed.
@@ -642,7 +714,7 @@ pub(crate) async fn remove_deleted_media_item(
                 );
                 return DeletedMediaRemovalOutcome::BlockedByMountProtection;
             }
-            if !library_option_bool(&library.options, "LingerAllowMassDelete", false) {
+            if !library_option_bool(&library.options, "LinlangAllowMassDelete", false) {
                 match root_directory_is_empty(root).await {
                     Ok(true) => {
                         let existing_count = match count_library_physical_versions(
@@ -662,7 +734,12 @@ pub(crate) async fn remove_deleted_media_item(
                                 return DeletedMediaRemovalOutcome::BlockedByMountProtection;
                             }
                         };
-                        if existing_count >= state.config.scan_delete_protect_min_items {
+                        let delete_protect_min_items = state
+                            .runtime_config
+                            .read()
+                            .await
+                            .scan_delete_protect_min_items;
+                        if existing_count >= delete_protect_min_items {
                             warn!(
                                 library = %library.name,
                                 root = %root.display(),
@@ -689,6 +766,28 @@ pub(crate) async fn remove_deleted_media_item(
         }
     }
 
+    // Verify the file is actually absent (ErrorKind::NotFound) rather than
+    // inaccessible due to a transient FUSE/SMB/CloudDrive2 I/O or stale-handle
+    // error, or a spurious rename/overwrite event where the path still exists.
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => {
+            debug!(
+                path = %path_str,
+                "Skipping realtime media deletion because path still exists on disk"
+            );
+            return DeletedMediaRemovalOutcome::BlockedByMountProtection;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(
+                path = %path_str,
+                %error,
+                "Blocking realtime media deletion because path check returned a non-NotFound I/O error"
+            );
+            return DeletedMediaRemovalOutcome::BlockedByMountProtection;
+        }
+    }
+
     let cleanup = match emby_db::repo::items::delete(&state.db, row.id).await {
         Ok(cleanup) => cleanup,
         Err(error) => {
@@ -698,7 +797,7 @@ pub(crate) async fn remove_deleted_media_item(
     };
 
     debug!("Auto-removed deleted file: {path_str}");
-    remove_deleted_media_cache(&state.db, &state.config.cache_dir, &cleanup).await;
+    remove_deleted_media_cache(state, &cleanup).await;
     DeletedMediaRemovalOutcome::Removed(DeletedMediaEvent {
         library_id: row.library_id,
         public_id: row.public_id,
@@ -713,6 +812,7 @@ pub(crate) struct ScheduledLibraryRefresh {
 pub(crate) async fn reconcile_scheduled_refreshes(
     state: &AppState,
     scheduled: &mut std::collections::HashMap<uuid::Uuid, ScheduledLibraryRefresh>,
+    shutdown_rx: &watch::Receiver<bool>,
 ) {
     let libraries = match emby_db::repo::libraries::get_all(&state.db).await {
         Ok(libraries) => libraries,
@@ -754,10 +854,14 @@ pub(crate) async fn reconcile_scheduled_refreshes(
             continue;
         };
         let event_tx = state.fs_event_tx.clone();
+        let mut task_shutdown_rx = shutdown_rx.clone();
         let task = tokio::spawn(async move {
             let interval = Duration::from_secs(interval_secs);
             loop {
-                tokio::time::sleep(interval).await;
+                tokio::select! {
+                    _ = wait_for_shutdown(&mut task_shutdown_rx) => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
                 info!("AutomaticRefresh: triggering scheduled scan for library {library_id}");
                 if event_tx
                     .send(FsEvent {
@@ -782,31 +886,38 @@ pub(crate) async fn reconcile_scheduled_refreshes(
     }
 }
 
-pub(crate) fn library_post_scan_task_concurrency(options: &serde_json::Value) -> usize {
-    options
-        .get("LingerPostScanTaskConcurrency")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(2)
-        .clamp(1, 16)
+fn scan_is_cancelled(cancel_rx: &Option<watch::Receiver<bool>>) -> bool {
+    cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
 }
 
 /// Reduce filesystem changes to the smallest set of containing directories to
-/// scan. Scanning a parent directory keeps companion NFO, poster, subtitle,
-/// and STRM files in the same ingestion pass while avoiding an unrelated
-/// full-library traversal.
-pub(crate) fn incremental_scan_paths(
+/// scan. Canonicalizes each library root once via `tokio::fs::canonicalize` and
+/// walks `ancestors()` for deleted directories so symlinks never block the Tokio
+/// executor or lose rebase matches.
+pub(crate) async fn incremental_scan_paths_async(
     library_paths: &[PathBuf],
     changed_paths: &std::collections::HashSet<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut candidates = std::collections::HashSet::new();
+    let mut canonical_roots = Vec::with_capacity(library_paths.len());
+    for root in library_paths {
+        let canonical = tokio::fs::canonicalize(root).await.ok();
+        canonical_roots.push((root, canonical));
+    }
 
+    let mut candidates = std::collections::HashSet::new();
     for changed_path in changed_paths {
         let changed_directory = changed_path.parent().unwrap_or(changed_path);
-        let Some((_, candidate)) = library_paths
+        let canonical_changed = canonicalize_existing_ancestor(changed_directory).await;
+        let Some((_, candidate)) = canonical_roots
             .iter()
-            .filter_map(|root| {
-                rebase_watcher_directory(root, changed_directory).map(|candidate| (root, candidate))
+            .filter_map(|(root, canonical_root)| {
+                rebase_watcher_directory_with_canonical(
+                    root,
+                    canonical_root.as_deref(),
+                    changed_directory,
+                    canonical_changed.as_deref(),
+                )
+                .map(|candidate| (*root, candidate))
             })
             .max_by_key(|(root, _)| root.components().count())
         else {
@@ -815,31 +926,33 @@ pub(crate) fn incremental_scan_paths(
         candidates.insert(candidate);
     }
 
-    let mut candidates: Vec<_> = candidates.into_iter().collect();
-    candidates.sort_by(|left, right| {
-        left.components()
-            .count()
-            .cmp(&right.components().count())
-            .then_with(|| left.cmp(right))
-    });
-
-    let mut minimized = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        if minimized
-            .iter()
-            .any(|parent: &PathBuf| candidate.starts_with(parent))
-        {
-            continue;
-        }
-        minimized.push(candidate);
-    }
-    minimized
+    minimize_scan_candidates(candidates)
 }
 
-/// Return the watcher directory using the configured library-root spelling.
-/// FSEvents aliases `/var` as `/private/var`; this must also work after a
-/// delete, when canonicalizing the changed directory is no longer possible.
-pub(crate) fn rebase_watcher_directory(root: &Path, changed_directory: &Path) -> Option<PathBuf> {
+async fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut tail = Vec::new();
+    for ancestor in path.ancestors() {
+        if let Ok(mut canonical) = tokio::fs::canonicalize(ancestor).await {
+            for component in tail.into_iter().rev() {
+                canonical.push(component);
+            }
+            return Some(canonical);
+        }
+        if let Some(name) = ancestor.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn rebase_watcher_directory_with_canonical(
+    root: &Path,
+    canonical_root: Option<&Path>,
+    changed_directory: &Path,
+    canonical_changed: Option<&Path>,
+) -> Option<PathBuf> {
     if changed_directory.starts_with(root) {
         return Some(changed_directory.into());
     }
@@ -863,12 +976,111 @@ pub(crate) fn rebase_watcher_directory(root: &Path, changed_directory: &Path) ->
         }
     }
 
-    let normalized_root = std::fs::canonicalize(root).ok()?;
-    let normalized_changed_directory = std::fs::canonicalize(changed_directory).ok()?;
-    normalized_changed_directory
+    let normalized_root = canonical_root?;
+    let normalized_changed = canonical_changed?;
+    normalized_changed
         .strip_prefix(normalized_root)
         .ok()
         .map(|relative| root.join(relative))
+}
+
+fn minimize_scan_candidates(candidates: std::collections::HashSet<PathBuf>) -> Vec<PathBuf> {
+    let mut candidates: Vec<_> = candidates.into_iter().collect();
+    candidates.sort_by(|left, right| {
+        left.components()
+            .count()
+            .cmp(&right.components().count())
+            .then_with(|| left.cmp(right))
+    });
+
+    let mut minimized = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if minimized
+            .iter()
+            .any(|parent: &PathBuf| candidate.starts_with(parent))
+        {
+            continue;
+        }
+        minimized.push(candidate);
+    }
+    minimized
+}
+
+/// Discover `tvshow.nfo` / `season.nfo` and folder-level artwork (`poster.*`,
+/// `fanart.*`, `clearlogo.*`, `banner.*`, `thumb.*`, `landscape.*`, etc.) in a
+/// TV Series or Season directory.
+async fn discover_tv_folder_local_metadata(
+    dir: &Path,
+    item_type: &str,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let expected_nfo = if item_type.eq_ignore_ascii_case("Series") {
+        "tvshow.nfo"
+    } else if item_type.eq_ignore_ascii_case("Season") {
+        "season.nfo"
+    } else {
+        return (None, Vec::new());
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return (None, Vec::new());
+    };
+    let mut nfo_path = None;
+    let mut image_paths = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if nfo_path.is_none() && file_name.eq_ignore_ascii_case(expected_nfo) {
+            nfo_path = Some(path);
+            continue;
+        }
+        let is_image = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "jpg" | "jpeg" | "png" | "webp" | "tbn" | "bmp" | "gif"
+                )
+            });
+        if !is_image {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let is_folder_art = matches!(
+            stem.as_str(),
+            "poster"
+                | "folder"
+                | "cover"
+                | "default"
+                | "movie"
+                | "show"
+                | "fanart"
+                | "backdrop"
+                | "extrafanart"
+                | "clearlogo"
+                | "logo"
+                | "thumb"
+                | "landscape"
+                | "banner"
+                | "clearart"
+                | "art"
+                | "disc"
+                | "discart"
+        ) || stem.starts_with("fanart")
+            || stem.starts_with("backdrop")
+            || (item_type.eq_ignore_ascii_case("Season")
+                && (stem.starts_with("season") && stem.contains("poster")));
+        if is_folder_art {
+            image_paths.push(path);
+        }
+    }
+    image_paths.sort();
+    (nfo_path, image_paths)
 }
 
 /// 扫描媒体库，把发现的文件写入数据库，并触发后续自动处理。
@@ -878,11 +1090,16 @@ pub(crate) async fn run_library_scan(
     incremental_paths: Option<&std::collections::HashSet<PathBuf>>,
     skip_enrichment: bool,
     include_active_imports: bool,
+    cancel_rx: Option<watch::Receiver<bool>>,
 ) -> anyhow::Result<()> {
     use emby_db::repo::items::MediaItemInsert;
     use emby_db::repo::{items, libraries};
-    use emby_scanner::scanner::{ScanOptions, scan_directories_stream_with_options};
+    use emby_scanner::scanner::{ScanOptions, scan_directories_stream_with_options_cancelable};
     use serde_json::json;
+
+    if scan_is_cancelled(&cancel_rx) {
+        return Ok(());
+    }
 
     // 获取要扫描的媒体库列表
     let libs = libraries::get_all(&state.db).await?;
@@ -896,60 +1113,28 @@ pub(crate) async fn run_library_scan(
     .collect();
 
     // 读取运行时配置
-    let rt = state.runtime_config.read().await;
-    let tmdb_key = rt
-        .tmdb_api_key
-        .clone()
-        .and_then(|v| non_empty_config_value(Some(v)))
-        .or_else(|| non_empty_config_value(state.config.tmdb_api_key.clone()));
-    let tvdb_key = rt
-        .tvdb_api_key
-        .clone()
-        .and_then(|v| non_empty_config_value(Some(v)))
-        .or_else(|| non_empty_config_value(state.config.tvdb_api_key.clone()));
-    let fanart_key = rt
-        .fanart_api_key
-        .clone()
-        .and_then(|v| non_empty_config_value(Some(v)))
-        .or_else(|| non_empty_config_value(state.config.fanart_api_key.clone()));
+    let rt = state.runtime_config.read().await.clone();
     let proxy_url = rt.http_proxy.clone();
-    // 服务器全局元数据语言（fallback）
+    let delete_protect_min_items = rt.scan_delete_protect_min_items;
+    let delete_protect_max_ratio_percent = rt.scan_delete_protect_max_ratio_percent;
+    let enhancements = rt.enhancements.clone().sanitized();
+    // 服务器全局元数据语言与分级地区（fallback）
     let global_metadata_lang = rt
         .preferred_metadata_language
         .clone()
         .unwrap_or_else(|| "zh-CN".into());
-    drop(rt);
-
-    let tmdb_provider: Option<Arc<TmdbProvider>> = tmdb_key.as_ref().map(|key| {
-        Arc::new(
-            TmdbProvider::with_proxy(key.clone(), 5, proxy_url.as_deref())
-                .with_shared_rate_limiter(state.tmdb_semaphore.clone())
-                .with_language(&global_metadata_lang),
-        )
-    });
-    let tvdb_provider: Option<Arc<TvdbProvider>> = tvdb_key.as_ref().map(|key| {
-        Arc::new(
-            TvdbProvider::with_proxy(key.clone(), 3, proxy_url.as_deref())
-                .with_shared_rate_limiter(state.tvdb_semaphore.clone())
-                .with_shared_token(state.tvdb_token.clone()),
-        )
-    });
-    let fanart_provider: Option<Arc<FanartProvider>> = fanart_key.as_ref().map(|key| {
-        Arc::new(
-            FanartProvider::with_proxy(key.clone(), 3, proxy_url.as_deref())
-                .with_shared_rate_limiter(state.fanart_semaphore.clone()),
-        )
-    });
-
-    // 构建媒体探测引擎
-    // Scans share the same probe budget as playback and manual refreshes.
-    // A separate engine here would allow a library scan to overcommit FFmpeg
-    // while clients are filling missing media information on demand.
-    let probe_engine = Arc::new(MediaProbeEngine::with_semaphore(
-        state.probe_semaphore.clone(),
-    ));
+    let global_metadata_country = rt.effective_metadata_country().to_string();
+    let tvdb_available =
+        emby_core::state::non_empty_config_value(rt.tvdb_api_key.clone()).is_some();
 
     for lib in targets {
+        if scan_is_cancelled(&cancel_rx) {
+            info!(
+                "Library scan cancelled before starting library {}",
+                lib.name
+            );
+            break;
+        }
         let is_incremental_scan = incremental_paths.is_some();
         let library_paths = configured_library_root_paths(&lib.paths);
 
@@ -958,18 +1143,23 @@ pub(crate) async fn run_library_scan(
             continue;
         }
 
-        // Older Linger libraries can predate persisted LibraryOptions. Treat
-        // them as the same defaults Emby returns for a newly created library.
         let effective_options =
-            emby_api::routes::system::effective_library_options(&lib.options, &lib.r#type);
+            emby_core::library_options::effective_library_options(&lib.options, &lib.r#type);
         let opts = &effective_options;
         let mount_sentinel_file = library_mount_sentinel_file(opts);
-        let allow_mass_delete = library_option_bool(opts, "LingerAllowMassDelete", false);
+        let allow_mass_delete = library_option_bool(opts, "LinlangAllowMassDelete", false);
 
-        let scan_paths = incremental_paths
-            .map(|paths| incremental_scan_paths(&library_paths, paths))
-            .filter(|paths| !paths.is_empty())
-            .unwrap_or_else(|| library_paths.clone());
+        let scan_paths = match incremental_paths {
+            Some(paths) => {
+                let resolved = incremental_scan_paths_async(&library_paths, paths).await;
+                if resolved.is_empty() {
+                    library_paths.clone()
+                } else {
+                    resolved
+                }
+            }
+            None => library_paths.clone(),
+        };
         let is_incremental_scan = is_incremental_scan && scan_paths != library_paths;
 
         if !is_incremental_scan
@@ -996,27 +1186,36 @@ pub(crate) async fn run_library_scan(
             info!("Scanning library: {} ({})", lib.name, lib.id);
         }
 
-        let extract_media_info = should_extract_media_info_during_scan(
-            skip_enrichment,
-            state.config.scan_extract_media_info,
-            opts,
-        );
+        let extract_media_info = should_extract_media_info_during_scan(skip_enrichment, opts);
         let refresh_metadata = !skip_enrichment
-            && library_option_bool(opts, "LingerRefreshMetadataDuringLibraryScan", true);
+            && library_option_bool(opts, "LinlangRefreshMetadataDuringLibraryScan", true);
         let detect_markers_after_scan = !skip_enrichment
             && library_option_bool(opts, "EnableMarkerDetection", false)
             && library_option_bool(opts, "EnableMarkerDetectionDuringLibraryScan", false);
         let extract_previews_after_scan = !skip_enrichment
             && library_option_bool(opts, "EnableChapterImageExtraction", false)
             && library_option_bool(opts, "ExtractChapterImagesDuringLibraryScan", false);
+        let central_mediainfo_dir_exists =
+            tokio::fs::try_exists(state.config.data_dir.join("mediainfo"))
+                .await
+                .unwrap_or(false);
 
-        // 元数据语言：媒体库 > 服务器全局 > zh-CN
+        // 元数据语言与分级地区：媒体库 > 服务器全局 > 默认值
         let metadata_lang = opts
             .get("PreferredMetadataLanguage")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(&global_metadata_lang)
             .to_string();
+        let metadata_country = opts
+            .get("MetadataCountryCode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_else(|| global_metadata_country.clone());
+        let provider_bundle =
+            ProviderBundle::from_app_state(state, &rt, &metadata_lang, &metadata_country);
 
         // 扫描选项
         let scan_opts = ScanOptions {
@@ -1034,6 +1233,10 @@ pub(crate) async fn run_library_scan(
                         .collect()
                 })
                 .unwrap_or_default(),
+            sample_ignore_size: opts
+                .get("SampleIgnoreSize")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
         };
 
         // EnableRealtimeMonitor — 已在 watcher 里处理，这里只记录
@@ -1052,12 +1255,14 @@ pub(crate) async fn run_library_scan(
         let scan_paths_for_task = scan_paths.clone();
         let scan_options_for_task = scan_opts.clone();
         let scan_semaphore = state.io_semaphore.clone();
+        let cancel_rx_for_walk = cancel_rx.clone();
         let scan_task = tokio::spawn(async move {
-            scan_directories_stream_with_options(
+            scan_directories_stream_with_options_cancelable(
                 &scan_paths_for_task,
                 scan_semaphore,
                 &scan_options_for_task,
                 &scan_tx,
+                cancel_rx_for_walk,
             )
             .await
         });
@@ -1081,17 +1286,25 @@ pub(crate) async fn run_library_scan(
         // same show. Hierarchy rows are stable throughout this scan, so reuse
         // them instead of repeatedly querying/rewriting the same Series and
         // Season records. Metadata itself is still refreshed after the scan.
-        let mut scanned_series: std::collections::HashMap<
-            (String, Option<i32>),
-            (HierarchyItem, SeriesImageContext),
-        > = std::collections::HashMap::new();
+        let mut scanned_series: std::collections::HashMap<(String, Option<i32>), HierarchyItem> =
+            std::collections::HashMap::new();
         let mut scanned_seasons: std::collections::HashMap<
             (uuid::Uuid, Option<i32>),
             HierarchyItem,
         > = std::collections::HashMap::new();
+        let mut tv_folder_local_cache: std::collections::HashMap<
+            (PathBuf, &'static str),
+            (Option<PathBuf>, Vec<PathBuf>),
+        > = std::collections::HashMap::new();
+        let mut touched_series_ids: std::collections::HashSet<uuid::Uuid> =
+            std::collections::HashSet::new();
 
         let mut discovered_batch = Vec::with_capacity(256);
         while scan_rx.recv_many(&mut discovered_batch, 256).await > 0 {
+            if scan_is_cancelled(&cancel_rx) {
+                discovered_batch.clear();
+                break;
+            }
             let batch_paths = discovered_batch
                 .iter()
                 .map(|item| item.media_path.to_string_lossy().into_owned())
@@ -1158,41 +1371,89 @@ pub(crate) async fn run_library_scan(
                             existing.name = decoded_name;
                         }
                     }
-                    let strm_target_changed = if is_strm {
+                    let strm_content_changed = if is_strm {
                         if let Some(strm_target) = resolved_strm_target.as_deref() {
-                            let current_target = existing
-                                .extra_data
-                                .get("StrmTarget")
-                                .and_then(|value| value.as_str());
+                            let current_target = existing.strm_target.as_deref();
                             let target_changed = current_target != Some(strm_target);
-                            let mut extra_data = if existing.extra_data.is_object() {
-                                existing.extra_data.clone()
-                            } else {
-                                json!({})
+                            let content_changed =
+                                strm_target_content_changed(current_target, strm_target);
+                            let patch_paths = |sources: &serde_json::Value| {
+                                replace_media_source_paths(sources, strm_target)
                             };
-                            if let Some(obj) = extra_data.as_object_mut() {
-                                obj.insert("StrmTarget".into(), json!(strm_target));
-                            }
-                            let media_sources =
-                                replace_media_source_paths(&existing.media_sources, &strm_target);
-                            let media_sources_changed = media_sources != existing.media_sources;
-                            if target_changed || media_sources_changed {
+                            if target_changed
+                                || patch_paths(&existing.media_sources) != existing.media_sources
+                            {
                                 items::update_strm_target(
                                     &state.db,
                                     existing.id,
-                                    &extra_data,
-                                    &media_sources,
+                                    strm_target,
+                                    patch_paths,
                                 )
                                 .await?;
+                                existing.strm_target = Some(strm_target.to_string());
                                 info!(
                                     "Updated STRM target/media source for '{}': {}",
                                     existing.name,
                                     media_target_for_log(strm_target)
                                 );
                             }
-                            target_changed
+                            if content_changed {
+                                items::invalidate_media_info_for_version(&state.db, existing.id)
+                                    .await?;
+                                remove_version_caches(&state.config.cache_dir, existing.id).await;
+                                emby_media::probe::delete_central_mediainfo_sidecar(
+                                    &state.config.data_dir,
+                                    &discovered.media_path,
+                                )
+                                .await;
+                                existing.media_streams = json!([]);
+                                existing.size = Some(0);
+                                info!(
+                                    item_id = %existing.id,
+                                    name = %existing.name,
+                                    "STRM target asset path changed; invalidated stored media info and preview caches"
+                                );
+                            }
+                            content_changed
                         } else {
                             false
+                        }
+                    } else {
+                        false
+                    };
+                    // Detect in-place replacement of local non-STRM media files
+                    // (e.g. upgrading 1080p -> 4K at the same path) so stale
+                    // technical streams/resolution and preview caches are invalidated.
+                    let local_file_size_changed = if !is_strm
+                        && !media_streams_are_missing(&existing.media_streams)
+                        && let Some(stored_size) = existing.size.filter(|s| *s > 0)
+                    {
+                        match tokio::fs::metadata(&discovered.media_path).await {
+                            Ok(meta)
+                                if meta.is_file()
+                                    && i64::try_from(meta.len()).ok().is_some_and(
+                                        |disk_size| disk_size > 0 && disk_size != stored_size,
+                                    ) =>
+                            {
+                                items::invalidate_media_info_for_version(&state.db, existing.id)
+                                    .await?;
+                                remove_version_caches(&state.config.cache_dir, existing.id).await;
+                                emby_media::probe::delete_central_mediainfo_sidecar(
+                                    &state.config.data_dir,
+                                    &discovered.media_path,
+                                )
+                                .await;
+                                existing.media_streams = json!([]);
+                                info!(
+                                    item_id = %existing.id,
+                                    path = %discovered.media_path.display(),
+                                    stored_size,
+                                    disk_size = meta.len(),
+                                    "Local media file size changed; invalidated stored media info and preview caches"
+                                );
+                                true
+                            }
+                            _ => false,
                         }
                     } else {
                         false
@@ -1203,19 +1464,46 @@ pub(crate) async fn run_library_scan(
                             existing.name, existing.r#type
                         );
                         let cleanup = items::delete(&state.db, existing.id).await?;
-                        remove_deleted_media_cache(&state.db, &state.config.cache_dir, &cleanup)
-                            .await;
+                        remove_deleted_media_cache(state, &cleanup).await;
                     } else if lib.r#type == "tvshows" {
                         let episode = parse_episode_name_for_path(
                             &file_stem,
                             &discovered.media_path,
                             &library_paths,
                         );
-                        let series_key = series_scan_key(&episode);
-                        let (series, series_image_context) = if let Some((series, context)) =
-                            scanned_series.get(&series_key)
+                        let (series_nfo, series_images) = if let Some(dir) =
+                            episode.series_dir.as_ref()
                         {
-                            (series.clone(), context.clone())
+                            let cache_key = (dir.clone(), "Series");
+                            if let Some(cached) = tv_folder_local_cache.get(&cache_key) {
+                                cached.clone()
+                            } else {
+                                let discovered_local =
+                                    discover_tv_folder_local_metadata(dir, "Series").await;
+                                tv_folder_local_cache.insert(cache_key, discovered_local.clone());
+                                discovered_local
+                            }
+                        } else {
+                            (None, Vec::new())
+                        };
+                        let (season_nfo, season_images) = if let Some(dir) =
+                            episode.season_dir.as_ref()
+                        {
+                            let cache_key = (dir.clone(), "Season");
+                            if let Some(cached) = tv_folder_local_cache.get(&cache_key) {
+                                cached.clone()
+                            } else {
+                                let discovered_local =
+                                    discover_tv_folder_local_metadata(dir, "Season").await;
+                                tv_folder_local_cache.insert(cache_key, discovered_local.clone());
+                                discovered_local
+                            }
+                        } else {
+                            (None, Vec::new())
+                        };
+                        let series_key = series_scan_key(&episode);
+                        let series = if let Some(series) = scanned_series.get(&series_key) {
+                            series.clone()
                         } else {
                             // Resolve by the freshly parsed directory identity
                             // on every rescan. Reusing `existing.series_id`
@@ -1227,6 +1515,7 @@ pub(crate) async fn run_library_scan(
                                 &episode.series_name,
                                 &episode.series_search_name,
                                 episode.year,
+                                episode.series_dir.as_deref(),
                             )
                             .await?;
                             let series_id = resolved.id;
@@ -1241,7 +1530,7 @@ pub(crate) async fn run_library_scan(
                                         &row.r#type,
                                         &row.image_tags,
                                         opts,
-                                        &[],
+                                        &series_images,
                                     ),
                                 force_title_search: resolved.force_title_search,
                                 display_name: Some(if has_identity {
@@ -1250,9 +1539,8 @@ pub(crate) async fn run_library_scan(
                                     episode.series_name.clone()
                                 }),
                             };
-                            let context = series_image_context_from_row(&row);
-                            scanned_series.insert(series_key, (series.clone(), context.clone()));
-                            (series, context)
+                            scanned_series.insert(series_key, series.clone());
+                            series
                         };
                         let series_display_name = series
                             .display_name
@@ -1268,6 +1556,7 @@ pub(crate) async fn run_library_scan(
                                 series.id,
                                 &series_display_name,
                                 episode.season_number,
+                                episode.season_dir.as_deref(),
                             )
                             .await?;
                             scanned_seasons.insert(season_key, season.clone());
@@ -1284,16 +1573,20 @@ pub(crate) async fn run_library_scan(
                                 episode.series_search_name.clone(),
                                 episode.year,
                                 series.force_title_search,
+                                episode.series_dir.clone(),
+                                series_nfo,
+                                series_images,
                             )
                             .await?;
                         }
                         if refresh_metadata && season.needs_scrape {
-                            queue_metadata_item(
+                            queue_season_metadata_item(
                                 &mut new_items,
                                 season.id,
                                 season_display_name.clone(),
-                                None,
-                                "Season",
+                                episode.season_dir.clone(),
+                                season_nfo,
+                                season_images,
                             )
                             .await?;
                         }
@@ -1302,38 +1595,49 @@ pub(crate) async fn run_library_scan(
                             .episode_title
                             .clone()
                             .unwrap_or_else(|| file_stem.to_string());
-                        let mut extra_data = if existing.extra_data.is_object() {
-                            existing.extra_data.clone()
-                        } else {
-                            json!({})
-                        };
-                        if let Some(obj) = extra_data.as_object_mut() {
-                            obj.insert("SeriesName".into(), json!(series_display_name));
-                            obj.insert("SeasonName".into(), json!(season_display_name));
+                        let managed_extra_patch = json!({
+                            "SeriesName": series_display_name,
+                            "SeasonName": season_display_name,
+                        });
+                        let extra_managed_differs = existing.extra_data.get("SeriesName")
+                            != managed_extra_patch.get("SeriesName")
+                            || existing.extra_data.get("SeasonName")
+                                != managed_extra_patch.get("SeasonName");
+                        let needs_structure_update = existing.r#type != "Episode"
+                            || existing.parent_id != Some(season.id)
+                            || existing.series_id != Some(series.id)
+                            || existing.season_id != Some(season.id)
+                            || existing.index_number != episode.episode_number
+                            || existing.parent_index_number != episode.season_number
+                            || extra_managed_differs;
+                        if needs_structure_update {
+                            items::update_tv_episode_structure(
+                                &state.db,
+                                existing.id,
+                                season.id,
+                                series.id,
+                                season.id,
+                                episode.episode_number,
+                                episode.season_number,
+                                &managed_extra_patch,
+                            )
+                            .await?;
                         }
-                        apply_series_image_context(
-                            &mut extra_data,
-                            series.id,
-                            &series_image_context,
-                        );
-                        items::update_tv_episode_structure(
-                            &state.db,
-                            existing.id,
-                            season.id,
-                            series.id,
-                            season.id,
-                            episode.episode_number,
-                            episode.season_number,
-                            &extra_data,
-                        )
-                        .await?;
 
                         // 未刮削、未探测或配置要求的封面仍缺失时重新入队。
                         // ProviderIds 只能说明识别成功，不能说明图片下载也已完成。
+                        let has_sibling_sidecar = enhancements.prefer_strm_mediainfo_sidecar
+                            && discovered.mediainfo_sidecar_path.is_some();
+                        let has_sidecar_candidate = has_sibling_sidecar
+                            || (extract_media_info
+                                && enhancements.prefer_strm_mediainfo_sidecar
+                                && central_mediainfo_dir_exists);
                         let not_scraped = existing.provider_ids == serde_json::json!({});
                         let not_probed = media_info_requires_background_probe(
                             &existing.media_streams,
-                            &existing.extra_data,
+                            existing.strm_target.as_deref(),
+                            enhancements.extract_remote_strm_media_info,
+                            has_sidecar_candidate,
                         );
                         let missing_images = item_needs_image_scrape(
                             &existing.r#type,
@@ -1345,14 +1649,25 @@ pub(crate) async fn run_library_scan(
                             &existing.r#type,
                             &existing.provider_ids,
                             opts,
-                            tvdb_provider.is_some(),
+                            tvdb_available,
                         );
-                        let needs_probe = not_probed || strm_target_changed;
+                        let needs_probe =
+                            not_probed || strm_content_changed || local_file_size_changed;
+                        let wants_media_info = (extract_media_info && needs_probe)
+                            || (has_sibling_sidecar
+                                && (media_streams_are_missing(&existing.media_streams)
+                                    || strm_content_changed
+                                    || local_file_size_changed));
                         let needs_metadata =
                             not_scraped || missing_images || missing_tvdb_crosswalk;
-                        if (extract_media_info && needs_probe)
-                            || (refresh_metadata && needs_metadata)
+                        if needs_structure_update
+                            || strm_content_changed
+                            || local_file_size_changed
+                            || wants_media_info
                         {
+                            touched_series_ids.insert(series.id);
+                        }
+                        if wants_media_info || (refresh_metadata && needs_metadata) {
                             debug!("Re-queuing incomplete item: {}", existing.name);
                             queue_metadata_item_with_local(
                                 &mut new_items,
@@ -1364,16 +1679,27 @@ pub(crate) async fn run_library_scan(
                                 Some(media_read_path.clone()),
                                 discovered.nfo_path.clone(),
                                 discovered.image_paths.clone(),
+                                discovered.mediainfo_sidecar_path.clone(),
+                                true,
+                                strm_content_changed || local_file_size_changed,
                             )
                             .await?;
                         }
                         continue;
                     } else {
                         // ProviderIds 非空不代表图片下载完成；缺少配置要求的封面也要重试。
+                        let has_sibling_sidecar = enhancements.prefer_strm_mediainfo_sidecar
+                            && discovered.mediainfo_sidecar_path.is_some();
+                        let has_sidecar_candidate = has_sibling_sidecar
+                            || (extract_media_info
+                                && enhancements.prefer_strm_mediainfo_sidecar
+                                && central_mediainfo_dir_exists);
                         let not_scraped = existing.provider_ids == serde_json::json!({});
                         let not_probed = media_info_requires_background_probe(
                             &existing.media_streams,
-                            &existing.extra_data,
+                            existing.strm_target.as_deref(),
+                            enhancements.extract_remote_strm_media_info,
+                            has_sidecar_candidate,
                         );
                         let missing_images = item_needs_image_scrape(
                             &existing.r#type,
@@ -1385,14 +1711,18 @@ pub(crate) async fn run_library_scan(
                             &existing.r#type,
                             &existing.provider_ids,
                             opts,
-                            tvdb_provider.is_some(),
+                            tvdb_available,
                         );
-                        let needs_probe = not_probed || strm_target_changed;
+                        let needs_probe =
+                            not_probed || strm_content_changed || local_file_size_changed;
+                        let wants_media_info = (extract_media_info && needs_probe)
+                            || (has_sibling_sidecar
+                                && (media_streams_are_missing(&existing.media_streams)
+                                    || strm_content_changed
+                                    || local_file_size_changed));
                         let needs_metadata =
                             not_scraped || missing_images || missing_tvdb_crosswalk;
-                        if (extract_media_info && needs_probe)
-                            || (refresh_metadata && needs_metadata)
-                        {
+                        if wants_media_info || (refresh_metadata && needs_metadata) {
                             debug!("Re-queuing incomplete item: {}", existing.name);
                             let existing_type = existing.r#type.clone();
                             queue_metadata_item_with_local(
@@ -1405,6 +1735,9 @@ pub(crate) async fn run_library_scan(
                                 Some(media_read_path.clone()),
                                 discovered.nfo_path.clone(),
                                 discovered.image_paths.clone(),
+                                discovered.mediainfo_sidecar_path.clone(),
+                                true,
+                                strm_content_changed || local_file_size_changed,
                             )
                             .await?;
                         }
@@ -1451,66 +1784,100 @@ pub(crate) async fn run_library_scan(
                 let mut parent_index_number = None;
                 let mut series_name_for_dto = None;
                 let mut season_name_for_dto = None;
-                let mut series_image_context_for_dto = None;
                 let (name, year, item_type) = if lib.r#type == "tvshows" {
                     let episode = parse_episode_name_for_path(
                         &file_stem,
                         &discovered.media_path,
                         &library_paths,
                     );
-                    let series_key = series_scan_key(&episode);
-                    let (series, image_context) =
-                        if let Some((series, context)) = scanned_series.get(&series_key) {
-                            (series.clone(), context.clone())
+                    let (series_nfo, series_images) = if let Some(dir) = episode.series_dir.as_ref()
+                    {
+                        let cache_key = (dir.clone(), "Series");
+                        if let Some(cached) = tv_folder_local_cache.get(&cache_key) {
+                            cached.clone()
                         } else {
-                            let series = ensure_series_item(
-                                &state.db,
-                                lib.id,
-                                &episode.series_name,
-                                &episode.series_search_name,
-                                episode.year,
-                            )
-                            .await?;
-                            let context = series_image_context(&state.db, series.id).await?;
-                            scanned_series.insert(series_key, (series.clone(), context.clone()));
-                            (series, context)
-                        };
+                            let discovered_local =
+                                discover_tv_folder_local_metadata(dir, "Series").await;
+                            tv_folder_local_cache.insert(cache_key, discovered_local.clone());
+                            discovered_local
+                        }
+                    } else {
+                        (None, Vec::new())
+                    };
+                    let (season_nfo, season_images) = if let Some(dir) = episode.season_dir.as_ref()
+                    {
+                        let cache_key = (dir.clone(), "Season");
+                        if let Some(cached) = tv_folder_local_cache.get(&cache_key) {
+                            cached.clone()
+                        } else {
+                            let discovered_local =
+                                discover_tv_folder_local_metadata(dir, "Season").await;
+                            tv_folder_local_cache.insert(cache_key, discovered_local.clone());
+                            discovered_local
+                        }
+                    } else {
+                        (None, Vec::new())
+                    };
+                    let series_key = series_scan_key(&episode);
+                    let series = if let Some(series) = scanned_series.get(&series_key) {
+                        series.clone()
+                    } else {
+                        let series = ensure_series_item(
+                            &state.db,
+                            lib.id,
+                            &episode.series_name,
+                            &episode.series_search_name,
+                            episode.year,
+                            episode.series_dir.as_deref(),
+                        )
+                        .await?;
+                        scanned_series.insert(series_key, series.clone());
+                        series
+                    };
                     let season_key = (series.id, episode.season_number);
                     let season = if let Some(season) = scanned_seasons.get(&season_key) {
                         season.clone()
                     } else {
+                        let resolved_series_name = series
+                            .display_name
+                            .as_deref()
+                            .unwrap_or(&episode.series_name);
                         let season = ensure_season_item(
                             &state.db,
                             lib.id,
                             series.id,
-                            &episode.series_name,
+                            resolved_series_name,
                             episode.season_number,
+                            episode.season_dir.as_deref(),
                         )
                         .await?;
                         scanned_seasons.insert(season_key, season.clone());
                         season
                     };
-                    series_image_context_for_dto = Some(image_context);
-                    if series.needs_scrape {
+                    if !skip_enrichment && series.needs_scrape {
                         queue_series_metadata_item(
                             &mut new_items,
                             series.id,
                             episode.series_search_name.clone(),
                             episode.year,
                             series.force_title_search,
+                            episode.series_dir.clone(),
+                            series_nfo,
+                            series_images,
                         )
                         .await?;
                     }
-                    if season.needs_scrape {
-                        queue_metadata_item(
+                    if !skip_enrichment && season.needs_scrape {
+                        queue_season_metadata_item(
                             &mut new_items,
                             season.id,
                             season
                                 .display_name
                                 .clone()
                                 .unwrap_or_else(|| season_display_name(episode.season_number)),
-                            None,
-                            "Season",
+                            episode.season_dir.clone(),
+                            season_nfo,
+                            season_images,
                         )
                         .await?;
                     }
@@ -1519,7 +1886,12 @@ pub(crate) async fn run_library_scan(
                     season_id = Some(season.id);
                     index_number = episode.episode_number;
                     parent_index_number = episode.season_number;
-                    series_name_for_dto = Some(episode.series_name.clone());
+                    series_name_for_dto = Some(
+                        series
+                            .display_name
+                            .clone()
+                            .unwrap_or_else(|| episode.series_name.clone()),
+                    );
                     season_name_for_dto = season
                         .display_name
                         .clone()
@@ -1543,11 +1915,7 @@ pub(crate) async fn run_library_scan(
                         .unwrap_or(parsed_file_name);
                     (name, year, item_type.to_string())
                 };
-                let mut extra_data = if is_strm {
-                    json!({ "StrmTarget": actual_path })
-                } else {
-                    json!({})
-                };
+                let mut extra_data = json!({});
                 if let Some(obj) = extra_data.as_object_mut() {
                     if let Some(series_name) = series_name_for_dto {
                         obj.insert("SeriesName".into(), json!(series_name));
@@ -1556,12 +1924,9 @@ pub(crate) async fn run_library_scan(
                         obj.insert("SeasonName".into(), json!(season_name));
                     }
                 }
-                if let (Some(series_id), Some(context)) =
-                    (series_id, series_image_context_for_dto.as_ref())
-                {
-                    apply_series_image_context(&mut extra_data, series_id, context);
-                }
 
+                let external_subtitle_streams =
+                    build_external_subtitle_streams(&discovered.subtitle_paths, &file_stem);
                 let row = MediaItemInsert {
                     name: name.clone(),
                     sort_name: Some(name.to_lowercase()),
@@ -1581,7 +1946,7 @@ pub(crate) async fn run_library_scan(
                     size,
                     is_folder: false,
                     media_sources: json!([]),
-                    media_streams: json!([]),
+                    media_streams: serde_json::Value::Array(external_subtitle_streams),
                     provider_ids: json!({}),
                     image_tags: json!({}),
                     backdrop_image_tags: json!([]),
@@ -1589,7 +1954,8 @@ pub(crate) async fn run_library_scan(
                     genres: json!([]),
                     studios: json!([]),
                     tags: json!([]),
-                    // strm 的真实路径/URL 存到 extra_data，播放时读取
+                    // strm 的真实路径/URL 存入强类型 strm_target 列，播放时读取
+                    strm_target: is_strm.then_some(actual_path),
                     source_group: movie_folder.map(|context| context.source_group),
                     extra_data,
                     chapters: json!([]),
@@ -1601,35 +1967,46 @@ pub(crate) async fn run_library_scan(
 
                 let id = items::insert(&state.db, &row).await?;
                 inserted += 1;
+                if let Some(sid) = series_id {
+                    touched_series_ids.insert(sid);
+                }
                 if inserted_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
                     inserted_ids.push(id);
                 }
                 debug!("Added: {} ({})", name, id);
-                queue_metadata_item_with_local(
-                    &mut new_items,
-                    id,
-                    name,
-                    year,
-                    item_type,
-                    Some(discovered.media_path.clone()),
-                    Some(media_read_path.clone()),
-                    discovered.nfo_path.clone(),
-                    discovered.image_paths.clone(),
-                )
-                .await?;
+                if !skip_enrichment {
+                    queue_metadata_item_with_local(
+                        &mut new_items,
+                        id,
+                        name,
+                        year,
+                        item_type,
+                        Some(discovered.media_path.clone()),
+                        Some(media_read_path.clone()),
+                        discovered.nfo_path.clone(),
+                        discovered.image_paths.clone(),
+                        discovered.mediainfo_sidecar_path.clone(),
+                        true,
+                        false,
+                    )
+                    .await?;
+                }
             }
         }
 
+        drop(scan_rx);
         let result = scan_task
             .await
             .map_err(|error| anyhow::anyhow!("Scanner task failed: {error}"))??;
+        let scan_cancelled = scan_is_cancelled(&cancel_rx);
         let has_metadata_work = !new_items.is_empty();
         let metadata_work = new_items.finish().await?;
         info!(
-            "Library {}: found {} media files, {} errors",
+            "Library {}: found {} media files, {} errors{}",
             lib.name,
             discovered_count,
-            result.errors.len()
+            result.errors.len(),
+            if scan_cancelled { " (cancelled)" } else { "" }
         );
         let scan_had_errors = !result.errors.is_empty();
         for err in &result.errors {
@@ -1642,7 +2019,13 @@ pub(crate) async fn run_library_scan(
 
         // ── 清理已删除的文件 ──────────────────────────────────────────
         let mut reconciliation_blocked = false;
-        if is_incremental_scan {
+        if scan_cancelled {
+            info!(
+                "Library {}: skipping deleted-file reconciliation because scan was cancelled",
+                lib.name
+            );
+            reconciliation_blocked = true;
+        } else if is_incremental_scan {
             debug!(
                 "Library {}: skipping deleted-file reconciliation for incremental scan",
                 lib.name
@@ -1659,8 +2042,8 @@ pub(crate) async fn run_library_scan(
                 existing_db_count,
                 scanned_paths.len(),
                 existing_db_count,
-                state.config.scan_delete_protect_min_items,
-                state.config.scan_delete_protect_max_ratio_percent,
+                delete_protect_min_items,
+                delete_protect_max_ratio_percent,
                 allow_mass_delete,
             ) && scanned_paths.is_empty()
             {
@@ -1678,7 +2061,7 @@ pub(crate) async fn run_library_scan(
                 // executing any delete batch so a detached or partially mounted
                 // library cannot lose its first batch before crossing the
                 // protection threshold.
-                let mut pending_deletes: Vec<(uuid::Uuid, i64)> = Vec::new();
+                let mut pending_deletes: Vec<(uuid::Uuid, i64, String)> = Vec::new();
                 let mut cursor: Option<uuid::Uuid> = None;
                 const RECONCILE_PATH_PAGE_SIZE: i64 = 5_000;
                 'reconcile_pages: loop {
@@ -1703,8 +2086,8 @@ pub(crate) async fn run_library_scan(
                             existing_db_count,
                             scanned_paths.len(),
                             next_missing,
-                            state.config.scan_delete_protect_min_items,
-                            state.config.scan_delete_protect_max_ratio_percent,
+                            delete_protect_min_items,
+                            delete_protect_max_ratio_percent,
                             allow_mass_delete,
                         ) {
                             error!(
@@ -1727,7 +2110,7 @@ pub(crate) async fn run_library_scan(
                                 "Additional removed paths omitted from debug logging during this scan"
                             );
                         }
-                        pending_deletes.push((item_id, public_id));
+                        pending_deletes.push((item_id, public_id, path));
                     }
                     if (page_len as i64) < RECONCILE_PATH_PAGE_SIZE {
                         break;
@@ -1736,15 +2119,15 @@ pub(crate) async fn run_library_scan(
 
                 if !reconciliation_blocked && !pending_deletes.is_empty() {
                     removed_count = pending_deletes.len();
-                    for (_, public_id) in pending_deletes.iter().take(MAX_LIBRARY_CHANGED_ITEM_IDS)
+                    for (_, public_id, _) in
+                        pending_deletes.iter().take(MAX_LIBRARY_CHANGED_ITEM_IDS)
                     {
                         removed_public_ids.push(*public_id);
                     }
                     for chunk in pending_deletes.chunks(SCAN_RECONCILE_DELETE_BATCH_SIZE) {
-                        let ids: Vec<uuid::Uuid> = chunk.iter().map(|(id, _)| *id).collect();
+                        let ids: Vec<uuid::Uuid> = chunk.iter().map(|(id, _, _)| *id).collect();
                         let cleanup = items::delete_many(&state.db, &ids).await?;
-                        remove_deleted_media_cache(&state.db, &state.config.cache_dir, &cleanup)
-                            .await;
+                        remove_deleted_media_cache(state, &cleanup).await;
                     }
                     info!(
                         "Library {}: removed {} deleted items",
@@ -1755,8 +2138,7 @@ pub(crate) async fn run_library_scan(
         }
 
         if lib.r#type == "tvshows" && !reconciliation_blocked {
-            let orphaned_public_ids =
-                remove_orphaned_tv_hierarchy(&state.db, &state.config.cache_dir, lib.id).await?;
+            let orphaned_public_ids = remove_orphaned_tv_hierarchy(state, lib.id).await?;
             if !orphaned_public_ids.is_empty() {
                 info!(
                     library = %lib.name,
@@ -1806,6 +2188,9 @@ pub(crate) async fn run_library_scan(
                 "Broadcast LibraryChanged"
             );
         }
+        if scan_cancelled {
+            break;
+        }
         if has_metadata_work {
             let MetadataWork {
                 hierarchy_items,
@@ -1815,199 +2200,157 @@ pub(crate) async fn run_library_scan(
             } = metadata_work;
             let pool = state.db.clone();
             let cache_dir = state.config.cache_dir.clone();
-            let tmdb = tmdb_provider.clone();
-            let tvdb = tvdb_provider.clone();
-            let fanart = fanart_provider.clone();
-            let probe = probe_engine.clone();
+            let data_dir = state.config.data_dir.clone();
+            let providers_for_spawn = provider_bundle.clone();
             let proxy_for_spawn = proxy_url.clone();
             let lang_for_spawn = metadata_lang.clone();
-            let ffmpeg_path = state.ffmpeg_path().await;
-            let ffprobe_path = state.ffprobe_path().await;
-            let ffmpeg_environment = state.ffmpeg_environment().await;
             let lib_options_for_spawn = opts.clone();
             let state_for_marker_detection = state.clone();
-            let post_scan_task_concurrency = library_post_scan_task_concurrency(opts);
+            let post_scan_task_concurrency = enhancements
+                .media_info_concurrency
+                .max(enhancements.metadata_scrape_concurrency)
+                .clamp(1, 16);
+            let probe_semaphore = Arc::clone(&state.probe_semaphore);
+            let background_probe_gate = Arc::clone(&state.background_probe_gate);
+            let metadata_scrape_gate = Arc::clone(&state.metadata_scrape_gate);
+            let remote_strm_throttle = Arc::clone(&state.remote_strm_throttle);
+            let enhancements_for_spawn = enhancements.clone();
             let marker_library_id = lib.id;
-            // Preview extraction is disabled by default. Do not duplicate a
-            // full library's IDs solely for an optional post-scan feature.
             let preview_item_ids = captured_ids;
             let state_for_preview_extraction = state.clone();
+            let defer_movie_collection_sync = lib.r#type == "movies"
+                && opts
+                    .get("ImportCollections")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+            let touched_tmdb_collections: Arc<
+                tokio::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+            > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+            let metadata_updated = Arc::new(AtomicBool::new(false));
+            let cancel_rx_for_post = cancel_rx.clone();
 
-            // Keep post-scan work inside the serialized scan lifecycle. A scan
-            // is not complete while its probes and metadata writes are still
-            // running, otherwise the next watcher refresh can scrape the same
-            // rows concurrently and scheduled-task progress becomes false.
             {
-                let process_queued_item = |queued: QueuedMetadataItem| {
-                    let pool = pool.clone();
-                    let cache_dir = cache_dir.clone();
-                    let tmdb = tmdb.clone();
-                    let tvdb = tvdb.clone();
-                    let fanart = fanart.clone();
-                    let probe = probe.clone();
-                    let background_budget = Arc::clone(&state.background_budget);
-                    let proxy_for_spawn = proxy_for_spawn.clone();
-                    let lang_for_spawn = lang_for_spawn.clone();
-                    let ffmpeg_path = ffmpeg_path.clone();
-                    let ffprobe_path = ffprobe_path.clone();
-                    let ffmpeg_environment = ffmpeg_environment.clone();
-                    let lib_options_for_spawn = lib_options_for_spawn.clone();
-                    async move {
-                        let item_id = queued.id;
-                        let force_title_search = queued.force_title_search;
-                        let name = queued.name;
-                        let year = queued.year;
-                        let item_type = queued.item_type;
-                        let stored_row = match items::get_by_id(&pool, item_id).await {
-                            Ok(Some(row)) => row,
-                            Ok(None) => {
-                                warn!("Skipping background processing for missing item {item_id}");
+                let process_queued_item =
+                    |queued: QueuedMetadataItem,
+                     preloaded_row: Option<emby_db::models::MediaItemRow>| {
+                        let pool = pool.clone();
+                        let cache_dir = cache_dir.clone();
+                        let data_dir = data_dir.clone();
+                        let providers_for_spawn = providers_for_spawn.clone();
+                        let probe_semaphore = Arc::clone(&probe_semaphore);
+                        let background_probe_gate = Arc::clone(&background_probe_gate);
+                        let metadata_scrape_gate = Arc::clone(&metadata_scrape_gate);
+                        let remote_strm_throttle = Arc::clone(&remote_strm_throttle);
+                        let enhancements = enhancements_for_spawn.clone();
+                        let proxy_for_spawn = proxy_for_spawn.clone();
+                        let lang_for_spawn = lang_for_spawn.clone();
+                        let lib_options_for_spawn = lib_options_for_spawn.clone();
+                        let touched_tmdb_collections = Arc::clone(&touched_tmdb_collections);
+                        let metadata_updated = Arc::clone(&metadata_updated);
+                        let cancel_rx = cancel_rx_for_post.clone();
+                        async move {
+                            if scan_is_cancelled(&cancel_rx) {
                                 return;
                             }
-                            Err(error) => {
-                                warn!(
-                                    "Cannot load item {item_id} for background processing: {error}"
-                                );
-                                return;
-                            }
-                        };
-                        // 媒体探测
-                        // strm 文件：用 extra_data.StrmTarget 里的真实路径/URL
-                        let probe_path = stored_row
-                            .extra_data
-                            .get("StrmTarget")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .or_else(|| stored_row.path.clone());
+                            let item_id = queued.id;
+                            let force_title_search = queued.force_title_search;
+                            let name = queued.name;
+                            let year = queued.year;
+                            let item_type = queued.item_type;
+                            let stored_row = match preloaded_row {
+                                Some(row) => row,
+                                None => match items::get_by_id(&pool, item_id).await {
+                                    Ok(Some(row)) => row,
+                                    Ok(None) => {
+                                        warn!(
+                                            "Skipping background processing for missing item {item_id}"
+                                        );
+                                        return;
+                                    }
+                                    Err(error) => {
+                                        warn!(
+                                            "Cannot load item {item_id} for background processing: {error}"
+                                        );
+                                        return;
+                                    }
+                                },
+                            };
 
-                        if let Some(ref path) = probe_path {
-                            let sidecar_probe = match stored_row.path.as_deref() {
-                                Some(strm_path) => {
-                                    emby_media::probe::probe_strm_mediainfo_sidecar(
-                                        Path::new(strm_path),
-                                        path,
+                            // 媒体探测（统一走 resolve_media_probe，复用目录枚举到的 sidecar 提示避免网盘多余 stat）
+                            if stored_row.is_playable()
+                                && let Some(path) = stored_row.play_path()
+                            {
+                                let has_sidecar_candidate = !queued.force_live_probe
+                                    && enhancements.prefer_strm_mediainfo_sidecar
+                                    && (queued.mediainfo_sidecar_path.is_some()
+                                        || central_mediainfo_dir_exists);
+                                let needs_media_info = queued.force_live_probe
+                                    || media_info_requires_background_probe(
+                                        &stored_row.media_streams,
+                                        stored_row.strm_target(),
+                                        enhancements.extract_remote_strm_media_info,
+                                        has_sidecar_candidate,
+                                    );
+                                if needs_media_info {
+                                    let source =
+                                        emby_media::strm::MediaSource::from_resolved_strm_target(
+                                            path.to_owned(),
+                                        );
+                                    let known_sibling_sidecar = queued
+                                        .sibling_sidecar_checked
+                                        .then_some(queued.mediainfo_sidecar_path.as_deref());
+                                    match emby_media::probe::resolve_media_probe(
+                                        emby_media::probe::MediaProbeRequest {
+                                            intent: emby_media::probe::ProbeIntent::Scan,
+                                            source: &source,
+                                            media_path: stored_row.path.as_deref().map(Path::new),
+                                            data_dir: &data_dir,
+                                            prefer_sidecar: !queued.force_live_probe
+                                                && enhancements.prefer_strm_mediainfo_sidecar,
+                                            persist_mode: enhancements.persist_media_info_mode,
+                                            allow_live_probe: extract_media_info,
+                                            allow_remote_strm_probe: enhancements
+                                                .extract_remote_strm_media_info,
+                                            remote_strm_interval_ms: enhancements
+                                                .remote_strm_probe_interval_ms,
+                                            probe_semaphore: &probe_semaphore,
+                                            background_probe_gate: Some(&background_probe_gate),
+                                            remote_strm_throttle: Some(&remote_strm_throttle),
+                                            known_sibling_sidecar,
+                                            check_central_sidecar: central_mediainfo_dir_exists,
+                                            known_local_file_size: stored_row.size,
+                                        },
                                     )
                                     .await
-                                }
-                                None => None,
-                            };
-                            let probe_outcome = if let Some(sidecar) = sidecar_probe {
-                                Some(Ok(sidecar))
-                            } else if extract_media_info {
-                                // 根据路径类型选择 MediaSource
-                                let source =
-                                    emby_media::strm::MediaSource::from_resolved_strm_target(
-                                        path.clone(),
-                                    );
-                                // A full scan must not open every remote STRM
-                                // target: that both scales poorly and can
-                                // trigger upstream storage throttling. The
-                                // PlaybackInfo path probes a single missing
-                                // source on demand (with its own per-item and
-                                // global limits), so defer remote inspection
-                                // until a client actually needs it.
-                                if source.is_remote() {
-                                    debug!(item_id = %item_id, "Deferring remote STRM media probe until playback request");
-                                    None
-                                } else {
-                                    let budget_permit = background_budget.acquire().await.ok();
-                                    let outcome = probe.probe(&source).await;
-                                    drop(budget_permit);
-                                    Some(outcome)
-                                }
-                            } else {
-                                None
-                            };
-
-                            if let Some(probe_outcome) = probe_outcome {
-                                match probe_outcome {
-                                    Ok(probe_result) => {
-                                        let si = &probe_result.source_info;
-                                        let video_codec = si
-                                            .media_streams
-                                            .iter()
-                                            .find(|s| {
-                                                s.stream_type
-                                                    == Some(emby_dto::enums::MediaStreamType::Video)
-                                            })
-                                            .and_then(|s| s.codec.as_deref())
-                                            .map(String::from);
-                                        let audio_codec = si
-                                            .media_streams
-                                            .iter()
-                                            .find(|s| {
-                                                s.stream_type
-                                                    == Some(emby_dto::enums::MediaStreamType::Audio)
-                                            })
-                                            .and_then(|s| s.codec.as_deref())
-                                            .map(String::from);
-                                        let video_stream = si.media_streams.iter().find(|s| {
-                                            s.stream_type
-                                                == Some(emby_dto::enums::MediaStreamType::Video)
-                                        });
-                                        let width = video_stream.and_then(|s| s.width);
-                                        let height = video_stream.and_then(|s| s.height);
-                                        let fps = video_stream.and_then(|s| s.average_frame_rate);
-                                        let media_streams_json =
-                                            serde_json::to_value(&si.media_streams)
-                                                .unwrap_or(json!([]));
-                                        let media_sources_arr =
-                                            json!([serde_json::to_value(si).unwrap_or(json!({}))]);
-
-                                        if let Err(e) = items::update_media_info(
-                                            &pool,
-                                            item_id,
-                                            &media_sources_arr,
-                                            &media_streams_json,
-                                            video_codec.as_deref(),
-                                            audio_codec.as_deref(),
-                                            width,
-                                            height,
-                                            fps,
-                                            si.container.as_deref(),
-                                            si.size,
-                                            probe_result.run_time_ticks,
-                                        )
-                                        .await
-                                        {
-                                            warn!("Failed to update media info for {item_id}: {e}");
-                                        } else {
-                                            info!("Probed media info for '{name}'");
+                                    {
+                                        Ok(Some(resolved)) => {
+                                            if let Err(e) = items::persist_probed_media(
+                                                &pool,
+                                                item_id,
+                                                &resolved.result.to_db_fields(),
+                                            )
+                                            .await
+                                            {
+                                                warn!(
+                                                    "Failed to update media info for {item_id}: {e}"
+                                                );
+                                            } else {
+                                                info!("Probed media info for '{name}'");
+                                            }
                                         }
+                                        Ok(None) => {}
+                                        Err(e) => warn!("Probe failed for '{name}': {e}"),
                                     }
-                                    Err(e) => warn!("Probe failed for '{name}': {e}"),
                                 }
                             }
-                        }
 
-                        // 刮削元数据（使用媒体库指定的语言和选项）
-                        if refresh_metadata {
-                            {
-                                use emby_metadata::provider::MetadataProvider as _;
-                                let mut sources = Vec::new();
-                                if let Some(provider) = tmdb.as_deref() {
-                                    sources.push(emby_metadata::scraper::ScrapeSource {
-                                        name: provider.name(),
-                                        priority: provider.priority(),
-                                        provider,
-                                    });
-                                }
-                                if let Some(provider) = tvdb.as_deref() {
-                                    sources.push(emby_metadata::scraper::ScrapeSource {
-                                        name: provider.name(),
-                                        priority: provider.priority(),
-                                        provider,
-                                    });
-                                }
-                                if let Some(provider) = fanart.as_deref() {
-                                    sources.push(emby_metadata::scraper::ScrapeSource {
-                                        name: provider.name(),
-                                        priority: provider.priority(),
-                                        provider,
-                                    });
-                                }
+                            if scan_is_cancelled(&cancel_rx) {
+                                return;
+                            }
 
+                            // 刮削元数据（使用媒体库指定的语言、分级地区和选项）
+                            if refresh_metadata {
+                                let sources = providers_for_spawn.scrape_sources();
                                 let has_local_metadata =
                                     queued.nfo_path.is_some() || !queued.image_paths.is_empty();
                                 if sources.is_empty() && !has_local_metadata {
@@ -2017,41 +2360,23 @@ pub(crate) async fn run_library_scan(
                                     return;
                                 }
 
-                                // 本地条目路径用于 NFO 读写；媒体读取路径用于章节图等
-                                // ffmpeg/ffprobe 操作，STRM 时必须使用解析后的真实目标。
                                 let mpath = if queued.media_path.is_some() {
                                     queued.media_path.clone()
                                 } else {
                                     stored_row.path.as_deref().map(std::path::PathBuf::from)
                                 };
-                                let media_read_path = if queued.media_read_path.is_some() {
-                                    queued.media_read_path.clone()
-                                } else {
-                                    stored_row
-                                        .extra_data
-                                        .get("StrmTarget")
-                                        .and_then(|value| value.as_str())
-                                        .filter(|value| !value.is_empty())
-                                        .map(PathBuf::from)
-                                        .or_else(|| stored_row.path.as_deref().map(PathBuf::from))
-                                        .or_else(|| mpath.clone())
-                                };
 
                                 let mut scrape_opts =
                                     scrape_options_for_item(&lib_options_for_spawn, &item_type);
                                 scrape_opts.force_title_search = force_title_search;
-                                let ffmpeg = if scrape_opts.extract_chapter_images {
-                                    Some(ffmpeg_path.as_path())
-                                } else {
-                                    None
-                                };
-                                let ffprobe = if scrape_opts.extract_chapter_images {
-                                    Some(ffprobe_path.as_path())
-                                } else {
-                                    None
-                                };
+                                scrape_opts.defer_collection_sync = defer_movie_collection_sync
+                                    && item_type.eq_ignore_ascii_case("Movie");
 
-                                if let Err(e) = emby_metadata::scraper::scrape_item_full(
+                                let _scrape_permit = metadata_scrape_gate.acquire().await;
+                                if scan_is_cancelled(&cancel_rx) {
+                                    return;
+                                }
+                                match emby_metadata::scraper::scrape_item_full(
                                     &pool,
                                     item_id,
                                     &name,
@@ -2061,10 +2386,6 @@ pub(crate) async fn run_library_scan(
                                     mpath.as_deref(),
                                     queued.nfo_path.as_deref(),
                                     &queued.image_paths,
-                                    media_read_path.as_deref(),
-                                    ffmpeg,
-                                    ffprobe,
-                                    &ffmpeg_environment,
                                     &cache_dir,
                                     Some(&lang_for_spawn),
                                     proxy_for_spawn.as_deref(),
@@ -2072,48 +2393,116 @@ pub(crate) async fn run_library_scan(
                                 )
                                 .await
                                 {
-                                    warn!("Scrape failed for '{name}': {e}");
+                                    Ok(emby_metadata::scraper::ScrapeOutcome::Updated {
+                                        tmdb_collection_id,
+                                        tmdb_collection_name,
+                                    }) => {
+                                        metadata_updated.store(true, Ordering::Relaxed);
+                                        let Some(collection_id) = tmdb_collection_id.filter(|_| {
+                                            defer_movie_collection_sync
+                                                && item_type.eq_ignore_ascii_case("Movie")
+                                        }) else {
+                                            return;
+                                        };
+                                        let mut guard = touched_tmdb_collections.lock().await;
+                                        guard
+                                            .entry(collection_id)
+                                            .and_modify(|existing| {
+                                                if existing.is_none()
+                                                    && tmdb_collection_name.is_some()
+                                                {
+                                                    *existing = tmdb_collection_name.clone();
+                                                }
+                                            })
+                                            .or_insert(tmdb_collection_name);
+                                    }
+                                    // A newly bound version can join a locked entity
+                                    // before the scraper skips its metadata writes.
+                                    Ok(emby_metadata::scraper::ScrapeOutcome::SkippedLocked)
+                                        if !stored_row.is_locked() =>
+                                    {
+                                        metadata_updated.store(true, Ordering::Relaxed);
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => warn!("Scrape failed for '{name}': {e}"),
                                 }
                             }
                         }
-                    }
-                };
+                    };
 
-                // Provider IDs for seasons and episodes are derived from their
-                // series. A concurrent first scan can otherwise let an episode
-                // observe an unscreened parent, skip the provider lookup, and
-                // remain a filename until a later refresh. Finish the small
-                // hierarchy layer first, then retain configured concurrency for
-                // media-bearing items.
-                for queued in hierarchy_items {
-                    process_queued_item(queued).await;
+                // Finish the small hierarchy layer first so seasons and episodes
+                // observe resolved series provider IDs.
+                for chunk in hierarchy_items.chunks(256) {
+                    if scan_is_cancelled(&cancel_rx) {
+                        break;
+                    }
+                    let ids: Vec<uuid::Uuid> = chunk.iter().map(|item| item.id).collect();
+                    let mut preloaded: std::collections::HashMap<_, _> =
+                        items::get_by_ids(&pool, &ids)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|row| (row.id, row))
+                            .collect();
+                    for queued in chunk {
+                        if scan_is_cancelled(&cancel_rx) {
+                            break;
+                        }
+                        let row = preloaded.remove(&queued.id);
+                        process_queued_item(queued.clone(), row).await;
+                    }
                 }
 
-                // Do not spawn one parked task for every item in a large scan.
-                // A 500k-item library may legitimately enqueue hundreds of
-                // thousands of probes/scrapes; keeping only this bounded worker
-                // set live prevents task metadata from exhausting memory before
-                // any media work has completed.
+                // Batch-load rows in chunks of 256 to eliminate per-item
+                // `get_by_id` round trips while keeping the live task set bounded.
+                const POST_SCAN_LOAD_CHUNK: usize = 256;
                 let mut processing_tasks = JoinSet::new();
-                if let Some(spool) = spool {
-                    let mut lines = BufReader::new(spool).lines();
-                    while let Some(line) = lines.next_line().await? {
+                let mut pending_batch: Vec<QueuedMetadataItem> =
+                    Vec::with_capacity(POST_SCAN_LOAD_CHUNK);
+                let mut spool_lines = spool.map(|file| BufReader::new(file).lines());
+                let mut media_iter = media_items.into_iter();
+                let mut source_exhausted = false;
+
+                while !source_exhausted && !scan_is_cancelled(&cancel_rx) {
+                    while pending_batch.len() < POST_SCAN_LOAD_CHUNK {
+                        if let Some(lines) = spool_lines.as_mut() {
+                            if let Some(line) = lines.next_line().await? {
+                                let queued: QueuedMetadataItem = serde_json::from_str(&line)?;
+                                pending_batch.push(queued);
+                                continue;
+                            }
+                            spool_lines = None;
+                        }
+                        if let Some(queued) = media_iter.next() {
+                            pending_batch.push(queued);
+                        } else {
+                            source_exhausted = true;
+                            break;
+                        }
+                    }
+                    if pending_batch.is_empty() || scan_is_cancelled(&cancel_rx) {
+                        break;
+                    }
+                    let ids: Vec<uuid::Uuid> = pending_batch.iter().map(|i| i.id).collect();
+                    let mut preloaded: std::collections::HashMap<_, _> =
+                        items::get_by_ids(&pool, &ids)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|row| (row.id, row))
+                            .collect();
+                    for queued in pending_batch.drain(..) {
+                        if scan_is_cancelled(&cancel_rx) {
+                            break;
+                        }
                         while processing_tasks.len() >= post_scan_task_concurrency {
                             if let Some(Err(error)) = processing_tasks.join_next().await {
                                 warn!("Background library processing task failed: {error}");
                             }
                         }
-                        let queued: QueuedMetadataItem = serde_json::from_str(&line)?;
-                        processing_tasks.spawn(process_queued_item(queued));
+                        let row = preloaded.remove(&queued.id);
+                        processing_tasks.spawn(process_queued_item(queued, row));
                     }
-                }
-                for queued in media_items {
-                    while processing_tasks.len() >= post_scan_task_concurrency {
-                        if let Some(Err(error)) = processing_tasks.join_next().await {
-                            warn!("Background library processing task failed: {error}");
-                        }
-                    }
-                    processing_tasks.spawn(process_queued_item(queued));
                 }
                 while let Some(result) = processing_tasks.join_next().await {
                     if let Err(error) = result {
@@ -2121,11 +2510,68 @@ pub(crate) async fn run_library_scan(
                     }
                 }
 
-                if let Some(preview_item_ids) = preview_item_ids {
+                if metadata_updated.load(Ordering::Relaxed) {
+                    items::refresh_library_item_counts(&pool, lib.id).await?;
+                }
+
+                // Batch-sync only the automatic TMDB movie collections touched
+                // during this scan instead of rescanning every collection in
+                // the library on every incremental scan.
+                if defer_movie_collection_sync && !scan_is_cancelled(&cancel_rx) {
+                    let collections: Vec<(String, Option<String>)> = {
+                        let mut guard = touched_tmdb_collections.lock().await;
+                        guard.drain().collect()
+                    };
+                    if !collections.is_empty() {
+                        let min_items = opts
+                            .get("MinCollectionItems")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(2)
+                            .clamp(1, 50);
+                        let image_lang = opts
+                            .get("PreferredImageLanguage")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or(&metadata_lang);
+                        for (collection_tmdb_id, fallback_name) in collections {
+                            if scan_is_cancelled(&cancel_rx) {
+                                break;
+                            }
+                            if let Err(error) =
+                                emby_metadata::scraper::sync_library_tmdb_collection(
+                                    &pool,
+                                    lib.id,
+                                    &collection_tmdb_id,
+                                    fallback_name.as_deref(),
+                                    min_items,
+                                    &cache_dir,
+                                    &metadata_lang,
+                                    image_lang,
+                                    proxy_url.as_deref(),
+                                    providers_for_spawn.tmdb.as_deref(),
+                                )
+                                .await
+                            {
+                                warn!(
+                                    collection_tmdb_id,
+                                    "Failed to sync automatic TMDB collection for library '{}': {error}",
+                                    lib.name
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if !scan_is_cancelled(&cancel_rx)
+                    && let Some(preview_item_ids) = preview_item_ids
+                {
                     if let Err(error) = video_previews::extract_new_video_previews(
                         &state_for_preview_extraction,
                         marker_library_id,
                         &preview_item_ids,
+                        cancel_rx.clone(),
                     )
                     .await
                     {
@@ -2134,17 +2580,27 @@ pub(crate) async fn run_library_scan(
                 }
 
                 // Run only after the queued probe pass has supplied durations and
-                // stream URLs for all newly discovered episodes.
-                if detect_markers_after_scan {
-                    if let Err(error) = intro_detection::detect_intro_markers(
+                // stream URLs for all newly discovered episodes. On incremental
+                // scans, limit detection strictly to shows with changed episodes.
+                if !scan_is_cancelled(&cancel_rx) && detect_markers_after_scan {
+                    let series_scope = is_incremental_scan.then_some(&touched_series_ids);
+                    if let Err(error) = intro_detection::detect_intro_markers_scoped(
                         &state_for_marker_detection,
                         Some(marker_library_id),
+                        series_scope,
+                        cancel_rx.clone(),
+                        None,
                     )
                     .await
                     {
                         warn!("Intro marker detection after scan failed: {error:#}");
                     }
                 }
+
+                // Invalidate media read & local item-detail caches AFTER post-scan
+                // probes, scrapes, previews, and intro markers finish so clients
+                // immediately observe the enriched metadata instead of stale stubs.
+                state.invalidate_media_read_cache().await;
             }
         }
     }
@@ -2162,14 +2618,14 @@ pub(crate) fn library_changed_item_ids(ids: &[i64], change_count: usize) -> Vec<
     }
 }
 
-pub(crate) async fn remove_deleted_media_cache(
-    pool: &emby_db::PgPool,
-    cache_dir: &Path,
+async fn remove_deleted_media_cache(
+    state: &AppState,
     cleanup: &emby_db::repo::items::DeletedMediaCleanup,
 ) {
+    remove_deleted_media_artifacts(&state.config, &cleanup.version_ids, &cleanup.media_paths).await;
     if let Err(error) = emby_metadata::images::remove_unreferenced_image_paths(
-        pool,
-        cache_dir,
+        &state.db,
+        &state.config.cache_dir,
         &cleanup.image_paths,
     )
     .await
@@ -2178,21 +2634,86 @@ pub(crate) async fn remove_deleted_media_cache(
     }
 }
 
-pub(crate) async fn remove_orphaned_tv_hierarchy(
-    pool: &emby_db::PgPool,
-    cache_dir: &Path,
+fn build_external_subtitle_streams(
+    subtitle_paths: &[PathBuf],
+    video_stem: &str,
+) -> Vec<serde_json::Value> {
+    let mut streams = Vec::with_capacity(subtitle_paths.len());
+    let video_stem_lower = video_stem.to_lowercase();
+    for (idx, sub_path) in subtitle_paths.iter().enumerate() {
+        let Some(ext) = sub_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|e| !e.is_empty())
+        else {
+            continue;
+        };
+        let codec = match ext.as_str() {
+            "srt" => "subrip",
+            "vtt" => "webvtt",
+            other => other,
+        };
+        let is_text = matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt");
+        let stem = sub_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let suffix = stem
+            .to_lowercase()
+            .strip_prefix(&video_stem_lower)
+            .map(str::to_string)
+            .unwrap_or_default();
+        let tokens: Vec<&str> = suffix
+            .split(['.', '_', '-'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        let is_forced = tokens.iter().any(|t| matches!(*t, "forced" | "force"));
+        let is_default = tokens.iter().any(|t| *t == "default");
+        let is_hi = tokens.iter().any(|t| matches!(*t, "sdh" | "hi" | "cc"));
+        let language = tokens
+            .iter()
+            .copied()
+            .find(|t| !matches!(*t, "forced" | "force" | "default" | "sdh" | "hi" | "cc"))
+            .map(str::to_string);
+        let display_title = sub_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Subtitle")
+            .to_string();
+        streams.push(serde_json::json!({
+            "Index": idx as i32,
+            "Type": "Subtitle",
+            "Codec": codec,
+            "DisplayTitle": display_title,
+            "Path": sub_path.to_string_lossy(),
+            "IsExternal": true,
+            "IsDefault": is_default,
+            "IsForced": is_forced,
+            "IsHearingImpaired": is_hi,
+            "IsTextSubtitleStream": is_text,
+            "SupportsExternalStream": true,
+            "DeliveryMethod": "External",
+            "Language": language,
+        }));
+    }
+    streams
+}
+
+async fn remove_orphaned_tv_hierarchy(
+    state: &AppState,
     library_id: uuid::Uuid,
 ) -> anyhow::Result<Vec<i64>> {
     async fn delete_candidates(
-        pool: &emby_db::PgPool,
-        cache_dir: &Path,
+        state: &AppState,
         ids: &[uuid::Uuid],
         removed_public_ids: &mut Vec<i64>,
     ) -> anyhow::Result<()> {
         for batch in ids.chunks(SCAN_RECONCILE_DELETE_BATCH_SIZE) {
-            let cleanup = emby_db::repo::items::delete_many(pool, batch).await?;
+            let cleanup = emby_db::repo::items::delete_many(&state.db, batch).await?;
             removed_public_ids.extend(cleanup.public_ids.iter().copied());
-            remove_deleted_media_cache(pool, cache_dir, &cleanup).await;
+            remove_deleted_media_cache(state, &cleanup).await;
         }
         Ok(())
     }
@@ -2201,14 +2722,14 @@ pub(crate) async fn remove_orphaned_tv_hierarchy(
     // series alive. Synthetic rows are scanner-owned; real media versions are
     // never candidates for this maintenance pass.
     let orphaned_seasons =
-        emby_db::repo::items::list_orphaned_synthetic_seasons(pool, library_id).await?;
+        emby_db::repo::items::list_orphaned_synthetic_seasons(&state.db, library_id).await?;
 
     let mut removed_public_ids = Vec::new();
-    delete_candidates(pool, cache_dir, &orphaned_seasons, &mut removed_public_ids).await?;
+    delete_candidates(state, &orphaned_seasons, &mut removed_public_ids).await?;
 
     let orphaned_series =
-        emby_db::repo::items::list_orphaned_synthetic_series(pool, library_id).await?;
-    delete_candidates(pool, cache_dir, &orphaned_series, &mut removed_public_ids).await?;
+        emby_db::repo::items::list_orphaned_synthetic_series(&state.db, library_id).await?;
+    delete_candidates(state, &orphaned_series, &mut removed_public_ids).await?;
 
     Ok(removed_public_ids)
 }

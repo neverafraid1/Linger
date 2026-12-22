@@ -1,27 +1,38 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react'
-import { Download, X } from 'lucide-react'
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Download } from 'lucide-react'
 import {
   api,
-  EmbyMigrationLibrary,
-  EmbyMigrationPreview,
-  EmbyImportJob,
+  type EmbyImportJob,
+  type EmbyMigrationLibrary,
+  type EmbyMigrationPreview,
+  isAdminEventsConnected,
+  subscribeAdminEvents,
 } from '../api'
+import { Button } from './ui/button'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog'
+import { Field, Input } from './ui/input'
+import { AlertBanner, Badge } from './ui/primitives'
+import { cn } from '../lib/utils'
 
 type ImportMode = 'libraries' | 'users'
 
-function SourceLibraryImage({ library }: {
-  library: EmbyMigrationLibrary
-}) {
+function SourceLibraryImage({ library }: { library: EmbyMigrationLibrary }) {
   return library.PrimaryImageDataUrl ? (
-    <img src={library.PrimaryImageDataUrl} alt="" style={{ width: 44, height: 44, borderRadius: 5, objectFit: 'cover', flexShrink: 0 }} />
+    <img src={library.PrimaryImageDataUrl} alt="" className="h-10 w-10 shrink-0 rounded-md object-cover" />
   ) : (
-    <div aria-hidden="true" style={{ width: 44, height: 44, borderRadius: 5, background: 'var(--bg3)', flexShrink: 0 }} />
+    <div aria-hidden="true" className="h-10 w-10 shrink-0 rounded-md bg-subtle" />
   )
 }
 
-export default function EmbyMigrationModal({ mode, onClose, onCompleted }: {
+export default function EmbyMigrationModal({
+  mode,
+  onClose,
+  onStarted,
+  onCompleted,
+}: {
   mode: ImportMode
   onClose: () => void
+  onStarted?: () => void
   onCompleted: () => void
 }) {
   const [serverUrl, setServerUrl] = useState('')
@@ -35,36 +46,94 @@ export default function EmbyMigrationModal({ mode, onClose, onCompleted }: {
   const [job, setJob] = useState<EmbyImportJob | null>(null)
   const [jobs, setJobs] = useState<EmbyImportJob[]>([])
   const [error, setError] = useState('')
-  useEffect(() => {
-    if (!job || !['Queued', 'Running'].includes(job.State)) return
-    let disposed = false
-    const refresh = async () => {
-      try {
-        const jobs = await api.getEmbyImportJobs()
-        const current = jobs.find(candidate => candidate.Id === job.Id)
-        if (!disposed && current) {
+  const trackedJobIdRef = useRef<string | null>(null)
+  const knownJobIdsRef = useRef<Set<string>>(new Set())
+  const completedNotifiedIdsRef = useRef<Set<string>>(new Set())
+  const onStartedRef = useRef(onStarted)
+  const onCompletedRef = useRef(onCompleted)
+  trackedJobIdRef.current = job?.Id ?? null
+  onStartedRef.current = onStarted
+  onCompletedRef.current = onCompleted
+
+  const notifyCompletedOnce = useCallback((jobId: string) => {
+    if (completedNotifiedIdsRef.current.has(jobId)) return
+    completedNotifiedIdsRef.current.add(jobId)
+    onCompletedRef.current()
+  }, [])
+
+  const syncJobs = useCallback(async (surfaceError = false) => {
+    try {
+      const result = await api.getEmbyImportJobs()
+      knownJobIdsRef.current = new Set(result.map(entry => entry.Id))
+      setJobs(result)
+      const trackedId = trackedJobIdRef.current
+      if (trackedId) {
+        const current = result.find(candidate => candidate.Id === trackedId)
+        if (current) {
           setJob(current)
-          if (current.State === 'Completed' || current.State === 'Failed') onCompleted()
+          if (current.State === 'Completed' || current.State === 'Failed') {
+            notifyCompletedOnce(current.Id)
+          }
         }
-      } catch { /* Retain the last known state and retry on the next poll. */ }
+      }
+    } catch (reason) {
+      if (surfaceError) {
+        setError(reason instanceof Error ? reason.message : '无法读取导入任务状态')
+      }
     }
-    void refresh()
-    const timer = window.setInterval(() => void refresh(), 1000)
-    return () => { disposed = true; window.clearInterval(timer) }
-  }, [job?.Id, job?.State, onCompleted])
+  }, [notifyCompletedOnce])
 
   useEffect(() => {
-    let disposed = false
-    const loadJobs = async () => {
-      try {
-        const result = await api.getEmbyImportJobs()
-        if (!disposed) setJobs(result)
-      } catch { /* The connection form remains usable if history is unavailable. */ }
-    }
-    void loadJobs()
-    const timer = window.setInterval(() => void loadJobs(), 1000)
-    return () => { disposed = true; window.clearInterval(timer) }
-  }, [])
+    void syncJobs(true)
+  }, [syncJobs])
+
+  useEffect(() => {
+    return subscribeAdminEvents(event => {
+      if (event.MessageType !== 'EmbyMigrationProgress' || !event.Data) return
+      const data = event.Data
+      const jobId = typeof data.JobId === 'string' ? data.JobId : ''
+      if (!jobId) return
+      const nextState = typeof data.State === 'string' ? (data.State as EmbyImportJob['State']) : undefined
+      const done = data.Done === true
+      const applyPatch = (entry: EmbyImportJob): EmbyImportJob => ({
+        ...entry,
+        State: nextState ?? entry.State,
+        Phase: typeof data.Phase === 'string' ? data.Phase : entry.Phase,
+        CurrentName: typeof data.CurrentName === 'string' ? data.CurrentName : data.CurrentName === null ? null : entry.CurrentName,
+        CurrentType: typeof data.CurrentType === 'string' ? data.CurrentType : data.CurrentType === null ? null : entry.CurrentType,
+        Processed: typeof data.Processed === 'number' ? data.Processed : entry.Processed,
+        Total: typeof data.Total === 'number' ? data.Total : entry.Total,
+        Imported: typeof data.Imported === 'number' ? data.Imported : entry.Imported,
+        Skipped: typeof data.Skipped === 'number' ? data.Skipped : entry.Skipped,
+        Failed: typeof data.Failed === 'number' ? data.Failed : entry.Failed,
+        Message: typeof data.Message === 'string' ? data.Message : entry.Message,
+        Error: typeof data.Error === 'string' ? data.Error : data.Error === null ? null : entry.Error,
+      })
+
+      const isKnown = knownJobIdsRef.current.has(jobId)
+      if (isKnown) {
+        setJobs(current => current.map(entry => (entry.Id === jobId ? applyPatch(entry) : entry)))
+      }
+      if (trackedJobIdRef.current === jobId) {
+        setJob(current => (current && current.Id === jobId ? applyPatch(current) : current))
+      }
+      if (done || !isKnown) void syncJobs(false)
+      if (done && trackedJobIdRef.current === jobId) notifyCompletedOnce(jobId)
+    })
+  }, [notifyCompletedOnce, syncJobs])
+
+  const hasActiveJob = Boolean(
+    (job && (job.State === 'Queued' || job.State === 'Running')) ||
+      jobs.some(entry => entry.State === 'Queued' || entry.State === 'Running'),
+  )
+
+  useEffect(() => {
+    if (!hasActiveJob) return
+    const timer = window.setInterval(() => {
+      if (!isAdminEventsConnected()) void syncJobs(false)
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [hasActiveJob, syncJobs])
 
   const selectableLibraries = useMemo(
     () => preview?.Libraries.filter(library => library.Supported) || [],
@@ -72,9 +141,7 @@ export default function EmbyMigrationModal({ mode, onClose, onCompleted }: {
   )
   const selectedLibraries = useMemo(() => {
     if (!preview || mode !== 'libraries') return []
-    return preview.Libraries.filter(library => (
-      library.Supported && (importAll || selected.has(library.Id))
-    ))
+    return preview.Libraries.filter(library => library.Supported && (importAll || selected.has(library.Id)))
   }, [importAll, mode, preview, selected])
   const visibleLocations = useMemo(
     () => Array.from(new Set(selectedLibraries.flatMap(library => library.Locations))),
@@ -89,9 +156,10 @@ export default function EmbyMigrationModal({ mode, onClose, onCompleted }: {
     try {
       const result = await api.previewEmbyMigration(serverUrl.trim(), apiKey.trim())
       setPreview(result)
-      const ids = mode === 'libraries'
-        ? result.Libraries.filter(item => item.Supported).map(item => item.Id)
-        : result.Users.map(item => item.Id)
+      const ids =
+        mode === 'libraries'
+          ? result.Libraries.filter(item => item.Supported).map(item => item.Id)
+          : result.Users.map(item => item.Id)
       setSelected(new Set(ids))
       const paths: Record<string, string> = {}
       result.Libraries.forEach(library => library.Locations.forEach(path => { paths[path] = path }))
@@ -116,15 +184,18 @@ export default function EmbyMigrationModal({ mode, onClose, onCompleted }: {
 
   async function handleImport() {
     if (!preview) return
-    const selectedCount = mode === 'libraries'
-      ? selectedLibraries.length
-      : (importAll ? preview.Users.length : preview.Users.filter(user => selected.has(user.Id)).length)
+    const selectedCount =
+      mode === 'libraries'
+        ? selectedLibraries.length
+        : importAll
+          ? preview.Users.length
+          : preview.Users.filter(user => selected.has(user.Id)).length
     if (selectedCount === 0) {
       setError(mode === 'libraries' ? '请至少选择一个媒体库' : '请至少选择一个用户')
       return
     }
     if (mode === 'libraries' && visibleLocations.some(path => !targetPaths[path]?.trim())) {
-      setError('请填写每个源路径在 Linger 容器中的目标路径')
+      setError('请填写目标路径')
       return
     }
 
@@ -138,17 +209,32 @@ export default function EmbyMigrationModal({ mode, onClose, onCompleted }: {
         UserIds: mode === 'users' && !importAll ? Array.from(selected) : [],
         ImportAllLibraries: mode === 'libraries' && importAll,
         ImportAllUsers: mode === 'users' && importAll,
-        PathMappings: mode === 'libraries'
-          ? visibleLocations.map(path => ({ From: path, To: targetPaths[path].trim() }))
-          : [],
+        PathMappings:
+          mode === 'libraries'
+            ? visibleLocations.map(path => ({ From: path, To: targetPaths[path].trim() }))
+            : [],
       })
-      setJob({
-        Id: accepted.Id, Scope: mode === 'libraries' ? 'Libraries' : 'Users', SourceUrl: serverUrl.trim(),
-        State: accepted.State, Phase: 'queued', CurrentName: null, CurrentType: null,
-        Processed: 0, Total: 0, Imported: 0, Skipped: 0, Failed: 0,
-        Message: '导入任务已加入后台队列', Error: null, CreatedAt: new Date().toISOString(),
-      })
-      onCompleted()
+      const acceptedJob: EmbyImportJob = {
+        Id: accepted.Id,
+        Scope: mode === 'libraries' ? 'Libraries' : 'Users',
+        SourceUrl: serverUrl.trim(),
+        State: accepted.State,
+        Phase: 'queued',
+        CurrentName: null,
+        CurrentType: null,
+        Processed: 0,
+        Total: 0,
+        Imported: 0,
+        Skipped: 0,
+        Failed: 0,
+        Message: '已加入后台队列',
+        Error: null,
+        CreatedAt: new Date().toISOString(),
+      }
+      knownJobIdsRef.current.add(accepted.Id)
+      setJob(acceptedJob)
+      setJobs(current => [acceptedJob, ...current.filter(entry => entry.Id !== accepted.Id)])
+      onStartedRef.current?.()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '导入失败')
     } finally {
@@ -156,41 +242,32 @@ export default function EmbyMigrationModal({ mode, onClose, onCompleted }: {
     }
   }
 
-  function close() {
-    onClose()
-  }
-
   const candidates = mode === 'libraries' ? preview?.Libraries || [] : preview?.Users || []
-  const progressPercent = job && job.Total > 0
-    ? Math.min(100, Math.round(job.Processed / job.Total * 100))
-    : 0
+  const progressPercent = job && job.Total > 0 ? Math.min(100, Math.round((job.Processed / job.Total) * 100)) : 0
 
   return (
-    <div className="modal-overlay" onClick={importing ? undefined : close}>
-      <div className="modal" style={{ width: 720, maxWidth: '95vw', maxHeight: '90vh', overflow: 'auto' }} onClick={event => event.stopPropagation()}>
-        <div className="flex justify-between items-center" style={{ marginBottom: 18 }}>
-          <div>
-            <h3 style={{ margin: 0 }}>从 Emby 导入{mode === 'libraries' ? '媒体库' : '用户'}</h3>
-            <div className="text-muted text-sm" style={{ marginTop: 5 }}>连接信息仅用于本次导入，不会保存。</div>
-          </div>
-          <button type="button" className="icon-btn" title="关闭" aria-label="关闭" onClick={close}><X size={20} /></button>
+    <Dialog open onOpenChange={open => { if (!open && !importing) onClose() }}>
+      <DialogContent className="w-[min(700px,calc(100vw-32px))] h-[min(680px,88vh)] p-0 flex flex-col overflow-hidden">
+        <div className="px-6 pt-5 pb-4 border-b border-line shrink-0">
+          <DialogHeader className="mb-0">
+            <DialogTitle>从 Emby 导入{mode === 'libraries' ? '媒体库' : '用户'}</DialogTitle>
+          </DialogHeader>
         </div>
 
-        <form onSubmit={handlePreview}>
-          <div className="form-grid-2">
-            <div className="form-group">
-              <label>Emby 地址</label>
-              <input
+        <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5">
+        <form onSubmit={handlePreview} className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Emby 地址">
+              <Input
                 value={serverUrl}
                 onChange={event => setServerUrl(event.target.value)}
                 placeholder="http://192.168.1.10:8096"
                 disabled={importing}
                 required
               />
-            </div>
-            <div className="form-group">
-              <label>Emby API Key</label>
-              <input
+            </Field>
+            <Field label="Emby API Key">
+              <Input
                 type="password"
                 value={apiKey}
                 onChange={event => setApiKey(event.target.value)}
@@ -198,157 +275,176 @@ export default function EmbyMigrationModal({ mode, onClose, onCompleted }: {
                 disabled={importing}
                 required
               />
-            </div>
+            </Field>
           </div>
-          <button type="submit" className="btn-ghost" disabled={connecting || importing || !serverUrl.trim() || !apiKey.trim()}>
+          <Button type="submit" variant="secondary" disabled={connecting || importing || !serverUrl.trim() || !apiKey.trim()}>
             {connecting ? '连接中...' : preview ? '重新读取' : '连接并读取'}
-          </button>
+          </Button>
         </form>
 
-        {error && <div className="alert alert-error" style={{ marginTop: 14 }}>{error}</div>}
+        {error && <AlertBanner tone="error" className="mt-4 mb-0">{error}</AlertBanner>}
 
         {preview && !job && (
-          <div style={{ marginTop: 20 }}>
-            <div className="flex justify-between items-center" style={{ marginBottom: 10 }}>
-              <div>
-                <strong>{preview.ServerName}</strong>
-                {preview.ServerVersion && <span className="text-muted text-sm"> · {preview.ServerVersion}</span>}
+          <div className="mt-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-ink">
+                {preview.ServerName}
+                {preview.ServerVersion && (
+                  <span className="ml-2 font-mono text-xs font-normal text-ink-faint">{preview.ServerVersion}</span>
+                )}
               </div>
-              <label className="flex items-center gap-2" style={{ cursor: 'pointer', fontSize: 13 }}>
+              <label className="inline-flex items-center gap-2 text-xs text-ink-muted cursor-pointer">
                 <input
                   type="checkbox"
-                  className="selection-checkbox"
+                  className="h-4 w-4 accent-sky-500"
                   checked={importAll}
                   onChange={event => {
-                    setImportAll(event.target.checked)
-                    if (event.target.checked) {
-                      setSelected(new Set(mode === 'libraries'
-                        ? selectableLibraries.map(item => item.Id)
-                        : preview.Users.map(item => item.Id)))
-                    }
+                    const checked = event.target.checked
+                    setImportAll(checked)
+                    setSelected(
+                      checked
+                        ? new Set(
+                            mode === 'libraries'
+                              ? selectableLibraries.map(item => item.Id)
+                              : preview.Users.map(item => item.Id),
+                          )
+                        : new Set(),
+                    )
                   }}
                 />
-                导入全部
+                全选
               </label>
             </div>
 
-            <div style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius)', maxHeight: 260, overflow: 'auto' }}>
+            <div className="max-h-64 overflow-y-auto rounded-xl border border-line bg-canvas/40 divide-y divide-line">
               {candidates.length === 0 ? (
-                <div className="text-muted text-sm" style={{ padding: 16 }}>源服务器没有可导入的项目</div>
-              ) : candidates.map(item => {
-                const library = mode === 'libraries' ? item as EmbyMigrationLibrary : null
-                const disabled = Boolean(library && !library.Supported)
-                const checked = !disabled && (importAll || selected.has(item.Id))
-                return (
-                  <label key={item.Id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 13px', borderBottom: '1px solid var(--border)', cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.55 : 1 }}>
-                    <input className="selection-checkbox" type="checkbox" checked={checked} disabled={disabled || importing} onChange={() => toggleItem(item.Id)} />
-                    {library && <SourceLibraryImage library={library} />}
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontWeight: 500 }}>{item.Name}</div>
-                      {library ? (
-                        <div className="text-muted text-sm" style={{ marginTop: 3 }}>
-                          {library.CollectionType} · {library.CollectionType === 'boxsets'
-                            ? '导入合集及成员关系'
-                            : (library.Locations.join('，') || '未配置路径')}
-                          {!library.Supported && ' · Linger 暂不支持此类型'}
-                        </div>
-                      ) : (
-                        <div className="text-muted text-sm" style={{ marginTop: 3 }}>
-                          {'Policy' in item && item.Policy?.IsAdministrator ? '管理员' : '普通用户'}
-                        </div>
+                <div className="p-5 text-center text-xs text-ink-faint">没有可导入项</div>
+              ) : (
+                candidates.map(item => {
+                  const library = mode === 'libraries' ? (item as EmbyMigrationLibrary) : null
+                  const disabled = Boolean(library && !library.Supported)
+                  const checked = !disabled && (importAll || selected.has(item.Id))
+                  return (
+                    <label
+                      key={item.Id}
+                      className={cn(
+                        'flex items-center gap-3 px-3.5 py-2.5 text-sm',
+                        disabled ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer hover:bg-subtle',
                       )}
-                    </div>
-                  </label>
-                )
-              })}
+                    >
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 accent-sky-500"
+                        checked={checked}
+                        disabled={disabled || importing}
+                        onChange={() => toggleItem(item.Id)}
+                      />
+                      {library && <SourceLibraryImage library={library} />}
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium text-ink truncate">{item.Name}</div>
+                        <div className="text-xs text-ink-muted truncate">
+                          {library
+                            ? `${library.CollectionType} · ${library.Locations.join(', ') || '-'}${!library.Supported ? ' · 暂不支持' : ''}`
+                            : 'Policy' in item && item.Policy?.IsAdministrator
+                              ? '管理员'
+                              : '普通用户'}
+                        </div>
+                      </div>
+                    </label>
+                  )
+                })
+              )}
             </div>
 
             {mode === 'libraries' && visibleLocations.length > 0 && (
-              <div style={{ marginTop: 18 }}>
-                <div style={{ fontWeight: 600, marginBottom: 5 }}>路径映射</div>
-                <div className="text-muted text-sm" style={{ marginBottom: 10 }}>填写源媒体路径在 Linger 容器内对应的实际路径；两边挂载一致时保持原值。</div>
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-ink-muted">路径映射（源路径 → Linlang 容器路径）</div>
                 {visibleLocations.map(path => (
-                  <div key={path} className="form-grid-2" style={{ alignItems: 'center', marginBottom: 8 }}>
-                    <div style={{ fontFamily: 'monospace', fontSize: 12, overflowWrap: 'anywhere' }}>{path}</div>
-                    <input
+                  <div key={path} className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+                    <div className="font-mono text-xs text-ink-muted break-all">{path}</div>
+                    <Input
                       value={targetPaths[path] || ''}
                       onChange={event => setTargetPaths(current => ({ ...current, [path]: event.target.value }))}
                       placeholder="/media/..."
+                      className="font-mono text-xs"
                     />
                   </div>
                 ))}
               </div>
             )}
 
-            <div className="alert" style={{ marginTop: 16 }}>
-              {mode === 'libraries'
-                ? '导入会在后台依次扫描并复制可支持的媒体库设置、元数据、媒体流、章节、人物和图片；关闭页面不会中断任务，可随时重新打开此窗口查看进度。'
-                : '建议先导入媒体库，以便转换用户的媒体库权限。Emby 不允许导出密码哈希；新用户默认禁用，请设置新密码后再启用。'}
-            </div>
+            {mode === 'users' && (
+              <AlertBanner tone="info" className="mb-0">
+                密码无法迁移，导入后的新用户默认禁用，请重设密码后再启用。
+              </AlertBanner>
+            )}
           </div>
         )}
 
         {job && (
-          <div style={{ marginTop: 20 }}>
-            <div className="flex justify-between items-center text-sm" style={{ marginBottom: 7 }}>
-              <span>{job.Message}</span>
-              <span className="text-muted">{job.Processed} / {job.Total}</span>
+          <div className="mt-5 space-y-3 rounded-xl border border-line bg-canvas/40 p-4">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-ink">{job.Message}</span>
+              <span className="text-ink-muted tabular-nums">{job.Processed} / {job.Total}</span>
             </div>
-            <div style={{ height: 8, borderRadius: 99, background: 'var(--bg3)', overflow: 'hidden' }}>
-              <div style={{ width: `${progressPercent}%`, height: '100%', background: job.Error ? 'var(--danger)' : 'var(--accent)', transition: 'width .2s' }} />
+            <div className="h-1.5 overflow-hidden rounded-full bg-subtle">
+              <div
+                className={cn('h-full rounded-full transition-all', job.Error ? 'bg-danger' : 'bg-accent')}
+                style={{ width: `${progressPercent}%` }}
+              />
             </div>
             {job.CurrentName && (
-              <div className="text-muted text-sm" style={{ marginTop: 9 }}>
-                当前：{job.CurrentName}{job.CurrentType ? `（${job.CurrentType}）` : ''}
+              <div className="text-xs text-ink-muted truncate">
+                当前：{job.CurrentName}{job.CurrentType ? ` (${job.CurrentType})` : ''}
               </div>
             )}
-            <div className="flex gap-3 text-sm" style={{ marginTop: 10, flexWrap: 'wrap' }}>
+            <div className="flex flex-wrap gap-3 text-xs text-ink-muted tabular-nums">
               <span>成功 {job.Imported}</span>
               <span>跳过 {job.Skipped}</span>
-              <span>失败 {job.Failed}</span>
+              {job.Failed > 0 && <span className="text-danger">失败 {job.Failed}</span>}
             </div>
-            {job.Error && (
-              <div className="alert alert-error" style={{ marginTop: 12 }}>
-                <div style={{ fontWeight: 600, marginBottom: 6 }}>失败详情</div>
-                <div style={{ overflowWrap: 'anywhere' }}>{job.Error}</div>
-              </div>
-            )}
+            {job.Error && <AlertBanner tone="error" className="mb-0">{job.Error}</AlertBanner>}
           </div>
         )}
 
         {!preview && jobs.length > 0 && (
-          <div style={{ marginTop: 20 }}>
-            <div style={{ fontWeight: 600, marginBottom: 8 }}>后台导入任务</div>
-            <div style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius)', maxHeight: 250, overflow: 'auto' }}>
-              {jobs.map(item => {
-                const percent = item.Total > 0 ? Math.min(100, Math.round(item.Processed / item.Total * 100)) : 0
-                const running = item.State === 'Queued' || item.State === 'Running'
-                const label = item.Scope === 'Users' ? '用户' : item.Scope === 'Libraries' ? '媒体库' : '媒体库和用户'
-                return (
-                  <button key={item.Id} type="button" onClick={() => setJob(item)} style={{ display: 'block', width: '100%', textAlign: 'left', padding: '11px 13px', border: 0, borderBottom: '1px solid var(--border)', background: 'transparent', color: 'inherit', cursor: 'pointer' }}>
-                    <div className="flex justify-between gap-2 text-sm">
-                      <span style={{ fontWeight: 500 }}>Emby 导入 · {label}</span>
-                      <span className={item.State === 'Failed' ? 'text-danger' : 'text-muted'}>{item.State === 'Queued' ? '等待中' : item.State === 'Running' ? '进行中' : item.State === 'Completed' ? '已完成' : '失败'}</span>
-                    </div>
-                    <div className="text-muted text-sm" style={{ marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.Message}</div>
-                    {running && <div style={{ height: 4, borderRadius: 99, background: 'var(--bg3)', overflow: 'hidden', marginTop: 8 }}><div style={{ width: `${percent}%`, height: '100%', background: 'var(--accent)' }} /></div>}
-                    <div className="text-muted text-sm" style={{ marginTop: 5 }}>{item.Processed} / {item.Total} · 成功 {item.Imported} · 跳过 {item.Skipped} · 失败 {item.Failed}</div>
-                  </button>
-                )
-              })}
+          <div className="mt-5 space-y-2">
+            <div className="text-xs font-semibold text-ink-muted">近期导入任务</div>
+            <div className="max-h-56 overflow-y-auto rounded-xl border border-line bg-canvas/40 divide-y divide-line">
+              {jobs.map(item => (
+                <button
+                  key={item.Id}
+                  type="button"
+                  onClick={() => setJob(item)}
+                  className="block w-full px-3.5 py-2.5 text-left transition-colors hover:bg-subtle"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-ink truncate">{item.Message || item.Scope}</span>
+                    <Badge tone={item.State === 'Failed' ? 'danger' : item.State === 'Completed' ? 'success' : 'accent'}>
+                      {item.State === 'Queued' ? '等待中' : item.State === 'Running' ? '进行中' : item.State === 'Completed' ? '已完成' : '失败'}
+                    </Badge>
+                  </div>
+                  <div className="mt-1 text-[11.5px] text-ink-faint tabular-nums">
+                    {item.Processed} / {item.Total} · 成功 {item.Imported} · 跳过 {item.Skipped} · 失败 {item.Failed}
+                  </div>
+                </button>
+              ))}
             </div>
           </div>
         )}
 
-        <div className="modal-actions" style={{ marginTop: 22 }}>
-          <button type="button" className="btn-ghost" onClick={close}>关闭</button>
-          {preview && !job && (
-            <button type="button" className="btn-primary" disabled={importing || connecting} onClick={() => void handleImport()} style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-              <Download size={16} /> {importing ? '正在导入...' : '开始导入'}
-            </button>
-          )}
         </div>
-      </div>
-    </div>
+
+        <DialogFooter className="mt-0 border-t border-line bg-surface px-6 py-3.5 shrink-0">
+          <Button variant="ghost" onClick={onClose}>关闭</Button>
+          {preview && !job && (
+            <Button variant="primary" disabled={importing || connecting} onClick={() => void handleImport()}>
+              <Download className="h-4 w-4" />
+              {importing ? '提交中...' : '开始导入'}
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

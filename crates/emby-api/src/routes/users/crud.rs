@@ -315,7 +315,7 @@ pub(super) async fn forgot_password(
         })?;
     }
     let contents = format!(
-        "Linger password reset PIN: {pin}\nExpires: {}\n",
+        "Linlang password reset PIN: {pin}\nExpires: {}\n",
         emby_date(expiration)
     );
     tokio::fs::write(&pin_file, contents)
@@ -965,7 +965,9 @@ pub(super) async fn update_user_configuration_partial(
                 // stale partial configuration overwrite it.
                 if matches!(
                     k.as_str(),
-                    "OrderedViews" | "LingerLibraryDisplayConfigured" | "LingerLibraryDisplayOrder"
+                    "OrderedViews"
+                        | "LinlangLibraryDisplayConfigured"
+                        | "LinlangLibraryDisplayOrder"
                 ) {
                     continue;
                 }

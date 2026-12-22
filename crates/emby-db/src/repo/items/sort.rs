@@ -101,7 +101,6 @@ impl SortKey {
             self,
             Self::DateModified
                 | Self::Runtime
-                | Self::Random
                 | Self::DatePlayed
                 | Self::PlayCount
                 | Self::IsPlayed
@@ -236,19 +235,28 @@ impl SortSpec {
         &self,
         entity_fast_path: bool,
         has_user_data_join: bool,
+        use_pinyin_sort: bool,
     ) -> Vec<SqlSortTerm> {
         let series_version_id_expr = if entity_fast_path {
             "media_items.primary_version_id"
         } else {
             "version.id"
         };
+        let sort_name_expr = if use_pinyin_sort {
+            "COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name)))"
+        } else {
+            "media_items.sort_name"
+        };
         let mut terms = Vec::with_capacity(self.clauses.len());
         for clause in &self.clauses {
             match clause.key {
-                SortKey::SortName => terms.push(SqlSortTerm::column(
-                    "media_items.sort_name",
-                    clause.direction,
-                )),
+                SortKey::SortName => {
+                    if use_pinyin_sort {
+                        terms.push(SqlSortTerm::computed(sort_name_expr, clause.direction));
+                    } else {
+                        terms.push(SqlSortTerm::column("media_items.sort_name", clause.direction));
+                    }
+                }
                 SortKey::Name => {
                     terms.push(SqlSortTerm::column("media_items.name", clause.direction))
                 }
@@ -336,12 +344,20 @@ impl SortSpec {
                         clause.direction,
                     ));
                 }
-                SortKey::SeriesSortName => terms.push(SqlSortTerm::computed(
-                    "COALESCE((SELECT se.sort_name FROM media_versions sv \
-                               JOIN media_entities se ON se.id = sv.entity_id \
-                               WHERE sv.id = media_items.series_id), media_items.sort_name)",
-                    clause.direction,
-                )),
+                SortKey::SeriesSortName => {
+                    let expr = if use_pinyin_sort {
+                        "COALESCE((SELECT COALESCE(NULLIF(se.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(se.sort_name), ''), se.name))) \
+                                   FROM media_versions sv \
+                                   JOIN media_entities se ON se.id = sv.entity_id \
+                                   WHERE sv.id = media_items.series_id), \
+                                  COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name))))"
+                    } else {
+                        "COALESCE((SELECT se.sort_name FROM media_versions sv \
+                                   JOIN media_entities se ON se.id = sv.entity_id \
+                                   WHERE sv.id = media_items.series_id), media_items.sort_name)"
+                    };
+                    terms.push(SqlSortTerm::computed(expr, clause.direction));
+                }
                 SortKey::DatePlayed => {
                     let expr = if has_user_data_join {
                         "sort_user_data.last_played_date"
@@ -395,7 +411,7 @@ pub(super) struct SqlSortTerm {
 }
 
 impl SqlSortTerm {
-    fn column(expr: impl Into<String>, direction: SortDirection) -> Self {
+    pub(super) fn column(expr: impl Into<String>, direction: SortDirection) -> Self {
         Self {
             expr: expr.into(),
             direction,
@@ -499,7 +515,7 @@ mod tests {
 
         let rnd = SortSpec::parse(Some("Random,SortName"), None);
         assert!(rnd.has_random());
-        assert!(!rnd.is_entity_only());
+        assert!(rnd.is_entity_only());
 
         let dlca = SortSpec::parse(Some("DateLastContentAdded,SortName"), Some("Descending"));
         assert!(dlca.is_entity_only());

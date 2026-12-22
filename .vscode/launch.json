@@ -3,20 +3,20 @@
   "configurations": [
     // ── 主服务器（调试模式）────────────────────────────────────────────────
     {
-      "name": "🚀 Linger Server",
+      "name": "🚀 Linlang Server",
       "type": "lldb",
       "request": "launch",
       "cargo": {
-        "args": ["build", "--package", "linger-server"],
+        "args": ["build", "--package", "linlang-server"],
         "filter": {
-          "name": "linger-server",
+          "name": "linlang-server",
           "kind": "bin"
         }
       },
       "args": [],
       "cwd": "${workspaceFolder}",
       "env": {
-        "RUST_LOG": "debug,linger_server=trace,emby_api=debug",
+        "RUST_LOG": "debug,linlang_server=trace,emby_api=debug",
         "RUST_BACKTRACE": "1"
       },
       "envFile": "${workspaceFolder}/.env",
@@ -25,13 +25,13 @@
 
     // ── 主服务器（release 模式，性能测试用）──────────────────────────────
     {
-      "name": "🚀 Linger Server (release)",
+      "name": "🚀 Linlang Server (release)",
       "type": "lldb",
       "request": "launch",
       "cargo": {
-        "args": ["build", "--package", "linger-server", "--release"],
+        "args": ["build", "--package", "linlang-server", "--release"],
         "filter": {
-          "name": "linger-server",
+          "name": "linlang-server",
           "kind": "bin"
         }
       },

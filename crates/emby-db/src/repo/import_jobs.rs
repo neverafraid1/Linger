@@ -239,13 +239,13 @@ pub async fn list_libraries(
 pub async fn fail_interrupted(pool: &PgPool) -> AppResult<u64> {
     let mut transaction = pool.begin().await?;
     let affected = sqlx::query(
-        "UPDATE emby_import_jobs SET state = 'Failed', error = 'Linger restarted before this import finished', message = '服务重启导致导入中断', completed_at = NOW() WHERE state IN ('Queued', 'Running')",
+        "UPDATE emby_import_jobs SET state = 'Failed', error = 'Linlang restarted before this import finished', message = '服务重启导致导入中断', completed_at = NOW() WHERE state IN ('Queued', 'Running')",
     )
     .execute(&mut *transaction)
     .await?
     .rows_affected();
     sqlx::query(
-        "UPDATE emby_import_job_libraries SET state = 'Failed', error = 'Linger restarted before this import finished' WHERE state IN ('Pending', 'Running')",
+        "UPDATE emby_import_job_libraries SET state = 'Failed', error = 'Linlang restarted before this import finished' WHERE state IN ('Pending', 'Running')",
     )
     .execute(&mut *transaction)
     .await?;

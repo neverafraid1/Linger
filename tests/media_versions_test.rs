@@ -125,7 +125,7 @@ fn synthetic_hierarchy_version(
 async fn duplicate_synthetic_series_collapses_into_the_canonical_hierarchy() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");
@@ -188,6 +188,7 @@ async fn duplicate_synthetic_series_collapses_into_the_canonical_hierarchy() {
         .expect("Child season disappeared");
     assert_eq!(season.parent_id, Some(target_series));
     assert_eq!(season.series_id, Some(target_series));
+    assert!(!season.is_playable());
     let synthetic_series_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM media_versions WHERE entity_id = (SELECT entity_id FROM media_versions WHERE id = $1) AND is_synthetic",
     )
@@ -209,7 +210,7 @@ async fn duplicate_synthetic_series_collapses_into_the_canonical_hierarchy() {
 async fn source_group_versions_share_metadata_but_keep_presentations_separate() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");
@@ -301,6 +302,13 @@ async fn source_group_versions_share_metadata_but_keep_presentations_separate() 
         .expect("Cannot load third version")
         .expect("Third version disappeared");
     assert_eq!(first_before.entity_id, second_before.entity_id);
+    let source_id = second_before.media_sources[0]["Id"].as_str().unwrap();
+    let selected = items::get_by_entity_media_source_id(&pool, first_before.entity_id, source_id)
+        .await
+        .expect("Alternate source lookup must execute valid SQL")
+        .expect("Alternate source must select its physical version");
+    assert_eq!(selected.id, second_id);
+    assert!(selected.is_playable());
     assert_eq!(first_before.presentation_id, second_before.presentation_id);
     assert_ne!(first_before.entity_id, third_before.entity_id);
     assert_ne!(first_before.presentation_id, third_before.presentation_id);
@@ -496,7 +504,7 @@ async fn source_group_versions_share_metadata_but_keep_presentations_separate() 
 async fn episode_versions_are_one_item_with_all_playable_sources() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");
@@ -668,7 +676,7 @@ async fn episode_versions_are_one_item_with_all_playable_sources() {
 async fn conflicting_source_group_identity_splits_the_current_version() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");
@@ -765,7 +773,7 @@ async fn conflicting_source_group_identity_splits_the_current_version() {
 async fn single_version_conflicting_identity_replaces_only_its_presentation() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");
@@ -834,7 +842,7 @@ async fn single_version_conflicting_identity_replaces_only_its_presentation() {
 async fn lower_priority_shared_imdb_does_not_merge_distinct_tmdb_items() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");
@@ -949,7 +957,7 @@ async fn lower_priority_shared_imdb_does_not_merge_distinct_tmdb_items() {
 async fn lower_priority_imdb_conflict_does_not_detach_matching_tmdb_version() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");
@@ -1016,7 +1024,7 @@ async fn lower_priority_imdb_conflict_does_not_detach_matching_tmdb_version() {
 async fn different_source_group_identities_serialize_without_deadlock() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");
@@ -1145,7 +1153,7 @@ async fn different_source_group_identities_serialize_without_deadlock() {
 async fn concurrent_insert_metadata_delete_reset_and_count_refresh_do_not_deadlock() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 12)
         .await
         .expect("Cannot connect to test database");
@@ -1318,7 +1326,7 @@ async fn concurrent_insert_metadata_delete_reset_and_count_refresh_do_not_deadlo
 async fn manual_version_merge_validates_inside_transaction_and_reclaims_orphan_entity() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");

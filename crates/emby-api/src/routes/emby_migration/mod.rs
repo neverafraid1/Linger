@@ -2,7 +2,7 @@
 //!
 //! The preview endpoint exposes selectable libraries and users. The import
 //! endpoint creates a persistent background job. Media files are scanned by
-//! Linger's one serialized scanner before source metadata, stream
+//! Linlang's one serialized scanner before source metadata, stream
 //! information, chapters, people, and artwork are applied.
 
 use std::{
@@ -73,9 +73,9 @@ use mapping::*;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
-        .route("/Linger/Import/Emby/Preview", post(preview))
-        .route("/Linger/Import/Emby", post(import).get(list_jobs))
-        .route("/Linger/Import/Emby/{id}", delete(delete_job))
+        .route("/Linlang/Import/Emby/Preview", post(preview))
+        .route("/Linlang/Import/Emby", post(import).get(list_jobs))
+        .route("/Linlang/Import/Emby/{id}", delete(delete_job))
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,9 +252,35 @@ pub(super) async fn import(
     };
     let job = import_jobs::create(&state.db, scope, source.base_url.as_str()).await?;
     let job_id = job.id;
-    tokio::spawn(run_import_job(
-        state, source, request, mappings, permit, job_id,
-    ));
+    let supervisor_state = state.clone();
+    tokio::spawn(async move {
+        let handle = tokio::spawn(run_import_job(
+            state, source, request, mappings, permit, job_id,
+        ));
+        if let Err(join_err) = handle.await {
+            let reason = if join_err.is_panic() {
+                "后台导入任务发生异常中止"
+            } else {
+                "后台导入任务被取消"
+            };
+            tracing::error!(%job_id, %join_err, "Emby import worker terminated abnormally");
+            if let Err(update_error) =
+                import_jobs::mark_failed(&supervisor_state.db, job_id, reason).await
+            {
+                tracing::error!(%job_id, %update_error, "Cannot mark panicked Emby import job as failed");
+            }
+            supervisor_state.broadcast_admin_ws(emby_core::state::WsMessage {
+                message_type: "EmbyMigrationProgress".into(),
+                data: json!({
+                    "JobId": job_id,
+                    "State": "Failed",
+                    "Done": true,
+                    "Error": reason,
+                }),
+                message_id: Uuid::new_v4().to_string(),
+            });
+        }
+    });
     Ok((
         StatusCode::ACCEPTED,
         Json(ImportAccepted {

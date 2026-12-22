@@ -32,6 +32,30 @@ fn main() {
     let generated = render_registered_api_routes(&routes_dir);
     let output_path = output_dir.join("registered_api_routes.rs");
     fs::write(output_path, generated).expect("write generated registered API routes");
+
+    // Strip excluded paths and minify the OpenAPI document at build time so
+    // the server binary serves static bytes directly without a 3.4 MB runtime
+    // parse + duplicate heap allocation.
+    let mut public_openapi = openapi;
+    if let Some(paths) = public_openapi
+        .get_mut("paths")
+        .and_then(Value::as_object_mut)
+    {
+        for excluded in [
+            "/Items/{Id}/ClearChapterImage",
+            "/Items/{Id}/ClearIntro",
+            "/Items/{Id}/ClearMediaInfo",
+            "/Items/{Id}/DeletePerson",
+            "/Items/{ItemId}/Lock",
+            "/Library/VirtualFolders/Copy",
+        ] {
+            paths.remove(excluded);
+        }
+    }
+    let minified =
+        serde_json::to_string(&public_openapi).expect("serialize minified OpenAPI document");
+    fs::write(output_dir.join("openapi_public.json"), minified)
+        .expect("write minified public OpenAPI document");
 }
 
 fn render_boolean_query_routes(openapi: &Value) -> String {

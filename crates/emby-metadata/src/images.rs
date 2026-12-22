@@ -10,6 +10,29 @@ use uuid::Uuid;
 
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
+pub const MAX_STORED_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_RENDER_DIMENSION: u32 = 8192;
+// Posters are decoded at their source resolution before they can be resized.
+// Keep one deliberately generous lane, but never let a quick media-library
+// scroll retain multiple 256 MiB allocator arenas in the server process.
+const MAX_IMAGE_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
+
+pub fn decode_image_with_limits(source: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
+    if source.len() as u64 > MAX_STORED_IMAGE_BYTES {
+        return Err(image::ImageError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "image source exceeds the 64 MiB render limit",
+        )));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(source)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_RENDER_DIMENSION);
+    limits.max_image_height = Some(MAX_RENDER_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
+    reader.limits(limits);
+    reader.decode()
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredImageBlob {
     pub path: PathBuf,
@@ -205,6 +228,13 @@ pub async fn download_image(
         bytes.extend_from_slice(&chunk);
     }
 
+    let bytes = tokio::task::spawn_blocking(move || {
+        decode_image_with_limits(&bytes)
+            .map_err(|_| AppError::ValidationError("Invalid or corrupt remote image".into()))?;
+        Ok::<_, AppError>(bytes)
+    })
+    .await
+    .map_err(|error| AppError::InternalError(format!("Image validation failed: {error}")))??;
     let format_hint = image_extension(url);
     let stored = store_image_blob(
         cache_dir,
@@ -296,6 +326,18 @@ mod tests {
     use super::{image_content_tag, image_extension, store_image_blob};
 
     #[test]
+    fn rejects_non_images_and_truncated_payloads() {
+        for bytes in [
+            b"".as_slice(),
+            b"<html>error</html>",
+            b"\x89PNG\r\n\x1a\nbroken",
+            b"\xff\xd8\xff",
+        ] {
+            assert!(super::decode_image_with_limits(bytes).is_err());
+        }
+    }
+
+    #[test]
     fn image_extension_uses_only_a_safe_url_path_extension() {
         assert_eq!(
             image_extension("https://example.test/poster.PNG?token=a.b"),
@@ -311,7 +353,7 @@ mod tests {
     #[tokio::test]
     async fn identical_content_reuses_one_blob_and_signature_controls_extension() {
         let cache_dir =
-            std::env::temp_dir().join(format!("linger-image-blob-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("linlang-image-blob-{}", uuid::Uuid::new_v4()));
         let png = b"\x89PNG\r\n\x1a\nnot-a-decoded-image";
         let first = store_image_blob(&cache_dir, png, Some("image/jpeg"), Some("jpg"))
             .await

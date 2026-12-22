@@ -10,18 +10,18 @@ pub(super) async fn refresh_item_metadata(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let item_id = match resolve_media_resource_id(&state.db, &id).await? {
+    let item_id = match resolve_media_resource_id_cached(&state.inner, &id).await? {
         Some(item_id) => item_id,
         None if id.parse::<i64>().is_ok() => return Ok(StatusCode::NO_CONTENT),
         None => return Err(metadata_guid_error()),
     };
 
-    if emby_db::repo::collections::get_by_id(&state.db, item_id)
-        .await?
-        .is_some()
-    {
-        emby_db::repo::collections::reset_metadata_to_defaults(&state.db, item_id).await?;
-        state.invalidate_media_read_cache().await;
+    let (replace_metadata, replace_images) = q.replacement_flags();
+    let Some(refresh_claim) = state.try_claim_metadata_refresh(item_id) else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
+        refresh_collection(state, collection, replace_images, refresh_claim).await;
         return Ok(StatusCode::NO_CONTENT);
     }
 
@@ -30,83 +30,99 @@ pub(super) async fn refresh_item_metadata(
         // caller's query and its refresh request as a successful no-op.
         return Ok(StatusCode::NO_CONTENT);
     };
-    let Some(refresh_claim) = state.try_claim_metadata_refresh(item_id) else {
-        tracing::debug!(%item_id, "Metadata refresh is already queued or running");
-        return Ok(StatusCode::NO_CONTENT);
-    };
-
-    let provider_cfg = metadata_provider_config(&state).await;
-    let cache_dir = state.config.cache_dir.clone();
-    let pool = state.db.clone();
-    let cache_state = state.clone();
+    let lib_opts = item_library_options(&state.db, item_id).await?;
+    let provider_cfg = metadata_provider_config(&state, &lib_opts).await;
     let name = row.name.clone();
-    let replace_metadata =
-        q.replace_all_metadata.unwrap_or(false) || is_full_refresh(&q.metadata_refresh_mode);
-    let replace_images = q.replace_all_images.unwrap_or(false)
-        || is_full_refresh(&q.image_refresh_mode)
-        || replace_metadata;
+    let public_id = row.public_id;
     // Emby's clients commonly omit `Recursive` when refreshing a show from
     // its details screen.  A series refresh is expected to refresh its
     // seasons and episodes as well; callers that explicitly send `false`
     // retain a one-item refresh.
     let recursive = refresh_is_recursive(q.recursive, &row.r#type);
-    let probe_limit = state.config.probe_semaphore_limit.max(1);
-    let probe_semaphore = state.probe_semaphore.clone();
+    let concurrency = state.metadata_scrape_gate.limit().clamp(1, 16);
 
     tokio::spawn(async move {
         let _refresh_claim = refresh_claim;
-        let _refresh_permit = match cache_state.acquire_metadata_refresh_permit().await {
+        let _refresh_permit = match state.acquire_metadata_refresh_permit().await {
             Ok(permit) => permit,
             Err(error) => {
                 tracing::warn!(%item_id, %error, "Manual refresh queue unavailable");
+                state.broadcast_admin_ws(WsMessage {
+                    message_type: "MetadataRefreshCompleted".into(),
+                    data: json!({
+                        "ItemId": item_id.to_string(),
+                        "PublicId": public_id.to_string(),
+                        "Status": "Failed",
+                        "Error": error.to_string(),
+                    }),
+                    message_id: Uuid::new_v4().to_string(),
+                });
                 return;
             }
         };
-        let target_ids = match refresh_target_item_ids(&pool, item_id, recursive).await {
-            Ok(ids) => ids,
-            Err(e) => {
-                tracing::warn!("Failed to resolve recursive refresh targets for '{name}': {e}");
-                vec![item_id]
-            }
+        let targets = if recursive {
+            emby_db::repo::items::get_recursive_refresh_version_ids(&state.db, item_id, &row.r#type)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        "Failed to resolve recursive refresh targets for '{name}': {error}"
+                    );
+                    vec![(item_id, row.r#type)]
+                })
+        } else {
+            vec![(item_id, row.r#type)]
         };
-        // A recursive Series refresh can cover hundreds of episodes. Keep
-        // metadata work bounded: providers and the media source must not be
-        // hit in one unbounded burst, but serial processing makes the
-        // operation unnecessarily slow. Targets are already one version per
-        // canonical entity, so this cannot scrape multi-version metadata
-        // twice.
-        let concurrency = probe_limit.clamp(1, 2);
-        stream::iter(target_ids)
-            .for_each_concurrent(concurrency, |target_id| {
-                let pool = pool.clone();
-                let provider_cfg = provider_cfg.clone();
-                let cache_dir = cache_dir.clone();
-                let probe_semaphore = probe_semaphore.clone();
-                // Recursive metadata refreshes must not fan out into a
-                // remote STRM probe for every episode.  Probing remains part
-                // of an explicitly selected playable item refresh.
-                let refresh_media_info = target_id == item_id;
-                async move {
-                    if let Err(error) = refresh_one_item_metadata(
-                        &pool,
+        let mut error_message = None;
+        let dir_cache = DirCompanionCache::default();
+        let mut stages = [Vec::new(), Vec::new(), Vec::new()];
+        for (id, item_type) in targets {
+            let stage = match item_type.as_str() {
+                "Series" => 0,
+                "Season" => 1,
+                _ => 2,
+            };
+            stages[stage].push(id);
+        }
+        for stage_ids in stages {
+            let mut results = stream::iter(stage_ids)
+                .map(|target_id| {
+                    refresh_one_item_metadata(
+                        &state,
                         target_id,
                         &provider_cfg,
-                        &cache_dir,
+                        &lib_opts,
                         replace_metadata,
                         replace_images,
-                        probe_semaphore,
-                        refresh_media_info,
+                        &dir_cache,
+                        target_id == item_id,
                     )
-                    .await
-                    {
-                        tracing::warn!("Manual refresh failed for item {target_id}: {error}");
-                    }
+                })
+                .buffer_unordered(concurrency);
+            while let Some(result) = results.next().await {
+                if let Err(error) = result {
+                    tracing::warn!(%item_id, %error, "Manual refresh failed");
+                    error_message.get_or_insert_with(|| error.to_string());
                 }
-            })
-            .await;
+            }
+        }
         // A refresh is asynchronous; invalidate after all targets have
         // completed so subsequent reads cannot retain the old metadata.
-        cache_state.invalidate_media_read_cache().await;
+        state.invalidate_media_read_cache().await;
+        let status = if error_message.is_some() {
+            "Failed"
+        } else {
+            "Completed"
+        };
+        state.broadcast_admin_ws(WsMessage {
+            message_type: "MetadataRefreshCompleted".into(),
+            data: json!({
+                "ItemId": item_id.to_string(),
+                "PublicId": public_id.to_string(),
+                "Status": status,
+                "Error": error_message,
+            }),
+            message_id: Uuid::new_v4().to_string(),
+        });
     });
 
     Ok(StatusCode::NO_CONTENT)
@@ -122,31 +138,18 @@ pub(super) fn refresh_is_recursive(requested: Option<bool>, item_type: &str) -> 
     requested.unwrap_or(item_type == "Series")
 }
 
-pub(super) async fn refresh_target_item_ids(
-    pool: &emby_db::PgPool,
-    item_id: Uuid,
-    recursive: bool,
-) -> AppResult<Vec<Uuid>> {
-    if !recursive {
-        return Ok(vec![item_id]);
-    }
-
-    let Some(row) = emby_db::repo::items::get_by_id(pool, item_id).await? else {
-        return Ok(vec![item_id]);
-    };
-    emby_db::repo::items::get_recursive_refresh_version_ids(pool, item_id, &row.r#type).await
-}
-
-pub(super) async fn refresh_one_item_metadata(
-    pool: &emby_db::PgPool,
+#[allow(clippy::too_many_arguments)]
+async fn refresh_one_item_metadata(
+    state: &ApiState,
     item_id: Uuid,
     provider_cfg: &MetadataProviderConfig,
-    cache_dir: &FsPath,
+    lib_opts: &Value,
     replace_metadata: bool,
     replace_images: bool,
-    probe_semaphore: Arc<tokio::sync::Semaphore>,
+    dir_cache: &DirCompanionCache,
     refresh_media_info: bool,
 ) -> AppResult<()> {
+    let pool = &state.db;
     let Some(row) = emby_db::repo::items::get_by_id(pool, item_id).await? else {
         return Ok(());
     };
@@ -154,86 +157,43 @@ pub(super) async fn refresh_one_item_metadata(
     let year = row.production_year;
     let item_type = row.r#type.clone();
 
-    if refresh_media_info
-        && let Err(e) = refresh_item_media_info(pool, item_id, probe_semaphore).await
-    {
-        tracing::warn!("Manual media probe failed for '{name}': {e}");
+    // Only probe an explicitly requested file, never every episode of a show.
+    if refresh_media_info {
+        let _probe_permit = state.background_probe_gate.acquire().await;
+        if let Err(e) = refresh_item_media_info(state, &row, provider_cfg, replace_metadata).await {
+            tracing::warn!("Manual media probe failed for '{name}': {e}");
+        }
     }
 
-    let lib_opts = item_library_options(pool, item_id).await?;
-    let metadata_lang = metadata_language(&lib_opts, provider_cfg);
-    let mut scrape_opts = scrape_options_from_library_options(&lib_opts, &item_type);
+    if row.is_locked() {
+        tracing::info!(
+            item_id = %item_id,
+            name = %name,
+            "Skipping manual metadata refresh because LockData is enabled"
+        );
+        return Ok(());
+    }
+
+    let mut scrape_opts = scrape_options_from_library_options(lib_opts, &item_type);
     if replace_metadata {
         scrape_opts.read_local_metadata = false;
     }
-    let tmdb_provider = provider_cfg.tmdb_key.as_ref().map(|key| {
-        emby_metadata::tmdb::TmdbProvider::with_proxy(
-            key.clone(),
-            5,
-            provider_cfg.proxy_url.as_deref(),
-        )
-        .with_shared_rate_limiter(provider_cfg.tmdb_semaphore.clone())
-        .with_language(&metadata_lang)
-    });
-    let tvdb_provider = provider_cfg.tvdb_key.as_ref().map(|key| {
-        emby_metadata::tvdb::TvdbProvider::with_proxy(
-            key.clone(),
-            3,
-            provider_cfg.proxy_url.as_deref(),
-        )
-        .with_shared_rate_limiter(provider_cfg.tvdb_semaphore.clone())
-        .with_shared_token(provider_cfg.tvdb_token.clone())
-    });
-    let fanart_provider = provider_cfg.fanart_key.as_ref().map(|key| {
-        emby_metadata::fanart::FanartProvider::with_proxy(
-            key.clone(),
-            3,
-            provider_cfg.proxy_url.as_deref(),
-        )
-        .with_shared_rate_limiter(provider_cfg.fanart_semaphore.clone())
-    });
-
-    let mut sources = Vec::new();
-    if let Some(provider) = tmdb_provider.as_ref() {
-        sources.push(emby_metadata::scraper::ScrapeSource {
-            name: provider.name(),
-            priority: configured_source_priority(
-                provider.name(),
-                &scrape_opts.metadata_fetcher_order,
-                provider.priority(),
-            ),
-            provider,
-        });
-    }
-    if let Some(provider) = tvdb_provider.as_ref() {
-        sources.push(emby_metadata::scraper::ScrapeSource {
-            name: provider.name(),
-            priority: configured_source_priority(
-                provider.name(),
-                &scrape_opts.metadata_fetcher_order,
-                provider.priority(),
-            ),
-            provider,
-        });
-    }
-    if let Some(provider) = fanart_provider.as_ref() {
-        sources.push(emby_metadata::scraper::ScrapeSource {
-            name: provider.name(),
-            priority: configured_source_priority(
-                provider.name(),
-                &scrape_opts.metadata_fetcher_order,
-                provider.priority(),
-            ),
-            provider,
-        });
-    }
+    scrape_opts.replace_metadata = replace_metadata;
+    scrape_opts.replace_images = replace_images;
+    let sources = provider_cfg.sources(&scrape_opts);
 
     let mpath = row.path.as_deref().map(PathBuf::from);
-    let (nfo_path, image_paths) = companion_metadata_files(mpath.as_deref()).await?;
-    let image_paths = if replace_images {
-        Vec::new()
+    // Skip directory enumeration completely when neither local NFO nor local
+    // artwork can be consumed (e.g. FullRefresh with ReplaceAllImages=true).
+    let (nfo_path, image_paths) = if !scrape_opts.read_local_metadata && replace_images {
+        (None, Vec::new())
     } else {
-        image_paths
+        let (nfo, imgs) =
+            companion_metadata_files_cached(mpath.as_deref(), &item_type, dir_cache).await?;
+        (
+            scrape_opts.read_local_metadata.then_some(nfo).flatten(),
+            if replace_images { Vec::new() } else { imgs },
+        )
     };
 
     if sources.is_empty() && nfo_path.is_none() && image_paths.is_empty() {
@@ -241,28 +201,8 @@ pub(super) async fn refresh_one_item_metadata(
         return Ok(());
     }
 
-    if replace_metadata || replace_images {
-        let replaced_image_paths = emby_db::repo::items::prepare_metadata_refresh_reset(
-            pool,
-            item_id,
-            replace_metadata,
-            replace_images,
-        )
-        .await?;
-        if replace_images {
-            if let Err(error) = emby_metadata::images::remove_unreferenced_image_paths(
-                pool,
-                cache_dir,
-                &replaced_image_paths,
-            )
-            .await
-            {
-                tracing::warn!(%error, "Cannot remove replaced item artwork");
-            }
-        }
-    }
-
-    emby_metadata::scraper::scrape_item_full(
+    let _scrape_permit = state.metadata_scrape_gate.acquire().await;
+    let _outcome = emby_metadata::scraper::scrape_item_full(
         pool,
         item_id,
         &name,
@@ -272,12 +212,8 @@ pub(super) async fn refresh_one_item_metadata(
         mpath.as_deref(),
         nfo_path.as_deref(),
         &image_paths,
-        None,
-        None,
-        None,
-        &[],
-        cache_dir,
-        Some(&metadata_lang),
+        &state.config.cache_dir,
+        Some(&provider_cfg.language),
         provider_cfg.proxy_url.as_deref(),
         &scrape_opts,
     )
@@ -286,66 +222,48 @@ pub(super) async fn refresh_one_item_metadata(
     Ok(())
 }
 
-pub(super) async fn refresh_item_media_info(
-    pool: &emby_db::PgPool,
-    item_id: Uuid,
-    probe_semaphore: Arc<tokio::sync::Semaphore>,
+async fn refresh_item_media_info(
+    state: &ApiState,
+    row: &emby_db::models::MediaItemRow,
+    provider_cfg: &MetadataProviderConfig,
+    force_reprobe: bool,
 ) -> AppResult<bool> {
-    let Some(row) = emby_db::repo::items::get_by_id(pool, item_id).await? else {
-        return Ok(false);
-    };
     if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
         return Ok(false);
     }
 
-    let Some(source) = media_source_for_probe(&row).await? else {
+    let Some(source) = media_source_for_probe(row).await? else {
         return Ok(false);
     };
 
-    let probe_result = if let Some(sidecar) = match row.path.as_deref() {
-        Some(strm_path) => {
-            emby_media::probe::probe_strm_mediainfo_sidecar(
-                FsPath::new(strm_path),
-                &source.as_ffmpeg_input(),
-            )
-            .await
-        }
-        None => None,
-    } {
-        sidecar
-    } else {
-        let probe = MediaProbeEngine::with_semaphore(probe_semaphore);
-        probe.probe(&source).await?
+    let Some(resolved) =
+        emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
+            intent: if force_reprobe {
+                emby_media::probe::ProbeIntent::ForceRefresh
+            } else {
+                emby_media::probe::ProbeIntent::ManualRefresh
+            },
+            source: &source,
+            media_path: row.path.as_deref().map(FsPath::new),
+            data_dir: &state.config.data_dir,
+            prefer_sidecar: provider_cfg.prefer_mediainfo_sidecar,
+            persist_mode: provider_cfg.persist_media_info_mode,
+            allow_live_probe: true,
+            allow_remote_strm_probe: true,
+            remote_strm_interval_ms: 0,
+            probe_semaphore: &state.probe_semaphore,
+            background_probe_gate: None,
+            remote_strm_throttle: None,
+            known_sibling_sidecar: None,
+            check_central_sidecar: true,
+            known_local_file_size: None,
+        })
+        .await?
+    else {
+        return Ok(false);
     };
-    let si = &probe_result.source_info;
-    let video_stream = si
-        .media_streams
-        .iter()
-        .find(|s| s.stream_type == Some(MediaStreamType::Video));
-    let video_codec = video_stream.and_then(|s| s.codec.as_deref());
-    let audio_codec = si
-        .media_streams
-        .iter()
-        .find(|s| s.stream_type == Some(MediaStreamType::Audio))
-        .and_then(|s| s.codec.as_deref());
-    let media_streams_json = serde_json::to_value(&si.media_streams).unwrap_or(json!([]));
-    let media_sources_arr = json!([serde_json::to_value(si).unwrap_or(json!({}))]);
-
-    emby_db::repo::items::update_media_info(
-        pool,
-        item_id,
-        &media_sources_arr,
-        &media_streams_json,
-        video_codec,
-        audio_codec,
-        video_stream.and_then(|s| s.width),
-        video_stream.and_then(|s| s.height),
-        video_stream.and_then(|s| s.average_frame_rate),
-        si.container.as_deref(),
-        si.size,
-        probe_result.run_time_ticks,
-    )
-    .await?;
+    emby_db::repo::items::persist_probed_media(&state.db, row.id, &resolved.result.to_db_fields())
+        .await?;
     tracing::info!("Probed media info for '{}'", row.name);
     Ok(true)
 }
@@ -353,13 +271,7 @@ pub(super) async fn refresh_item_media_info(
 pub(super) async fn media_source_for_probe(
     row: &emby_db::models::MediaItemRow,
 ) -> AppResult<Option<MediaSource>> {
-    if let Some(target) = row
-        .extra_data
-        .get("StrmTarget")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(target) = row.strm_target() {
         return Ok(Some(media_source_from_path_or_url(target)));
     }
 
@@ -438,34 +350,75 @@ pub(super) struct RefreshQuery {
     pub(super) replace_all_images: Option<bool>,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct MetadataProviderConfig {
-    pub(super) tmdb_key: Option<String>,
-    pub(super) tvdb_key: Option<String>,
-    pub(super) fanart_key: Option<String>,
-    pub(super) proxy_url: Option<String>,
-    pub(super) preferred_language: Option<String>,
-    pub(super) tmdb_semaphore: Arc<tokio::sync::Semaphore>,
-    pub(super) tvdb_semaphore: Arc<tokio::sync::Semaphore>,
-    pub(super) tvdb_token: Arc<tokio::sync::RwLock<Option<(String, String)>>>,
-    pub(super) fanart_semaphore: Arc<tokio::sync::Semaphore>,
+impl RefreshQuery {
+    pub(super) fn replacement_flags(&self) -> (bool, bool) {
+        let metadata = self.replace_all_metadata.unwrap_or(false)
+            || is_full_refresh(&self.metadata_refresh_mode);
+        let images_disabled = self.image_refresh_mode.as_deref().is_some_and(|mode| {
+            matches!(
+                mode.trim().to_ascii_lowercase().as_str(),
+                "none" | "disabled" | "false"
+            )
+        });
+        let images = self.replace_all_images.unwrap_or_else(|| {
+            is_full_refresh(&self.image_refresh_mode) || (metadata && !images_disabled)
+        });
+        (metadata, images)
+    }
 }
 
-pub(super) async fn metadata_provider_config(state: &ApiState) -> MetadataProviderConfig {
+pub(super) struct MetadataProviderConfig {
+    pub(super) providers: emby_metadata::scraper::ProviderBundle,
+    pub(super) proxy_url: Option<String>,
+    pub(super) language: String,
+    prefer_mediainfo_sidecar: bool,
+    persist_media_info_mode: emby_core::state::MediaInfoPersistMode,
+}
+
+impl MetadataProviderConfig {
+    pub(super) fn sources(
+        &self,
+        opts: &emby_metadata::scraper::ScrapeOptions,
+    ) -> Vec<emby_metadata::scraper::ScrapeSource<'_>> {
+        let mut sources = self.providers.scrape_sources();
+        for source in &mut sources {
+            source.priority = configured_source_priority(
+                source.name,
+                &opts.metadata_fetcher_order,
+                source.provider.priority(),
+            );
+        }
+        sources
+    }
+}
+
+pub(super) async fn metadata_provider_config(
+    state: &ApiState,
+    lib_opts: &Value,
+) -> MetadataProviderConfig {
     let rt = state.runtime_config.read().await;
+    let language = lib_opts
+        .get("PreferredMetadataLanguage")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .or(rt.preferred_metadata_language.as_deref())
+        .unwrap_or("zh-CN")
+        .to_owned();
+    let country = lib_opts
+        .get("MetadataCountryCode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| rt.effective_metadata_country().to_string());
     MetadataProviderConfig {
-        tmdb_key: non_empty_config_value(rt.tmdb_api_key.clone())
-            .or_else(|| non_empty_config_value(state.config.tmdb_api_key.clone())),
-        tvdb_key: non_empty_config_value(rt.tvdb_api_key.clone())
-            .or_else(|| non_empty_config_value(state.config.tvdb_api_key.clone())),
-        fanart_key: non_empty_config_value(rt.fanart_api_key.clone())
-            .or_else(|| non_empty_config_value(state.config.fanart_api_key.clone())),
+        providers: emby_metadata::scraper::ProviderBundle::from_app_state(
+            state, &rt, &language, &country,
+        ),
+        language,
         proxy_url: rt.http_proxy.clone(),
-        preferred_language: rt.preferred_metadata_language.clone(),
-        tmdb_semaphore: state.tmdb_semaphore.clone(),
-        tvdb_semaphore: state.tvdb_semaphore.clone(),
-        tvdb_token: state.tvdb_token.clone(),
-        fanart_semaphore: state.fanart_semaphore.clone(),
+        prefer_mediainfo_sidecar: rt.enhancements.prefer_strm_mediainfo_sidecar,
+        persist_media_info_mode: rt.enhancements.persist_media_info_mode,
     }
 }
 
@@ -493,145 +446,47 @@ pub(super) async fn item_library_options(
         .unwrap_or_else(|| json!({})))
 }
 
-pub(super) fn metadata_language(
-    lib_opts: &serde_json::Value,
-    cfg: &MetadataProviderConfig,
-) -> String {
-    lib_opts
-        .get("PreferredMetadataLanguage")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| cfg.preferred_language.clone())
-        .unwrap_or_else(|| "zh-CN".into())
-}
-
 pub(super) fn scrape_options_from_library_options(
     lib_opts: &serde_json::Value,
     item_type: &str,
 ) -> emby_metadata::scraper::ScrapeOptions {
-    let type_options = matching_type_options(lib_opts, item_type);
-    let (metadata_fetcher_order, metadata_fetchers_configured) = type_options
-        .as_ref()
-        .map(|opts| configured_fetcher_order(opts, "MetadataFetcherOrder", "MetadataFetchers"))
-        .unwrap_or_default();
-    let (image_fetcher_order, image_fetchers_configured) = type_options
-        .as_ref()
-        .map(|opts| configured_fetcher_order(opts, "ImageFetcherOrder", "ImageFetchers"))
-        .unwrap_or_default();
-    let disabled_readers = string_array(lib_opts, "DisabledLocalMetadataReaders");
-    let local_reader_order = string_array(lib_opts, "LocalMetadataReaderOrder");
-    let nfo_reader_enabled = !disabled_readers
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case("Nfo"))
-        && (local_reader_order.is_empty()
-            || local_reader_order
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case("Nfo")));
+    emby_metadata::scraper::ScrapeOptions::from_library_options(lib_opts, item_type)
+}
 
-    emby_metadata::scraper::ScrapeOptions {
-        read_local_metadata: nfo_reader_enabled,
-        save_local_metadata: lib_opts
-            .get("SaveLocalMetadata")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        extract_chapter_images: false,
-        chapter_interval_secs: 0,
-        metadata_fetcher_order,
-        metadata_fetchers_configured,
-        image_fetcher_order,
-        image_fetchers_configured,
-        force_title_search: false,
+pub(super) type DirCompanionCache =
+    Arc<tokio::sync::Mutex<std::collections::HashMap<PathBuf, Arc<CachedDirCompanions>>>>;
+
+pub(super) struct CachedDirCompanions {
+    nfo_by_stem: std::collections::HashMap<String, PathBuf>,
+    images: Vec<(String, PathBuf)>,
+    media_file_count: usize,
+}
+
+async fn load_dir_companions(
+    dir: &FsPath,
+    cache: &DirCompanionCache,
+) -> AppResult<Arc<CachedDirCompanions>> {
+    if let Some(existing) = cache.lock().await.get(dir).cloned() {
+        return Ok(existing);
     }
-}
 
-pub(super) fn matching_type_options<'a>(
-    lib_opts: &'a serde_json::Value,
-    item_type: &str,
-) -> Option<&'a serde_json::Value> {
-    lib_opts
-        .get("TypeOptions")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|opts| {
-                    opts.get("Type")
-                        .and_then(|v| v.as_str())
-                        .map(|t| t.eq_ignore_ascii_case(item_type))
-                        .unwrap_or(false)
-                })
-                .or_else(|| arr.first())
-        })
-}
-
-pub(super) fn configured_fetcher_order(
-    type_options: &serde_json::Value,
-    order_key: &str,
-    enabled_key: &str,
-) -> (Vec<String>, bool) {
-    let explicit_order = type_options
-        .get(order_key)
-        .and_then(serde_json::Value::as_array)
-        .map(|_| string_array(type_options, order_key));
-    let enabled = type_options
-        .get(enabled_key)
-        .and_then(serde_json::Value::as_array)
-        .map(|_| string_array(type_options, enabled_key));
-    let is_explicitly_configured = explicit_order.is_some() || enabled.is_some();
-
-    let selected = match (explicit_order, enabled) {
-        (Some(order), Some(enabled)) if !order.is_empty() => order
-            .into_iter()
-            .filter(|name| {
-                enabled
-                    .iter()
-                    .any(|configured| configured.eq_ignore_ascii_case(name))
-            })
-            .collect(),
-        (Some(_), Some(enabled)) | (None, Some(enabled)) => enabled,
-        (Some(order), None) => order,
-        (None, None) => Vec::new(),
-    };
-
-    (selected, is_explicitly_configured)
-}
-
-pub(super) fn string_array(value: &serde_json::Value, key: &str) -> Vec<String> {
-    value
-        .get(key)
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(super) async fn companion_metadata_files(
-    media_path: Option<&FsPath>,
-) -> AppResult<(Option<PathBuf>, Vec<PathBuf>)> {
-    let Some(media_path) = media_path else {
-        return Ok((None, Vec::new()));
-    };
-    let Some(dir) = media_path.parent() else {
-        return Ok((None, Vec::new()));
-    };
-    let media_stem = media_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    let mut same_stem_nfo = None;
-    let mut generic_nfo = None;
-    let mut image_paths = Vec::new();
+    let mut nfo_by_stem = std::collections::HashMap::new();
+    let mut images = Vec::new();
+    let mut media_file_count = 0usize;
 
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((None, Vec::new()));
+            let empty = Arc::new(CachedDirCompanions {
+                nfo_by_stem,
+                images,
+                media_file_count,
+            });
+            cache
+                .lock()
+                .await
+                .insert(dir.to_path_buf(), Arc::clone(&empty));
+            return Ok(empty);
         }
         Err(error) => {
             return Err(AppError::IoError(std::io::Error::new(
@@ -650,8 +505,13 @@ pub(super) async fn companion_metadata_files(
         ))
     })? {
         let path = entry.path();
-        let is_file = match entry.metadata().await {
-            Ok(metadata) => metadata.is_file(),
+        let is_file = match entry.file_type().await {
+            Ok(ft) if ft.is_file() => true,
+            Ok(ft) if ft.is_symlink() => tokio::fs::metadata(&path)
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false),
+            Ok(_) => false,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(AppError::IoError(std::io::Error::new(
@@ -663,37 +523,233 @@ pub(super) async fn companion_metadata_files(
         if !is_file {
             continue;
         }
+        if emby_scanner::formats::is_media_file(&path) {
+            media_file_count += 1;
+            continue;
+        }
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
         if emby_scanner::formats::is_nfo_file(&path) {
-            if stem == media_stem {
-                same_stem_nfo = Some(path);
-            } else if matches!(stem.as_str(), "movie" | "tvshow" | "season") {
-                generic_nfo.get_or_insert(path);
-            }
-        } else if emby_scanner::formats::is_image_file(&path)
-            && (stem == media_stem
-                || matches!(
+            nfo_by_stem.entry(stem).or_insert(path);
+        } else if emby_scanner::formats::is_image_file(&path) {
+            images.push((stem, path));
+        }
+    }
+
+    let listing = Arc::new(CachedDirCompanions {
+        nfo_by_stem,
+        images,
+        media_file_count,
+    });
+    cache
+        .lock()
+        .await
+        .insert(dir.to_path_buf(), Arc::clone(&listing));
+    Ok(listing)
+}
+
+/// Strictly item-type-aware companion metadata lookup with per-directory
+/// caching so recursive TV refreshes never bind `tvshow.nfo` to individual
+/// episodes or re-stat the same cloud-drive folder O(N^2) times.
+pub(super) async fn companion_metadata_files_cached(
+    media_path: Option<&FsPath>,
+    item_type: &str,
+    cache: &DirCompanionCache,
+) -> AppResult<(Option<PathBuf>, Vec<PathBuf>)> {
+    let Some(media_path) = media_path else {
+        return Ok((None, Vec::new()));
+    };
+    let is_folder_item = matches!(item_type, "Series" | "Season");
+    let (dir, media_stem) = if is_folder_item {
+        let dir = if tokio::fs::metadata(media_path)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            media_path
+        } else {
+            let Some(parent) = media_path.parent() else {
+                return Ok((None, Vec::new()));
+            };
+            parent
+        };
+        (dir, String::new())
+    } else {
+        let Some(parent) = media_path.parent() else {
+            return Ok((None, Vec::new()));
+        };
+        let stem = media_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        (parent, stem)
+    };
+
+    let listing = load_dir_companions(dir, cache).await?;
+    let nfo_path = match item_type {
+        // Episodes MUST ONLY consume their own episode-stem NFO; binding
+        // `tvshow.nfo` or `season.nfo` would corrupt episode metadata and
+        // collapse multiple episodes onto one entity.
+        "Episode" => listing.nfo_by_stem.get(&media_stem).cloned(),
+        "Series" => listing.nfo_by_stem.get("tvshow").cloned(),
+        "Season" => listing.nfo_by_stem.get("season").cloned(),
+        _ => listing.nfo_by_stem.get(&media_stem).cloned().or_else(|| {
+            (listing.media_file_count <= 1)
+                .then(|| listing.nfo_by_stem.get("movie").cloned())
+                .flatten()
+        }),
+    };
+
+    let allow_shared_dir_images = match item_type {
+        "Episode" => false,
+        "Series" | "Season" => true,
+        _ => listing.media_file_count <= 1,
+    };
+    let image_paths = listing
+        .images
+        .iter()
+        .filter_map(|(stem, path)| {
+            let matches_stem = !media_stem.is_empty()
+                && (stem == &media_stem
+                    || stem
+                        .strip_prefix(&media_stem)
+                        .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.')));
+            let matches_shared = allow_shared_dir_images
+                && matches!(
                     stem.as_str(),
                     "poster"
                         | "folder"
                         | "cover"
+                        | "tvshow"
+                        | "season"
                         | "fanart"
                         | "backdrop"
                         | "background"
                         | "banner"
                         | "thumb"
                         | "thumbnail"
+                        | "landscape"
                         | "logo"
                         | "clearlogo"
-                ))
-        {
-            image_paths.push(path);
-        }
-    }
+                        | "disc"
+                        | "art"
+                        | "clearart"
+                );
+            (matches_stem || matches_shared).then(|| path.clone())
+        })
+        .collect();
 
-    Ok((same_stem_nfo.or(generic_nfo), image_paths))
+    Ok((nfo_path, image_paths))
+}
+
+pub(super) async fn refresh_collection(
+    state: ApiState,
+    collection: emby_db::models::CollectionRow,
+    replace_images: bool,
+    refresh_claim: emby_core::concurrency::InflightGuard<Uuid>,
+) {
+    if collection.is_locked {
+        return;
+    }
+    let Some(tmdb_id) = collection
+        .provider_ids
+        .get("Tmdb")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let cfg = metadata_provider_config(&state, &Value::Null).await;
+    let Some(provider) = cfg.providers.tmdb else {
+        return;
+    };
+    let collection_id = collection.id;
+    let collection_public_id = collection.public_id.to_string();
+
+    tokio::spawn(async move {
+        let _refresh_claim = refresh_claim;
+        let result = async {
+            let _permit = state.acquire_metadata_refresh_permit().await?;
+            let metadata = provider.get_collection_metadata(&tmdb_id, Some(&cfg.language)).await?;
+            let existing = emby_db::repo::images::list_owner_images_ordered(
+                &state.db, "Collection", collection_id,
+            )
+            .await?;
+            let missing = |kind: &str| {
+                replace_images || !existing.iter().any(|img| img.image_type.eq_ignore_ascii_case(kind))
+            };
+            let wanted: Vec<_> = ["Primary", "Backdrop"].into_iter().filter(|kind| missing(kind)).collect();
+            let images = if wanted.is_empty() {
+                Vec::new()
+            } else {
+                provider.get_collection_images(&tmdb_id).await?
+            };
+            if !emby_db::repo::collections::refresh_tmdb_metadata(
+                &state.db,
+                collection_id,
+                &tmdb_id,
+                metadata.title.as_deref(),
+                metadata.overview.as_deref(),
+            )
+            .await? {
+                return Ok(());
+            }
+            state.invalidate_media_read_cache().await;
+            for kind in wanted {
+                if let Some(image) = images.iter().find(|image| image.image_type == kind)
+                    && let Err(error) = save_remote_image(
+                        &state, "Collection", collection_id, kind, Some(0), &image.url,
+                    ).await
+                {
+                    tracing::warn!(%collection_id, kind, %error, "Keeping existing collection artwork");
+                }
+            }
+            Ok::<(), AppError>(())
+        }
+        .await;
+
+        match result {
+            Err(error) => {
+                tracing::warn!(collection_id = %collection_id, "Collection refresh failed: {error}");
+                state.broadcast_admin_ws(WsMessage {
+                    message_type: "MetadataRefreshCompleted".into(),
+                    data: json!({
+                        "ItemId": collection_id.to_string(),
+                        "PublicId": collection_public_id,
+                        "Status": "Failed",
+                        "Error": error.to_string(),
+                    }),
+                    message_id: Uuid::new_v4().to_string(),
+                });
+            }
+            Ok(()) => {
+                state.broadcast_ws(WsMessage {
+                    message_type: "LibraryChanged".into(),
+                    data: json!({
+                        "ItemsAdded": [],
+                        "ItemsRemoved": [],
+                        "ItemsUpdated": [collection_public_id],
+                        "FoldersAddedTo": [],
+                        "FoldersRemovedFrom": [],
+                        "IsEmpty": false,
+                    }),
+                    message_id: Uuid::new_v4().to_string(),
+                });
+                state.broadcast_admin_ws(WsMessage {
+                    message_type: "MetadataRefreshCompleted".into(),
+                    data: json!({
+                        "ItemId": collection_id.to_string(),
+                        "PublicId": collection_public_id,
+                        "Status": "Completed",
+                    }),
+                    message_id: Uuid::new_v4().to_string(),
+                });
+            }
+        }
+    });
 }

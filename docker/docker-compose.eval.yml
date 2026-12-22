@@ -1,23 +1,23 @@
 # Isolated local development, regression test, and benchmark environment.
 # Uses non-default host ports to avoid colliding with production services on
 # the NAS (8096 Emby, 5432 PostgreSQL, 6379 Redis, 19798 CloudDrive2).
-name: linger-eval
+name: linlang-eval
 
 services:
   db:
     image: amd64/postgres:18
-    container_name: linger-eval-db
+    container_name: linlang-eval-db
     environment:
-      POSTGRES_USER: linger
-      POSTGRES_PASSWORD: linger-eval-password
-      POSTGRES_DB: linger
+      POSTGRES_USER: linlang
+      POSTGRES_PASSWORD: linlang-eval-password
+      POSTGRES_DB: linlang
       TZ: Asia/Shanghai
     ports:
       - "127.0.0.1:15432:5432"
     volumes:
-      - linger-eval-pg-data:/var/lib/postgresql
+      - linlang-eval-pg-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U linger -d linger"]
+      test: ["CMD-SHELL", "pg_isready -U linlang -d linlang"]
       interval: 5s
       timeout: 5s
       retries: 15
@@ -26,7 +26,7 @@ services:
   redis:
     profiles: ["with-redis"]
     image: amd64/redis:8
-    container_name: linger-eval-redis
+    container_name: linlang-eval-redis
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
       - "127.0.0.1:16379:6379"
@@ -41,13 +41,13 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.dev
-    image: linger-dev-toolchain:latest
-    container_name: linger-eval-dev
+    image: linlang-dev-toolchain:latest
+    container_name: linlang-eval-dev
     working_dir: /workspace
     command: ["sleep", "infinity"]
     environment:
-      DATABASE_URL: postgres://linger:linger-eval-password@db:5432/linger
-      TEST_DATABASE_URL: postgres://linger:linger-eval-password@db:5432/linger_test
+      DATABASE_URL: postgres://linlang:linlang-eval-password@db:5432/linlang
+      TEST_DATABASE_URL: postgres://linlang:linlang-eval-password@db:5432/linlang_test
       CARGO_TARGET_DIR: /cargo-target
       CARGO_HOME: /cargo-home
       RUSTUP_HOME: /usr/local/rustup
@@ -56,15 +56,12 @@ services:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: 18096
-      SCAN_EXTRACT_MEDIA_INFO: "false"
-      FS_WATCHER_POLL_INTERVAL_SECS: "0"
       DATA_DIR: /eval-data
       CONFIG_DIR: /eval-data/config
       CACHE_DIR: /eval-data/cache
       TRANSCODE_DIR: /eval-data/transcodes
       FFMPEG_PATH: /usr/bin/ffmpeg
       FFPROBE_PATH: /usr/bin/ffprobe
-      HARDWARE_ACCELERATION: none
       RUST_LOG: info
       TZ: Asia/Shanghai
     ports:
@@ -73,15 +70,15 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ..:/workspace
-      - linger-eval-cargo-home:/cargo-home
-      - linger-eval-cargo-target:/cargo-target
-      - linger-eval-data:/eval-data
+      - linlang-eval-cargo-home:/cargo-home
+      - linlang-eval-cargo-target:/cargo-target
+      - linlang-eval-data:/eval-data
     depends_on:
       db:
         condition: service_healthy
 
 volumes:
-  linger-eval-pg-data:
-  linger-eval-cargo-home:
-  linger-eval-cargo-target:
-  linger-eval-data:
+  linlang-eval-pg-data:
+  linlang-eval-cargo-home:
+  linlang-eval-cargo-target:
+  linlang-eval-data:

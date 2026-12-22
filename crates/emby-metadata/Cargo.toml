@@ -6,27 +6,24 @@ license.workspace = true
 
 [dependencies]
 emby-core = { path = "../emby-core" }
-emby-dto = { path = "../emby-dto" }
 emby-db = { path = "../emby-db" }
-emby-media = { path = "../emby-media" }
 emby-scanner = { path = "../emby-scanner" }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 unicode-normalization = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 async-trait = { workspace = true }
-futures = { workspace = true }
+futures-util = { workspace = true }
 anyhow = { workspace = true }
 sqlx = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-urlencoding = "2"
+image = { workspace = true }
+urlencoding = { workspace = true }
 
 [dev-dependencies]
-proptest = { workspace = true }
 tokio = { workspace = true }

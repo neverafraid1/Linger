@@ -117,7 +117,7 @@ async fn hills_numeric_playback_stop_persists_resume_position() {
     let app = TestApp::spawn().await;
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");

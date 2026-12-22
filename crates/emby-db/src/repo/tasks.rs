@@ -1,17 +1,21 @@
 //! Persistent scheduled-task definitions and execution state.
 
 use chrono::{DateTime, Datelike, Duration, Utc};
-use emby_core::error::AppResult;
+use emby_core::error::{AppError, AppResult};
+use emby_core::state::{AppState, FsEvent, FsEventKind};
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
 
 pub const REFRESH_LIBRARY_TASK_KEY: &str = "RefreshLibrary";
 pub const INTRO_MARKERS_TASK_KEY: &str = "markers";
 pub const REFRESH_CHAPTER_IMAGES_TASK_KEY: &str = "RefreshChapterImages";
+pub const REFRESH_RECENT_EPISODES_TASK_KEY: &str = "RefreshRecentEpisodes";
 
 const REFRESH_LIBRARY_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770001";
 const INTRO_MARKERS_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770002";
 const REFRESH_CHAPTER_IMAGES_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770003";
+pub const REFRESH_RECENT_EPISODES_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770004";
+const CATCH_UP_DEFAULT_INTERVAL_TICKS: i64 = 432_000_000_000; // 12 hours
 const TICKS_PER_DAY: i64 = 864_000_000_000;
 
 #[derive(Debug, Clone, FromRow)]
@@ -39,7 +43,7 @@ struct BuiltinTask {
     default_triggers: fn() -> Value,
 }
 
-const BUILTIN_TASKS: [BuiltinTask; 3] = [
+const BUILTIN_TASKS: [BuiltinTask; 4] = [
     BuiltinTask {
         id: REFRESH_LIBRARY_TASK_ID,
         key: REFRESH_LIBRARY_TASK_KEY,
@@ -64,6 +68,14 @@ const BUILTIN_TASKS: [BuiltinTask; 3] = [
         category: "媒体库",
         default_triggers: no_triggers,
     },
+    BuiltinTask {
+        id: REFRESH_RECENT_EPISODES_TASK_ID,
+        key: REFRESH_RECENT_EPISODES_TASK_KEY,
+        name: "追更元数据刷新",
+        description: "为近期入库或播出的连载剧集自动补全缺失标题、简介与单集封面。",
+        category: "媒体库",
+        default_triggers: no_triggers,
+    },
 ];
 
 fn interval_triggers(interval_ticks: i64) -> Value {
@@ -82,6 +94,13 @@ fn builtin_task_triggers(task: &BuiltinTask) -> Value {
 }
 
 pub async fn ensure_builtin_tasks(pool: &PgPool) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    ensure_builtin_tasks_tx(&mut tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn ensure_builtin_tasks_tx(tx: &mut Transaction<'_, Postgres>) -> AppResult<()> {
     for task in BUILTIN_TASKS {
         sqlx::query(
             r#"INSERT INTO scheduled_tasks
@@ -98,32 +117,44 @@ pub async fn ensure_builtin_tasks(pool: &PgPool) -> AppResult<()> {
         .bind(task.description)
         .bind(task.category)
         .bind(builtin_task_triggers(&task))
-        .execute(pool)
+        .execute(&mut **tx)
         .await?;
     }
-    // Keep the three media-processing tasks opt-in.  Upgrade only the exact
-    // schedules that older Linger versions created by default; user-defined
-    // schedules are left intact.
-    for (key, legacy_default) in [
-        (INTRO_MARKERS_TASK_KEY, interval_triggers(864_000_000_000)),
-        (REFRESH_LIBRARY_TASK_KEY, interval_triggers(432_000_000_000)),
-        (
-            REFRESH_CHAPTER_IMAGES_TASK_KEY,
-            json!([{
-                "Type": "DailyTrigger",
-                "TimeOfDayTicks": 72_000_000_000i64,
-                "MaxRuntimeTicks": 144_000_000_000i64,
-            }]),
-        ),
-    ] {
+    Ok(())
+}
+
+/// Synchronize the managed 12-hour interval trigger for `RefreshRecentEpisodes`
+/// when toggled from Media Enhancements, without overwriting user-defined
+/// custom schedules configured in Scheduled Tasks.
+pub async fn sync_catch_up_default_trigger_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    enabled: bool,
+) -> AppResult<()> {
+    ensure_builtin_tasks_tx(tx).await?;
+    let managed_default = interval_triggers(CATCH_UP_DEFAULT_INTERVAL_TICKS);
+    if enabled {
+        let next_run_at = next_run_after(&managed_default, Utc::now());
         sqlx::query(
             r#"UPDATE scheduled_tasks
-               SET triggers = '[]'::jsonb, next_run_at = NULL
-               WHERE key = $1 AND triggers = $2"#,
+               SET triggers = $2,
+                   next_run_at = CASE WHEN state = 'Idle' THEN $3 ELSE next_run_at END
+               WHERE id = $1 AND triggers = '[]'::jsonb"#,
         )
-        .bind(key)
-        .bind(legacy_default)
-        .execute(pool)
+        .bind(REFRESH_RECENT_EPISODES_TASK_ID)
+        .bind(&managed_default)
+        .bind(next_run_at)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"UPDATE scheduled_tasks
+               SET triggers = '[]'::jsonb,
+                   next_run_at = NULL
+               WHERE id = $1 AND triggers = $2"#,
+        )
+        .bind(REFRESH_RECENT_EPISODES_TASK_ID)
+        .bind(&managed_default)
+        .execute(&mut **tx)
         .await?;
     }
     Ok(())
@@ -136,7 +167,7 @@ pub async fn list(
 ) -> AppResult<Vec<ScheduledTaskRow>> {
     // A missing trigger means that a task is not scheduled, not that it is
     // disabled. Emby still includes those tasks for IsEnabled=true (for
-    // example, Detect Episode Intros); Linger currently has no disabled task
+    // example, Detect Episode Intros); Linlang currently has no disabled task
     // state, so only an explicit false excludes the built-in tasks.
     let include_enabled_tasks = is_enabled_filter_includes_builtin_tasks(is_enabled);
     let rows = sqlx::query_as(
@@ -188,26 +219,82 @@ pub enum StartTaskResult {
     NotIdle,
 }
 
-pub async fn start(pool: &PgPool, id: &str) -> AppResult<StartTaskResult> {
-    let Some(task) = get_by_id(pool, id).await? else {
-        return Ok(StartTaskResult::NotFound);
-    };
-    if task.state != "Idle" {
-        return Ok(StartTaskResult::NotIdle);
-    }
-    let updated = sqlx::query(
+enum StartTaskKeyResult {
+    Started(String),
+    NotFound,
+    NotIdle,
+}
+
+async fn start_returning_key(pool: &PgPool, id: &str) -> AppResult<StartTaskKeyResult> {
+    if let Some(key) = sqlx::query_scalar::<_, String>(
         r#"UPDATE scheduled_tasks
            SET state = 'Running', current_progress = 0, started_at = NOW(), next_run_at = NULL
-           WHERE id = $1 AND state = 'Idle'"#,
+           WHERE id = $1 AND state = 'Idle'
+           RETURNING key"#,
     )
     .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(if updated.rows_affected() == 1 {
-        StartTaskResult::Started
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(StartTaskKeyResult::Started(key));
+    }
+    let exists =
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM scheduled_tasks WHERE id = $1)")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+    Ok(if exists {
+        StartTaskKeyResult::NotIdle
     } else {
-        StartTaskResult::NotIdle
+        StartTaskKeyResult::NotFound
     })
+}
+
+/// Send an already-claimed scheduled task (`state = 'Running'`) onto the task
+/// runner channel, rolling the persisted row back via [`finish_by_key`] if the
+/// channel is closed so the task never strands in `Running`.
+pub async fn enqueue_claimed_task(state: &AppState, key: &str) -> AppResult<()> {
+    if state
+        .fs_event_tx
+        .send(FsEvent {
+            library_id: None,
+            path: std::path::PathBuf::from("/"),
+            kind: FsEventKind::RunScheduledTask {
+                key: key.to_string(),
+            },
+        })
+        .await
+        .is_err()
+    {
+        if let Err(error) = finish_by_key(
+            &state.db,
+            key,
+            Some("Scheduled task worker is unavailable."),
+        )
+        .await
+        {
+            tracing::warn!(task_key = %key, %error, "Cannot record scheduled task enqueue failure");
+        }
+        state.notify_scheduled_tasks();
+        return Err(AppError::InternalError(
+            "Scheduled task worker is unavailable".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically ensure built-in tasks exist, claim the task row as `Running`
+/// (`UPDATE ... RETURNING key`), and enqueue it onto the runner with automatic
+/// rollback if enqueue fails.
+pub async fn dispatch_by_id(state: &AppState, id: &str) -> AppResult<StartTaskResult> {
+    ensure_builtin_tasks(&state.db).await?;
+    let key = match start_returning_key(&state.db, id).await? {
+        StartTaskKeyResult::Started(key) => key,
+        StartTaskKeyResult::NotFound => return Ok(StartTaskResult::NotFound),
+        StartTaskKeyResult::NotIdle => return Ok(StartTaskResult::NotIdle),
+    };
+    enqueue_claimed_task(state, &key).await?;
+    Ok(StartTaskResult::Started)
 }
 
 pub enum CancelTaskResult {
@@ -217,19 +304,25 @@ pub enum CancelTaskResult {
 }
 
 pub async fn request_cancel(pool: &PgPool, id: &str) -> AppResult<CancelTaskResult> {
-    let Some(task) = get_by_id(pool, id).await? else {
-        return Ok(CancelTaskResult::NotFound);
-    };
-    if task.state != "Running" {
-        return Ok(CancelTaskResult::NotRunning);
-    }
-    sqlx::query(
-        "UPDATE scheduled_tasks SET state = 'Cancelling' WHERE id = $1 AND state = 'Running'",
+    if let Some(key) = sqlx::query_scalar::<_, String>(
+        "UPDATE scheduled_tasks SET state = 'Cancelling' WHERE id = $1 AND state = 'Running' RETURNING key",
     )
     .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(CancelTaskResult::CancelRequested(task.key))
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(CancelTaskResult::CancelRequested(key));
+    }
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scheduled_tasks WHERE id = $1)")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+    if exists {
+        Ok(CancelTaskResult::NotRunning)
+    } else {
+        Ok(CancelTaskResult::NotFound)
+    }
 }
 
 pub fn validate_triggers(triggers: &Value) -> Result<(), String> {
@@ -247,7 +340,7 @@ pub fn validate_triggers(triggers: &Value) -> Result<(), String> {
                     return Err("IntervalTrigger requires a positive IntervalTicks value.".into());
                 };
                 if ticks <= 0 || ticks.checked_mul(100).is_none() {
-                    return Err("IntervalTicks is outside Linger's supported range.".into());
+                    return Err("IntervalTicks is outside Linlang's supported range.".into());
                 }
             }
             "DailyTrigger" => validate_time_of_day(trigger)?,
@@ -265,7 +358,7 @@ pub fn validate_triggers(triggers: &Value) -> Result<(), String> {
             "StartupTrigger" => {}
             _ => {
                 return Err(format!(
-                    "Task trigger type {kind} is not supported by Linger."
+                    "Task trigger type {kind} is not supported by Linlang."
                 ));
             }
         }
@@ -284,7 +377,7 @@ fn validate_max_runtime(trigger: &Value) -> Result<(), String> {
         return Err("MaxRuntimeTicks must be a positive integer or null.".into());
     };
     if ticks <= 0 || ticks.checked_mul(100).is_none() {
-        return Err("MaxRuntimeTicks is outside Linger's supported range.".into());
+        return Err("MaxRuntimeTicks is outside Linlang's supported range.".into());
     }
     Ok(())
 }
@@ -452,34 +545,26 @@ pub async fn recover_interrupted_tasks(pool: &PgPool) -> AppResult<()> {
 }
 
 pub async fn take_due_tasks(pool: &PgPool) -> AppResult<Vec<ScheduledTaskRow>> {
-    let due: Vec<ScheduledTaskRow> = sqlx::query_as(
-        r#"SELECT id, key, name, description, category, state, current_progress,
-                  last_execution_result, triggers, is_hidden, started_at, next_run_at
-           FROM scheduled_tasks
-           WHERE state = 'Idle' AND next_run_at <= NOW()
-           ORDER BY next_run_at, id"#,
+    // Claim all currently due idle tasks in one atomic statement so a transient
+    // database error mid-loop can never strand earlier claimed tasks in Running.
+    let started: Vec<ScheduledTaskRow> = sqlx::query_as(
+        r#"WITH claimed AS (
+               SELECT id
+               FROM scheduled_tasks
+               WHERE state = 'Idle' AND next_run_at <= NOW()
+               ORDER BY next_run_at, id
+               FOR UPDATE SKIP LOCKED
+           )
+           UPDATE scheduled_tasks target
+           SET state = 'Running', current_progress = 0, started_at = NOW(), next_run_at = NULL
+           FROM claimed
+           WHERE target.id = claimed.id
+           RETURNING target.id, target.key, target.name, target.description, target.category,
+                     target.state, target.current_progress, target.last_execution_result,
+                     target.triggers, target.is_hidden, target.started_at, target.next_run_at"#,
     )
     .fetch_all(pool)
     .await?;
-
-    let mut started = Vec::new();
-    for mut task in due {
-        let update = sqlx::query(
-            r#"UPDATE scheduled_tasks
-               SET state = 'Running', current_progress = 0, started_at = NOW(), next_run_at = NULL
-               WHERE id = $1 AND state = 'Idle' AND next_run_at <= NOW()"#,
-        )
-        .bind(&task.id)
-        .execute(pool)
-        .await?;
-        if update.rows_affected() == 1 {
-            task.state = "Running".into();
-            task.current_progress = Some(0.0);
-            task.started_at = Some(Utc::now());
-            task.next_run_at = None;
-            started.push(task);
-        }
-    }
     Ok(started)
 }
 

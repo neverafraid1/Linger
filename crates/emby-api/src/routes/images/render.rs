@@ -119,24 +119,6 @@ pub(crate) fn render_image_bytes(
     Ok((output, format.mime().to_string()))
 }
 
-pub(super) fn decode_image_with_limits(
-    source: &[u8],
-) -> Result<image::DynamicImage, image::ImageError> {
-    if source.len() as u64 > MAX_STORED_IMAGE_BYTES {
-        return Err(image::ImageError::IoError(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "image source exceeds the 64 MiB render limit",
-        )));
-    }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(source)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_RENDER_DIMENSION);
-    limits.max_image_height = Some(MAX_RENDER_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
-    reader.limits(limits);
-    reader.decode()
-}
-
 pub(crate) async fn read_image_source_for_render(path: &FsPath) -> std::io::Result<Vec<u8>> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || read_image_source_for_render_blocking(&path))
@@ -254,9 +236,7 @@ pub(crate) async fn render_cached_stored_image(
     // Coalesce identical variant misses BEFORE acquiring a scarce global decode
     // lane so duplicate concurrent requests wait on the per-variant lock and
     // hit the warm disk cache instead of starving unrelated artwork.
-    let render_lock = state
-        .rendered_image_lock(cache_path.to_string_lossy().into_owned())
-        .await;
+    let render_lock = state.rendered_image_lock(cache_path.to_string_lossy().into_owned());
     let _render_guard = render_lock.lock().await;
     if let Ok(data) = tokio::fs::read(&cache_path).await {
         return Ok((data, target_mime));
@@ -299,9 +279,7 @@ pub(super) async fn render_cached_stored_image_from_path(
         return Ok((data, target_mime));
     }
 
-    let render_lock = state
-        .rendered_image_lock(cache_path.to_string_lossy().into_owned())
-        .await;
+    let render_lock = state.rendered_image_lock(cache_path.to_string_lossy().into_owned());
     let _render_guard = render_lock.lock().await;
     if let Ok(data) = tokio::fs::read(&cache_path).await {
         return Ok((data, target_mime));
@@ -380,9 +358,7 @@ pub(super) async fn render_cached_placeholder_image(
         return Ok((data, target_mime));
     }
 
-    let render_lock = state
-        .rendered_image_lock(cache_path.to_string_lossy().into_owned())
-        .await;
+    let render_lock = state.rendered_image_lock(cache_path.to_string_lossy().into_owned());
     let _render_guard = render_lock.lock().await;
     if let Ok(data) = tokio::fs::read(&cache_path).await {
         return Ok((data, target_mime));
@@ -417,13 +393,15 @@ pub(super) fn has_image_signature(body: &[u8]) -> bool {
         || body.starts_with(b"BM")
 }
 
-pub(super) fn decode_uploaded_image_body(body: &[u8]) -> Vec<u8> {
-    if has_image_signature(body) {
-        return body.to_vec();
+pub(super) fn decode_uploaded_image_body(body: &[u8]) -> AppResult<Vec<u8>> {
+    if body.is_empty() {
+        return Err(AppError::ValidationError("Image payload is empty".into()));
     }
-    let Ok(text) = std::str::from_utf8(body) else {
-        return body.to_vec();
-    };
+    if has_image_signature(body) {
+        return Ok(body.to_vec());
+    }
+    let text = std::str::from_utf8(body)
+        .map_err(|_| AppError::ValidationError("Invalid or unsupported image payload".into()))?;
     let mut encoded = text.trim();
     if let Some((_, payload)) = encoded.split_once(',') {
         if encoded
@@ -435,8 +413,10 @@ pub(super) fn decode_uploaded_image_body(body: &[u8]) -> Vec<u8> {
     }
     let normalized: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
     match general_purpose::STANDARD.decode(normalized.as_bytes()) {
-        Ok(decoded) if has_image_signature(&decoded) => decoded,
-        _ => body.to_vec(),
+        Ok(decoded) if has_image_signature(&decoded) => Ok(decoded),
+        _ => Err(AppError::ValidationError(
+            "Invalid or unsupported image payload".into(),
+        )),
     }
 }
 

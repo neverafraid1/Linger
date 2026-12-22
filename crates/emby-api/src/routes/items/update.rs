@@ -42,13 +42,13 @@ pub(super) async fn update_item_handler(
         return Err(update_item_type_error(&body));
     }
     let uid = parse_update_item_resource_id(&state, &id).await?;
+    let provider_ids = body.get("ProviderIds").filter(|value| value.is_object());
     if emby_db::repo::collections::get_by_id(&state.db, uid)
         .await?
         .is_some()
     {
         let name = body.get("Name").and_then(|value| value.as_str());
         let overview = body.get("Overview").and_then(|value| value.as_str());
-        let provider_ids = body.get("ProviderIds");
         // Emby accepts LockData in the generic item-update DTO, but BoxSet
         // updates do not persist it through this endpoint.
         let lock_data = None;
@@ -62,6 +62,7 @@ pub(super) async fn update_item_handler(
             lock_data,
         )
         .await?;
+        state.invalidate_media_read_cache().await;
         return Ok(StatusCode::NO_CONTENT);
     }
     emby_db::repo::items::get_by_id(&state.db, uid)
@@ -98,10 +99,12 @@ pub(super) async fn update_item_handler(
             .map(String::from),
         tagline,
         production_year: optional_i32_field(&body, "ProductionYear")?,
+        clear_production_year: body.get("ProductionYear").is_some_and(Value::is_null),
         community_rating: body
             .get("CommunityRating")
             .and_then(|v| v.as_f64())
             .map(|v| v as f32),
+        clear_community_rating: body.get("CommunityRating").is_some_and(Value::is_null),
         official_rating: body
             .get("OfficialRating")
             .and_then(|v| v.as_str())
@@ -121,17 +124,20 @@ pub(super) async fn update_item_handler(
         studios: body.get("Studios").cloned(),
         people: body.get("People").cloned(),
         tags: body.get("Tags").cloned(),
-        provider_ids: body.get("ProviderIds").cloned(),
+        provider_ids: provider_ids.cloned(),
+        replace_provider_ids: provider_ids.is_some(),
         external_urls: body.get("ExternalUrls").cloned(),
         remote_trailers: body.get("RemoteTrailers").cloned(),
         locked_fields: body.get("LockedFields").cloned(),
         extra_data,
+        is_locked: body.get("LockData").and_then(Value::as_bool),
         ..Default::default()
     };
     let updated_id = emby_db::repo::items::update_metadata(&state.db, uid, &update).await?;
     if update.people.is_some() {
         emby_db::repo::people::materialize_item_credits(&state.db, updated_id).await?;
     }
+    state.invalidate_media_read_cache().await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -145,7 +151,8 @@ pub(super) fn update_item_type_error(body: &Value) -> AppError {
 }
 
 pub(super) async fn parse_update_item_resource_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    let resolved = crate::middleware::public_ids::resolve_media_resource_id(&state.db, id).await?;
+    let resolved =
+        crate::middleware::public_ids::resolve_media_resource_id_cached(&state.inner, id).await?;
     match resolved {
         Some(uid) => Ok(uid),
         None if id.parse::<i64>().is_ok() => Err(update_item_object_reference_error()),

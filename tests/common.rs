@@ -29,17 +29,19 @@ pub struct TestApp {
     pub base_url: String,
     /// HTTP client pre-configured for this test app
     pub client: reqwest::Client,
+    /// Keep the FS / scheduled-task channel receiver alive for in-process dispatch tests.
+    _fs_event_rx: mpsc::Receiver<emby_core::state::FsEvent>,
 }
 
 impl TestApp {
     /// Spawn a test application backed by a real PostgreSQL database.
     ///
     /// Reads `TEST_DATABASE_URL` or `DATABASE_URL` from the environment.
-    /// Falls back to `postgres://linger:password@localhost:5432/linger_test`.
+    /// Falls back to `postgres://linlang:password@localhost:5432/linlang_test`.
     pub async fn spawn() -> Self {
         let db_url = std::env::var("TEST_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
-            .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+            .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
 
         let pool = create_pool(&db_url, 5)
             .await
@@ -51,7 +53,7 @@ impl TestApp {
 
         let config = test_config(db_url.clone(), uuid::Uuid::new_v4());
 
-        let (fs_event_tx, _fs_event_rx) = mpsc::channel(100);
+        let (fs_event_tx, fs_event_rx) = mpsc::channel(100);
         let (app_state, _activity_rx, _playback_progress_rx) =
             AppState::new(pool, config.clone(), fs_event_tx, None);
         let transcode_manager = Arc::new(TranscodeManager::new(
@@ -82,7 +84,11 @@ impl TestApp {
             .build()
             .expect("Cannot build test HTTP client");
 
-        Self { base_url, client }
+        Self {
+            base_url,
+            client,
+            _fs_event_rx: fs_event_rx,
+        }
     }
 
     // ── Request helpers ──────────────────────────────────────────────────────
@@ -124,42 +130,21 @@ pub fn emby_auth_header(token: &str) -> String {
 
 /// Build an `AppConfig` suitable for tests (uses temp dirs, random server ID).
 fn test_config(database_url: String, instance_id: uuid::Uuid) -> AppConfig {
-    let test_data = std::env::temp_dir().join(format!("linger-integration-{instance_id}"));
+    let test_data = std::env::temp_dir().join(format!("linlang-integration-{instance_id}"));
     AppConfig {
         database_url,
         database_max_connections: 20,
         redis_url: None,
-        redis_key_prefix: "linger:test".into(),
+        redis_key_prefix: "linlang:test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
         server_id: instance_id.to_string(),
-        server_name: "Linger Test".into(),
         transcode_dir: test_data.join("transcodes"),
         cache_dir: test_data.join("cache"),
         config_dir: test_data.join("config"),
         data_dir: test_data,
         ffmpeg_path: std::path::PathBuf::from("/usr/bin/ffmpeg"),
         ffprobe_path: std::path::PathBuf::from("/usr/bin/ffprobe"),
-        io_semaphore_limit: 10,
-        probe_semaphore_limit: 4,
-        background_work_budget: 2,
-        discovery_enabled: false,
-        discovery_bind_addr: "127.0.0.1:0".into(),
-        discovery_advertise_url: None,
-        max_concurrent_transcodes: 2,
-        hardware_acceleration: "none".into(),
-        fs_watcher_debounce_secs: 5,
-        fs_watcher_poll_interval_secs: 300,
-        fs_watcher_channel_buffer: 100,
-        scan_extract_media_info: true,
-        scan_delete_protect_min_items: 50,
-        scan_delete_protect_max_ratio_percent: 20,
-        tmdb_api_key: None,
-        tvdb_api_key: None,
-        fanart_api_key: None,
-        opensubtitles_api_key: None,
-        opensubtitles_username: None,
-        opensubtitles_password: None,
         web_dir: None,
     }
 }

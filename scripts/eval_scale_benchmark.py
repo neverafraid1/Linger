@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Repeatable scale benchmark and A/B latency comparison for Linger vs Emby.
+"""Repeatable scale benchmark and A/B latency comparison for Linlang vs Emby.
 
 Supports:
-1. Read-only HTTP benchmark against any Emby-compatible server (Linger or local
+1. Read-only HTTP benchmark against any Emby-compatible server (Linlang or local
    Emby 4.10.3.0) covering home, browse, deep paging, CJK search, show expand,
    item detail, and PlaybackInfo.
 2. Synthetic 150k-item PostgreSQL seeding matching the target NAS library scale
@@ -40,8 +40,8 @@ def http_json(
         "Accept": "application/json",
         "X-Emby-Token": token,
         "X-Emby-Authorization": (
-            f'MediaBrowser Client="LingerBench", Device="NAS", '
-            f'DeviceId="linger-bench-01", Version="1.0", Token="{token}"'
+            f'MediaBrowser Client="LinlangBench", Device="NAS", '
+            f'DeviceId="linlang-bench-01", Version="1.0", Token="{token}"'
         ),
     }
     data = None
@@ -73,8 +73,8 @@ def authenticate(base_url: str, username: str, password: str) -> tuple[str, str]
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-Emby-Authorization": (
-                'MediaBrowser Client="LingerBench", Device="NAS", '
-                'DeviceId="linger-bench-01", Version="1.0"'
+                'MediaBrowser Client="LinlangBench", Device="NAS", '
+                'DeviceId="linlang-bench-01", Version="1.0"'
             ),
         },
     )
@@ -261,12 +261,12 @@ DELETE FROM libraries WHERE name IN ('Eval 电影库', 'Eval 剧集库');
 
 WITH movie_lib AS (
     INSERT INTO libraries (name, type, paths, options)
-    VALUES ('Eval 电影库', 'movies', '["/eval-media/movies"]'::jsonb, '{"LingerExtractMediaInfoDuringLibraryScan": false}'::jsonb)
+    VALUES ('Eval 电影库', 'movies', '["/eval-media/movies"]'::jsonb, '{"LinlangExtractMediaInfoDuringLibraryScan": false}'::jsonb)
     RETURNING id
 ),
 tv_lib AS (
     INSERT INTO libraries (name, type, paths, options)
-    VALUES ('Eval 剧集库', 'tvshows', '["/eval-media/tv"]'::jsonb, '{"LingerExtractMediaInfoDuringLibraryScan": false}'::jsonb)
+    VALUES ('Eval 剧集库', 'tvshows', '["/eval-media/tv"]'::jsonb, '{"LinlangExtractMediaInfoDuringLibraryScan": false}'::jsonb)
     RETURNING id
 ),
 -- 1) Seed {movies} Movies (entity + presentation + version)
@@ -613,7 +613,7 @@ def run_seed_pg(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Linger vs Emby scale benchmark tool")
+    parser = argparse.ArgumentParser(description="Linlang vs Emby scale benchmark tool")
     sub = parser.add_subparsers(dest="mode", required=True)
 
     p_bench = sub.add_parser("bench", help="Run read-only HTTP latency benchmark")

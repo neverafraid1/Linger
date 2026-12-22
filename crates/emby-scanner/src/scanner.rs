@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use emby_core::error::AppResult;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::formats::{is_media_file, is_nfo_file, is_subtitle_file};
@@ -24,6 +24,8 @@ pub struct DiscoveredItem {
     pub subtitle_paths: Vec<PathBuf>,
     /// Associated image files (poster, fanart, etc.)
     pub image_paths: Vec<PathBuf>,
+    /// Associated sibling `-mediainfo.json` / `.mediainfo.json` sidecar found in the same directory
+    pub mediainfo_sidecar_path: Option<PathBuf>,
 }
 
 /// Result of a directory scan.
@@ -41,6 +43,9 @@ pub struct ScanOptions {
     pub ignore_hidden: bool,
     /// File extensions to skip, e.g. ["iso", "img"] (IgnoreFileExtensions)
     pub ignore_extensions: Vec<String>,
+    /// Ignore non-STRM sample video files smaller than this byte threshold (SampleIgnoreSize).
+    /// 0 disables sample filtering.
+    pub sample_ignore_size: u64,
 }
 
 /// Recursively scan a directory for media files.
@@ -51,12 +56,13 @@ pub async fn scan_directory(
 ) -> AppResult<ScanResult> {
     let mut result = ScanResult::default();
     let ignored_extensions = normalized_ignored_extensions(options);
-    scan_recursive(
+    scan_tree(
         root,
         &semaphore,
         &mut result,
         options,
         &ignored_extensions,
+        None,
         None,
     )
     .await;
@@ -72,16 +78,31 @@ pub async fn scan_directories_stream_with_options(
     options: &ScanOptions,
     sender: &mpsc::Sender<DiscoveredItem>,
 ) -> AppResult<ScanResult> {
+    scan_directories_stream_with_options_cancelable(paths, semaphore, options, sender, None).await
+}
+
+/// Cancel-aware variant of [`scan_directories_stream_with_options`].
+pub async fn scan_directories_stream_with_options_cancelable(
+    paths: &[PathBuf],
+    semaphore: Arc<Semaphore>,
+    options: &ScanOptions,
+    sender: &mpsc::Sender<DiscoveredItem>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> AppResult<ScanResult> {
     let mut combined = ScanResult::default();
     let ignored_extensions = normalized_ignored_extensions(options);
     for path in paths {
-        if !scan_recursive(
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+        if !scan_tree(
             path,
             &semaphore,
             &mut combined,
             options,
             &ignored_extensions,
             Some(sender),
+            cancel_rx.as_ref(),
         )
         .await
         {
@@ -89,14 +110,6 @@ pub async fn scan_directories_stream_with_options(
         }
     }
     Ok(combined)
-}
-
-/// Scan multiple directories (e.g., all paths in a library).
-pub async fn scan_directories(
-    paths: &[PathBuf],
-    semaphore: Arc<Semaphore>,
-) -> AppResult<ScanResult> {
-    scan_directories_with_options(paths, semaphore, &ScanOptions::default()).await
 }
 
 /// Scan multiple directories with explicit options.
@@ -125,231 +138,264 @@ pub async fn scan_directories_with_options(
     Ok(combined)
 }
 
-/// Internal recursive scan implementation.
-#[async_recursion::async_recursion]
-async fn scan_recursive(
-    dir: &Path,
+/// Iterative depth-first directory traversal (preserves deterministic sorted
+/// pre-order traversal without heap-boxing every recursive async frame).
+async fn scan_tree(
+    root: &Path,
     semaphore: &Arc<Semaphore>,
     result: &mut ScanResult,
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
     sender: Option<&mpsc::Sender<DiscoveredItem>>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> bool {
-    // A Blu-ray title is a package, not one movie per transport-stream segment.
-    // Keep ordinary `STREAM` directories scannable. A canonical BDMV package
-    // with one stream is unambiguous; packages with multiple streams need a
-    // playlist-aware reader before a main title can be selected safely.
-    let is_bdmv_stream = is_bdmv_stream_directory(dir);
+    let mut stack = vec![root.to_path_buf()];
 
-    let _permit = match semaphore.acquire().await {
-        Ok(p) => p,
-        Err(error) => {
-            result.errors.push(format!(
-                "Cannot scan {} because the I/O limiter is closed: {error}",
-                dir.display()
-            ));
+    while let Some(dir) = stack.pop() {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
             return false;
         }
-    };
+        // A Blu-ray title is a package, not one movie per transport-stream segment.
+        // Keep ordinary `STREAM` directories scannable. A canonical BDMV package
+        // with one stream is unambiguous; packages with multiple streams need a
+        // playlist-aware reader before a main title can be selected safely.
+        let is_bdmv_stream = is_bdmv_stream_directory(&dir);
 
-    let mut read_dir = match tokio::fs::read_dir(dir).await {
-        Ok(rd) => rd,
-        Err(e) => {
-            warn!("Cannot read directory {}: {e}", dir.display());
-            result
-                .errors
-                .push(format!("Cannot read {}: {e}", dir.display()));
-            return true;
-        }
-    };
-
-    let mut media_files: Vec<PathBuf> = Vec::new();
-    let mut companion_files: Vec<PathBuf> = Vec::new();
-    let mut subdirs: Vec<PathBuf> = Vec::new();
-
-    loop {
-        let entry = match read_dir.next_entry().await {
-            Ok(Some(entry)) => entry,
-            Ok(None) => break,
+        let _permit = match semaphore.acquire().await {
+            Ok(p) => p,
             Err(error) => {
-                warn!(
-                    "Cannot continue reading directory {}: {error}",
-                    dir.display()
-                );
                 result.errors.push(format!(
-                    "Cannot continue reading {}: {error}",
+                    "Cannot scan {} because the I/O limiter is closed: {error}",
                     dir.display()
                 ));
-                break;
+                return false;
             }
         };
-        result.total_files_scanned += 1;
-        let path = entry.path();
 
-        // IgnoreHiddenFiles
-        if options.ignore_hidden && is_hidden(&path) {
+        let mut read_dir = match tokio::fs::read_dir(&dir).await {
+            Ok(rd) => rd,
+            Err(e) => {
+                warn!("Cannot read directory {}: {e}", dir.display());
+                result
+                    .errors
+                    .push(format!("Cannot read {}: {e}", dir.display()));
+                continue;
+            }
+        };
+
+        let mut media_files: Vec<PathBuf> = Vec::new();
+        let mut companion_files: Vec<PathBuf> = Vec::new();
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+
+        loop {
+            let entry = match read_dir.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(error) => {
+                    warn!(
+                        "Cannot continue reading directory {}: {error}",
+                        dir.display()
+                    );
+                    result.errors.push(format!(
+                        "Cannot continue reading {}: {error}",
+                        dir.display()
+                    ));
+                    break;
+                }
+            };
+            result.total_files_scanned += 1;
+            let path = entry.path();
+
+            // IgnoreHiddenFiles
+            if options.ignore_hidden && is_hidden(&path) {
+                continue;
+            }
+
+            match entry.file_type().await {
+                Ok(ft) if ft.is_dir() => {
+                    if !is_hidden(&path) || !options.ignore_hidden {
+                        subdirs.push(path);
+                    }
+                }
+                Ok(ft) if ft.is_file() || ft.is_symlink() => {
+                    // IgnoreFileExtensions
+                    if !ignored_extensions.is_empty() {
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if ignored_extensions.contains(&ext) {
+                            debug!("Skipping ignored extension: {}", path.display());
+                            continue;
+                        }
+                    }
+                    if is_media_file(&path) {
+                        if options.sample_ignore_size > 0
+                            && !path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+                            && is_sample_media_path(&path)
+                            && let Ok(meta) = entry.metadata().await
+                            && meta.len() < options.sample_ignore_size
+                        {
+                            debug!(
+                                size = meta.len(),
+                                threshold = options.sample_ignore_size,
+                                "Skipping sample video file: {}",
+                                path.display()
+                            );
+                            continue;
+                        }
+                        media_files.push(path);
+                    } else if is_nfo_file(&path)
+                        || is_subtitle_file(&path)
+                        || crate::formats::is_image_file(&path)
+                        || is_mediainfo_sidecar_file(&path)
+                    {
+                        companion_files.push(path);
+                    }
+                }
+                Err(e) => {
+                    warn!("Cannot stat {}: {e}", path.display());
+                    result
+                        .errors
+                        .push(format!("Cannot stat {}: {e}", path.display()));
+                }
+                _ => {}
+            }
+        }
+
+        drop(_permit);
+
+        media_files.sort_unstable();
+        companion_files.sort_unstable();
+        subdirs.sort_unstable();
+
+        if is_bdmv_stream && media_files.len() != 1 {
+            debug!(
+                streams = media_files.len(),
+                "Skipping ambiguous Blu-ray transport stream directory: {}",
+                dir.display()
+            );
             continue;
         }
 
-        match entry.file_type().await {
-            Ok(ft) if ft.is_dir() => {
-                if !is_hidden(&path) || !options.ignore_hidden {
-                    subdirs.push(path);
-                }
+        let single_media_in_dir = media_files.len() == 1;
+        let directory_movie_nfo_is_shared = directory_contains_one_movie(&media_files);
+        let companion_index = CompanionIndex::new(companion_files);
+        for media_path in media_files {
+            let stem = media_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+
+            let normalized_stem = stem.to_ascii_lowercase();
+            let nfo_path = companion_index
+                .nfo_by_stem
+                .get(&normalized_stem)
+                .or_else(|| {
+                    // A movie.nfo describes the movie directory, not an individual
+                    // release file. Keep it attached when the directory contains
+                    // multiple versions of the same movie. Never attach tvshow.nfo
+                    // or season.nfo to an episode file; those belong strictly to
+                    // synthetic Series/Season folders.
+                    directory_movie_nfo_is_shared
+                        .then(|| companion_index.nfo_by_stem.get("movie"))
+                        .flatten()
+                })
+                .cloned();
+
+            let mut subtitle_paths = companion_index
+                .subtitles_by_stem
+                .get(&normalized_stem)
+                .cloned()
+                .unwrap_or_default();
+            subtitle_paths.extend(companions_with_prefix(
+                &companion_index.subtitles_by_stem,
+                &normalized_stem,
+                '.',
+                |_| true,
+            ));
+            subtitle_paths.sort_unstable();
+            subtitle_paths.dedup();
+
+            let mut image_paths = companion_index
+                .images_by_stem
+                .get(&normalized_stem)
+                .cloned()
+                .unwrap_or_default();
+            for separator in ['-', '.'] {
+                image_paths.extend(companions_with_prefix(
+                    &companion_index.images_by_stem,
+                    &normalized_stem,
+                    separator,
+                    is_image_sidecar_suffix,
+                ));
             }
-            Ok(ft) if ft.is_file() || ft.is_symlink() => {
-                // IgnoreFileExtensions
-                if !ignored_extensions.is_empty() {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
-                        .unwrap_or_default();
-                    if ignored_extensions.contains(&ext) {
-                        debug!("Skipping ignored extension: {}", path.display());
-                        continue;
+            if single_media_in_dir || directory_movie_nfo_is_shared {
+                for stem in DIRECTORY_IMAGE_STEMS {
+                    if let Some(paths) = companion_index.images_by_stem.get(stem) {
+                        image_paths.extend(paths.iter().cloned());
                     }
                 }
-                if is_media_file(&path) {
-                    media_files.push(path);
-                } else if is_nfo_file(&path)
-                    || is_subtitle_file(&path)
-                    || crate::formats::is_image_file(&path)
-                {
-                    companion_files.push(path);
-                }
             }
-            Err(e) => {
-                warn!("Cannot stat {}: {e}", path.display());
-                result
-                    .errors
-                    .push(format!("Cannot stat {}: {e}", path.display()));
-            }
-            _ => {}
-        }
-    }
+            image_paths.sort_unstable();
+            image_paths.dedup();
 
-    drop(_permit);
-
-    media_files.sort_unstable();
-    companion_files.sort_unstable();
-    subdirs.sort_unstable();
-
-    if is_bdmv_stream && media_files.len() != 1 {
-        debug!(
-            streams = media_files.len(),
-            "Skipping ambiguous Blu-ray transport stream directory: {}",
-            dir.display()
-        );
-        return true;
-    }
-
-    let single_media_in_dir = media_files.len() == 1;
-    let directory_movie_nfo_is_shared = directory_contains_one_movie(&media_files);
-    let companion_index = CompanionIndex::new(companion_files);
-    for media_path in media_files {
-        let stem = media_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-
-        let normalized_stem = stem.to_ascii_lowercase();
-        let nfo_path = companion_index
-            .nfo_by_stem
-            .get(&normalized_stem)
-            .or_else(|| {
-                // A movie.nfo describes the movie directory, not an individual
-                // release file. Keep it attached when the directory contains
-                // multiple versions of the same movie. tvshow.nfo and season.nfo
-                // retain their historical single-file fallback to avoid applying
-                // show-level metadata to every episode in a flat directory.
-                directory_movie_nfo_is_shared
-                    .then(|| companion_index.nfo_by_stem.get("movie"))
-                    .flatten()
-            })
-            .or_else(|| {
-                if single_media_in_dir {
+            let file_name_lower = media_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let mediainfo_sidecar_path = companion_index
+                .mediainfo_by_file_name
+                .get(&format!("{normalized_stem}-mediainfo.json"))
+                .or_else(|| {
                     companion_index
-                        .nfo_by_stem
-                        .get("tvshow")
-                        .or_else(|| companion_index.nfo_by_stem.get("season"))
-                } else {
-                    None
-                }
-            })
-            .cloned();
+                        .mediainfo_by_file_name
+                        .get(&format!("{normalized_stem}.mediainfo.json"))
+                })
+                .or_else(|| {
+                    (!file_name_lower.is_empty())
+                        .then(|| {
+                            companion_index
+                                .mediainfo_by_file_name
+                                .get(&format!("{file_name_lower}-mediainfo.json"))
+                        })
+                        .flatten()
+                })
+                .cloned();
 
-        let mut subtitle_paths = companion_index
-            .subtitles_by_stem
-            .get(&normalized_stem)
-            .cloned()
-            .unwrap_or_default();
-        subtitle_paths.extend(companions_with_prefix(
-            &companion_index.subtitles_by_stem,
-            &normalized_stem,
-            '.',
-            |_| true,
-        ));
-        subtitle_paths.sort_unstable();
-        subtitle_paths.dedup();
-
-        let mut image_paths = companion_index
-            .images_by_stem
-            .get(&normalized_stem)
-            .cloned()
-            .unwrap_or_default();
-        for separator in ['-', '.'] {
-            image_paths.extend(companions_with_prefix(
-                &companion_index.images_by_stem,
-                &normalized_stem,
-                separator,
-                is_image_sidecar_suffix,
-            ));
-        }
-        if single_media_in_dir {
-            for stem in DIRECTORY_IMAGE_STEMS {
-                if let Some(paths) = companion_index.images_by_stem.get(stem) {
-                    image_paths.extend(paths.iter().cloned());
+            debug!("Discovered: {}", media_path.display());
+            let item = DiscoveredItem {
+                media_path,
+                nfo_path,
+                subtitle_paths,
+                image_paths,
+                mediainfo_sidecar_path,
+            };
+            if let Some(sender) = sender {
+                if sender.send(item).await.is_err() {
+                    return false;
                 }
+            } else {
+                result.items.push(item);
             }
         }
-        image_paths.sort_unstable();
-        image_paths.dedup();
 
-        debug!("Discovered: {}", media_path.display());
-        let item = DiscoveredItem {
-            media_path,
-            nfo_path,
-            subtitle_paths,
-            image_paths,
-        };
-        if let Some(sender) = sender {
-            if sender.send(item).await.is_err() {
-                return false;
-            }
-        } else {
-            result.items.push(item);
+        // Push subdirectories in reverse sorted order so stack.pop() visits them
+        // in ascending alphabetical order, matching recursive traversal.
+        for subdir in subdirs.into_iter().rev() {
+            stack.push(subdir);
         }
     }
 
-    for subdir in subdirs {
-        if !scan_recursive(
-            &subdir,
-            semaphore,
-            result,
-            options,
-            ignored_extensions,
-            sender,
-        )
-        .await
-        {
-            return false;
-        }
-    }
     true
 }
 
-const DIRECTORY_IMAGE_STEMS: [&str; 10] = [
+const DIRECTORY_IMAGE_STEMS: [&str; 14] = [
     "poster",
     "folder",
     "cover",
@@ -358,14 +404,42 @@ const DIRECTORY_IMAGE_STEMS: [&str; 10] = [
     "background",
     "banner",
     "thumb",
+    "landscape",
     "logo",
     "clearlogo",
+    "disc",
+    "art",
+    "clearart",
 ];
+
+fn is_sample_media_path(path: &Path) -> bool {
+    let dir_is_sample = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("sample"));
+    if dir_is_sample {
+        return true;
+    }
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    stem.split(|ch: char| !ch.is_alphanumeric())
+        .any(|token| token.eq_ignore_ascii_case("sample"))
+}
+
+fn is_mediainfo_sidecar_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|name| name.ends_with("-mediainfo.json") || name.ends_with(".mediainfo.json"))
+}
 
 struct CompanionIndex {
     nfo_by_stem: HashMap<String, PathBuf>,
     subtitles_by_stem: BTreeMap<String, Vec<PathBuf>>,
     images_by_stem: BTreeMap<String, Vec<PathBuf>>,
+    mediainfo_by_file_name: HashMap<String, PathBuf>,
 }
 
 impl CompanionIndex {
@@ -374,8 +448,18 @@ impl CompanionIndex {
             nfo_by_stem: HashMap::new(),
             subtitles_by_stem: BTreeMap::new(),
             images_by_stem: BTreeMap::new(),
+            mediainfo_by_file_name: HashMap::new(),
         };
         for path in paths {
+            if is_mediainfo_sidecar_file(&path) {
+                if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
+                    index
+                        .mediainfo_by_file_name
+                        .entry(file_name.to_ascii_lowercase())
+                        .or_insert(path);
+                }
+                continue;
+            }
             let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
@@ -750,6 +834,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ignores_small_sample_videos_without_touching_full_movies_or_strm() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        std::fs::create_dir_all(root.join("Sample")).unwrap();
+        std::fs::write(root.join("Movie.2024.1080p.mkv"), vec![0u8; 2048]).unwrap();
+        std::fs::write(root.join("Movie.2024.SAMPLE.mkv"), vec![0u8; 512]).unwrap();
+        std::fs::write(root.join("Sample").join("preview.mp4"), vec![0u8; 512]).unwrap();
+        std::fs::write(root.join("The.Sampler.2024.mkv"), vec![0u8; 512]).unwrap();
+        std::fs::write(root.join("Movie.sample.strm"), "https://example.test/v.mp4").unwrap();
+
+        let opts = ScanOptions {
+            sample_ignore_size: 1024,
+            ..Default::default()
+        };
+        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &opts)
+            .await
+            .unwrap();
+        let names = result
+            .items
+            .iter()
+            .map(|item| {
+                item.media_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+
+        assert!(names.contains(&"Movie.2024.1080p.mkv".to_string()));
+        assert!(names.contains(&"The.Sampler.2024.mkv".to_string()));
+        assert!(names.contains(&"Movie.sample.strm".to_string()));
+        assert!(!names.contains(&"Movie.2024.SAMPLE.mkv".to_string()));
+        assert!(!names.contains(&"preview.mp4".to_string()));
+    }
+
+    #[tokio::test]
     async fn discovers_an_unambiguous_single_stream_bdmv_package() {
         let temp_dir = tempfile::tempdir().unwrap();
         let root = temp_dir.path();
@@ -767,5 +888,53 @@ mod tests {
 
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].media_path, bdmv_stream.join("00800.strm"));
+    }
+
+    #[tokio::test]
+    async fn single_episode_does_not_bind_tvshow_or_season_nfo_and_multiversion_movie_shares_folder_artwork()
+     {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+
+        // Single-episode TV season dir with tvshow.nfo and season.nfo
+        let tv_dir = root.join("Show").join("Season 01");
+        std::fs::create_dir_all(&tv_dir).unwrap();
+        std::fs::write(tv_dir.join("Show.S01E01.mkv"), vec![0u8; 4096]).unwrap();
+        std::fs::write(tv_dir.join("tvshow.nfo"), "<tvshow/>").unwrap();
+        std::fs::write(tv_dir.join("season.nfo"), "<season/>").unwrap();
+
+        // Multi-version movie folder with shared poster.jpg
+        let mv_dir = root.join("Dune (2021)");
+        std::fs::create_dir_all(&mv_dir).unwrap();
+        std::fs::write(mv_dir.join("Dune (2021) - 1080p.mkv"), vec![0u8; 4096]).unwrap();
+        std::fs::write(mv_dir.join("Dune (2021) - 4K.mkv"), vec![0u8; 4096]).unwrap();
+        std::fs::write(mv_dir.join("poster.jpg"), vec![0xff, 0xd8, 0xff, 0xe0]).unwrap();
+
+        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+            .await
+            .unwrap();
+        let ep = result
+            .items
+            .iter()
+            .find(|i| i.media_path.ends_with("Show.S01E01.mkv"))
+            .unwrap();
+        assert_eq!(
+            ep.nfo_path, None,
+            "Single-episode TV folder must NEVER attach tvshow.nfo or season.nfo to an episode"
+        );
+
+        let mv_items: Vec<_> = result
+            .items
+            .iter()
+            .filter(|i| i.media_path.parent() == Some(mv_dir.as_path()))
+            .collect();
+        assert_eq!(mv_items.len(), 2);
+        for mv in mv_items {
+            assert!(
+                mv.image_paths.iter().any(|p| p.ends_with("poster.jpg")),
+                "Multi-version movie folder must share folder-level poster.jpg, got {:?}",
+                mv.image_paths
+            );
+        }
     }
 }

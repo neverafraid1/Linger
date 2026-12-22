@@ -203,7 +203,7 @@ fn hierarchy_target_falls_back_to_series_and_season_number() {
 }
 
 #[test]
-fn user_folder_permissions_are_rewritten_to_linger_guids() {
+fn user_folder_permissions_are_rewritten_to_linlang_guids() {
     let target = Uuid::new_v4();
     let mut policy = json!({
         "EnableAllFolders": false,

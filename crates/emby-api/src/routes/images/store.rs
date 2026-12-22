@@ -4,37 +4,81 @@ pub(crate) async fn image_http_client(state: &ApiState) -> AppResult<reqwest::Cl
     state.image_http_client().await
 }
 
+async fn validate_and_measure_image(
+    state: &ApiState,
+    body: &[u8],
+) -> AppResult<(Option<i32>, Option<i32>)> {
+    if body.is_empty() {
+        return Err(AppError::ValidationError("Image payload is empty".into()));
+    }
+    let _render_permit = state
+        .acquire_image_render_permit()
+        .await
+        .map_err(|error| AppError::InternalError(error.to_string()))?;
+    let image_body = body.to_vec();
+    let decoded = tokio::task::spawn_blocking(move || {
+        decode_image_with_limits(&image_body).map(|image| image.dimensions())
+    })
+    .await
+    .map_err(|error| AppError::InternalError(format!("Image dimension task failed: {error}")))?;
+    let (width, height) =
+        decoded.map_err(|_| AppError::ValidationError("Invalid or corrupt image data".into()))?;
+    Ok((i32::try_from(width).ok(), i32::try_from(height).ok()))
+}
+
 pub(crate) async fn save_image_bytes(
     state: &ApiState,
     owner_type: &'static str,
     owner_id: Uuid,
     image_type: &str,
-    index: i32,
+    index: impl Into<Option<i32>>,
     body: &[u8],
     content_type: Option<&str>,
 ) -> AppResult<()> {
+    if body.is_empty() {
+        return Err(AppError::ValidationError("Image payload is empty".into()));
+    }
     if body.len() as u64 > MAX_STORED_IMAGE_BYTES {
         return Err(AppError::ValidationError(
             "Image exceeds the 64 MiB storage limit".into(),
+        ));
+    }
+    let index = index.into();
+    let image_type = if image_type.eq_ignore_ascii_case("Backdrop") {
+        "Backdrop"
+    } else {
+        image_type
+    };
+    let index = index.or_else(|| (image_type != "Backdrop").then_some(0));
+    if owner_type == "Person" && (!image_type.eq_ignore_ascii_case("Primary") || index != Some(0)) {
+        return Err(AppError::ValidationError(
+            "Only Primary image index 0 is supported for Person".into(),
         ));
     }
     let (owner_type, owner_id) = image_storage_owner(state, owner_type, owner_id).await?;
     let format = content_type
         .and_then(format_from_content_type)
         .unwrap_or_else(|| infer_image_format(body));
-    let tag = emby_metadata::images::image_content_tag(body);
-    let existing = emby_db::repo::images::get_owner_image_path_and_tag(
-        &state.db, owner_type, owner_id, image_type, index,
-    )
-    .await?;
-    if let Some((path, existing_tag)) = &existing
-        && existing_tag == &tag
+    let existing = match index {
+        Some(index) if owner_type != "Person" => {
+            emby_db::repo::images::get_owner_image_path_and_tag(
+                &state.db, owner_type, owner_id, image_type, index,
+            )
+            .await?
+        }
+        _ => None,
+    };
+    if let Some((path, tag)) = &existing
+        && *tag == emby_metadata::images::image_content_tag(body)
         && tokio::fs::metadata(path)
             .await
             .is_ok_and(|metadata| metadata.is_file())
     {
         return Ok(());
     }
+    // Validate & measure before persisting the blob so corrupt payloads never
+    // produce orphaned files or invalid database image rows.
+    let (width, height) = validate_and_measure_image(state, body).await?;
     let stored = emby_metadata::images::store_image_blob(
         &state.config.cache_dir,
         body,
@@ -43,59 +87,31 @@ pub(crate) async fn save_image_bytes(
     )
     .await?;
     let image_path_string = stored.path.to_string_lossy().into_owned();
-    // Reusing an existing blob also lets us reuse its validated dimensions.
-    // This avoids image decoding on repeated imports or identical artwork.
-    let shared_metadata = if stored.already_existed {
-        emby_db::repo::images::get_dimensions_by_path(&state.db, &image_path_string).await?
+    let old_path = if owner_type == "Person" {
+        emby_db::repo::people::set_local_image_by_id(
+            &state.db,
+            owner_id,
+            &image_path_string,
+            &stored.tag,
+        )
+        .await?
     } else {
-        None
+        emby_db::repo::images::upsert_owner_image(
+            &state.db,
+            owner_type,
+            owner_id,
+            image_type,
+            index,
+            &image_path_string,
+            &stored.tag,
+            width,
+            height,
+            stored.size,
+            &stored.format,
+        )
+        .await?;
+        existing.map(|(path, _)| path)
     };
-    // Header parsing can decompress enough image data to block a Tokio worker
-    // for large administrator uploads or remote imports. Reuse the bounded
-    // image CPU lane used by rendering.
-    let dimensions = if let Some((width, height)) = shared_metadata {
-        width.zip(height)
-    } else {
-        let _render_permit = state
-            .acquire_image_render_permit()
-            .await
-            .map_err(|error| AppError::InternalError(error.to_string()))?;
-        let image_body = body.to_vec();
-        let dimensions = tokio::task::spawn_blocking(move || {
-            decode_image_with_limits(&image_body)
-                .ok()
-                .map(|image| image.dimensions())
-        })
-        .await
-        .map_err(|error| {
-            AppError::InternalError(format!("Image dimension task failed: {error}"))
-        })?;
-        dimensions.and_then(|(width, height)| {
-            Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
-        })
-    };
-    let old_path = existing.map(|(path, _)| path);
-
-    let result = emby_db::repo::images::upsert_owner_image(
-        &state.db,
-        owner_type,
-        owner_id,
-        image_type,
-        index,
-        &image_path_string,
-        &tag,
-        dimensions.map(|(width, _)| width),
-        dimensions.map(|(_, height)| height),
-        stored.size,
-        &stored.format,
-    )
-    .await;
-    if let Err(error) = result {
-        if old_path.as_deref() != Some(image_path_string.as_str()) {
-            remove_unreferenced_image_paths(state, &[image_path_string]).await;
-        }
-        return Err(error);
-    }
     if let Some(old_path) = old_path.filter(|path| path != &image_path_string) {
         remove_unreferenced_image_paths(state, &[old_path]).await;
     }
@@ -110,6 +126,17 @@ pub(super) async fn delete_image_rows(
     image_type: &str,
     index: Option<i32>,
 ) -> AppResult<()> {
+    if owner_type == "Person" {
+        if image_type.eq_ignore_ascii_case("Primary") && index.unwrap_or(0) == 0 {
+            if let Some(old_path) =
+                emby_db::repo::people::clear_local_image_by_id(&state.db, owner_id).await?
+            {
+                remove_unreferenced_image_paths(state, &[old_path]).await;
+            }
+            state.invalidate_media_read_cache().await;
+        }
+        return Ok(());
+    }
     let (owner_type, owner_id) = image_storage_owner(state, owner_type, owner_id).await?;
     let paths = emby_db::repo::images::delete_owner_images(
         &state.db, owner_type, owner_id, image_type, index,
@@ -157,6 +184,7 @@ pub(super) async fn cleanup_missing_image_record(
     if let Err(error) = emby_db::repo::images::delete_missing_file_record(
         &state.db,
         image.id,
+        &image.path,
         owner_type,
         image.item_id,
     )
@@ -251,9 +279,56 @@ pub(super) async fn resolve_image_owner_result(
             item_id: None,
         });
     }
+    if emby_db::repo::people::get_by_id(&state.db, id)
+        .await?
+        .is_some()
+    {
+        return Ok(ImageOwner {
+            storage_type: "Person",
+            storage_id: id,
+            item_id: None,
+        });
+    }
     Err(AppError::NotFound(format!(
         "Item or library {id} not found"
     )))
+}
+
+pub(super) async fn resolve_image_owner_from_str(
+    state: &ApiState,
+    id: &str,
+) -> AppResult<ImageOwner> {
+    if let Some(resolved) = resolve_media_resource_id_cached(&state.inner, id).await? {
+        return resolve_image_owner_result(state, resolved).await;
+    }
+    if let Ok(uuid) = Uuid::parse_str(id)
+        && emby_db::repo::people::get_by_id(&state.db, uuid)
+            .await?
+            .is_some()
+    {
+        return Ok(ImageOwner {
+            storage_type: "Person",
+            storage_id: uuid,
+            item_id: None,
+        });
+    }
+    if let Ok(public_id) = id.parse::<i64>()
+        && let Some(person) = emby_db::repo::people::get_by_public_id(&state.db, public_id).await?
+    {
+        return Ok(ImageOwner {
+            storage_type: "Person",
+            storage_id: person.id,
+            item_id: None,
+        });
+    }
+    if let Some(person) = emby_db::repo::people::get_by_identity(&state.db, id).await? {
+        return Ok(ImageOwner {
+            storage_type: "Person",
+            storage_id: person.id,
+            item_id: None,
+        });
+    }
+    Err(AppError::ValidationError("Invalid item ID".into()))
 }
 
 pub(super) async fn parse_image_owner_id(state: &ApiState, id: &str) -> AppResult<Uuid> {

@@ -67,7 +67,8 @@ pub(super) async fn serve_item_file(
         .ok_or_else(|| AppError::NotFound("Item has no file path".into()))?;
 
     if is_remote_download_path(&path) {
-        return Ok(relay_remote_download(&state.strm_relay, &path, headers).await);
+        let download_name = safe_remote_download_filename(&row);
+        return Ok(relay_remote_download(&state.strm_relay, &path, &download_name, headers).await);
     }
 
     serve_local_download(&path, headers).await
@@ -94,7 +95,13 @@ pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> AppR
         Some("mov") => "video/quicktime",
         _ => "application/octet-stream",
     };
-    let disposition = attachment_header(path);
+    let download_name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("download");
+    let disposition = attachment_header(download_name);
     let range_header = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok());
@@ -172,24 +179,49 @@ pub(super) fn attachment_header(path: &str) -> String {
 }
 
 pub(super) fn resolve_download_path(row: &emby_db::models::MediaItemRow) -> Option<String> {
-    let raw = row.path.as_deref()?;
-    if raw.to_lowercase().ends_with(".strm") {
-        if let Some(target) = row.extra_data.get("StrmTarget").and_then(|v| v.as_str()) {
-            if !target.trim().is_empty() {
-                return Some(target.to_string());
-            }
-        }
-    }
-    Some(raw.to_string())
+    row.play_path().map(str::to_string)
 }
 
 pub(super) fn is_remote_download_path(path: &str) -> bool {
     media_protocol_for_path(path).1
 }
 
+pub(super) fn safe_remote_download_filename(row: &emby_db::models::MediaItemRow) -> String {
+    let base = row
+        .path
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let trimmed = row.name.trim();
+            if trimmed.is_empty() { "media" } else { trimmed }
+        });
+    let sanitized: String = base
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | '\r' | '\n' | '"' => '_',
+            _ => ch,
+        })
+        .collect();
+    if let Some(container) = row
+        .container
+        .as_deref()
+        .and_then(|c| c.split(',').next())
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_alphanumeric()))
+    {
+        format!("{sanitized}.{container}")
+    } else {
+        sanitized
+    }
+}
+
 pub(super) async fn relay_remote_download(
     relay: &StrmRelayHandler,
     url: &str,
+    download_filename: &str,
     headers: HeaderMap,
 ) -> Response {
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
@@ -199,7 +231,10 @@ pub(super) async fn relay_remote_download(
             let mut builder = Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, remote.content_type)
-                .header(header::CONTENT_DISPOSITION, attachment_header(url))
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    attachment_header(download_filename),
+                )
                 .header(header::ACCEPT_RANGES, "bytes");
             if let Some(size) = remote.content_length {
                 builder = builder.header(header::CONTENT_LENGTH, size.to_string());

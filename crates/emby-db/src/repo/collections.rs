@@ -9,7 +9,7 @@ use crate::models::CollectionRow;
 
 pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<CollectionRow>> {
     let row = sqlx::query_as::<_, CollectionRow>(
-        "SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, default_name, default_is_locked FROM collections WHERE id = $1",
+        "SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, default_name, default_is_locked, pinyin_sort_name FROM collections WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -19,8 +19,54 @@ pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<CollectionRo
 
 pub async fn get_all(pool: &PgPool) -> AppResult<Vec<CollectionRow>> {
     let rows = sqlx::query_as::<_, CollectionRow>(
-        "SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, default_name, default_is_locked FROM collections ORDER BY name",
+        "SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, default_name, default_is_locked, pinyin_sort_name FROM collections ORDER BY name",
     )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+fn escape_like_substring(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+pub async fn list_filtered(
+    pool: &PgPool,
+    search_term: Option<&str>,
+    enable_chinese_search: bool,
+) -> AppResult<Vec<CollectionRow>> {
+    let Some(term) = search_term.map(str::trim).filter(|term| !term.is_empty()) else {
+        return get_all(pool).await;
+    };
+    let search_pattern = escape_like_substring(term);
+    let normalized_search = if enable_chinese_search {
+        let normalized = emby_core::chinese::normalize_search_query(term);
+        (!normalized.is_empty()).then_some(normalized)
+    } else {
+        None
+    };
+    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
+    let rows = sqlx::query_as::<_, CollectionRow>(
+        r#"SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, default_name, default_is_locked, pinyin_sort_name
+           FROM collections
+           WHERE (
+               (linlang_search_bigrams(name) @> linlang_search_bigrams($1)
+                AND name ILIKE $2 ESCAPE '\')
+               OR ($3::text IS NOT NULL
+                   AND search_text <> ''
+                   AND linlang_search_bigrams(search_text) @> linlang_search_bigrams($3)
+                   AND search_text LIKE $4 ESCAPE '\')
+           )
+           ORDER BY name"#,
+    )
+    .bind(term)
+    .bind(&search_pattern)
+    .bind(normalized_search.as_deref())
+    .bind(normalized_pattern.as_deref())
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -72,7 +118,7 @@ pub async fn get_by_ids(pool: &PgPool, ids: &[Uuid]) -> AppResult<Vec<Collection
         return Ok(Vec::new());
     }
     let rows = sqlx::query_as::<_, CollectionRow>(
-        "SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, default_name, default_is_locked FROM collections WHERE id = ANY($1)",
+        "SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, default_name, default_is_locked, pinyin_sort_name FROM collections WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -86,12 +132,16 @@ pub async fn insert(
     user_id: Option<Uuid>,
     is_locked: bool,
 ) -> AppResult<Uuid> {
+    let (search_text, pinyin_sort_name) =
+        crate::repo::search_index::collection_search_and_sort_keys(name);
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO collections (name, user_id, is_locked, default_name, default_is_locked) VALUES ($1,$2,$3,$1,$3) RETURNING id",
+        "INSERT INTO collections (name, user_id, is_locked, default_name, default_is_locked, search_text, pinyin_sort_name) VALUES ($1,$2,$3,$1,$3,$4,$5) RETURNING id",
     )
     .bind(name)
     .bind(user_id)
     .bind(is_locked)
+    .bind(&search_text)
+    .bind(&pinyin_sort_name)
     .fetch_one(pool)
     .await?;
     Ok(id)
@@ -107,13 +157,17 @@ pub async fn insert_with_items(
     if item_ids.is_empty() {
         return insert(pool, name, user_id, is_locked).await;
     }
+    let (search_text, pinyin_sort_name) =
+        crate::repo::search_index::collection_search_and_sort_keys(name);
     let mut transaction = pool.begin().await?;
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO collections (name, user_id, is_locked, default_name, default_is_locked) VALUES ($1,$2,$3,$1,$3) RETURNING id",
+        "INSERT INTO collections (name, user_id, is_locked, default_name, default_is_locked, search_text, pinyin_sort_name) VALUES ($1,$2,$3,$1,$3,$4,$5) RETURNING id",
     )
     .bind(name)
     .bind(user_id)
     .bind(is_locked)
+    .bind(&search_text)
+    .bind(&pinyin_sort_name)
     .fetch_one(&mut *transaction)
     .await?;
     let sort_orders: Vec<i64> = (0..item_ids.len())
@@ -138,7 +192,7 @@ pub async fn insert_with_items(
 ///
 /// The source identity makes repeated imports idempotent even for hand-made
 /// BoxSets without provider IDs. Membership is replaced transactionally so a
-/// source-side removal cannot leave stale items in Linger.
+/// source-side removal cannot leave stale items in Linlang.
 pub async fn upsert_imported(
     pool: &PgPool,
     source_server_id: &str,
@@ -149,13 +203,16 @@ pub async fn upsert_imported(
     is_locked: bool,
     item_ids: &[Uuid],
 ) -> AppResult<Uuid> {
+    let (search_text, pinyin_sort_name) =
+        crate::repo::search_index::collection_search_and_sort_keys(name);
     let mut transaction = pool.begin().await?;
     let id: Uuid = sqlx::query_scalar(
         r#"INSERT INTO collections (
                name, user_id, overview, provider_ids, is_locked,
-               default_name, default_is_locked, source_server_id, source_item_id
+               default_name, default_is_locked, source_server_id, source_item_id,
+               search_text, pinyin_sort_name
            )
-           VALUES ($1, NULL, $2, $3, $4, $1, $4, $5, $6)
+           VALUES ($1, NULL, $2, $3, $4, $1, $4, $5, $6, $7, $8)
            ON CONFLICT (source_server_id, source_item_id)
                WHERE source_server_id IS NOT NULL AND source_item_id IS NOT NULL
            DO UPDATE SET
@@ -165,6 +222,8 @@ pub async fn upsert_imported(
                is_locked = EXCLUDED.is_locked,
                default_name = EXCLUDED.default_name,
                default_is_locked = EXCLUDED.default_is_locked,
+               search_text = EXCLUDED.search_text,
+               pinyin_sort_name = EXCLUDED.pinyin_sort_name,
                date_modified = NOW()
            RETURNING id"#,
     )
@@ -174,6 +233,8 @@ pub async fn upsert_imported(
     .bind(is_locked)
     .bind(source_server_id)
     .bind(source_item_id)
+    .bind(&search_text)
+    .bind(&pinyin_sort_name)
     .fetch_one(&mut *transaction)
     .await?;
 
@@ -226,6 +287,35 @@ pub async fn update_remote_metadata(
     Ok(())
 }
 
+/// A refresh may finish after a manual edit. Keep other provider IDs and
+/// discard results for a locked collection or an outdated TMDB binding.
+pub async fn refresh_tmdb_metadata(
+    pool: &PgPool,
+    id: Uuid,
+    tmdb_id: &str,
+    name: Option<&str>,
+    overview: Option<&str>,
+) -> AppResult<bool> {
+    let name = name.map(str::trim).filter(|v| !v.is_empty());
+    let overview = overview.map(str::trim).filter(|v| !v.is_empty());
+    let keys = name.map(crate::repo::search_index::collection_search_and_sort_keys);
+    let result = sqlx::query(
+        r#"UPDATE collections SET name = COALESCE($3, name), overview = COALESCE($4, overview),
+                  search_text = COALESCE($5, search_text), pinyin_sort_name = COALESCE($6, pinyin_sort_name),
+                  date_modified = NOW()
+           WHERE id = $1 AND NOT is_locked AND trim(provider_ids->>'Tmdb') = $2"#,
+    )
+    .bind(id)
+    .bind(tmdb_id)
+    .bind(name)
+    .bind(overview)
+    .bind(keys.as_ref().map(|(s, _)| s))
+    .bind(keys.as_ref().map(|(_, s)| s))
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() != 0)
+}
+
 pub async fn update_manual_metadata(
     pool: &PgPool,
     id: Uuid,
@@ -235,12 +325,17 @@ pub async fn update_manual_metadata(
     provider_ids: Option<&serde_json::Value>,
     is_locked: Option<bool>,
 ) -> AppResult<()> {
+    let keys = name.map(crate::repo::search_index::collection_search_and_sort_keys);
+    let search_text = keys.as_ref().map(|(s, _)| s.as_str());
+    let pinyin_sort_name = keys.as_ref().map(|(_, p)| p.as_str());
     sqlx::query(
         r#"UPDATE collections
            SET name = COALESCE($2, name),
                overview = CASE WHEN $4 THEN $3 ELSE overview END,
                provider_ids = COALESCE($5, provider_ids),
                is_locked = COALESCE($6, is_locked),
+               search_text = COALESCE($7, search_text),
+               pinyin_sort_name = COALESCE($8, pinyin_sort_name),
                date_modified = NOW()
            WHERE id = $1"#,
     )
@@ -250,24 +345,39 @@ pub async fn update_manual_metadata(
     .bind(update_overview)
     .bind(provider_ids)
     .bind(is_locked)
+    .bind(search_text)
+    .bind(pinyin_sort_name)
     .execute(pool)
     .await?;
     Ok(())
 }
 
 pub async fn reset_metadata_to_defaults(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    sqlx::query(
+    let mut tx = pool.begin().await?;
+    let reset_name: Option<String> = sqlx::query_scalar(
         r#"UPDATE collections
            SET name = default_name,
                overview = NULL,
                provider_ids = '{}'::jsonb,
                is_locked = default_is_locked,
                date_modified = NOW()
-           WHERE id = $1"#,
+           WHERE id = $1
+           RETURNING name"#,
     )
     .bind(id)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    if let Some(name) = reset_name {
+        let (search_text, pinyin_sort_name) =
+            crate::repo::search_index::collection_search_and_sort_keys(&name);
+        sqlx::query("UPDATE collections SET search_text = $2, pinyin_sort_name = $3 WHERE id = $1")
+            .bind(id)
+            .bind(&search_text)
+            .bind(&pinyin_sort_name)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -291,7 +401,7 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
 
 pub async fn get_item_ids(pool: &PgPool, collection_id: Uuid) -> AppResult<Vec<Uuid>> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT item_id FROM collection_items WHERE collection_id = $1 ORDER BY sort_order",
+        "SELECT item_id FROM collection_items WHERE collection_id = $1 ORDER BY sort_order, added_at, item_id",
     )
     .bind(collection_id)
     .fetch_all(pool)
@@ -355,28 +465,167 @@ pub struct CollectionBrowseSummary {
     pub contains_requested_item: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn get_browse_summaries(
     pool: &PgPool,
     collection_ids: &[Uuid],
     visible_library_ids: &[Uuid],
     requested_item_ids: &[Uuid],
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
 ) -> AppResult<Vec<CollectionBrowseSummary>> {
     if collection_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows: Vec<CollectionBrowseSummary> = sqlx::query_as(
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let policy_filter = crate::repo::policy_filter_sql("entity", "$4", "$5", "$6");
+    let rows: Vec<CollectionBrowseSummary> = sqlx::query_as(trusted_sql!(
         r#"SELECT collection.id AS collection_id,
-                  COUNT(version.id) FILTER (WHERE version.library_id = ANY($2)) AS visible_child_count,
-                  COALESCE(BOOL_OR(member.item_id = ANY($3)), FALSE) AS contains_requested_item
+                  COUNT(version.id) FILTER (
+                      WHERE version.library_id = ANY($2)
+                        AND ({policy_filter})
+                  ) AS visible_child_count,
+                  COALESCE(BOOL_OR(
+                      member.item_id = ANY($3)
+                      AND version.library_id = ANY($2)
+                      AND ({policy_filter})
+                  ), FALSE) AS contains_requested_item
            FROM unnest($1::uuid[]) AS collection(id)
            LEFT JOIN collection_items member ON member.collection_id = collection.id
            LEFT JOIN media_versions version ON version.id = member.item_id
+           LEFT JOIN media_entities entity ON entity.id = version.entity_id
            GROUP BY collection.id"#,
-    )
+    ))
     .bind(collection_ids)
     .bind(visible_library_ids)
     .bind(requested_item_ids)
+    .bind(parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy_inclusive)
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// Find an existing collection linked to a TMDB collection ID.
+pub async fn find_by_tmdb_collection_id(
+    pool: &PgPool,
+    tmdb_collection_id: &str,
+) -> AppResult<Option<CollectionRow>> {
+    let row = sqlx::query_as::<_, CollectionRow>(
+        r#"SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, default_name, default_is_locked, pinyin_sort_name
+           FROM collections
+           WHERE provider_ids->>'Tmdb' = $1
+           ORDER BY created_at ASC
+           LIMIT 1"#,
+    )
+    .bind(tmdb_collection_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Return the canonical primary movie version ID for each distinct movie entity
+/// in `library_id` that belongs to `tmdb_collection_id`, ordered by premiere/year/name.
+pub async fn list_library_movie_version_ids_by_tmdb_collection(
+    pool: &PgPool,
+    library_id: Uuid,
+    tmdb_collection_id: &str,
+) -> AppResult<Vec<Uuid>> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"SELECT entity.primary_version_id
+           FROM media_entities entity
+           WHERE entity.library_id = $1
+             AND entity.type = 'Movie'
+             AND entity.tmdb_collection_id = $2
+             AND entity.primary_version_id IS NOT NULL
+           ORDER BY entity.premiere_date NULLS LAST,
+                    entity.production_year NULLS LAST,
+                    entity.sort_name NULLS LAST,
+                    entity.name ASC"#,
+    )
+    .bind(library_id)
+    .bind(tmdb_collection_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids)
+}
+
+/// Create a TMDB-backed collection if it doesn't exist yet, or merge new member
+/// items into the existing collection. Uses a transaction-scoped advisory lock
+/// keyed by TMDB collection ID so concurrent movie scrapes never duplicate a BoxSet.
+/// Returns `(collection_id, created)`.
+pub async fn upsert_tmdb_collection(
+    pool: &PgPool,
+    tmdb_collection_id: &str,
+    name: &str,
+    overview: Option<&str>,
+    item_ids: &[Uuid],
+) -> AppResult<(Uuid, bool)> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('linlang:tmdb_collection:' || $1))")
+        .bind(tmdb_collection_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let existing_id: Option<Uuid> = sqlx::query_scalar(
+        r#"SELECT id FROM collections
+           WHERE provider_ids->>'Tmdb' = $1
+           ORDER BY created_at ASC
+           LIMIT 1"#,
+    )
+    .bind(tmdb_collection_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let (collection_id, created) = if let Some(id) = existing_id {
+        (id, false)
+    } else {
+        let provider_ids = serde_json::json!({ "Tmdb": tmdb_collection_id });
+        let (search_text, pinyin_sort_name) =
+            crate::repo::search_index::collection_search_and_sort_keys(name);
+        let id: Uuid = sqlx::query_scalar(
+            r#"INSERT INTO collections (name, user_id, overview, provider_ids, is_locked, default_name, default_is_locked, search_text, pinyin_sort_name)
+               VALUES ($1, NULL, $2, $3, FALSE, $1, FALSE, $4, $5)
+               RETURNING id"#,
+        )
+        .bind(name)
+        .bind(overview)
+        .bind(&provider_ids)
+        .bind(&search_text)
+        .bind(&pinyin_sort_name)
+        .fetch_one(&mut *tx)
+        .await?;
+        (id, true)
+    };
+
+    if !item_ids.is_empty() {
+        let max_order: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sort_order), -1)::bigint FROM collection_items WHERE collection_id = $1",
+        )
+        .bind(collection_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let sort_orders: Vec<i64> = (0..item_ids.len())
+            .map(|index| {
+                let offset = i64::try_from(index).unwrap_or(i64::MAX);
+                max_order.saturating_add(1).saturating_add(offset)
+            })
+            .collect();
+        sqlx::query(
+            r#"INSERT INTO collection_items (collection_id, item_id, sort_order)
+               SELECT $1, item_id, sort_order
+               FROM UNNEST($2::uuid[], $3::bigint[]) AS entries(item_id, sort_order)
+               ON CONFLICT (collection_id, item_id) DO NOTHING"#,
+        )
+        .bind(collection_id)
+        .bind(item_ids)
+        .bind(&sort_orders)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok((collection_id, created))
 }

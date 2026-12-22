@@ -166,7 +166,7 @@ async fn test_full_auth_flow() {
 async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linger:password@localhost:5432/linger_test".into());
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
     let pool = emby_db::pool::create_pool(&database_url, 4)
         .await
         .expect("Cannot connect to test database");

@@ -74,6 +74,52 @@ pub struct MediaItemRow {
     pub remote_trailers: JsonValue,
     pub locked_fields: JsonValue,
     pub extra_data: JsonValue,
+    // Typed promoted columns (migration 008)
+    #[sqlx(default)]
+    pub is_locked: bool,
+    #[sqlx(default)]
+    pub tmdb_collection_id: Option<String>,
+    #[sqlx(default)]
+    pub tmdb_collection_name: Option<String>,
+    #[sqlx(default)]
+    pub strm_target: Option<String>,
+    #[sqlx(default)]
+    pub intro_start_ticks: Option<i64>,
+    #[sqlx(default)]
+    pub intro_end_ticks: Option<i64>,
+    #[sqlx(default)]
+    pub credits_start_ticks: Option<i64>,
+}
+
+impl MediaItemRow {
+    pub fn is_playable(&self) -> bool {
+        !self.is_folder
+            && matches!(
+                self.r#type.as_str(),
+                "Movie" | "Episode" | "Video" | "Trailer" | "Audio" | "MusicVideo"
+            )
+    }
+
+    /// Returns the resolved STRM playback target (from `media_versions.strm_target`),
+    /// trimmed and non-empty.
+    pub fn strm_target(&self) -> Option<&str> {
+        self.strm_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Returns the effective media playback / probe path: `strm_target()` for
+    /// STRM items, otherwise `path`.
+    pub fn play_path(&self) -> Option<&str> {
+        self.strm_target()
+            .or_else(|| self.path.as_deref().filter(|v| !v.is_empty()))
+    }
+
+    /// Returns whether this item's metadata is locked (`media_entities.is_locked`).
+    pub fn is_locked(&self) -> bool {
+        self.is_locked
+    }
 }
 
 // ============================================================
@@ -208,6 +254,8 @@ pub struct CollectionRow {
     pub date_modified: DateTime<Utc>,
     pub default_name: String,
     pub default_is_locked: bool,
+    #[sqlx(default)]
+    pub pinyin_sort_name: String,
 }
 
 // ============================================================

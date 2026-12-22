@@ -149,6 +149,8 @@ pub(crate) struct ParsedEpisodeName {
     pub(crate) season_number: Option<i32>,
     pub(crate) episode_number: Option<i32>,
     pub(crate) episode_title: Option<String>,
+    pub(crate) series_dir: Option<PathBuf>,
+    pub(crate) season_dir: Option<PathBuf>,
 }
 
 pub(crate) fn series_scan_key(parsed: &ParsedEpisodeName) -> (String, Option<i32>) {
@@ -165,6 +167,8 @@ impl ParsedEpisodeName {
             season_number: None,
             episode_number: None,
             episode_title: None,
+            series_dir: None,
+            season_dir: None,
         }
     }
 }
@@ -184,6 +188,8 @@ pub(crate) fn parse_episode_name_for_path(
             parsed.series_name = context.series_name;
             parsed.year = context.year.or(parsed.year);
             parsed.season_number = parsed.season_number.or(context.season_number);
+            parsed.series_dir = context.series_dir;
+            parsed.season_dir = context.season_dir;
         }
         return parsed;
     }
@@ -206,6 +212,8 @@ impl ParsedEpisodeName {
                 episode_number: explicit_episode
                     .or_else(|| contextual_episode_number(stem, context.season_number.is_some())),
                 episode_title: None,
+                series_dir: context.series_dir,
+                season_dir: context.season_dir,
             };
         }
         Self::fallback(stem)
@@ -217,6 +225,8 @@ pub(crate) struct EpisodePathContext {
     pub(crate) series_name: String,
     pub(crate) year: Option<i32>,
     pub(crate) season_number: Option<i32>,
+    pub(crate) series_dir: Option<PathBuf>,
+    pub(crate) season_dir: Option<PathBuf>,
 }
 
 pub(crate) fn episode_path_context(
@@ -256,7 +266,11 @@ pub(crate) fn episode_path_context(
         if is_library_root(series_directory, library_paths) {
             return None;
         }
-        return series_context_from_directory(series_directory, Some(season_number));
+        return series_context_from_directory(
+            series_directory,
+            Some(season_number),
+            Some(directory.to_path_buf()),
+        );
     }
 
     parent_series_context(media_path, library_paths)
@@ -281,12 +295,12 @@ pub(crate) fn parent_series_context(
             .and_then(Path::file_name)
             .is_some_and(|name| name.eq_ignore_ascii_case("bdmv"));
     let bundle_captures = SEASON_BUNDLE.captures(&direct_name);
-    let series_directory = if bdmv_stream {
-        direct_parent.parent()?.parent()?
+    let (series_directory, season_dir) = if bdmv_stream {
+        (direct_parent.parent()?.parent()?, None)
     } else if bundle_captures.is_some() {
-        direct_parent.parent()?
+        (direct_parent.parent()?, Some(direct_parent.to_path_buf()))
     } else {
-        direct_parent
+        (direct_parent, None)
     };
     if is_library_root(series_directory, library_paths) {
         return None;
@@ -297,7 +311,7 @@ pub(crate) fn parent_series_context(
             .or_else(|| captures.name("season_number"))
             .and_then(|value| value.as_str().parse::<i32>().ok())
     });
-    series_context_from_directory(series_directory, season_number)
+    series_context_from_directory(series_directory, season_number, season_dir)
 }
 
 pub(crate) fn is_library_root(directory: &Path, library_paths: &[PathBuf]) -> bool {
@@ -307,6 +321,7 @@ pub(crate) fn is_library_root(directory: &Path, library_paths: &[PathBuf]) -> bo
 pub(crate) fn series_context_from_directory(
     directory: &Path,
     season_number: Option<i32>,
+    season_dir: Option<PathBuf>,
 ) -> Option<EpisodePathContext> {
     static PROVIDER_SUFFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?ix)\s*\{\s*(?:tmdb|tmdbid|tvdb|tvdbid|imdb)[\s:_-]*\d+\s*\}\s*$")
@@ -323,6 +338,8 @@ pub(crate) fn series_context_from_directory(
         series_name,
         year,
         season_number,
+        series_dir: Some(directory.to_path_buf()),
+        season_dir,
     })
 }
 
@@ -423,6 +440,8 @@ pub(crate) fn parse_episode_name(stem: &str) -> Option<ParsedEpisodeName> {
         season_number,
         episode_number,
         episode_title,
+        series_dir: None,
+        season_dir: None,
     })
 }
 
@@ -553,19 +572,59 @@ pub(crate) fn is_strm_path(path: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
 }
 
-pub(crate) fn media_info_requires_background_probe(
-    media_streams: &serde_json::Value,
-    extra_data: &serde_json::Value,
-) -> bool {
-    let is_remote_strm = extra_data
-        .get("StrmTarget")
-        .and_then(serde_json::Value::as_str)
+/// Strip volatile query parameters and fragments (such as expiring 115 / Alist
+/// signed tokens) before deciding whether a STRM target actually switched to a
+/// different underlying video asset.
+pub(crate) fn strm_target_content_changed(old_target: Option<&str>, new_target: &str) -> bool {
+    fn normalize(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+        no_frag.split('?').next().unwrap_or(no_frag)
+    }
+    let Some(old) = old_target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    normalize(old) != normalize(new_target)
+}
+
+pub(crate) fn is_remote_strm_target(strm_target: Option<&str>) -> bool {
+    strm_target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .is_some_and(|target| {
             emby_media::strm::MediaSource::from_resolved_strm_target(target).is_remote()
-        });
+        })
+}
 
-    // Remote STRM sources are deliberately left for the single-item
-    // PlaybackInfo path. Treating their empty streams as incomplete here
-    // would requeue every remote item during each full library scan.
-    !is_remote_strm && media_streams == &serde_json::json!([])
+pub(crate) fn media_streams_are_missing(media_streams: &serde_json::Value) -> bool {
+    !media_streams.as_array().is_some_and(|streams| {
+        streams.iter().any(|stream| {
+            matches!(
+                stream.get("Type").and_then(serde_json::Value::as_str),
+                Some("Video" | "Audio")
+            )
+        })
+    })
+}
+
+/// Determine whether an item should enter background media-info resolution
+/// during a library scan:
+/// - Local / local-STRM items without audio or video streams always qualify (sidecar or probe).
+/// - Remote STRM items qualify when either remote STRM background probing is
+///   explicitly enabled (`allow_remote_strm_probe`) OR a pre-computed
+///   `-mediainfo.json` sidecar candidate is available (`has_sidecar_candidate`).
+pub(crate) fn media_info_requires_background_probe(
+    media_streams: &serde_json::Value,
+    strm_target: Option<&str>,
+    allow_remote_strm_probe: bool,
+    has_sidecar_candidate: bool,
+) -> bool {
+    if !media_streams_are_missing(media_streams) {
+        return false;
+    }
+    if is_remote_strm_target(strm_target) {
+        allow_remote_strm_probe || has_sidecar_candidate
+    } else {
+        true
+    }
 }

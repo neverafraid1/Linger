@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -19,15 +19,99 @@ use emby_core::error::{AppError, AppResult};
 use futures_util::Stream;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, Command};
-use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, watch};
+use tokio::sync::{Notify, RwLock, watch};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use crate::command::{TranscodeParams, build_hls_args, build_stream_args};
 use crate::hardware::HardwareAccelerationCapabilities;
-use crate::process::configure_media_process;
+use crate::process::force_direct_media_network;
 use crate::strm::{redact_media_url, redact_media_urls_in_text};
+
+/// Lock-free dynamic concurrency limiter for FFmpeg transcode slots.
+/// Supports hot-reloading `MaxConcurrentTranscodes` without restarting the
+/// server or killing already-running streams.
+struct DynamicSlotLimiter {
+    max: AtomicUsize,
+    active: AtomicUsize,
+    notify: Notify,
+}
+
+struct TranscodeSlotPermit {
+    limiter: Arc<DynamicSlotLimiter>,
+}
+
+impl Drop for TranscodeSlotPermit {
+    fn drop(&mut self) {
+        self.limiter.active.fetch_sub(1, Ordering::AcqRel);
+        self.limiter.notify.notify_waiters();
+    }
+}
+
+impl DynamicSlotLimiter {
+    fn new(max: usize) -> Self {
+        Self {
+            max: AtomicUsize::new(max.max(1)),
+            active: AtomicUsize::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    fn set_max(&self, max: usize) {
+        let clamped = max.max(1);
+        let prev = self.max.swap(clamped, Ordering::AcqRel);
+        if clamped > prev {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn max(&self) -> usize {
+        self.max.load(Ordering::Acquire)
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<TranscodeSlotPermit> {
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            let limit = self.max.load(Ordering::Acquire);
+            if current >= limit {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(TranscodeSlotPermit {
+                        limiter: Arc::clone(self),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    async fn acquire_with_timeout(
+        self: &Arc<Self>,
+        timeout: Duration,
+    ) -> Option<TranscodeSlotPermit> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(permit) = self.try_acquire() {
+                    return permit;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .ok()
+    }
+}
 
 /// Metadata about an active transcode task.
 #[derive(Debug, Clone)]
@@ -42,6 +126,7 @@ pub struct TranscodeTaskInfo {
 struct ProcessControl {
     generation: Uuid,
     cancel_tx: watch::Sender<bool>,
+    exit_rx: watch::Receiver<bool>,
 }
 
 /// Cancels the backing FFmpeg process when Axum drops a direct-transcode body
@@ -131,14 +216,11 @@ pub struct TranscodeManager {
     /// Wakes the HLS reaper whenever a new output directory is tracked, so
     /// the reaper sleeps completely with zero wakeups while no HLS outputs exist.
     hls_reaper_notify: Arc<Notify>,
-    /// Shared capacity across direct-stream and HLS FFmpeg processes.
-    transcode_slots: Arc<Semaphore>,
-    /// Path to the ffmpeg binary. It may be changed by the admin FFmpeg
-    /// configuration without interrupting already-running child processes.
-    ffmpeg_path: Arc<RwLock<PathBuf>>,
-    /// Environment settings applied to every new FFmpeg child process.
-    environment: Arc<RwLock<Vec<(String, String)>>>,
-    /// One backend selected by the startup self-test. `None` keeps the
+    /// Shared dynamic capacity across direct-stream and HLS FFmpeg processes.
+    transcode_slots: Arc<DynamicSlotLimiter>,
+    /// Path to the ffmpeg binary fixed at startup.
+    ffmpeg_path: PathBuf,
+    /// One backend selected by the startup/runtime self-test. `None` keeps the
     /// complete transcode chain on the CPU.
     hardware_acceleration: Arc<RwLock<Option<HardwareAccelerationCapabilities>>>,
     /// Directory for HLS segment files
@@ -163,37 +245,34 @@ impl TranscodeManager {
             hls_start_locks: Arc::new(KeyedAsyncLocks::default()),
             hls_reaper_started: Arc::new(AtomicBool::new(false)),
             hls_reaper_notify: Arc::new(Notify::new()),
-            transcode_slots: Arc::new(Semaphore::new(max_concurrent_transcodes.max(1))),
-            ffmpeg_path: Arc::new(RwLock::new(ffmpeg_path.into())),
-            environment: Arc::new(RwLock::new(Vec::new())),
+            transcode_slots: Arc::new(DynamicSlotLimiter::new(max_concurrent_transcodes)),
+            ffmpeg_path: ffmpeg_path.into(),
             hardware_acceleration: Arc::new(RwLock::new(None)),
             transcode_dir: transcode_dir.into(),
         }
     }
 
-    fn acquire_transcode_slot(&self) -> AppResult<OwnedSemaphorePermit> {
-        Arc::clone(&self.transcode_slots)
-            .try_acquire_owned()
-            .map_err(|_| transcode_capacity_error())
+    fn acquire_transcode_slot(&self) -> AppResult<TranscodeSlotPermit> {
+        self.transcode_slots
+            .try_acquire()
+            .ok_or_else(transcode_capacity_error)
     }
 
-    async fn acquire_replacement_transcode_slot(&self) -> AppResult<OwnedSemaphorePermit> {
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            Arc::clone(&self.transcode_slots).acquire_owned(),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(transcode_capacity_error)
+    async fn acquire_replacement_transcode_slot(&self) -> AppResult<TranscodeSlotPermit> {
+        self.transcode_slots
+            .acquire_with_timeout(Duration::from_secs(2))
+            .await
+            .ok_or_else(transcode_capacity_error)
     }
 
-    pub async fn set_ffmpeg_path(&self, ffmpeg_path: impl Into<PathBuf>) {
-        *self.ffmpeg_path.write().await = ffmpeg_path.into();
+    /// Hot-updates the maximum concurrent transcode slots without restarting
+    /// or interrupting active streams.
+    pub fn set_max_concurrent(&self, max_concurrent_transcodes: usize) {
+        self.transcode_slots.set_max(max_concurrent_transcodes);
     }
 
-    pub async fn set_environment(&self, environment: Vec<(String, String)>) {
-        *self.environment.write().await = environment;
+    pub fn max_concurrent(&self) -> usize {
+        self.transcode_slots.max()
     }
 
     pub async fn set_hardware_acceleration(
@@ -220,16 +299,13 @@ impl TranscodeManager {
         let args = build_stream_args(&params);
         debug!("FFmpeg stream args: {:?}", redacted_ffmpeg_args(&args));
 
-        let ffmpeg_path = self.ffmpeg_path.read().await.clone();
-        let environment = self.environment.read().await.clone();
-        let mut command = Command::new(ffmpeg_path);
-        configure_media_process(
+        let mut command = Command::new(&self.ffmpeg_path);
+        force_direct_media_network(
             command
                 .args(&args)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true), // CRITICAL: prevents zombie processes
-            &environment,
         );
         let mut child = command
             .spawn()
@@ -387,16 +463,13 @@ impl TranscodeManager {
         let args = build_hls_args(&params, &output_dir);
         debug!("FFmpeg HLS args: {:?}", redacted_ffmpeg_args(&args));
 
-        let ffmpeg_path = self.ffmpeg_path.read().await.clone();
-        let environment = self.environment.read().await.clone();
-        let mut command = Command::new(ffmpeg_path);
-        configure_media_process(
+        let mut command = Command::new(&self.ffmpeg_path);
+        force_direct_media_network(
             command
                 .args(&args)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true),
-            &environment,
         );
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -470,17 +543,19 @@ impl TranscodeManager {
         task: TranscodeTaskInfo,
         hls_storage_id: Option<String>,
         exit_tx: Option<watch::Sender<bool>>,
-        permit: OwnedSemaphorePermit,
+        permit: TranscodeSlotPermit,
     ) -> watch::Sender<bool> {
         let session_id = task.session_id.clone();
         let generation = task.generation;
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (proc_exit_tx, proc_exit_rx) = watch::channel(false);
 
         if let Some(previous) = self.process_controls.insert(
             session_id.clone(),
             ProcessControl {
                 generation,
                 cancel_tx: cancel_tx.clone(),
+                exit_rx: proc_exit_rx,
             },
         ) {
             let _ = previous.cancel_tx.send(true);
@@ -524,7 +599,14 @@ impl TranscodeManager {
             controls.remove_if(&session_id, |_, control| control.generation == generation);
 
             if let Some(storage_id) = hls_storage_id {
-                hls_sessions.remove_if(&session_id, |_, session| session.storage_id == storage_id);
+                // Keep completed VOD sessions mapped in `hls_sessions` until
+                // `stop_for_device` or the reaper removes them so playlist
+                // refreshes near EOF still serve `#EXT-X-ENDLIST` instead of
+                // restarting a new FFmpeg transcode from 00:00.
+                if !completed_successfully {
+                    hls_sessions
+                        .remove_if(&session_id, |_, session| session.storage_id == storage_id);
+                }
                 if let Some(output) = hls_outputs.get(&storage_id) {
                     output
                         .completed_successfully
@@ -537,6 +619,7 @@ impl TranscodeManager {
             if let Some(exit_tx) = exit_tx {
                 let _ = exit_tx.send(true);
             }
+            let _ = proc_exit_tx.send(true);
         });
         cancel_tx
     }
@@ -559,6 +642,7 @@ impl TranscodeManager {
             .get(session_id)
             .filter(|task| task.device_id == device_id)
             .map(|task| task.generation);
+        let mut exit_rx = None;
         if let Some(generation) = active_generation
             && let Some(control) = self
                 .process_controls
@@ -566,6 +650,10 @@ impl TranscodeManager {
                 .filter(|control| control.generation == generation)
         {
             let _ = control.cancel_tx.send(true);
+            exit_rx = Some(control.exit_rx.clone());
+        }
+        if let Some(mut rx) = exit_rx {
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|done| *done)).await;
         }
         let owned_outputs = self
             .hls_outputs
@@ -582,6 +670,35 @@ impl TranscodeManager {
         active_generation.is_some() || !owned_outputs.is_empty()
     }
 
+    /// Cancel every active FFmpeg transcode, wait briefly for processes to exit
+    /// (preventing orphaned children across `System/Restart` `exec()`), and
+    /// clean up all tracked HLS temp directories.
+    pub async fn shutdown_all(&self) {
+        let mut exit_receivers = Vec::new();
+        for entry in self.process_controls.iter() {
+            let _ = entry.value().cancel_tx.send(true);
+            exit_receivers.push(entry.value().exit_rx.clone());
+        }
+        if !exit_receivers.is_empty() {
+            let wait_all = async {
+                for mut rx in exit_receivers {
+                    let _ = rx.wait_for(|done| *done).await;
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(3), wait_all).await;
+        }
+        self.hls_sessions.clear();
+        let dirs: Vec<(String, PathBuf)> = self
+            .hls_outputs
+            .iter()
+            .map(|o| (o.key().clone(), o.output_dir.clone()))
+            .collect();
+        for (storage_id, dir) in dirs {
+            self.hls_outputs.remove(&storage_id);
+            remove_hls_dir(&dir).await;
+        }
+    }
+
     /// Cancel all active transcodes for a device.
     pub fn cancel_by_device(&self, device_id: &str) {
         let session_ids: Vec<String> = self
@@ -593,14 +710,6 @@ impl TranscodeManager {
         for session_id in session_ids {
             self.cancel(&session_id);
         }
-    }
-
-    /// List all active transcode sessions.
-    pub fn list_active(&self) -> Vec<TranscodeTaskInfo> {
-        self.active_tasks
-            .iter()
-            .map(|e| e.value().clone())
-            .collect()
     }
 
     /// Resolve a generated HLS segment while enforcing item ownership.
@@ -642,8 +751,17 @@ impl TranscodeManager {
         }
     }
 
-    /// Clean up HLS segment files for a play session.
+    /// Clean up HLS segment files for a play session, waiting briefly for any
+    /// cancelled backing FFmpeg process to exit first so `.ts.tmp`/`.m3u8.tmp`
+    /// writes do not race `remove_dir_all` with `ENOTEMPTY`.
     pub async fn cleanup_hls(&self, session_id: &str) {
+        let exit_rx = self
+            .process_controls
+            .get(session_id)
+            .map(|control| control.exit_rx.clone());
+        if let Some(mut rx) = exit_rx {
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|done| *done)).await;
+        }
         self.hls_sessions.remove(session_id);
         let outputs: Vec<_> = self
             .hls_outputs
@@ -831,6 +949,9 @@ async fn reap_hls_outputs(
         if let Some((_, output)) = outputs.remove_if(&storage_id, |_, output| {
             hls_output_is_expired(output, now_unix)
         }) {
+            sessions.remove_if(&output.session_id, |_, session| {
+                session.storage_id == storage_id
+            });
             remove_hls_dir(&output.output_dir).await;
         }
     }
@@ -861,31 +982,6 @@ async fn remove_hls_dir(dir: &std::path::Path) {
         && error.kind() != std::io::ErrorKind::NotFound
     {
         warn!("Failed to clean up HLS dir {}: {error}", dir.display());
-    }
-}
-
-impl emby_core::state::TranscodeManagerOps for TranscodeManager {
-    fn cancel(&self, session_id: &str) -> bool {
-        TranscodeManager::cancel(self, session_id)
-    }
-
-    fn cancel_by_device(&self, device_id: &str) {
-        TranscodeManager::cancel_by_device(self, device_id);
-    }
-
-    fn list_active_json(&self) -> Vec<serde_json::Value> {
-        self.active_tasks
-            .iter()
-            .map(|e| {
-                let t = e.value();
-                serde_json::json!({
-                    "Id": t.session_id,
-                    "DeviceId": t.device_id,
-                    "ItemId": t.item_id,
-                    "StartedAt": t.started_at,
-                })
-            })
-            .collect()
     }
 }
 
@@ -962,7 +1058,7 @@ mod tests {
 
     #[tokio::test]
     async fn hls_segments_are_scoped_to_their_item_and_output_directory() {
-        let root = std::env::temp_dir().join(format!("linger-hls-test-{}", Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("linlang-hls-test-{}", Uuid::new_v4()));
         let storage_id = Uuid::new_v4().simple().to_string();
         let output_dir = root.join(&storage_id);
         tokio::fs::create_dir_all(&output_dir).await.unwrap();
@@ -1022,7 +1118,7 @@ mod tests {
 
     #[tokio::test]
     async fn matching_hls_playlist_reuses_the_existing_process_output() {
-        let root = std::env::temp_dir().join(format!("linger-hls-reuse-{}", Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("linlang-hls-reuse-{}", Uuid::new_v4()));
         let storage_id = Uuid::new_v4().simple().to_string();
         let output_dir = root.join(&storage_id);
         let playlist_path = output_dir.join(format!("{storage_id}.m3u8"));
@@ -1099,7 +1195,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_reaper_removes_completed_failed_outputs() {
-        let root = std::env::temp_dir().join(format!("linger-hls-reaper-{}", Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("linlang-hls-reaper-{}", Uuid::new_v4()));
         let output_dir = root.join("output");
         tokio::fs::create_dir_all(&output_dir).await.unwrap();
         let outputs = DashMap::new();
@@ -1133,7 +1229,7 @@ mod tests {
 
     #[tokio::test]
     async fn reaper_cancels_active_hls_after_segment_inactivity() {
-        let root = std::env::temp_dir().join(format!("linger-hls-idle-{}", Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("linlang-hls-idle-{}", Uuid::new_v4()));
         let storage_id = Uuid::new_v4().simple().to_string();
         let output_dir = root.join(&storage_id);
         tokio::fs::create_dir_all(&output_dir).await.unwrap();
@@ -1168,11 +1264,13 @@ mod tests {
         );
         let controls = DashMap::new();
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_exit_tx, exit_rx) = watch::channel(true);
         controls.insert(
             "idle-session".into(),
             ProcessControl {
                 generation,
                 cancel_tx,
+                exit_rx,
             },
         );
 
@@ -1204,12 +1302,14 @@ mod tests {
         task.device_id = "device-a".into();
         let generation = task.generation;
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_exit_tx, exit_rx) = watch::channel(true);
         manager.active_tasks.insert("owned-session".into(), task);
         manager.process_controls.insert(
             "owned-session".into(),
             ProcessControl {
                 generation,
                 cancel_tx,
+                exit_rx,
             },
         );
 
@@ -1238,6 +1338,31 @@ mod tests {
         let permit = manager.acquire_transcode_slot().unwrap();
         assert!(manager.acquire_transcode_slot().is_err());
         drop(permit);
+        assert!(manager.acquire_transcode_slot().is_ok());
+    }
+
+    #[tokio::test]
+    async fn transcode_capacity_hot_reloads_both_up_and_down() {
+        let manager = TranscodeManager::with_max_concurrent("/unused/ffmpeg", "/tmp", 1);
+        let p1 = manager.acquire_transcode_slot().unwrap();
+        assert!(manager.acquire_transcode_slot().is_err());
+
+        // Raising the limit takes effect immediately.
+        manager.set_max_concurrent(3);
+        assert_eq!(manager.max_concurrent(), 3);
+        let p2 = manager.acquire_transcode_slot().unwrap();
+        let p3 = manager.acquire_transcode_slot().unwrap();
+        assert!(manager.acquire_transcode_slot().is_err());
+
+        // Lowering below currently active count keeps running slots intact
+        // while blocking new work until active drops below the new limit.
+        manager.set_max_concurrent(1);
+        assert_eq!(manager.max_concurrent(), 1);
+        drop(p3);
+        assert!(manager.acquire_transcode_slot().is_err());
+        drop(p2);
+        assert!(manager.acquire_transcode_slot().is_err());
+        drop(p1);
         assert!(manager.acquire_transcode_slot().is_ok());
     }
 }

@@ -24,6 +24,26 @@ fn person_remote_search_omits_movie_only_fields() {
 }
 
 #[test]
+fn image_replacement_respects_explicit_refresh_parameters() {
+    for (params, expected) in [
+        ("ReplaceAllMetadata=true&ReplaceAllImages=false", false),
+        ("ReplaceAllMetadata=true&ImageRefreshMode=None", false),
+        ("ReplaceAllMetadata=true", true),
+        (
+            "MetadataRefreshMode=FullRefresh&ReplaceAllImages=false",
+            false,
+        ),
+        (
+            "MetadataRefreshMode=FullRefresh&ImageRefreshMode=FullRefresh",
+            true,
+        ),
+    ] {
+        let query: RefreshQuery = serde_urlencoded::from_str(params).unwrap();
+        assert_eq!(query.replacement_flags(), (true, expected), "{params}");
+    }
+}
+
+#[test]
 fn series_refresh_defaults_to_recursive_without_overriding_explicit_choice() {
     assert!(refresh_is_recursive(None, "Series"));
     assert!(!refresh_is_recursive(None, "Season"));

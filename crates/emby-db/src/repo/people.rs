@@ -42,15 +42,28 @@ pub struct PersonStub {
     pub image_url: Option<String>,
 }
 
+fn escape_like_substring(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
 /// Return one page of visible people filtered by their user-scoped favourite
-/// flag. This is deliberately relational: a `/Persons?Filters=IsFavorite`
-/// request must never expand every cast-credit row before paging.
+/// flag. Separates search vs non-search SQL shapes so PostgreSQL prepared
+/// statements keep GIN bigram index plans instead of degrading to a seq scan.
+#[allow(clippy::too_many_arguments)]
 pub async fn list_page_by_favorite_in_libraries(
     pool: &PgPool,
     user_id: Uuid,
     is_favorite: bool,
     library_ids: &[Uuid],
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
     search_term: Option<&str>,
+    enable_chinese_search: bool,
     sort_by_date_created: bool,
     descending: bool,
     start: i64,
@@ -63,6 +76,49 @@ pub async fn list_page_by_favorite_in_libraries(
         (false, false) => "lower(person.name), person.identity_key",
     };
     let favorite_predicate = if is_favorite { "EXISTS" } else { "NOT EXISTS" };
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let search_term = search_term.map(str::trim).filter(|v| !v.is_empty());
+    let Some(term) = search_term else {
+        let policy_filter = crate::repo::policy_filter_sql("entity", "$5", "$6", "$7");
+        return Ok(sqlx::query_as(trusted_sql!(
+            r#"SELECT {PERSON_SELECT}
+               FROM people AS person
+               WHERE {favorite_predicate} (
+                   SELECT 1 FROM user_person_data data
+                    WHERE data.user_id = $1
+                      AND data.person_id = person.id
+                      AND data.is_favorite = TRUE
+               )
+                 AND EXISTS (
+                     SELECT 1
+                       FROM person_credits AS credit
+                       JOIN media_entities AS entity ON entity.id = credit.entity_id
+                      WHERE credit.identity_key = person.identity_key
+                        AND credit.library_id = ANY($2)
+                        AND {policy_filter}
+                 )
+               ORDER BY {order}
+               OFFSET $3 LIMIT $4"#,
+        ))
+        .bind(user_id)
+        .bind(library_ids)
+        .bind(start.max(0))
+        .bind(limit.max(0))
+        .bind(parental_rating_limit)
+        .bind(normalized_tags.as_deref())
+        .bind(policy_inclusive)
+        .fetch_all(pool)
+        .await?);
+    };
+    let policy_filter = crate::repo::policy_filter_sql("entity", "$9", "$10", "$11");
+    let search_pattern = escape_like_substring(term);
+    let normalized_search = if enable_chinese_search {
+        let normalized = emby_core::chinese::normalize_search_query(term);
+        (!normalized.is_empty()).then_some(normalized)
+    } else {
+        None
+    };
+    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
@@ -73,34 +129,91 @@ pub async fn list_page_by_favorite_in_libraries(
                   AND data.is_favorite = TRUE
            )
              AND EXISTS (
-                 SELECT 1 FROM person_credits AS credit
+                 SELECT 1
+                   FROM person_credits AS credit
+                   JOIN media_entities AS entity ON entity.id = credit.entity_id
                   WHERE credit.identity_key = person.identity_key
                     AND credit.library_id = ANY($2)
+                    AND {policy_filter}
              )
-             AND ($3::text IS NULL OR (
-                 linger_search_bigrams(person.name) @> linger_search_bigrams($3)
-                 AND person.name ILIKE '%' || $3 || '%'
-             ))
+             AND (
+                 (linlang_search_bigrams(person.name) @> linlang_search_bigrams($3)
+                  AND person.name ILIKE $7 ESCAPE '\')
+                 OR ($6::text IS NOT NULL
+                     AND person.search_text <> ''
+                     AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($6)
+                     AND person.search_text LIKE $8 ESCAPE '\')
+             )
            ORDER BY {order}
            OFFSET $4 LIMIT $5"#,
     ))
     .bind(user_id)
     .bind(library_ids)
-    .bind(search_term)
+    .bind(term)
     .bind(start.max(0))
     .bind(limit.max(0))
+    .bind(normalized_search)
+    .bind(search_pattern)
+    .bind(normalized_pattern)
+    .bind(parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy_inclusive)
     .fetch_all(pool)
     .await?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn count_by_favorite_in_libraries(
     pool: &PgPool,
     user_id: Uuid,
     is_favorite: bool,
     library_ids: &[Uuid],
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
     search_term: Option<&str>,
+    enable_chinese_search: bool,
 ) -> AppResult<i64> {
     let favorite_predicate = if is_favorite { "EXISTS" } else { "NOT EXISTS" };
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let search_term = search_term.map(str::trim).filter(|v| !v.is_empty());
+    let Some(term) = search_term else {
+        let policy_filter = crate::repo::policy_filter_sql("entity", "$3", "$4", "$5");
+        return Ok(sqlx::query_scalar(trusted_sql!(
+            r#"SELECT COUNT(*)
+               FROM people AS person
+               WHERE {favorite_predicate} (
+                   SELECT 1 FROM user_person_data data
+                    WHERE data.user_id = $1
+                      AND data.person_id = person.id
+                      AND data.is_favorite = TRUE
+               )
+                 AND EXISTS (
+                     SELECT 1
+                       FROM person_credits AS credit
+                       JOIN media_entities AS entity ON entity.id = credit.entity_id
+                      WHERE credit.identity_key = person.identity_key
+                        AND credit.library_id = ANY($2)
+                        AND {policy_filter}
+                 )"#,
+        ))
+        .bind(user_id)
+        .bind(library_ids)
+        .bind(parental_rating_limit)
+        .bind(normalized_tags.as_deref())
+        .bind(policy_inclusive)
+        .fetch_one(pool)
+        .await?);
+    };
+    let policy_filter = crate::repo::policy_filter_sql("entity", "$7", "$8", "$9");
+    let search_pattern = escape_like_substring(term);
+    let normalized_search = if enable_chinese_search {
+        let normalized = emby_core::chinese::normalize_search_query(term);
+        (!normalized.is_empty()).then_some(normalized)
+    } else {
+        None
+    };
+    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
     Ok(sqlx::query_scalar(trusted_sql!(
         r#"SELECT COUNT(*)
            FROM people AS person
@@ -111,18 +224,31 @@ pub async fn count_by_favorite_in_libraries(
                   AND data.is_favorite = TRUE
            )
              AND EXISTS (
-                 SELECT 1 FROM person_credits AS credit
+                 SELECT 1
+                   FROM person_credits AS credit
+                   JOIN media_entities AS entity ON entity.id = credit.entity_id
                   WHERE credit.identity_key = person.identity_key
                     AND credit.library_id = ANY($2)
+                    AND {policy_filter}
              )
-             AND ($3::text IS NULL OR (
-                 linger_search_bigrams(person.name) @> linger_search_bigrams($3)
-                 AND person.name ILIKE '%' || $3 || '%'
-             ))"#,
+             AND (
+                 (linlang_search_bigrams(person.name) @> linlang_search_bigrams($3)
+                  AND person.name ILIKE $5 ESCAPE '\')
+                 OR ($4::text IS NOT NULL
+                     AND person.search_text <> ''
+                     AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($4)
+                     AND person.search_text LIKE $6 ESCAPE '\')
+             )"#,
     ))
     .bind(user_id)
     .bind(library_ids)
-    .bind(search_term)
+    .bind(term)
+    .bind(normalized_search)
+    .bind(search_pattern)
+    .bind(normalized_pattern)
+    .bind(parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy_inclusive)
     .fetch_one(pool)
     .await?)
 }
@@ -182,53 +308,54 @@ pub async fn favorite_public_ids(
     .collect())
 }
 
-pub async fn upsert_stub(pool: &PgPool, stub: &PersonStub) -> AppResult<PersonRow> {
-    let inserted: Option<PersonRow> = sqlx::query_as(
-        r#"INSERT INTO people (identity_key, name, provider_ids, image_url)
-           VALUES ($1, $2, $3, $4)
-           ON CONFLICT (identity_key) DO NOTHING
-           RETURNING id, public_id, identity_key, name, overview, provider_ids, external_urls,
-                     image_url, image_path, primary_image_tag,
-                     metadata_refreshed_at, metadata_refresh_attempted_at,
-                     date_created, date_modified"#,
-    )
-    .bind(&stub.identity_key)
-    .bind(&stub.name)
-    .bind(&stub.provider_ids)
-    .bind(&stub.image_url)
-    .fetch_optional(pool)
-    .await?;
-    if let Some(row) = inserted {
-        return Ok(row);
-    }
-    get_by_identity(pool, &stub.identity_key)
-        .await?
-        .ok_or_else(|| {
-            emby_core::error::AppError::NotFound(format!(
-                "Person '{}' disappeared after insert conflict",
-                stub.identity_key
-            ))
-        })
-}
-
 /// Upsert every credit stub for one title in bounded batches, then load the
-/// canonical rows in one query. A typical title has dozens of credits; doing
-/// an insert/conflict select and a refresh claim for every person makes title
-/// scraping database-round-trip bound.
+/// canonical rows in one query. Deduplicates by `identity_key` and sorts
+/// deterministically before batching so duplicate actor entries in one batch
+/// cannot fail with SQLSTATE 21000 and concurrent scrapes acquire row locks in
+/// a uniform total order.
 pub async fn upsert_stubs(pool: &PgPool, stubs: &[PersonStub]) -> AppResult<Vec<PersonRow>> {
     if stubs.is_empty() {
         return Ok(Vec::new());
     }
 
-    for chunk in stubs.chunks(1_000) {
+    let mut deduped: std::collections::BTreeMap<&str, PersonStub> =
+        std::collections::BTreeMap::new();
+    for stub in stubs {
+        deduped
+            .entry(stub.identity_key.as_str())
+            .and_modify(|existing| {
+                if existing.name.trim().is_empty() && !stub.name.trim().is_empty() {
+                    existing.name = stub.name.clone();
+                }
+                if existing.image_url.is_none() && stub.image_url.is_some() {
+                    existing.image_url = stub.image_url.clone();
+                }
+                if let Some(incoming_obj) = stub.provider_ids.as_object() {
+                    if !existing.provider_ids.is_object() {
+                        existing.provider_ids = Value::Object(serde_json::Map::new());
+                    }
+                    if let Some(existing_obj) = existing.provider_ids.as_object_mut() {
+                        for (k, v) in incoming_obj {
+                            existing_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            })
+            .or_insert_with(|| stub.clone());
+    }
+    let ordered: Vec<PersonStub> = deduped.into_values().collect();
+
+    for chunk in ordered.chunks(1_000) {
         let mut query = QueryBuilder::<Postgres>::new(
-            "INSERT INTO people (identity_key, name, provider_ids, image_url) ",
+            "INSERT INTO people (identity_key, name, provider_ids, image_url, search_text) ",
         );
         query.push_values(chunk, |mut row, stub| {
+            let search_text = crate::repo::search_index::person_search_text(&stub.name);
             row.push_bind(&stub.identity_key)
                 .push_bind(&stub.name)
                 .push_bind(&stub.provider_ids)
-                .push_bind(&stub.image_url);
+                .push_bind(&stub.image_url)
+                .push_bind(search_text);
         });
         query.push(
             r#" ON CONFLICT (identity_key) DO UPDATE SET
@@ -236,17 +363,22 @@ pub async fn upsert_stubs(pool: &PgPool, stubs: &[PersonStub]) -> AppResult<Vec<
                         WHEN BTRIM(people.name) = '' THEN EXCLUDED.name
                         ELSE people.name
                     END,
+                    search_text = CASE
+                        WHEN BTRIM(people.name) = '' OR people.search_text = '' THEN EXCLUDED.search_text
+                        ELSE people.search_text
+                    END,
                     provider_ids = people.provider_ids || EXCLUDED.provider_ids,
                     image_url = COALESCE(people.image_url, EXCLUDED.image_url),
                     date_modified = NOW()
                 WHERE (BTRIM(people.name) = '' AND BTRIM(EXCLUDED.name) <> '')
+                   OR people.search_text = ''
                    OR people.provider_ids IS DISTINCT FROM people.provider_ids || EXCLUDED.provider_ids
                    OR (people.image_url IS NULL AND EXCLUDED.image_url IS NOT NULL)"#,
         );
         query.build().execute(pool).await?;
     }
 
-    let identity_keys = stubs
+    let identity_keys = ordered
         .iter()
         .map(|stub| stub.identity_key.clone())
         .collect::<Vec<_>>();
@@ -334,7 +466,7 @@ pub async fn get_by_names_in_libraries(
     }
     let names = names
         .iter()
-        .map(|name| name.to_ascii_lowercase())
+        .map(|name| name.to_lowercase())
         .collect::<Vec<_>>();
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT DISTINCT ON (LOWER(person.name)) {PERSON_SELECT}
@@ -372,13 +504,13 @@ pub async fn list_in_libraries(
     .await?)
 }
 
-/// Returns one client-facing page of people. Ordering before limiting lets the
-/// planner use `people_name_ci_idx` and stop after the requested page instead
-/// of materializing every visible credit in the API process.
+/// Returns one client-facing page of people. Separates search vs non-search SQL
+/// shapes so prepared statements always preserve GIN bigram / B-tree plans.
 pub async fn list_page_in_libraries(
     pool: &PgPool,
     library_ids: &[Uuid],
     search_term: Option<&str>,
+    enable_chinese_search: bool,
     sort_by_date_created: bool,
     descending: bool,
     start: i64,
@@ -390,6 +522,33 @@ pub async fn list_page_in_libraries(
         (false, true) => "lower(person.name) DESC, person.identity_key DESC",
         (false, false) => "lower(person.name), person.identity_key",
     };
+    let search_term = search_term.map(str::trim).filter(|v| !v.is_empty());
+    let Some(term) = search_term else {
+        return Ok(sqlx::query_as(trusted_sql!(
+            r#"SELECT {PERSON_SELECT}
+               FROM people AS person
+               WHERE EXISTS (
+                   SELECT 1 FROM person_credits AS credit
+                    WHERE credit.identity_key = person.identity_key
+                      AND credit.library_id = ANY($1)
+               )
+               ORDER BY {order}
+               OFFSET $2 LIMIT $3"#,
+        ))
+        .bind(library_ids)
+        .bind(start.max(0))
+        .bind(limit.max(0))
+        .fetch_all(pool)
+        .await?);
+    };
+    let search_pattern = escape_like_substring(term);
+    let normalized_search = if enable_chinese_search {
+        let normalized = emby_core::chinese::normalize_search_query(term);
+        (!normalized.is_empty()).then_some(normalized)
+    } else {
+        None
+    };
+    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
@@ -398,29 +557,34 @@ pub async fn list_page_in_libraries(
                 WHERE credit.identity_key = person.identity_key
                   AND credit.library_id = ANY($1)
            )
-             AND ($2::text IS NULL OR (
-                 linger_search_bigrams(person.name) @> linger_search_bigrams($2)
-                 AND person.name ILIKE '%' || $2 || '%'
-             ))
+             AND (
+                 (linlang_search_bigrams(person.name) @> linlang_search_bigrams($2)
+                  AND person.name ILIKE $6 ESCAPE '\')
+                 OR ($5::text IS NOT NULL
+                     AND person.search_text <> ''
+                     AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($5)
+                     AND person.search_text LIKE $7 ESCAPE '\')
+             )
            ORDER BY {order}
            OFFSET $3 LIMIT $4"#,
     ))
     .bind(library_ids)
-    .bind(search_term)
+    .bind(term)
     .bind(start.max(0))
     .bind(limit.max(0))
+    .bind(normalized_search)
+    .bind(search_pattern)
+    .bind(normalized_pattern)
     .fetch_all(pool)
     .await?)
 }
 
-/// A page for the mixed ItemsService virtual-Person source. The API layer's
-/// merge comparator applies ASCII-only case folding and Rust's bytewise String
-/// ordering; use the equivalent PostgreSQL expression so taking a prefix here
-/// remains correct after media and Person candidates are merged in memory.
+/// A page for the mixed ItemsService virtual-Person source.
 pub async fn list_mixed_items_page_in_libraries(
     pool: &PgPool,
     library_ids: &[Uuid],
     search_term: Option<&str>,
+    enable_chinese_search: bool,
     sort_by_date_created: bool,
     descending: bool,
     start: i64,
@@ -435,6 +599,33 @@ pub async fn list_mixed_items_page_in_libraries(
     } else {
         format!("{ascii_sort_name} {direction}, person.identity_key {direction}")
     };
+    let search_term = search_term.map(str::trim).filter(|v| !v.is_empty());
+    let Some(term) = search_term else {
+        return Ok(sqlx::query_as(trusted_sql!(
+            r#"SELECT {PERSON_SELECT}
+               FROM people AS person
+               WHERE EXISTS (
+                   SELECT 1 FROM person_credits AS credit
+                    WHERE credit.identity_key = person.identity_key
+                      AND credit.library_id = ANY($1)
+               )
+               ORDER BY {order}
+               OFFSET $2 LIMIT $3"#,
+        ))
+        .bind(library_ids)
+        .bind(start.max(0))
+        .bind(limit.max(0))
+        .fetch_all(pool)
+        .await?);
+    };
+    let search_pattern = escape_like_substring(term);
+    let normalized_search = if enable_chinese_search {
+        let normalized = emby_core::chinese::normalize_search_query(term);
+        (!normalized.is_empty()).then_some(normalized)
+    } else {
+        None
+    };
+    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
@@ -443,17 +634,24 @@ pub async fn list_mixed_items_page_in_libraries(
                 WHERE credit.identity_key = person.identity_key
                   AND credit.library_id = ANY($1)
            )
-             AND ($2::text IS NULL OR (
-                 linger_search_bigrams(person.name) @> linger_search_bigrams($2)
-                 AND person.name ILIKE '%' || $2 || '%'
-             ))
+             AND (
+                 (linlang_search_bigrams(person.name) @> linlang_search_bigrams($2)
+                  AND person.name ILIKE $6 ESCAPE '\')
+                 OR ($5::text IS NOT NULL
+                     AND person.search_text <> ''
+                     AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($5)
+                     AND person.search_text LIKE $7 ESCAPE '\')
+             )
            ORDER BY {order}
            OFFSET $3 LIMIT $4"#,
     ))
     .bind(library_ids)
-    .bind(search_term)
+    .bind(term)
     .bind(start.max(0))
     .bind(limit.max(0))
+    .bind(normalized_search)
+    .bind(search_pattern)
+    .bind(normalized_pattern)
     .fetch_all(pool)
     .await?)
 }
@@ -462,7 +660,31 @@ pub async fn count_in_libraries(
     pool: &PgPool,
     library_ids: &[Uuid],
     search_term: Option<&str>,
+    enable_chinese_search: bool,
 ) -> AppResult<i64> {
+    let search_term = search_term.map(str::trim).filter(|v| !v.is_empty());
+    let Some(term) = search_term else {
+        return Ok(sqlx::query_scalar(
+            r#"SELECT COUNT(*)
+               FROM people AS person
+               WHERE EXISTS (
+                   SELECT 1 FROM person_credits AS credit
+                    WHERE credit.identity_key = person.identity_key
+                      AND credit.library_id = ANY($1)
+               )"#,
+        )
+        .bind(library_ids)
+        .fetch_one(pool)
+        .await?);
+    };
+    let search_pattern = escape_like_substring(term);
+    let normalized_search = if enable_chinese_search {
+        let normalized = emby_core::chinese::normalize_search_query(term);
+        (!normalized.is_empty()).then_some(normalized)
+    } else {
+        None
+    };
+    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
     Ok(sqlx::query_scalar(
         r#"SELECT COUNT(*)
            FROM people AS person
@@ -471,13 +693,20 @@ pub async fn count_in_libraries(
                 WHERE credit.identity_key = person.identity_key
                   AND credit.library_id = ANY($1)
            )
-             AND ($2::text IS NULL OR (
-                 linger_search_bigrams(person.name) @> linger_search_bigrams($2)
-                 AND person.name ILIKE '%' || $2 || '%'
-             ))"#,
+             AND (
+                 (linlang_search_bigrams(person.name) @> linlang_search_bigrams($2)
+                  AND person.name ILIKE $4 ESCAPE '\')
+                 OR ($3::text IS NOT NULL
+                     AND person.search_text <> ''
+                     AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($3)
+                     AND person.search_text LIKE $5 ESCAPE '\')
+             )"#,
     )
     .bind(library_ids)
-    .bind(search_term)
+    .bind(term)
+    .bind(normalized_search)
+    .bind(search_pattern)
+    .bind(normalized_pattern)
     .fetch_one(pool)
     .await?)
 }
@@ -551,87 +780,69 @@ pub async fn get_by_public_ids_in_libraries(
 }
 
 /// Populates the indexed public ID column after its migration. New rows use
-/// the shared media-resource sequence; this only touches older rows.
-pub async fn backfill_public_ids(pool: &PgPool) -> AppResult<u64> {
-    const BATCH_SIZE: i64 = 1_000;
-    let mut updated = 0;
-
-    loop {
-        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
-            "SELECT id, nextval('emby_public_media_id_seq') FROM people WHERE public_id IS NULL ORDER BY id LIMIT $1",
-        )
-        .bind(BATCH_SIZE)
-        .fetch_all(pool)
-        .await?;
-        if rows.is_empty() {
-            return Ok(updated);
-        }
-
-        let mut query = QueryBuilder::<Postgres>::new(
-            "UPDATE people AS person SET public_id = updates.public_id FROM (",
-        );
-        query.push_values(rows.iter(), |mut row, (id, public_id)| {
-            row.push_bind(id).push_bind(public_id);
-        });
-        query.push(") AS updates(id, public_id) WHERE person.id = updates.id");
-        updated += query.build().execute(pool).await?.rows_affected();
-    }
-}
-
 /// Rebuilds the denormalized client projection for one media entity. `Id`
 /// remains the canonical identity key used by `person_credits`; `PublicId`
 /// and `PrimaryImageTag` are read caches that can be regenerated from
 /// `people`.
 pub async fn cache_item_person_projection(pool: &PgPool, item_id: Uuid) -> AppResult<()> {
     sqlx::query(
-        r#"UPDATE media_entities AS entity
-           SET people = (
-               SELECT COALESCE(
-                   jsonb_agg(
-                       CASE
-                           WHEN person.public_id IS NULL THEN
-                               credit.value - 'PublicId' - 'PrimaryImageTag'
-                           ELSE
-                               CASE
-                                   WHEN person.primary_image_tag IS NULL THEN
-                                       jsonb_set(
-                                           credit.value - 'PrimaryImageTag',
-                                           '{PublicId}',
-                                           to_jsonb(person.public_id::text),
-                                           true
-                                       )
-                                   ELSE
-                                       jsonb_set(
-                                           jsonb_set(
-                                               credit.value,
-                                               '{PublicId}',
-                                               to_jsonb(person.public_id::text),
-                                               true
-                                           ),
-                                           '{PrimaryImageTag}',
-                                           to_jsonb(person.primary_image_tag),
-                                           true
-                                       )
-                               END
-                       END
-                       ORDER BY credit.ordinality
-                   ),
-                   '[]'::jsonb
+        r#"WITH target AS (
+               SELECT entity.id,
+                      entity.people AS old_people,
+                      (
+                          SELECT COALESCE(
+                              jsonb_agg(
+                                  CASE
+                                      WHEN person.public_id IS NULL THEN
+                                          credit.value - 'PublicId' - 'PrimaryImageTag'
+                                      ELSE
+                                          CASE
+                                              WHEN person.primary_image_tag IS NULL THEN
+                                                  jsonb_set(
+                                                      credit.value - 'PrimaryImageTag',
+                                                      '{PublicId}',
+                                                      to_jsonb(person.public_id::text),
+                                                      true
+                                                  )
+                                              ELSE
+                                                  jsonb_set(
+                                                      jsonb_set(
+                                                          credit.value,
+                                                          '{PublicId}',
+                                                          to_jsonb(person.public_id::text),
+                                                          true
+                                                      ),
+                                                      '{PrimaryImageTag}',
+                                                      to_jsonb(person.primary_image_tag),
+                                                      true
+                                                  )
+                                          END
+                                  END
+                                  ORDER BY credit.ordinality
+                              ),
+                              '[]'::jsonb
+                          )
+                          FROM jsonb_array_elements(
+                              CASE
+                                  WHEN jsonb_typeof(entity.people) = 'array' THEN entity.people
+                                  ELSE '[]'::jsonb
+                              END
+                          ) WITH ORDINALITY AS credit(value, ordinality)
+                          LEFT JOIN people AS person
+                            ON person.identity_key = BTRIM(credit.value->>'Id')
+                      ) AS new_people
+               FROM media_entities AS entity
+               WHERE entity.id = (
+                   SELECT version.entity_id
+                   FROM media_versions AS version
+                   WHERE version.id = $1
                )
-               FROM jsonb_array_elements(
-                   CASE
-                       WHEN jsonb_typeof(entity.people) = 'array' THEN entity.people
-                       ELSE '[]'::jsonb
-                   END
-               ) WITH ORDINALITY AS credit(value, ordinality)
-               LEFT JOIN people AS person
-                 ON person.identity_key = BTRIM(credit.value->>'Id')
            )
-           WHERE entity.id = (
-               SELECT version.entity_id
-               FROM media_versions AS version
-               WHERE version.id = $1
-           )"#,
+           UPDATE media_entities AS entity
+           SET people = target.new_people
+           FROM target
+           WHERE entity.id = target.id
+             AND entity.people IS DISTINCT FROM target.new_people"#,
     )
     .bind(item_id)
     .execute(pool)
@@ -643,12 +854,16 @@ pub async fn cache_item_person_projection(pool: &PgPool, item_id: Uuid) -> AppRe
 /// refreshes its projection cache. This is used by the administrator metadata
 /// editor, whose People payload may introduce identities outside a scrape.
 pub async fn materialize_item_credits(pool: &PgPool, item_id: Uuid) -> AppResult<()> {
-    sqlx::query(
+    let inserted: Vec<(Uuid, String)> = sqlx::query_as(
         r#"INSERT INTO people (identity_key, name, provider_ids, image_url)
            SELECT DISTINCT ON (BTRIM(credit.value->>'Id'))
                   BTRIM(credit.value->>'Id'),
                   BTRIM(credit.value->>'Name'),
-                  COALESCE(credit.value->'ProviderIds', '{}'::jsonb),
+                  CASE
+                      WHEN jsonb_typeof(credit.value->'ProviderIds') = 'object'
+                      THEN credit.value->'ProviderIds'
+                      ELSE '{}'::jsonb
+                  END,
                   NULLIF(BTRIM(credit.value->>'ImageUrl'), '')
            FROM media_versions AS version
            JOIN media_entities AS entity ON entity.id = version.entity_id
@@ -660,11 +875,29 @@ pub async fn materialize_item_credits(pool: &PgPool, item_id: Uuid) -> AppResult
              AND NULLIF(BTRIM(credit.value->>'Id'), '') IS NOT NULL
              AND NULLIF(BTRIM(credit.value->>'Name'), '') IS NOT NULL
            ORDER BY BTRIM(credit.value->>'Id')
-           ON CONFLICT (identity_key) DO NOTHING"#,
+           ON CONFLICT (identity_key) DO NOTHING
+           RETURNING id, name"#,
     )
     .bind(item_id)
-    .execute(pool)
+    .fetch_all(pool)
     .await?;
+    if !inserted.is_empty() {
+        let ids: Vec<Uuid> = inserted.iter().map(|(id, _)| *id).collect();
+        let search_texts: Vec<String> = inserted
+            .iter()
+            .map(|(_, name)| crate::repo::search_index::person_search_text(name))
+            .collect();
+        sqlx::query(
+            r#"UPDATE people AS target
+               SET search_text = updates.search_text
+               FROM UNNEST($1::uuid[], $2::text[]) AS updates(id, search_text)
+               WHERE target.id = updates.id"#,
+        )
+        .bind(&ids)
+        .bind(&search_texts)
+        .execute(pool)
+        .await?;
+    }
     cache_item_person_projection(pool, item_id).await
 }
 
@@ -706,13 +939,15 @@ pub async fn backfill_people_from_entity_credits(pool: &PgPool) -> AppResult<u64
     let mut inserted = 0;
     for chunk in missing.chunks(1_000) {
         let mut query = QueryBuilder::<Postgres>::new(
-            "INSERT INTO people (identity_key, name, provider_ids, image_url) ",
+            "INSERT INTO people (identity_key, name, provider_ids, image_url, search_text) ",
         );
         query.push_values(chunk, |mut row, person| {
+            let search_text = crate::repo::search_index::person_search_text(&person.name);
             row.push_bind(&person.identity_key)
                 .push_bind(&person.name)
                 .push_bind(serde_json::json!({}))
-                .push_bind(Option::<String>::None);
+                .push_bind(Option::<String>::None)
+                .push_bind(search_text);
         });
         query.push(" ON CONFLICT (identity_key) DO NOTHING");
         inserted += query.build().execute(pool).await?.rows_affected();
@@ -776,31 +1011,10 @@ pub async fn backfill_people_from_entity_credits(pool: &PgPool) -> AppResult<u64
     Ok(inserted)
 }
 
-/// Atomically reserve a missing or stale remote lookup. Concurrent title
-/// scrapes see no row returned and reuse the metadata written by the winner.
-/// Failed lookups are retried after one hour; complete profiles refresh after
-/// thirty days without re-scraping every repeated cast credit.
-pub async fn claim_metadata_refresh(pool: &PgPool, identity_key: &str) -> AppResult<bool> {
-    Ok(sqlx::query_scalar::<_, Uuid>(
-        r#"UPDATE people
-           SET metadata_refresh_attempted_at = NOW(), date_modified = NOW()
-           WHERE identity_key = $1
-             AND (
-                 (metadata_refreshed_at IS NULL
-                  AND (metadata_refresh_attempted_at IS NULL
-                       OR metadata_refresh_attempted_at < NOW() - INTERVAL '1 hour'))
-                 OR metadata_refreshed_at < NOW() - INTERVAL '30 days'
-             )
-           RETURNING id"#,
-    )
-    .bind(identity_key)
-    .fetch_optional(pool)
-    .await?
-    .is_some())
-}
-
-/// Batched counterpart of [`claim_metadata_refresh`]. Returns only identities
-/// reserved by this caller, preserving the same retry and refresh windows.
+/// Atomically reserve missing or stale remote lookups in one batch. Concurrent
+/// title scrapes see no row returned and reuse the metadata written by the
+/// winner. Failed lookups are retried after one hour; complete profiles refresh
+/// after thirty days without re-scraping every repeated cast credit.
 pub async fn claim_metadata_refreshes(
     pool: &PgPool,
     identity_keys: &[String],
@@ -839,9 +1053,11 @@ pub async fn complete_metadata_refresh(
     image_path: Option<&str>,
     primary_image_tag: Option<&str>,
 ) -> AppResult<()> {
+    let search_text = crate::repo::search_index::person_search_text(name);
     sqlx::query(
         r#"UPDATE people SET
                name = $2,
+               search_text = $11,
                overview = $3,
                provider_ids = people.provider_ids || $4,
                external_urls = $5,
@@ -867,6 +1083,7 @@ pub async fn complete_metadata_refresh(
     .bind(image_url)
     .bind(image_path)
     .bind(primary_image_tag)
+    .bind(&search_text)
     .execute(pool)
     .await?;
     Ok(())
@@ -890,4 +1107,98 @@ pub async fn clear_missing_local_image(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<PersonRow>> {
+    Ok(sqlx::query_as(trusted_sql!(
+        "SELECT {PERSON_SELECT} FROM people WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Persist a locally cached or uploaded primary portrait for a canonical person
+/// identified by `identity_key`, returning any previously stored path so callers
+/// can clean up unreferenced blobs.
+pub async fn set_local_image(
+    pool: &PgPool,
+    identity_key: &str,
+    image_path: &str,
+    primary_image_tag: &str,
+) -> AppResult<Option<String>> {
+    let previous = sqlx::query_scalar::<_, Option<String>>(
+        r#"WITH old AS (
+               SELECT image_path FROM people WHERE identity_key = $1
+           ), updated AS (
+               UPDATE people
+               SET image_path = $2,
+                   primary_image_tag = $3,
+                   date_modified = NOW()
+               WHERE identity_key = $1
+               RETURNING id
+           )
+           SELECT old.image_path FROM old JOIN updated ON TRUE"#,
+    )
+    .bind(identity_key)
+    .bind(image_path)
+    .bind(primary_image_tag)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(previous)
+}
+
+/// Persist a locally cached or uploaded primary portrait for a canonical person
+/// by primary UUID, returning any previously stored path.
+pub async fn set_local_image_by_id(
+    pool: &PgPool,
+    person_id: Uuid,
+    image_path: &str,
+    primary_image_tag: &str,
+) -> AppResult<Option<String>> {
+    let previous = sqlx::query_scalar::<_, Option<String>>(
+        r#"WITH old AS (
+               SELECT image_path FROM people WHERE id = $1
+           ), updated AS (
+               UPDATE people
+               SET image_path = $2,
+                   primary_image_tag = $3,
+                   date_modified = NOW()
+               WHERE id = $1
+               RETURNING id
+           )
+           SELECT old.image_path FROM old JOIN updated ON TRUE"#,
+    )
+    .bind(person_id)
+    .bind(image_path)
+    .bind(primary_image_tag)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(previous)
+}
+
+/// Clear a canonical person's local and remote primary image by primary UUID,
+/// returning any previously stored local file path for post-commit cleanup.
+pub async fn clear_local_image_by_id(pool: &PgPool, person_id: Uuid) -> AppResult<Option<String>> {
+    let previous = sqlx::query_scalar::<_, Option<String>>(
+        r#"WITH old AS (
+               SELECT image_path FROM people WHERE id = $1
+           ), updated AS (
+               UPDATE people
+               SET image_path = NULL,
+                   image_url = NULL,
+                   primary_image_tag = NULL,
+                   date_modified = NOW()
+               WHERE id = $1
+               RETURNING id
+           )
+           SELECT old.image_path FROM old JOIN updated ON TRUE"#,
+    )
+    .bind(person_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(previous)
 }

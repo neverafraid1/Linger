@@ -36,11 +36,11 @@ pub(super) fn stable_login_device_id(parts: &[Option<String>]) -> String {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = DefaultHasher::new();
-    "linger-login-device".hash(&mut hasher);
+    "linlang-login-device".hash(&mut hasher);
     for value in parts.iter().flatten() {
         value.hash(&mut hasher);
     }
-    format!("linger-{:016x}", hasher.finish())
+    format!("linlang-{:016x}", hasher.finish())
 }
 
 pub(super) fn stable_internal_device_id(value: &str) -> i64 {

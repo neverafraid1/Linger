@@ -19,7 +19,9 @@ use std::net::SocketAddr;
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::{resolve_media_item_id, resolve_media_resource_id_cached};
+use crate::middleware::public_ids::{
+    resolve_media_item_id_cached, resolve_media_resource_id_cached,
+};
 use crate::routes::access::require_item_access;
 use crate::routes::activity;
 use crate::routes::items::row_to_dto_with_server_id;
@@ -28,7 +30,7 @@ use crate::state::ApiState;
 use emby_dto::session::{PlaybackProgressInfo, QueueItem};
 
 pub(super) const EMBY_COMPAT_VERSION: &str = "4.9.5.0";
-pub(super) const SESSION_STATE_KEY: &str = "LingerSessionState";
+pub(super) const SESSION_STATE_KEY: &str = "LinlangSessionState";
 pub(super) const PLAY_QUEUE_STATE_KEY: &str = "PlayQueue";
 pub(super) const ADDITIONAL_USERS_STATE_KEY: &str = "AdditionalUsers";
 pub(super) const PLAYER_STATE_KEY: &str = "PlayerState";
@@ -48,7 +50,7 @@ use playstate::*;
 use runtime::*;
 
 pub(crate) use playstate::build_user_item_data_json;
-pub(crate) use runtime::can_access_session;
+pub(crate) use runtime::subscribe_sessions;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -126,7 +128,7 @@ pub(super) fn canonical_session_id(value: &str) -> String {
 }
 
 pub(super) async fn parse_session_media_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    resolve_media_item_id(&state.db, id)
+    resolve_media_item_id_cached(&state.inner, id)
         .await?
         .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
 }

@@ -1,199 +1,207 @@
-import { useEffect, useState, useCallback } from 'react'
-import { api, ApiKey } from '../api'
+import { useEffect, useRef, useState, useCallback, type FormEvent } from 'react'
+import { Check, Copy, KeyRound, Plus, Trash2 } from 'lucide-react'
+import { api, type ApiKey } from '../api'
 import { copyText } from '../clipboard'
+import { useFeedback } from '../components/Feedback'
+import { Button } from '../components/ui/button'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
+import { Field, Input } from '../components/ui/input'
+import { AlertBanner, Card, EmptyState, LoadingState, PageHeader } from '../components/ui/primitives'
+import { formatDateTime } from '../lib/format'
+import { getCachedView, setCachedView } from '../lib/viewCache'
 
-function formatDate(dateStr?: string): string {
-  if (!dateStr) return '-'
-  return new Date(dateStr).toLocaleString('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit',
-  })
-}
+const APIKEYS_CACHE_KEY = 'page:apikeys'
 
 export default function ApiKeysPage() {
-  const [keys, setKeys] = useState<ApiKey[]>([])
-  const [loading, setLoading] = useState(true)
+  const { confirm, toast } = useFeedback()
+  const cached = getCachedView<ApiKey[]>(APIKEYS_CACHE_KEY)
+  const [keys, setKeys] = useState<ApiKey[]>(() => cached || [])
+  const [loading, setLoading] = useState(!cached)
+  const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
   const [error, setError] = useState('')
   const [showCreate, setShowCreate] = useState(false)
   const [newAppName, setNewAppName] = useState('')
   const [creating, setCreating] = useState(false)
-  const [confirmKey, setConfirmKey] = useState<string | null>(null)
-  const [deleting, setDeleting] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
-  const load = useCallback(() => {
+  const loadSeqRef = useRef(0)
+
+  const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
     setError('')
-    api.getApiKeys()
-      .then(r => setKeys(r.Items))
-      .catch(e => setError(e instanceof Error ? e.message : '加载失败'))
-      .finally(() => setLoading(false))
+    try {
+      const { Items } = await api.getApiKeys()
+      if (seq !== loadSeqRef.current) return
+      setKeys(Items)
+      setCachedView(APIKEYS_CACHE_KEY, Items)
+      setHasLoaded(true)
+    } catch (e) {
+      if (seq === loadSeqRef.current) setError(e instanceof Error ? e.message : '加载失败')
+    } finally {
+      if (seq === loadSeqRef.current) setLoading(false)
+    }
   }, [])
 
-  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    void load()
+    return () => { loadSeqRef.current += 1 }
+  }, [load])
 
-  async function handleCreate() {
+  async function handleCreate(event: FormEvent) {
+    event.preventDefault()
     if (!newAppName.trim()) return
     setCreating(true)
-    setError('')
     try {
       await api.createApiKey(newAppName.trim())
       setNewAppName('')
       setShowCreate(false)
-      load()
+      toast.success('API 密钥已创建')
+      void load()
     } catch (e) {
-      setError(e instanceof Error ? e.message : '创建 API 密钥失败')
+      toast.error(e instanceof Error ? e.message : '创建失败')
     } finally {
       setCreating(false)
     }
   }
 
-  async function handleDelete(key: string) {
-    setDeleting(key)
-    setError('')
+  async function handleDelete(key: ApiKey) {
+    const ok = await confirm({
+      title: `撤销「${key.AppName || '未命名'}」密钥`,
+      description: '撤销后使用该密钥的客户端将立即失去访问权限。',
+      confirmLabel: '撤销',
+      danger: true,
+    })
+    if (!ok) return
     try {
-      await api.deleteApiKey(key)
-      setKeys(prev => prev.filter(k => k.AccessToken !== key))
+      await api.deleteApiKey(key.AccessToken)
+      const withoutRevoked = (items: ApiKey[]) => items.filter(item => item.AccessToken !== key.AccessToken)
+      setKeys(withoutRevoked)
+      const latest = getCachedView<ApiKey[]>(APIKEYS_CACHE_KEY)
+      if (latest) setCachedView(APIKEYS_CACHE_KEY, withoutRevoked(latest))
+      // Invalidate any older GET immediately and reconcile concurrent creations.
+      void load()
+      toast.success('已撤销密钥')
     } catch (e) {
-      setError(e instanceof Error ? e.message : '删除 API 密钥失败')
-    } finally {
-      setDeleting(null)
-      setConfirmKey(null)
+      toast.error(e instanceof Error ? e.message : '撤销失败')
     }
   }
 
-  async function copyKey(key: string) {
-    setError('')
+  async function copyKey(token: string) {
     try {
-      await copyText(key)
-      setCopiedKey(key)
-      setTimeout(() => setCopiedKey(null), 2000)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '复制 API 密钥失败')
+      await copyText(token)
+      setCopiedKey(token)
+      toast.success('已复制密钥')
+      window.setTimeout(() => setCopiedKey(null), 1600)
+    } catch {
+      toast.error('复制失败')
     }
   }
 
   return (
     <div>
-      <div className="flex items-center justify-between mb-6">
-        <div className="flex items-center gap-3">
-          <h1 className="page-title" style={{ marginBottom: 0 }}>API 密钥</h1>
-          <span className="badge badge-gray">{keys.length}</span>
-        </div>
-        <button className="btn-primary" style={{ padding: '7px 14px', fontSize: 13 }} onClick={() => setShowCreate(true)}>
-          + 新建 API 密钥
-        </button>
-      </div>
+      <PageHeader
+        title="API 密钥"
+        count={keys.length}
+        actions={
+          <Button variant="primary" onClick={() => setShowCreate(true)}>
+            <Plus className="h-4 w-4" />
+            新建密钥
+          </Button>
+        }
+      />
 
-      {error && <div className="alert alert-error mb-4">{error}</div>}
+      {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
-      {loading ? (
-        <div className="text-muted">加载中...</div>
+      {loading && !hasLoaded ? (
+        <LoadingState />
       ) : keys.length === 0 ? (
-        <div className="empty-state">
-          <div className="empty-state-icon">🔑</div>
-          <div className="empty-state-title">暂无 API 密钥</div>
-          <div className="empty-state-desc">API 密钥用于第三方应用访问服务器</div>
-        </div>
+        <Card>
+          <EmptyState
+            icon={<KeyRound className="h-5 w-5" />}
+            title="暂无 API 密钥"
+            action={
+              <Button variant="primary" size="sm" onClick={() => setShowCreate(true)}>
+                <Plus className="h-3.5 w-3.5" />
+                新建密钥
+              </Button>
+            }
+          />
+        </Card>
       ) : (
-        <div className="card-flat" style={{ border: '1px solid var(--border)' }}>
-          <table className="table">
-            <thead>
-              <tr>
-                <th>应用名称</th>
-                <th>API 密钥</th>
-                <th>创建时间</th>
-                <th>最后使用</th>
-                <th style={{ width: 60 }}></th>
-              </tr>
-            </thead>
-            <tbody>
-              {keys.map(k => (
-                <tr key={k.AccessToken}>
-                  <td style={{ fontWeight: 500 }}>{k.AppName || '-'}</td>
-                  <td>
-                    <div className="flex items-center gap-2">
-                      <code className="font-mono" style={{ fontSize: 12, color: 'var(--text2)' }}>
-                        {k.AccessToken.slice(0, 16)}...
-                      </code>
-                      <button
-                        className="btn-text"
-                        style={{ padding: '2px 6px', fontSize: 11 }}
-                        onClick={() => copyKey(k.AccessToken)}
-                      >
-                        {copiedKey === k.AccessToken ? '✓ 已复制' : '复制'}
-                      </button>
-                    </div>
-                  </td>
-                  <td className="text-muted text-sm">{formatDate(k.DateCreated)}</td>
-                  <td className="text-muted text-sm">{formatDate(k.DateLastActivity)}</td>
-                  <td>
-                    <button
-                      className="icon-btn danger"
-                      title="撤销"
-                      onClick={() => setConfirmKey(k.AccessToken)}
-                    >
-                      🗑
-                    </button>
-                  </td>
+        <Card className="overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left">
+              <thead>
+                <tr className="border-b border-line text-xs font-semibold text-ink-faint">
+                  <th className="px-4 py-3">应用名称</th>
+                  <th className="px-4 py-3">密钥</th>
+                  <th className="px-4 py-3">创建时间</th>
+                  <th className="px-4 py-3">最后使用</th>
+                  <th className="px-4 py-3 w-12" />
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody className="divide-y divide-line text-[13.5px]">
+                {keys.map(k => (
+                  <tr key={k.AccessToken} className="transition-colors hover:bg-subtle/60">
+                    <td className="px-4 py-3 font-medium text-ink">{k.AppName || '-'}</td>
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-2">
+                        <code className="font-mono text-xs text-ink-muted">{k.AccessToken.slice(0, 16)}...</code>
+                        <Button variant="ghost" size="icon-sm" title="复制" onClick={() => void copyKey(k.AccessToken)}>
+                          {copiedKey === k.AccessToken ? (
+                            <Check className="h-3.5 w-3.5 text-success" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </Button>
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 text-xs text-ink-muted tabular-nums">{formatDateTime(k.DateCreated)}</td>
+                    <td className="px-4 py-3 text-xs text-ink-muted tabular-nums">{formatDateTime(k.DateLastActivity)}</td>
+                    <td className="px-4 py-3 text-right">
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        className="hover:text-danger hover:bg-danger-soft"
+                        title="撤销"
+                        onClick={() => void handleDelete(k)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
       )}
 
-      {/* 新建弹窗 */}
-      {showCreate && (
-        <div className="modal-overlay" onClick={() => setShowCreate(false)}>
-          <div className="modal" onClick={e => e.stopPropagation()}>
-            <h3>新建 API 密钥</h3>
-            <div className="form-group" style={{ marginTop: 16 }}>
-              <label>应用名称</label>
-              <input
+      <Dialog open={showCreate} onOpenChange={open => { if (!open && !creating) setShowCreate(false) }}>
+        <DialogContent className="w-[min(420px,calc(100vw-32px))]">
+          <DialogHeader>
+            <DialogTitle>新建 API 密钥</DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleCreate}>
+            <Field label="应用名称">
+              <Input
                 value={newAppName}
                 onChange={e => setNewAppName(e.target.value)}
-                placeholder="例如：Infuse、Emby Theater"
+                placeholder="例如：Infuse、MoviePilot"
                 autoFocus
-                onKeyDown={e => e.key === 'Enter' && handleCreate()}
+                required
               />
-              <div className="field-description">用于标识使用此 Key 的应用</div>
-            </div>
-            <div className="modal-actions">
-              <button className="btn-ghost" onClick={() => setShowCreate(false)}>取消</button>
-              <button
-                className="btn-primary"
-                disabled={creating || !newAppName.trim()}
-                onClick={handleCreate}
-              >
+            </Field>
+            <DialogFooter>
+              <Button variant="ghost" onClick={() => setShowCreate(false)}>取消</Button>
+              <Button type="submit" variant="primary" disabled={creating || !newAppName.trim()}>
                 {creating ? '创建中...' : '创建'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 删除确认 */}
-      {confirmKey && (
-        <div className="modal-overlay" onClick={() => setConfirmKey(null)}>
-          <div className="modal" onClick={e => e.stopPropagation()}>
-            <h3>撤销 API 密钥</h3>
-            <p className="text-muted" style={{ fontSize: 14, lineHeight: 1.6, marginTop: 8 }}>
-              撤销后，使用此密钥的应用将无法访问服务器，需要重新授权。
-            </p>
-            <div className="modal-actions">
-              <button className="btn-ghost" onClick={() => setConfirmKey(null)}>取消</button>
-              <button
-                className="btn-danger"
-                disabled={deleting === confirmKey}
-                onClick={() => handleDelete(confirmKey)}
-              >
-                {deleting === confirmKey ? '撤销中...' : '撤销'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

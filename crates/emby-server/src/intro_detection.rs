@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::Read,
     path::PathBuf,
     process::Stdio,
@@ -15,10 +15,10 @@ use butu_markers::{
     CmdOutput, EpisodeInput, MarkerType as DetectedMarkerType, MediaKind, MediaRunner, NullSink,
     SeasonInput, ShowInput, analyze_fast,
 };
+use emby_core::concurrency::{DynamicGate, RemoteStrmThrottle};
 use emby_core::state::{AppState, WsMessage};
-use emby_db::repo::{items, libraries};
-use emby_dto::{enums::MarkerType as EmbyMarkerType, media_source::ChapterInfo};
-use emby_media::process::configure_media_process;
+use emby_db::repo::{items, libraries, tasks};
+use emby_media::process::force_direct_media_network;
 use rusty_chromaprint::{Configuration, Fingerprinter};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -28,10 +28,6 @@ use uuid::Uuid;
 const TICKS_PER_MILLISECOND: i64 = 10_000;
 const MAX_MEDIA_COMMAND_OUTPUT_BYTES: u64 = 1024 * 1024;
 const MAX_FINGERPRINT_PCM_BYTES: usize = 64 * 1024 * 1024;
-// Marker detection is optional, batch work. A single 4K decoder can otherwise
-// retain hundreds of MiB, so do not let this background feature compete with
-// playback or the web UI.
-const INTRO_DETECTION_FFMPEG_CONCURRENCY: usize = 1;
 
 struct CancellationMonitor(Option<tokio::task::JoinHandle<()>>);
 
@@ -47,7 +43,7 @@ impl Drop for CancellationMonitor {
 /// This runs entirely locally: FFmpeg decodes audio and Rust Chromaprint creates
 /// the fingerprints, so no external marker service receives library paths.
 pub async fn detect_intro_markers(state: &AppState, library_scope: Option<Uuid>) -> Result<()> {
-    detect_intro_markers_for_task(state, library_scope, None).await
+    detect_intro_markers_scoped(state, library_scope, None, None, None).await
 }
 
 pub async fn detect_intro_markers_for_task(
@@ -55,6 +51,22 @@ pub async fn detect_intro_markers_for_task(
     library_scope: Option<Uuid>,
     task_key: Option<&str>,
 ) -> Result<()> {
+    detect_intro_markers_scoped(state, library_scope, None, None, task_key).await
+}
+
+pub async fn detect_intro_markers_scoped(
+    state: &AppState,
+    library_scope: Option<Uuid>,
+    series_scope: Option<&HashSet<Uuid>>,
+    external_cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    task_key: Option<&str>,
+) -> Result<()> {
+    if series_scope.is_some_and(HashSet::is_empty) {
+        return Ok(());
+    }
+    if external_cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Ok(());
+    }
     let _run_permit = state
         .intro_detection_semaphore
         .acquire()
@@ -76,80 +88,105 @@ pub async fn detect_intro_markers_for_task(
     if enabled_libraries.is_empty() {
         return Ok(());
     }
-    // A scheduled all-library run shares one pipeline, so honor the most
-    // conservative library limit rather than exceeding a library's setting.
-    let configured_fingerprint_concurrency = enabled_libraries
-        .iter()
-        .map(|library| post_scan_task_concurrency(&library.options))
-        .min()
-        .unwrap_or(2);
-    let fingerprint_concurrency =
-        configured_fingerprint_concurrency.min(INTRO_DETECTION_FFMPEG_CONCURRENCY);
-    if configured_fingerprint_concurrency > fingerprint_concurrency {
-        warn!(
-            configured = configured_fingerprint_concurrency,
-            effective = fingerprint_concurrency,
-            "Limiting background intro detection concurrency to protect playback resources"
-        );
-    }
+    let (fingerprint_concurrency, allow_remote_strm, remote_strm_interval_ms) = {
+        let rt = state.runtime_config.read().await;
+        (
+            rt.enhancements.marker_detection_concurrency.clamp(1, 4),
+            rt.enhancements.extract_remote_strm_media_info,
+            rt.enhancements.remote_strm_probe_interval_ms,
+        )
+    };
     let enabled_library_ids: Vec<Uuid> =
         enabled_libraries.iter().map(|library| library.id).collect();
-    let series = items::list_marker_series(&state.db, &enabled_library_ids).await?;
+    let mut series = items::list_marker_series(&state.db, &enabled_library_ids).await?;
+    if let Some(scope) = series_scope {
+        series.retain(|row| scope.contains(&row.id));
+    }
     if series.is_empty() {
+        if let Some(key) = task_key {
+            let _ = tasks::set_progress_by_key(&state.db, key, 100.0).await;
+        }
         return Ok(());
     }
 
     let cancelled = Arc::new(AtomicBool::new(false));
-    let mut _task_cancel_guard = None;
-    let _cancellation_monitor = if let Some(task_key) = task_key {
-        let (mut cancel_rx, guard) = state.register_task_cancellation(task_key);
-        _task_cancel_guard = Some(guard);
-        // Perform one DB check after registering the watch channel so a cancel
-        // request that arrived before registration is still observed.
-        if tasks_is_cancelling(&state.db, task_key).await {
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let _external_cancel_monitor = if let Some(mut rx) = external_cancel_rx {
+        if *rx.borrow() {
             cancelled.store(true, Ordering::Relaxed);
+            let _ = cancel_tx.send(true);
             CancellationMonitor(None)
         } else {
             let cancelled = Arc::clone(&cancelled);
+            let cancel_tx = cancel_tx.clone();
             CancellationMonitor(Some(tokio::spawn(async move {
-                if cancel_rx
-                    .wait_for(|is_cancelled| *is_cancelled)
-                    .await
-                    .is_ok()
-                {
+                if rx.wait_for(|is_cancelled| *is_cancelled).await.is_ok() {
                     cancelled.store(true, Ordering::Relaxed);
+                    let _ = cancel_tx.send(true);
                 }
             })))
         }
     } else {
         CancellationMonitor(None)
     };
-    let runner: Arc<dyn MediaRunner> = Arc::new(LingerMediaRunner {
-        ffmpeg_path: state.ffmpeg_path().await,
-        environment: state.ffmpeg_environment().await,
+    let mut _task_cancel_guard = None;
+    let _cancellation_monitor = if let Some(task_key) = task_key {
+        let (mut task_rx, guard) = state.register_task_cancellation(task_key);
+        _task_cancel_guard = Some(guard);
+        // Perform one DB check after registering the watch channel so a cancel
+        // request that arrived before registration is still observed.
+        if tasks_is_cancelling(&state.db, task_key).await {
+            cancelled.store(true, Ordering::Relaxed);
+            let _ = cancel_tx.send(true);
+            CancellationMonitor(None)
+        } else {
+            let cancelled = Arc::clone(&cancelled);
+            let cancel_tx = cancel_tx.clone();
+            CancellationMonitor(Some(tokio::spawn(async move {
+                if task_rx.wait_for(|is_cancelled| *is_cancelled).await.is_ok() {
+                    cancelled.store(true, Ordering::Relaxed);
+                    let _ = cancel_tx.send(true);
+                }
+            })))
+        }
+    } else {
+        CancellationMonitor(None)
+    };
+    let runner: Arc<dyn MediaRunner> = Arc::new(LinlangMediaRunner {
+        ffmpeg_path: state.config.ffmpeg_path.clone(),
         io_semaphore: Arc::clone(&state.io_semaphore),
-        background_budget: Arc::clone(&state.background_budget),
+        analysis_gate: Arc::clone(&state.analysis_gate),
+        remote_strm_throttle: Arc::clone(&state.remote_strm_throttle),
+        remote_strm_interval_ms,
+        cancel_rx,
     });
 
-    for series in series {
+    let total_series = series.len();
+    for (series_index, series) in series.into_iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
         let episodes = items::list_marker_episodes(&state.db, series.id).await?;
-        let mut seasons = BTreeMap::<i32, Vec<EpisodeInput>>::new();
+        let mut seasons = BTreeMap::<i32, Vec<(EpisodeInput, bool)>>::new();
         let mut episode_public_ids = std::collections::HashMap::new();
         for episode in episodes {
             episode_public_ids.insert(episode.id, episode.public_id);
             let Some(stream_url) = episode
-                .extra_data
-                .get("StrmTarget")
-                .and_then(Value::as_str)
+                .strm_target
+                .as_deref()
+                .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
                 .or(episode.path)
             else {
                 continue;
             };
+            if !allow_remote_strm
+                && emby_media::strm::MediaSource::from_resolved_strm_target(stream_url.clone())
+                    .is_remote()
+            {
+                continue;
+            }
             let Some(duration_ms) = episode
                 .run_time_ticks
                 .filter(|ticks| *ticks > 0)
@@ -158,68 +195,90 @@ pub async fn detect_intro_markers_for_task(
             else {
                 continue;
             };
+            let has_markers =
+                episode.intro_end_ticks.is_some() || episode.credits_start_ticks.is_some();
             let season = episode.parent_index_number.unwrap_or(0);
-            seasons.entry(season).or_default().push(EpisodeInput {
-                id: episode.id.to_string(),
-                stream_url,
-                duration_ms,
-                season,
-                episode: episode.index_number.unwrap_or(0),
-                headers: None,
-            });
+            seasons.entry(season).or_default().push((
+                EpisodeInput {
+                    id: episode.id.to_string(),
+                    stream_url,
+                    duration_ms,
+                    season,
+                    episode: episode.index_number.unwrap_or(0),
+                    headers: None,
+                },
+                has_markers,
+            ));
         }
-        if seasons.is_empty() {
-            continue;
-        }
-        let show = ShowInput {
-            title: series.name,
-            external_ids: external_ids(&series.provider_ids, series.id),
-            kind: MediaKind::Tv,
-            seasons: seasons
-                .into_iter()
-                .map(|(season_number, episodes)| SeasonInput {
-                    season_number,
-                    episodes,
-                })
-                .collect(),
-        };
-        let results = analyze_fast(
-            Arc::clone(&runner),
-            Arc::new(NullSink),
-            vec![show],
-            Arc::clone(&cancelled),
-            fingerprint_concurrency,
-        )
-        .await
-        .map_err(|error| anyhow!("audio fingerprint pipeline: {error}"))?;
-
-        let mut updated = Vec::new();
-        for result in results {
-            let Ok(item_id) = Uuid::parse_str(&result.episode_id) else {
-                continue;
+        // Skip seasons with fewer than 2 episodes (cross-episode audio matching
+        // requires at least 2) or where every eligible episode already has
+        // detected markers, avoiding redundant FFmpeg re-decoding on every sweep.
+        let pending_seasons: Vec<SeasonInput> = seasons
+            .into_iter()
+            .filter(|(_, eps)| eps.len() >= 2 && eps.iter().any(|(_, has)| !*has))
+            .map(|(season_number, eps)| SeasonInput {
+                season_number,
+                episodes: eps.into_iter().map(|(ep, _)| ep).collect(),
+            })
+            .collect();
+        if !pending_seasons.is_empty() {
+            let show = ShowInput {
+                title: series.name,
+                external_ids: external_ids(&series.provider_ids, series.id),
+                kind: MediaKind::Tv,
+                seasons: pending_seasons,
             };
-            if persist_markers(&state.db, item_id, &result.markers).await?
-                && let Some(public_id) = episode_public_ids.get(&item_id)
-            {
-                updated.push(public_id.to_string());
+            let results = analyze_fast(
+                Arc::clone(&runner),
+                Arc::new(NullSink),
+                vec![show],
+                Arc::clone(&cancelled),
+                fingerprint_concurrency,
+            )
+            .await
+            .map_err(|error| anyhow!("audio fingerprint pipeline: {error}"))?;
+
+            let mut updated = Vec::new();
+            for result in results {
+                let Ok(item_id) = Uuid::parse_str(&result.episode_id) else {
+                    continue;
+                };
+                if persist_markers(&state.db, item_id, &result.markers).await?
+                    && let Some(public_id) = episode_public_ids.get(&item_id)
+                {
+                    updated.push(public_id.to_string());
+                }
+            }
+            if !updated.is_empty() {
+                state.invalidate_media_read_cache().await;
+                for chunk in updated.chunks(1_000) {
+                    state.broadcast_ws(WsMessage {
+                        message_type: "LibraryChanged".into(),
+                        data: json!({
+                            "ItemsAdded": [], "ItemsRemoved": [], "ItemsUpdated": chunk,
+                            "FoldersAddedTo": [], "FoldersRemovedFrom": [], "IsEmpty": false,
+                        }),
+                        message_id: Uuid::new_v4().to_string(),
+                    });
+                }
+                info!(
+                    count = updated.len(),
+                    "Persisted detected intro/outro markers"
+                );
             }
         }
-        for chunk in updated.chunks(1_000) {
-            state.broadcast_ws(WsMessage {
-                message_type: "LibraryChanged".into(),
-                data: json!({
-                    "ItemsAdded": [], "ItemsRemoved": [], "ItemsUpdated": chunk,
-                    "FoldersAddedTo": [], "FoldersRemovedFrom": [], "IsEmpty": false,
-                }),
-                message_id: Uuid::new_v4().to_string(),
-            });
+        if let Some(key) = task_key {
+            let progress = (((series_index + 1) as f32) * 100.0 / total_series as f32).min(100.0);
+            if let Err(error) = tasks::set_progress_by_key(&state.db, key, progress).await {
+                warn!(task_key = key, %error, "Failed to update intro marker task progress");
+            }
         }
-        if !updated.is_empty() {
-            info!(
-                count = updated.len(),
-                "Persisted detected intro/outro markers"
-            );
-        }
+    }
+    if !cancelled.load(Ordering::Relaxed)
+        && let Some(key) = task_key
+        && let Err(error) = tasks::set_progress_by_key(&state.db, key, 100.0).await
+    {
+        warn!(task_key = key, %error, "Failed to finalize intro marker task progress");
     }
     Ok(())
 }
@@ -236,15 +295,6 @@ async fn tasks_is_cancelling(pool: &emby_db::PgPool, task_key: &str) -> bool {
             false
         }
     }
-}
-
-fn post_scan_task_concurrency(options: &Value) -> usize {
-    options
-        .get("LingerPostScanTaskConcurrency")
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(2)
-        .clamp(1, 16)
 }
 
 fn external_ids(provider_ids: &Value, series_id: Uuid) -> Vec<String> {
@@ -266,9 +316,9 @@ fn external_ids(provider_ids: &Value, series_id: Uuid) -> Vec<String> {
         })
         .collect();
     if ids.is_empty() {
-        // butu uses this only to label the result. Linger never sends it to a
+        // butu uses this only to label the result. Linlang never sends it to a
         // provider and stores the markers against the episode UUID instead.
-        ids.push(format!("tmdb://linger-{series_id}"));
+        ids.push(format!("tmdb://linlang-{series_id}"));
     }
     ids
 }
@@ -278,84 +328,20 @@ async fn persist_markers(
     item_id: Uuid,
     markers: &[butu_markers::DetectedMarker],
 ) -> Result<bool> {
-    let Some(row) = items::get_by_id(pool, item_id).await? else {
-        return Ok(false);
-    };
     let intro = markers
         .iter()
-        .find(|marker| marker.marker_type == DetectedMarkerType::Intro);
+        .find(|marker| marker.marker_type == DetectedMarkerType::Intro)
+        .map(|marker| (ms_to_ticks(marker.start_ms), ms_to_ticks(marker.end_ms)))
+        .filter(|(start, end)| end > start);
     let credits = markers
         .iter()
-        .find(|marker| marker.marker_type == DetectedMarkerType::Credits);
+        .find(|marker| marker.marker_type == DetectedMarkerType::Credits)
+        .map(|marker| ms_to_ticks(marker.start_ms));
     if intro.is_none() && credits.is_none() {
         return Ok(false);
     }
 
-    let mut chapters: Vec<ChapterInfo> =
-        serde_json::from_value(row.chapters.clone()).unwrap_or_default();
-    chapters.retain(|chapter| {
-        !matches!(
-            chapter.marker_type,
-            Some(
-                EmbyMarkerType::IntroStart
-                    | EmbyMarkerType::IntroEnd
-                    | EmbyMarkerType::CreditsStart
-            )
-        )
-    });
-    let mut extra_data = row.extra_data.as_object().cloned().unwrap_or_default();
-    for key in ["IntroStartTicks", "IntroEndTicks", "CreditsStartTicks"] {
-        extra_data.remove(key);
-    }
-    if let Some(marker) = intro {
-        let start = ms_to_ticks(marker.start_ms);
-        let end = ms_to_ticks(marker.end_ms);
-        if end > start {
-            chapters.push(marker_chapter(
-                start,
-                "IntroStart",
-                EmbyMarkerType::IntroStart,
-            ));
-            chapters.push(marker_chapter(end, "IntroEnd", EmbyMarkerType::IntroEnd));
-            extra_data.insert("IntroStartTicks".into(), json!(start));
-            extra_data.insert("IntroEndTicks".into(), json!(end));
-        }
-    }
-    if let Some(marker) = credits {
-        let start = ms_to_ticks(marker.start_ms);
-        chapters.push(marker_chapter(
-            start,
-            "CreditsStart",
-            EmbyMarkerType::CreditsStart,
-        ));
-        extra_data.insert("CreditsStartTicks".into(), json!(start));
-    }
-    chapters.sort_by_key(|chapter| chapter.start_position_ticks);
-    for (index, chapter) in chapters.iter_mut().enumerate() {
-        chapter.chapter_index = Some(index as i32);
-    }
-
-    items::update_chapters_and_extra_data(
-        pool,
-        item_id,
-        &serde_json::to_value(chapters)?,
-        &Value::Object(extra_data),
-    )
-    .await?;
-    Ok(true)
-}
-
-fn marker_chapter(
-    start_position_ticks: i64,
-    name: &str,
-    marker_type: EmbyMarkerType,
-) -> ChapterInfo {
-    ChapterInfo {
-        start_position_ticks,
-        name: Some(name.into()),
-        marker_type: Some(marker_type),
-        ..Default::default()
-    }
+    Ok(items::merge_intro_markers(pool, item_id, intro, credits).await?)
 }
 
 fn ms_to_ticks(ms: u64) -> i64 {
@@ -363,41 +349,67 @@ fn ms_to_ticks(ms: u64) -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
-struct LingerMediaRunner {
+struct LinlangMediaRunner {
     ffmpeg_path: PathBuf,
-    environment: Vec<(String, String)>,
     io_semaphore: Arc<tokio::sync::Semaphore>,
-    background_budget: Arc<tokio::sync::Semaphore>,
+    analysis_gate: Arc<DynamicGate>,
+    remote_strm_throttle: Arc<RemoteStrmThrottle>,
+    remote_strm_interval_ms: u64,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+fn ffmpeg_args_have_remote_input(args: &[String]) -> bool {
+    args.windows(2).any(|pair| {
+        pair[0] == "-i"
+            && emby_media::strm::MediaSource::from_resolved_strm_target(pair[1].clone()).is_remote()
+    })
 }
 
 #[async_trait]
-impl MediaRunner for LingerMediaRunner {
+impl MediaRunner for LinlangMediaRunner {
     async fn ffmpeg(&self, args: &[String]) -> std::result::Result<CmdOutput, String> {
+        let mut cancel_rx = self.cancel_rx.clone();
+        if *cancel_rx.borrow() {
+            return Err("intro detection cancelled".into());
+        }
+        // Acquire analysis_gate BEFORE io_semaphore to match video_previews.rs
+        // and avoid idling foreground I/O permits while queued behind analysis.
+        let _analysis_permit = self.analysis_gate.acquire().await;
+        if *cancel_rx.borrow() {
+            return Err("intro detection cancelled".into());
+        }
         let _permit = self
             .io_semaphore
             .acquire()
             .await
             .map_err(|_| "media I/O limiter is unavailable".to_string())?;
-        let _budget_permit = self
-            .background_budget
-            .acquire()
-            .await
-            .map_err(|_| "background work budget is unavailable".to_string())?;
+        if *cancel_rx.borrow() {
+            return Err("intro detection cancelled".into());
+        }
+        let is_remote = ffmpeg_args_have_remote_input(args);
+        if is_remote {
+            self.remote_strm_throttle
+                .pace(self.remote_strm_interval_ms)
+                .await;
+        }
+        if *cancel_rx.borrow() {
+            return Err("intro detection cancelled".into());
+        }
         let mut command = tokio::process::Command::new(&self.ffmpeg_path);
         command.kill_on_drop(true);
-        configure_media_process(
-            command
-                .arg("-nostdin")
-                .arg("-hide_banner")
-                .arg("-loglevel")
-                .arg("error")
-                .arg("-threads")
-                .arg("1")
-                .arg("-filter_threads")
-                .arg("1")
-                .args(args),
-            &self.environment,
-        );
+        command
+            .arg("-nostdin")
+            .arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-threads")
+            .arg("1")
+            .arg("-filter_threads")
+            .arg("1");
+        if is_remote {
+            command.args(["-rw_timeout", "30000000"]);
+        }
+        force_direct_media_network(command.args(args));
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command
             .spawn()
@@ -410,29 +422,40 @@ impl MediaRunner for LingerMediaRunner {
             .stderr
             .take()
             .ok_or_else(|| "capture ffmpeg stderr failed".to_string())?;
-        let (stdout, stderr, status) = tokio::join!(
-            read_command_pipe(stdout),
-            read_command_pipe(stderr),
-            child.wait()
-        );
-        let stdout = stdout?;
-        let stderr = stderr?;
-        Ok(CmdOutput {
-            code: status
-                .map_err(|error| format!("wait for ffmpeg failed: {error}"))?
-                .code()
-                .unwrap_or(-1),
-            stdout,
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        })
+        let run = async {
+            tokio::join!(
+                read_command_pipe(stdout),
+                read_command_pipe(stderr),
+                child.wait()
+            )
+        };
+        const INTRO_FFMPEG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+        tokio::select! {
+            timed = tokio::time::timeout(INTRO_FFMPEG_TIMEOUT, run) => {
+                let (stdout, stderr, status) = timed.map_err(|_| {
+                    "ffmpeg intro decode timed out after 120s".to_string()
+                })?;
+                let stdout = stdout?;
+                let stderr = stderr?;
+                Ok(CmdOutput {
+                    code: status
+                        .map_err(|error| format!("wait for ffmpeg failed: {error}"))?
+                        .code()
+                        .unwrap_or(-1),
+                    stdout,
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                })
+            }
+            _ = cancel_rx.wait_for(|is_cancelled| *is_cancelled) => {
+                // Dropping `run` drops `child` which has `kill_on_drop(true)`
+                // and immediately terminates the in-flight FFmpeg decode.
+                Err("intro detection cancelled".into())
+            }
+        }
     }
 
     async fn fpcalc(&self, args: &[String]) -> std::result::Result<CmdOutput, String> {
-        let _budget_permit = self
-            .background_budget
-            .acquire()
-            .await
-            .map_err(|_| "background work budget is unavailable".to_string())?;
+        let _analysis_permit = self.analysis_gate.acquire().await;
         let args = args.to_vec();
         tokio::task::spawn_blocking(move || fingerprint_pcm(&args))
             .await
@@ -537,7 +560,7 @@ mod tests {
     #[test]
     fn pure_rust_fingerprint_produces_fpcalc_shape() {
         let path =
-            std::env::temp_dir().join(format!("linger-fingerprint-{}.pcm", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("linlang-fingerprint-{}.pcm", uuid::Uuid::new_v4()));
         // Chromaprint intentionally emits no hashes for sub-frame audio. Use a
         // realistic detection window rather than a one-second synthetic clip.
         let samples = (0..(22_050usize * 20))

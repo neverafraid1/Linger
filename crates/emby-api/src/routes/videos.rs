@@ -9,12 +9,11 @@ use axum::{
 };
 use emby_core::error::{AppError, AppResult};
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_item_id;
+use crate::middleware::public_ids::resolve_media_item_id_cached;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -77,6 +76,9 @@ async fn merge_versions(
                 });
             }
         };
+    if let Some(primary) = emby_db::repo::items::get_by_id(&state.db, ids[0]).await? {
+        emby_db::repo::items::refresh_library_item_counts(&state.db, primary.library_id).await?;
+    }
     crate::routes::images::remove_unreferenced_image_paths(&state, &removed_image_paths).await;
     state.invalidate_media_read_cache().await;
 
@@ -94,13 +96,7 @@ async fn remove_alternate_sources(
     let Some(item_id) = resolve_media_item_id_or_compat_noop(&state, &id).await? else {
         return Ok(StatusCode::NO_CONTENT);
     };
-    let Some(row) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
-        return Ok(StatusCode::NO_CONTENT);
-    };
-    let mut sources = media_sources_for_row(&row);
-    if sources.len() > 1 {
-        sources.truncate(1);
-        emby_db::repo::items::update_media_sources(&state.db, item_id, &json!(sources)).await?;
+    if emby_db::repo::items::remove_alternate_media_sources(&state.db, item_id).await? {
         state.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
@@ -187,79 +183,11 @@ async fn resolve_media_item_id_or_compat_noop(
             message: "Unrecognized Guid format.".into(),
         });
     }
-    resolve_media_item_id(&state.db, id).await
+    resolve_media_item_id_cached(&state.inner, id).await
 }
 
 fn is_media_id_syntactically_valid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok() || id.parse::<i64>().is_ok()
-}
-
-fn media_sources_for_row(row: &emby_db::models::MediaItemRow) -> Vec<Value> {
-    let mut sources = row
-        .media_sources
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|source| source.is_object())
-        .collect::<Vec<_>>();
-
-    if sources.is_empty() {
-        sources.push(json!({
-            "Id": format!("mediasource_{}", row.public_id),
-            "ItemId": row.public_id.to_string(),
-            "Path": row.path.clone(),
-            "Name": row.name.clone(),
-            "Type": "Default",
-            "Container": row.container.clone(),
-            "Size": row.size,
-            "RunTimeTicks": row.run_time_ticks,
-            "Protocol": row.path.as_deref().map(media_protocol_name).unwrap_or("File"),
-            "IsRemote": row.path.as_deref().is_some_and(is_remote_media_path),
-            "MediaStreams": row.media_streams.clone(),
-            "SupportsDirectPlay": true,
-            "SupportsDirectStream": true,
-            "SupportsTranscoding": true,
-        }));
-    }
-
-    for (index, source) in sources.iter_mut().enumerate() {
-        if let Some(obj) = source.as_object_mut() {
-            if index == 0 {
-                obj.insert("Id".into(), json!(format!("mediasource_{}", row.public_id)));
-            } else {
-                obj.entry("Id")
-                    .or_insert_with(|| json!(format!("mediasource_{}", row.public_id)));
-            }
-            obj.insert("ItemId".into(), json!(row.public_id.to_string()));
-            obj.entry("Path")
-                .or_insert_with(|| json!(row.path.clone().unwrap_or_default()));
-            obj.entry("Name").or_insert_with(|| json!(row.name.clone()));
-        }
-    }
-
-    sources
-}
-
-fn media_protocol_name(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        "Http"
-    } else if lower.starts_with("rtmp://") {
-        "Rtmp"
-    } else if lower.starts_with("rtsp://") {
-        "Rtsp"
-    } else if lower.starts_with("ftp://") {
-        "Ftp"
-    } else if lower.starts_with("mms://") {
-        "Mms"
-    } else {
-        "File"
-    }
-}
-
-fn is_remote_media_path(path: &str) -> bool {
-    media_protocol_name(path) != "File"
 }
 
 #[derive(Deserialize, Default)]

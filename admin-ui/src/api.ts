@@ -1,6 +1,44 @@
-// Linger API 客户端
+// Linlang API 客户端
+import { clearViewCache } from './lib/viewCache'
 
 const BASE = ''  // 相对路径，生产环境和开发代理都能用
+
+export interface CachedUserSummary {
+  id: string
+  name: string
+  isAdmin: boolean
+}
+
+const USER_SUMMARY_KEY = 'linlang-user-summary'
+
+function readCachedUserSummary(): CachedUserSummary | null {
+  try {
+    const raw = localStorage.getItem(USER_SUMMARY_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<CachedUserSummary>
+    if (typeof parsed.id !== 'string' || typeof parsed.name !== 'string') return null
+    return {
+      id: parsed.id,
+      name: parsed.name,
+      isAdmin: parsed.isAdmin === true,
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeCachedUserSummary(user: Pick<User, 'Id' | 'Name' | 'Policy'>) {
+  try {
+    const summary: CachedUserSummary = {
+      id: user.Id,
+      name: user.Name,
+      isAdmin: user.Policy?.IsAdministrator === true,
+    }
+    localStorage.setItem(USER_SUMMARY_KEY, JSON.stringify(summary))
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
 
 /// 给图片 URL 附加 api_key 参数（<img src> 不能带自定义 header）
 export function imageUrl(path: string): string {
@@ -88,6 +126,7 @@ export interface SystemInfo {
   OperatingSystem: string
   StartupWizardCompleted: boolean
   LocalAddress?: string
+  LocalAddresses?: string[]
   WanAddress?: string
   HasUpdateAvailable?: boolean
   OperatingSystemDisplayName?: string
@@ -123,20 +162,6 @@ export interface EmbyMigrationPreview {
   ServerId: string
   Libraries: EmbyMigrationLibrary[]
   Users: EmbyMigrationUser[]
-}
-
-export interface EmbyMigrationProgress {
-  Phase: string
-  CurrentName?: string | null
-  CurrentType?: string | null
-  Processed: number
-  Total: number
-  Imported: number
-  Skipped: number
-  Failed: number
-  Message: string
-  Done: boolean
-  Error?: string | null
 }
 
 export interface EmbyImportJob {
@@ -224,25 +249,11 @@ export interface LibraryDisplayPreferences {
   DisplayOrder?: string[]
 }
 
-export interface LibraryDetail extends Library {
-  LibraryOptions: Record<string, unknown>
-  ItemId: string
-}
-
 export interface MediaPathInfo {
   Path: string
   NetworkPath?: string
   Username?: string
   Password?: string
-}
-
-export interface EnhancedSubtitleScanResult {
-  ScannedItems: number
-  UpdatedItems: number
-  AddedSubtitles: number
-  RemovedSubtitles: number
-  SkippedItems: number
-  FailedItems: number
 }
 
 export interface PlayState {
@@ -276,6 +287,12 @@ export interface BaseItem {
   Id: string
   Name: string
   Type: string
+  CanDelete?: boolean
+  OriginalTitle?: string
+  SortName?: string
+  Tags?: string[]
+  LockData?: boolean
+  LockedFields?: string[]
   IsFolder?: boolean
   CollectionType?: string
   ParentId?: string
@@ -290,6 +307,7 @@ export interface BaseItem {
   Overview?: string
   Tagline?: string
   TagLine?: string
+  Taglines?: string[]
   OfficialRating?: string
   CommunityRating?: number
   RunTimeTicks?: number
@@ -316,6 +334,14 @@ export interface BaseItem {
   ChildCount?: number
   RecursiveItemCount?: number
   PlaylistItemId?: string
+}
+
+export type ItemMetadataUpdate = Partial<Pick<BaseItem,
+  | 'Name' | 'OriginalTitle' | 'SortName' | 'OfficialRating' | 'Tagline' | 'Taglines'
+  | 'Overview' | 'Genres' | 'Tags' | 'ProviderIds' | 'LockData' | 'LockedFields'
+>> & {
+  ProductionYear?: number | null
+  CommunityRating?: number | null
 }
 
 export interface QueryResult<T> {
@@ -459,7 +485,12 @@ export interface ServerConfiguration {
   LibraryMonitorDelaySeconds?: number
   SimultaneousStreamLimit?: number
   MaxConcurrentTranscodes?: number
+  HardwareAcceleration?: string
   EnableHardwareEncoding?: boolean
+  EnableLanDiscovery?: boolean
+  LanDiscoveryAdvertiseUrl?: string
+  ScanDeleteProtectMinItems?: number
+  ScanDeleteProtectMaxRatioPercent?: number
   SortRemoveWords?: string[]
   EnableCaseSensitiveItemIds?: boolean
   DownloadImagesInAdvance?: boolean
@@ -471,12 +502,6 @@ export interface ServerConfiguration {
   TmdbApiKeyConfigured?: boolean
   TvdbApiKeyConfigured?: boolean
   FanartApiKeyConfigured?: boolean
-  TmdbApiKeyOverrideConfigured?: boolean
-  TvdbApiKeyOverrideConfigured?: boolean
-  FanartApiKeyOverrideConfigured?: boolean
-  TmdbUsingApplicationDefault?: boolean
-  TvdbUsingApplicationDefault?: boolean
-  FanartUsingApplicationDefault?: boolean
   OpenSubtitlesApiKey?: string
   OpenSubtitlesUsername?: string
   OpenSubtitlesPassword?: string
@@ -488,7 +513,7 @@ export interface ServerConfiguration {
   [key: string]: unknown
 }
 
-/** Linger 管理界面使用的扩展配置，不属于 Emby System/Configuration 响应。 */
+/** Linlang 管理界面使用的扩展配置，不属于 Emby System/Configuration 响应。 */
 export interface MetadataProviderSettings {
   TmdbApiKey?: string
   TvdbApiKey?: string
@@ -496,12 +521,6 @@ export interface MetadataProviderSettings {
   TmdbApiKeyConfigured?: boolean
   TvdbApiKeyConfigured?: boolean
   FanartApiKeyConfigured?: boolean
-  TmdbApiKeyOverrideConfigured?: boolean
-  TvdbApiKeyOverrideConfigured?: boolean
-  FanartApiKeyOverrideConfigured?: boolean
-  TmdbUsingApplicationDefault?: boolean
-  TvdbUsingApplicationDefault?: boolean
-  FanartUsingApplicationDefault?: boolean
   OpenSubtitlesApiKey?: string
   OpenSubtitlesUsername?: string
   OpenSubtitlesPassword?: string
@@ -509,6 +528,41 @@ export interface MetadataProviderSettings {
   OpenSubtitlesUsernameConfigured?: boolean
   OpenSubtitlesPasswordConfigured?: boolean
   HttpProxy?: string
+}
+
+export type MediaInfoPersistMode = 'off' | 'central' | 'alongside'
+
+export interface EnhancementGlobalConfig {
+  MediaInfoConcurrency: number
+  MetadataScrapeConcurrency: number
+  MarkerDetectionConcurrency: number
+  ExtractRemoteStrmMediaInfo: boolean
+  RemoteStrmProbeIntervalMs: number
+  PreferStrmMediainfoSidecar: boolean
+  PersistMediaInfoMode: MediaInfoPersistMode
+  EnableChineseSearch: boolean
+  EnablePinyinSort: boolean
+  EnableEpisodeCatchUp: boolean
+  EpisodeCatchUpLookbackDays: number
+  EpisodeCatchUpRefreshNonChineseTitles: boolean
+}
+
+export interface LibraryEnhancementEntry {
+  Id: string
+  Name: string
+  CollectionType: string
+  ExtractMediaInfo: boolean
+  RefreshMetadata: boolean
+  MarkerDetection: boolean
+  MarkerDetectionOnScan: boolean
+  ChapterImageExtraction: boolean
+  ChapterImageExtractionOnScan: boolean
+  ThumbnailIntervalSeconds: number
+}
+
+export interface EnhancementsPayload {
+  Global: EnhancementGlobalConfig
+  Libraries: LibraryEnhancementEntry[]
 }
 
 export interface LocalizationOption {
@@ -539,9 +593,8 @@ export interface ItemCounts {
   ItemCount?: number
 }
 
-function getAuthHeader(): string {
-  const token = localStorage.getItem('token')
-  const storageKey = 'linger-admin-device-id'
+function getOrCreateDeviceId(): string {
+  const storageKey = 'linlang-admin-device-id'
   let deviceId = localStorage.getItem(storageKey)
   if (!deviceId) {
     deviceId = typeof globalThis.crypto?.randomUUID === 'function'
@@ -549,14 +602,124 @@ function getAuthHeader(): string {
       : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
     localStorage.setItem(storageKey, deviceId)
   }
-  const base = `MediaBrowser Client="Linger Admin", Device="Browser", DeviceId="${deviceId}", Version="1.0"`
+  return deviceId
+}
+
+export interface AdminWsEvent {
+  MessageType: string
+  Data?: Record<string, unknown>
+  MessageId?: string
+}
+
+type AdminEventListener = (event: AdminWsEvent) => void
+
+const adminEventListeners = new Set<AdminEventListener>()
+let adminWs: WebSocket | null = null
+let adminWsReconnectTimer: number | undefined
+let adminWsIdleCloseTimer: number | undefined
+let adminWsAttempts = 0
+
+function closeAdminEventsSocket(immediate = false) {
+  if (adminWsReconnectTimer !== undefined) {
+    window.clearTimeout(adminWsReconnectTimer)
+    adminWsReconnectTimer = undefined
+  }
+  if (adminWsIdleCloseTimer !== undefined) {
+    window.clearTimeout(adminWsIdleCloseTimer)
+    adminWsIdleCloseTimer = undefined
+  }
+  if (adminWs) {
+    const ws = adminWs
+    adminWs = null
+    if (!immediate && ws.readyState === WebSocket.CONNECTING) {
+      ws.onopen = () => ws.close()
+      ws.onmessage = null
+      ws.onerror = null
+      ws.onclose = null
+    } else {
+      ws.close()
+    }
+  }
+  adminWsAttempts = 0
+}
+
+function connectAdminEvents() {
+  if (adminWsIdleCloseTimer !== undefined) {
+    window.clearTimeout(adminWsIdleCloseTimer)
+    adminWsIdleCloseTimer = undefined
+  }
+  if (adminWs || adminEventListeners.size === 0) return
+  const token = localStorage.getItem('token')
+  if (!token) return
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const deviceId = getOrCreateDeviceId()
+  const path = `/socket?api_key=${encodeURIComponent(token)}&deviceId=${encodeURIComponent(deviceId)}`
+  const ws = new WebSocket(`${protocol}//${window.location.host}${path}`)
+  adminWs = ws
+  ws.onopen = () => {
+    adminWsAttempts = 0
+    if (adminWs !== ws || adminEventListeners.size === 0) {
+      ws.close()
+    }
+  }
+  ws.onmessage = event => {
+    try {
+      const parsed = JSON.parse(String(event.data)) as AdminWsEvent
+      if (!parsed || typeof parsed.MessageType !== 'string') return
+      adminEventListeners.forEach(listener => listener(parsed))
+    } catch {
+      // Ignore malformed messages without tearing down the shared socket.
+    }
+  }
+  ws.onerror = () => {
+    if (ws.readyState === WebSocket.OPEN) ws.close()
+  }
+  ws.onclose = () => {
+    if (adminWs === ws) adminWs = null
+    if (adminEventListeners.size === 0 || !localStorage.getItem('token')) return
+    adminWsAttempts += 1
+    const delay = Math.min(1000 * 2 ** adminWsAttempts, 10000)
+    adminWsReconnectTimer = window.setTimeout(() => {
+      adminWsReconnectTimer = undefined
+      connectAdminEvents()
+    }, delay)
+  }
+}
+
+export function subscribeAdminEvents(listener: AdminEventListener): () => void {
+  adminEventListeners.add(listener)
+  connectAdminEvents()
+  return () => {
+    adminEventListeners.delete(listener)
+    if (adminEventListeners.size === 0 && adminWsIdleCloseTimer === undefined) {
+      adminWsIdleCloseTimer = window.setTimeout(() => {
+        adminWsIdleCloseTimer = undefined
+        if (adminEventListeners.size === 0) {
+          closeAdminEventsSocket(false)
+        }
+      }, 300)
+    }
+  }
+}
+
+export function isAdminEventsConnected(): boolean {
+  return adminWs?.readyState === WebSocket.OPEN
+}
+
+function getAuthHeader(): string {
+  const token = localStorage.getItem('token')
+  const deviceId = getOrCreateDeviceId()
+  const base = `MediaBrowser Client="Linlang Admin", Device="Browser", DeviceId="${deviceId}", Version="1.0"`
   return token ? `${base}, Token="${token}"` : base
 }
 
 function clearStoredAuth() {
+  closeAdminEventsSocket()
+  clearViewCache()
   localStorage.removeItem('token')
   localStorage.removeItem('userId')
   localStorage.removeItem('serverId')
+  localStorage.removeItem(USER_SUMMARY_KEY)
 }
 
 async function responseError(res: Response): Promise<Error> {
@@ -604,17 +767,6 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
 }
 
-async function requestText(path: string): Promise<string> {
-  const res = await fetch(`${BASE}${path}`, {
-    headers: { 'X-Emby-Authorization': getAuthHeader() },
-  })
-  if (!res.ok) {
-    handleUnauthorized(res, path)
-    throw await responseError(res)
-  }
-  return res.text()
-}
-
 function queryString(params: Record<string, string | number | boolean | undefined | null>): string {
   const qs = new URLSearchParams()
   Object.entries(params).forEach(([key, value]) => {
@@ -650,9 +802,11 @@ export const api = {
     const result = await request<{ AccessToken: string; User: User; ServerId: string }>(
       'POST', '/Users/AuthenticateByName', { Username: username, Pw: password }
     )
+    clearViewCache()
     localStorage.setItem('token', result.AccessToken)
     localStorage.setItem('userId', result.User.Id)
     localStorage.setItem('serverId', result.ServerId)
+    writeCachedUserSummary(result.User)
     return result
   },
 
@@ -672,6 +826,13 @@ export const api = {
     return currentUserId()
   },
 
+  getCachedUserSummary(): CachedUserSummary | null {
+    const userId = currentUserId()
+    const summary = readCachedUserSummary()
+    if (!summary || (userId && summary.id !== userId)) return null
+    return summary
+  },
+
   getAuthHeader,
 
   async getInitialSetupStatus(): Promise<InitialSetupStatus> {
@@ -687,23 +848,33 @@ export const api = {
     return request('GET', '/System/Info')
   },
 
-  async getPublicSystemInfo() {
-    return request<SystemInfo>('GET', '/System/Info/Public')
-  },
-
   // 用户
   async getUsers(startIndex = 0, limit = 50): Promise<{ Items: User[]; TotalRecordCount: number }> {
     return request('GET', `/Users/Query${queryString({ StartIndex: startIndex, Limit: limit })}`)
   },
 
   async getUser(id: string): Promise<User> {
-    return request('GET', `/Users/${id}`)
+    const user = await request<User>('GET', `/Users/${id}`)
+    if (id === currentUserId()) {
+      writeCachedUserSummary(user)
+    }
+    return user
   },
 
   async createUser(name: string, password: string): Promise<User> {
     const user = await request<User>('POST', '/Users/New', { Name: name })
     if (password) {
-      await request('POST', `/Users/${user.Id}/Password`, { NewPw: password })
+      try {
+        await request('POST', `/Users/${user.Id}/Password`, { NewPw: password })
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : '未知错误'
+        try {
+          await request('DELETE', `/Users/${user.Id}`)
+        } catch {
+          throw new Error(`用户「${name}」已创建，但密码设置失败（${reason}），请在用户列表中手动重设密码`)
+        }
+        throw new Error(`密码设置失败，已回滚用户创建：${reason}`)
+      }
     }
     return user
   },
@@ -733,18 +904,6 @@ export const api = {
 
   async getParentalRatings(): Promise<ParentalRatingOption[]> {
     return request('GET', '/Localization/ParentalRatings')
-  },
-
-  async uploadUserImage(id: string, file: File | Blob) {
-    return requestBytes('POST', `/Users/${id}/Images/Primary`, file, file.type || 'application/octet-stream')
-  },
-
-  async deleteUserImage(id: string) {
-    return request('DELETE', `/Users/${id}/Images/Primary`)
-  },
-
-  async updateItemsAccess(itemIds: string[], userIds: string[], itemAccess: 'None' | 'Read' | 'Write' | 'Manage' | 'ManageDelete' = 'Read') {
-    return request('POST', '/Items/Access', { ItemIds: itemIds, UserIds: userIds, ItemAccess: itemAccess })
   },
 
   async updateUser(id: string, data: Partial<User>) {
@@ -809,25 +968,6 @@ export const api = {
     return request('POST', `/Library/Refresh${query}`)
   },
 
-  async copyLibrary(id: string) {
-    return request('POST', '/Library/VirtualFolders/Copy', { Id: id })
-  },
-
-  async refreshEnhancedLibraries(libraryIds: string[]) {
-    return request('POST', '/Linger/Enhanced/Libraries/Refresh', { LibraryIds: libraryIds })
-  },
-
-  async runEnhancedMarkerDetection(libraryIds: string[]) {
-    return request('POST', '/Linger/Enhanced/MarkerDetection', { LibraryIds: libraryIds })
-  },
-
-  async scanEnhancedExternalSubtitles(libraryIds: string[], maxConcurrency: number): Promise<EnhancedSubtitleScanResult> {
-    return request('POST', '/Linger/Enhanced/ExternalSubtitles/Scan', {
-      LibraryIds: libraryIds,
-      MaxConcurrency: maxConcurrency,
-    })
-  },
-
   async uploadLibraryImage(id: string, imageType: string, file: File | Blob) {
     return requestBytes('POST', `/Items/${id}/Images/${imageType}`, file, file.type || 'application/octet-stream')
   },
@@ -844,17 +984,13 @@ export const api = {
     return requestBytes('POST', `/Items/${id}/Images/${imageType}`, file, file.type || 'application/octet-stream')
   },
 
-  async deleteItemImage(id: string, imageType: string, index?: number) {
+  async deleteItemImage(id: string, imageType: string, index?: number): Promise<void> {
     const suffix = index === undefined ? '' : `/${index}`
     return request('DELETE', `/Items/${id}/Images/${imageType}${suffix}`)
   },
 
-  async updateItemMetadata(id: string, item: Partial<BaseItem> & Record<string, unknown>) {
+  async updateItemMetadata(id: string, item: ItemMetadataUpdate): Promise<void> {
     return request('POST', `/Items/${id}`, item)
-  },
-
-  async setItemLock(id: string, locked: boolean) {
-    return request('POST', `/Items/${id}/Lock${queryString({ LockData: locked })}`)
   },
 
   // 刮削
@@ -901,10 +1037,11 @@ export const api = {
 
   async downloadRemoteImage(id: string, url: string, imageType: string, providerName?: string): Promise<void> {
     return request('POST', `/Items/${id}/RemoteImages/Download${queryString({
+      Wait: true,
       Type: imageType,
       ProviderName: providerName,
       ImageUrl: url,
-    })}`, { ImageIndex: 0 })
+    })}`)
   },
 
   async searchRemoteSubtitles(id: string, language: string): Promise<RemoteSubtitle[]> {
@@ -968,7 +1105,7 @@ export const api = {
 
   async getCollections(startIndex = 0, limit = 50): Promise<QueryResult<BaseItem>> {
     return api.getItems({
-      UserId: currentUserId(), IncludeItemTypes: 'BoxSet', Recursive: true,
+      UserId: currentUserId(), IncludeItemTypes: 'BoxSet', Recursive: true, Fields: 'CanDelete',
       SortBy: 'SortName', StartIndex: startIndex, Limit: limit,
     })
   },
@@ -998,7 +1135,7 @@ export const api = {
   },
 
   async sendSessionCommand(id: string, name: string, commandArguments: Record<string, unknown> = {}) {
-    return request('POST', `/Sessions/${id}/Command`, { Name: name, ...commandArguments })
+    return request('POST', `/Sessions/${id}/Command`, { Name: name, Arguments: commandArguments })
   },
 
   async sendSessionPlayState(id: string, command: 'Pause' | 'Unpause' | 'Stop' | 'Seek', body: Record<string, unknown> = {}) {
@@ -1011,10 +1148,6 @@ export const api = {
       Text: text,
       TimeoutMs: timeoutMs,
     })}`)
-  },
-
-  async sendSessionViewing(id: string, item: Pick<BaseItem, 'Id' | 'Name' | 'Type'>) {
-    return request('POST', `/Sessions/${id}/Viewing${queryString({ ItemId: item.Id, ItemName: item.Name, ItemType: item.Type })}`)
   },
 
   // 计划任务
@@ -1039,10 +1172,6 @@ export const api = {
     return request('GET', '/System/Logs/Query')
   },
 
-  async getLogContent(name: string): Promise<string> {
-    return requestText(`/System/Logs/${encodeURIComponent(name)}`)
-  },
-
   async getLogLines(name: string, startIndex: number, limit: number): Promise<QueryResult<string>> {
     return request('GET', `/System/Logs/${encodeURIComponent(name)}/Lines${queryString({
       StartIndex: startIndex,
@@ -1055,7 +1184,7 @@ export const api = {
     return request('GET', '/Auth/Keys')
   },
 
-  async createApiKey(appName: string): Promise<ApiKey> {
+  async createApiKey(appName: string): Promise<void> {
     return request('POST', `/Auth/Keys?app=${encodeURIComponent(appName)}`)
   },
 
@@ -1121,10 +1250,6 @@ export const api = {
     return request('GET', `/Environment/DirectoryContents?Path=${encodeURIComponent(path)}&IncludeFiles=false`)
   },
 
-  async getDrives(): Promise<{ Name: string; Path: string }[]> {
-    return request('GET', '/Environment/Drives')
-  },
-
   async getActivityLog(limit = 100): Promise<{ Items: ActivityEntry[]; TotalRecordCount: number }> {
     return request('GET', `/System/ActivityLog/Entries?Limit=${limit}`)
   },
@@ -1143,7 +1268,26 @@ export const api = {
   },
 
   async getMetadataProviderSettings(): Promise<MetadataProviderSettings> {
-    return request('GET', '/Linger/MetadataProviders')
+    return request('GET', '/Linlang/MetadataProviders')
+  },
+
+  async getEnhancements(): Promise<EnhancementsPayload> {
+    return request('GET', '/Linlang/Enhancements')
+  },
+
+  async updateEnhancements(payload: {
+    Global?: EnhancementGlobalConfig
+    Libraries?: Array<Partial<LibraryEnhancementEntry> & { Id: string }>
+  }): Promise<EnhancementsPayload> {
+    return request('POST', '/Linlang/Enhancements', payload)
+  },
+
+  async rebuildSearchIndex(): Promise<{ Started: boolean; Reason?: string }> {
+    return request('POST', '/Linlang/Enhancements/RebuildSearchIndex')
+  },
+
+  async triggerCatchUpRefresh(): Promise<{ Started: boolean; Reason?: string }> {
+    return request('POST', '/Linlang/Enhancements/CatchUpRefresh')
   },
 
   async updateServerConfiguration(config: Partial<ServerConfiguration>) {
@@ -1159,51 +1303,51 @@ export const api = {
   },
 
   async previewEmbyMigration(serverUrl: string, apiKey: string): Promise<EmbyMigrationPreview> {
-    return request('POST', '/Linger/Import/Emby/Preview', {
+    return request('POST', '/Linlang/Import/Emby/Preview', {
       ServerUrl: serverUrl,
       ApiKey: apiKey,
     })
   },
 
   async importEmbyMigration(payload: EmbyMigrationRequest): Promise<EmbyImportAccepted> {
-    return request('POST', '/Linger/Import/Emby', payload)
+    return request('POST', '/Linlang/Import/Emby', payload)
   },
 
   async getEmbyImportJobs(): Promise<EmbyImportJob[]> {
-    return request('GET', '/Linger/Import/Emby')
+    return request('GET', '/Linlang/Import/Emby')
   },
 
   async deleteEmbyImportJob(id: string): Promise<void> {
-    return request('DELETE', `/Linger/Import/Emby/${encodeURIComponent(id)}`)
+    return request('DELETE', `/Linlang/Import/Emby/${encodeURIComponent(id)}`)
   },
 
   async getBackups(): Promise<BackupListResponse> {
-    return request('GET', '/Linger/Backups')
+    return request('GET', '/Linlang/Backups')
   },
 
   async startBackup(): Promise<BackupStatus> {
-    return request('POST', '/Linger/Backups')
+    return request('POST', '/Linlang/Backups')
   },
 
   async uploadBackup(file: File): Promise<{ Name: string; Size: number }> {
-    const res = await fetch(`${BASE}/Linger/Backups/Upload`, {
+    const res = await fetch(`${BASE}/Linlang/Backups/Upload`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/gzip', 'X-Emby-Authorization': getAuthHeader() },
       body: file,
     })
     if (!res.ok) {
-      handleUnauthorized(res, '/Linger/Backups/Upload')
+      handleUnauthorized(res, '/Linlang/Backups/Upload')
       throw await responseError(res)
     }
     return res.json() as Promise<{ Name: string; Size: number }>
   },
 
   async restoreBackup(name: string): Promise<BackupStatus> {
-    return request('POST', `/Linger/Backups/${encodeURIComponent(name)}/Restore`)
+    return request('POST', `/Linlang/Backups/${encodeURIComponent(name)}/Restore`)
   },
 
   async downloadBackup(name: string): Promise<void> {
-    const path = `/Linger/Backups/${encodeURIComponent(name)}`
+    const path = `/Linlang/Backups/${encodeURIComponent(name)}`
     const res = await fetch(`${BASE}${path}`, { headers: { 'X-Emby-Authorization': getAuthHeader() } })
     if (!res.ok) {
       handleUnauthorized(res, path)

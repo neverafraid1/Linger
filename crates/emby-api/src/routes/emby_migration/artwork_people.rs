@@ -515,7 +515,7 @@ pub(super) async fn import_user(
     if let Some(policy) = policy.as_object_mut() {
         // Authentication providers are server-local implementations. Copying
         // Emby's provider identifier would make the imported account advertise
-        // a provider Linger cannot execute.
+        // a provider Linlang cannot execute.
         policy.remove("AuthenticationProviderId");
         policy.insert("IsDisabled".into(), json!(true));
     }
@@ -523,7 +523,7 @@ pub(super) async fn import_user(
     rewrite_user_library_configuration(&mut configuration, source_library_targets);
     if let Some(configuration) = configuration.as_object_mut() {
         configuration.insert(
-            "LingerEmbyImport".into(),
+            "LinlangEmbyImport".into(),
             json!({ "ServerId": source_server_id, "UserId": source_user.id }),
         );
     }
@@ -601,7 +601,7 @@ pub(super) fn rewrite_user_library_configuration(
     };
     for key in [
         "OrderedViews",
-        "LingerLibraryDisplayOrder",
+        "LinlangLibraryDisplayOrder",
         "LatestItemsExcludes",
         "MyMediaExcludes",
     ] {

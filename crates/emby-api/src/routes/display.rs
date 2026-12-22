@@ -77,7 +77,11 @@ fn display_response_id(state: &ApiState, id: &str, client: Option<&str>) -> Stri
     if client.is_some_and(|value| value.eq_ignore_ascii_case("emby")) {
         Uuid::new_v5(
             &Uuid::NAMESPACE_OID,
-            format!("linger:display-preferences:emby:{}", state.config.server_id).as_bytes(),
+            format!(
+                "linlang:display-preferences:emby:{}",
+                state.config.server_id
+            )
+            .as_bytes(),
         )
         .simple()
         .to_string()

@@ -52,7 +52,7 @@ pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> AppResult<()> {
         .and_then(|name| name.to_str())
         .unwrap_or("metadata.nfo");
     let temporary_path = path.with_file_name(format!(
-        ".{file_name}.linger-{}.tmp",
+        ".{file_name}.linlang-{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
     let result = async {
@@ -84,10 +84,25 @@ pub fn nfo_path_for_media(media_path: &Path) -> std::path::PathBuf {
     media_path.with_extension("nfo")
 }
 
+/// Determine the canonical NFO path for any media item type:
+/// - `Series` folder -> `<dir>/tvshow.nfo`
+/// - `Season` folder -> `<dir>/season.nfo`
+/// - File-backed items (`Movie`, `Episode`, `Video`, ...) -> `<stem>.nfo`
+pub fn nfo_path_for_media_item(media_path: &Path, item_type: &str) -> std::path::PathBuf {
+    if item_type.eq_ignore_ascii_case("Series") {
+        media_path.join("tvshow.nfo")
+    } else if item_type.eq_ignore_ascii_case("Season") {
+        media_path.join("season.nfo")
+    } else {
+        nfo_path_for_media(media_path)
+    }
+}
+
 /// Build the NFO XML string.
 fn build_nfo_xml(data: &NfoWriteData) -> String {
     let root = match data.item_type.as_str() {
         "tvshow" | "series" => "tvshow",
+        "season" | "Season" => "season",
         "episodedetails" | "episode" => "episodedetails",
         _ => "movie",
     };
@@ -269,5 +284,20 @@ mod tests {
         assert!(content.contains("<title>Replacement</title>"));
         let entries = std::fs::read_dir(directory.path()).unwrap().count();
         assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn season_root_element_uses_season_tag() {
+        let data = NfoWriteData {
+            item_type: "season".into(),
+            title: Some("Season 1".into()),
+            ..Default::default()
+        };
+        let xml = build_nfo_xml(&data);
+        assert!(
+            xml.contains("<season>"),
+            "Expected <season> root, got: {xml}"
+        );
+        assert!(xml.contains("</season>"));
     }
 }

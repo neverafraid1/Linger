@@ -16,7 +16,6 @@ bytes = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
@@ -30,5 +29,4 @@ ffmpeg-next = { version = "9", default-features = false, features = ["codec", "f
 ffmpeg-static = ["ffmpeg-next/static"]
 
 [dev-dependencies]
-proptest = { workspace = true }
 tokio = { workspace = true }

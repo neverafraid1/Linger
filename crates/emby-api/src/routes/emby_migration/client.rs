@@ -10,12 +10,13 @@ pub(super) struct SourceEmby {
 
 pub(super) static SOURCE_EMBY_HTTP_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
     Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(90))
         // Never forward the source API key through an arbitrary redirect.
         // Administrators should enter the final Emby base URL explicitly.
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Linger Emby Migration")
+        .user_agent("Linlang Emby Migration")
         .build()
         .map_err(|error| error.to_string())
 });
@@ -212,7 +213,7 @@ impl SourceEmby {
             .append_pair("Recursive", "true")
             .append_pair("IncludeItemTypes", include_types)
             // Emby may group multiple physical versions at the query layer.
-            // Import each version so Linger can rebuild the same canonical
+            // Import each version so Linlang can rebuild the same canonical
             // work with independently addressable media sources.
             .append_pair("GroupItems", "false")
             .append_pair("EnableTotalRecordCount", "true")

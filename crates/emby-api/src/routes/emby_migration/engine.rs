@@ -10,6 +10,7 @@ pub(super) async fn run_import_job(
 ) {
     let _permit = permit;
     let db = state.db.clone();
+    let broadcast_state = state.clone();
     if let Err(error) = import_jobs::mark_running(&db, job_id).await {
         tracing::error!(%job_id, %error, "Cannot mark Emby import job as running");
         if let Err(record_error) =
@@ -17,8 +18,27 @@ pub(super) async fn run_import_job(
         {
             tracing::warn!(%job_id, %record_error, "Cannot mark Emby import job as failed");
         }
+        broadcast_state.broadcast_admin_ws(emby_core::state::WsMessage {
+            message_type: "EmbyMigrationProgress".into(),
+            data: json!({
+                "JobId": job_id,
+                "State": "Failed",
+                "Done": true,
+                "Error": "无法启动后台导入任务",
+            }),
+            message_id: Uuid::new_v4().to_string(),
+        });
         return;
     }
+    broadcast_state.broadcast_admin_ws(emby_core::state::WsMessage {
+        message_type: "EmbyMigrationProgress".into(),
+        data: json!({
+            "JobId": job_id,
+            "State": "Running",
+            "Done": false,
+        }),
+        message_id: Uuid::new_v4().to_string(),
+    });
     let output = stream! {
         let mut progress = MigrationProgress {
             phase: "connect".into(),
@@ -113,7 +133,7 @@ pub(super) async fn run_import_job(
                 yield Ok(progress.line());
                 continue;
             }
-            if let Err(error) = library::validate_library_paths(&target_paths) {
+            if let Err(error) = library::validate_library_paths(&target_paths).await {
                 progress.failed += 1;
                 progress.processed += 1;
                 progress.message = format!("跳过媒体库 {}：{}", source_library.name, error);
@@ -127,7 +147,7 @@ pub(super) async fn run_import_job(
                     &state.db,
                     job_id,
                     &source_library.id,
-                    "Linger 目标路径无效或不可访问",
+                    "Linlang 目标路径无效或不可访问",
                 )
                 .await
                 {
@@ -365,7 +385,7 @@ pub(super) async fn run_import_job(
                                 progress.skipped += 1;
                                 progress.processed += 2;
                                 progress.message = format!(
-                                    "未找到对应的 Linger 媒体，已跳过：{name}"
+                                    "未找到对应的 Linlang 媒体，已跳过：{name}"
                                 );
                                 if progress.processed % 25 == 0
                                     || last_item_progress.elapsed() >= Duration::from_millis(200)
@@ -448,6 +468,7 @@ pub(super) async fn run_import_job(
                         progress.phase = "artwork".into();
                         progress.current_name = Some(name.clone());
                         progress.current_type = Some("Image".into());
+                        let had_error = result.is_err();
                         if let Err(error) = result {
                             progress.failed += 1;
                             library_failed = true;
@@ -460,7 +481,13 @@ pub(super) async fn run_import_job(
                                 "正在导入媒体图片：{artwork_processed} / {artwork_total}（{name}）"
                             );
                         }
-                        yield Ok(progress.line());
+                        if had_error
+                            || artwork_processed == artwork_total
+                            || last_item_progress.elapsed() >= Duration::from_millis(200)
+                        {
+                            yield Ok(progress.line());
+                            last_item_progress = Instant::now();
+                        }
                     }
                     progress.message = format!(
                         "媒体库 {}：已处理 {} / {} 个源条目",
@@ -781,6 +808,32 @@ pub(super) async fn run_import_job(
         if let Err(error) = import_jobs::update(&db, job_id, update).await {
             tracing::error!(%job_id, %error, "Cannot persist Emby import progress");
         }
+        let job_state = if progress.done {
+            if progress.error.is_some() {
+                "Failed"
+            } else {
+                "Completed"
+            }
+        } else {
+            "Running"
+        };
+        broadcast_state.broadcast_admin_ws(emby_core::state::WsMessage {
+            message_type: "EmbyMigrationProgress".into(),
+            data: json!({
+                "JobId": job_id,
+                "State": job_state,
+                "Phase": progress.phase,
+                "Processed": progress.processed,
+                "Total": progress.total,
+                "Imported": progress.imported,
+                "Skipped": progress.skipped,
+                "Failed": progress.failed,
+                "Message": progress.message,
+                "Done": progress.done,
+                "Error": progress.error,
+            }),
+            message_id: Uuid::new_v4().to_string(),
+        });
         completed = progress.done;
     }
     if !completed {
@@ -789,5 +842,15 @@ pub(super) async fn run_import_job(
         if let Err(update_error) = import_jobs::mark_failed(&db, job_id, error).await {
             tracing::error!(%job_id, %update_error, "Cannot mark unfinished Emby import as failed");
         }
+        broadcast_state.broadcast_admin_ws(emby_core::state::WsMessage {
+            message_type: "EmbyMigrationProgress".into(),
+            data: json!({
+                "JobId": job_id,
+                "State": "Failed",
+                "Done": true,
+                "Error": error,
+            }),
+            message_id: Uuid::new_v4().to_string(),
+        });
     }
 }

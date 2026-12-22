@@ -191,23 +191,50 @@ async fn list_directory_entries(
             format!("Cannot enumerate directory '{path}': {error}"),
         ))
     })? {
-        let metadata = entry.metadata().await.map_err(|error| {
-            AppError::IoError(std::io::Error::new(
-                error.kind(),
-                format!("Cannot inspect '{}': {error}", entry.path().display()),
-            ))
-        })?;
+        let entry_path = entry.path();
+        // Follow symlinks via `tokio::fs::metadata` (unlike `entry.metadata()`,
+        // which uses `lstat` and hides symlinked mount directories), and skip
+        // dangling/unreadable entries instead of failing the whole listing.
+        let metadata = match tokio::fs::metadata(&entry_path).await {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                tracing::debug!(
+                    path = %entry_path.display(),
+                    kind = ?error.kind(),
+                    %error,
+                    "Skipping unreadable or dangling directory entry"
+                );
+                continue;
+            }
+        };
         let is_dir = metadata.is_dir();
         let is_file = metadata.is_file();
 
         if (is_dir && include_dirs) || (is_file && include_files) {
             entries.push(json!({
                 "Name": entry.file_name().to_string_lossy(),
-                "Path": entry.path().to_string_lossy(),
+                "Path": entry_path.to_string_lossy(),
                 "Type": if is_dir { "Directory" } else { "File" },
             }));
         }
     }
+    entries.sort_by(|left, right| {
+        let left_dir = left.get("Type").and_then(Value::as_str) == Some("Directory");
+        let right_dir = right.get("Type").and_then(Value::as_str) == Some("Directory");
+        let left_name = left
+            .get("Name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let right_name = right
+            .get("Name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        right_dir
+            .cmp(&left_dir)
+            .then_with(|| left_name.cmp(&right_name))
+    });
     Ok(json_text_response(Value::Array(entries).to_string()))
 }
 
@@ -276,7 +303,7 @@ async fn get_parent_path(
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/".to_string());
-    Ok(json_text_response(parent))
+    Ok(axum::Json(parent).into_response())
 }
 
 async fn list_network_devices(

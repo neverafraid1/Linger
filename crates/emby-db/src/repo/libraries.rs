@@ -82,28 +82,28 @@ pub async fn update(
 }
 
 /// Atomically read, mutate, and persist a library's `paths` and/or `options`
-/// JSONB columns under a `FOR UPDATE` row lock so concurrent path/option edits
-/// cannot lose updates.
+/// JSONB columns under a `FOR UPDATE` row lock inside an existing transaction.
 ///
 /// Returns `Ok(None)` when the library row does not exist; `Ok(Some(changed))`
 /// when found (where `changed` is `false` if `mutate` returned `Ok(None)`).
-pub async fn update_locked_with<F>(pool: &PgPool, id: Uuid, mutate: F) -> AppResult<Option<bool>>
+pub async fn update_locked_with_tx<F>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    mutate: F,
+) -> AppResult<Option<bool>>
 where
     F: FnOnce(&LibraryRow) -> AppResult<Option<(Option<JsonValue>, Option<JsonValue>)>>,
 {
-    let mut tx = pool.begin().await?;
     let Some(row) = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
         "SELECT {SELECT_COLS} FROM libraries WHERE id = $1 FOR UPDATE"
     ))
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?
     else {
-        tx.rollback().await?;
         return Ok(None);
     };
     let Some((paths, options)) = mutate(&row)? else {
-        tx.rollback().await?;
         return Ok(Some(false));
     };
     sqlx::query(
@@ -115,10 +115,29 @@ where
     .bind(id)
     .bind(paths)
     .bind(options)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(Some(true))
+}
+
+/// Atomically read, mutate, and persist a library's `paths` and/or `options`
+/// JSONB columns under a `FOR UPDATE` row lock so concurrent path/option edits
+/// cannot lose updates.
+///
+/// Returns `Ok(None)` when the library row does not exist; `Ok(Some(changed))`
+/// when found (where `changed` is `false` if `mutate` returned `Ok(None)`).
+pub async fn update_locked_with<F>(pool: &PgPool, id: Uuid, mutate: F) -> AppResult<Option<bool>>
+where
+    F: FnOnce(&LibraryRow) -> AppResult<Option<(Option<JsonValue>, Option<JsonValue>)>>,
+{
+    let mut tx = pool.begin().await?;
+    let outcome = update_locked_with_tx(&mut tx, id, mutate).await?;
+    if outcome == Some(true) {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(outcome)
 }
 
 pub async fn touch_scan(pool: &PgPool, id: Uuid) -> AppResult<()> {
@@ -134,37 +153,33 @@ pub async fn touch_scan(pool: &PgPool, id: Uuid) -> AppResult<()> {
 /// this library), returning removed paths for post-commit file cleanup.
 pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
     let mut tx = pool.begin().await?;
-    let removed_images: Vec<String> = sqlx::query_scalar(
-        r#"DELETE FROM images
-           WHERE (owner_type = 'Library' AND owner_id = $1)
-              OR (owner_type = 'Entity' AND owner_id IN (
-                  SELECT id FROM media_entities WHERE library_id = $1
-              ))
-           RETURNING path"#,
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
+    sqlx::query("SELECT id FROM libraries WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let entity_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM media_entities WHERE library_id = $1 ORDER BY id")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    // Delete library first (cascading media_entities) before deleting polymorphic
+    // `images` rows so the global `media_entities -> images` lock order holds.
     sqlx::query("DELETE FROM libraries WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    let removed_images: Vec<String> = sqlx::query_scalar(
+        r#"DELETE FROM images
+           WHERE (owner_type = 'Library' AND owner_id = $1)
+              OR (owner_type = 'Entity' AND owner_id = ANY($2))
+           RETURNING path"#,
+    )
+    .bind(id)
+    .bind(&entity_ids)
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(removed_images)
-}
-
-pub async fn find_by_path_prefix(pool: &PgPool, path: &str) -> AppResult<Option<LibraryRow>> {
-    let row = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
-        r#"SELECT {SELECT_COLS} FROM libraries
-           WHERE EXISTS (
-               SELECT 1 FROM jsonb_array_elements_text(paths) AS p
-               WHERE $1 LIKE p || '%'
-           ) LIMIT 1"#
-    ))
-    .bind(path)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
 }
 
 pub async fn get_options_and_type_for_version(

@@ -35,7 +35,7 @@ pub(crate) async fn serve_person_image(
         Err(error) => return error.into_response(),
     };
 
-    let (image_url, tag) = match source {
+    let (identity_key, image_url, tag) = match source {
         PersonImageSource::Local { path, tag } => {
             return serve_local_person_image(
                 state,
@@ -48,7 +48,11 @@ pub(crate) async fn serve_person_image(
             )
             .await;
         }
-        PersonImageSource::Remote { image_url, tag } => (image_url, tag),
+        PersonImageSource::Remote {
+            identity_key,
+            image_url,
+            tag,
+        } => (identity_key, image_url, tag),
         PersonImageSource::Placeholder { tag } => {
             return person_placeholder_image_response(
                 state,
@@ -78,10 +82,6 @@ pub(crate) async fn serve_person_image(
     // before that lock and otherwise fans out once per concurrent client.
     let download_lock = (include_body || q.needs_render())
         .then(|| state.remote_image_download_lock(remote_person_download_key(&tag, q)));
-    let download_lock = match download_lock {
-        Some(lock) => Some(lock.await),
-        None => None,
-    };
     let _download_guard = match download_lock.as_ref() {
         Some(lock) => Some(lock.lock().await),
         None => None,
@@ -120,6 +120,51 @@ pub(crate) async fn serve_person_image(
                 match read_remote_image_bytes(resp).await {
                     Ok(bytes) => {
                         drop(download_permit);
+                        if let Some(identity_key) = identity_key.as_deref() {
+                            let format = format_from_content_type(&source_mime)
+                                .unwrap_or_else(|| infer_image_format(&bytes));
+                            let content_tag = emby_metadata::images::image_content_tag(&bytes);
+                            match emby_metadata::images::store_image_blob(
+                                &state.config.cache_dir,
+                                &bytes,
+                                Some(&source_mime),
+                                Some(format),
+                            )
+                            .await
+                            {
+                                Ok(stored) => {
+                                    let path_str = stored.path.to_string_lossy().into_owned();
+                                    match emby_db::repo::people::set_local_image(
+                                        &state.db,
+                                        identity_key,
+                                        &path_str,
+                                        &content_tag,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(old_path)) if old_path != path_str => {
+                                            remove_unreferenced_image_paths(state, &[old_path])
+                                                .await;
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                person = identity_key,
+                                                %error,
+                                                "Cannot persist downloaded person portrait path"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        person = identity_key,
+                                        %error,
+                                        "Cannot cache downloaded person portrait blob locally"
+                                    );
+                                }
+                            }
+                        }
                         match render_cached_stored_image(state, &tag, bytes, &source_mime, q).await
                         {
                             Ok(rendered) => Some(rendered),
@@ -214,9 +259,18 @@ pub(super) fn remote_person_image_response(
 }
 
 pub(super) enum PersonImageSource {
-    Local { path: String, tag: String },
-    Remote { image_url: String, tag: String },
-    Placeholder { tag: String },
+    Local {
+        path: String,
+        tag: String,
+    },
+    Remote {
+        identity_key: Option<String>,
+        image_url: String,
+        tag: String,
+    },
+    Placeholder {
+        tag: String,
+    },
 }
 
 pub(super) async fn find_person_image_source(
@@ -269,7 +323,11 @@ pub(super) async fn find_person_image_source(
             .person
             .primary_image_tag
             .unwrap_or_else(|| stable_tag(&image_url));
-        return Ok(Some(PersonImageSource::Remote { image_url, tag }));
+        return Ok(Some(PersonImageSource::Remote {
+            identity_key: record.person.id,
+            image_url,
+            tag,
+        }));
     }
 
     let seed = record

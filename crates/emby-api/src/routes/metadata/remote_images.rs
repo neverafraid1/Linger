@@ -30,16 +30,6 @@ pub(super) async fn get_remote_images(
     };
     let item_id = row.id;
 
-    let rt = state.runtime_config.read().await;
-    let tmdb_key = non_empty_config_value(rt.tmdb_api_key.clone())
-        .or_else(|| non_empty_config_value(state.config.tmdb_api_key.clone()));
-    let tvdb_key = non_empty_config_value(rt.tvdb_api_key.clone())
-        .or_else(|| non_empty_config_value(state.config.tvdb_api_key.clone()));
-    let fanart_key = non_empty_config_value(rt.fanart_api_key.clone())
-        .or_else(|| non_empty_config_value(state.config.fanart_api_key.clone()));
-    let proxy_url = rt.http_proxy.clone();
-    drop(rt);
-
     // 从 provider_ids 获取 TMDB ID
     let provider_ids: std::collections::HashMap<String, String> =
         serde_json::from_value(row.provider_ids.clone()).unwrap_or_default();
@@ -96,6 +86,7 @@ pub(super) async fn get_remote_images(
     };
 
     let lib_opts = item_library_options(&state.db, item_id).await?;
+    let providers = metadata_provider_config(&state, &lib_opts).await.providers;
     let scrape_opts = scrape_options_from_library_options(&lib_opts, &row.r#type);
     let provider_order = remote_image_provider_order(
         &scrape_opts.image_fetcher_order,
@@ -111,41 +102,28 @@ pub(super) async fn get_remote_images(
         }
         match provider_kind {
             RemoteImageProvider::TheMovieDb => {
-                let (Some(key), Some(id)) = (tmdb_key.as_ref(), tmdb_id.as_ref()) else {
-                    if tmdb_key.is_none() {
+                let (Some(provider), Some(id)) = (providers.tmdb.as_ref(), tmdb_id.as_ref()) else {
+                    if providers.tmdb.is_none() {
                         provider_errors.push("TheMovieDb API key is not configured".to_owned());
                     } else {
                         tracing::debug!(item_id = %item_id, "Skipping TheMovieDb remote images because the item has no TMDB identifier");
                     }
                     continue;
                 };
-                let provider = emby_metadata::tmdb::TmdbProvider::with_proxy(
-                    key.clone(),
-                    5,
-                    proxy_url.as_deref(),
-                )
-                .with_shared_rate_limiter(state.tmdb_semaphore.clone());
                 match provider.get_images(id, media_type).await {
                     Ok(found) => images.extend(found),
                     Err(error) => provider_errors.push(format!("TheMovieDb: {error}")),
                 }
             }
             RemoteImageProvider::TheTvDb => {
-                let (Some(key), Some(id)) = (tvdb_key.as_ref(), tvdb_id.as_ref()) else {
-                    if tvdb_key.is_none() {
+                let (Some(provider), Some(id)) = (providers.tvdb.as_ref(), tvdb_id.as_ref()) else {
+                    if providers.tvdb.is_none() {
                         provider_errors.push("TheTVDB API key is not configured".to_owned());
                     } else {
                         tracing::debug!(item_id = %item_id, "Skipping TheTVDB remote images because the item has no TVDB identifier");
                     }
                     continue;
                 };
-                let provider = emby_metadata::tvdb::TvdbProvider::with_proxy(
-                    key.clone(),
-                    3,
-                    proxy_url.as_deref(),
-                )
-                .with_shared_rate_limiter(state.tvdb_semaphore.clone())
-                .with_shared_token(state.tvdb_token.clone());
                 match provider.get_images(id, media_type).await {
                     Ok(found) => images.extend(found),
                     Err(error) => provider_errors.push(format!("TheTVDB: {error}")),
@@ -159,20 +137,14 @@ pub(super) async fn get_remote_images(
                     | emby_metadata::provider::MediaType::Episode => tvdb_id.as_ref(),
                     emby_metadata::provider::MediaType::Person => None,
                 };
-                let (Some(key), Some(id)) = (fanart_key.as_ref(), fanart_id) else {
-                    if fanart_key.is_none() {
+                let (Some(provider), Some(id)) = (providers.fanart.as_ref(), fanart_id) else {
+                    if providers.fanart.is_none() {
                         provider_errors.push("FanArt API key is not configured".to_owned());
                     } else {
                         tracing::debug!(item_id = %item_id, "Skipping FanArt remote images because the item has no compatible provider identifier");
                     }
                     continue;
                 };
-                let provider = emby_metadata::fanart::FanartProvider::with_proxy(
-                    key.clone(),
-                    3,
-                    proxy_url.as_deref(),
-                )
-                .with_shared_rate_limiter(state.fanart_semaphore.clone());
                 match provider.get_images(id, media_type).await {
                     Ok(found) => images.extend(found),
                     Err(error) => provider_errors.push(format!("FanArt: {error}")),
@@ -209,13 +181,13 @@ pub(super) async fn get_collection_remote_images(
     let Some(tmdb_id) = provider_ids.get("Tmdb") else {
         return Ok(remote_images_payload(Vec::new(), query, vec!["TheMovieDb"]));
     };
-    let provider_cfg = metadata_provider_config(state).await;
-    let Some(key) = provider_cfg.tmdb_key else {
+    let Some(provider) = metadata_provider_config(state, &Value::Null)
+        .await
+        .providers
+        .tmdb
+    else {
         return Ok(remote_images_payload(Vec::new(), query, vec!["TheMovieDb"]));
     };
-    let provider =
-        emby_metadata::tmdb::TmdbProvider::with_proxy(key, 5, provider_cfg.proxy_url.as_deref())
-            .with_shared_rate_limiter(state.tmdb_semaphore.clone());
     let images = match provider.get_collection_images(tmdb_id).await {
         Ok(images) => images,
         Err(error) => {
@@ -423,19 +395,17 @@ pub(super) async fn download_remote_image(
     }
     let item_id = parse_metadata_download_resource_id(&state, &id).await?;
 
-    let owner_type = if emby_db::repo::items::get_by_id(&state.db, item_id)
-        .await?
-        .is_some()
-    {
-        "Item"
-    } else if emby_db::repo::collections::get_by_id(&state.db, item_id)
-        .await?
-        .is_some()
-    {
-        "Collection"
-    } else {
-        return Err(metadata_requested_item_not_found_error());
-    };
+    let (owner_type, storage_type, storage_id) =
+        if let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? {
+            ("Item", "Entity", item.entity_id)
+        } else if emby_db::repo::collections::get_by_id(&state.db, item_id)
+            .await?
+            .is_some()
+        {
+            ("Collection", "Collection", item_id)
+        } else {
+            return Err(metadata_requested_item_not_found_error());
+        };
 
     let body = body.map(|Json(value)| value).unwrap_or_default();
     let url = query
@@ -464,65 +434,34 @@ pub(super) async fn download_remote_image(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "Primary".to_string());
-    let task_state = state.clone();
     let download_key = format!(
-        "remote-image:{}:{}:{}:0",
-        owner_type,
-        item_id,
+        "remote-image:{storage_type}:{storage_id}:{}:{url}",
         image_type.to_ascii_lowercase()
     );
-    let Some(download_claim) = state.try_claim_remote_image_download(download_key.clone()) else {
+    let Some(download_claim) = state.try_claim_remote_image_download(download_key) else {
+        if query.wait {
+            return Err(AppError::PlainText {
+                status: StatusCode::CONFLICT,
+                message: "该图片正在下载，请稍后重试".into(),
+            });
+        }
         tracing::debug!(%item_id, image_type, "Remote image download is already queued or running");
         return Ok(StatusCode::NO_CONTENT);
     };
 
-    tokio::spawn(async move {
+    let download = async move {
         let _download_claim = download_claim;
-        let result = async {
-            // The endpoint acknowledges immediately like Emby.  The worker
-            // itself is still bounded and coalesced so repeated clicks cannot
-            // issue duplicate upstream downloads or race cache writes.
-            let download_lock = task_state
-                .remote_image_download_lock(download_key.clone())
-                .await;
-            let _download_lock_guard = download_lock.lock().await;
-            let _download_permit = task_state.acquire_remote_image_download_permit().await?;
-            let response = crate::routes::images::send_remote_image_request(
-                &task_state,
-                reqwest::Method::GET,
-                &url,
-            )
-            .await?;
-            if !response.status().is_success() {
-                return Err(AppError::InternalError(format!(
-                    "Image download returned HTTP {} for '{url}'",
-                    response.status()
-                )));
+        save_remote_image(&state, owner_type, item_id, &image_type, None, &url).await
+    };
+    if query.wait {
+        download.await?;
+    } else {
+        tokio::spawn(async move {
+            if let Err(error) = download.await {
+                tracing::warn!("Failed to download image for {item_id}: {error}");
             }
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            let bytes = crate::routes::images::read_remote_image_bytes(response).await?;
-            crate::routes::images::save_image_bytes(
-                &task_state,
-                owner_type,
-                item_id,
-                &image_type,
-                0,
-                &bytes,
-                content_type.as_deref(),
-            )
-            .await
-        }
-        .await;
-
-        match result {
-            Ok(()) => tracing::info!("Downloaded image {image_type} for item {item_id}"),
-            Err(error) => tracing::warn!("Failed to download image for {item_id}: {error}"),
-        }
-    });
+        });
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -530,12 +469,12 @@ pub(super) async fn download_remote_image(
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 pub(super) struct DownloadRemoteImageQuery {
+    pub(super) wait: bool,
     pub(super) image_url: Option<String>,
     #[serde(rename = "Type")]
     pub(super) image_type: Option<String>,
     #[allow(dead_code)]
     pub(super) provider_name: Option<String>,
-    #[allow(dead_code)]
     pub(super) url: Option<String>,
 }
 

@@ -44,7 +44,7 @@ include!(concat!(
     "/openapi_query_parameter_names.rs"
 ));
 
-// Emby/Linger query parameter names not enumerated individually on every
+// Emby/Linlang query parameter names not enumerated individually on every
 // OpenAPI operation (sorted by ASCII-lowercase key).
 const EXTRA_CANONICAL_QUERY_NAMES: &[(&str, &str)] = &[
     ("apikey", "ApiKey"),
@@ -84,6 +84,11 @@ const IMPLEMENTED_BOOLEAN_QUERY_ROUTES: &[BooleanQueryRoute] = &[
         method: "GET",
         shape: "/Users/{}/Suggestions",
         parameters: &["EnableTotalRecordCount"],
+    },
+    BooleanQueryRoute {
+        method: "POST",
+        shape: "/Items/{}/RemoteImages/Download",
+        parameters: &["Wait"],
     },
     BooleanQueryRoute {
         method: "POST",
@@ -151,7 +156,7 @@ fn normalize_emby_query_parameters(
         .map(path_template_shape);
     let is_internal_admin_route = matched_path.is_some_and(|path| {
         path.split('/')
-            .any(|segment| segment.eq_ignore_ascii_case("linger"))
+            .any(|segment| segment.eq_ignore_ascii_case("linlang"))
     });
     let boolean_parameters = boolean_query_parameters(method, route_shape.as_deref());
     let integer_parameters = integer_query_parameters(method, route_shape.as_deref());
@@ -642,6 +647,15 @@ mod tests {
     #[test]
     fn scopes_boolean_parsing_to_the_matched_emby_route() {
         assert_eq!(
+            normalize_emby_query_parameters(
+                "wait=True",
+                &Method::POST,
+                Some("/emby/Items/{id}/RemoteImages/Download"),
+            )
+            .unwrap(),
+            "Wait=true"
+        );
+        assert_eq!(
             normalize_emby_query_parameters("IsFolder=wat", &Method::GET, Some("/System/Info"))
                 .unwrap(),
             "IsFolder=wat"
@@ -789,12 +803,12 @@ mod tests {
             .unwrap(),
             "ParentId=42&SortBy=CommunityRating%2CSortName&SortOrder=descending&IncludeItemTypes=Movie&Fields=Overview,Genres"
         );
-        // Internal Linger admin routes keep their raw parameter names verbatim.
+        // Internal Linlang admin routes keep their raw parameter names verbatim.
         assert_eq!(
             normalize_emby_query_parameters(
                 "parentId=42&limit=5",
                 &Method::GET,
-                Some("/linger/admin/jobs"),
+                Some("/linlang/admin/jobs"),
             )
             .unwrap(),
             "parentId=42&limit=5"

@@ -178,6 +178,16 @@ impl MetadataProvider for FanartProvider {
                     self.name(),
                     None,
                 );
+                append_images(&value, &mut images, "moviedisc", "Disc", self.name(), None);
+                append_images(
+                    &value,
+                    &mut images,
+                    "hdmovieclearart",
+                    "Art",
+                    self.name(),
+                    None,
+                );
+                append_images(&value, &mut images, "movieart", "Art", self.name(), None);
             }
             MediaType::Series => {
                 append_images(
@@ -200,6 +210,8 @@ impl MetadataProvider for FanartProvider {
                 append_images(&value, &mut images, "clearlogo", "Logo", self.name(), None);
                 append_images(&value, &mut images, "tvthumb", "Thumb", self.name(), None);
                 append_images(&value, &mut images, "tvbanner", "Banner", self.name(), None);
+                append_images(&value, &mut images, "hdclearart", "Art", self.name(), None);
+                append_images(&value, &mut images, "clearart", "Art", self.name(), None);
             }
             MediaType::Season => {
                 append_images(

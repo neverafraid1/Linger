@@ -167,23 +167,24 @@ pub async fn get_tv_folder_counts(
 
     if !series_ids.is_empty() {
         let rows = sqlx::query_as::<_, TvFolderCountRow>(
-            r#"WITH watched_entities AS (
-                   SELECT DISTINCT v.entity_id
-                   FROM user_item_data u
-                   JOIN media_versions v ON v.id = u.item_id
-                   WHERE u.user_id = $2 AND u.played = TRUE
-               )
-               SELECT target.id AS item_id,
+            r#"SELECT target.id AS item_id,
                       0::BIGINT AS child_count,
                       0::BIGINT AS recursive_item_count,
                       COUNT(entity.id) FILTER (WHERE entity.type = 'Season')::BIGINT AS series_season_count,
                       COUNT(entity.id) FILTER (WHERE entity.type = 'Episode')::BIGINT AS series_episode_count,
                       COUNT(entity.id) FILTER (
-                          WHERE entity.type = 'Episode' AND watched.entity_id IS NULL
+                          WHERE entity.type = 'Episode'
+                            AND NOT EXISTS (
+                                SELECT 1
+                                FROM media_versions v
+                                JOIN user_item_data u ON u.item_id = v.id
+                                WHERE v.entity_id = entity.id
+                                  AND u.user_id = $2
+                                  AND u.played = TRUE
+                            )
                       )::BIGINT AS unplayed_item_count
                FROM unnest($1::uuid[]) AS target(id)
                LEFT JOIN media_entities entity ON entity.series_id = target.id
-               LEFT JOIN watched_entities watched ON watched.entity_id = entity.id
                GROUP BY target.id"#,
         )
         .bind(series_ids)
@@ -197,23 +198,25 @@ pub async fn get_tv_folder_counts(
 
     if !season_ids.is_empty() {
         let rows = sqlx::query_as::<_, TvFolderCountRow>(
-            r#"WITH watched_entities AS (
-                   SELECT DISTINCT v.entity_id
-                   FROM user_item_data u
-                   JOIN media_versions v ON v.id = u.item_id
-                   WHERE u.user_id = $2 AND u.played = TRUE
-               )
-               SELECT target.id AS item_id,
+            r#"SELECT target.id AS item_id,
                       COUNT(entity.id)::BIGINT AS child_count,
                       COUNT(entity.id)::BIGINT AS recursive_item_count,
                       0::BIGINT AS series_season_count,
                       0::BIGINT AS series_episode_count,
-                      COUNT(entity.id) FILTER (WHERE watched.entity_id IS NULL)::BIGINT AS unplayed_item_count
+                      COUNT(entity.id) FILTER (
+                          WHERE NOT EXISTS (
+                              SELECT 1
+                              FROM media_versions v
+                              JOIN user_item_data u ON u.item_id = v.id
+                              WHERE v.entity_id = entity.id
+                                AND u.user_id = $2
+                                AND u.played = TRUE
+                          )
+                      )::BIGINT AS unplayed_item_count
                FROM unnest($1::uuid[]) AS target(id)
                LEFT JOIN media_entities entity
                  ON entity.type = 'Episode'
                 AND (entity.parent_id = target.id OR entity.season_id = target.id)
-               LEFT JOIN watched_entities watched ON watched.entity_id = entity.id
                GROUP BY target.id"#,
         )
         .bind(season_ids)
@@ -269,59 +272,8 @@ pub async fn get_next_up_for_series(
     start_index: i64,
     limit: i64,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
     let rating_expression = inherited_parental_rating_value_sql("media_items");
-    let total_sql = format!(
-        r#"
-        WITH latest_watched AS (
-            SELECT
-                COALESCE(media_items.parent_index_number, 0) * 100000
-                + COALESCE(media_items.index_number, 0) AS watched_order
-            FROM media_versions version
-            JOIN media_entities media_items ON media_items.id = version.entity_id
-            JOIN user_item_data uid ON uid.item_id = version.id AND uid.user_id = $1
-            WHERE media_items.type = 'Episode'
-              AND media_items.series_id = $2
-              AND version.library_id = ANY($3)
-              AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
-                   CASE WHEN $6 THEN linger_normalized_text_array(media_items.tags) ?| $5
-                        ELSE NOT (linger_normalized_text_array(media_items.tags) ?| $5) END)
-              AND uid.played = TRUE
-              AND uid.last_played_date IS NOT NULL
-              AND COALESCE(media_items.parent_index_number, 0) > 0
-            ORDER BY uid.last_played_date DESC,
-                     COALESCE(media_items.parent_index_number, 0) * 100000
-                         + COALESCE(media_items.index_number, 0) ASC,
-                     version.id ASC
-            LIMIT 1
-        )
-        SELECT COUNT(*)
-        FROM media_versions version
-        JOIN media_entities media_items ON media_items.id = version.entity_id
-        CROSS JOIN latest_watched watched
-        WHERE media_items.type = 'Episode'
-          AND media_items.series_id = $2
-          AND version.library_id = ANY($3)
-          AND COALESCE(media_items.parent_index_number, 0) > 0
-          AND (
-              COALESCE(media_items.parent_index_number, 0) * 100000
-              + COALESCE(media_items.index_number, 0)
-          ) > watched.watched_order
-          AND ($4::INTEGER IS NULL OR ($4::INTEGER >= 0 AND ({rating_expression}) <= $4))
-          AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
-               CASE WHEN $6 THEN linger_normalized_text_array(media_items.tags) ?| $5
-                    ELSE NOT (linger_normalized_text_array(media_items.tags) ?| $5) END)
-        "#
-    );
-    let total = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(total_sql))
-        .bind(user_id)
-        .bind(series_id)
-        .bind(visible_library_ids)
-        .bind(rating_limit)
-        .bind(policy_tags)
-        .bind(policy_inclusive)
-        .fetch_one(pool)
-        .await?;
-
     let rows_sql = format!(
         r#"
         WITH latest_watched AS (
@@ -335,8 +287,8 @@ pub async fn get_next_up_for_series(
               AND media_items.series_id = $2
               AND version.library_id = ANY($3)
               AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
-                   CASE WHEN $6 THEN linger_normalized_text_array(media_items.tags) ?| $5
-                        ELSE NOT (linger_normalized_text_array(media_items.tags) ?| $5) END)
+                   CASE WHEN $6 THEN linlang_normalized_text_array(media_items.tags) ?| $5
+                        ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $5) END)
               AND uid.played = TRUE
               AND uid.last_played_date IS NOT NULL
               AND COALESCE(media_items.parent_index_number, 0) > 0
@@ -347,11 +299,12 @@ pub async fn get_next_up_for_series(
             LIMIT 1
         )
         SELECT {SELECT_COLS}
-        FROM media_versions version
-        JOIN media_entities media_items ON media_items.id = version.entity_id
+        FROM media_entities media_items
+        JOIN media_versions version ON version.id = media_items.primary_version_id
         CROSS JOIN latest_watched watched
         WHERE media_items.type = 'Episode'
           AND media_items.series_id = $2
+          AND media_items.primary_version_id IS NOT NULL
           AND version.library_id = ANY($3)
           AND COALESCE(media_items.parent_index_number, 0) > 0
           AND (
@@ -360,8 +313,8 @@ pub async fn get_next_up_for_series(
           ) > watched.watched_order
           AND ($4::INTEGER IS NULL OR ($4::INTEGER >= 0 AND ({rating_expression}) <= $4))
           AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
-               CASE WHEN $6 THEN linger_normalized_text_array(media_items.tags) ?| $5
-                    ELSE NOT (linger_normalized_text_array(media_items.tags) ?| $5) END)
+               CASE WHEN $6 THEN linlang_normalized_text_array(media_items.tags) ?| $5
+                    ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $5) END)
         ORDER BY COALESCE(media_items.parent_index_number, 0) ASC,
                  COALESCE(media_items.index_number, 0) ASC,
                  media_items.sort_name ASC,
@@ -369,17 +322,75 @@ pub async fn get_next_up_for_series(
         LIMIT $7 OFFSET $8
         "#,
     );
+    let safe_limit = limit.max(0);
+    let safe_start = start_index.max(0);
     let rows = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(rows_sql))
         .bind(user_id)
         .bind(series_id)
         .bind(visible_library_ids)
         .bind(rating_limit)
-        .bind(policy_tags)
+        .bind(normalized_tags.as_deref())
         .bind(policy_inclusive)
-        .bind(limit.max(0))
-        .bind(start_index.max(0))
+        .bind(safe_limit)
+        .bind(safe_start)
         .fetch_all(pool)
         .await?;
+    let total = if safe_start == 0 && (rows.len() as i64) < safe_limit {
+        rows.len() as i64
+    } else {
+        let total_sql = format!(
+            r#"
+            WITH latest_watched AS (
+                SELECT
+                    COALESCE(media_items.parent_index_number, 0) * 100000
+                    + COALESCE(media_items.index_number, 0) AS watched_order
+                FROM media_versions version
+                JOIN media_entities media_items ON media_items.id = version.entity_id
+                JOIN user_item_data uid ON uid.item_id = version.id AND uid.user_id = $1
+                WHERE media_items.type = 'Episode'
+                  AND media_items.series_id = $2
+                  AND version.library_id = ANY($3)
+                  AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
+                       CASE WHEN $6 THEN linlang_normalized_text_array(media_items.tags) ?| $5
+                            ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $5) END)
+                  AND uid.played = TRUE
+                  AND uid.last_played_date IS NOT NULL
+                  AND COALESCE(media_items.parent_index_number, 0) > 0
+                ORDER BY uid.last_played_date DESC,
+                         COALESCE(media_items.parent_index_number, 0) * 100000
+                             + COALESCE(media_items.index_number, 0) ASC,
+                         version.id ASC
+                LIMIT 1
+            )
+            SELECT COUNT(*)
+            FROM media_entities media_items
+            JOIN media_versions version ON version.id = media_items.primary_version_id
+            CROSS JOIN latest_watched watched
+            WHERE media_items.type = 'Episode'
+              AND media_items.series_id = $2
+              AND media_items.primary_version_id IS NOT NULL
+              AND version.library_id = ANY($3)
+              AND COALESCE(media_items.parent_index_number, 0) > 0
+              AND (
+                  COALESCE(media_items.parent_index_number, 0) * 100000
+                  + COALESCE(media_items.index_number, 0)
+              ) > watched.watched_order
+              AND ($4::INTEGER IS NULL OR ($4::INTEGER >= 0 AND ({rating_expression}) <= $4))
+              AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
+                   CASE WHEN $6 THEN linlang_normalized_text_array(media_items.tags) ?| $5
+                        ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $5) END)
+            "#
+        );
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(total_sql))
+            .bind(user_id)
+            .bind(series_id)
+            .bind(visible_library_ids)
+            .bind(rating_limit)
+            .bind(normalized_tags.as_deref())
+            .bind(policy_inclusive)
+            .fetch_one(pool)
+            .await?
+    };
     Ok((rows, total.min(i64::from(i32::MAX)) as i32))
 }
 
@@ -396,6 +407,7 @@ pub async fn get_next_up_global(
     start_index: i64,
     limit: i64,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
+    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
     let rating_expression = inherited_parental_rating_value_sql("m");
     let candidates_cte = format!(
         r#"
@@ -412,8 +424,8 @@ pub async fn get_next_up_global(
               AND m.series_id IS NOT NULL
               AND version.library_id = ANY($2)
               AND ($4::text[] IS NULL OR cardinality($4) = 0 OR
-                   CASE WHEN $5 THEN linger_normalized_text_array(m.tags) ?| $4
-                        ELSE NOT (linger_normalized_text_array(m.tags) ?| $4) END)
+                   CASE WHEN $5 THEN linlang_normalized_text_array(m.tags) ?| $4
+                        ELSE NOT (linlang_normalized_text_array(m.tags) ?| $4) END)
               AND uid.played = TRUE
               AND uid.last_played_date IS NOT NULL
               AND COALESCE(m.parent_index_number, 0) > 0
@@ -427,10 +439,11 @@ pub async fn get_next_up_global(
             SELECT DISTINCT ON (m.series_id)
                 version.id AS item_id,
                 latest_watched.last_played_date
-            FROM media_versions version
-            JOIN media_entities m ON m.id = version.entity_id
+            FROM media_entities m
+            JOIN media_versions version ON version.id = m.primary_version_id
             JOIN latest_watched ON latest_watched.series_id = m.series_id
             WHERE m.type = 'Episode'
+              AND m.primary_version_id IS NOT NULL
               AND version.library_id = ANY($2)
               AND COALESCE(m.parent_index_number, 0) > 0
               AND (
@@ -439,8 +452,8 @@ pub async fn get_next_up_global(
               ) > latest_watched.watched_order
               AND ($3::INTEGER IS NULL OR ($3::INTEGER >= 0 AND ({rating_expression}) <= $3))
               AND ($4::text[] IS NULL OR cardinality($4) = 0 OR
-                   CASE WHEN $5 THEN linger_normalized_text_array(m.tags) ?| $4
-                        ELSE NOT (linger_normalized_text_array(m.tags) ?| $4) END)
+                   CASE WHEN $5 THEN linlang_normalized_text_array(m.tags) ?| $4
+                        ELSE NOT (linlang_normalized_text_array(m.tags) ?| $4) END)
             ORDER BY m.series_id,
                      COALESCE(m.parent_index_number, 0) * 100000
                          + COALESCE(m.index_number, 0) ASC,
@@ -449,16 +462,8 @@ pub async fn get_next_up_global(
         )
         "#,
     );
-    let total_sql = format!("{candidates_cte} SELECT COUNT(*) FROM candidates");
-    let total = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(total_sql))
-        .bind(user_id)
-        .bind(visible_library_ids)
-        .bind(rating_limit)
-        .bind(policy_tags)
-        .bind(policy_inclusive)
-        .fetch_one(pool)
-        .await?;
-
+    let safe_limit = limit.max(0);
+    let safe_start = start_index.max(0);
     let rows_sql = format!(
         r#"
         {candidates_cte}
@@ -476,11 +481,24 @@ pub async fn get_next_up_global(
         .bind(user_id)
         .bind(visible_library_ids)
         .bind(rating_limit)
-        .bind(policy_tags)
+        .bind(normalized_tags.as_deref())
         .bind(policy_inclusive)
-        .bind(limit.max(0))
-        .bind(start_index.max(0))
+        .bind(safe_limit)
+        .bind(safe_start)
         .fetch_all(pool)
         .await?;
+    let total = if safe_start == 0 && (rows.len() as i64) < safe_limit {
+        rows.len() as i64
+    } else {
+        let total_sql = format!("{candidates_cte} SELECT COUNT(*) FROM candidates");
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(total_sql))
+            .bind(user_id)
+            .bind(visible_library_ids)
+            .bind(rating_limit)
+            .bind(normalized_tags.as_deref())
+            .bind(policy_inclusive)
+            .fetch_one(pool)
+            .await?
+    };
     Ok((rows, total.min(i64::from(i32::MAX)) as i32))
 }

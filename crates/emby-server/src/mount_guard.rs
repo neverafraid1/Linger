@@ -11,17 +11,15 @@ pub(crate) fn library_option_bool(options: &serde_json::Value, key: &str, defaul
 
 pub(crate) fn should_extract_media_info_during_scan(
     skip_enrichment: bool,
-    global_scan_extract_media_info: bool,
     options: &serde_json::Value,
 ) -> bool {
     !skip_enrichment
-        && global_scan_extract_media_info
-        && library_option_bool(options, "LingerExtractMediaInfoDuringLibraryScan", true)
+        && library_option_bool(options, "LinlangExtractMediaInfoDuringLibraryScan", false)
 }
 
 pub(crate) fn library_mount_sentinel_file(options: &serde_json::Value) -> Option<String> {
     options
-        .get("LingerMountSentinelFile")
+        .get("LinlangMountSentinelFile")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -64,7 +62,7 @@ pub(crate) fn validate_sentinel_file_name(name: &str) -> Result<&Path, String> {
     match (components.next(), components.next()) {
         (Some(std::path::Component::Normal(_)), None) => Ok(path),
         _ => Err(format!(
-            "Invalid LingerMountSentinelFile '{name}': must be a single file name without path separators"
+            "Invalid LinlangMountSentinelFile '{name}': must be a single file name without path separators"
         )),
     }
 }
@@ -134,7 +132,7 @@ pub(crate) fn evaluate_reconcile_delete_protection(
         && missing_count.saturating_mul(100) > existing_db_count.saturating_mul(max_ratio)
     {
         return Err(format!(
-            "reconcile would delete {missing_count}/{existing_db_count} items (exceeds {max_ratio}% safety ceiling; set LingerAllowMassDelete=true or adjust SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT to override)"
+            "reconcile would delete {missing_count}/{existing_db_count} items (exceeds {max_ratio}% safety ceiling; set LinlangAllowMassDelete=true or adjust SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT to override)"
         ));
     }
     Ok(())

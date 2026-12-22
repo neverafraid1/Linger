@@ -10,7 +10,7 @@ use emby_core::error::{AppError, AppResult};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::process::configure_media_process;
+use crate::process::force_direct_media_network;
 
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const CHAPTER_FRAME_TIMEOUT: Duration = Duration::from_secs(90);
@@ -31,18 +31,13 @@ pub struct ChapterInfo {
 }
 
 /// Extract chapter information from a media file using ffprobe.
-pub async fn probe_chapters(
-    ffprobe_path: &Path,
-    media_path: &Path,
-    environment: &[(String, String)],
-) -> AppResult<Vec<ChapterInfo>> {
+pub async fn probe_chapters(ffprobe_path: &Path, media_path: &Path) -> AppResult<Vec<ChapterInfo>> {
     let mut command = tokio::process::Command::new(ffprobe_path);
-    configure_media_process(
+    force_direct_media_network(
         command
             .args(["-v", "error", "-print_format", "json", "-show_chapters"])
             .arg(media_path)
             .kill_on_drop(true),
-        environment,
     );
     let output = tokio::time::timeout(FFPROBE_TIMEOUT, command.output())
         .await
@@ -122,20 +117,19 @@ pub async fn extract_chapter_images(
     ffmpeg_path: &Path,
     media_path: &Path,
     ffprobe_path: &Path,
-    environment: &[(String, String)],
     cache_dir: &Path,
     item_id: Uuid,
     interval_secs: Option<u32>,
+    cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<Vec<ChapterInfo>> {
-    let mut chapters = probe_chapters(ffprobe_path, media_path, environment).await?;
+    let mut chapters = probe_chapters(ffprobe_path, media_path).await?;
 
     // If no chapters and interval_secs is set, generate at regular intervals
     if chapters.is_empty()
         && let Some(interval) = interval_secs
         && interval > 0
     {
-        chapters =
-            generate_interval_chapters(ffprobe_path, media_path, interval, environment).await?;
+        chapters = generate_interval_chapters(ffprobe_path, media_path, interval).await?;
     }
 
     if chapters.is_empty() {
@@ -157,6 +151,12 @@ pub async fn extract_chapter_images(
     );
 
     for chapter in &mut chapters {
+        if cancelled.is_some_and(|rx| *rx.borrow()) {
+            info!(
+                "Chapter image extraction cancelled for item {item_id}; discarding partial chapter list"
+            );
+            return Ok(Vec::new());
+        }
         let img_path = out_dir.join(format!("chapter_{:04}.jpg", chapter.index));
 
         // Skip if already exists
@@ -177,7 +177,7 @@ pub async fn extract_chapter_images(
         let seek_time = format!("{:.3}", chapter.start_time_secs);
 
         let mut command = tokio::process::Command::new(ffmpeg_path);
-        configure_media_process(
+        force_direct_media_network(
             command
                 .args([
                     "-nostdin",
@@ -206,7 +206,6 @@ pub async fn extract_chapter_images(
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true),
-            environment,
         );
         let status = tokio::time::timeout(CHAPTER_FRAME_TIMEOUT, command.status()).await;
 
@@ -237,9 +236,6 @@ pub async fn extract_chapter_images(
             // cached chapter image.
             let _ = tokio::fs::remove_file(&img_path).await;
         }
-
-        // Small delay to avoid hammering the disk
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     let extracted = chapters.iter().filter(|c| c.image_path.is_some()).count();
@@ -256,16 +252,14 @@ async fn generate_interval_chapters(
     ffprobe_path: &Path,
     media_path: &Path,
     interval_secs: u32,
-    environment: &[(String, String)],
 ) -> AppResult<Vec<ChapterInfo>> {
     // Get video duration
     let mut command = tokio::process::Command::new(ffprobe_path);
-    configure_media_process(
+    force_direct_media_network(
         command
             .args(["-v", "quiet", "-print_format", "json", "-show_format"])
             .arg(media_path)
             .kill_on_drop(true),
-        environment,
     );
     let output = tokio::time::timeout(FFPROBE_TIMEOUT, command.output())
         .await

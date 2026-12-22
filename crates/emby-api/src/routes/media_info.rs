@@ -15,10 +15,7 @@ use emby_dto::{
     enums::{MediaProtocol, MediaSourceType, MediaStreamType},
     media_source::{MediaSourceInfo, MediaStream},
 };
-use emby_media::{
-    probe::MediaProbeEngine,
-    strm::{MediaSource, read_strm_file},
-};
+use emby_media::strm::{MediaSource, read_strm_file};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -77,7 +74,7 @@ async fn open_live_stream(
     Extension(_auth): Extension<AuthenticatedUser>,
     body: Option<Json<Value>>,
 ) -> AppResult<Response> {
-    // A live source is not a video-library playback source.  Until Linger
+    // A live source is not a video-library playback source.  Until Linlang
     // implements the real resource lifecycle, do not mint a fake stream ID.
     // The reference returns this literal for absent/invalid open keys, and an
     // object-reference failure for an unknown non-empty key.
@@ -239,6 +236,13 @@ impl From<PlaybackInfoPostQuery> for PlaybackInfoQuery {
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
+struct PlaybackDeviceProfile {
+    #[serde(default, deserialize_with = "json_i64_or_string")]
+    max_streaming_bitrate: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
 struct PlaybackInfoRequestBody {
     user_id: Option<String>,
     media_source_id: Option<String>,
@@ -254,6 +258,7 @@ struct PlaybackInfoRequestBody {
     enable_direct_play: Option<bool>,
     enable_direct_stream: Option<bool>,
     enable_transcoding: Option<bool>,
+    device_profile: Option<PlaybackDeviceProfile>,
 }
 
 fn json_i64_or_string<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
@@ -313,6 +318,12 @@ impl PlaybackInfoQuery {
         }
         if request.max_streaming_bitrate.is_some() {
             self.max_streaming_bitrate = request.max_streaming_bitrate;
+        } else if self.max_streaming_bitrate.is_none()
+            && let Some(profile_max) = request
+                .device_profile
+                .and_then(|profile| profile.max_streaming_bitrate)
+        {
+            self.max_streaming_bitrate = Some(profile_max);
         }
         if request.enable_direct_play.is_some() {
             self.enable_direct_play = request.enable_direct_play;
@@ -420,6 +431,39 @@ async fn build_playback_info_inner(
         ));
     }
     let row = require_item_access(state, user_id, item_id).await?;
+    let playback_allowed =
+        crate::routes::access::policy_denied_user_name(state, user_id, "EnableMediaPlayback")
+            .await?
+            .is_none();
+    if !playback_allowed {
+        return Ok(Json(json!({
+            "MediaSources": [],
+            "ErrorCode": "NotAllowed",
+        })));
+    }
+    let video_transcoding_allowed = crate::routes::access::policy_denied_user_name(
+        state,
+        user_id,
+        "EnableVideoPlaybackTranscoding",
+    )
+    .await?
+    .is_none();
+    let audio_transcoding_allowed = crate::routes::access::policy_denied_user_name(
+        state,
+        user_id,
+        "EnableAudioPlaybackTranscoding",
+    )
+    .await?
+    .is_none();
+    let remuxing_allowed =
+        crate::routes::access::policy_denied_user_name(state, user_id, "EnablePlaybackRemuxing")
+            .await?
+            .is_none();
+    let allow_direct_play = q.enable_direct_play.unwrap_or(true);
+    let allow_direct_stream = q.enable_direct_stream.unwrap_or(true);
+    let allow_transcoding = q.enable_transcoding.unwrap_or(true)
+        && (video_transcoding_allowed || audio_transcoding_allowed || remuxing_allowed);
+
     let play_session_id = uuid::Uuid::new_v4().to_string();
     let mut version_rows = match row.r#type.as_str() {
         "Movie" => emby_db::repo::items::get_by_entity_ids(&state.db, &[row.entity_id]).await?,
@@ -500,6 +544,14 @@ async fn build_playback_info_inner(
                 });
             }
         }
+        let exceeds_max_bitrate = q
+            .max_streaming_bitrate
+            .filter(|&limit| limit > 0)
+            .is_some_and(|limit| source.bitrate.is_some_and(|br| i64::from(br) > limit));
+        source.supports_transcoding &= allow_transcoding;
+        source.supports_direct_play &= allow_direct_play && !exceeds_max_bitrate;
+        source.supports_direct_stream &= allow_direct_stream && !exceeds_max_bitrate;
+
         if source.supports_direct_stream && source.direct_stream_url.is_none() {
             source.direct_stream_url = Some(build_direct_stream_url(
                 &source_item_id,
@@ -509,6 +561,32 @@ async fn build_playback_info_inner(
                 &play_session_id,
                 &auth.token,
             ));
+        } else if !source.supports_direct_stream {
+            source.direct_stream_url = None;
+        }
+        if source.supports_transcoding {
+            if source.transcoding_url.is_none() {
+                source.transcoding_url = Some(build_transcoding_url(
+                    &source_item_id,
+                    &auth.device_id,
+                    &source_id,
+                    &play_session_id,
+                    &auth.token,
+                    &q,
+                    video_transcoding_allowed,
+                    audio_transcoding_allowed,
+                ));
+            }
+            source
+                .transcoding_sub_protocol
+                .get_or_insert_with(|| "hls".to_string());
+            source
+                .transcoding_container
+                .get_or_insert_with(|| "ts".to_string());
+        } else {
+            source.transcoding_url = None;
+            source.transcoding_sub_protocol = None;
+            source.transcoding_container = None;
         }
     }
 
@@ -649,6 +727,63 @@ fn build_direct_stream_url(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_transcoding_url(
+    item_id: &str,
+    device_id: &str,
+    media_source_id: &str,
+    play_session_id: &str,
+    token: &str,
+    q: &PlaybackInfoQuery,
+    video_transcoding_allowed: bool,
+    audio_transcoding_allowed: bool,
+) -> String {
+    let mut params = Vec::with_capacity(10);
+    if !device_id.is_empty() && device_id != "unknown" {
+        params.push(format!("DeviceId={}", urlencoding::encode(device_id)));
+    }
+    params.push(format!(
+        "MediaSourceId={}",
+        urlencoding::encode(media_source_id)
+    ));
+    params.push(format!(
+        "PlaySessionId={}",
+        urlencoding::encode(play_session_id)
+    ));
+    params.push(format!(
+        "VideoCodec={}",
+        if video_transcoding_allowed {
+            "h264"
+        } else {
+            "copy"
+        }
+    ));
+    params.push(format!(
+        "AudioCodec={}",
+        if audio_transcoding_allowed {
+            "aac"
+        } else {
+            "copy"
+        }
+    ));
+    if let Some(audio_index) = q.audio_stream_index {
+        params.push(format!("AudioStreamIndex={audio_index}"));
+    }
+    if let Some(sub_index) = q.subtitle_stream_index {
+        params.push(format!("SubtitleStreamIndex={sub_index}"));
+    }
+    if let Some(start_ticks) = q.start_time_ticks.filter(|&ticks| ticks > 0) {
+        params.push(format!("StartTimeTicks={start_ticks}"));
+    }
+    if let Some(max_bitrate) = q.max_streaming_bitrate.filter(|&br| br > 0) {
+        params.push(format!("VideoBitRate={max_bitrate}"));
+    }
+    if !token.is_empty() {
+        params.push(format!("api_key={}", urlencoding::encode(token)));
+    }
+    format!("/Videos/{item_id}/master.m3u8?{}", params.join("&"))
+}
+
 fn playback_media_sources_for_row(row: &emby_db::models::MediaItemRow) -> Vec<MediaSourceInfo> {
     let is_strm_item = is_strm_item_row(row);
     let stored_streams = serde_json::from_value(row.media_streams.clone()).unwrap_or_default();
@@ -705,87 +840,146 @@ fn media_info_is_missing(row: &emby_db::models::MediaItemRow) -> bool {
     ) {
         return false;
     }
-    let sources = serde_json::from_value::<Vec<MediaSourceInfo>>(row.media_sources.clone())
-        .unwrap_or_default();
+    let sources = match row.media_sources.as_array() {
+        Some(arr) => arr.as_slice(),
+        None => {
+            if !row.media_sources.is_null() {
+                tracing::warn!(
+                    item_id = %row.id,
+                    "media_sources JSONB is not an array; skipping automatic re-probe"
+                );
+                return false;
+            }
+            &[]
+        }
+    };
+    let streams = match row.media_streams.as_array() {
+        Some(arr) => arr.as_slice(),
+        None => {
+            if !row.media_streams.is_null() {
+                tracing::warn!(
+                    item_id = %row.id,
+                    "media_streams JSONB is not an array; skipping automatic re-probe"
+                );
+                return false;
+            }
+            &[]
+        }
+    };
     let size = sources
         .iter()
-        .filter_map(|source| source.size)
+        .filter_map(|source| source.get("Size").and_then(Value::as_i64))
         .chain(row.size)
         .max()
         .unwrap_or(0);
     let bitrate = sources
         .iter()
-        .filter_map(|source| source.bitrate)
+        .filter_map(|source| {
+            source
+                .get("Bitrate")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+        })
         .max()
         .unwrap_or(0);
-    let streams =
-        serde_json::from_value::<Vec<MediaStream>>(row.media_streams.clone()).unwrap_or_default();
-    let has_audio_or_video = streams
-        .iter()
-        .chain(
-            sources
-                .iter()
-                .flat_map(|source| source.media_streams.iter()),
-        )
-        .any(|stream| {
-            matches!(
-                stream.stream_type,
-                Some(MediaStreamType::Video | MediaStreamType::Audio)
-            )
+    let is_audio_or_video = |stream: &Value| {
+        stream
+            .get("Type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("Video") || kind.eq_ignore_ascii_case("Audio")
+            })
+    };
+    let has_audio_or_video = streams.iter().any(is_audio_or_video)
+        || sources.iter().any(|source| {
+            source
+                .get("MediaStreams")
+                .and_then(Value::as_array)
+                .is_some_and(|s| s.iter().any(is_audio_or_video))
         });
-    !media_info_facts_are_complete(size, bitrate, has_audio_or_video)
+    let is_remote = row
+        .play_path()
+        .is_some_and(|p| p.trim_start().contains("://"));
+    !media_info_facts_are_complete(is_remote, size, bitrate, has_audio_or_video)
 }
 
-fn media_info_facts_are_complete(size: i64, bitrate: i32, has_audio_or_video: bool) -> bool {
-    size > 0 && bitrate > 0 && has_audio_or_video
+fn media_info_facts_are_complete(
+    is_remote: bool,
+    size: i64,
+    _bitrate: i32,
+    has_audio_or_video: bool,
+) -> bool {
+    if !has_audio_or_video {
+        return false;
+    }
+    is_remote || size > 0
 }
 
-/// Synchronously load local `-mediainfo.json` sidecars for `.strm` items with
-/// missing technical metadata. Because the sidecar is a tiny local file next
-/// to the `.strm`, this returns complete MediaStreams/RunTimeTicks on the very
-/// first `PlaybackInfo` call without opening the remote stream.
+/// Synchronously load local or central mirrored `-mediainfo.json` sidecars
+/// for items with missing technical metadata. Because the sidecar is a tiny
+/// local JSON file, this returns complete MediaStreams/RunTimeTicks on the very
+/// first `PlaybackInfo` call without opening the media file or remote stream.
 async fn hydrate_strm_mediainfo_sidecars_inline(
     state: &ApiState,
     rows: &mut [emby_db::models::MediaItemRow],
 ) {
+    let prefer_sidecar = state
+        .runtime_config
+        .read()
+        .await
+        .enhancements
+        .prefer_strm_mediainfo_sidecar;
+    if !prefer_sidecar {
+        return;
+    }
+    let data_dir = state.config.data_dir.clone();
     let mut hydrated_any = false;
     for row in rows.iter_mut() {
         if !media_info_is_missing(row) {
             continue;
         }
-        let Some(strm_path) = row.path.as_deref().filter(|path| {
-            std::path::Path::new(path)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
-        }) else {
+        let Some(media_path) = row
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
             continue;
         };
         let target = match media_source_for_probe(row).await {
             Ok(Some(source)) => source.as_ffmpeg_input(),
             _ => continue,
         };
-        let Some(probe_result) = emby_media::probe::probe_strm_mediainfo_sidecar(
-            std::path::Path::new(strm_path),
+        let Some(probe_result) = emby_media::probe::probe_mediainfo_sidecar(
+            std::path::Path::new(media_path),
             &target,
+            Some(&data_dir),
         )
         .await
         else {
             continue;
         };
-        let item_lock = state.media_info_probe_lock(row.id).await;
+        if !probe_result.is_complete_for_playback() {
+            tracing::debug!(
+                item_id = %row.public_id,
+                path = media_path,
+                "Skipping incomplete mediainfo sidecar during inline PlaybackInfo hydration"
+            );
+            continue;
+        }
+        let item_lock = state.media_info_probe_lock(row.id);
         let _item_guard = item_lock.lock().await;
         match persist_probe_result(state, row, &probe_result).await {
-            Ok(Some(updated)) => {
+            Ok((Some(updated), true)) => {
                 *row = updated;
                 hydrated_any = true;
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(
                     item_id = %row.public_id,
                     %error,
-                    "Failed to persist STRM mediainfo sidecar during PlaybackInfo"
+                    "Failed to persist mediainfo sidecar during PlaybackInfo"
                 );
             }
         }
@@ -795,29 +989,25 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
     }
 }
 
+/// Persist a [`emby_media::probe::ProbeResult`] into `media_versions` via the
+/// repository layer.
+pub async fn persist_probe_result_to_db(
+    pool: &emby_db::PgPool,
+    item_id: Uuid,
+    probe_result: &emby_media::probe::ProbeResult,
+) -> AppResult<()> {
+    emby_db::repo::items::persist_probed_media(pool, item_id, &probe_result.to_db_fields()).await
+}
+
 async fn persist_probe_result(
     state: &ApiState,
     current: &emby_db::models::MediaItemRow,
     probe_result: &emby_media::probe::ProbeResult,
-) -> AppResult<Option<emby_db::models::MediaItemRow>> {
+) -> AppResult<(Option<emby_db::models::MediaItemRow>, bool)> {
     let source_info = &probe_result.source_info;
-    let video_stream = source_info
-        .media_streams
-        .iter()
-        .find(|stream| stream.stream_type == Some(MediaStreamType::Video));
-    let video_codec = video_stream.and_then(|stream| stream.codec.as_deref());
-    let audio_codec = source_info
-        .media_streams
-        .iter()
-        .find(|stream| stream.stream_type == Some(MediaStreamType::Audio))
-        .and_then(|stream| stream.codec.as_deref());
-    let has_audio_or_video = source_info.media_streams.iter().any(|stream| {
-        matches!(
-            stream.stream_type,
-            Some(MediaStreamType::Video | MediaStreamType::Audio)
-        )
-    });
+    let has_audio_or_video = probe_result.has_av_stream();
     if !media_info_facts_are_complete(
+        source_info.is_remote,
         source_info.size.unwrap_or(0),
         source_info.bitrate.unwrap_or(0),
         has_audio_or_video,
@@ -827,30 +1017,15 @@ async fn persist_probe_result(
             name = %current.name,
             "On-demand media probe returned incomplete information"
         );
-        return Ok(Some(current.clone()));
+        return Ok((Some(current.clone()), false));
     }
-    let media_streams =
-        serde_json::to_value(&source_info.media_streams).unwrap_or_else(|_| json!([]));
-    let media_sources = json!([serde_json::to_value(source_info).unwrap_or_else(|_| json!({}))]);
-
-    emby_db::repo::items::update_media_info(
-        &state.db,
-        current.id,
-        &media_sources,
-        &media_streams,
-        video_codec,
-        audio_codec,
-        video_stream.and_then(|stream| stream.width),
-        video_stream.and_then(|stream| stream.height),
-        video_stream.and_then(|stream| stream.average_frame_rate),
-        source_info.container.as_deref(),
-        source_info.size,
-        probe_result.run_time_ticks,
-    )
-    .await?;
+    persist_probe_result_to_db(&state.db, current.id, probe_result).await?;
     tracing::info!(item_id = %current.public_id, name = %current.name, "Probed missing media info on demand");
 
-    emby_db::repo::items::get_by_id(&state.db, current.id).await
+    Ok((
+        emby_db::repo::items::get_by_id(&state.db, current.id).await?,
+        true,
+    ))
 }
 
 async fn probe_media_info_on_demand(
@@ -861,7 +1036,7 @@ async fn probe_media_info_on_demand(
     // an item.  Serialize probes for this item, then re-read after waiting so
     // followers reuse the first request's persisted result instead of opening
     // the same local file or remote STRM target again.
-    let item_lock = state.media_info_probe_lock(row.id).await;
+    let item_lock = state.media_info_probe_lock(row.id);
     let _item_guard = item_lock.lock().await;
 
     let Some(current) = emby_db::repo::items::get_by_id(&state.db, row.id).await? else {
@@ -874,35 +1049,43 @@ async fn probe_media_info_on_demand(
     let Some(source) = media_source_for_probe(&current).await? else {
         return Ok(Some(current));
     };
-    let probe_result = if let Some(sidecar) = match current.path.as_deref() {
-        Some(strm_path) => {
-            emby_media::probe::probe_strm_mediainfo_sidecar(
-                std::path::Path::new(strm_path),
-                &source.as_ffmpeg_input(),
-            )
-            .await
-        }
-        None => None,
-    } {
-        sidecar
-    } else {
-        MediaProbeEngine::with_semaphore(state.probe_semaphore.clone())
-            .probe(&source)
-            .await?
+    let (prefer_sidecar, persist_mode) = {
+        let rt = state.runtime_config.read().await;
+        (
+            rt.enhancements.prefer_strm_mediainfo_sidecar,
+            rt.enhancements.persist_media_info_mode,
+        )
     };
-    persist_probe_result(state, &current, &probe_result).await
+    let Some(resolved) =
+        emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
+            intent: emby_media::probe::ProbeIntent::Playback,
+            source: &source,
+            media_path: current.path.as_deref().map(std::path::Path::new),
+            data_dir: &state.config.data_dir,
+            prefer_sidecar,
+            persist_mode,
+            allow_live_probe: true,
+            allow_remote_strm_probe: true,
+            remote_strm_interval_ms: 0,
+            probe_semaphore: &state.probe_semaphore,
+            background_probe_gate: None,
+            remote_strm_throttle: None,
+            known_sibling_sidecar: None,
+            check_central_sidecar: true,
+            known_local_file_size: None,
+        })
+        .await?
+    else {
+        return Ok(Some(current));
+    };
+    let (updated, _) = persist_probe_result(state, &current, &resolved.result).await?;
+    Ok(updated)
 }
 
 async fn media_source_for_probe(
     row: &emby_db::models::MediaItemRow,
 ) -> AppResult<Option<MediaSource>> {
-    if let Some(target) = row
-        .extra_data
-        .get("StrmTarget")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|target| !target.is_empty())
-    {
+    if let Some(target) = row.strm_target() {
         return Ok(Some(media_source_from_path_or_url(target)));
     }
 
@@ -949,21 +1132,11 @@ fn is_strm_item_row(row: &emby_db::models::MediaItemRow) -> bool {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
-    }) || row
-        .extra_data
-        .get("StrmTarget")
-        .and_then(|v| v.as_str())
-        .is_some()
+    }) || row.strm_target().is_some()
 }
 
 fn strm_target(row: &emby_db::models::MediaItemRow) -> Option<String> {
-    row.extra_data
-        .get("StrmTarget")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
-        .or_else(|| row.path.clone())
+    row.play_path().map(str::to_string)
 }
 
 fn media_protocol_for_path(path: &str) -> (MediaProtocol, bool) {
@@ -1116,11 +1289,15 @@ mod tests {
     }
 
     #[test]
-    fn media_info_requires_size_bitrate_and_playable_stream() {
-        assert!(media_info_facts_are_complete(1024, 8_000_000, true));
-        assert!(!media_info_facts_are_complete(0, 8_000_000, true));
-        assert!(!media_info_facts_are_complete(1024, 0, true));
-        assert!(!media_info_facts_are_complete(1024, 8_000_000, false));
+    fn media_info_completeness_allows_remote_av_without_size_or_bitrate() {
+        assert!(media_info_facts_are_complete(false, 1024, 8_000_000, true));
+        assert!(!media_info_facts_are_complete(false, 0, 8_000_000, true));
+        assert!(media_info_facts_are_complete(false, 1024, 0, true));
+        assert!(!media_info_facts_are_complete(
+            false, 1024, 8_000_000, false
+        ));
+        assert!(media_info_facts_are_complete(true, 0, 0, true));
+        assert!(!media_info_facts_are_complete(true, 0, 0, false));
     }
 
     #[test]

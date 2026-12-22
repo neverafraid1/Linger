@@ -12,12 +12,38 @@
 //!   Unavailable`.
 
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+
+/// Removes an unpublished temporary file on error, timeout or cancellation.
+pub(crate) struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error, "Cannot remove temporary file");
+        }
+    }
+}
 
 /// Result of inspecting a local file path before serving or pruning DB state.
 #[derive(Debug)]
@@ -190,7 +216,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_local_file_distinguishes_file_missing_and_directory() {
-        let dir = std::env::temp_dir().join(format!("linger-media-io-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("linlang-media-io-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("poster.jpg");
         std::fs::write(&file, b"img").unwrap();

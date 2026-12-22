@@ -9,10 +9,11 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 /// Tracks keys that currently have an in-flight background or asynchronous
 /// operation, preventing duplicate concurrent work for the same key.
@@ -170,10 +171,146 @@ where
     }
 }
 
+#[derive(Debug)]
+struct DynamicGateState {
+    active: usize,
+    limit: usize,
+}
+
+/// Process-wide async concurrency gate whose maximum concurrency limit can be
+/// adjusted live at runtime (e.g. from the WebUI Media Enhancements page)
+/// without restarting the server or leaking permits on cancellation/panic.
+pub struct DynamicGate {
+    state: StdMutex<DynamicGateState>,
+    notify: Notify,
+}
+
+impl DynamicGate {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            state: StdMutex::new(DynamicGateState {
+                active: 0,
+                limit: limit.max(1),
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .limit
+    }
+
+    pub fn active(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+    }
+
+    /// Update the maximum concurrency limit. If capacity increased, wakes all
+    /// waiting tasks so newly available slots are claimed immediately.
+    pub fn set_limit(&self, new_limit: usize) {
+        let new_limit = new_limit.max(1);
+        let grew = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = state.limit;
+            state.limit = new_limit;
+            new_limit > prev
+        };
+        if grew {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Acquire one execution permit, waiting until `active < limit`.
+    /// Cancel-safe: dropping the future before completion leaves `active` unchanged,
+    /// and dropping the returned [`DynamicGatePermit`] immediately releases the slot.
+    pub async fn acquire(self: &Arc<Self>) -> DynamicGatePermit {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.active < state.limit {
+                    state.active += 1;
+                    return DynamicGatePermit {
+                        gate: Arc::clone(self),
+                    };
+                }
+            }
+
+            notified.await;
+        }
+    }
+}
+
+/// RAII permit acquired from [`DynamicGate`].
+pub struct DynamicGatePermit {
+    gate: Arc<DynamicGate>,
+}
+
+impl Drop for DynamicGatePermit {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.active = state.active.saturating_sub(1);
+        }
+        self.gate.notify.notify_one();
+    }
+}
+
+/// Process-wide pacer enforcing a minimum interval between remote STRM probe
+/// starts. Callers MUST acquire execution permits first and call [`pace`]
+/// right before opening the remote stream so queued tasks cannot pile up and
+/// burst once permits free up.
+#[derive(Default)]
+pub struct RemoteStrmThrottle {
+    last_start: AsyncMutex<Option<Instant>>,
+}
+
+impl RemoteStrmThrottle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wait until at least `interval_ms` has elapsed since the previous remote
+    /// STRM probe actually started, then record the real start timestamp.
+    pub async fn pace(&self, interval_ms: u64) {
+        if interval_ms == 0 {
+            return;
+        }
+        let interval = Duration::from_millis(interval_ms);
+        let mut last = self.last_start.lock().await;
+        if let Some(prev) = *last {
+            let elapsed = prev.elapsed();
+            if elapsed < interval {
+                tokio::time::sleep(interval - elapsed).await;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{InflightClaimSet, KeyedAsyncLocks};
+    use super::{DynamicGate, InflightClaimSet, KeyedAsyncLocks, RemoteStrmThrottle};
     use std::sync::Arc;
+    use std::time::Instant;
     use tokio::sync::oneshot;
 
     #[test]
@@ -232,5 +369,41 @@ mod tests {
             let _temp = locks.lock_for(format!("transient-{idx}"));
         }
         assert_eq!(locks.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dynamic_gate_enforces_and_resizes_live_limits() {
+        let gate = Arc::new(DynamicGate::new(1));
+        let p1 = gate.acquire().await;
+        assert_eq!(gate.active(), 1);
+
+        let gate_clone = Arc::clone(&gate);
+        let (entered_tx, mut entered_rx) = oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let _p2 = gate_clone.acquire().await;
+            let _ = entered_tx.send(());
+        });
+        tokio::task::yield_now().await;
+        assert!(entered_rx.try_recv().is_err());
+
+        // Raising the limit wakes the blocked waiter immediately.
+        gate.set_limit(2);
+        assert!(entered_rx.await.is_ok());
+        waiter.await.unwrap();
+        assert_eq!(gate.active(), 1);
+
+        // Lowering limit while active > new_limit stays safe until release.
+        gate.set_limit(1);
+        drop(p1);
+        assert_eq!(gate.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn remote_strm_throttle_enforces_minimum_gap_between_starts() {
+        let throttle = RemoteStrmThrottle::new();
+        let start = Instant::now();
+        throttle.pace(40).await;
+        throttle.pace(40).await;
+        assert!(start.elapsed() >= std::time::Duration::from_millis(35));
     }
 }

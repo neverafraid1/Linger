@@ -73,8 +73,8 @@ fn password_reset_pin_comparison_requires_the_whole_pin() {
 fn full_configuration_updates_cannot_undo_library_display_preferences() {
     let existing = json!({
         "OrderedViews": ["first", "second"],
-        "LingerLibraryDisplayConfigured": true,
-        "LingerLibraryDisplayOrder": ["first", "hidden", "second"],
+        "LinlangLibraryDisplayConfigured": true,
+        "LinlangLibraryDisplayOrder": ["first", "hidden", "second"],
         "DisplayPreferences": { "home": "grid" },
     });
     let replacement = json!({
@@ -84,9 +84,9 @@ fn full_configuration_updates_cannot_undo_library_display_preferences() {
 
     let preserved = preserve_private_user_configuration(&existing, &replacement);
     assert_eq!(preserved["OrderedViews"], json!(["first", "second"]));
-    assert_eq!(preserved["LingerLibraryDisplayConfigured"], true);
+    assert_eq!(preserved["LinlangLibraryDisplayConfigured"], true);
     assert_eq!(
-        preserved["LingerLibraryDisplayOrder"],
+        preserved["LinlangLibraryDisplayOrder"],
         json!(["first", "hidden", "second"])
     );
     assert_eq!(preserved["DisplayPreferences"]["home"], "grid");

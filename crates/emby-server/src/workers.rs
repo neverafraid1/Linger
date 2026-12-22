@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use emby_core::state::{AppState, FsEvent, PlaybackProgressUpdate};
+use emby_core::state::{AppState, PlaybackProgressUpdate};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -264,7 +264,7 @@ pub(crate) fn prune_orphaned_image_cache(
 
 #[cfg(test)]
 pub(crate) fn cache_test_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("linger-{name}-{}", uuid::Uuid::new_v4()))
+    std::env::temp_dir().join(format!("linlang-{name}-{}", uuid::Uuid::new_v4()))
 }
 
 pub(crate) fn prune_rendered_image_cache(
@@ -298,7 +298,7 @@ pub(crate) fn prune_rolled_logs(log_dir: &Path, retention_days: i64) -> std::io:
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name != "lingerserver.log" && !name.starts_with("lingerserver.log.") {
+        if name != "linlangserver.log" && !name.starts_with("linlangserver.log.") {
             continue;
         }
         let modified = entry.metadata()?.modified()?;
@@ -715,25 +715,8 @@ pub(crate) fn start_scheduled_task_runner(state: AppState, mut shutdown_rx: watc
             };
             for task in due_tasks {
                 let key = task.key;
-                if let Err(error) = state
-                    .fs_event_tx
-                    .send(FsEvent {
-                        library_id: None,
-                        path: PathBuf::from("/"),
-                        kind: emby_core::state::FsEventKind::RunScheduledTask { key: key.clone() },
-                    })
-                    .await
-                {
+                if let Err(error) = emby_db::repo::tasks::enqueue_claimed_task(&state, &key).await {
                     warn!("Cannot queue scheduled task {key}: {error}");
-                    if let Err(record_error) = emby_db::repo::tasks::finish_by_key(
-                        &state.db,
-                        &key,
-                        Some("Scheduled task worker is unavailable."),
-                    )
-                    .await
-                    {
-                        warn!("Cannot record scheduled task queue failure: {record_error}");
-                    }
                 }
             }
 

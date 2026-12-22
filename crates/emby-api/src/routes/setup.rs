@@ -1,6 +1,6 @@
-//! First-run administrator setup for Linger's bundled Web UI.
+//! First-run administrator setup for Linlang's bundled Web UI.
 //!
-//! This is intentionally a Linger-specific surface. It is public only while
+//! This is intentionally a Linlang-specific surface. It is public only while
 //! the database has no users, then becomes permanently unavailable.
 
 use axum::{
@@ -103,6 +103,6 @@ async fn create_initial_administrator(
     if let Err(error) = activity::record_user_created(&state, user_id, username).await {
         warn!(%error, "Initial administrator was created, but the activity event could not be recorded");
     }
-    info!(username, "Created initial Linger administrator");
+    info!(username, "Created initial Linlang administrator");
     Ok(StatusCode::NO_CONTENT)
 }

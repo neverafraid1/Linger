@@ -148,7 +148,7 @@ pub(crate) fn effective_user_policy(policy: &Value) -> Value {
         &["MaxParentalRating", "AuthenticationProviderId"],
     );
 
-    // Linger deliberately excludes Live TV/IPTV/DVR. Existing databases may
+    // Linlang deliberately excludes Live TV/IPTV/DVR. Existing databases may
     // contain Emby-style defaults with these permissions enabled, so constrain
     // the capability at the response boundary as well as for new users.
     if let Some(policy) = effective.as_object_mut() {
@@ -185,10 +185,10 @@ pub(super) fn preserve_private_user_configuration(existing: &Value, replacement:
         "OrderedViews",
         // This marker makes an explicitly empty OrderedViews list mean
         // "hide every library" instead of the legacy default "show all".
-        "LingerLibraryDisplayConfigured",
+        "LinlangLibraryDisplayConfigured",
         // Keep the complete order, including hidden libraries, separate from
         // the visible subset stored in OrderedViews.
-        "LingerLibraryDisplayOrder",
+        "LinlangLibraryDisplayOrder",
     ] {
         if let Some(value) = existing.get(key) {
             replacement.insert(key.to_string(), value.clone());

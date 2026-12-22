@@ -3,8 +3,17 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <link rel="icon" type="image/svg+xml" href="./src/assets/linger-mark.svg" />
-    <title>Linger</title>
+    <link rel="icon" type="image/svg+xml" href="./src/assets/linlang-mark.svg" />
+    <title>Linlang</title>
+    <script>
+      (function () {
+        var t = 'dark';
+        try { t = localStorage.getItem('theme') || 'dark'; } catch (e) {}
+        var d = document.documentElement;
+        d.setAttribute('data-theme', t);
+        d.style.backgroundColor = t === 'light' ? '#f6f7f9' : '#0b0e14';
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -82,22 +82,36 @@ const AUTHENTICATED_WEB_API_PATHS: &[&str] = &[
     "/web/stringset",
 ];
 
+/// Strip an optional leading `/emby` or `/mediabrowser` prefix without allocating.
+fn strip_emby_prefix(path: &str) -> &str {
+    for prefix in ["/emby", "/mediabrowser"] {
+        if path.len() >= prefix.len()
+            && path.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            let rest = &path[prefix.len()..];
+            if rest.is_empty() || rest.starts_with('/') {
+                return rest;
+            }
+        }
+    }
+    path
+}
+
 /// Check if a request path is a public endpoint.
 fn is_public(path: &str) -> bool {
+    let stripped = strip_emby_prefix(path);
     if AUTHENTICATED_WEB_API_PATHS
         .iter()
-        .any(|candidate| path.eq_ignore_ascii_case(candidate))
+        .any(|candidate| stripped.eq_ignore_ascii_case(candidate))
     {
         return false;
     }
 
-    // 精确匹配公开端点
-    let exact_match = PUBLIC_PATHS.iter().any(|p| {
-        path.eq_ignore_ascii_case(p)
-            || path.eq_ignore_ascii_case(&format!("/emby{p}"))
-            || path.eq_ignore_ascii_case(&format!("/mediabrowser{p}"))
-    });
-    if exact_match {
+    // 精确匹配公开端点（零堆分配）
+    if PUBLIC_PATHS
+        .iter()
+        .any(|p| stripped.eq_ignore_ascii_case(p))
+    {
         return true;
     }
     // 前缀匹配（Web UI 静态资源）
@@ -229,7 +243,7 @@ fn fnv1a64(seed: u64, input: &[u8]) -> u64 {
 }
 
 fn api_key_session_id(token: &str, device_id: &str) -> String {
-    let input = format!("linger-api-key-session:{token}:{device_id}");
+    let input = format!("linlang-api-key-session:{token}:{device_id}");
     let first = fnv1a64(0xcbf2_9ce4_8422_2325, input.as_bytes());
     let second = fnv1a64(0xaf63_bd4c_8601_b7df, input.as_bytes());
     format!("{first:016x}{second:016x}")

@@ -1,7 +1,14 @@
-//! Hardware acceleration primitives shared by startup detection and FFmpeg
-//! command construction.
+//! Hardware acceleration primitives shared by startup detection, admin
+//! settings updates, and FFmpeg command construction.
 
-/// A hardware backend which has completed Linger's startup self-test.
+use std::path::Path;
+use std::time::Duration;
+
+use tracing::debug;
+
+use crate::process::force_direct_media_network;
+
+/// A hardware backend which has completed Linlang's startup self-test.
 ///
 /// Keeping this as an enum rather than accepting arbitrary encoder names
 /// makes command construction deterministic and prevents an environment value
@@ -85,6 +92,132 @@ impl HardwareAcceleration {
                 )
             }
             Self::VideoToolbox => matches!(codec, "h264" | "hevc" | "mpeg2video" | "vp9" | "av1"),
+        }
+    }
+}
+
+/// Probe each supported accelerator once with an actual one-frame encode.
+/// Merely listing an FFmpeg encoder is insufficient: a container may include
+/// the binary but lack `/dev/dri`, an NVIDIA runtime, or a matching driver.
+pub async fn detect_hardware_acceleration(
+    ffmpeg_path: &Path,
+    preference: &str,
+) -> Option<HardwareAccelerationCapabilities> {
+    let preference = emby_core::config::normalize_hardware_acceleration(preference);
+    if preference == "none" {
+        return None;
+    }
+
+    let candidates: &[HardwareAcceleration] = if cfg!(target_os = "macos") {
+        &[HardwareAcceleration::VideoToolbox]
+    } else {
+        // Prefer the discrete NVIDIA path when it is available. Intel QSV is
+        // next, then VAAPI which covers Intel and AMD on Linux.
+        &[
+            HardwareAcceleration::Nvenc,
+            HardwareAcceleration::Qsv,
+            HardwareAcceleration::Vaapi,
+        ]
+    };
+
+    for backend in candidates {
+        if preference != "auto" && preference != backend.as_str() {
+            continue;
+        }
+        if matches!(
+            backend,
+            HardwareAcceleration::Vaapi | HardwareAcceleration::Qsv
+        ) && !Path::new("/dev/dri/renderD128").exists()
+        {
+            continue;
+        }
+        let mut video_codecs = Vec::new();
+        for codec in ["h264", "hevc", "av1"] {
+            if backend.encoder_for(codec).is_some()
+                && hardware_encode_self_test(ffmpeg_path, *backend, codec).await
+            {
+                video_codecs.push(codec.to_owned());
+            }
+        }
+        if !video_codecs.is_empty() {
+            return Some(HardwareAccelerationCapabilities {
+                backend: *backend,
+                video_codecs,
+            });
+        }
+    }
+    None
+}
+
+async fn hardware_encode_self_test(
+    ffmpeg_path: &Path,
+    backend: HardwareAcceleration,
+    codec: &str,
+) -> bool {
+    let Some(encoder) = backend.encoder_for(codec) else {
+        return false;
+    };
+    let mut args = vec![
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=64x64:r=1",
+        "-frames:v",
+        "1",
+    ];
+    match backend {
+        HardwareAcceleration::Nvenc => args.extend(["-c:v", encoder]),
+        HardwareAcceleration::Vaapi => args.extend([
+            "-vaapi_device",
+            "/dev/dri/renderD128",
+            "-vf",
+            "format=nv12,hwupload,scale_vaapi=format=nv12",
+            "-c:v",
+            encoder,
+        ]),
+        HardwareAcceleration::Qsv => args.extend([
+            "-qsv_device",
+            "/dev/dri/renderD128",
+            "-vf",
+            "format=nv12,hwupload=extra_hw_frames=16",
+            "-c:v",
+            encoder,
+        ]),
+        HardwareAcceleration::VideoToolbox => args.extend(["-c:v", encoder]),
+    }
+    args.extend(["-f", "null", "-"]);
+
+    let mut command = tokio::process::Command::new(ffmpeg_path);
+    force_direct_media_network(command.args(args).kill_on_drop(true));
+    match tokio::time::timeout(Duration::from_secs(8), command.output()).await {
+        Ok(Ok(output)) if output.status.success() => true,
+        Ok(Ok(output)) => {
+            debug!(
+                backend = backend.as_str(),
+                codec,
+                stderr = %String::from_utf8_lossy(&output.stderr),
+                "Hardware acceleration self-test unavailable"
+            );
+            false
+        }
+        Ok(Err(error)) => {
+            debug!(
+                backend = backend.as_str(),
+                codec,
+                %error,
+                "Cannot start hardware acceleration self-test"
+            );
+            false
+        }
+        Err(_) => {
+            debug!(
+                backend = backend.as_str(),
+                codec, "Hardware acceleration self-test timed out"
+            );
+            false
         }
     }
 }

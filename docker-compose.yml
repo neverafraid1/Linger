@@ -1,25 +1,22 @@
-name: linger
+name: linlang
 
 services:
   app:
-    container_name: linger
-    image: ghcr.io/neverafraid1/linger:latest
+    container_name: linlang
+    image: ghcr.io/neverafraid1/linlang:latest
     ports:
       # HOST_PORT is the bridge-mode host port; SERVER_PORT is the independent
-      # Linger process/container listen port used by host networking as well.
+      # Linlang process/container listen port used by host networking as well.
       - "${HOST_PORT:-8096}:${SERVER_PORT:-8096}"
     environment:
       SERVER_PORT: ${SERVER_PORT:-8096}
-      DATABASE_URL: postgres://linger:${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}@db:5432/linger
+      DATABASE_URL: postgres://linlang:${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}@db:5432/linlang
       DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-20}
       REDIS_URL: ${REDIS_URL:-}
-      SCAN_EXTRACT_MEDIA_INFO: ${SCAN_EXTRACT_MEDIA_INFO:-true}
-      MAX_CONCURRENT_TRANSCODES: ${MAX_CONCURRENT_TRANSCODES:-5}
-      HARDWARE_ACCELERATION: ${HARDWARE_ACCELERATION:-none}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - ${MEDIA_PATH:-./media}:/media:ro
-      - linger-data:/data
+      - linlang-data:/data
     ulimits:
       nofile:
         soft: 65536
@@ -30,17 +27,17 @@ services:
     restart: unless-stopped
 
   db:
-    container_name: linger-db
+    container_name: linlang-db
     image: postgres:18-trixie
     environment:
-      POSTGRES_USER: linger
+      POSTGRES_USER: linlang
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
-      POSTGRES_DB: linger
+      POSTGRES_DB: linlang
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
-      - linger-postgres18-data:/var/lib/postgresql
+      - linlang-postgres18-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U linger -d linger"]
+      test: ["CMD-SHELL", "pg_isready -U linlang -d linlang"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -49,7 +46,7 @@ services:
 
   redis:
     profiles: ["with-redis"]
-    container_name: linger-redis
+    container_name: linlang-redis
     image: redis:8-alpine
     environment:
       TZ: ${TZ:-Asia/Shanghai}
@@ -57,5 +54,5 @@ services:
     restart: unless-stopped
 
 volumes:
-  linger-data:
-  linger-postgres18-data:
+  linlang-data:
+  linlang-postgres18-data:

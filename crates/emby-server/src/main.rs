@@ -1,4 +1,4 @@
-//! Linger server entry point.
+//! Linlang server entry point.
 //!
 //! Startup sequence:
 //! 1. Load configuration from environment
@@ -20,7 +20,7 @@ mod workers;
 mod tests;
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,16 +28,19 @@ use emby_api::router::build_service;
 use emby_api::state::{ApiState, LibraryScanRequest, ServerControl};
 use emby_core::{
     cache::RedisCache,
-    config::AppConfig,
-    linger_build_revision, linger_version,
+    config::{
+        AppConfig, DEFAULT_FS_WATCHER_CHANNEL_BUFFER, DEFAULT_MAX_CONCURRENT_TRANSCODES,
+        DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT, DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,
+        DEFAULT_SERVER_NAME, auto_probe_concurrency, normalize_hardware_acceleration,
+    },
+    linlang_build_revision, linlang_version,
     state::{AppState, FsEvent, non_empty_config_value},
 };
 use emby_db::pool::{create_pool, run_migrations};
-use emby_media::hardware::{HardwareAcceleration, HardwareAccelerationCapabilities};
-use emby_media::process::configure_media_process;
+use emby_media::hardware::detect_hardware_acceleration;
 use emby_media::transcode::TranscodeManager;
-use tokio::sync::{mpsc, watch};
-use tracing::{debug, error, info, warn};
+use tokio::sync::{broadcast, mpsc, watch};
+use tracing::{error, info, warn};
 use tracing_appender::{non_blocking::WorkerGuard, rolling};
 use tracing_subscriber::{
     EnvFilter, Registry, fmt::time::LocalTime, layer::SubscriberExt, reload,
@@ -55,6 +58,7 @@ use crate::workers::{
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod episode_catch_up;
 mod intro_detection;
 mod video_previews;
 
@@ -69,20 +73,19 @@ async fn main() {
         }
     };
 
-    // 2. Initialize tracing
+    // 2. Initialize tracing (stdout + daily file + in-process admin WS log broadcast)
     let log_dir = config.data_dir.join("logs");
-    let (log_filter, _log_guards) = init_tracing(&log_dir);
+    let (log_filter, log_broadcast_tx, _log_guards) = init_tracing(&log_dir);
 
     info!(
-        "Starting Linger {} ({})",
-        linger_version(),
-        linger_build_revision()
+        "Starting Linlang {} ({})",
+        linlang_version(),
+        linlang_build_revision()
     );
-    info!("Server: {} ({})", config.server_name, config.server_id);
+    info!("Server: {} ({})", DEFAULT_SERVER_NAME, config.server_id);
     info!(
-        probe_concurrency = config.probe_semaphore_limit,
-        background_work_budget = config.background_work_budget,
-        "Media probe and background work concurrency configured"
+        probe_concurrency = auto_probe_concurrency(),
+        "Media probe concurrency configured"
     );
 
     // 3. Connect to PostgreSQL
@@ -124,14 +127,6 @@ async fn main() {
             std::process::exit(1);
         }
     }
-    match emby_db::repo::people::backfill_public_ids(&pool).await {
-        Ok(updated) if updated > 0 => info!(updated, "Backfilled public person IDs"),
-        Ok(_) => {}
-        Err(error) => {
-            error!("FATAL: Cannot backfill public person IDs: {error}");
-            std::process::exit(1);
-        }
-    }
 
     // 5. Verify FFmpeg
     verify_ffmpeg(&config.ffmpeg_path);
@@ -157,8 +152,7 @@ async fn main() {
         }
         _ => None,
     };
-    let (fs_event_tx, fs_event_rx) =
-        mpsc::channel::<FsEvent>(config.fs_watcher_channel_buffer.max(1));
+    let (fs_event_tx, fs_event_rx) = mpsc::channel::<FsEvent>(DEFAULT_FS_WATCHER_CHANNEL_BUFFER);
     let (library_scan_tx, library_scan_rx) = mpsc::channel::<LibraryScanRequest>(8);
     let (app_state, activity_rx, playback_progress_rx) = AppState::new(
         pool.clone(),
@@ -166,25 +160,42 @@ async fn main() {
         fs_event_tx.clone(),
         redis_cache,
     );
+    let app_state = app_state.with_log_broadcast(log_broadcast_tx);
 
-    // 8. Build TranscodeManager. The administrator UI may persist a safer
-    // per-server limit than the compose default; invalid stored values fall
-    // back to the environment configuration.
-    let saved_max_transcodes =
-        match emby_db::repo::settings::get(&pool, "max_concurrent_transcodes").await {
-            Ok(value) => value,
-            Err(error) => {
-                warn!(
-                    %error,
-                    "Failed to load max_concurrent_transcodes setting; using configured default"
-                );
-                None
-            }
-        };
-    let max_concurrent_transcodes = saved_max_transcodes
+    // 8. Load persisted runtime settings from PostgreSQL once and apply them
+    // to TranscodeManager, hardware acceleration, and RuntimeConfig.
+    let (settings, settings_loaded) = match emby_db::repo::settings::get_all(&pool).await {
+        Ok(settings) => (settings, true),
+        Err(error) => {
+            warn!("Cannot load persisted runtime settings: {error}");
+            (std::collections::HashMap::new(), false)
+        }
+    };
+    let configured_log_level = settings.get("log_level").cloned();
+    let log_retention_days = if settings_loaded {
+        resolve_log_retention_days(Ok::<_, std::convert::Infallible>(
+            settings.get("log_file_retention_days").cloned(),
+        ))
+    } else {
+        warn!("Skipping startup log pruning because persisted settings could not be loaded");
+        None
+    };
+
+    let hardware_preference = if let Some(raw) = settings.get("hardware_acceleration") {
+        normalize_hardware_acceleration(raw)
+    } else if settings
+        .get("configuration_section_Encoding_EnableHardwareEncoding")
+        .is_some_and(|value| value == "true")
+    {
+        "auto"
+    } else {
+        "none"
+    };
+    let max_concurrent_transcodes = settings
+        .get("max_concurrent_transcodes")
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| (1..=64).contains(value))
-        .unwrap_or(config.max_concurrent_transcodes.clamp(1, 64));
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_TRANSCODES);
     info!(max_concurrent_transcodes, "Configured transcode capacity");
     let transcode_manager = Arc::new(TranscodeManager::with_max_concurrent(
         config.ffmpeg_path.clone(),
@@ -192,7 +203,7 @@ async fn main() {
         max_concurrent_transcodes,
     ));
     let hardware_acceleration =
-        detect_hardware_acceleration(&config.ffmpeg_path, &config.hardware_acceleration).await;
+        detect_hardware_acceleration(&config.ffmpeg_path, hardware_preference).await;
     transcode_manager
         .set_hardware_acceleration(hardware_acceleration.clone())
         .await;
@@ -202,11 +213,11 @@ async fn main() {
             codecs = ?capabilities.video_codecs,
             "Hardware transcoding enabled"
         ),
-        None if config.hardware_acceleration == "none" => {
-            info!("Hardware transcoding disabled by HARDWARE_ACCELERATION=none")
+        None if hardware_preference == "none" => {
+            info!("Hardware transcoding disabled (configure in admin UI to enable)")
         }
         None => warn!(
-            preference = %config.hardware_acceleration,
+            preference = %hardware_preference,
             "No usable hardware acceleration device found; software transcoding will be used"
         ),
     }
@@ -223,25 +234,38 @@ async fn main() {
         .with_log_filter(log_filter)
         .with_library_scan_sender(library_scan_tx);
 
-    // 10. Load mutable user overrides from the database. Application provider
-    // credentials stay in AppConfig and are resolved only when no override exists.
+    // Backfill Chinese pinyin search tokens & A–Z sort keys for pre-existing rows
+    // in the background so server startup stays non-blocking.
     {
-        let (settings, settings_loaded) = match emby_db::repo::settings::get_all(&pool).await {
-            Ok(settings) => (settings, true),
-            Err(error) => {
-                warn!("Cannot load persisted runtime settings: {error}");
-                (std::collections::HashMap::new(), false)
+        let pool_for_search = pool.clone();
+        let state_for_search = app_state.clone();
+        tokio::spawn(async move {
+            match emby_db::repo::search_index::backfill_search_indexes(&pool_for_search, false)
+                .await
+            {
+                Ok(stats)
+                    if stats.entities_updated > 0
+                        || stats.people_updated > 0
+                        || stats.collections_updated > 0 =>
+                {
+                    info!(
+                        entities = stats.entities_updated,
+                        people = stats.people_updated,
+                        collections = stats.collections_updated,
+                        "Backfilled Chinese pinyin search and sort indexes"
+                    );
+                    state_for_search.invalidate_media_read_cache().await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!("Failed to backfill Chinese search indexes: {error}");
+                }
             }
-        };
-        let configured_log_level = settings.get("log_level").cloned();
-        let log_retention_days = if settings_loaded {
-            resolve_log_retention_days(Ok::<_, std::convert::Infallible>(
-                settings.get("log_file_retention_days").cloned(),
-            ))
-        } else {
-            warn!("Skipping startup log pruning because persisted settings could not be loaded");
-            None
-        };
+        });
+    }
+
+    // 10. Hydrate RuntimeConfig from persisted database settings
+    {
         let mut rt = app_state.runtime_config.write().await;
         if let Some(v) = settings.get("tmdb_api_key") {
             rt.tmdb_api_key = non_empty_config_value(Some(v.clone()));
@@ -270,42 +294,46 @@ async fn main() {
         if let Some(v) = settings.get("metadata_country_code") {
             rt.metadata_country_code = Some(v.clone());
         }
-        if let Some(v) = settings.get("http_proxy") {
-            if !v.is_empty() {
-                rt.http_proxy = Some(v.clone());
-            }
+        if let Some(v) = settings.get("http_proxy")
+            && !v.is_empty()
+        {
+            rt.http_proxy = Some(v.clone());
         }
-        if rt.opensubtitles_api_key.is_none() {
-            rt.opensubtitles_api_key =
-                non_empty_config_value(app_state.config.opensubtitles_api_key.clone());
+        rt.hardware_acceleration = hardware_preference.to_string();
+        rt.discovery_enabled = settings
+            .get("discovery_enabled")
+            .map(|v| v == "true")
+            .unwrap_or(true);
+        rt.discovery_advertise_url = settings
+            .get("discovery_advertise_url")
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty());
+        rt.scan_delete_protect_min_items = settings
+            .get("scan_delete_protect_min_items")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS);
+        rt.scan_delete_protect_max_ratio_percent = settings
+            .get("scan_delete_protect_max_ratio_percent")
+            .and_then(|v| v.parse::<u8>().ok())
+            .map(|v| v.min(100))
+            .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT);
+        if let Some(raw_enhancements) = settings.get(emby_core::state::ENHANCEMENTS_SETTING_KEY) {
+            rt.enhancements = emby_core::state::EnhancementConfig::from_json_str(raw_enhancements);
         }
-        if rt.opensubtitles_username.is_none() {
-            rt.opensubtitles_username =
-                non_empty_config_value(app_state.config.opensubtitles_username.clone());
-        }
-        if rt.opensubtitles_password.is_none() {
-            rt.opensubtitles_password =
-                non_empty_config_value(app_state.config.opensubtitles_password.clone());
-        }
+        app_state.sync_enhancement_gates(&rt.enhancements);
         info!(
-            "Runtime config loaded: tmdb_key={}, tvdb_key={}, fanart_key={}, opensubtitles_key={}, proxy={}",
-            if rt.tmdb_api_key.is_some()
-                || non_empty_config_value(app_state.config.tmdb_api_key.clone()).is_some()
-            {
+            "Runtime config loaded: tmdb_key={}, tvdb_key={}, fanart_key={}, opensubtitles_key={}, proxy={}, hw_accel={}, lan_discovery={}",
+            if rt.tmdb_api_key.is_some() {
                 "set"
             } else {
                 "not set"
             },
-            if rt.tvdb_api_key.is_some()
-                || non_empty_config_value(app_state.config.tvdb_api_key.clone()).is_some()
-            {
+            if rt.tvdb_api_key.is_some() {
                 "set"
             } else {
                 "not set"
             },
-            if rt.fanart_api_key.is_some()
-                || non_empty_config_value(app_state.config.fanart_api_key.clone()).is_some()
-            {
+            if rt.fanart_api_key.is_some() {
                 "set"
             } else {
                 "not set"
@@ -315,7 +343,9 @@ async fn main() {
             } else {
                 "not set"
             },
-            rt.http_proxy.as_deref().unwrap_or("none")
+            rt.http_proxy.as_deref().unwrap_or("none"),
+            rt.hardware_acceleration,
+            rt.discovery_enabled
         );
         drop(rt);
         if let Some(level) = configured_log_level
@@ -380,6 +410,7 @@ async fn main() {
     //   - 每 15 分钟将超过 24 小时未活跃的 session 标为非活跃，并物理删除超过 30 天的非活跃 session
     {
         let clean_pool = pool.clone();
+        let clean_state = app_state.clone();
         let mut session_shutdown_rx = worker_shutdown_rx.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -399,12 +430,16 @@ async fn main() {
                     _ => {}
                 }
                 if tick_count % 15 == 0 {
-                    // 超时：活跃 session 超过 24 小时未活跃 → 标记为非活跃
+                    // 超时：活跃 session 超过 24 小时未活跃 → 标记为非活跃并驱逐内存/WS 缓存
                     let timeout_cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
                     match emby_db::repo::sessions::timeout_inactive(&clean_pool, timeout_cutoff)
                         .await
                     {
-                        Ok(n) if n > 0 => info!("Timed out {n} inactive sessions"),
+                        Ok(ids) if !ids.is_empty() => {
+                            let n = ids.len();
+                            clean_state.evict_cached_sessions_by_ids(&ids).await;
+                            info!("Timed out {n} inactive sessions");
+                        }
                         Err(e) => warn!("Session timeout failed: {e}"),
                         _ => {}
                     }
@@ -444,14 +479,25 @@ async fn main() {
         }
     };
 
-    // Graceful shutdown on Ctrl+C, SIGTERM, or an authenticated system command.
-    axum::serve(
+    // Stop accepting requests and cancel FFmpeg concurrently. A streaming
+    // response may hold an Axum connection open until its child exits.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let control = server_control_rx.clone();
+    let server = axum::serve(
         listener,
         service.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(server_control_rx.clone()))
-    .await
-    .unwrap_or_else(|e| error!("Server error: {e}"));
+    .with_graceful_shutdown(async move {
+        shutdown_signal(control).await;
+        let _ = shutdown_tx.send(());
+    });
+    let (result, ()) = tokio::join!(async { server.await }, async {
+        let _ = shutdown_rx.await;
+        transcode_manager.shutdown_all().await;
+    });
+    if let Err(error) = result {
+        error!("Server error: {error}");
+    }
 
     // Signal background workers to stop and flush buffered session activity,
     // playback progress, and deleted-media updates before exiting.
@@ -486,9 +532,60 @@ async fn main() {
     }
 }
 
+#[derive(Clone)]
+struct BroadcastMakeWriter {
+    tx: Arc<broadcast::Sender<String>>,
+}
+
+struct BroadcastLineWriter {
+    tx: Arc<broadcast::Sender<String>>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for BroadcastLineWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.tx.receiver_count() > 0 {
+            self.buf.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for BroadcastLineWriter {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() && self.tx.receiver_count() > 0 {
+            let text = String::from_utf8_lossy(&self.buf);
+            for line in text.lines() {
+                if !line.is_empty() {
+                    let _ = self.tx.send(line.to_owned());
+                }
+            }
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BroadcastMakeWriter {
+    type Writer = BroadcastLineWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        BroadcastLineWriter {
+            tx: Arc::clone(&self.tx),
+            buf: Vec::new(),
+        }
+    }
+}
+
 fn init_tracing(
     log_dir: &std::path::Path,
-) -> (reload::Handle<EnvFilter, Registry>, [WorkerGuard; 2]) {
+) -> (
+    reload::Handle<EnvFilter, Registry>,
+    Arc<broadcast::Sender<String>>,
+    [WorkerGuard; 2],
+) {
     if let Err(error) = std::fs::create_dir_all(log_dir) {
         eprintln!(
             "WARN: Cannot create log directory {}: {error}",
@@ -497,9 +594,11 @@ fn init_tracing(
     }
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let (filter_layer, filter_handle) = reload::Layer::new(env_filter);
-    let file_appender = rolling::daily(log_dir, "lingerserver.log");
+    let file_appender = rolling::daily(log_dir, "linlangserver.log");
     let (stdout_writer, stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
     let (file_writer, file_guard) = tracing_appender::non_blocking(file_appender);
+    let (log_broadcast_tx, _) = broadcast::channel::<String>(512);
+    let log_broadcast_tx = Arc::new(log_broadcast_tx);
 
     tracing_subscriber::registry()
         .with(filter_layer)
@@ -517,131 +616,20 @@ fn init_tracing(
                 .with_timer(LocalTime::rfc_3339())
                 .with_writer(file_writer),
         )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_ansi(false)
+                .with_timer(LocalTime::rfc_3339())
+                .with_writer(BroadcastMakeWriter {
+                    tx: Arc::clone(&log_broadcast_tx),
+                }),
+        )
         .init();
 
     // Both non-blocking writers require their guards to remain alive until
     // shutdown, otherwise their worker threads stop and queued events vanish.
-    (filter_handle, [stdout_guard, file_guard])
-}
-
-/// Verify FFmpeg is available and print version.
-/// Probe each supported accelerator once with an actual one-frame encode.
-/// Merely listing an FFmpeg encoder is insufficient: a container may include
-/// the binary but lack `/dev/dri`, an NVIDIA runtime, or a matching driver.
-async fn detect_hardware_acceleration(
-    ffmpeg_path: &Path,
-    preference: &str,
-) -> Option<HardwareAccelerationCapabilities> {
-    if preference == "none" {
-        return None;
-    }
-
-    let candidates: &[HardwareAcceleration] = if cfg!(target_os = "macos") {
-        &[HardwareAcceleration::VideoToolbox]
-    } else {
-        // Prefer the discrete NVIDIA path when it is available. Intel QSV is
-        // next, then VAAPI which covers Intel and AMD on Linux.
-        &[
-            HardwareAcceleration::Nvenc,
-            HardwareAcceleration::Qsv,
-            HardwareAcceleration::Vaapi,
-        ]
-    };
-
-    for backend in candidates {
-        if preference != "auto" && preference != backend.as_str() {
-            continue;
-        }
-        if matches!(
-            backend,
-            HardwareAcceleration::Vaapi | HardwareAcceleration::Qsv
-        ) && !Path::new("/dev/dri/renderD128").exists()
-        {
-            continue;
-        }
-        let mut video_codecs = Vec::new();
-        for codec in ["h264", "hevc", "av1"] {
-            if backend.encoder_for(codec).is_some()
-                && hardware_encode_self_test(ffmpeg_path, *backend, codec).await
-            {
-                video_codecs.push(codec.to_owned());
-            }
-        }
-        if !video_codecs.is_empty() {
-            return Some(HardwareAccelerationCapabilities {
-                backend: *backend,
-                video_codecs,
-            });
-        }
-    }
-    None
-}
-
-async fn hardware_encode_self_test(
-    ffmpeg_path: &Path,
-    backend: HardwareAcceleration,
-    codec: &str,
-) -> bool {
-    let Some(encoder) = backend.encoder_for(codec) else {
-        return false;
-    };
-    let mut args = vec![
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=black:s=64x64:r=1",
-        "-frames:v",
-        "1",
-    ];
-    match backend {
-        HardwareAcceleration::Nvenc => args.extend(["-c:v", encoder]),
-        HardwareAcceleration::Vaapi => args.extend([
-            "-vaapi_device",
-            "/dev/dri/renderD128",
-            "-vf",
-            "format=nv12,hwupload,scale_vaapi=format=nv12",
-            "-c:v",
-            encoder,
-        ]),
-        HardwareAcceleration::Qsv => args.extend([
-            "-qsv_device",
-            "/dev/dri/renderD128",
-            "-vf",
-            "format=nv12,hwupload=extra_hw_frames=16",
-            "-c:v",
-            encoder,
-        ]),
-        HardwareAcceleration::VideoToolbox => args.extend(["-c:v", encoder]),
-    }
-    args.extend(["-f", "null", "-"]);
-
-    let mut command = tokio::process::Command::new(ffmpeg_path);
-    configure_media_process(command.args(args).kill_on_drop(true), &[]);
-    match tokio::time::timeout(Duration::from_secs(8), command.output()).await {
-        Ok(Ok(output)) if output.status.success() => true,
-        Ok(Ok(output)) => {
-            debug!(
-                backend = backend.as_str(), codec,
-                stderr = %String::from_utf8_lossy(&output.stderr),
-                "Hardware acceleration self-test unavailable"
-            );
-            false
-        }
-        Ok(Err(error)) => {
-            debug!(backend = backend.as_str(), codec, %error, "Cannot start hardware acceleration self-test");
-            false
-        }
-        Err(_) => {
-            debug!(
-                backend = backend.as_str(),
-                codec, "Hardware acceleration self-test timed out"
-            );
-            false
-        }
-    }
+    (filter_handle, log_broadcast_tx, [stdout_guard, file_guard])
 }
 
 fn verify_ffmpeg(ffmpeg_path: &PathBuf) {

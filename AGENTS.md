@@ -2,7 +2,7 @@
 
 ## 项目结构与模块组织
 
-Linger 是一个 Rust 2024 工作区，实现兼容 Emby 的视频媒体服务器。工作区 crate 位于
+Linlang 是一个 Rust 2024 工作区，实现兼容 Emby 的视频媒体服务器。工作区 crate 位于
 `crates/`：`emby-core` 负责配置与共享状态，`emby-dto` 定义 API 数据类型，`emby-db`
 负责 PostgreSQL 数据访问，`emby-api` 提供 Axum 路由；扫描、元数据、媒体和服务器功能各自
 位于对应 crate。`tests/` 是唯一的 `emby-integration-tests` 包。数据库变更放在
@@ -13,7 +13,7 @@ React/Vite 管理端源码在 `admin-ui/src/`，构建产物为 `admin-ui/dist/`
 
 ## 容器验证与本地部署
 
-隔离开发与集成验证使用 `docker/docker-compose.eval.yml` 或本地 Docker 环境，默认不改动宿主机生产服务。构建本地镜像可在仓库根目录执行 `docker build -f docker/Dockerfile -t ghcr.io/neverafraid1/linger:latest .`（本地迭代可加 `--build-arg BUILD_MODE=debug`）。保留持久化数据卷，不得使用 `down -v` 或重置共享数据库。
+隔离开发与集成验证使用 `docker/docker-compose.eval.yml` 或本地 Docker 环境，默认不改动宿主机生产服务。构建本地镜像可在仓库根目录执行 `docker build -f docker/Dockerfile -t ghcr.io/neverafraid1/linlang:latest .`（本地迭代可加 `--build-arg BUILD_MODE=debug`）。保留持久化数据卷，不得使用 `down -v` 或重置共享数据库。
 
 ## 构建、测试与开发命令
 
@@ -21,9 +21,9 @@ React/Vite 管理端源码在 `admin-ui/src/`，构建产物为 `admin-ui/dist/`
 - `cargo check --workspace`：快速检查整个 Rust 工作区的类型和编译错误。
 - `cargo test --workspace --exclude emby-integration-tests`：运行不需要数据库的单元测试。
 - `docker compose -f docker/docker-compose.dev.yml up -d db`：启动本地 PostgreSQL；随后使用
-  `DATABASE_URL=postgres://linger:password@localhost:5432/linger_test cargo test --package emby-integration-tests -- --include-ignored`
+  `DATABASE_URL=postgres://linlang:password@localhost:5432/linlang_test cargo test --package emby-integration-tests -- --include-ignored`
   运行集成测试。
-- `DATABASE_URL=... WEB_DIR=web cargo run --package linger-server`：启动后端。在
+- `DATABASE_URL=... WEB_DIR=web cargo run --package linlang-server`：启动后端。在
   `admin-ui/` 中使用 `npm ci`、`npm run dev` 或 `npm run build`。
 
 ## 编码风格与命名

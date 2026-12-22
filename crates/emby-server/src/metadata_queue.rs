@@ -1,6 +1,6 @@
 //! Post-scan metadata work queue and TV series/season hierarchy resolution.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
@@ -10,14 +10,6 @@ pub(crate) struct HierarchyItem {
     pub(crate) needs_scrape: bool,
     pub(crate) force_title_search: bool,
     pub(crate) display_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct SeriesImageContext {
-    pub(crate) primary_tag: Option<String>,
-    pub(crate) logo_tag: Option<String>,
-    pub(crate) thumb_tag: Option<String>,
-    pub(crate) backdrop_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -30,6 +22,12 @@ pub(crate) struct QueuedMetadataItem {
     pub(crate) media_read_path: Option<PathBuf>,
     pub(crate) nfo_path: Option<PathBuf>,
     pub(crate) image_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub(crate) mediainfo_sidecar_path: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) sibling_sidecar_checked: bool,
+    #[serde(default)]
+    pub(crate) force_live_probe: bool,
     #[serde(default)]
     pub(crate) force_title_search: bool,
 }
@@ -103,11 +101,14 @@ impl MetadataWorkQueue {
     }
 
     async fn spill_media_items(&mut self) -> anyhow::Result<()> {
+        let mut buffer = Vec::with_capacity(self.media_items.len().saturating_mul(256));
         for item in self.media_items.drain(..) {
-            let mut bytes = serde_json::to_vec(&item)?;
-            bytes.push(b'\n');
-            self.spool.write_all(&bytes).await?;
+            serde_json::to_writer(&mut buffer, &item)?;
+            buffer.push(b'\n');
             self.spooled_items += 1;
+        }
+        if !buffer.is_empty() {
+            self.spool.write_all(&buffer).await?;
         }
         self.media_indices.clear();
         Ok(())
@@ -147,101 +148,18 @@ pub(crate) fn merge_queued_metadata_item(
     if existing.image_paths.is_empty() {
         existing.image_paths = incoming.image_paths;
     }
+    if existing.mediainfo_sidecar_path.is_none() {
+        existing.mediainfo_sidecar_path = incoming.mediainfo_sidecar_path;
+    }
+    existing.sibling_sidecar_checked |= incoming.sibling_sidecar_checked;
+    existing.force_live_probe |= incoming.force_live_probe;
 }
 
 pub(crate) fn is_tv_hierarchy_metadata_item(item: &QueuedMetadataItem) -> bool {
     matches!(item.item_type.as_str(), "Series" | "Season")
 }
 
-pub(crate) fn series_image_context_from_row(
-    row: &emby_db::models::MediaItemRow,
-) -> SeriesImageContext {
-    let image_tags: std::collections::HashMap<String, String> =
-        serde_json::from_value(row.image_tags.clone()).unwrap_or_default();
-    let backdrop_tags: Vec<String> =
-        serde_json::from_value(row.backdrop_image_tags.clone()).unwrap_or_default();
-    let primary_tag = image_tags.get("Primary").cloned();
-    SeriesImageContext {
-        primary_tag: primary_tag.clone(),
-        logo_tag: image_tags
-            .get("Logo")
-            .cloned()
-            .or_else(|| primary_tag.clone()),
-        thumb_tag: image_tags
-            .get("Thumb")
-            .cloned()
-            .or_else(|| primary_tag.clone()),
-        backdrop_tags,
-    }
-}
-
-pub(crate) async fn series_image_context(
-    pool: &emby_db::PgPool,
-    series_id: uuid::Uuid,
-) -> anyhow::Result<SeriesImageContext> {
-    Ok(emby_db::repo::items::get_by_id(pool, series_id)
-        .await?
-        .as_ref()
-        .map(series_image_context_from_row)
-        .unwrap_or_default())
-}
-
-pub(crate) fn apply_series_image_context(
-    extra_data: &mut serde_json::Value,
-    series_id: uuid::Uuid,
-    context: &SeriesImageContext,
-) {
-    if !extra_data.is_object() {
-        *extra_data = serde_json::json!({});
-    }
-    if let Some(obj) = extra_data.as_object_mut() {
-        if let Some(primary_tag) = context.primary_tag.as_deref() {
-            obj.insert(
-                "SeriesPrimaryImageItemId".into(),
-                serde_json::json!(series_id.to_string()),
-            );
-            obj.insert(
-                "SeriesPrimaryImageTag".into(),
-                serde_json::json!(primary_tag),
-            );
-            obj.insert(
-                "ParentPrimaryImageItemId".into(),
-                serde_json::json!(series_id.to_string()),
-            );
-            obj.insert(
-                "ParentPrimaryImageTag".into(),
-                serde_json::json!(primary_tag),
-            );
-        }
-        if let Some(logo_tag) = context.logo_tag.as_deref() {
-            obj.insert(
-                "ParentLogoItemId".into(),
-                serde_json::json!(series_id.to_string()),
-            );
-            obj.insert("ParentLogoImageTag".into(), serde_json::json!(logo_tag));
-        }
-        obj.remove("ParentThumbItemId");
-        obj.remove("ParentThumbImageTag");
-        if let Some(thumb_tag) = context.thumb_tag.as_deref() {
-            obj.insert(
-                "ParentThumbItemId".into(),
-                serde_json::json!(series_id.to_string()),
-            );
-            obj.insert("ParentThumbImageTag".into(), serde_json::json!(thumb_tag));
-        }
-        if !context.backdrop_tags.is_empty() {
-            obj.insert(
-                "ParentBackdropItemId".into(),
-                serde_json::json!(series_id.to_string()),
-            );
-            obj.insert(
-                "ParentBackdropImageTags".into(),
-                serde_json::json!(context.backdrop_tags),
-            );
-        }
-    }
-}
-
+#[cfg(test)]
 pub(crate) async fn queue_metadata_item(
     queue: &mut MetadataWorkQueue,
     id: uuid::Uuid,
@@ -259,16 +177,23 @@ pub(crate) async fn queue_metadata_item(
         None,
         None,
         Vec::new(),
+        None,
+        false,
+        false,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn queue_series_metadata_item(
     queue: &mut MetadataWorkQueue,
     id: uuid::Uuid,
     name: impl Into<String>,
     year: Option<i32>,
     force_title_search: bool,
+    folder_path: Option<PathBuf>,
+    nfo_path: Option<PathBuf>,
+    image_paths: Vec<PathBuf>,
 ) -> anyhow::Result<()> {
     queue
         .push(QueuedMetadataItem {
@@ -276,15 +201,45 @@ pub(crate) async fn queue_series_metadata_item(
             name: name.into(),
             year,
             item_type: "Series".into(),
-            media_path: None,
+            media_path: folder_path,
             media_read_path: None,
-            nfo_path: None,
-            image_paths: Vec::new(),
+            nfo_path,
+            image_paths,
+            mediainfo_sidecar_path: None,
+            sibling_sidecar_checked: false,
+            force_live_probe: false,
             force_title_search,
         })
         .await
 }
 
+pub(crate) async fn queue_season_metadata_item(
+    queue: &mut MetadataWorkQueue,
+    id: uuid::Uuid,
+    name: impl Into<String>,
+    folder_path: Option<PathBuf>,
+    nfo_path: Option<PathBuf>,
+    image_paths: Vec<PathBuf>,
+) -> anyhow::Result<()> {
+    queue
+        .push(QueuedMetadataItem {
+            id,
+            name: name.into(),
+            year: None,
+            item_type: "Season".into(),
+            media_path: folder_path,
+            media_read_path: None,
+            nfo_path,
+            image_paths,
+            mediainfo_sidecar_path: None,
+            sibling_sidecar_checked: false,
+            force_live_probe: false,
+            force_title_search: false,
+        })
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn queue_metadata_item_with_local(
     queue: &mut MetadataWorkQueue,
     id: uuid::Uuid,
@@ -295,6 +250,9 @@ pub(crate) async fn queue_metadata_item_with_local(
     media_read_path: Option<PathBuf>,
     nfo_path: Option<PathBuf>,
     image_paths: Vec<PathBuf>,
+    mediainfo_sidecar_path: Option<PathBuf>,
+    sibling_sidecar_checked: bool,
+    force_live_probe: bool,
 ) -> anyhow::Result<()> {
     queue
         .push(QueuedMetadataItem {
@@ -306,6 +264,9 @@ pub(crate) async fn queue_metadata_item_with_local(
             media_read_path,
             nfo_path,
             image_paths,
+            mediainfo_sidecar_path,
+            sibling_sidecar_checked,
+            force_live_probe,
             force_title_search: false,
         })
         .await
@@ -321,42 +282,7 @@ pub(crate) fn scrape_options_for_item(
     lib_opts: &serde_json::Value,
     item_type: &str,
 ) -> emby_metadata::scraper::ScrapeOptions {
-    let type_options = matching_type_options(lib_opts, item_type);
-    let (metadata_fetcher_order, metadata_fetchers_configured) = type_options
-        .as_ref()
-        .map(|opts| configured_fetcher_order(opts, "MetadataFetcherOrder", "MetadataFetchers"))
-        .unwrap_or_default();
-    let (image_fetcher_order, image_fetchers_configured) = type_options
-        .as_ref()
-        .map(|opts| configured_fetcher_order(opts, "ImageFetcherOrder", "ImageFetchers"))
-        .unwrap_or_default();
-    let disabled_readers = string_array(lib_opts, "DisabledLocalMetadataReaders");
-    let local_reader_order = string_array(lib_opts, "LocalMetadataReaderOrder");
-    let nfo_reader_enabled = !disabled_readers
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case("Nfo"))
-        && (local_reader_order.is_empty()
-            || local_reader_order
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case("Nfo")));
-
-    emby_metadata::scraper::ScrapeOptions {
-        read_local_metadata: nfo_reader_enabled,
-        save_local_metadata: lib_opts
-            .get("SaveLocalMetadata")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        // Video previews are independent media work. The post-scan worker
-        // handles this option even when metadata fetching is disabled, and
-        // avoids the old duplicate extraction through the scraper.
-        extract_chapter_images: false,
-        chapter_interval_secs: 0,
-        metadata_fetcher_order,
-        metadata_fetchers_configured,
-        image_fetcher_order,
-        image_fetchers_configured,
-        force_title_search: false,
-    }
+    emby_metadata::scraper::ScrapeOptions::from_library_options(lib_opts, item_type)
 }
 
 pub(crate) fn item_needs_image_scrape(
@@ -376,34 +302,18 @@ pub(crate) fn item_needs_image_scrape(
         return true;
     }
 
-    let Some(type_options) = matching_type_options(lib_opts, item_type) else {
+    if emby_metadata::scraper::matching_type_options(lib_opts, item_type).is_none() {
         return false;
-    };
-    // Emby's default TypeOptions contains an empty ImageOptions list. That
-    // means "use the type defaults", not "disable every image type". An
-    // explicit Primary entry with Limit=0 is the only configuration that
-    // disables automatic primary-image recovery.
-    let primary_enabled = match type_options
-        .get("ImageOptions")
-        .and_then(serde_json::Value::as_array)
-    {
-        Some(options) if !options.is_empty() => options.iter().any(|option| {
-            option
-                .get("Type")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|image_type| image_type.eq_ignore_ascii_case("Primary"))
-                && option
-                    .get("Limit")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(1)
-                    > 0
-        }),
-        _ => true,
-    };
-    primary_enabled
-        && !configured_fetcher_order(type_options, "ImageFetcherOrder", "ImageFetchers")
-            .0
-            .is_empty()
+    }
+    // Delegate directly to `ScrapeOptions` so partial `ImageOptions` overrides
+    // (e.g. customizing only Backdrop limits) follow the exact same rule as
+    // `scrape_item_full`: unlisted image types retain their Emby defaults, and
+    // only an explicit `Primary` entry with `Limit: 0` disables poster scraping.
+    let scrape_opts = scrape_options_for_item(lib_opts, item_type);
+    if scrape_opts.image_limit("Primary") == 0 {
+        return false;
+    }
+    !scrape_opts.image_fetchers_configured || !scrape_opts.image_fetcher_order.is_empty()
 }
 
 pub(crate) fn item_needs_tvdb_crosswalk(
@@ -435,79 +345,19 @@ pub(crate) fn item_needs_tvdb_crosswalk(
         return false;
     }
 
-    let Some(type_options) = matching_type_options(lib_opts, item_type) else {
+    let Some(type_options) = emby_metadata::scraper::matching_type_options(lib_opts, item_type)
+    else {
         return true;
     };
-    let (fetchers, configured) =
-        configured_fetcher_order(type_options, "MetadataFetcherOrder", "MetadataFetchers");
+    let (fetchers, configured) = emby_metadata::scraper::configured_fetcher_order(
+        type_options,
+        "MetadataFetcherOrder",
+        "MetadataFetchers",
+    );
     !configured
         || fetchers
             .iter()
             .any(|fetcher| fetcher.eq_ignore_ascii_case("TheTvDb"))
-}
-
-pub(crate) fn matching_type_options<'a>(
-    lib_opts: &'a serde_json::Value,
-    item_type: &str,
-) -> Option<&'a serde_json::Value> {
-    lib_opts
-        .get("TypeOptions")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|opts| {
-                    opts.get("Type")
-                        .and_then(|v| v.as_str())
-                        .map(|t| t.eq_ignore_ascii_case(item_type))
-                        .unwrap_or(false)
-                })
-                .or_else(|| arr.first())
-        })
-}
-
-pub(crate) fn configured_fetcher_order(
-    type_options: &serde_json::Value,
-    order_key: &str,
-    enabled_key: &str,
-) -> (Vec<String>, bool) {
-    let explicit_order = type_options
-        .get(order_key)
-        .and_then(serde_json::Value::as_array)
-        .map(|_| string_array(type_options, order_key));
-    let enabled = type_options
-        .get(enabled_key)
-        .and_then(serde_json::Value::as_array)
-        .map(|_| string_array(type_options, enabled_key));
-    let is_explicitly_configured = explicit_order.is_some() || enabled.is_some();
-
-    let selected = match (explicit_order, enabled) {
-        (Some(order), Some(enabled)) if !order.is_empty() => order
-            .into_iter()
-            .filter(|name| {
-                enabled
-                    .iter()
-                    .any(|configured| configured.eq_ignore_ascii_case(name))
-            })
-            .collect(),
-        (Some(_), Some(enabled)) | (None, Some(enabled)) => enabled,
-        (Some(order), None) => order,
-        (None, None) => Vec::new(),
-    };
-
-    (selected, is_explicitly_configured)
-}
-
-pub(crate) fn string_array(value: &serde_json::Value, key: &str) -> Vec<String> {
-    value
-        .get(key)
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 pub(crate) const SERIES_SEARCH_IDENTITY_VERSION: i64 = 1;
@@ -518,11 +368,27 @@ pub(crate) async fn ensure_series_item(
     name: &str,
     search_name: &str,
     year: Option<i32>,
+    folder_path: Option<&Path>,
 ) -> anyhow::Result<HierarchyItem> {
+    let folder_path_str = folder_path.map(|path| path.to_string_lossy().into_owned());
     if let Some(row) =
         emby_db::repo::items::find_synthetic_series_by_name_and_year(pool, library_id, name, year)
             .await?
     {
+        if row.path.as_deref().unwrap_or_default().is_empty()
+            && let Some(path_str) = folder_path_str.as_deref()
+        {
+            emby_db::repo::items::update_version_path(pool, row.id, path_str).await?;
+        }
+        let has_provider_ids = row.provider_ids != serde_json::json!({});
+        if has_provider_ids {
+            return Ok(HierarchyItem {
+                id: row.id,
+                needs_scrape: false,
+                force_title_search: false,
+                display_name: Some(row.name),
+            });
+        }
         let search_name_changed = row
             .extra_data
             .get("ParsedSearchName")
@@ -559,7 +425,7 @@ pub(crate) async fn ensure_series_item(
         }
         return Ok(HierarchyItem {
             id: row.id,
-            needs_scrape: row.provider_ids == serde_json::json!({}) || search_changed,
+            needs_scrape: true,
             force_title_search: search_changed,
             display_name: Some(row.name),
         });
@@ -578,6 +444,7 @@ pub(crate) async fn ensure_series_item(
         sort_name: Some(name.to_lowercase()),
         item_type: "Series".into(),
         library_id,
+        path: folder_path_str,
         production_year: year,
         date_created: chrono::Utc::now(),
         is_folder: true,
@@ -613,7 +480,9 @@ pub(crate) async fn ensure_season_item(
     series_id: uuid::Uuid,
     series_name: &str,
     season_number: Option<i32>,
+    folder_path: Option<&Path>,
 ) -> anyhow::Result<HierarchyItem> {
+    let folder_path_str = folder_path.map(|path| path.to_string_lossy().into_owned());
     let season_name = season_number
         .map(|n| format!("Season {n}"))
         .unwrap_or_else(|| "Season Unknown".into());
@@ -621,45 +490,45 @@ pub(crate) async fn ensure_season_item(
         "SeriesName": series_name,
         "SeasonName": season_name,
     });
-    let series_image_context = series_image_context(pool, series_id).await?;
-    let mut season_extra = season_extra;
-    apply_series_image_context(&mut season_extra, series_id, &series_image_context);
 
-    if let Some(season) = season_number {
-        if let Some(row) = emby_db::repo::items::find_synthetic_season_by_number(
-            pool, library_id, series_id, season,
-        )
-        .await?
+    if let Some(row) = emby_db::repo::items::find_synthetic_season_by_number(
+        pool,
+        library_id,
+        series_id,
+        season_number,
+    )
+    .await?
+    {
+        if row.path.as_deref().unwrap_or_default().is_empty()
+            && let Some(path_str) = folder_path_str.as_deref()
         {
-            let display_name = if row.provider_ids == serde_json::json!({}) {
-                season_name.clone()
-            } else {
-                row.name.clone()
-            };
-            let mut merged_extra = row.extra_data.clone();
-            let before = merged_extra.clone();
-            if !merged_extra.is_object() {
-                merged_extra = serde_json::json!({});
-            }
-            if let Some(obj) = merged_extra.as_object_mut() {
-                obj.insert("SeriesName".into(), serde_json::json!(series_name));
-                obj.insert("SeasonName".into(), serde_json::json!(display_name));
-            }
-            apply_series_image_context(&mut merged_extra, series_id, &series_image_context);
-            if merged_extra != before {
-                let update = emby_db::repo::items::MediaItemUpdate {
-                    extra_data: Some(merged_extra),
-                    ..Default::default()
-                };
-                emby_db::repo::items::update_metadata(pool, row.id, &update).await?;
-            }
-            return Ok(HierarchyItem {
-                id: row.id,
-                needs_scrape: row.provider_ids == serde_json::json!({}),
-                force_title_search: false,
-                display_name: Some(display_name),
-            });
+            emby_db::repo::items::update_version_path(pool, row.id, path_str).await?;
         }
+        let display_name = if row.provider_ids == serde_json::json!({}) {
+            season_name.clone()
+        } else {
+            row.name.clone()
+        };
+        let needs_extra_update = row.extra_data.get("SeriesName").and_then(|v| v.as_str())
+            != Some(series_name)
+            || row.extra_data.get("SeasonName").and_then(|v| v.as_str())
+                != Some(display_name.as_str());
+        if needs_extra_update {
+            let update = emby_db::repo::items::MediaItemUpdate {
+                extra_data: Some(serde_json::json!({
+                    "SeriesName": series_name,
+                    "SeasonName": display_name,
+                })),
+                ..Default::default()
+            };
+            emby_db::repo::items::update_metadata(pool, row.id, &update).await?;
+        }
+        return Ok(HierarchyItem {
+            id: row.id,
+            needs_scrape: row.provider_ids == serde_json::json!({}),
+            force_title_search: false,
+            display_name: Some(display_name),
+        });
     }
 
     let name = season_name;
@@ -675,6 +544,7 @@ pub(crate) async fn ensure_season_item(
         parent_id: Some(series_id),
         series_id: Some(series_id),
         index_number: season_number,
+        path: folder_path_str,
         date_created: chrono::Utc::now(),
         is_folder: true,
         is_synthetic: true,
