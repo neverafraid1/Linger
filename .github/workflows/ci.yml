@@ -38,7 +38,7 @@ jobs:
 
       - name: Validate Dockerfiles
         run: |
-          docker buildx build --call=check --file docker/Dockerfile .
+          docker buildx build --call=check --build-arg FFMPEG_RUNTIME_IMAGE=debian:trixie-slim --file docker/Dockerfile .
           docker buildx build --call=check --file docker/Dockerfile.ffmpeg .
 
   verify:
