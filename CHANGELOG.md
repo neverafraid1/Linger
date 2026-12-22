@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [v0.0.2] - 2026-12-22
+
 ### 新增
 - 支持 Emby 兼容的 Webhooks 通知推送与管理后台配置
 - 支持 DuckLog 与 Trakt 观影记录实时同步及双向增量同步
