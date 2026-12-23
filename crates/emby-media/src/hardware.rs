@@ -117,7 +117,9 @@ pub async fn detect_hardware_acceleration(
         if matches!(
             backend,
             HardwareAcceleration::Vaapi | HardwareAcceleration::Qsv
-        ) && !Path::new("/dev/dri/renderD128").exists()
+        ) && !tokio::fs::try_exists("/dev/dri/renderD128")
+            .await
+            .unwrap_or(false)
         {
             continue;
         }

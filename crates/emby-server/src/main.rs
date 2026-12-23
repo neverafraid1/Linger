@@ -732,6 +732,7 @@ fn init_tracing(
     Arc<broadcast::Sender<String>>,
     [WorkerGuard; 2],
 ) {
+    // runtime-guard: allow-blocking(boot-log-directory)
     if let Err(error) = std::fs::create_dir_all(log_dir) {
         eprintln!(
             "WARN: Cannot create log directory {}: {error}",
@@ -779,6 +780,7 @@ fn init_tracing(
 }
 
 fn verify_ffmpeg(ffmpeg_path: &PathBuf) {
+    // runtime-guard: allow-blocking(boot-ffmpeg-version)
     match std::process::Command::new(ffmpeg_path)
         .arg("-version")
         .output()
@@ -859,6 +861,7 @@ fn restart_current_process() -> std::io::Result<()> {
 
     let executable = std::env::current_exe()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // runtime-guard: allow-blocking(main-thread-restart-after-shutdown)
     let error = std::process::Command::new(executable).args(args).exec();
     Err(error)
 }
@@ -867,6 +870,7 @@ fn restart_current_process() -> std::io::Result<()> {
 fn restart_current_process() -> std::io::Result<()> {
     let executable = std::env::current_exe()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // runtime-guard: allow-blocking(main-thread-restart-after-shutdown)
     std::process::Command::new(executable).args(args).spawn()?;
     Ok(())
 }

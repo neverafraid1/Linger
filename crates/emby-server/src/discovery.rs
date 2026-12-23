@@ -3,7 +3,7 @@
 //! Emby clients broadcast `who is EmbyServer?` on UDP 7359 and expect a JSON
 //! payload containing `Address`, `Id`, `Name`, and `EndpointAddress`.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use emby_core::{
     config::{DEFAULT_DISCOVERY_BIND_ADDR, DEFAULT_SERVER_NAME},
@@ -98,7 +98,8 @@ async fn run_discovery_loop(
             continue;
         }
         let address =
-            resolve_advertise_address(advertise_url.as_deref(), peer, state.config.server_port);
+            resolve_advertise_address(advertise_url.as_deref(), peer, state.config.server_port)
+                .await;
         let payload = build_discovery_payload(&address, &state.config.server_id, &server_name);
         if let Err(error) = socket.send_to(payload.as_bytes(), peer).await {
             debug!(%peer, %error, "Failed to send LAN UDP discovery reply");
@@ -120,11 +121,17 @@ fn build_discovery_payload(address: &str, server_id: &str, server_name: &str) ->
     .to_string()
 }
 
-fn resolve_advertise_address(explicit_url: Option<&str>, peer: SocketAddr, port: u16) -> String {
+async fn resolve_advertise_address(
+    explicit_url: Option<&str>,
+    peer: SocketAddr,
+    port: u16,
+) -> String {
     if let Some(url) = explicit_url.map(str::trim).filter(|u| !u.is_empty()) {
         return url.trim_end_matches('/').to_string();
     }
-    let ip = local_ip_for_peer(peer).unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let ip = local_ip_for_peer(peer)
+        .await
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     format_http_address(ip, port)
 }
 
@@ -137,13 +144,13 @@ fn format_http_address(ip: IpAddr, port: u16) -> String {
 
 /// Ask the OS routing table which local interface IP reaches `peer` without
 /// sending any network packets.
-fn local_ip_for_peer(peer: SocketAddr) -> Option<IpAddr> {
+async fn local_ip_for_peer(peer: SocketAddr) -> Option<IpAddr> {
     let unspecified = match peer {
         SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
         SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
     };
-    let probe = StdUdpSocket::bind(unspecified).ok()?;
-    probe.connect(peer).ok()?;
+    let probe = UdpSocket::bind(unspecified).await.ok()?;
+    probe.connect(peer).await.ok()?;
     let local_ip = probe.local_addr().ok()?.ip();
     (!local_ip.is_unspecified()).then_some(local_ip)
 }
@@ -160,11 +167,11 @@ mod tests {
         assert!(!is_emby_discovery_probe("hello world"));
     }
 
-    #[test]
-    fn format_advertise_address_handles_explicit_url_ipv4_and_ipv6() {
+    #[tokio::test]
+    async fn format_advertise_address_handles_explicit_url_ipv4_and_ipv6() {
         let peer: SocketAddr = "192.168.1.50:54321".parse().unwrap();
         assert_eq!(
-            resolve_advertise_address(Some("https://media.example.com/"), peer, 8096),
+            resolve_advertise_address(Some("https://media.example.com/"), peer, 8096).await,
             "https://media.example.com"
         );
         assert_eq!(
@@ -197,7 +204,7 @@ mod tests {
                 if !is_emby_discovery_probe(message) {
                     continue;
                 }
-                let address = resolve_advertise_address(None, peer, 18096);
+                let address = resolve_advertise_address(None, peer, 18096).await;
                 let payload = build_discovery_payload(&address, "server123", "Linlang NAS");
                 server_socket
                     .send_to(payload.as_bytes(), peer)

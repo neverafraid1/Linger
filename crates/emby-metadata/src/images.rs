@@ -117,6 +117,7 @@ pub async fn store_image_blob(
         // after its snapshot query completed.
         let touch_path = path.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            // runtime-guard: allow-blocking(spawn_blocking-blob-mtime)
             if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&touch_path) {
                 let _ = file.set_modified(std::time::SystemTime::now());
             }

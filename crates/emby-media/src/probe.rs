@@ -594,6 +594,7 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
             }
         }
     } else {
+        // runtime-guard: allow-blocking(spawn_blocking-media-probe)
         std::fs::metadata(input)
             .ok()
             .and_then(|metadata| i64::try_from(metadata.len()).ok())

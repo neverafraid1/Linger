@@ -675,6 +675,7 @@ fn extract_archive_verified(archive_path: &Path, target: &Path) -> AppResult<()>
 /// `tar --verbose` output. That output cannot safely distinguish spaces in a
 /// file name from owner and timestamp columns. Bounds protect the persistent
 /// volume from compressed bombs before the archive is extracted.
+// runtime-guard: allow-blocking(spawn_blocking-archive-validation-and-extraction)
 fn process_archive(archive_path: &Path, extract_to: Option<&Path>) -> AppResult<()> {
     use std::io::Read;
 

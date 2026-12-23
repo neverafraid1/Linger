@@ -122,6 +122,7 @@ impl FsWatcherManager {
             let mut registered = false;
             let mut fallback_paths = Vec::new();
             for path in watch_paths {
+                // runtime-guard: allow-blocking(spawn_blocking-watcher-registration)
                 if !path.exists() {
                     warn!("Library path does not exist: {}", path.display());
                     fallback_paths.push(path);

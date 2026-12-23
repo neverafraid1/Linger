@@ -807,6 +807,7 @@ fn discover_wake_on_lan_info() -> Vec<Value> {
 }
 
 #[cfg(target_os = "linux")]
+// runtime-guard: allow-blocking(spawn_blocking-wol-discovery)
 fn interface_mac_addresses() -> Vec<String> {
     let mut macs = BTreeSet::new();
     let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
@@ -828,6 +829,7 @@ fn interface_mac_addresses() -> Vec<String> {
 }
 
 #[cfg(target_os = "macos")]
+// runtime-guard: allow-blocking(spawn_blocking-wol-discovery)
 fn interface_mac_addresses() -> Vec<String> {
     let Ok(output) = std::process::Command::new("ifconfig").arg("-a").output() else {
         return Vec::new();

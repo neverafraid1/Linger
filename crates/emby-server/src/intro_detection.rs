@@ -497,6 +497,7 @@ fn fingerprint_pcm(args: &[String]) -> std::result::Result<CmdOutput, String> {
         return Err("decoded PCM exceeds the fingerprint memory limit".into());
     }
     let mut raw = Vec::with_capacity(byte_limit.min(8 * 1024 * 1024));
+    // runtime-guard: allow-blocking(spawn_blocking-pcm-fingerprint)
     std::fs::File::open(path)
         .map_err(|error| format!("open PCM {path}: {error}"))?
         .take(byte_limit.saturating_add(1) as u64)

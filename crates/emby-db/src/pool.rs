@@ -35,7 +35,10 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateE
     // while workspace test packages run with their own package directory as cwd.
     let runtime_path = std::path::Path::new("./migrations");
     let workspace_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
-    let migration_path = if runtime_path.is_dir() {
+    let migration_path = if tokio::fs::metadata(runtime_path)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
         runtime_path
     } else {
         workspace_path.as_path()

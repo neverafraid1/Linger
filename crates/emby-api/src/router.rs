@@ -305,6 +305,7 @@ pub fn build_router(state: ApiState) -> Router {
     // ── Web UI 静态文件（作为 fallback service）──────────────────────
     // 使用 fallback_service 而不是 nest_service，避免路由冲突
     if let Some(web_dir) = &state.config.web_dir {
+        // runtime-guard: allow-blocking(boot-web-directory-check)
         if web_dir.exists() {
             let index = web_dir.join("index.html");
             let serve = ServeDir::new(web_dir).fallback(ServeFile::new(&index));

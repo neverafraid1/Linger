@@ -180,6 +180,7 @@ pub(crate) fn start_orphaned_image_cache_retention_worker(
     })
 }
 
+// runtime-guard: allow-blocking(spawn_blocking-orphaned-image-pruner)
 pub(crate) fn prune_orphaned_image_cache(
     cache_dir: &Path,
     referenced: &HashSet<PathBuf>,
@@ -267,6 +268,7 @@ pub(crate) fn cache_test_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("linlang-{name}-{}", uuid::Uuid::new_v4()))
 }
 
+// runtime-guard: allow-blocking(spawn_blocking-rendered-image-pruner)
 pub(crate) fn prune_rendered_image_cache(
     cache_dir: &Path,
     retention_days: u64,
@@ -287,6 +289,7 @@ pub(crate) fn prune_rendered_image_cache(
     Ok(removed)
 }
 
+// runtime-guard: allow-blocking(spawn_blocking-log-pruner)
 pub(crate) fn prune_rolled_logs(log_dir: &Path, retention_days: i64) -> std::io::Result<usize> {
     let retention_days = retention_days.clamp(1, MAX_LOG_RETENTION_DAYS) as u64;
     let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(retention_days * 86_400))

@@ -192,6 +192,7 @@ impl AppConfig {
     }
 }
 
+// runtime-guard: allow-blocking(boot-server-id)
 fn load_or_create_server_id(config_dir: &Path) -> Option<String> {
     let path = config_dir.join("server-id");
     if let Some(existing) = read_server_id(&path) {
@@ -265,6 +266,7 @@ fn load_or_create_server_id(config_dir: &Path) -> Option<String> {
     result
 }
 
+// runtime-guard: allow-blocking(boot-server-id)
 fn persist_server_id_create_new(path: &Path, server_id: &str) -> Option<String> {
     match std::fs::OpenOptions::new()
         .write(true)
@@ -296,6 +298,7 @@ fn persist_server_id_create_new(path: &Path, server_id: &str) -> Option<String> 
     }
 }
 
+// runtime-guard: allow-blocking(boot-server-id)
 fn read_server_id(path: &Path) -> Option<String> {
     let existing = match std::fs::read_to_string(path) {
         Ok(content) => content,
@@ -341,6 +344,7 @@ fn default_redis_key_prefix() -> String {
 fn resolve_default_binary(name: &str) -> PathBuf {
     for dir in ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"] {
         let candidate = Path::new(dir).join(name);
+        // runtime-guard: allow-blocking(boot-ffmpeg-binary-lookup)
         if candidate.is_file() {
             return candidate;
         }

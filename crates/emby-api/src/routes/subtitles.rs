@@ -545,6 +545,7 @@ async fn extract_attachment_to_cache(
             return Ok(output_path);
         }
     }
+    temp_guard.remove_now().await;
     Err(AppError::NotFound(
         "Attachment stream could not be extracted".into(),
     ))
@@ -1378,6 +1379,7 @@ fn emby_language_to_opensubtitles(language: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn srt_to_webvtt_rewrites_timestamp_separator() {
@@ -1399,12 +1401,18 @@ mod tests {
         assert!(!has_attachment_data(&path).await.unwrap());
         {
             let _guard = TempFileGuard::new(path.clone());
-            std::fs::write(&path, []).unwrap();
+            tokio::fs::write(&path, []).await.unwrap();
             assert!(!has_attachment_data(&path).await.unwrap());
-            std::fs::write(&path, b"font").unwrap();
+            tokio::fs::write(&path, b"font").await.unwrap();
             assert!(has_attachment_data(&path).await.unwrap());
         }
-        assert!(!path.exists());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tokio::fs::try_exists(&path).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("temporary attachment still exists two seconds after dropping the guard");
     }
 
     #[test]

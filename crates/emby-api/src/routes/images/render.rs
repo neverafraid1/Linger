@@ -158,6 +158,7 @@ pub(crate) async fn read_image_source_for_render(path: &FsPath) -> std::io::Resu
         .map_err(|error| std::io::Error::other(format!("Image read task failed: {error}")))?
 }
 
+// runtime-guard: allow-blocking(spawn_blocking-image-reader)
 pub(super) fn read_image_source_for_render_blocking(path: &FsPath) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
