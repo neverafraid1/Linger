@@ -767,18 +767,63 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
         "expected partial media_entities_normalized_tags_idx, got:\n{p_tags}"
     );
 
-    // HasSubtitles = true uses partial media_versions_has_subtitles_idx
-    let p_subs = explain_plan(
+    // HasSubtitles = true uses partial media_versions_has_subtitles_idx on the
+    // exact items/query.rs join shape (entity_id join without version.library_id
+    // filter) even under forced generic prepared plans.
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "PREPARE has_sub_plan(bigint) AS \
+         SELECT version.id, media_items.name \
+         FROM media_versions version \
+         JOIN media_entities media_items ON media_items.id = version.entity_id \
+         WHERE media_items.library_id = $1 \
+           AND media_items.type = 'Movie' \
+           AND version.has_subtitles = TRUE",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let p_subs = explain_plan(&mut tx, &format!("EXECUTE has_sub_plan({lib_id})")).await;
+    sqlx::query("DEALLOCATE has_sub_plan")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        p_subs.contains("media_versions_has_subtitles_idx"),
+        "expected partial media_versions_has_subtitles_idx under generic prepared plan, got:\n{p_subs}"
+    );
+    // Also verify the index key leads with entity_id (not library_id) so cross-library
+    // and entity-joined queries never skip-scan library_id.
+    let sub_idx_def: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'media_versions_has_subtitles_idx'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        sub_idx_def.contains("USING btree (entity_id, id)"),
+        "media_versions_has_subtitles_idx must lead with (entity_id, id), got: {sub_idx_def}"
+    );
+
+    // Verify counts.rs and people.rs inclusive tag queries match the partial tags GIN index
+    let p_counts_tags = explain_plan(
         &mut tx,
         &format!(
-            "SELECT entity_id, id FROM media_versions version \
-             WHERE version.library_id = {lib_id} AND version.has_subtitles = TRUE"
+            "SELECT mi.type, COUNT(*) FROM media_entities mi \
+             WHERE mi.library_id = {lib_id} \
+               AND jsonb_typeof(mi.tags) = 'array' \
+               AND jsonb_array_length(mi.tags) > 0 \
+               AND linlang_normalized_text_array(mi.tags) ?| ARRAY['classic']::text[] \
+             GROUP BY mi.type"
         ),
     )
     .await;
     assert!(
-        p_subs.contains("media_versions_has_subtitles_idx"),
-        "expected partial media_versions_has_subtitles_idx, got:\n{p_subs}"
+        p_counts_tags.contains("media_entities_normalized_tags_idx"),
+        "expected partial media_entities_normalized_tags_idx for counts.rs inclusive tags, got:\n{p_counts_tags}"
     );
 
     tx.rollback().await.unwrap();

@@ -144,7 +144,7 @@ fn push_people_where(
     }
     if let Some(tags) = normalize_policy_tags(policy.blocked_tags) {
         if policy.tag_blocking_mode_inclusive {
-            qb.push(" AND linlang_normalized_text_array(entity.tags) ?| ")
+            qb.push(" AND jsonb_typeof(entity.tags) = 'array' AND jsonb_array_length(entity.tags) > 0 AND linlang_normalized_text_array(entity.tags) ?| ")
                 .push_bind(tags);
         } else {
             qb.push(" AND NOT (linlang_normalized_text_array(entity.tags) ?| ")

@@ -20,7 +20,9 @@ import time
 import urllib.parse
 from typing import Any
 
-PROTECTED_DB_NAMES = frozenset({"linlang", "linlang_ci_test", "linger", "postgres"})
+PROTECTED_DB_NAMES = frozenset(
+    {"linlang", "linlang_test", "linlang_ci_test", "linger", "linger_test", "linger_live_test", "postgres"}
+)
 TARGET_TABLES = ("media_entities", "media_versions", "people", "person_credits")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCHEMA_PATH = REPO_ROOT / "migrations" / "001_initial_schema.sql"
@@ -1046,12 +1048,19 @@ def measure_index_sizes(
     return query_single_json(database_url, sql, docker_container)
 
 
+def compute_write_bench_total_items(
+    bench_episodes: int = 5000, bench_movies: int = 500, bench_series: int = 100
+) -> int:
+    eps_per_series = max(1, bench_episodes // bench_series)
+    return bench_movies + bench_series + (bench_series * eps_per_series)
+
+
 def measure_write_and_vacuum(
     database_url: str, docker_container: str | None, bench_episodes: int = 5000, bench_movies: int = 500
 ) -> dict[str, Any]:
     bench_series = 100
     eps_per_series = max(1, bench_episodes // bench_series)
-    total_items = bench_movies + bench_series + bench_series + (bench_series * eps_per_series)
+    total_items = compute_write_bench_total_items(bench_episodes, bench_movies, bench_series)
 
     write_sql = f"""
     BEGIN;

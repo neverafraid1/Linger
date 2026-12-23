@@ -913,7 +913,7 @@ CREATE INDEX media_presentations_library_source_group_idx ON public.media_presen
 
 CREATE INDEX media_versions_entity_idx ON public.media_versions USING btree (entity_id);
 CREATE INDEX media_versions_episode_intro_idx ON public.media_versions USING btree (entity_id, id) WHERE ((entity_type = 'Episode'::text) AND (intro_end_ticks IS NOT NULL));
-CREATE INDEX media_versions_has_subtitles_idx ON public.media_versions USING btree (library_id, entity_id, id) WHERE (has_subtitles = true);
+CREATE INDEX media_versions_has_subtitles_idx ON public.media_versions USING btree (entity_id, id) WHERE (has_subtitles = true);
 CREATE INDEX media_versions_library_id_idx ON public.media_versions USING btree (library_id, id);
 CREATE UNIQUE INDEX media_versions_library_path_unique ON public.media_versions USING btree (library_id, path) WHERE (path IS NOT NULL);
 CREATE INDEX media_versions_library_source_group_idx ON public.media_versions USING btree (library_id, source_group) WHERE (source_group IS NOT NULL);

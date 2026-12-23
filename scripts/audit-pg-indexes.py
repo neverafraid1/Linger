@@ -23,7 +23,9 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TARGET_TABLES = ("media_entities", "media_versions", "people", "person_credits")
-PROTECTED_DB_NAMES = frozenset({"linlang", "linlang_ci_test", "linger", "postgres"})
+PROTECTED_DB_NAMES = frozenset(
+    {"linlang", "linlang_test", "linlang_ci_test", "linger", "linger_test", "linger_live_test", "postgres"}
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -499,14 +501,15 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="has_subtitles_true",
         source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="AND version.has_subtitles = ",
+        sql_anchor="AND version.has_subtitles = TRUE",
         sql="""
             SELECT version.id, media_items.name
             FROM media_versions version
             JOIN media_entities media_items ON media_items.id = version.entity_id
-            WHERE version.library_id = {movie_lib}
+            WHERE media_items.library_id = {movie_lib}
+              AND media_items.type = 'Movie'
               AND version.has_subtitles = TRUE
-            ORDER BY version.id DESC
+            ORDER BY media_items.date_created DESC, media_items.id DESC
             LIMIT 50
         """,
     ),
@@ -802,7 +805,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 2
 
-    url = validate_database_url(args.database_url or os.environ.get("PERF_DATABASE_URL", ""))
+    url = validate_database_url(
+        args.database_url or os.environ.get("PERF_DATABASE_URL", ""),
+        allow_readonly_protected=not bool(args.simulate_drop),
+    )
     indexes = load_indexes(url, args.docker_container)
     samples = resolve_samples(url, args.docker_container)
     rendered = [(e.name, e.sql.format(**samples)) for e in CORPUS]

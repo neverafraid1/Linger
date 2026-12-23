@@ -155,6 +155,20 @@ class AuditPgIndexesTests(unittest.TestCase):
         mod = load_audit_module()
         self.assertEqual(mod.verify_anchors(REPO_ROOT, mod.CORPUS), [])
 
+    def test_simulate_drop_rejects_protected_databases(self) -> None:
+        mod = load_audit_module()
+        for protected in ("linlang", "linlang_test", "linlang_ci_test", "linger", "postgres"):
+            with self.subTest(db=protected):
+                with self.assertRaises(ValueError):
+                    mod.main(
+                        [
+                            "--database-url",
+                            f"postgres://u:p@127.0.0.1:15432/{protected}",
+                            "--simulate-drop",
+                            "media_entities_studios_idx",
+                        ]
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

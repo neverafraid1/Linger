@@ -13,9 +13,12 @@ class Pg18BenchTests(unittest.TestCase):
             "",
             "   ",
             "postgres://u:p@localhost:5432/linlang",
+            "postgres://u:p@localhost:5432/linlang_test",
             "postgres://u:p@localhost:5432/linlang_ci_test",
             "postgres://u:p@localhost:5432/postgres",
             "postgres://u:p@localhost:5432/linger",
+            "postgres://u:p@localhost:5432/linger_test",
+            "postgres://u:p@localhost:5432/linger_live_test",
             "postgres://u:p@localhost:5432/",
             "http://localhost:5432/linlang_perf_bench",
         ):
@@ -92,6 +95,10 @@ class Pg18BenchTests(unittest.TestCase):
         self.assertIn("search_entity.search_text <> ''", after["search_traditional_chinese_off"])
         self.assertIn("jsonb_array_length(media_items.genres) > 0", after["get_similar_items"])
         self.assertIn("jsonb_array_length(media_items.tags) > 0", after["tags_filter"])
+
+    def test_compute_write_bench_total_items_matches_sql_ctes(self) -> None:
+        # write_sql inserts bench_movies (500) + bench_series (100) + bench_episodes (5000) = 5600
+        self.assertEqual(pg18_bench.compute_write_bench_total_items(5000, 500), 5600)
 
 
 if __name__ == "__main__":

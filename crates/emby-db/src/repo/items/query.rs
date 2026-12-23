@@ -741,7 +741,11 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 $qb.push(" AND media_items.is_locked = ").push_bind(v);
             }
             if let Some(v) = q.has_subtitles {
-                $qb.push(" AND version.has_subtitles = ").push_bind(v);
+                if v {
+                    $qb.push(" AND version.has_subtitles = TRUE");
+                } else {
+                    $qb.push(" AND version.has_subtitles = FALSE");
+                }
             }
             let has_person_ids = q
                 .person_ids
