@@ -190,40 +190,12 @@ fn is_media_id_syntactically_valid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok() || id.parse::<i64>().is_ok()
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct CancelEncodingsQuery {
-    device_id: Option<String>,
-    play_session_id: Option<String>,
-}
-
 async fn cancel_active_encodings_post(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<CancelEncodingsQuery>,
+    Query(q): Query<crate::routes::streaming::CancelEncodingsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if let Some(session_id) = q.play_session_id.as_deref() {
-        if !auth.is_admin
-            && state
-                .transcode_manager
-                .active_tasks
-                .get(session_id)
-                .is_some_and(|task| task.device_id != auth.device_id)
-        {
-            return Err(AppError::Forbidden(
-                "Cannot cancel another device's transcode".into(),
-            ));
-        }
-        state.transcode_manager.cancel(session_id);
-    } else if let Some(device_id) = q.device_id.as_deref() {
-        if !auth.is_admin && device_id != auth.device_id {
-            return Err(AppError::Forbidden(
-                "Cannot cancel another device's transcodes".into(),
-            ));
-        }
-        state.transcode_manager.cancel_by_device(device_id);
-    }
-    Ok(StatusCode::NO_CONTENT)
+    crate::routes::streaming::cancel_active_encodings(&state, &auth, &q).await
 }
 
 #[cfg(test)]

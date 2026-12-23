@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::hierarchy::visible_collection_count;
 use super::query::parse_item_resource_id;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::{require_item_access, visible_library_ids};
+use crate::routes::access::require_item_access;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
 
@@ -222,16 +222,21 @@ pub(super) enum FavoriteResource {
 pub(super) async fn resolve_favorite_resource(
     state: &ApiState,
     user_id: Uuid,
+    is_admin: bool,
     id: &str,
 ) -> AppResult<FavoriteResource> {
     // Public media and person IDs share a sequence. Resolve a Person first:
     // it avoids treating a person UUID as a media UUID and keeps the route
     // usable for databases created before that global sequence migration.
     if let Ok(public_id) = id.parse::<i64>() {
-        let library_ids = visible_library_ids(state, user_id).await?;
-        if let Some(person) =
-            emby_db::repo::people::get_by_public_id_in_libraries(&state.db, public_id, &library_ids)
-                .await?
+        let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+        if let Some(person) = emby_db::repo::people::get_by_public_id_in_libraries(
+            &state.db,
+            public_id,
+            &access.visible_library_ids,
+            access.visibility_policy(),
+        )
+        .await?
         {
             return Ok(FavoriteResource::Person(person));
         }
@@ -239,8 +244,11 @@ pub(super) async fn resolve_favorite_resource(
     let item_id = parse_item_resource_id(state, id).await?;
     if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
         // Reuse the normal BoxSet visibility rules so a direct favourite
-        // request cannot disclose or pin a collection the user cannot browse.
-        let count = visible_collection_count(state, user_id, false, None, &[collection.id]).await?;
+        // request cannot disclose or pin a collection the user cannot browse,
+        // while still allowing administrators to favourite empty BoxSets they
+        // can browse.
+        let count =
+            visible_collection_count(state, user_id, is_admin, None, &[collection.id]).await?;
         if count == 0 {
             return Err(AppError::NotFound(format!("Item {id} not found")));
         }
@@ -271,7 +279,7 @@ pub(super) async fn mark_favorite(
             "Cannot update another user's data".into(),
         ));
     }
-    let resource = resolve_favorite_resource(&state, user_id, &id_str).await?;
+    let resource = resolve_favorite_resource(&state, user_id, auth.is_admin, &id_str).await?;
     let result = match resource {
         FavoriteResource::Media(item_id) => {
             emby_db::repo::playstate::set_favorite(&state.db, user_id, item_id, true).await?;
@@ -324,7 +332,7 @@ pub(super) async fn unmark_favorite(
             "Cannot update another user's data".into(),
         ));
     }
-    let resource = resolve_favorite_resource(&state, user_id, &id_str).await?;
+    let resource = resolve_favorite_resource(&state, user_id, auth.is_admin, &id_str).await?;
     let result = match resource {
         FavoriteResource::Media(item_id) => {
             emby_db::repo::playstate::set_favorite(&state.db, user_id, item_id, false).await?;

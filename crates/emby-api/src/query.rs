@@ -198,10 +198,14 @@ fn normalize_emby_query_parameters(
                 && let Some(canonical_name) = canonical_query_parameter_name(&name)
             {
                 if let Some(&pos) = seen_canonical_positions.get(canonical_name) {
-                    // Emby's ASP.NET model binder joins repeated string query
-                    // parameters with commas regardless of key casing.
-                    values[pos].push(',');
-                    values[pos].push_str(raw_value);
+                    // Auth tokens (`ApiKey`) must never be comma-joined into
+                    // `token,token` when clients send both `api_key` and `ApiKey`.
+                    if canonical_name != "ApiKey" {
+                        // Emby's ASP.NET model binder joins repeated string query
+                        // parameters with commas regardless of key casing.
+                        values[pos].push(',');
+                        values[pos].push_str(raw_value);
+                    }
                 } else {
                     seen_canonical_positions.insert(canonical_name, values.len());
                     values.push(format!("{canonical_name}={raw_value}"));
@@ -335,14 +339,23 @@ fn canonical_integer_query_parameter(
         .find(|parameter| parameter.name.eq_ignore_ascii_case(value))
 }
 
+fn query_spec_method(method: &Method) -> &str {
+    if *method == Method::HEAD {
+        "GET"
+    } else {
+        method.as_str()
+    }
+}
+
 fn boolean_query_parameters(method: &Method, shape: Option<&str>) -> Vec<&'static str> {
     let Some(shape) = shape else {
         return Vec::new();
     };
+    let spec_method = query_spec_method(method);
     OPENAPI_BOOLEAN_QUERY_ROUTES
         .iter()
         .chain(IMPLEMENTED_BOOLEAN_QUERY_ROUTES)
-        .filter(|route| route.method == method.as_str() && route.shape == shape)
+        .filter(|route| route.method == spec_method && route.shape == shape)
         .flat_map(|route| route.parameters.iter().copied())
         .collect()
 }
@@ -351,9 +364,10 @@ fn integer_query_parameters(method: &Method, shape: Option<&str>) -> Vec<Integer
     let Some(shape) = shape else {
         return Vec::new();
     };
+    let spec_method = query_spec_method(method);
     OPENAPI_INTEGER_QUERY_ROUTES
         .iter()
-        .filter(|route| route.method == method.as_str() && route.shape == shape)
+        .filter(|route| route.method == spec_method && route.shape == shape)
         .flat_map(|route| route.parameters.iter().copied())
         .collect()
 }
@@ -839,6 +853,42 @@ mod tests {
         assert_eq!(
             parse_emby_string_query_parameter(Some("Other=value"), "ManifestSubtitles"),
             None
+        );
+    }
+
+    #[test]
+    fn repeated_api_key_is_not_comma_joined_and_head_uses_get_param_specs() {
+        // Repeated api_key / ApiKey parameters must NOT be comma-joined into `tok,tok`.
+        let normalized = normalize_emby_query_parameters(
+            "apikey=tok123&ApiKey=tok123&limit=10",
+            &Method::GET,
+            Some("/Items"),
+        )
+        .unwrap();
+        assert_eq!(
+            normalized, "ApiKey=tok123&Limit=10",
+            "Duplicate ApiKey must keep a single token instead of comma-joining"
+        );
+
+        // HEAD requests must apply the GET route's boolean & integer normalization specs.
+        assert_eq!(
+            normalize_emby_query_parameters(
+                "Static=TRUE",
+                &Method::HEAD,
+                Some("/Videos/{id}/stream.{container}"),
+            )
+            .unwrap(),
+            "Static=true",
+            "HEAD must normalize boolean parameters using GET route specs"
+        );
+        assert!(
+            normalize_emby_query_parameters(
+                "StartTimeTicks=wat",
+                &Method::HEAD,
+                Some("/Videos/{id}/stream.{container}"),
+            )
+            .is_err(),
+            "HEAD must validate integer parameters using GET route specs"
         );
     }
 }

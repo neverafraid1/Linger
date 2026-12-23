@@ -96,15 +96,30 @@ fn display_preferences_object(configuration: &Value) -> Option<&Map<String, Valu
         .and_then(Value::as_object)
 }
 
+fn canonical_client_key(client: &str) -> &str {
+    if client.eq_ignore_ascii_case("emby") {
+        "emby"
+    } else {
+        client
+    }
+}
+
 fn stored_display_preferences<'a>(
     configuration: &'a Value,
     id: &str,
     client: &str,
 ) -> Option<&'a Map<String, Value>> {
-    display_preferences_object(configuration)
+    let by_client = display_preferences_object(configuration)
         .and_then(|preferences| preferences.get(display_storage_key(id, client)))
-        .and_then(Value::as_object)
-        .and_then(|by_client| by_client.get(client))
+        .and_then(Value::as_object)?;
+    by_client
+        .get(canonical_client_key(client))
+        .or_else(|| {
+            by_client
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(client))
+                .map(|(_, v)| v)
+        })
         .and_then(Value::as_object)
 }
 
@@ -174,6 +189,16 @@ fn request_user_id(auth: &AuthenticatedUser, requested_user_id: Option<&str>) ->
         .and_then(parse_emby_path_user_id)
 }
 
+fn user_settings_target_user_id(
+    auth: &AuthenticatedUser,
+    requested_user_id: &str,
+) -> AppResult<Uuid> {
+    if auth.is_admin {
+        return parse_emby_path_user_id(requested_user_id);
+    }
+    request_user_id(auth, Some(requested_user_id))
+}
+
 fn display_preferences_user_id(
     auth: &AuthenticatedUser,
     requested_user_id: Option<&str>,
@@ -238,7 +263,7 @@ async fn update_display_preferences(
             .filter(|value| matches!(*value, "Ascending" | "Descending"))
             .unwrap_or("Ascending"),
     });
-    let client_key = client.to_string();
+    let client_key = canonical_client_key(client).to_string();
     let updated =
         emby_db::repo::users::update_configuration_with(&state.db, user_id, move |configuration| {
             if !configuration.is_object() {
@@ -277,7 +302,7 @@ async fn get_user_settings(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let user_id = request_user_id(&auth, Some(&user_id))?;
+    let user_id = user_settings_target_user_id(&auth, &user_id)?;
     let row = emby_db::repo::users::get_by_id(&state.db, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
@@ -294,7 +319,7 @@ async fn update_user_settings(
     Path(user_id): Path<String>,
     _body: Bytes,
 ) -> AppResult<StatusCode> {
-    let _ = request_user_id(&auth, Some(&user_id))?;
+    let _ = user_settings_target_user_id(&auth, &user_id)?;
     // The reference only accepts its internal serialized UserSettings type.
     // JSON and arbitrary binary streams receive this plain-text 400 response.
     Err(AppError::PlainText {
@@ -316,7 +341,7 @@ async fn partial_update_user_settings(
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    let user_id = request_user_id(&auth, Some(&user_id))?;
+    let user_id = user_settings_target_user_id(&auth, &user_id)?;
     let patch = body.as_object().ok_or_else(|| AppError::PlainText {
         status: StatusCode::BAD_REQUEST,
         message: "Expected configuration type is UserSettings".into(),
@@ -410,5 +435,24 @@ mod tests {
             display_preferences_user_id(&auth, Some("not-an-id")),
             Err(AppError::PlainText { .. })
         ));
+    }
+
+    #[test]
+    fn emby_display_preferences_lookup_is_case_insensitive_for_client_key() {
+        let config = json!({
+            "DisplayPreferences": {
+                "__emby__": {
+                    "emby": {
+                        "CustomPrefs": { "theme": "dark" }
+                    }
+                }
+            }
+        });
+        let found = stored_display_preferences(&config, "usersettings", "Emby");
+        assert!(
+            found.is_some(),
+            "Looking up client='Emby' must match stored lowercase 'emby' preferences"
+        );
+        assert_eq!(found.unwrap()["CustomPrefs"]["theme"], "dark");
     }
 }

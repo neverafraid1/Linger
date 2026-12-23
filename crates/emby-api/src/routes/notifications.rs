@@ -11,6 +11,7 @@ use axum::{
 };
 use emby_core::{
     error::{AppError, AppResult},
+    state::MediaResourceKind,
     webhook::WebhookEvent,
 };
 use emby_db::models::UserNotificationRow;
@@ -21,7 +22,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::middleware::public_ids::resolve_media_resource_cached;
 use crate::state::ApiState;
 use crate::webhooks::{
     NOTIFIER_KEY, SERVICE_NAME, SETUP_MODULE_URL, UserNotificationInfo, WEBHOOK_PLUGIN_ID,
@@ -560,13 +561,18 @@ async fn resolve_library_ids(state: &ApiState, values: &[String]) -> AppResult<V
         if trimmed.is_empty() {
             continue;
         }
-        let id = resolve_media_resource_id_cached(&state.inner, trimmed)
+        let resource = resolve_media_resource_cached(&state.inner, trimmed)
             .await?
             .ok_or_else(|| {
                 AppError::ValidationError(format!("Unknown library ID '{trimmed}' in LibraryIds"))
             })?;
-        if !resolved.contains(&id) {
-            resolved.push(id);
+        if resource.kind != MediaResourceKind::Library {
+            return Err(AppError::ValidationError(format!(
+                "Resource '{trimmed}' in LibraryIds is not a library"
+            )));
+        }
+        if !resolved.contains(&resource.id) {
+            resolved.push(resource.id);
         }
     }
     Ok(resolved)

@@ -19,7 +19,7 @@ import {
 } from '../api'
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
-import { Field, Input } from '../components/ui/input'
+import { Field, NumericInput } from '../components/ui/input'
 import { AlertBanner, Badge, EmptyState, LoadingState, PageHeader, SectionCard } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { Switch, SwitchRow } from '../components/ui/switch'
@@ -293,36 +293,30 @@ export default function EnhancementsPage() {
             <SectionCard title="全局后台并发预算" icon={<Gauge className="h-4 w-4" />}>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <Field label="媒体探测并发数" hint="全局共享，范围 1–16">
-                  <Input
-                    type="number"
+                  <NumericInput
                     min={1}
                     max={16}
+                    fallback={1}
                     value={globalCfg.MediaInfoConcurrency}
-                    onChange={e =>
-                      updateGlobal('MediaInfoConcurrency', Math.min(16, Math.max(1, Number(e.target.value) || 1)))
-                    }
+                    onValueChange={value => updateGlobal('MediaInfoConcurrency', value)}
                   />
                 </Field>
                 <Field label="元数据刮削并发数" hint="全局共享，范围 1–16">
-                  <Input
-                    type="number"
+                  <NumericInput
                     min={1}
                     max={16}
+                    fallback={1}
                     value={globalCfg.MetadataScrapeConcurrency}
-                    onChange={e =>
-                      updateGlobal('MetadataScrapeConcurrency', Math.min(16, Math.max(1, Number(e.target.value) || 1)))
-                    }
+                    onValueChange={value => updateGlobal('MetadataScrapeConcurrency', value)}
                   />
                 </Field>
                 <Field label="片头 / 缩略图并发数" hint="FFmpeg 后台分析，范围 1–4">
-                  <Input
-                    type="number"
+                  <NumericInput
                     min={1}
                     max={4}
+                    fallback={1}
                     value={globalCfg.MarkerDetectionConcurrency}
-                    onChange={e =>
-                      updateGlobal('MarkerDetectionConcurrency', Math.min(4, Math.max(1, Number(e.target.value) || 1)))
-                    }
+                    onValueChange={value => updateGlobal('MarkerDetectionConcurrency', value)}
                   />
                 </Field>
               </div>
@@ -366,18 +360,13 @@ export default function EnhancementsPage() {
                     </Field>
                     {globalCfg.ExtractRemoteStrmMediaInfo && (
                       <Field label="远程 STRM 探测间隔（毫秒）" hint="两次远端请求之间的最小间隔，防止网盘触发风控">
-                        <Input
-                          type="number"
+                        <NumericInput
                           min={0}
                           max={60000}
                           step={100}
+                          fallback={0}
                           value={globalCfg.RemoteStrmProbeIntervalMs}
-                          onChange={e =>
-                            updateGlobal(
-                              'RemoteStrmProbeIntervalMs',
-                              Math.min(60000, Math.max(0, Number(e.target.value) || 0)),
-                            )
-                          }
+                          onValueChange={value => updateGlobal('RemoteStrmProbeIntervalMs', value)}
                         />
                       </Field>
                     )}
@@ -470,17 +459,12 @@ export default function EnhancementsPage() {
                     hint="仅检查最近 N 天内入库或播出的未锁定单集（1–90 天）"
                     className="max-w-xs"
                   >
-                    <Input
-                      type="number"
+                    <NumericInput
                       min={1}
                       max={90}
+                      fallback={14}
                       value={globalCfg.EpisodeCatchUpLookbackDays ?? 14}
-                      onChange={e =>
-                        updateGlobal(
-                          'EpisodeCatchUpLookbackDays',
-                          Math.min(90, Math.max(1, Number(e.target.value) || 14)),
-                        )
-                      }
+                      onValueChange={value => updateGlobal('EpisodeCatchUpLookbackDays', value)}
                     />
                   </Field>
                 </div>

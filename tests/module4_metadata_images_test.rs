@@ -752,3 +752,438 @@ async fn collection_refresh_respects_lock_data() {
     let _ = emby_db::repo::collections::delete(&pool, col_id).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (run with --include-ignored)"]
+async fn test_rendered_image_cache_respects_source_mime_and_head_prunes_missing_file() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+
+    let admin_name = format!("m4-img-admin-{suffix}");
+    let admin_id = emby_db::repo::users::insert(
+        &pool,
+        &admin_name,
+        "",
+        &json!({ "IsAdministrator": true, "EnableAllFolders": true }),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let admin_token = authenticate(&app, &admin_name, &format!("img-a-{suffix}")).await;
+
+    let user_name = format!("m4-img-user-{suffix}");
+    let user_id = emby_db::repo::users::insert(
+        &pool,
+        &user_name,
+        "",
+        &json!({ "IsAdministrator": false, "EnableAllFolders": true }),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let user_token = authenticate(&app, &user_name, &format!("img-u-{suffix}")).await;
+
+    let library_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("ImgLib {suffix}"),
+        "movies",
+        &json!(["/tmp/m4-img-lib"]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let item_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: format!("ImgMovie {suffix}"),
+            sort_name: Some("imgmovie".into()),
+            item_type: "Movie".into(),
+            library_id,
+            date_created: Utc::now(),
+            is_folder: false,
+            is_synthetic: false,
+            path: Some(format!("/tmp/m4-img-lib/ImgMovie-{suffix}.mkv")),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let item = emby_db::repo::items::get_by_id(&pool, item_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. Non-admin users must NOT be allowed to call RemoteSearch endpoints.
+    for endpoint in [
+        "/Items/RemoteSearch/Movie",
+        "/Items/RemoteSearch/Series",
+        "/Items/RemoteSearch/Person",
+        "/Items/RemoteSearch/BoxSet",
+    ] {
+        let resp = app
+            .post(endpoint)
+            .header("X-Emby-Token", &user_token)
+            .json(&json!({ "SearchInfo": { "Name": "Inception" } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            403,
+            "non-admin must receive 403 on {endpoint}"
+        );
+    }
+
+    // 2. Upload a PNG using lowercase `primary` — must normalize to `Primary`
+    //    and be retrievable via PascalCase `/Images/Primary` without duplicates.
+    let png_bytes = minimal_valid_png(12, 180, 220);
+    let upload = app
+        .post(&format!("/Items/{}/Images/primary", item.public_id))
+        .header("X-Emby-Token", &admin_token)
+        .header("Content-Type", "image/png")
+        .body(png_bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), 204);
+
+    let stored =
+        emby_db::repo::images::get_owner_image(&pool, "Entity", item.entity_id, "Primary", 0)
+            .await
+            .unwrap()
+            .expect("lowercase 'primary' upload must normalize to canonical 'Primary' row");
+
+    // 3. Prime rendered cache with explicit format=jpg, then request default
+    //    format for the same maxWidth. Default MUST still serve image/png!
+    let jpg_resp = app
+        .get(&format!(
+            "/Items/{}/Images/Primary?maxWidth=64&format=jpg",
+            item.public_id
+        ))
+        .header("X-Emby-Token", &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jpg_resp.status(), 200);
+    assert_eq!(
+        jpg_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+
+    let default_resp = app
+        .get(&format!(
+            "/Items/{}/Images/Primary?maxWidth=64",
+            item.public_id
+        ))
+        .header("X-Emby-Token", &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(default_resp.status(), 200);
+    assert_eq!(
+        default_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png"),
+        "PNG source requested without explicit format must not reuse a cached JPEG variant"
+    );
+
+    // 4. Upload a Logo, delete its backing blob on disk, and send HEAD with an
+    //    uncached render dimension. HEAD must return 404 (not 500) and prune the row.
+    let logo_upload = app
+        .post(&format!("/Items/{}/Images/logo", item.public_id))
+        .header("X-Emby-Token", &admin_token)
+        .header("Content-Type", "image/png")
+        .body(minimal_valid_png(40, 90, 210))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logo_upload.status(), 204);
+    let stored_logo =
+        emby_db::repo::images::get_owner_image(&pool, "Entity", item.entity_id, "Logo", 0)
+            .await
+            .unwrap()
+            .expect("lowercase 'logo' upload must normalize to canonical 'Logo' row");
+    tokio::fs::remove_file(&stored_logo.path).await.unwrap();
+    let head_resp = app
+        .client
+        .head(format!(
+            "{}/Items/{}/Images/Logo?maxWidth=48",
+            app.base_url, item.public_id
+        ))
+        .header("X-Emby-Token", &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        head_resp.status(),
+        404,
+        "HEAD for a rendered Logo whose source file disappeared must return 404, not 500"
+    );
+    let after_head =
+        emby_db::repo::images::get_owner_image(&pool, "Entity", item.entity_id, "Logo", 0)
+            .await
+            .unwrap();
+    assert!(
+        after_head.is_none(),
+        "HEAD on missing rendered source file must clean up the stale DB image row"
+    );
+    let _ = tokio::fs::remove_file(&stored.path).await;
+
+    let _ = emby_db::repo::libraries::delete(&pool, library_id).await;
+    let _ = emby_db::repo::users::delete(&pool, user_id).await;
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (run with --include-ignored)"]
+async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_provider_ids() {
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let temp = tempfile::tempdir().unwrap();
+    let cache_dir = temp.path().join("cache");
+    tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+
+    // 1. Season scrape via local season.nfo must set index_number = 2 and keep
+    //    parent_index_number = NULL (never corrupt parent_index_number).
+    let tv_lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("M4 Season Lib {suffix}"),
+        "tvshows",
+        &json!([temp.path().to_string_lossy()]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let series_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: format!("Test Show {suffix}"),
+            sort_name: Some("test show".into()),
+            item_type: "Series".into(),
+            library_id: tv_lib_id,
+            date_created: Utc::now(),
+            is_folder: true,
+            is_synthetic: true,
+            provider_ids: json!({ "Tmdb": "1396" }),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let season_dir = temp.path().join("Season 2");
+    tokio::fs::create_dir_all(&season_dir).await.unwrap();
+    let season_nfo = season_dir.join("season.nfo");
+    tokio::fs::write(
+        &season_nfo,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<season>
+  <title>Season 2: Rise &amp; Fall</title>
+  <season>2</season>
+  <plot>Second season overview.</plot>
+  <tmdbid>3573</tmdbid>
+</season>"#,
+    )
+    .await
+    .unwrap();
+    let season_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Season 2".into(),
+            sort_name: Some("0002-season 2".into()),
+            item_type: "Season".into(),
+            library_id: tv_lib_id,
+            parent_id: Some(series_id),
+            series_id: Some(series_id),
+            index_number: None,
+            parent_index_number: None,
+            path: Some(season_dir.to_string_lossy().into_owned()),
+            date_created: Utc::now(),
+            is_folder: true,
+            is_synthetic: true,
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let opts = emby_metadata::scraper::ScrapeOptions {
+        read_local_metadata: true,
+        save_local_metadata: false,
+        ..Default::default()
+    };
+    emby_metadata::scraper::scrape_item_full(
+        &pool,
+        season_id,
+        "Season 2",
+        None,
+        "Season",
+        &[],
+        Some(&season_dir),
+        Some(&season_nfo),
+        &[],
+        &cache_dir,
+        Some("zh-CN"),
+        None,
+        &opts,
+    )
+    .await
+    .unwrap();
+    let scraped_season = emby_db::repo::items::get_by_id(&pool, season_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        scraped_season.index_number,
+        Some(2),
+        "Season scrape must populate index_number from season_number"
+    );
+    assert_eq!(
+        scraped_season.parent_index_number, None,
+        "Season scrape must NOT corrupt parent_index_number with season_number"
+    );
+    assert_eq!(scraped_season.name, "Season 2: Rise & Fall");
+
+    // 2. Conflicting local NFO re-identification on a Movie must drop stale
+    //    DB Imdb/Tvdb IDs from the old misidentified title.
+    let movie_lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("M4 Movie Lib {suffix}"),
+        "movies",
+        &json!([temp.path().to_string_lossy()]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let movie_path = temp.path().join("Movie.mkv");
+    let movie_nfo = temp.path().join("Movie.nfo");
+    tokio::fs::write(&movie_path, b"fake").await.unwrap();
+    tokio::fs::write(
+        &movie_nfo,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>Corrected Movie B</title>
+  <year>2022</year>
+  <plot>New corrected plot.</plot>
+  <tmdbid>200</tmdbid>
+</movie>"#,
+    )
+    .await
+    .unwrap();
+    let movie_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Wrong Movie A".into(),
+            sort_name: Some("wrong movie a".into()),
+            item_type: "Movie".into(),
+            library_id: movie_lib_id,
+            path: Some(movie_path.to_string_lossy().into_owned()),
+            date_created: Utc::now(),
+            is_folder: false,
+            is_synthetic: false,
+            provider_ids: json!({
+                "Tmdb": "100",
+                "Tvdb": "555",
+                "Imdb": "tt0000100"
+            }),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    emby_metadata::scraper::scrape_item_full(
+        &pool,
+        movie_id,
+        "Wrong Movie A",
+        Some(2020),
+        "Movie",
+        &[],
+        Some(&movie_path),
+        Some(&movie_nfo),
+        &[],
+        &cache_dir,
+        Some("zh-CN"),
+        None,
+        &opts,
+    )
+    .await
+    .unwrap();
+    let rescrape = emby_db::repo::items::get_by_id(&pool, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rescrape.provider_ids["Tmdb"], "200");
+    assert!(
+        rescrape.provider_ids.get("Tvdb").is_none(),
+        "stale Tvdb ID from old misidentified movie must be cleared on conflicting NFO: {:?}",
+        rescrape.provider_ids
+    );
+    assert!(
+        rescrape.provider_ids.get("Imdb").is_none(),
+        "stale Imdb ID from old misidentified movie must be cleared on conflicting NFO: {:?}",
+        rescrape.provider_ids
+    );
+
+    let _ = emby_db::repo::libraries::delete(&pool, tv_lib_id).await;
+    let _ = emby_db::repo::libraries::delete(&pool, movie_lib_id).await;
+}

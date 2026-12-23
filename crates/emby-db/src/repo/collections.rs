@@ -217,6 +217,49 @@ pub async fn insert_with_items(
 /// The source identity makes repeated imports idempotent even for hand-made
 /// BoxSets without provider IDs. Membership is replaced transactionally so a
 /// source-side removal cannot leave stale items in Linlang.
+pub async fn id_by_source_identity(
+    pool: &PgPool,
+    source_server_id: &str,
+    source_item_id: &str,
+) -> AppResult<Option<Uuid>> {
+    let id = sqlx::query_scalar(
+        "SELECT id FROM collections WHERE source_server_id = $1 AND source_item_id = $2",
+    )
+    .bind(source_server_id)
+    .bind(source_item_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionUpsertOutcome {
+    Created {
+        id: Uuid,
+        member_count: usize,
+        deferred_count: usize,
+    },
+    Replaced {
+        id: Uuid,
+        member_count: usize,
+        deferred_count: usize,
+    },
+    PreservedIncomplete {
+        id: Uuid,
+    },
+}
+
+impl CollectionUpsertOutcome {
+    pub fn id(self) -> Uuid {
+        match self {
+            Self::Created { id, .. }
+            | Self::Replaced { id, .. }
+            | Self::PreservedIncomplete { id } => id,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn upsert_imported(
     pool: &PgPool,
     source_server_id: &str,
@@ -227,16 +270,60 @@ pub async fn upsert_imported(
     is_locked: bool,
     item_ids: &[Uuid],
 ) -> AppResult<Uuid> {
+    let refs: Vec<crate::repo::user_data_key::ResolvedMediaRef> = item_ids
+        .iter()
+        .copied()
+        .map(crate::repo::user_data_key::ResolvedMediaRef::local)
+        .collect();
+    let outcome = upsert_imported_with_refs(
+        pool,
+        source_server_id,
+        source_item_id,
+        name,
+        overview,
+        provider_ids,
+        is_locked,
+        &refs,
+        true,
+    )
+    .await?;
+    Ok(outcome.id())
+}
+
+/// Upserts an imported collection using [`ResolvedMediaRef`] under the strict
+/// Tier 1d -> Tier 2a -> Tier 2c -> Tier 3 lock hierarchy.
+///
+/// When the collection already existed and either `replace_existing_members`
+/// is `false` OR any member fails post-lock resolution, metadata is updated
+/// while existing members are preserved.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_imported_with_refs(
+    pool: &PgPool,
+    source_server_id: &str,
+    source_item_id: &str,
+    name: &str,
+    overview: Option<&str>,
+    provider_ids: &Value,
+    is_locked: bool,
+    member_refs: &[crate::repo::user_data_key::ResolvedMediaRef],
+    replace_existing_members: bool,
+) -> AppResult<CollectionUpsertOutcome> {
     let (search_text, pinyin_sort_name) =
         crate::repo::search_index::collection_search_and_sort_keys(name);
     let mut transaction = pool.begin().await?;
-    // Strictly acquire Tier 2a -> Tier 2c shared locks BEFORE any Tier 3
-    // `collections` / `collection_items` writes to prevent AB-BA deadlocks
-    // against concurrent entity `user_data_key` migrations.
-    let key_map =
-        crate::repo::user_data_key::resolve_version_data_keys_locked(&mut transaction, item_ids)
+    let resolved_keys =
+        crate::repo::user_data_key::resolve_media_refs_locked(&mut transaction, member_refs)
             .await?;
-    let data_keys = ordered_unique_keys_for_items(item_ids, &key_map);
+    let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
+
+    let existing_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM collections WHERE source_server_id = $1 AND source_item_id = $2 FOR UPDATE",
+    )
+    .bind(source_server_id)
+    .bind(source_item_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let existed = existing_id.is_some();
 
     let id: Uuid = sqlx::query_scalar(
         r#"INSERT INTO collections (
@@ -270,6 +357,23 @@ pub async fn upsert_imported(
     .fetch_one(&mut *transaction)
     .await?;
 
+    if existed && (!replace_existing_members || any_missing_post_lock) {
+        transaction.commit().await?;
+        return Ok(CollectionUpsertOutcome::PreservedIncomplete { id });
+    }
+
+    let mut data_keys = Vec::with_capacity(resolved_keys.len());
+    let mut seen = std::collections::HashSet::with_capacity(resolved_keys.len());
+    let mut deferred_count = 0usize;
+    for resolved in resolved_keys.into_iter().flatten() {
+        if seen.insert(resolved.data_key.clone()) {
+            if resolved.is_deferred {
+                deferred_count += 1;
+            }
+            data_keys.push(resolved.data_key);
+        }
+    }
+
     sqlx::query("DELETE FROM collection_items WHERE collection_id = $1")
         .bind(id)
         .execute(&mut *transaction)
@@ -291,7 +395,19 @@ pub async fn upsert_imported(
         .await?;
     }
     transaction.commit().await?;
-    Ok(id)
+    if existed {
+        Ok(CollectionUpsertOutcome::Replaced {
+            id,
+            member_count: data_keys.len(),
+            deferred_count,
+        })
+    } else {
+        Ok(CollectionUpsertOutcome::Created {
+            id,
+            member_count: data_keys.len(),
+            deferred_count,
+        })
+    }
 }
 
 pub async fn update_remote_metadata(

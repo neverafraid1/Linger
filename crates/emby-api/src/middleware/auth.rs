@@ -98,6 +98,23 @@ fn strip_emby_prefix(path: &str) -> &str {
     path
 }
 
+fn is_public_user_authenticate_path(stripped: &str) -> bool {
+    let mut segments = stripped.trim_start_matches('/').split('/');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let Some(user_id) = segments.next() else {
+        return false;
+    };
+    let Some(action) = segments.next() else {
+        return false;
+    };
+    segments.next().is_none()
+        && first.eq_ignore_ascii_case("Users")
+        && !user_id.is_empty()
+        && action.eq_ignore_ascii_case("Authenticate")
+}
+
 /// Check if a request path is a public endpoint.
 fn is_public(path: &str) -> bool {
     let stripped = strip_emby_prefix(path);
@@ -112,6 +129,7 @@ fn is_public(path: &str) -> bool {
     if PUBLIC_PATHS
         .iter()
         .any(|p| stripped.eq_ignore_ascii_case(p))
+        || is_public_user_authenticate_path(stripped)
     {
         return true;
     }
@@ -131,11 +149,7 @@ fn is_image_request_without_auth_allowed(req: &Request<Body>) -> bool {
         return false;
     }
 
-    let path = req.uri().path();
-    let path = path
-        .strip_prefix("/emby")
-        .or_else(|| path.strip_prefix("/mediabrowser"))
-        .unwrap_or(path);
+    let path = strip_emby_prefix(req.uri().path());
 
     (path.starts_with("/Items/")
         || path.starts_with("/Genres/")
@@ -504,34 +518,45 @@ pub async fn auth_middleware(
     });
 
     if let Some((session_id, user_id, is_admin, is_api_key, device_id, cached_client)) = cached {
-        match device_is_disabled(&state, &device_id).await {
-            Ok(true) => return disabled_device_response(),
-            Err(error) => return error.into_response(),
-            Ok(false) => {}
+        // An API key may be reused across multiple caller DeviceIds. Only take
+        // the cached fast path when the request's explicit DeviceId matches the
+        // validated device (or is omitted); otherwise fall through to the full
+        // API-key validation path so device bans and user device allowlists are
+        // evaluated against the actual requesting device.
+        let api_key_device_changed = is_api_key && {
+            let req_device_id = extract_device_info(&req).device_id;
+            req_device_id != "unknown" && req_device_id != device_id
+        };
+        if !api_key_device_changed {
+            match device_is_disabled(&state, &device_id).await {
+                Ok(true) => return disabled_device_response(),
+                Err(error) => return error.into_response(),
+                Ok(false) => {}
+            }
+
+            // A session is inserted only after its user and device policy have
+            // been checked. User policy changes evict all of that user's cached
+            // sessions, so the steady-state playback path needs no user query.
+
+            req.extensions_mut().insert(AuthenticatedUser {
+                user_id,
+                is_admin,
+                is_api_key,
+                device_id,
+                client_name: cached_client,
+                token: token.clone(),
+                session_id: session_id.clone(),
+            });
+
+            // The device was registered when the session entered the cache. Keep
+            // segment requests read/write-free and batch only session activity.
+            // Segment and image requests can arrive far faster than the 30-second
+            // activity flush.  A full bounded queue only drops a duplicate touch;
+            // it must never backpressure media delivery or grow without bound.
+            let _ = state.activity_tx.try_send(session_id);
+
+            return next.run(req).await;
         }
-
-        // A session is inserted only after its user and device policy have
-        // been checked. User policy changes evict all of that user's cached
-        // sessions, so the steady-state playback path needs no user query.
-
-        req.extensions_mut().insert(AuthenticatedUser {
-            user_id,
-            is_admin,
-            is_api_key,
-            device_id,
-            client_name: cached_client,
-            token: token.clone(),
-            session_id: session_id.clone(),
-        });
-
-        // The device was registered when the session entered the cache. Keep
-        // segment requests read/write-free and batch only session activity.
-        // Segment and image requests can arrive far faster than the 30-second
-        // activity flush.  A full bounded queue only drops a duplicate touch;
-        // it must never backpressure media delivery or grow without bound.
-        let _ = state.activity_tx.try_send(session_id);
-
-        return next.run(req).await;
     }
 
     // Session not in cache — check API keys table
@@ -594,6 +619,11 @@ pub async fn auth_middleware(
                 Ok(true) => return disabled_device_response(),
                 Err(error) => return error.into_response(),
                 Ok(false) => {}
+            }
+            if user_row.as_ref().is_some_and(|user| {
+                !user_policy_allows_device(&user.policy, &request_device.device_id)
+            }) {
+                return invalid_or_expired_access_token_response();
             }
             let user_name = user_row.as_ref().map(|row| row.name.as_str());
             if let Err(error) =
@@ -873,6 +903,15 @@ mod tests {
         assert!(is_public("/System/Info/Public"));
         assert!(is_public("/System/Ping"));
         assert!(is_public("/Users/AuthenticateByName"));
+        assert!(is_public(
+            "/Users/0e2a5770617b4ba2ae981f2462c14076/Authenticate"
+        ));
+        assert!(is_public(
+            "/emby/Users/0e2a5770617b4ba2ae981f2462c14076/authenticate"
+        ));
+        assert!(!is_public("/Users//Authenticate"));
+        assert!(!is_public("/Users/123/Authenticate/Extra"));
+        assert!(!is_public("/Users/123/Password"));
         assert!(is_public("/openapi.json"));
         assert!(is_public("/web/index.html"));
         assert!(is_public("/web/"));
@@ -882,6 +921,23 @@ mod tests {
         assert!(is_public("/"));
         assert!(!is_public("/Items"));
         assert!(!is_public("/Users/123/Items"));
+    }
+
+    #[test]
+    fn image_without_auth_strips_mixed_case_emby_and_mediabrowser_prefixes() {
+        let emby_req = Request::builder()
+            .method("GET")
+            .uri("/Emby/Items/item-id/Images/Primary")
+            .body(Body::empty())
+            .unwrap();
+        assert!(is_image_request_without_auth_allowed(&emby_req));
+
+        let mb_req = Request::builder()
+            .method("HEAD")
+            .uri("/MediaBrowser/Persons/person-id/Images/Primary")
+            .body(Body::empty())
+            .unwrap();
+        assert!(is_image_request_without_auth_allowed(&mb_req));
     }
 
     #[test]

@@ -261,7 +261,7 @@ pub(crate) fn parent_series_context(
 ) -> Option<EpisodePathContext> {
     static SEASON_BUNDLE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"(?ix)(?:^|[\s._-])S(?P<s_number>\d{1,4})(?:$|[\s._-])|Season[\s._-]*(?P<season_number>\d{1,4})|第[\s._-]*[0-9一二三四五六七八九十百]+[\s._-]*季",
+            r"(?ix)(?:^|[\s._-])S(?P<s_number>\d{1,4})(?:$|[\s._-])|Season[\s._-]*(?P<season_number>\d{1,4})|第[\s._-]*(?P<zh_season>[0-9一二三四五六七八九十百零〇两兩]+)[\s._-]*季",
         )
         .expect("season bundle regex must compile")
     });
@@ -289,8 +289,53 @@ pub(crate) fn parent_series_context(
             .name("s_number")
             .or_else(|| captures.name("season_number"))
             .and_then(|value| value.as_str().parse::<i32>().ok())
+            .or_else(|| {
+                captures
+                    .name("zh_season")
+                    .and_then(|value| parse_chinese_or_arabic_number(value.as_str()))
+            })
     });
     series_context_from_directory(series_directory, season_number, season_dir)
+}
+
+fn parse_chinese_or_arabic_number(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(number) = trimmed.parse::<i32>() {
+        return Some(number);
+    }
+    let mut total: i32 = 0;
+    let mut current: i32 = 0;
+    for ch in trimmed.chars() {
+        let digit = match ch {
+            '零' | '〇' => Some(0),
+            '一' => Some(1),
+            '二' | '两' | '兩' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
+            _ => None,
+        };
+        if let Some(d) = digit {
+            current = d;
+            continue;
+        }
+        let unit = match ch {
+            '十' => 10,
+            '百' => 100,
+            _ => return None,
+        };
+        let factor = if current == 0 { 1 } else { current };
+        total = total.checked_add(factor.checked_mul(unit)?)?;
+        current = 0;
+    }
+    total.checked_add(current)
 }
 
 pub(crate) fn is_library_root(directory: &Path, library_paths: &[PathBuf]) -> bool {

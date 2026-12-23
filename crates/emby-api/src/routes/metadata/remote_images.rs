@@ -16,6 +16,107 @@ pub(super) struct RemoteImagesQuery {
     pub(super) include_all_languages: Option<bool>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct RemoteImageProviderIds {
+    pub(super) tmdb_id: Option<String>,
+    pub(super) tvdb_id: Option<String>,
+    pub(super) fanart_id: Option<String>,
+}
+
+fn non_empty_provider_id(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Option<String> {
+    map.get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+pub(super) fn resolve_remote_image_provider_ids(
+    media_type: emby_metadata::provider::MediaType,
+    item_provider_ids: &std::collections::HashMap<String, String>,
+    series_provider_ids: &std::collections::HashMap<String, String>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+) -> RemoteImageProviderIds {
+    use emby_metadata::provider::MediaType;
+
+    let series_tmdb = non_empty_provider_id(item_provider_ids, "TmdbSeries")
+        .or_else(|| non_empty_provider_id(series_provider_ids, "Tmdb"));
+    let series_tvdb = non_empty_provider_id(series_provider_ids, "Tvdb");
+
+    match media_type {
+        MediaType::Movie => {
+            let tmdb_id = non_empty_provider_id(item_provider_ids, "Tmdb");
+            let tvdb_id = non_empty_provider_id(item_provider_ids, "Tvdb");
+            let fanart_id = tmdb_id.clone();
+            RemoteImageProviderIds {
+                tmdb_id,
+                tvdb_id,
+                fanart_id,
+            }
+        }
+        MediaType::Series => {
+            let tmdb_id = non_empty_provider_id(item_provider_ids, "Tmdb");
+            let tvdb_id = non_empty_provider_id(item_provider_ids, "Tvdb");
+            let fanart_id = tvdb_id.clone();
+            RemoteImageProviderIds {
+                tmdb_id,
+                tvdb_id,
+                fanart_id,
+            }
+        }
+        MediaType::Season => {
+            let tmdb_id = match (series_tmdb.as_deref(), index_number) {
+                (Some(series_id), Some(season_number)) => {
+                    Some(format!("{series_id}:{season_number}"))
+                }
+                _ => None,
+            };
+            let tvdb_id = non_empty_provider_id(item_provider_ids, "Tvdb").or_else(|| {
+                match (series_tvdb.as_deref(), index_number) {
+                    (Some(series_id), Some(season_number)) => {
+                        Some(format!("{series_id}:{season_number}"))
+                    }
+                    _ => None,
+                }
+            });
+            let fanart_id = series_tvdb.map(|series_id| match index_number {
+                Some(season_number) => format!("{series_id}:{season_number}"),
+                None => series_id,
+            });
+            RemoteImageProviderIds {
+                tmdb_id,
+                tvdb_id,
+                fanart_id,
+            }
+        }
+        MediaType::Episode => {
+            let tmdb_id = match (series_tmdb.as_deref(), parent_index_number, index_number) {
+                (Some(series_id), Some(season_number), Some(episode_number)) => {
+                    Some(format!("{series_id}:{season_number}:{episode_number}"))
+                }
+                _ => None,
+            };
+            let tvdb_id = non_empty_provider_id(item_provider_ids, "Tvdb").or_else(|| {
+                match (series_tvdb.as_deref(), parent_index_number, index_number) {
+                    (Some(series_id), Some(season_number), Some(episode_number)) => {
+                        Some(format!("{series_id}:{season_number}:{episode_number}"))
+                    }
+                    _ => None,
+                }
+            });
+            RemoteImageProviderIds {
+                tmdb_id,
+                tvdb_id,
+                fanart_id: series_tvdb,
+            }
+        }
+        MediaType::Person => RemoteImageProviderIds::default(),
+    }
+}
+
 pub(super) async fn get_remote_images(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -30,7 +131,6 @@ pub(super) async fn get_remote_images(
     };
     let item_id = row.id;
 
-    // 从 provider_ids 获取 TMDB ID
     let provider_ids: std::collections::HashMap<String, String> =
         serde_json::from_value(row.provider_ids.clone()).unwrap_or_default();
     let media_type = match row.r#type.as_str() {
@@ -40,50 +140,29 @@ pub(super) async fn get_remote_images(
         "Episode" => emby_metadata::provider::MediaType::Episode,
         _ => emby_metadata::provider::MediaType::Movie,
     };
-
-    let tmdb_id = match media_type {
-        emby_metadata::provider::MediaType::Season => {
-            match (provider_ids.get("TmdbSeries"), row.index_number) {
-                (Some(series_id), Some(season_number)) => {
-                    Some(format!("{series_id}:{season_number}"))
-                }
-                _ => None,
-            }
-        }
-        emby_metadata::provider::MediaType::Episode => {
-            match (
-                provider_ids.get("TmdbSeries"),
-                row.parent_index_number,
-                row.index_number,
-            ) {
-                (Some(series_id), Some(season_number), Some(episode_number)) => {
-                    Some(format!("{series_id}:{season_number}:{episode_number}"))
-                }
-                _ => None,
-            }
-        }
-        _ => provider_ids.get("Tmdb").cloned(),
+    let series_provider_ids: std::collections::HashMap<String, String> = if matches!(
+        media_type,
+        emby_metadata::provider::MediaType::Season | emby_metadata::provider::MediaType::Episode
+    ) && let Some(series_id) =
+        row.series_id
+    {
+        let ids_value = emby_db::repo::items::get_provider_ids_for_version(&state.db, series_id)
+            .await?
+            .unwrap_or(json!({}));
+        serde_json::from_value(ids_value).unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
     };
-
-    let tvdb_id = match media_type {
-        emby_metadata::provider::MediaType::Movie => None,
-        emby_metadata::provider::MediaType::Series => provider_ids.get("Tvdb").cloned(),
-        emby_metadata::provider::MediaType::Season
-        | emby_metadata::provider::MediaType::Episode => {
-            if let Some(series_id) = row.series_id {
-                let ids_value =
-                    emby_db::repo::items::get_provider_ids_for_version(&state.db, series_id)
-                        .await?
-                        .unwrap_or(json!({}));
-                let ids: std::collections::HashMap<String, String> =
-                    serde_json::from_value(ids_value).unwrap_or_default();
-                ids.get("Tvdb").cloned()
-            } else {
-                provider_ids.get("Tvdb").cloned()
-            }
-        }
-        emby_metadata::provider::MediaType::Person => None,
-    };
+    let resolved_ids = resolve_remote_image_provider_ids(
+        media_type,
+        &provider_ids,
+        &series_provider_ids,
+        row.parent_index_number,
+        row.index_number,
+    );
+    let tmdb_id = resolved_ids.tmdb_id;
+    let tvdb_id = resolved_ids.tvdb_id;
+    let fanart_id = resolved_ids.fanart_id;
 
     let lib_opts = item_library_options(&state.db, item_id).await?;
     let providers = metadata_provider_config(&state, &lib_opts).await.providers;
@@ -130,14 +209,8 @@ pub(super) async fn get_remote_images(
                 }
             }
             RemoteImageProvider::FanArt => {
-                let fanart_id = match media_type {
-                    emby_metadata::provider::MediaType::Movie => tmdb_id.as_ref(),
-                    emby_metadata::provider::MediaType::Series
-                    | emby_metadata::provider::MediaType::Season
-                    | emby_metadata::provider::MediaType::Episode => tvdb_id.as_ref(),
-                    emby_metadata::provider::MediaType::Person => None,
-                };
-                let (Some(provider), Some(id)) = (providers.fanart.as_ref(), fanart_id) else {
+                let (Some(provider), Some(id)) = (providers.fanart.as_ref(), fanart_id.as_ref())
+                else {
                     if providers.fanart.is_none() {
                         provider_errors.push("FanArt API key is not configured".to_owned());
                     } else {

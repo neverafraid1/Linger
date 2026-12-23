@@ -655,36 +655,69 @@ async fn decode_xmlrpc_subtitle(encoded: String) -> AppResult<Vec<u8>> {
     })?
 }
 
+fn append_xml_general_ref(target: &mut String, reference: &quick_xml::events::BytesRef<'_>) {
+    if let Ok(Some(ch)) = reference.resolve_char_ref() {
+        target.push(ch);
+        return;
+    }
+    if let Ok(name) = reference.decode() {
+        if let Some(resolved) = quick_xml::escape::resolve_xml_entity(name.as_ref()) {
+            target.push_str(resolved);
+        } else {
+            target.push('&');
+            target.push_str(name.as_ref());
+            target.push(';');
+        }
+    }
+}
+
+fn is_xmlrpc_scalar_tag(name: &[u8]) -> bool {
+    matches!(name, b"string" | b"int" | b"i4" | b"double" | b"boolean")
+}
+
 fn xmlrpc_struct_value(xml: &str, target: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut current_name: Option<String> = None;
     let mut capture_name = false;
     let mut capture_value = false;
+    let mut text_buf = String::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) if e.name().as_ref() == b"name" => {
                 capture_name = true;
+                text_buf.clear();
             }
-            Ok(Event::Start(e))
-                if matches!(
-                    e.name().as_ref(),
-                    b"string" | b"int" | b"i4" | b"double" | b"boolean"
-                ) =>
-            {
+            Ok(Event::Start(e)) if is_xmlrpc_scalar_tag(e.name().as_ref()) => {
                 capture_value = current_name.as_deref() == Some(target);
+                if capture_value {
+                    text_buf.clear();
+                }
             }
-            Ok(Event::Text(e)) if capture_name => {
-                current_name = Some(e.xml10_content().ok()?.into_owned());
+            Ok(Event::Text(e)) if capture_name || capture_value => {
+                if let Ok(text) = e.xml10_content() {
+                    text_buf.push_str(&text);
+                }
+            }
+            Ok(Event::CData(e)) if capture_name || capture_value => {
+                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::GeneralRef(e)) if capture_name || capture_value => {
+                append_xml_general_ref(&mut text_buf, &e);
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == b"name" && capture_name => {
+                current_name = Some(text_buf.trim().to_string());
+                text_buf.clear();
                 capture_name = false;
             }
-            Ok(Event::Text(e)) if capture_value => {
-                return e.xml10_content().ok().map(|v| v.into_owned());
+            Ok(Event::End(e)) if is_xmlrpc_scalar_tag(e.name().as_ref()) && capture_value => {
+                return Some(text_buf.trim().to_string());
             }
             Ok(Event::End(e)) if e.name().as_ref() == b"member" => {
                 current_name = None;
+                capture_name = false;
                 capture_value = false;
+                text_buf.clear();
             }
             Ok(Event::Eof) => break,
             Err(error) => {
@@ -699,12 +732,12 @@ fn xmlrpc_struct_value(xml: &str, target: &str) -> Option<String> {
 
 fn xmlrpc_subtitles(xml: &str) -> Vec<Value> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut in_result_data = false;
     let mut in_subtitle = false;
     let mut capture_name = false;
     let mut capture_value = false;
     let mut current_name: Option<String> = None;
+    let mut text_buf = String::new();
     let mut current = serde_json::Map::new();
     let mut results = Vec::new();
 
@@ -712,53 +745,50 @@ fn xmlrpc_subtitles(xml: &str) -> Vec<Value> {
         match reader.read_event() {
             Ok(Event::Start(e)) if e.name().as_ref() == b"name" => {
                 capture_name = true;
+                text_buf.clear();
             }
-            Ok(Event::Start(e))
-                if matches!(
-                    e.name().as_ref(),
-                    b"string" | b"int" | b"i4" | b"double" | b"boolean"
-                ) =>
-            {
+            Ok(Event::Start(e)) if is_xmlrpc_scalar_tag(e.name().as_ref()) => {
                 capture_value = in_subtitle && current_name.is_some();
+                if capture_value {
+                    text_buf.clear();
+                }
             }
             Ok(Event::Start(e)) if e.name().as_ref() == b"struct" && in_result_data => {
                 in_subtitle = true;
                 current = serde_json::Map::new();
             }
-            Ok(Event::Text(e)) if capture_name => {
-                let name = match e.xml10_content() {
-                    Ok(v) => v.into_owned(),
-                    Err(error) => {
-                        tracing::warn!(%error, "Failed to decode OpenSubtitles XML-RPC member name");
-                        String::new()
-                    }
-                };
+            Ok(Event::Text(e)) if capture_name || capture_value => {
+                if let Ok(text) = e.xml10_content() {
+                    text_buf.push_str(&text);
+                }
+            }
+            Ok(Event::CData(e)) if capture_name || capture_value => {
+                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::GeneralRef(e)) if capture_name || capture_value => {
+                append_xml_general_ref(&mut text_buf, &e);
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == b"name" && capture_name => {
+                let name = text_buf.trim().to_string();
                 if name == "data" {
                     in_result_data = true;
                 }
                 current_name = Some(name);
+                text_buf.clear();
                 capture_name = false;
             }
-            Ok(Event::Text(e)) if capture_value => {
+            Ok(Event::End(e)) if is_xmlrpc_scalar_tag(e.name().as_ref()) && capture_value => {
                 if let Some(name) = current_name.as_deref() {
-                    match e.xml10_content() {
-                        Ok(value) => {
-                            current.insert(name.to_string(), Value::String(value.into_owned()));
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                field = name,
-                                %error,
-                                "Failed to decode OpenSubtitles XML-RPC member value"
-                            );
-                        }
-                    }
+                    current.insert(name.to_string(), Value::String(text_buf.trim().to_string()));
                 }
+                text_buf.clear();
                 capture_value = false;
             }
             Ok(Event::End(e)) if e.name().as_ref() == b"member" => {
                 current_name = None;
+                capture_name = false;
                 capture_value = false;
+                text_buf.clear();
             }
             Ok(Event::End(e)) if e.name().as_ref() == b"struct" && in_subtitle => {
                 if let Some(value) = xmlrpc_subtitle_info(&current) {
@@ -860,5 +890,24 @@ mod tests {
             decode_xmlrpc_subtitle(encoded).await.unwrap(),
             b"subtitle payload"
         );
+    }
+
+    #[tokio::test]
+    async fn xmlrpc_parsers_preserve_xml_entity_references() {
+        let search_xml = r#"<?xml version="1.0"?>
+<methodResponse><params><param><value><struct>
+  <member><name>status</name><value><string>200 OK</string></value></member>
+  <member><name>data</name><value><array><data><value><struct>
+    <member><name>IDSubtitleFile</name><value><string>42</string></value></member>
+    <member><name>SubFileName</name><value><string>Tom &amp; Jerry&#39;s Adventure.srt</string></value></member>
+    <member><name>SubLanguageID</name><value><string>eng</string></value></member>
+    <member><name>MovieReleaseName</name><value><string>BluRay &lt;1080p&gt;</string></value></member>
+  </struct></value></data></array></value></member>
+</struct></value></param></params></methodResponse>"#;
+        let (status, subtitles) = parse_xmlrpc_search(search_xml.into()).await.unwrap();
+        assert_eq!(status, "200 OK");
+        assert_eq!(subtitles.len(), 1);
+        assert_eq!(subtitles[0]["Name"], "Tom & Jerry's Adventure.srt");
+        assert_eq!(subtitles[0]["Comment"], "BluRay <1080p>");
     }
 }

@@ -588,6 +588,71 @@ fn derives_episode_coordinates_from_season_directory_conventions() {
 }
 
 #[test]
+fn chinese_season_folder_extracts_season_number_and_enables_contextual_episode_parsing() {
+    let lib = [std::path::PathBuf::from("/media/tv")];
+    for (stem, path, expected_season, expected_episode) in [
+        (
+            "第01集",
+            "/media/tv/权力的游戏 (2011)/第2季/第01集.mkv",
+            2,
+            1,
+        ),
+        (
+            "权力的游戏 - 05",
+            "/media/tv/权力的游戏 (2011)/第二季/权力的游戏 - 05.mkv",
+            2,
+            5,
+        ),
+        (
+            "[03]",
+            "/media/tv/权力的游戏 (2011)/第十二季/[03].mkv",
+            12,
+            3,
+        ),
+    ] {
+        let parsed = parse_episode_name_for_path(stem, Path::new(path), &lib);
+        assert_eq!(parsed.series_name, "权力的游戏", "path: {path}");
+        assert_eq!(parsed.season_number, Some(expected_season), "path: {path}");
+        assert_eq!(
+            parsed.episode_number,
+            Some(expected_episode),
+            "path: {path}"
+        );
+    }
+}
+
+#[test]
+fn hierarchy_item_queues_artwork_refresh_for_scraped_season_missing_primary() {
+    let scraped_season = HierarchyItem {
+        id: uuid::Uuid::new_v4(),
+        needs_scrape: false,
+        force_title_search: false,
+        display_name: Some("Season 1".into()),
+        image_tags: serde_json::json!({}),
+        has_provider_ids: true,
+    };
+    let lib_opts = serde_json::json!({
+        "TypeOptions": [{
+            "Type": "Season",
+            "ImageFetchers": ["TheMovieDb"],
+            "ImageFetcherOrder": ["TheMovieDb"]
+        }]
+    });
+    // Full scan queues missing remote Primary artwork; incremental scan queues
+    // when local season poster arrives.
+    assert!(scraped_season.needs_metadata_or_artwork("Season", &lib_opts, &[], false));
+    assert!(!scraped_season.needs_metadata_or_artwork("Season", &lib_opts, &[], true));
+    assert!(scraped_season.needs_metadata_or_artwork(
+        "Season",
+        &lib_opts,
+        &[std::path::PathBuf::from(
+            "/media/tv/Show/Season 1/poster.jpg"
+        )],
+        true,
+    ));
+}
+
+#[test]
 fn date_encoded_episode_does_not_become_a_truncated_index() {
     let stem = "爸爸去哪儿.第3季.Dad.Where.Are.We.Going.S03E20151009.2015.1080p";
     let parsed = parse_episode_name_for_path(

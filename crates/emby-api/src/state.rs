@@ -3,7 +3,14 @@
 use dashmap::DashMap;
 use emby_clouddrive::{CloudDriveConfig, CloudDriveService};
 use emby_core::{
-    concurrency::{InflightClaimSet, InflightGuard, KeyedAsyncLocks},
+    concurrency::{
+        DynamicGate, DynamicGatePermit, InflightClaimSet, InflightGuard, KeyedAsyncLocks,
+    },
+    config::{
+        MAX_IMAGE_RENDER_CONCURRENCY, MAX_ITEM_DTO_CONCURRENCY,
+        MAX_PASSWORD_VERIFICATION_CONCURRENCY, default_image_render_concurrency,
+        default_item_dto_concurrency, default_password_verification_concurrency,
+    },
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -28,14 +35,24 @@ const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
 /// requests or allowing an unbounded number of full-size decodes in memory.
 struct ImageRenderScheduler {
     queue: StdMutex<ImageRenderQueue>,
-    max_concurrent: usize,
 }
 
-#[derive(Default)]
 struct ImageRenderQueue {
     active: usize,
+    max_concurrent: usize,
     pending: HashMap<Uuid, VecDeque<oneshot::Sender<ImageRenderPermit>>>,
     users: VecDeque<Uuid>,
+}
+
+impl ImageRenderQueue {
+    fn new(max_concurrent: usize) -> Self {
+        Self {
+            active: 0,
+            max_concurrent: max_concurrent.clamp(1, MAX_IMAGE_RENDER_CONCURRENCY),
+            pending: HashMap::new(),
+            users: VecDeque::new(),
+        }
+    }
 }
 
 pub(crate) struct ImageRenderPermit {
@@ -52,13 +69,70 @@ impl Drop for ImageRenderPermit {
 }
 
 impl ImageRenderScheduler {
+    fn new(max_concurrent: usize) -> Self {
+        Self {
+            queue: StdMutex::new(ImageRenderQueue::new(max_concurrent)),
+        }
+    }
+
+    fn set_max_concurrent(self: &Arc<Self>, limit: usize) {
+        let clamped = limit.clamp(1, MAX_IMAGE_RENDER_CONCURRENCY);
+        let mut to_grant = Vec::new();
+        {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.max_concurrent = clamped;
+            while queue.active < queue.max_concurrent {
+                let Some(sender) = Self::pop_next_waiter(&mut queue) else {
+                    break;
+                };
+                queue.active += 1;
+                to_grant.push(sender);
+            }
+        }
+        for sender in to_grant {
+            let permit = ImageRenderPermit {
+                scheduler: Arc::clone(self),
+                armed: true,
+            };
+            if let Err(mut returned_permit) = sender.send(permit) {
+                returned_permit.armed = false;
+                self.release();
+            }
+        }
+    }
+
+    fn pop_next_waiter(queue: &mut ImageRenderQueue) -> Option<oneshot::Sender<ImageRenderPermit>> {
+        while let Some(user_id) = queue.users.pop_front() {
+            let Some(pending) = queue.pending.get_mut(&user_id) else {
+                continue;
+            };
+            // Latest request wins for this user; users themselves take turns
+            // through the outer deque.
+            let sender = pending.pop_back();
+            if pending.is_empty() {
+                queue.pending.remove(&user_id);
+            } else {
+                queue.users.push_back(user_id);
+            }
+            if let Some(sender) = sender
+                && !sender.is_closed()
+            {
+                return Some(sender);
+            }
+        }
+        None
+    }
+
     async fn acquire(self: &Arc<Self>, user_id: Uuid) -> AppResult<ImageRenderPermit> {
         let receiver = {
             let mut queue = self
                 .queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if queue.active < self.max_concurrent {
+            if queue.active < queue.max_concurrent {
                 queue.active += 1;
                 None
             } else {
@@ -98,27 +172,14 @@ impl ImageRenderScheduler {
                     .queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut candidate = None;
-                while let Some(user_id) = queue.users.pop_front() {
-                    let Some(pending) = queue.pending.get_mut(&user_id) else {
-                        continue;
-                    };
-                    // Latest request wins for this user; users themselves take
-                    // turns through the outer deque.
-                    let sender = pending.pop_back();
-                    if pending.is_empty() {
-                        queue.pending.remove(&user_id);
-                    } else {
-                        queue.users.push_back(user_id);
-                    }
-                    if let Some(sender) = sender
-                        && !sender.is_closed()
-                    {
-                        candidate = Some(sender);
-                        break;
-                    }
+                // If `max_concurrent` was shrunk live below `active`, release
+                // this lane without handing it to a waiter until active count
+                // drops back under the new limit.
+                if queue.active > queue.max_concurrent {
+                    queue.active = queue.active.saturating_sub(1);
+                    return;
                 }
-                match candidate {
+                match Self::pop_next_waiter(&mut queue) {
                     Some(sender) => sender,
                     None => {
                         queue.active = queue.active.saturating_sub(1);
@@ -399,12 +460,12 @@ pub struct ApiState {
     /// per-series fan-out within one request.
     metadata_refresh_semaphore: Arc<tokio::sync::Semaphore>,
     /// Bounds CPU-bound Argon2 work so authentication bursts do not occupy
-    /// every Tokio worker that serves media APIs.
-    password_verification_semaphore: Arc<tokio::sync::Semaphore>,
+    /// every Tokio worker that serves media APIs. Dynamically resizable live.
+    password_verification_gate: Arc<DynamicGate>,
     /// Bounds CPU-heavy JSON decoding used to materialize large item pages.
     /// Wide `Fields=MediaStreams` queries can otherwise keep every async
-    /// worker busy during a concurrent library browse.
-    item_dto_semaphore: Arc<tokio::sync::Semaphore>,
+    /// worker busy during a concurrent library browse. Dynamically resizable live.
+    item_dto_gate: Arc<DynamicGate>,
     /// Reuses the connection pool for remote artwork and rebuilds it only
     /// when an administrator changes the configured HTTP proxy.
     image_http_client: Arc<RwLock<Option<CachedHttpClient>>>,
@@ -449,16 +510,9 @@ impl ApiState {
             session_runtime_locks: Arc::new(KeyedAsyncLocks::default()),
             session_capabilities: Arc::new(DashMap::new()),
             playback_runtimes: Arc::new(DashMap::new()),
-            // Decoding a poster allocates its full source bitmap. Two bounded
-            // lanes prevent a fast scroll across uncached artwork from making
-            // the process retain a large allocator arena per concurrent decode,
-            // while avoiding serializing every cold poster request.
-            image_render_scheduler: Arc::new(ImageRenderScheduler {
-                queue: StdMutex::new(ImageRenderQueue::default()),
-                max_concurrent: std::thread::available_parallelism()
-                    .map(|parallelism| parallelism.get().clamp(1, 2))
-                    .unwrap_or(1),
-            }),
+            image_render_scheduler: Arc::new(ImageRenderScheduler::new(
+                default_image_render_concurrency(),
+            )),
             remote_image_download_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             media_extraction_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism()
@@ -466,16 +520,10 @@ impl ApiState {
                     .unwrap_or(1),
             )),
             metadata_refresh_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
-            password_verification_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                std::thread::available_parallelism()
-                    .map(|parallelism| parallelism.get().clamp(1, 4))
-                    .unwrap_or(1),
+            password_verification_gate: Arc::new(DynamicGate::new(
+                default_password_verification_concurrency(),
             )),
-            item_dto_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                std::thread::available_parallelism()
-                    .map(|parallelism| parallelism.get().clamp(2, 8))
-                    .unwrap_or(2),
-            )),
+            item_dto_gate: Arc::new(DynamicGate::new(default_item_dto_concurrency())),
             image_http_client: Arc::new(RwLock::new(None)),
             video_codec_info: Arc::new(tokio::sync::OnceCell::new()),
             emby_migration_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -843,22 +891,29 @@ impl ApiState {
             .map_err(|_| AppError::InternalError("Media extraction semaphore closed".into()))
     }
 
-    pub(crate) async fn acquire_password_verification_permit(
-        &self,
-    ) -> AppResult<tokio::sync::SemaphorePermit<'_>> {
-        self.password_verification_semaphore
-            .acquire()
-            .await
-            .map_err(|_| AppError::InternalError("Password verification semaphore closed".into()))
+    pub fn set_image_render_concurrency(&self, limit: usize) {
+        self.image_render_scheduler
+            .set_max_concurrent(limit.clamp(1, MAX_IMAGE_RENDER_CONCURRENCY));
     }
 
-    pub(crate) async fn acquire_item_dto_permit(
+    pub fn set_item_dto_concurrency(&self, limit: usize) {
+        self.item_dto_gate
+            .set_limit(limit.clamp(1, MAX_ITEM_DTO_CONCURRENCY));
+    }
+
+    pub fn set_password_verification_concurrency(&self, limit: usize) {
+        self.password_verification_gate
+            .set_limit(limit.clamp(1, MAX_PASSWORD_VERIFICATION_CONCURRENCY));
+    }
+
+    pub(crate) async fn acquire_password_verification_permit(
         &self,
-    ) -> AppResult<tokio::sync::SemaphorePermit<'_>> {
-        self.item_dto_semaphore
-            .acquire()
-            .await
-            .map_err(|_| AppError::InternalError("Item DTO semaphore closed".into()))
+    ) -> AppResult<DynamicGatePermit> {
+        Ok(self.password_verification_gate.acquire().await)
+    }
+
+    pub(crate) async fn acquire_item_dto_permit(&self) -> AppResult<DynamicGatePermit> {
+        Ok(self.item_dto_gate.acquire().await)
     }
 
     pub(crate) async fn image_http_client(&self) -> AppResult<reqwest::Client> {
@@ -912,7 +967,7 @@ impl std::ops::Deref for ApiState {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageRenderQueue, ImageRenderScheduler, KeyedAsyncLocks, normalize_log_level};
+    use super::{ImageRenderScheduler, KeyedAsyncLocks, normalize_log_level};
     use std::sync::Arc;
     use tokio::sync::{mpsc, oneshot};
     use uuid::Uuid;
@@ -986,10 +1041,7 @@ mod tests {
 
     #[tokio::test]
     async fn image_render_scheduler_prefers_latest_request_without_starving_other_users() {
-        let scheduler = Arc::new(ImageRenderScheduler {
-            queue: std::sync::Mutex::new(ImageRenderQueue::default()),
-            max_concurrent: 1,
-        });
+        let scheduler = Arc::new(ImageRenderScheduler::new(1));
         let first_user = Uuid::new_v4();
         let second_user = Uuid::new_v4();
         let active = scheduler.acquire(first_user).await.unwrap();
@@ -1025,10 +1077,7 @@ mod tests {
 
     #[tokio::test]
     async fn image_render_scheduler_never_discards_a_queued_request() {
-        let scheduler = Arc::new(ImageRenderScheduler {
-            queue: std::sync::Mutex::new(ImageRenderQueue::default()),
-            max_concurrent: 1,
-        });
+        let scheduler = Arc::new(ImageRenderScheduler::new(1));
         let user_id = Uuid::new_v4();
         let active = scheduler.acquire(user_id).await.unwrap();
         let (done_tx, mut done_rx) = mpsc::unbounded_channel();
@@ -1060,10 +1109,7 @@ mod tests {
 
     #[tokio::test]
     async fn image_render_scheduler_allows_its_bounded_parallelism() {
-        let scheduler = Arc::new(ImageRenderScheduler {
-            queue: std::sync::Mutex::new(ImageRenderQueue::default()),
-            max_concurrent: 2,
-        });
+        let scheduler = Arc::new(ImageRenderScheduler::new(2));
         let first = scheduler.acquire(Uuid::new_v4()).await.unwrap();
         let second = tokio::time::timeout(
             std::time::Duration::from_millis(50),
@@ -1093,12 +1139,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_render_scheduler_set_max_concurrent_wakes_waiters_live() {
+        let scheduler = Arc::new(ImageRenderScheduler::new(1));
+        let first = scheduler.acquire(Uuid::new_v4()).await.unwrap();
+
+        let waiting_scheduler = Arc::clone(&scheduler);
+        let (entered_tx, mut entered_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _second = waiting_scheduler.acquire(Uuid::new_v4()).await.unwrap();
+            let _ = entered_tx.send(());
+        });
+        tokio::task::yield_now().await;
+        assert!(entered_rx.try_recv().is_err());
+
+        // Raising concurrency live must immediately wake the queued waiter
+        // without waiting for `first` to drop.
+        scheduler.set_max_concurrent(3);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), entered_rx)
+                .await
+                .expect("raising max_concurrent must immediately admit queued waiter")
+                .is_ok()
+        );
+        drop(first);
+    }
+
+    #[tokio::test]
     async fn image_render_scheduler_recovers_slot_when_granted_waiter_is_cancelled_before_polling()
     {
-        let scheduler = Arc::new(ImageRenderScheduler {
-            queue: std::sync::Mutex::new(ImageRenderQueue::default()),
-            max_concurrent: 1,
-        });
+        let scheduler = Arc::new(ImageRenderScheduler::new(1));
         let user_id = Uuid::new_v4();
 
         // Hold the sole lane.

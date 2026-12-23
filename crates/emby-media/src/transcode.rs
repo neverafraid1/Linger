@@ -428,7 +428,7 @@ impl TranscodeManager {
         );
 
         Ok(CancelOnDropStream {
-            inner: ReaderStream::new(stdout),
+            inner: ReaderStream::with_capacity(stdout, 256 * 1024),
             cancel_tx,
         })
     }
@@ -794,6 +794,18 @@ impl TranscodeManager {
         }
     }
 
+    /// Returns `true` when `session_id` has an active transcode or tracked HLS
+    /// output owned by a different device than `device_id`.
+    pub fn session_owned_by_other_device(&self, session_id: &str, device_id: &str) -> bool {
+        self.active_tasks
+            .get(session_id)
+            .is_some_and(|task| task.device_id != device_id)
+            || self
+                .hls_outputs
+                .iter()
+                .any(|output| output.session_id == session_id && output.device_id != device_id)
+    }
+
     /// Cancel all active transcodes for a device.
     pub fn cancel_by_device(&self, device_id: &str) {
         let session_ids: Vec<String> = self
@@ -804,6 +816,25 @@ impl TranscodeManager {
             .collect();
         for session_id in session_ids {
             self.cancel(&session_id);
+        }
+    }
+
+    /// Cancel every active transcode and remove all tracked HLS output
+    /// directories owned by `device_id`.
+    pub async fn stop_all_for_device(&self, device_id: &str) {
+        let mut session_ids: Vec<String> = self
+            .active_tasks
+            .iter()
+            .filter(|task| task.device_id == device_id)
+            .map(|task| task.key().clone())
+            .collect();
+        for output in self.hls_outputs.iter() {
+            if output.device_id == device_id && !session_ids.contains(&output.session_id) {
+                session_ids.push(output.session_id.clone());
+            }
+        }
+        for session_id in session_ids {
+            self.stop_for_device(&session_id, device_id).await;
         }
     }
 
@@ -1464,5 +1495,55 @@ mod tests {
         assert!(manager.acquire_transcode_slot().is_err());
         drop(p1);
         assert!(manager.acquire_transcode_slot().is_ok());
+    }
+
+    #[tokio::test]
+    async fn stop_all_for_device_and_ownership_checks_cover_completed_hls_outputs() {
+        let root = std::env::temp_dir().join(format!("linlang-hls-devstop-{}", Uuid::new_v4()));
+        let dir_a = root.join("aaaa");
+        let dir_b = root.join("bbbb");
+        tokio::fs::create_dir_all(&dir_a).await.unwrap();
+        tokio::fs::create_dir_all(&dir_b).await.unwrap();
+
+        let manager = TranscodeManager::new("/unused/ffmpeg", &root);
+        manager.hls_outputs.insert(
+            "aaaa".into(),
+            HlsOutputInfo {
+                session_id: "ps-a".into(),
+                device_id: "device-a".into(),
+                generation: Uuid::new_v4(),
+                item_id: "item-1".into(),
+                user_id: "user-1".into(),
+                output_dir: dir_a.clone(),
+                last_access_unix: Arc::new(AtomicI64::new(0)),
+                completed_at_unix: Arc::new(AtomicI64::new(1)),
+                completed_successfully: Arc::new(AtomicBool::new(true)),
+                is_remux_only: false,
+            },
+        );
+        manager.hls_outputs.insert(
+            "bbbb".into(),
+            HlsOutputInfo {
+                session_id: "ps-b".into(),
+                device_id: "device-b".into(),
+                generation: Uuid::new_v4(),
+                item_id: "item-2".into(),
+                user_id: "user-2".into(),
+                output_dir: dir_b.clone(),
+                last_access_unix: Arc::new(AtomicI64::new(0)),
+                completed_at_unix: Arc::new(AtomicI64::new(1)),
+                completed_successfully: Arc::new(AtomicBool::new(true)),
+                is_remux_only: false,
+            },
+        );
+
+        assert!(manager.session_owned_by_other_device("ps-a", "device-b"));
+        assert!(!manager.session_owned_by_other_device("ps-a", "device-a"));
+
+        manager.stop_all_for_device("device-a").await;
+        assert!(!dir_a.exists(), "device-a HLS directory must be cleaned up");
+        assert!(dir_b.exists(), "device-b HLS directory must stay intact");
+
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 }

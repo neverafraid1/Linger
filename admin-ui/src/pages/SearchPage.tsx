@@ -33,6 +33,16 @@ const TYPE_LABELS: Record<string, string> = {
   Person: '人物',
 }
 
+const DEFAULT_INCLUDE_TYPES = 'Movie,Series,Episode,Person'
+
+const TYPE_FILTER_OPTIONS = [
+  { value: 'all', label: '全部' },
+  { value: 'Movie', label: '电影' },
+  { value: 'Series', label: '剧集' },
+  { value: 'Episode', label: '单集' },
+  { value: 'Person', label: '人物' },
+] as const
+
 export default function SearchPage() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -49,12 +59,12 @@ export default function SearchPage() {
   const [detailItem, setDetailItem] = useState<SearchResult | null>(null)
   const requestSequence = useRef(0)
 
-  const search = useCallback(async (q: string, pageNumber = 0) => {
+  const search = useCallback(async (q: string, pageNumber = 0, nextType = 'all') => {
     const trimmed = q.trim()
     if (!trimmed) return
     const sequence = ++requestSequence.current
     setCommittedQuery(trimmed)
-    if (pageNumber === 0) setTypeFilter('all')
+    setTypeFilter(nextType)
     setLoading(true)
     setSearched(true)
     setError('')
@@ -66,7 +76,7 @@ export default function SearchPage() {
         StartIndex: pageNumber * PAGE_SIZE,
         Limit: PAGE_SIZE,
         Fields: 'Overview,RunTimeTicks,OfficialRating,CommunityRating',
-        IncludeItemTypes: 'Movie,Series,Episode,Person',
+        IncludeItemTypes: nextType === 'all' ? DEFAULT_INCLUDE_TYPES : nextType,
       })
       if (sequence === requestSequence.current) {
         setResults(data.Items || [])
@@ -77,6 +87,7 @@ export default function SearchPage() {
       if (sequence === requestSequence.current) {
         setError(e instanceof Error ? e.message : '搜索失败')
         setResults([])
+        setTotal(0)
       }
     } finally {
       if (sequence === requestSequence.current) setLoading(false)
@@ -87,7 +98,7 @@ export default function SearchPage() {
     const paramQ = searchParams.get('q') || ''
     if (paramQ) {
       setQuery(paramQ)
-      void search(paramQ, 0)
+      void search(paramQ, 0, 'all')
     }
   }, [searchParams, search])
 
@@ -96,7 +107,7 @@ export default function SearchPage() {
     const trimmed = query.trim()
     if (!trimmed) return
     if (trimmed === (searchParams.get('q') || '').trim()) {
-      void search(trimmed, 0)
+      void search(trimmed, 0, 'all')
     } else {
       setSearchParams({ q: trimmed })
     }
@@ -113,13 +124,6 @@ export default function SearchPage() {
       setDetailItem(item)
     }
   }
-
-  const filtered = typeFilter === 'all' ? results : results.filter(r => r.Type === typeFilter)
-  const typeCounts = results.reduce((acc, r) => {
-    acc[r.Type] = (acc[r.Type] || 0) + 1
-    return acc
-  }, {} as Record<string, number>)
-  const availableTypes = Object.keys(typeCounts)
 
   return (
     <div>
@@ -162,16 +166,17 @@ export default function SearchPage() {
         </Button>
       </form>
 
-      {searched && results.length > 0 && (
+      {searched && committedQuery && (
         <div className="mb-4 flex flex-wrap gap-1.5">
-          {['all', ...availableTypes].map(type => {
-            const active = typeFilter === type
-            const label = type === 'all' ? `全部 (${results.length})` : `${TYPE_LABELS[type] || type} (${typeCounts[type]})`
+          {TYPE_FILTER_OPTIONS.map(option => {
+            const active = typeFilter === option.value
+            const label = active && !loading ? `${option.label} (${total})` : option.label
             return (
               <button
-                key={type}
+                key={option.value}
                 type="button"
-                onClick={() => setTypeFilter(type)}
+                disabled={loading}
+                onClick={() => void search(committedQuery, 0, option.value)}
                 className={cn(
                   'rounded-full px-3 py-1 text-xs font-medium transition-colors',
                   active
@@ -188,14 +193,14 @@ export default function SearchPage() {
 
       {loading && results.length === 0 ? (
         <LoadingState label="搜索中..." />
-      ) : searched && filtered.length === 0 ? (
+      ) : searched && results.length === 0 ? (
         <Card>
           <EmptyState icon={<Search className="h-5 w-5" />} title="无匹配结果" />
         </Card>
-      ) : filtered.length > 0 ? (
+      ) : results.length > 0 ? (
         <div className={cn('transition-opacity duration-150', loading && 'opacity-60 pointer-events-none')}>
           <Card className="divide-y divide-line overflow-hidden">
-            {filtered.map(item => {
+            {results.map(item => {
               const posterUrl = item.ImageTags?.Primary
                 ? itemImageUrl(item.Id, 'Primary', { tag: item.ImageTags.Primary, maxHeight: 96, quality: 80 })
                 : null
@@ -254,7 +259,7 @@ export default function SearchPage() {
             totalPages={Math.ceil(total / PAGE_SIZE)}
             total={total}
             disabled={loading}
-            onChange={next => void search(committedQuery, next)}
+            onChange={next => void search(committedQuery, next, typeFilter)}
           />
         </div>
       ) : (
@@ -268,7 +273,7 @@ export default function SearchPage() {
           itemId={detailItem.Id}
           initialItem={detailItem}
           onClose={() => setDetailItem(null)}
-          onRefresh={() => { if (committedQuery) void search(committedQuery, page) }}
+          onRefresh={() => { if (committedQuery) void search(committedQuery, page, typeFilter) }}
         />
       )}
     </div>

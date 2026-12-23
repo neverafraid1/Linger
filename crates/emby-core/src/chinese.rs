@@ -19,6 +19,15 @@ pub fn normalize_simplified(input: &str) -> String {
 /// Simplified, full-width → half-width, lowercase, collapsed whitespace).
 pub fn normalize_search_query(input: &str) -> String {
     normalize_simplified(input)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Strip punctuation and whitespace from a normalized search query so SQL
+/// queries like `"三体 黑暗森林"` can match indexed compact forms (`"三体黑暗森林"`).
+pub fn compact_search_query(input: &str) -> String {
+    strip_non_alphanumeric_and_hanzi(&normalize_search_query(input))
 }
 
 /// Return true if the string contains at least one Han character recognized by
@@ -362,5 +371,13 @@ mod tests {
         assert!(matches_chinese_search(&[Some("龙珠：改")], "龙珠改"));
         assert!(matches_chinese_search(&[Some("黑袍纠察队")], "ＨＰＪＣＤ"));
         assert_eq!(normalize_search_query("  龍珠ＧＡＩ　"), "龙珠gai");
+    }
+
+    #[test]
+    fn normalize_search_query_collapses_whitespace() {
+        assert_eq!(
+            normalize_search_query("三体   \u{3000}\t黑暗森林"),
+            "三体 黑暗森林"
+        );
     }
 }

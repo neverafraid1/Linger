@@ -2,6 +2,7 @@ import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent } from 'react'
 import {
   Activity,
+  ArrowRightLeft,
   BarChart3,
   Clock3,
   Cloud,
@@ -110,6 +111,7 @@ const navGroups: NavGroup[] = [
       { to: '/logs', label: '日志', icon: ScrollText, adminOnly: true },
       { to: '/activity', label: '活动', icon: Activity, adminOnly: true },
       { to: '/apikeys', label: 'API 密钥', icon: KeyRound, adminOnly: true },
+      { to: '/emby-migration', label: 'Emby 迁移', icon: ArrowRightLeft, adminOnly: true },
       { to: '/settings', label: '系统设置', icon: Settings, adminOnly: true },
     ],
   },
@@ -138,6 +140,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/logs': '日志',
   '/activity': '活动',
   '/apikeys': 'API 密钥',
+  '/emby-migration': 'Emby 迁移',
   '/settings': '系统设置',
 }
 

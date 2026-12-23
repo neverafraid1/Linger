@@ -473,11 +473,26 @@ pub(super) async fn delete_user(
     }
     let uid = Uuid::parse_str(&user_id)
         .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    if !auth.user_id.is_nil() && auth.user_id == uid {
+        return Err(AppError::ValidationError(
+            "Cannot delete the current user".into(),
+        ));
+    }
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
+    let removed_images = match emby_db::repo::users::delete_guarded(&state.db, uid).await? {
+        emby_db::repo::users::DeleteUserResult::Deleted(images) => images,
+        emby_db::repo::users::DeleteUserResult::NotFound => {
+            return Err(AppError::NotFound(format!("User {user_id} not found")));
+        }
+        emby_db::repo::users::DeleteUserResult::LastActiveAdmin => {
+            return Err(AppError::ValidationError(
+                "There must be at least one active administrator".into(),
+            ));
+        }
+    };
     activity::record_user_deleted(&state, row.id, &row.name).await?;
-    let removed_images = emby_db::repo::users::delete(&state.db, uid).await?;
     crate::routes::images::remove_unreferenced_image_paths(&state, &removed_images).await;
     evict_cached_user_sessions(&state, uid).await;
     if let Err(error) = state.webhooks.reload(&state.inner).await {
@@ -724,14 +739,25 @@ pub(super) async fn update_user_policy(
             })
             .unwrap_or_default()
     });
-    emby_db::repo::users::update_policy_and_revoke_sessions(
+    match emby_db::repo::users::update_policy_and_revoke_sessions_guarded(
         &state.db,
         uid,
         &body,
         revoke_all_tokens,
         enabled_devices.as_deref(),
     )
-    .await?;
+    .await?
+    {
+        emby_db::repo::users::UpdateUserPolicyResult::Updated => {}
+        emby_db::repo::users::UpdateUserPolicyResult::NotFound => {
+            return Err(AppError::NotFound(format!("User {user_id} not found")));
+        }
+        emby_db::repo::users::UpdateUserPolicyResult::LastActiveAdmin => {
+            return Err(AppError::ValidationError(
+                "There must be at least one active administrator".into(),
+            ));
+        }
+    }
     // Admin/disabled changes must take effect on the next request rather than
     // leaving the old authorization snapshot in memory.
     evict_cached_user_sessions(&state, uid).await;

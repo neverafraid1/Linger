@@ -26,6 +26,7 @@ import {
 } from '../api'
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
+import { NumericInput } from '../components/ui/input'
 import {
   AlertBanner,
   Badge,
@@ -111,9 +112,38 @@ export default function PlaybackStatsPage() {
   const [historyClient, setHistoryClient] = useState('')
   const [historyDevice, setHistoryDevice] = useState('')
   const [historyIp, setHistoryIp] = useState('')
+  const [debouncedHistoryFilters, setDebouncedHistoryFilters] = useState({
+    search: '',
+    client: '',
+    device: '',
+    ip: '',
+  })
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
   const historySeqRef = useRef(0)
+  const lastSummaryRefreshTickRef = useRef(0)
+
+  useEffect(() => {
+    const next = {
+      search: historySearch.trim(),
+      client: historyClient.trim(),
+      device: historyDevice.trim(),
+      ip: historyIp.trim(),
+    }
+    if (
+      next.search === debouncedHistoryFilters.search &&
+      next.client === debouncedHistoryFilters.client &&
+      next.device === debouncedHistoryFilters.device &&
+      next.ip === debouncedHistoryFilters.ip
+    ) {
+      return
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedHistoryFilters(next)
+      setHistoryPage(0)
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [historySearch, historyClient, historyDevice, historyIp, debouncedHistoryFilters])
 
   // Settings state
   const [settings, setSettings] = useState<PlaybackStatsSettings | null>(null)
@@ -158,10 +188,10 @@ export default function PlaybackStatsPage() {
         days,
         userId: userId || undefined,
         itemType: itemType || undefined,
-        search: historySearch.trim() || undefined,
-        client: historyClient.trim() || undefined,
-        device: historyDevice.trim() || undefined,
-        remoteAddress: historyIp.trim() || undefined,
+        search: debouncedHistoryFilters.search || undefined,
+        client: debouncedHistoryFilters.client || undefined,
+        device: debouncedHistoryFilters.device || undefined,
+        remoteAddress: debouncedHistoryFilters.ip || undefined,
         tzOffsetMinutes,
         startIndex: historyPage * PAGE_SIZE,
         limit: PAGE_SIZE,
@@ -188,10 +218,7 @@ export default function PlaybackStatsPage() {
     days,
     userId,
     itemType,
-    historySearch,
-    historyClient,
-    historyDevice,
-    historyIp,
+    debouncedHistoryFilters,
     tzOffsetMinutes,
     historyPage,
   ])
@@ -217,7 +244,9 @@ export default function PlaybackStatsPage() {
   }, [])
 
   useEffect(() => {
-    if (tab === 'overview' || !summary) {
+    const tickChanged = refreshTick !== lastSummaryRefreshTickRef.current
+    if (tab === 'overview' || !summary || tickChanged) {
+      lastSummaryRefreshTickRef.current = refreshTick
       void loadSummary()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -234,11 +263,6 @@ export default function PlaybackStatsPage() {
       void loadSettings()
     }
   }, [tab, settings, loadSettings])
-
-  // Reset pagination whenever any filter changes so we never request an out-of-range page.
-  useEffect(() => {
-    setHistoryPage(0)
-  }, [days, userId, itemType, historySearch, historyClient, historyDevice, historyIp])
 
   async function handleDeleteHistory(entry: PlaybackHistoryEntry) {
     const ok = await feedback.confirm({
@@ -399,7 +423,10 @@ export default function PlaybackStatsPage() {
               <button
                 key={opt.days}
                 type="button"
-                onClick={() => setDays(opt.days)}
+                onClick={() => {
+                  setDays(opt.days)
+                  setHistoryPage(0)
+                }}
                 className={cn(
                   'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
                   days === opt.days
@@ -414,7 +441,10 @@ export default function PlaybackStatsPage() {
 
           <select
             value={userId}
-            onChange={e => setUserId(e.target.value)}
+            onChange={e => {
+              setUserId(e.target.value)
+              setHistoryPage(0)
+            }}
             aria-label="按用户筛选"
             className="h-8 rounded-lg border border-line bg-surface px-2.5 text-xs text-ink focus:border-accent focus:outline-none"
           >
@@ -428,7 +458,10 @@ export default function PlaybackStatsPage() {
 
           <select
             value={itemType}
-            onChange={e => setItemType(e.target.value)}
+            onChange={e => {
+              setItemType(e.target.value)
+              setHistoryPage(0)
+            }}
             aria-label="按媒体类型筛选"
             className="h-8 rounded-lg border border-line bg-surface px-2.5 text-xs text-ink focus:border-accent focus:outline-none"
           >
@@ -872,20 +905,16 @@ export default function PlaybackStatsPage() {
                       <label className="block text-xs font-medium text-ink">
                         历史记录保留天数（0 表示永久保留）
                       </label>
-                      <input
-                        type="number"
+                      <NumericInput
                         min={0}
                         max={3650}
+                        fallback={0}
                         disabled={savingSettings}
                         value={settings.RetentionDays}
-                        onChange={e =>
-                          setSettings(prev =>
-                            prev
-                              ? { ...prev, RetentionDays: Math.max(0, Number(e.target.value) || 0) }
-                              : prev,
-                          )
+                        onValueChange={value =>
+                          setSettings(prev => (prev ? { ...prev, RetentionDays: value } : prev))
                         }
-                        className="mt-1.5 h-9 w-full rounded-lg border border-line bg-surface px-3 text-sm text-ink disabled:opacity-50 focus:border-accent focus:outline-none"
+                        className="mt-1.5"
                       />
                       <p className="mt-1 text-[11px] text-ink-faint">
                         配合计划任务「清理过期播放统计记录」每日自动清理超出天数的旧记录。
@@ -896,23 +925,16 @@ export default function PlaybackStatsPage() {
                       <label className="block text-xs font-medium text-ink">
                         最短有效观看时长（秒）
                       </label>
-                      <input
-                        type="number"
+                      <NumericInput
                         min={0}
                         max={3600}
+                        fallback={0}
                         disabled={savingSettings || !settings.IgnoreShortPlays}
                         value={settings.MinDurationSecs}
-                        onChange={e =>
-                          setSettings(prev =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  MinDurationSecs: Math.max(0, Number(e.target.value) || 0),
-                                }
-                              : prev,
-                          )
+                        onValueChange={value =>
+                          setSettings(prev => (prev ? { ...prev, MinDurationSecs: value } : prev))
                         }
-                        className="mt-1.5 h-9 w-full rounded-lg border border-line bg-surface px-3 text-sm text-ink disabled:opacity-50 focus:border-accent focus:outline-none"
+                        className="mt-1.5"
                       />
                       <p className="mt-1 text-[11px] text-ink-faint">
                         开启短播放过滤后，停止结算时有效观看不足该秒数的误点记录会自动丢弃。

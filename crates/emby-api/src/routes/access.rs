@@ -91,6 +91,14 @@ impl UserAccessContext {
             .as_ref()
             .is_some_and(|policy| policy.inclusive)
     }
+
+    pub fn visibility_policy(&self) -> emby_db::repo::VisibilityPolicy<'_> {
+        emby_db::repo::VisibilityPolicy {
+            parental_rating_limit: self.parental_rating_limit,
+            blocked_tags: self.policy_tags(),
+            tag_blocking_mode_inclusive: self.policy_inclusive(),
+        }
+    }
 }
 
 /// Parses an optional `UserId` query value with the observable Emby rules.

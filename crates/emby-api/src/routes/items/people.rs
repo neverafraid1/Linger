@@ -1,7 +1,7 @@
 //! Virtual Person records, normalization, filtering, and mixed-list person projection.
 
 use chrono::Datelike;
-use emby_core::error::{AppError, AppResult};
+use emby_core::error::AppResult;
 use emby_db::repo::items::ItemQuery;
 use emby_dto::{
     base_item::{BaseItemDto, BaseItemPerson},
@@ -16,7 +16,6 @@ use super::dto::stable_tag;
 use super::projection::{ItemProjection, project_item_dto_with_image_options};
 use super::query::{ItemsQuery, csv_values};
 use super::update::parse_emby_datetime;
-use crate::routes::access::visible_library_ids;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
 
@@ -222,9 +221,10 @@ pub(crate) fn person_record_from_stored(stored: emby_db::repo::people::PersonRow
 pub(super) async fn person_records_for_libraries(
     state: &ApiState,
     library_ids: Option<Vec<Uuid>>,
+    policy: emby_db::repo::VisibilityPolicy<'_>,
 ) -> AppResult<Vec<PersonRecord>> {
     Ok(
-        emby_db::repo::people::list_in_libraries(&state.db, library_ids.as_deref())
+        emby_db::repo::people::list_in_libraries(&state.db, library_ids.as_deref(), policy)
             .await?
             .into_iter()
             .map(person_record_from_stored)
@@ -236,7 +236,13 @@ pub(super) async fn person_records_for_user(
     state: &ApiState,
     user_id: Uuid,
 ) -> AppResult<Vec<PersonRecord>> {
-    person_records_for_libraries(state, Some(visible_library_ids(state, user_id).await?)).await
+    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+    person_records_for_libraries(
+        state,
+        Some(access.visible_library_ids.clone()),
+        access.visibility_policy(),
+    )
+    .await
 }
 
 pub async fn find_person_record(
@@ -271,24 +277,27 @@ pub async fn find_person_record_for_user(
     if needle.is_empty() {
         return Ok(None);
     }
+    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+    let library_ids = &access.visible_library_ids;
+    let policy = access.visibility_policy();
     if let Ok(public_id) = needle.parse::<i64>() {
-        let library_ids = visible_library_ids(state, user_id).await?;
         return Ok(emby_db::repo::people::get_by_public_id_in_libraries(
             &state.db,
             public_id,
-            &library_ids,
+            library_ids,
+            policy,
         )
         .await?
         .map(person_record_from_stored));
     }
-    let library_ids = visible_library_ids(state, user_id).await?;
     if let Some(person) =
-        emby_db::repo::people::get_by_identity_in_libraries(&state.db, needle, &library_ids).await?
+        emby_db::repo::people::get_by_identity_in_libraries(&state.db, needle, library_ids, policy)
+            .await?
     {
         return Ok(Some(person_record_from_stored(person)));
     }
     Ok(
-        emby_db::repo::people::get_by_name_in_libraries(&state.db, needle, &library_ids)
+        emby_db::repo::people::get_by_name_in_libraries(&state.db, needle, library_ids, policy)
             .await?
             .map(person_record_from_stored),
     )
@@ -696,7 +705,21 @@ pub(super) fn virtual_person_matches_item_query(person: &BaseItemDto, query: &It
 }
 
 pub(super) fn can_page_virtual_people_in_database(query: &ItemQuery) -> bool {
-    query.production_year.is_none()
+    use emby_db::repo::items::{SortKey, SortSpec};
+
+    let sort_spec = SortSpec::parse(query.sort_by.as_deref(), query.sort_order.as_deref());
+    let sql_supported_sort = sort_spec.clauses.iter().all(|clause| {
+        matches!(
+            clause.key,
+            SortKey::SortName
+                | SortKey::Name
+                | SortKey::DateCreated
+                | SortKey::DateLastContentAdded
+        )
+    });
+
+    sql_supported_sort
+        && query.production_year.is_none()
         && query.production_years.is_none()
         && query.any_provider_id_equals.is_none()
         && query.provider_id_presence.is_empty()
@@ -716,6 +739,7 @@ pub(super) fn can_page_virtual_people_in_database(query: &ItemQuery) -> bool {
         && query.parent_index_number.is_none()
         && query.audio_codecs.is_none()
         && query.subtitle_codecs.is_none()
+        && query.exclude_ids.as_ref().is_none_or(Vec::is_empty)
         && query.genres.as_ref().is_none_or(Vec::is_empty)
         && query.studios.as_ref().is_none_or(Vec::is_empty)
         && query.tags.as_ref().is_none_or(Vec::is_empty)
@@ -726,20 +750,56 @@ pub(super) fn can_page_virtual_people_in_database(query: &ItemQuery) -> bool {
                 .is_some_and(|tags| !tags.is_empty()))
 }
 
+pub(super) async fn person_dtos_with_optional_user_data(
+    state: &ApiState,
+    user_id: Uuid,
+    rows: Vec<emby_db::repo::people::PersonRow>,
+    include_user_data: bool,
+) -> AppResult<Vec<BaseItemDto>> {
+    let server_id = state.config.server_id.as_str();
+    let mut dtos = rows
+        .into_iter()
+        .map(person_record_from_stored)
+        .map(|record| person_record_to_dto(record, Some(server_id)))
+        .collect::<Vec<_>>();
+    if include_user_data {
+        let public_ids = dtos
+            .iter()
+            .filter_map(|dto| dto.id.as_deref()?.parse::<i64>().ok())
+            .collect::<Vec<_>>();
+        let favorites =
+            emby_db::repo::people::favorite_public_ids(&state.db, user_id, &public_ids).await?;
+        for dto in &mut dtos {
+            let is_favorite = dto
+                .id
+                .as_deref()
+                .and_then(|id| id.parse::<i64>().ok())
+                .is_some_and(|id| favorites.contains(&id));
+            dto.user_data = Some(json!({
+                "PlaybackPositionTicks": 0,
+                "PlayCount": 0,
+                "IsFavorite": is_favorite,
+                "Played": false,
+            }));
+        }
+    }
+    Ok(dtos)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn project_person_rows_with_user_data(
     state: &ApiState,
     user_id: Uuid,
     rows: Vec<emby_db::repo::people::PersonRow>,
+    include_user_data: bool,
     fields: Option<&str>,
     enable_images: Option<bool>,
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
 ) -> AppResult<Vec<Value>> {
-    let server_id = state.config.server_id.as_str();
-    let mut items = rows
+    let dtos = person_dtos_with_optional_user_data(state, user_id, rows, include_user_data).await?;
+    Ok(dtos
         .into_iter()
-        .map(person_record_from_stored)
-        .map(|record| person_record_to_dto(record, Some(server_id)))
         .map(|dto| {
             project_item_dto_with_image_options(
                 dto,
@@ -750,27 +810,7 @@ pub(super) async fn project_person_rows_with_user_data(
                 image_type_limit,
             )
         })
-        .collect::<Vec<_>>();
-    let public_ids = items
-        .iter()
-        .filter_map(|item| item.get("Id")?.as_str()?.parse::<i64>().ok())
-        .collect::<Vec<_>>();
-    let favorites =
-        emby_db::repo::people::favorite_public_ids(&state.db, user_id, &public_ids).await?;
-    for item in &mut items {
-        let is_favorite = item
-            .get("Id")
-            .and_then(Value::as_str)
-            .and_then(|id| id.parse::<i64>().ok())
-            .is_some_and(|id| favorites.contains(&id));
-        item["UserData"] = json!({
-            "PlaybackPositionTicks": 0,
-            "PlayCount": 0,
-            "IsFavorite": is_favorite,
-            "Played": false,
-        });
-    }
-    Ok(items)
+        .collect())
 }
 
 pub(super) fn should_include_people_in_mixed_items(q: &ItemsQuery, query: &ItemQuery) -> bool {
@@ -1063,16 +1103,14 @@ pub(super) fn remove_series_runtime_ticks(items: &mut [Value]) {
     }
 }
 
-pub(super) async fn projected_people_for_mixed_items(
+pub(super) async fn person_dtos_for_mixed_items(
     state: &ApiState,
     user_id: Uuid,
     search_term: Option<&str>,
     item_query: &ItemQuery,
-    fields: Option<&str>,
-    enable_images: Option<bool>,
-    enable_image_types: Option<&str>,
-    image_type_limit: Option<i32>,
-) -> AppResult<Vec<Value>> {
+    exclude_person_tokens: &[String],
+    include_user_data: bool,
+) -> AppResult<Vec<BaseItemDto>> {
     let server_id = state.config.server_id.as_str();
     let enable_chinese_search = item_query.enable_chinese_search;
     let people = person_records_for_user(state, user_id)
@@ -1081,70 +1119,75 @@ pub(super) async fn projected_people_for_mixed_items(
         .filter(|record| person_matches_query(record, search_term, enable_chinese_search))
         .map(|record| person_record_to_dto(record, Some(server_id)))
         .filter(|dto| virtual_person_matches_item_query(dto, item_query))
-        .map(|dto| {
-            project_item_dto_with_image_options(
-                dto,
-                ItemProjection::Person,
-                fields,
-                enable_images,
-                enable_image_types,
-                image_type_limit,
-            )
+        .filter(|dto| {
+            exclude_person_tokens.is_empty()
+                || dto.id.as_deref().is_none_or(|id| {
+                    !exclude_person_tokens
+                        .iter()
+                        .any(|excluded| excluded.eq_ignore_ascii_case(id))
+                })
         })
         .collect::<Vec<_>>();
     let public_ids = people
         .iter()
-        .filter_map(|person| person.get("Id")?.as_str()?.parse::<i64>().ok())
+        .filter_map(|person| person.id.as_deref()?.parse::<i64>().ok())
         .collect::<Vec<_>>();
-    let favorites =
-        emby_db::repo::people::favorite_public_ids(&state.db, user_id, &public_ids).await?;
+    let favorites = if item_query.is_favorite.is_some() || include_user_data {
+        emby_db::repo::people::favorite_public_ids(&state.db, user_id, &public_ids).await?
+    } else {
+        Default::default()
+    };
     Ok(people
         .into_iter()
         .filter(|person| {
             item_query.is_favorite.is_none_or(|is_favorite| {
                 person
-                    .get("Id")
-                    .and_then(Value::as_str)
+                    .id
+                    .as_deref()
                     .and_then(|id| id.parse::<i64>().ok())
                     .is_some_and(|id| favorites.contains(&id))
                     == is_favorite
             })
         })
         .map(|mut person| {
-            let is_favorite = person
-                .get("Id")
-                .and_then(Value::as_str)
-                .and_then(|id| id.parse::<i64>().ok())
-                .is_some_and(|id| favorites.contains(&id));
-            person["UserData"] = json!({
-                "PlaybackPositionTicks": 0,
-                "PlayCount": 0,
-                "IsFavorite": is_favorite,
-                "Played": false,
-            });
+            if include_user_data {
+                let is_favorite = person
+                    .id
+                    .as_deref()
+                    .and_then(|id| id.parse::<i64>().ok())
+                    .is_some_and(|id| favorites.contains(&id));
+                person.user_data = Some(json!({
+                    "PlaybackPositionTicks": 0,
+                    "PlayCount": 0,
+                    "IsFavorite": is_favorite,
+                    "Played": false,
+                }));
+            }
             person
         })
         .collect())
 }
 
 /// Fetch only the leading virtual Person candidates needed to merge a mixed
-/// Items response. For a sorted union, the first K results can only come from
-/// the first K rows of either sorted input, so this preserves pagination while
-/// avoiding a full people-table read for every ordinary `/Items` browse.
-pub(super) async fn projected_people_page_for_mixed_items(
+/// Items response. Returns unprojected `BaseItemDto`s so mixed sorting sees all
+/// metadata fields (`CommunityRating`, `PremiereDate`, `DateCreated`, etc.)
+/// before the final page is projected.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn person_dtos_page_for_mixed_items(
     state: &ApiState,
+    visibility_user_id: Uuid,
     item_query: &ItemQuery,
-    fields: Option<&str>,
-    enable_images: Option<bool>,
-    enable_image_types: Option<&str>,
-    image_type_limit: Option<i32>,
+    include_user_data: bool,
     take: i64,
     include_total_count: bool,
-) -> AppResult<(Vec<Value>, i64)> {
-    let user_id = item_query
-        .user_id
-        .ok_or_else(|| AppError::InternalError("Person browse requires a user context".into()))?;
+) -> AppResult<(Vec<BaseItemDto>, i64)> {
+    let user_id = item_query.user_id.unwrap_or(visibility_user_id);
     let library_ids = item_query.library_ids.as_deref().unwrap_or_default();
+    let policy = emby_db::repo::VisibilityPolicy {
+        parental_rating_limit: item_query.parental_rating_limit,
+        blocked_tags: item_query.policy_blocked_tags.as_deref(),
+        tag_blocking_mode_inclusive: item_query.policy_tag_blocking_mode_inclusive,
+    };
     let search_term = item_query
         .name_contains
         .as_deref()
@@ -1164,9 +1207,10 @@ pub(super) async fn projected_people_page_for_mixed_items(
                 user_id,
                 is_favorite,
                 library_ids,
-                item_query.parental_rating_limit,
-                item_query.policy_blocked_tags.as_deref(),
-                item_query.policy_tag_blocking_mode_inclusive,
+                policy,
+                None,
+                None,
+                true,
                 search_term,
                 enable_chinese_search,
                 sort_by_date_created,
@@ -1180,6 +1224,7 @@ pub(super) async fn projected_people_page_for_mixed_items(
             emby_db::repo::people::list_mixed_items_page_in_libraries(
                 &state.db,
                 library_ids,
+                policy,
                 search_term,
                 enable_chinese_search,
                 sort_by_date_created,
@@ -1190,18 +1235,8 @@ pub(super) async fn projected_people_page_for_mixed_items(
             .await?
         }
     };
-    let people = project_person_rows_with_user_data(
-        state,
-        user_id,
-        rows,
-        fields,
-        enable_images,
-        enable_image_types,
-        image_type_limit,
-    )
-    .await?
-    .into_iter()
-    .collect();
+    let people =
+        person_dtos_with_optional_user_data(state, user_id, rows, include_user_data).await?;
     let total = if include_total_count {
         match item_query.is_favorite {
             Some(is_favorite) => {
@@ -1210,9 +1245,10 @@ pub(super) async fn projected_people_page_for_mixed_items(
                     user_id,
                     is_favorite,
                     library_ids,
-                    item_query.parental_rating_limit,
-                    item_query.policy_blocked_tags.as_deref(),
-                    item_query.policy_tag_blocking_mode_inclusive,
+                    policy,
+                    None,
+                    None,
+                    true,
                     search_term,
                     enable_chinese_search,
                 )
@@ -1222,6 +1258,7 @@ pub(super) async fn projected_people_page_for_mixed_items(
                 emby_db::repo::people::count_in_libraries(
                     &state.db,
                     library_ids,
+                    policy,
                     search_term,
                     enable_chinese_search,
                 )
@@ -1234,6 +1271,7 @@ pub(super) async fn projected_people_page_for_mixed_items(
     Ok((people, total))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn projected_requested_virtual_people(
     state: &ApiState,
     user_id: Uuid,
@@ -1251,12 +1289,13 @@ pub(super) async fn projected_requested_virtual_people(
     if requested_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let library_ids = visible_library_ids(state, user_id).await?;
+    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
     let server_id = state.config.server_id.as_str();
     Ok(emby_db::repo::people::get_by_public_ids_in_libraries(
         &state.db,
         &requested_ids,
-        &library_ids,
+        &access.visible_library_ids,
+        access.visibility_policy(),
     )
     .await?
     .into_iter()

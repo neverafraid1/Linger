@@ -60,13 +60,39 @@ use serve::*;
 use store::*;
 
 pub(crate) use person::serve_person_image;
-pub(crate) use remote::{read_remote_image_bytes, save_remote_image, send_remote_image_request};
+pub(crate) use remote::{
+    proxy_remote_image_response, read_remote_image_bytes, save_remote_image,
+    send_remote_image_request,
+};
 pub use render::{LibraryImageInfo, library_image_metadata, library_primary_image_tags};
 pub(crate) use render::{
     format_to_mime, not_modified_image_response, quoted_etag, read_image_source_for_render,
     render_cached_stored_image,
 };
 pub(crate) use store::{image_http_client, remove_unreferenced_image_paths, save_image_bytes};
+
+/// Normalize standard Emby image type names to canonical PascalCase so
+/// case-insensitive URL/query parameters (e.g. `primary`, `LOGO`) never
+/// create duplicate DB rows or miss exact-case lookups.
+pub(crate) fn canonical_image_type(image_type: &str) -> String {
+    let trimmed = image_type.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "primary" => "Primary".into(),
+        "art" => "Art".into(),
+        "backdrop" => "Backdrop".into(),
+        "banner" => "Banner".into(),
+        "logo" => "Logo".into(),
+        "thumb" => "Thumb".into(),
+        "disc" => "Disc".into(),
+        "box" => "Box".into(),
+        "boxrear" => "BoxRear".into(),
+        "menu" => "Menu".into(),
+        "chapter" => "Chapter".into(),
+        "screenshot" => "Screenshot".into(),
+        "profile" => "Profile".into(),
+        _ => trimmed.to_string(),
+    }
+}
 
 /// Base64-encoded 64 MiB uploads expand by ~33% over the wire, so allow up to
 /// 90 MiB on the image upload routes while `save_image_bytes` enforces the

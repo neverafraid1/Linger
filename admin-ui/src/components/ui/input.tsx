@@ -1,4 +1,5 @@
-import type { InputHTMLAttributes, ReactNode, TextareaHTMLAttributes } from 'react'
+import { useEffect, useState, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react'
+import { commitNumericDraft, parseLiveIntegerDraft } from '../../lib/numericInput'
 import { cn } from '../../lib/utils'
 
 const baseControl =
@@ -8,6 +9,62 @@ const baseControl =
 
 export function Input({ className, ...props }: InputHTMLAttributes<HTMLInputElement>) {
   return <input className={cn(baseControl, 'h-9', className)} {...props} />
+}
+
+export interface NumericInputProps
+  extends Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' | 'onChange' | 'min' | 'max'> {
+  value: number
+  min: number
+  max: number
+  fallback?: number
+  onValueChange: (value: number) => void
+}
+
+export function NumericInput({
+  value,
+  min,
+  max,
+  fallback = value,
+  onValueChange,
+  onBlur,
+  onFocus,
+  className,
+  ...props
+}: NumericInputProps) {
+  const [draft, setDraft] = useState(() => String(value))
+  const [focused, setFocused] = useState(false)
+
+  useEffect(() => {
+    if (!focused) setDraft(String(value))
+  }, [value, focused])
+
+  return (
+    <input
+      {...props}
+      type="number"
+      min={min}
+      max={max}
+      value={draft}
+      className={cn(baseControl, 'h-9', className)}
+      onFocus={event => {
+        setFocused(true)
+        onFocus?.(event)
+      }}
+      onChange={event => {
+        const nextRaw = event.target.value
+        setDraft(nextRaw)
+        const parsed = parseLiveIntegerDraft(nextRaw, min, max)
+        if (parsed !== null) onValueChange(parsed)
+      }}
+      onBlur={event => {
+        setFocused(false)
+        const committed = commitNumericDraft(draft, min, max, fallback)
+        setDraft(String(committed))
+        if (committed !== value) onValueChange(committed)
+        onBlur?.(event)
+      }}
+    />
+  )
 }
 
 export function Textarea({ className, ...props }: TextareaHTMLAttributes<HTMLTextAreaElement>) {

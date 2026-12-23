@@ -609,3 +609,187 @@ async fn test_item_refresh_requires_auth() {
         .unwrap();
     assert_eq!(resp.status(), 401);
 }
+
+/// Regression test covering Module 7 authorization & policy contracts:
+/// 1. Non-admins cannot read admin-only encoding configuration endpoints
+///    (`FfmpegOptions`, `CodecParameters`, `FullToneMapOptions`).
+/// 2. `HEAD /Videos/{id}/stream` and `HEAD /Videos/{id}/master.m3u8` enforce
+///    `EnableMediaPlayback`.
+/// 3. `GET /Providers/Subtitles/Subtitles/{id}` enforces `EnableSubtitleDownloading`.
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_encoding_admin_boundaries_streaming_head_playback_policy_and_subtitle_download_policy()
+ {
+    let app = TestApp::spawn().await;
+    let database_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let pool = emby_db::pool::create_pool(&database_url, 4)
+        .await
+        .expect("Cannot connect to test database");
+    emby_db::pool::run_migrations(&pool)
+        .await
+        .expect("Test database migration failed");
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let admin_name = format!("m7-adm-{suffix}");
+    let user_name = format!("m7-usr-{suffix}");
+
+    let admin_id = emby_db::repo::users::insert(
+        &pool,
+        &admin_name,
+        "",
+        &serde_json::json!({ "IsAdministrator": true, "EnableAllFolders": true }),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let user_id = emby_db::repo::users::insert(
+        &pool,
+        &user_name,
+        "",
+        &serde_json::json!({
+            "IsAdministrator": false,
+            "EnableAllFolders": true,
+            "EnableMediaPlayback": false,
+            "EnableSubtitleDownloading": false
+        }),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+
+    let login = |username: String, dev: String| {
+        let app_ref = &app;
+        async move {
+            let body: serde_json::Value = app_ref
+                .post("/Users/AuthenticateByName")
+                .header(
+                    "X-Emby-Authorization",
+                    format!(
+                        r#"MediaBrowser Client="Test", Device="Test", DeviceId="{dev}", Version="1.0""#
+                    ),
+                )
+                .json(&serde_json::json!({ "Username": username, "Pw": "" }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            body["AccessToken"].as_str().unwrap().to_string()
+        }
+    };
+    let admin_token = login(admin_name, format!("m7-adm-dev-{suffix}")).await;
+    let user_token = login(user_name, format!("m7-usr-dev-{suffix}")).await;
+
+    // 1. Admin-only encoding read routes must reject non-admins with 403 while allowing admins.
+    for path in [
+        "/Encoding/FfmpegOptions",
+        "/Encoding/CodecParameters?CodecId=V-E-libx264",
+        "/Encoding/FullToneMapOptions",
+    ] {
+        let user_resp = app
+            .get(path)
+            .header("X-Emby-Token", &user_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            user_resp.status(),
+            403,
+            "Non-admin must receive 403 on {path}"
+        );
+    }
+    let admin_ffmpeg = app
+        .get("/Encoding/FfmpegOptions")
+        .header("X-Emby-Token", &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_ffmpeg.status(), 200);
+
+    // 2. Seed a real local file movie to verify HEAD /Videos/{id}/stream and HEAD master.m3u8
+    //    enforce EnableMediaPlayback = false.
+    let temp_dir = std::env::temp_dir().join(format!("linlang-m7-stream-{suffix}"));
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let media_path = temp_dir.join("clip.mp4");
+    tokio::fs::write(&media_path, b"0123456789").await.unwrap();
+
+    let lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("M7 Movies {suffix}"),
+        "movies",
+        &serde_json::json!([temp_dir.to_string_lossy()]),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let movie_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: format!("M7 Movie {suffix}"),
+            sort_name: Some("m7 movie".into()),
+            item_type: "Movie".into(),
+            library_id: lib_id,
+            date_created: chrono::Utc::now(),
+            path: Some(media_path.to_string_lossy().into_owned()),
+            size: Some(10),
+            container: Some("mp4".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let movie_pub = emby_db::repo::items::get_by_id(&pool, movie_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+
+    let head_stream = app
+        .client
+        .head(format!("{}/Videos/{movie_pub}/stream", app.base_url))
+        .header("X-Emby-Token", &user_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        head_stream.status(),
+        403,
+        "HEAD /Videos/{{id}}/stream must enforce EnableMediaPlayback"
+    );
+
+    let head_hls = app
+        .client
+        .head(format!("{}/Videos/{movie_pub}/master.m3u8", app.base_url))
+        .header("X-Emby-Token", &user_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        head_hls.status(),
+        403,
+        "HEAD /Videos/{{id}}/master.m3u8 must enforce EnableMediaPlayback"
+    );
+
+    // 3. GET /Providers/Subtitles/Subtitles/{id} must enforce EnableSubtitleDownloading.
+    let sub_dl = app
+        .get("/Providers/Subtitles/Subtitles/12345")
+        .header("X-Emby-Token", &user_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        sub_dl.status(),
+        403,
+        "GET /Providers/Subtitles/Subtitles/{{id}} must enforce EnableSubtitleDownloading"
+    );
+
+    // Cleanup
+    let _ = emby_db::repo::items::delete(&pool, movie_id).await;
+    let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
+    let _ = emby_db::repo::users::delete(&pool, user_id).await;
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}

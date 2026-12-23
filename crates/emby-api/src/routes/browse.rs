@@ -473,18 +473,72 @@ async fn get_video_additional_parts(
 ) -> AppResult<impl IntoResponse> {
     let uid = parse_browse_resource_id(&state, &id, "Invalid item ID").await?;
     let item = require_item_access(&state, auth.user_id, uid).await?;
-    let Some(current_part) = item.path.as_deref().and_then(multipart_info) else {
+    let Some(item_path) = item.path.as_deref() else {
         return Ok(Json(json!({
             "Items": [],
             "TotalRecordCount": 0
         })));
     };
+    let Some(current_part) = multipart_info(item_path) else {
+        return Ok(Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0
+        })));
+    };
+    let Some(parent_dir) = std::path::Path::new(item_path)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|p| !p.is_empty())
+    else {
+        return Ok(Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0
+        })));
+    };
+    let sibling_paths = emby_db::repo::items::list_library_paths_under_prefix(
+        &state.db,
+        item.library_id,
+        &parent_dir,
+        1_000,
+    )
+    .await?;
+    let matching_paths: Vec<String> = sibling_paths
+        .into_iter()
+        .filter(|sibling_path| {
+            sibling_path != item_path
+                && multipart_info(sibling_path).is_some_and(|info| {
+                    info.dir_key == current_part.dir_key && info.base_key == current_part.base_key
+                })
+        })
+        .collect();
+    if matching_paths.is_empty() {
+        return Ok(Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0
+        })));
+    }
+    let matching_ids: Vec<Uuid> = emby_db::repo::items::get_scanner_items_by_paths(
+        &state.db,
+        item.library_id,
+        &matching_paths,
+    )
+    .await?
+    .into_iter()
+    .map(|row| row.id)
+    .filter(|id| *id != item.id)
+    .collect();
+    if matching_ids.is_empty() {
+        return Ok(Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0
+        })));
+    }
 
     let mut query = ItemQuery {
         library_id: Some(item.library_id),
         item_type: Some(item.r#type.clone()),
+        ids: Some(matching_ids),
         parental_rating_limit: parental_rating_limit(&state, auth.user_id).await?,
-        name_contains: Some(current_part.base_name.clone()),
         sort_by: Some("SortName".into()),
         sort_order: Some("Ascending".into()),
         limit: Some(100),
@@ -987,6 +1041,13 @@ async fn get_seasons(
     require_item_row_access(&state, user_id, &series_row).await?;
     let id_filter = show_id_filter(&state, &q).await?;
     let (sort_by, sort_order) = show_sort_options(&q);
+    let (enable_chinese_search, enable_pinyin_sort) = {
+        let rt = state.runtime_config.read().await;
+        (
+            rt.enhancements.enable_chinese_search,
+            rt.enhancements.enable_pinyin_sort,
+        )
+    };
     let mut query = ItemQuery {
         series_id: Some(series_id),
         library_ids: Some(visible_library_ids(&state, user_id).await?),
@@ -994,6 +1055,8 @@ async fn get_seasons(
         item_type: Some("Season".into()),
         sort_by: Some(sort_by),
         sort_order: Some(sort_order),
+        enable_chinese_search,
+        enable_pinyin_sort,
         ids: id_filter.ids.clone(),
         exclude_ids: id_filter.exclude_ids.clone(),
         start_index: show_id_filter_start_index(&q, &id_filter),
@@ -1071,13 +1134,30 @@ async fn get_episodes(
         None
     };
     let manual_episode_window = start_item_id.is_some() || adjacent_to_id.is_some();
+    let start_item_entity_id = match start_item_id {
+        Some(target) => emby_db::repo::items::entity_id_for_version(&state.db, target).await?,
+        None => None,
+    };
+    let adjacent_to_entity_id = match adjacent_to_id {
+        Some(target) => emby_db::repo::items::entity_id_for_version(&state.db, target).await?,
+        None => None,
+    };
     let (sort_by, sort_order) = show_sort_options(&q);
+    let (enable_chinese_search, enable_pinyin_sort) = {
+        let rt = state.runtime_config.read().await;
+        (
+            rt.enhancements.enable_chinese_search,
+            rt.enhancements.enable_pinyin_sort,
+        )
+    };
     let mut query = ItemQuery {
         item_type: Some("Episode".into()),
         library_ids: Some(visible_library_ids(&state, user_id).await?),
         parental_rating_limit: parental_rating_limit(&state, user_id).await?,
         sort_by: Some(sort_by),
         sort_order: Some(sort_order),
+        enable_chinese_search,
+        enable_pinyin_sort,
         ids: id_filter.ids.clone(),
         exclude_ids: id_filter.exclude_ids.clone(),
         start_index: if manual_episode_window {
@@ -1142,7 +1222,9 @@ async fn get_episodes(
         }
         let take = q.limit.unwrap_or(i64::MAX).max(0) as usize;
         if let Some(target) = start_item_id {
-            if let Some(pos) = all_rows.iter().position(|row| row.id == target) {
+            if let Some(pos) = all_rows.iter().position(|row| {
+                row.id == target || start_item_entity_id.is_some_and(|eid| row.entity_id == eid)
+            }) {
                 let remaining = all_rows.split_off(pos);
                 total_count = remaining.len() as i32;
                 let start = q.start_index.unwrap_or(0).max(0) as usize;
@@ -1153,7 +1235,9 @@ async fn get_episodes(
             }
         } else if let Some(target) = adjacent_to_id {
             total_count = all_rows.len() as i32;
-            if let Some(pos) = all_rows.iter().position(|row| row.id == target) {
+            if let Some(pos) = all_rows.iter().position(|row| {
+                row.id == target || adjacent_to_entity_id.is_some_and(|eid| row.entity_id == eid)
+            }) {
                 let window_start = pos.saturating_sub(1);
                 all_rows.into_iter().skip(window_start).take(take).collect()
             } else {

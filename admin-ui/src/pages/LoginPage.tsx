@@ -66,7 +66,6 @@ export default function LoginPage() {
                 value={password}
                 onChange={event => setPassword(event.target.value)}
                 autoComplete="current-password"
-                required
               />
             </Field>
             <Button type="submit" variant="primary" className="w-full h-10 mt-2" disabled={loading}>

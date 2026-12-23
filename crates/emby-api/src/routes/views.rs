@@ -718,7 +718,7 @@ async fn get_user_suggestions(
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
+        .map(emby_db::repo::items::canonical_item_type)
         .collect();
     let media_types: Vec<String> = q
         .media_types
@@ -757,7 +757,7 @@ async fn get_user_suggestions(
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
+        .map(emby_db::repo::items::canonical_item_type)
         .collect();
     let filters: Vec<&str> = q
         .filters

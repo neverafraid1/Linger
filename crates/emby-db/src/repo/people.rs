@@ -42,12 +42,58 @@ pub struct PersonStub {
     pub image_url: Option<String>,
 }
 
+use crate::repo::{VisibilityPolicy, normalize_policy_tags, parent_scope_sql, policy_filter_sql};
+
 fn escape_like_substring(value: &str) -> String {
     let escaped = value
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
     format!("%{escaped}%")
+}
+
+fn chinese_search_terms(
+    term: &str,
+    enable_chinese_search: bool,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    if !enable_chinese_search {
+        return (None, None, None, None);
+    }
+    let normalized = emby_core::chinese::normalize_search_query(term);
+    let compact = emby_core::chinese::compact_search_query(term);
+    let norm_opt = (!normalized.is_empty()).then_some(normalized);
+    let compact_opt =
+        (!compact.is_empty() && norm_opt.as_deref() != Some(compact.as_str())).then_some(compact);
+    let norm_pat = norm_opt.as_deref().map(escape_like_substring);
+    let compact_pat = compact_opt.as_deref().map(escape_like_substring);
+    (norm_opt, norm_pat, compact_opt, compact_pat)
+}
+
+fn person_search_predicate_sql(
+    term_p: &str,
+    pat_p: &str,
+    norm_p: &str,
+    norm_pat_p: &str,
+    compact_p: &str,
+    compact_pat_p: &str,
+) -> String {
+    format!(
+        "((linlang_search_bigrams(person.name) @> linlang_search_bigrams({term_p}) \
+           AND person.name ILIKE {pat_p} ESCAPE '\\') \
+          OR ({norm_p}::text IS NOT NULL \
+              AND person.search_text <> '' \
+              AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams({norm_p}) \
+              AND person.search_text LIKE {norm_pat_p} ESCAPE '\\') \
+          OR ({compact_p}::text IS NOT NULL \
+              AND person.search_text <> '' \
+              AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams({compact_p}) \
+              AND person.search_text LIKE {compact_pat_p} ESCAPE '\\'))"
+    )
 }
 
 /// Return one page of visible people filtered by their user-scoped favourite
@@ -59,9 +105,10 @@ pub async fn list_page_by_favorite_in_libraries(
     user_id: Uuid,
     is_favorite: bool,
     library_ids: &[Uuid],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
+    policy: VisibilityPolicy<'_>,
+    include_item_types: Option<&[String]>,
+    parent_id: Option<Uuid>,
+    recursive: bool,
     search_term: Option<&str>,
     enable_chinese_search: bool,
     sort_by_date_created: bool,
@@ -76,10 +123,14 @@ pub async fn list_page_by_favorite_in_libraries(
         (false, false) => "lower(person.name), person.identity_key",
     };
     let favorite_predicate = if is_favorite { "EXISTS" } else { "NOT EXISTS" };
-    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let lowered_types: Option<Vec<String>> = include_item_types
+        .filter(|types| !types.is_empty())
+        .map(|types| types.iter().map(|t| t.to_ascii_lowercase()).collect());
     let search_term = search_term.map(str::trim).filter(|v| !v.is_empty());
     let Some(term) = search_term else {
-        let policy_filter = crate::repo::policy_filter_sql("entity", "$5", "$6", "$7");
+        let policy_filter = policy_filter_sql("entity", "$5", "$6", "$7");
+        let parent_scope = parent_scope_sql("entity", "$9", "$10");
         return Ok(sqlx::query_as(trusted_sql!(
             r#"SELECT {PERSON_SELECT}
                FROM people AS person
@@ -95,6 +146,8 @@ pub async fn list_page_by_favorite_in_libraries(
                        JOIN media_entities AS entity ON entity.id = credit.entity_id
                       WHERE credit.identity_key = person.identity_key
                         AND credit.library_id = ANY($2)
+                        AND ($8::text[] IS NULL OR LOWER(entity.type) = ANY($8))
+                        AND {parent_scope}
                         AND {policy_filter}
                  )
                ORDER BY {order}
@@ -104,21 +157,21 @@ pub async fn list_page_by_favorite_in_libraries(
         .bind(library_ids)
         .bind(start.max(0))
         .bind(limit.max(0))
-        .bind(parental_rating_limit)
+        .bind(policy.parental_rating_limit)
         .bind(normalized_tags.as_deref())
-        .bind(policy_inclusive)
+        .bind(policy.tag_blocking_mode_inclusive)
+        .bind(lowered_types.as_deref())
+        .bind(parent_id)
+        .bind(recursive)
         .fetch_all(pool)
         .await?);
     };
-    let policy_filter = crate::repo::policy_filter_sql("entity", "$9", "$10", "$11");
+    let policy_filter = policy_filter_sql("entity", "$11", "$12", "$13");
+    let parent_scope = parent_scope_sql("entity", "$15", "$16");
     let search_pattern = escape_like_substring(term);
-    let normalized_search = if enable_chinese_search {
-        let normalized = emby_core::chinese::normalize_search_query(term);
-        (!normalized.is_empty()).then_some(normalized)
-    } else {
-        None
-    };
-    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
+    let (normalized_search, normalized_pattern, compact_search, compact_pattern) =
+        chinese_search_terms(term, enable_chinese_search);
+    let search_predicate = person_search_predicate_sql("$3", "$7", "$6", "$8", "$9", "$10");
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
@@ -134,16 +187,11 @@ pub async fn list_page_by_favorite_in_libraries(
                    JOIN media_entities AS entity ON entity.id = credit.entity_id
                   WHERE credit.identity_key = person.identity_key
                     AND credit.library_id = ANY($2)
+                    AND ($14::text[] IS NULL OR LOWER(entity.type) = ANY($14))
+                    AND {parent_scope}
                     AND {policy_filter}
              )
-             AND (
-                 (linlang_search_bigrams(person.name) @> linlang_search_bigrams($3)
-                  AND person.name ILIKE $7 ESCAPE '\')
-                 OR ($6::text IS NOT NULL
-                     AND person.search_text <> ''
-                     AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($6)
-                     AND person.search_text LIKE $8 ESCAPE '\')
-             )
+             AND {search_predicate}
            ORDER BY {order}
            OFFSET $4 LIMIT $5"#,
     ))
@@ -155,9 +203,14 @@ pub async fn list_page_by_favorite_in_libraries(
     .bind(normalized_search)
     .bind(search_pattern)
     .bind(normalized_pattern)
-    .bind(parental_rating_limit)
+    .bind(compact_search)
+    .bind(compact_pattern)
+    .bind(policy.parental_rating_limit)
     .bind(normalized_tags.as_deref())
-    .bind(policy_inclusive)
+    .bind(policy.tag_blocking_mode_inclusive)
+    .bind(lowered_types.as_deref())
+    .bind(parent_id)
+    .bind(recursive)
     .fetch_all(pool)
     .await?)
 }
@@ -168,17 +221,22 @@ pub async fn count_by_favorite_in_libraries(
     user_id: Uuid,
     is_favorite: bool,
     library_ids: &[Uuid],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
+    policy: VisibilityPolicy<'_>,
+    include_item_types: Option<&[String]>,
+    parent_id: Option<Uuid>,
+    recursive: bool,
     search_term: Option<&str>,
     enable_chinese_search: bool,
 ) -> AppResult<i64> {
     let favorite_predicate = if is_favorite { "EXISTS" } else { "NOT EXISTS" };
-    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let lowered_types: Option<Vec<String>> = include_item_types
+        .filter(|types| !types.is_empty())
+        .map(|types| types.iter().map(|t| t.to_ascii_lowercase()).collect());
     let search_term = search_term.map(str::trim).filter(|v| !v.is_empty());
     let Some(term) = search_term else {
-        let policy_filter = crate::repo::policy_filter_sql("entity", "$3", "$4", "$5");
+        let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
+        let parent_scope = parent_scope_sql("entity", "$7", "$8");
         return Ok(sqlx::query_scalar(trusted_sql!(
             r#"SELECT COUNT(*)
                FROM people AS person
@@ -194,26 +252,28 @@ pub async fn count_by_favorite_in_libraries(
                        JOIN media_entities AS entity ON entity.id = credit.entity_id
                       WHERE credit.identity_key = person.identity_key
                         AND credit.library_id = ANY($2)
+                        AND ($6::text[] IS NULL OR LOWER(entity.type) = ANY($6))
+                        AND {parent_scope}
                         AND {policy_filter}
                  )"#,
         ))
         .bind(user_id)
         .bind(library_ids)
-        .bind(parental_rating_limit)
+        .bind(policy.parental_rating_limit)
         .bind(normalized_tags.as_deref())
-        .bind(policy_inclusive)
+        .bind(policy.tag_blocking_mode_inclusive)
+        .bind(lowered_types.as_deref())
+        .bind(parent_id)
+        .bind(recursive)
         .fetch_one(pool)
         .await?);
     };
-    let policy_filter = crate::repo::policy_filter_sql("entity", "$7", "$8", "$9");
+    let policy_filter = policy_filter_sql("entity", "$9", "$10", "$11");
+    let parent_scope = parent_scope_sql("entity", "$13", "$14");
     let search_pattern = escape_like_substring(term);
-    let normalized_search = if enable_chinese_search {
-        let normalized = emby_core::chinese::normalize_search_query(term);
-        (!normalized.is_empty()).then_some(normalized)
-    } else {
-        None
-    };
-    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
+    let (normalized_search, normalized_pattern, compact_search, compact_pattern) =
+        chinese_search_terms(term, enable_chinese_search);
+    let search_predicate = person_search_predicate_sql("$3", "$5", "$4", "$6", "$7", "$8");
     Ok(sqlx::query_scalar(trusted_sql!(
         r#"SELECT COUNT(*)
            FROM people AS person
@@ -229,16 +289,11 @@ pub async fn count_by_favorite_in_libraries(
                    JOIN media_entities AS entity ON entity.id = credit.entity_id
                   WHERE credit.identity_key = person.identity_key
                     AND credit.library_id = ANY($2)
+                    AND ($12::text[] IS NULL OR LOWER(entity.type) = ANY($12))
+                    AND {parent_scope}
                     AND {policy_filter}
              )
-             AND (
-                 (linlang_search_bigrams(person.name) @> linlang_search_bigrams($3)
-                  AND person.name ILIKE $5 ESCAPE '\')
-                 OR ($4::text IS NOT NULL
-                     AND person.search_text <> ''
-                     AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($4)
-                     AND person.search_text LIKE $6 ESCAPE '\')
-             )"#,
+             AND {search_predicate}"#,
     ))
     .bind(user_id)
     .bind(library_ids)
@@ -246,9 +301,14 @@ pub async fn count_by_favorite_in_libraries(
     .bind(normalized_search)
     .bind(search_pattern)
     .bind(normalized_pattern)
-    .bind(parental_rating_limit)
+    .bind(compact_search)
+    .bind(compact_pattern)
+    .bind(policy.parental_rating_limit)
     .bind(normalized_tags.as_deref())
-    .bind(policy_inclusive)
+    .bind(policy.tag_blocking_mode_inclusive)
+    .bind(lowered_types.as_deref())
+    .bind(parent_id)
+    .bind(recursive)
     .fetch_one(pool)
     .await?)
 }
@@ -403,20 +463,29 @@ pub async fn get_by_identity_in_libraries(
     pool: &PgPool,
     identity_key: &str,
     library_ids: &[Uuid],
+    policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
            WHERE person.identity_key = $1
              AND EXISTS (
-                 SELECT 1 FROM person_credits AS credit
+                 SELECT 1
+                   FROM person_credits AS credit
+                   JOIN media_entities AS entity ON entity.id = credit.entity_id
                   WHERE credit.identity_key = person.identity_key
                     AND credit.library_id = ANY($2)
+                    AND {policy_filter}
              )
            LIMIT 1"#,
     ))
     .bind(identity_key)
     .bind(library_ids)
+    .bind(policy.parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy.tag_blocking_mode_inclusive)
     .fetch_optional(pool)
     .await?)
 }
@@ -434,21 +503,30 @@ pub async fn get_by_name_in_libraries(
     pool: &PgPool,
     name: &str,
     library_ids: &[Uuid],
+    policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
            WHERE lower(person.name) = lower($1)
              AND EXISTS (
-                 SELECT 1 FROM person_credits AS credit
+                 SELECT 1
+                   FROM person_credits AS credit
+                   JOIN media_entities AS entity ON entity.id = credit.entity_id
                   WHERE credit.identity_key = person.identity_key
                     AND credit.library_id = ANY($2)
+                    AND {policy_filter}
              )
            ORDER BY person.identity_key
            LIMIT 1"#,
     ))
     .bind(name)
     .bind(library_ids)
+    .bind(policy.parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy.tag_blocking_mode_inclusive)
     .fetch_optional(pool)
     .await?)
 }
@@ -460,6 +538,7 @@ pub async fn get_by_names_in_libraries(
     pool: &PgPool,
     names: &[String],
     library_ids: &[Uuid],
+    policy: VisibilityPolicy<'_>,
 ) -> AppResult<Vec<PersonRow>> {
     if names.is_empty() || library_ids.is_empty() {
         return Ok(Vec::new());
@@ -468,19 +547,27 @@ pub async fn get_by_names_in_libraries(
         .iter()
         .map(|name| name.to_lowercase())
         .collect::<Vec<_>>();
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT DISTINCT ON (LOWER(person.name)) {PERSON_SELECT}
              FROM people AS person
             WHERE LOWER(person.name) = ANY($1)
               AND EXISTS (
-                  SELECT 1 FROM person_credits AS credit
+                  SELECT 1
+                    FROM person_credits AS credit
+                    JOIN media_entities AS entity ON entity.id = credit.entity_id
                    WHERE credit.identity_key = person.identity_key
                      AND credit.library_id = ANY($2)
+                     AND {policy_filter}
               )
             ORDER BY LOWER(person.name), person.identity_key"#,
     ))
     .bind(names)
     .bind(library_ids)
+    .bind(policy.parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy.tag_blocking_mode_inclusive)
     .fetch_all(pool)
     .await?)
 }
@@ -488,27 +575,38 @@ pub async fn get_by_names_in_libraries(
 pub async fn list_in_libraries(
     pool: &PgPool,
     library_ids: Option<&[Uuid]>,
+    policy: VisibilityPolicy<'_>,
 ) -> AppResult<Vec<PersonRow>> {
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let policy_filter = policy_filter_sql("entity", "$2", "$3", "$4");
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
-           WHERE ($1::uuid[] IS NULL OR EXISTS (
-               SELECT 1 FROM person_credits AS credit
+           WHERE EXISTS (
+               SELECT 1
+                 FROM person_credits AS credit
+                 JOIN media_entities AS entity ON entity.id = credit.entity_id
                 WHERE credit.identity_key = person.identity_key
-                  AND credit.library_id = ANY($1)
-           ))
+                  AND ($1::uuid[] IS NULL OR credit.library_id = ANY($1))
+                  AND {policy_filter}
+           )
            ORDER BY lower(person.name), person.identity_key"#,
     ))
     .bind(library_ids)
+    .bind(policy.parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy.tag_blocking_mode_inclusive)
     .fetch_all(pool)
     .await?)
 }
 
 /// Returns one client-facing page of people. Separates search vs non-search SQL
 /// shapes so prepared statements always preserve GIN bigram / B-tree plans.
+#[allow(clippy::too_many_arguments)]
 pub async fn list_page_in_libraries(
     pool: &PgPool,
     library_ids: &[Uuid],
+    policy: VisibilityPolicy<'_>,
     search_term: Option<&str>,
     enable_chinese_search: bool,
     sort_by_date_created: bool,
@@ -522,15 +620,20 @@ pub async fn list_page_in_libraries(
         (false, true) => "lower(person.name) DESC, person.identity_key DESC",
         (false, false) => "lower(person.name), person.identity_key",
     };
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
     let search_term = search_term.map(str::trim).filter(|v| !v.is_empty());
     let Some(term) = search_term else {
+        let policy_filter = policy_filter_sql("entity", "$4", "$5", "$6");
         return Ok(sqlx::query_as(trusted_sql!(
             r#"SELECT {PERSON_SELECT}
                FROM people AS person
                WHERE EXISTS (
-                   SELECT 1 FROM person_credits AS credit
+                   SELECT 1
+                     FROM person_credits AS credit
+                     JOIN media_entities AS entity ON entity.id = credit.entity_id
                     WHERE credit.identity_key = person.identity_key
                       AND credit.library_id = ANY($1)
+                      AND {policy_filter}
                )
                ORDER BY {order}
                OFFSET $2 LIMIT $3"#,
@@ -538,33 +641,29 @@ pub async fn list_page_in_libraries(
         .bind(library_ids)
         .bind(start.max(0))
         .bind(limit.max(0))
+        .bind(policy.parental_rating_limit)
+        .bind(normalized_tags.as_deref())
+        .bind(policy.tag_blocking_mode_inclusive)
         .fetch_all(pool)
         .await?);
     };
+    let policy_filter = policy_filter_sql("entity", "$10", "$11", "$12");
     let search_pattern = escape_like_substring(term);
-    let normalized_search = if enable_chinese_search {
-        let normalized = emby_core::chinese::normalize_search_query(term);
-        (!normalized.is_empty()).then_some(normalized)
-    } else {
-        None
-    };
-    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
+    let (normalized_search, normalized_pattern, compact_search, compact_pattern) =
+        chinese_search_terms(term, enable_chinese_search);
+    let search_predicate = person_search_predicate_sql("$2", "$6", "$5", "$7", "$8", "$9");
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
            WHERE EXISTS (
-               SELECT 1 FROM person_credits AS credit
+               SELECT 1
+                 FROM person_credits AS credit
+                 JOIN media_entities AS entity ON entity.id = credit.entity_id
                 WHERE credit.identity_key = person.identity_key
                   AND credit.library_id = ANY($1)
+                  AND {policy_filter}
            )
-             AND (
-                 (linlang_search_bigrams(person.name) @> linlang_search_bigrams($2)
-                  AND person.name ILIKE $6 ESCAPE '\')
-                 OR ($5::text IS NOT NULL
-                     AND person.search_text <> ''
-                     AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($5)
-                     AND person.search_text LIKE $7 ESCAPE '\')
-             )
+             AND {search_predicate}
            ORDER BY {order}
            OFFSET $3 LIMIT $4"#,
     ))
@@ -575,14 +674,21 @@ pub async fn list_page_in_libraries(
     .bind(normalized_search)
     .bind(search_pattern)
     .bind(normalized_pattern)
+    .bind(compact_search)
+    .bind(compact_pattern)
+    .bind(policy.parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy.tag_blocking_mode_inclusive)
     .fetch_all(pool)
     .await?)
 }
 
 /// A page for the mixed ItemsService virtual-Person source.
+#[allow(clippy::too_many_arguments)]
 pub async fn list_mixed_items_page_in_libraries(
     pool: &PgPool,
     library_ids: &[Uuid],
+    policy: VisibilityPolicy<'_>,
     search_term: Option<&str>,
     enable_chinese_search: bool,
     sort_by_date_created: bool,
@@ -599,15 +705,20 @@ pub async fn list_mixed_items_page_in_libraries(
     } else {
         format!("{ascii_sort_name} {direction}, person.identity_key {direction}")
     };
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
     let search_term = search_term.map(str::trim).filter(|v| !v.is_empty());
     let Some(term) = search_term else {
+        let policy_filter = policy_filter_sql("entity", "$4", "$5", "$6");
         return Ok(sqlx::query_as(trusted_sql!(
             r#"SELECT {PERSON_SELECT}
                FROM people AS person
                WHERE EXISTS (
-                   SELECT 1 FROM person_credits AS credit
+                   SELECT 1
+                     FROM person_credits AS credit
+                     JOIN media_entities AS entity ON entity.id = credit.entity_id
                     WHERE credit.identity_key = person.identity_key
                       AND credit.library_id = ANY($1)
+                      AND {policy_filter}
                )
                ORDER BY {order}
                OFFSET $2 LIMIT $3"#,
@@ -615,33 +726,29 @@ pub async fn list_mixed_items_page_in_libraries(
         .bind(library_ids)
         .bind(start.max(0))
         .bind(limit.max(0))
+        .bind(policy.parental_rating_limit)
+        .bind(normalized_tags.as_deref())
+        .bind(policy.tag_blocking_mode_inclusive)
         .fetch_all(pool)
         .await?);
     };
+    let policy_filter = policy_filter_sql("entity", "$10", "$11", "$12");
     let search_pattern = escape_like_substring(term);
-    let normalized_search = if enable_chinese_search {
-        let normalized = emby_core::chinese::normalize_search_query(term);
-        (!normalized.is_empty()).then_some(normalized)
-    } else {
-        None
-    };
-    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
+    let (normalized_search, normalized_pattern, compact_search, compact_pattern) =
+        chinese_search_terms(term, enable_chinese_search);
+    let search_predicate = person_search_predicate_sql("$2", "$6", "$5", "$7", "$8", "$9");
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
            WHERE EXISTS (
-               SELECT 1 FROM person_credits AS credit
+               SELECT 1
+                 FROM person_credits AS credit
+                 JOIN media_entities AS entity ON entity.id = credit.entity_id
                 WHERE credit.identity_key = person.identity_key
                   AND credit.library_id = ANY($1)
+                  AND {policy_filter}
            )
-             AND (
-                 (linlang_search_bigrams(person.name) @> linlang_search_bigrams($2)
-                  AND person.name ILIKE $6 ESCAPE '\')
-                 OR ($5::text IS NOT NULL
-                     AND person.search_text <> ''
-                     AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($5)
-                     AND person.search_text LIKE $7 ESCAPE '\')
-             )
+             AND {search_predicate}
            ORDER BY {order}
            OFFSET $3 LIMIT $4"#,
     ))
@@ -652,6 +759,11 @@ pub async fn list_mixed_items_page_in_libraries(
     .bind(normalized_search)
     .bind(search_pattern)
     .bind(normalized_pattern)
+    .bind(compact_search)
+    .bind(compact_pattern)
+    .bind(policy.parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy.tag_blocking_mode_inclusive)
     .fetch_all(pool)
     .await?)
 }
@@ -659,54 +771,61 @@ pub async fn list_mixed_items_page_in_libraries(
 pub async fn count_in_libraries(
     pool: &PgPool,
     library_ids: &[Uuid],
+    policy: VisibilityPolicy<'_>,
     search_term: Option<&str>,
     enable_chinese_search: bool,
 ) -> AppResult<i64> {
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
     let search_term = search_term.map(str::trim).filter(|v| !v.is_empty());
     let Some(term) = search_term else {
-        return Ok(sqlx::query_scalar(
+        let policy_filter = policy_filter_sql("entity", "$2", "$3", "$4");
+        return Ok(sqlx::query_scalar(trusted_sql!(
             r#"SELECT COUNT(*)
                FROM people AS person
                WHERE EXISTS (
-                   SELECT 1 FROM person_credits AS credit
+                   SELECT 1
+                     FROM person_credits AS credit
+                     JOIN media_entities AS entity ON entity.id = credit.entity_id
                     WHERE credit.identity_key = person.identity_key
                       AND credit.library_id = ANY($1)
+                      AND {policy_filter}
                )"#,
-        )
+        ))
         .bind(library_ids)
+        .bind(policy.parental_rating_limit)
+        .bind(normalized_tags.as_deref())
+        .bind(policy.tag_blocking_mode_inclusive)
         .fetch_one(pool)
         .await?);
     };
+    let policy_filter = policy_filter_sql("entity", "$8", "$9", "$10");
     let search_pattern = escape_like_substring(term);
-    let normalized_search = if enable_chinese_search {
-        let normalized = emby_core::chinese::normalize_search_query(term);
-        (!normalized.is_empty()).then_some(normalized)
-    } else {
-        None
-    };
-    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
-    Ok(sqlx::query_scalar(
+    let (normalized_search, normalized_pattern, compact_search, compact_pattern) =
+        chinese_search_terms(term, enable_chinese_search);
+    let search_predicate = person_search_predicate_sql("$2", "$4", "$3", "$5", "$6", "$7");
+    Ok(sqlx::query_scalar(trusted_sql!(
         r#"SELECT COUNT(*)
            FROM people AS person
            WHERE EXISTS (
-               SELECT 1 FROM person_credits AS credit
+               SELECT 1
+                 FROM person_credits AS credit
+                 JOIN media_entities AS entity ON entity.id = credit.entity_id
                 WHERE credit.identity_key = person.identity_key
                   AND credit.library_id = ANY($1)
+                  AND {policy_filter}
            )
-             AND (
-                 (linlang_search_bigrams(person.name) @> linlang_search_bigrams($2)
-                  AND person.name ILIKE $4 ESCAPE '\')
-                 OR ($3::text IS NOT NULL
-                     AND person.search_text <> ''
-                     AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($3)
-                     AND person.search_text LIKE $5 ESCAPE '\')
-             )"#,
-    )
+             AND {search_predicate}"#,
+    ))
     .bind(library_ids)
     .bind(term)
     .bind(normalized_search)
     .bind(search_pattern)
     .bind(normalized_pattern)
+    .bind(compact_search)
+    .bind(compact_pattern)
+    .bind(policy.parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy.tag_blocking_mode_inclusive)
     .fetch_one(pool)
     .await?)
 }
@@ -725,56 +844,72 @@ pub async fn get_by_public_id(pool: &PgPool, public_id: i64) -> AppResult<Option
 }
 
 /// Resolves a person only when at least one visible library contains a
-/// relational credit for it.
+/// policy-visible relational credit for it.
 pub async fn get_by_public_id_in_libraries(
     pool: &PgPool,
     public_id: i64,
     library_ids: &[Uuid],
+    policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
            WHERE person.public_id = $1
              AND EXISTS (
                  SELECT 1
-                 FROM person_credits AS credit
-                 WHERE credit.identity_key = person.identity_key
-                   AND credit.library_id = ANY($2)
+                   FROM person_credits AS credit
+                   JOIN media_entities AS entity ON entity.id = credit.entity_id
+                  WHERE credit.identity_key = person.identity_key
+                    AND credit.library_id = ANY($2)
+                    AND {policy_filter}
              )
            ORDER BY person.date_created, person.identity_key
            LIMIT 1"#,
     ))
     .bind(public_id)
     .bind(library_ids)
+    .bind(policy.parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy.tag_blocking_mode_inclusive)
     .fetch_optional(pool)
     .await?)
 }
 
 /// Resolves a set of client-facing person IDs within the caller's visible
-/// libraries. This is the batched counterpart of
+/// libraries and visibility policy. This is the batched counterpart of
 /// [`get_by_public_id_in_libraries`] for `/Items?Ids=` virtual-person entries.
 pub async fn get_by_public_ids_in_libraries(
     pool: &PgPool,
     public_ids: &[i64],
     library_ids: &[Uuid],
+    policy: VisibilityPolicy<'_>,
 ) -> AppResult<Vec<PersonRow>> {
     if public_ids.is_empty() || library_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT DISTINCT ON (person.public_id) {PERSON_SELECT}
            FROM people AS person
            WHERE person.public_id = ANY($1)
              AND EXISTS (
                  SELECT 1
-                 FROM person_credits AS credit
-                 WHERE credit.identity_key = person.identity_key
-                   AND credit.library_id = ANY($2)
+                   FROM person_credits AS credit
+                   JOIN media_entities AS entity ON entity.id = credit.entity_id
+                  WHERE credit.identity_key = person.identity_key
+                    AND credit.library_id = ANY($2)
+                    AND {policy_filter}
              )
            ORDER BY person.public_id, person.date_created, person.identity_key"#,
     ))
     .bind(public_ids)
     .bind(library_ids)
+    .bind(policy.parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy.tag_blocking_mode_inclusive)
     .fetch_all(pool)
     .await?)
 }

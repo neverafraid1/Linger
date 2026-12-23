@@ -17,7 +17,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::Utc;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -180,7 +180,10 @@ async fn download_backup(
             _ => AppError::IoError(error),
         })?;
     let size = file.metadata().await?.len();
-    let mut response = Response::new(Body::from_stream(ReaderStream::new(file)));
+    let mut response = Response::new(Body::from_stream(ReaderStream::with_capacity(
+        file,
+        crate::media_io::MEDIA_STREAM_BUFFER_BYTES,
+    )));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/gzip"),
@@ -414,15 +417,35 @@ async fn restore_backup(state: &ApiState, name: &str, restart: &mut bool) -> App
             (&images, "images"),
         ];
 
-        // Drain all writers before taking the rollback dump. A failed dump or
-        // single-transaction pg_restore leaves the original database intact.
+        // Pre-validate the extracted dump's table of contents while the DB pool
+        // is still open, so corrupt dumps fail cleanly without stranding the
+        // server in a closed-pool state.
+        set_message(state, "Verifying PostgreSQL backup dump").await;
+        verify_database_dump(&staging.join("database.dump")).await?;
+
+        // Drain all writers before taking the rollback dump. If pg_restore
+        // fails after resetting the public schema, we automatically restore
+        // the freshly taken rollback dump so the previous database survives.
         set_message(state, "Entering restore maintenance window").await;
         state.db.close().await;
         *restart = true;
         set_message(state, "Creating a pre-restore database rollback point").await;
         run_database_dump(&config.database_url, &point.database()).await?;
         set_message(state, "Restoring PostgreSQL database").await;
-        run_database_restore(&config.database_url, &staging.join("database.dump")).await?;
+        if let Err(error) =
+            run_database_restore(&config.database_url, &staging.join("database.dump")).await
+        {
+            set_message(state, "Database restore failed. Rolling back database").await;
+            let rollback = run_database_restore(&config.database_url, &point.database()).await;
+            if let Err(rb_error) = rollback {
+                *restart = false;
+                return Err(AppError::InternalError(format!(
+                    "{error}. Database rollback also failed: {rb_error}. Recovery files retained at {}",
+                    point.root.display()
+                )));
+            }
+            return Err(error);
+        }
 
         // Keep the pool closed and require intervention unless the filesystem,
         // database and shared cache are known to be consistent.
@@ -486,36 +509,114 @@ fn is_backup_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
-async fn run_database_dump(database_url: &str, output: &Path) -> AppResult<()> {
+/// Build `PG*` environment variables from a PostgreSQL connection URL so
+/// passwords are NEVER passed on the OS command line (visible via `/proc/*/cmdline`).
+fn pg_connection_env(database_url: &str) -> AppResult<Vec<(String, String)>> {
+    let parsed = reqwest::Url::parse(database_url).map_err(|error| {
+        AppError::InternalError(format!("Invalid PostgreSQL database URL: {error}"))
+    })?;
+    if !matches!(parsed.scheme(), "postgres" | "postgresql") {
+        return Err(AppError::InternalError(
+            "Unsupported PostgreSQL database URL scheme".into(),
+        ));
+    }
+    let mut env = Vec::new();
+    if let Some(host) = parsed.host_str() {
+        let host = urlencoding::decode(host)
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|_| host.to_string());
+        if !host.is_empty() {
+            env.push(("PGHOST".into(), host));
+        }
+    }
+    if let Some(port) = parsed.port() {
+        env.push(("PGPORT".into(), port.to_string()));
+    }
+    if !parsed.username().is_empty() {
+        let user = urlencoding::decode(parsed.username())
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|_| parsed.username().to_string());
+        env.push(("PGUSER".into(), user));
+    }
+    if let Some(password) = parsed.password() {
+        let password = urlencoding::decode(password)
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|_| password.to_string());
+        env.push(("PGPASSWORD".into(), password));
+    }
+    let db_name = parsed.path().trim_start_matches('/');
+    if !db_name.is_empty() {
+        let db_name = urlencoding::decode(db_name)
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|_| db_name.to_string());
+        env.push(("PGDATABASE".into(), db_name));
+    }
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "sslmode" => env.push(("PGSSLMODE".into(), value.into_owned())),
+            "host" => env.push(("PGHOST".into(), value.into_owned())),
+            "port" => env.push(("PGPORT".into(), value.into_owned())),
+            "user" => env.push(("PGUSER".into(), value.into_owned())),
+            "password" => env.push(("PGPASSWORD".into(), value.into_owned())),
+            "dbname" => env.push(("PGDATABASE".into(), value.into_owned())),
+            _ => {}
+        }
+    }
+    Ok(env)
+}
+
+fn configure_pg_command<'a>(
+    command: &'a mut Command,
+    database_url: &str,
+) -> AppResult<&'a mut Command> {
+    let env = pg_connection_env(database_url)?;
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    Ok(command)
+}
+
+async fn verify_database_dump(input: &Path) -> AppResult<()> {
     run_command(
-        Command::new("pg_dump")
-            .arg("--format=custom")
-            .arg("--no-owner")
-            .arg("--no-privileges")
-            .arg("--file")
-            .arg(output)
-            .arg("--dbname")
-            .arg(database_url),
-        "pg_dump",
+        Command::new("pg_restore").arg("--list").arg(input),
+        "pg_restore --list",
     )
     .await
+    .map_err(|error| AppError::ValidationError(format!("Backup database dump is invalid: {error}")))
+}
+
+async fn run_database_dump(database_url: &str, output: &Path) -> AppResult<()> {
+    let mut command = Command::new("pg_dump");
+    command
+        .arg("--format=custom")
+        .arg("--no-owner")
+        .arg("--no-privileges")
+        .arg("--file")
+        .arg(output);
+    configure_pg_command(&mut command, database_url)?;
+    run_command(&mut command, "pg_dump").await
 }
 
 async fn run_database_restore(database_url: &str, input: &Path) -> AppResult<()> {
-    run_command(
-        Command::new("pg_restore")
-            .arg("--clean")
-            .arg("--if-exists")
-            .arg("--no-owner")
-            .arg("--no-privileges")
-            .arg("--exit-on-error")
-            .arg("--single-transaction")
-            .arg("--dbname")
-            .arg(database_url)
-            .arg(input),
-        "pg_restore",
-    )
-    .await
+    // Reset the `public` schema before restoring so cross-version dumps (e.g.
+    // an older backup loaded onto a DB with newer FK-dependent tables) never
+    // fail on non-cascading `DROP TABLE` statements.
+    emby_db::pool::reset_public_schema(database_url)
+        .await
+        .map_err(|error| {
+            AppError::InternalError(format!(
+                "Cannot reset database schema before restore: {error}"
+            ))
+        })?;
+    let mut command = Command::new("pg_restore");
+    command
+        .arg("--no-owner")
+        .arg("--no-privileges")
+        .arg("--exit-on-error")
+        .arg("--single-transaction")
+        .arg(input);
+    configure_pg_command(&mut command, database_url)?;
+    run_command(&mut command, "pg_restore").await
 }
 
 async fn run_tar_create(staging: &Path, archive: &Path) -> AppResult<()> {
@@ -535,20 +636,151 @@ async fn run_tar_create(staging: &Path, archive: &Path) -> AppResult<()> {
     .await
 }
 
+/// Extract a backup archive in-process using the exact same `MultiGzDecoder` +
+/// `tar::Archive` parser and entry/size validator as `inspect_archive`,
+/// eliminating any parser differential or TOCTOU gap with an external `tar` CLI.
 async fn extract_archive(archive: &Path, target: &Path) -> AppResult<()> {
-    run_command(
-        Command::new("tar")
-            .arg("--extract")
-            .arg("--gzip")
-            .arg("--file")
-            .arg(archive)
-            .arg("--directory")
-            .arg(target)
-            .arg("--no-same-owner")
-            .arg("--no-same-permissions"),
-        "tar",
-    )
-    .await
+    let archive = archive.to_owned();
+    let target = target.to_owned();
+    tokio::task::spawn_blocking(move || extract_archive_verified(&archive, &target))
+        .await
+        .map_err(|error| {
+            AppError::InternalError(format!("Backup archive extraction stopped: {error}"))
+        })?
+}
+
+fn extract_archive_verified(archive_path: &Path, target: &Path) -> AppResult<()> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(archive_path).map_err(|error| {
+        AppError::ValidationError(format!("Cannot open backup archive: {error}"))
+    })?;
+    let decoder = MultiGzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    let mut manifest = false;
+    let mut database = false;
+    let mut entry_count = 0_usize;
+    let mut uncompressed_bytes = 0_u64;
+    let entries = archive.entries().map_err(|error| {
+        AppError::ValidationError(format!("Backup is not a readable tar.gz archive: {error}"))
+    })?;
+    for entry in entries {
+        let mut entry = entry.map_err(|error| {
+            AppError::ValidationError(format!("Backup archive entry is invalid: {error}"))
+        })?;
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(AppError::ValidationError(
+                "Backup archive contains too many entries".into(),
+            ));
+        }
+        let entry_type = entry.header().entry_type();
+        if !(entry_type.is_file() || entry_type.is_dir()) {
+            return Err(AppError::ValidationError(
+                "Backup archives may contain only regular files and directories".into(),
+            ));
+        }
+        let path = entry.path().map_err(|error| {
+            AppError::ValidationError(format!("Backup archive path is invalid: {error}"))
+        })?;
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| {
+                AppError::ValidationError("Backup archive contains non-UTF-8 file names".into())
+            })?
+            .to_owned();
+        validate_archive_entry(&path_str)?;
+        let entry_path = Path::new(&path_str);
+        if entry_path.starts_with("data") {
+            if entry_path.components().count() <= 2 && !entry_type.is_dir() {
+                return Err(AppError::ValidationError(format!(
+                    "Persistent path {path_str} must be a directory"
+                )));
+            }
+        } else if !entry_type.is_file() || entry_path.components().count() != 1 {
+            return Err(AppError::ValidationError(format!(
+                "Invalid backup entry {path_str}"
+            )));
+        }
+        if path_str == "manifest.json" {
+            if manifest {
+                return Err(AppError::ValidationError(
+                    "Backup archive contains duplicate manifest.json entries".into(),
+                ));
+            }
+            if entry.size() > MAX_MANIFEST_BYTES {
+                return Err(AppError::ValidationError(
+                    "Backup manifest exceeds the 64 KiB limit".into(),
+                ));
+            }
+            manifest = true;
+        }
+        if path_str == "database.dump" {
+            if database {
+                return Err(AppError::ValidationError(
+                    "Backup archive contains duplicate database.dump entries".into(),
+                ));
+            }
+            database = true;
+        }
+
+        let dest = target.join(entry_path);
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&dest)?;
+        } else {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let remaining = MAX_UNCOMPRESSED_BACKUP_BYTES.saturating_sub(uncompressed_bytes);
+            let mut limited = (&mut entry).take(remaining.saturating_add(1));
+            let mut out = std::fs::File::create(&dest)?;
+            let copied = std::io::copy(&mut limited, &mut out)?;
+            uncompressed_bytes = uncompressed_bytes.checked_add(copied).ok_or_else(|| {
+                AppError::ValidationError("Backup archive uncompressed size overflows".into())
+            })?;
+            if uncompressed_bytes > MAX_UNCOMPRESSED_BACKUP_BYTES {
+                return Err(AppError::ValidationError(
+                    "Backup archive uncompressed size exceeds the 1 TiB limit".into(),
+                ));
+            }
+        }
+    }
+    if manifest && database {
+        ensure_no_trailing_archive_data(archive.into_inner())?;
+        Ok(())
+    } else {
+        Err(AppError::ValidationError(
+            "Backup archive is missing manifest.json or database.dump".into(),
+        ))
+    }
+}
+
+/// After `tar::Archive::entries()` stops at the first tar EOF zero-block pair,
+/// drain the remaining decompressed gzip stream (across any concatenated gzip
+/// members) and reject non-zero trailing payload or stream errors so smuggled
+/// second-member tar archives are always caught.
+fn ensure_no_trailing_archive_data<R: std::io::Read>(mut reader: R) -> AppResult<()> {
+    let mut buf = [0u8; 8192];
+    let mut trailing_zero_bytes = 0_u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|error| {
+            AppError::ValidationError(format!("Backup archive has corrupt trailing data: {error}"))
+        })?;
+        if n == 0 {
+            return Ok(());
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Err(AppError::ValidationError(
+                "Backup archive contains unexpected trailing data after tar EOF".into(),
+            ));
+        }
+        trailing_zero_bytes = trailing_zero_bytes.saturating_add(n as u64);
+        if trailing_zero_bytes > 1024 * 1024 {
+            return Err(AppError::ValidationError(
+                "Backup archive contains excessive trailing padding".into(),
+            ));
+        }
+    }
 }
 
 async fn run_command(command: &mut Command, tool: &str) -> AppResult<()> {
@@ -585,7 +817,7 @@ fn inspect_archive(archive_path: &Path) -> AppResult<()> {
     let file = std::fs::File::open(archive_path).map_err(|error| {
         AppError::ValidationError(format!("Cannot inspect backup archive: {error}"))
     })?;
-    let decoder = GzDecoder::new(file);
+    let decoder = MultiGzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     let mut manifest = false;
     let mut database = false;
@@ -664,6 +896,7 @@ fn inspect_archive(archive_path: &Path) -> AppResult<()> {
         }
     }
     if manifest && database {
+        ensure_no_trailing_archive_data(archive.into_inner())?;
         Ok(())
     } else {
         Err(AppError::ValidationError(
@@ -1168,5 +1401,69 @@ mod tests {
             "original-config",
             "Earlier replaced directory must be rolled back when a later directory fails"
         );
+    }
+
+    #[test]
+    fn multi_member_gzip_archive_cannot_smuggle_invalid_entries_past_inspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let member1 = dir.path().join("m1.tar.gz");
+        let member2 = dir.path().join("m2.tar.gz");
+        let combined = dir.path().join("combined.tar.gz");
+
+        // Member 1: valid backup archive
+        write_archive_with_file(&member1, "data/cache/ok.jpg");
+
+        // Member 2: a second concatenated gzip stream containing an unsafe entry
+        {
+            let file = std::fs::File::create(&member2).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut archive = tar::Builder::new(encoder);
+            let bytes = b"smuggled";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, "data/smuggled.txt", bytes.as_slice())
+                .unwrap();
+            archive.into_inner().unwrap().finish().unwrap();
+        }
+
+        let mut bytes = std::fs::read(&member1).unwrap();
+        bytes.extend_from_slice(&std::fs::read(&member2).unwrap());
+        std::fs::write(&combined, bytes).unwrap();
+
+        assert!(
+            inspect_archive(&combined).is_err(),
+            "Multi-member gzip archive with smuggled second member must be rejected by inspect_archive"
+        );
+        let extract_dir = dir.path().join("out");
+        std::fs::create_dir_all(&extract_dir).unwrap();
+        assert!(
+            extract_archive_verified(&combined, &extract_dir).is_err(),
+            "In-process extraction must also reject multi-member smuggled entries"
+        );
+        assert!(
+            !extract_dir.join("data/smuggled.txt").exists(),
+            "Smuggled file must never be written to staging"
+        );
+    }
+
+    #[test]
+    fn pg_connection_env_extracts_credentials_without_exposing_password_in_argv() {
+        let env = pg_connection_env(
+            "postgres://linlang:s3cr%40t@db.internal:5433/linlang_prod?sslmode=require",
+        )
+        .unwrap();
+        let map: std::collections::HashMap<String, String> = env.into_iter().collect();
+        assert_eq!(map.get("PGHOST").map(String::as_str), Some("db.internal"));
+        assert_eq!(map.get("PGPORT").map(String::as_str), Some("5433"));
+        assert_eq!(map.get("PGUSER").map(String::as_str), Some("linlang"));
+        assert_eq!(map.get("PGPASSWORD").map(String::as_str), Some("s3cr@t"));
+        assert_eq!(
+            map.get("PGDATABASE").map(String::as_str),
+            Some("linlang_prod")
+        );
+        assert_eq!(map.get("PGSSLMODE").map(String::as_str), Some("require"));
     }
 }

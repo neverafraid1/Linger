@@ -24,6 +24,83 @@ pub(super) static SOURCE_EMBY_HTTP_CLIENT: LazyLock<Result<Client, String>> = La
 pub(super) static SOURCE_IMAGE_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(IMPORT_IMAGE_CONCURRENCY)));
 
+pub(super) const MAX_SOURCE_JSON_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_PAGINATION_PAGES: usize = 2_000;
+
+#[derive(Debug, Clone)]
+pub(super) struct SourceUserItemState {
+    pub(super) source_item_id: String,
+    pub(super) item_type: String,
+    pub(super) path: Option<String>,
+    pub(super) provider_ids: Value,
+    pub(super) series_id: Option<String>,
+    pub(super) parent_index_number: Option<i32>,
+    pub(super) index_number: Option<i32>,
+    pub(super) played: bool,
+    pub(super) play_count: i32,
+    pub(super) playback_position_ticks: i64,
+    pub(super) is_favorite: bool,
+    pub(super) last_played_date: Option<DateTime<Utc>>,
+    pub(super) rating: Option<f32>,
+    pub(super) hide_from_resume: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UserStateQueryKind {
+    Played,
+    Resumable,
+    Favorites,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SourcePlaylistSummary {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) media_type: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SourcePlaylistMember {
+    pub(super) source_item_id: String,
+    pub(super) item_type: String,
+    pub(super) path: Option<String>,
+    pub(super) provider_ids: Value,
+    pub(super) series_id: Option<String>,
+    pub(super) parent_index_number: Option<i32>,
+    pub(super) index_number: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SourcePlaybackHistoryRow {
+    pub(super) date: String,
+    pub(super) time: String,
+    pub(super) user_id: String,
+    pub(super) item_id: String,
+    pub(super) item_name: String,
+    pub(super) item_type: String,
+    pub(super) duration_secs: i32,
+    pub(super) remote_address: String,
+}
+
+#[derive(Debug)]
+pub(super) enum JsonFetchError {
+    TooLarge,
+    Timeout(String),
+    Other(AppError),
+}
+
+impl From<JsonFetchError> for AppError {
+    fn from(value: JsonFetchError) -> Self {
+        match value {
+            JsonFetchError::TooLarge => {
+                AppError::InternalError("Source Emby JSON response exceeded 32 MiB limit".into())
+            }
+            JsonFetchError::Timeout(msg) => AppError::InternalError(msg),
+            JsonFetchError::Other(err) => err,
+        }
+    }
+}
+
 impl SourceEmby {
     pub(super) fn new(server_url: &str, api_key: &str) -> AppResult<Self> {
         let api_key = api_key.trim();
@@ -80,28 +157,137 @@ impl SourceEmby {
         Ok(url)
     }
 
-    pub(super) async fn get_json(&self, url: Url, operation: &str) -> AppResult<Value> {
-        let response = self
+    pub(super) async fn get_json_bounded(
+        &self,
+        url: Url,
+        operation: &str,
+        timeout_override: Option<Duration>,
+    ) -> Result<Value, JsonFetchError> {
+        let mut req = self
             .client
             .get(url)
             .header("X-Emby-Token", &self.api_key)
-            .header(header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|error| {
-                AppError::InternalError(format!("Source Emby {operation} failed: {error}"))
-            })?;
+            .header(header::ACCEPT, "application/json");
+        if let Some(timeout) = timeout_override {
+            req = req.timeout(timeout);
+        }
+        let response = req.send().await.map_err(|error| {
+            if error.is_timeout() {
+                JsonFetchError::Timeout(format!("Source Emby {operation} timed out: {error}"))
+            } else {
+                JsonFetchError::Other(AppError::InternalError(format!(
+                    "Source Emby {operation} failed: {error}"
+                )))
+            }
+        })?;
         if !response.status().is_success() {
-            return Err(AppError::InternalError(format!(
+            return Err(JsonFetchError::Other(AppError::InternalError(format!(
                 "Source Emby {operation} returned HTTP {}",
                 response.status()
-            )));
+            ))));
         }
-        response.json::<Value>().await.map_err(|error| {
-            AppError::InternalError(format!(
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_SOURCE_JSON_BYTES as u64)
+        {
+            return Err(JsonFetchError::TooLarge);
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                if error.is_timeout() {
+                    JsonFetchError::Timeout(format!(
+                        "Source Emby {operation} read timed out: {error}"
+                    ))
+                } else {
+                    JsonFetchError::Other(AppError::InternalError(format!(
+                        "Source Emby {operation} read failed: {error}"
+                    )))
+                }
+            })?;
+            if bytes
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|size| size > MAX_SOURCE_JSON_BYTES)
+            {
+                return Err(JsonFetchError::TooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice::<Value>(&bytes).map_err(|error| {
+            JsonFetchError::Other(AppError::InternalError(format!(
                 "Source Emby {operation} returned invalid JSON: {error}"
-            ))
+            )))
         })
+    }
+
+    pub(super) async fn get_json(&self, url: Url, operation: &str) -> AppResult<Value> {
+        self.get_json_bounded(url, operation, None)
+            .await
+            .map_err(AppError::from)
+    }
+
+    /// Probes whether the source Emby exposes the official Playback Reporting
+    /// read-only API. Any non-200 or invalid response degrades cleanly to `false`.
+    pub(super) async fn has_playback_reporting(&self) -> bool {
+        let Ok(url) = self.endpoint(&["user_usage_stats", "type_filter_list"]) else {
+            return false;
+        };
+        match self
+            .get_json_bounded(
+                url,
+                "playback reporting probe",
+                Some(Duration::from_secs(5)),
+            )
+            .await
+        {
+            Ok(value) => value.is_array(),
+            Err(_) => false,
+        }
+    }
+
+    /// Generic safe paginator for Emby list endpoints that converts each page
+    /// on the fly using [`PageTracker`] instead of retaining raw JSON across pages.
+    pub(super) async fn fetch_paginated_mapped<T, F, M>(
+        &self,
+        operation: &str,
+        mut build_url: F,
+        mut map_item: M,
+    ) -> AppResult<Vec<T>>
+    where
+        F: FnMut(usize) -> AppResult<Url>,
+        M: FnMut(&Value) -> AppResult<T>,
+    {
+        let mut out = Vec::new();
+        let mut tracker = PageTracker::new(operation);
+        loop {
+            let start_index = tracker.next_start()?;
+            let url = build_url(start_index)?;
+            let value = self.get_json(url, operation).await?;
+            let page = strict_value_items(&value, operation)?;
+            let total = usize_field(&value, "TotalRecordCount").filter(|t| *t > 0);
+            let decision = tracker.record_page(page, total)?;
+            out.reserve(page.len());
+            for item in page {
+                out.push(map_item(item)?);
+            }
+            if matches!(decision, PageDecision::Done) {
+                return Ok(out);
+            }
+        }
+    }
+
+    pub(super) async fn fetch_paginated_items<F>(
+        &self,
+        operation: &str,
+        build_url: F,
+    ) -> AppResult<Vec<Value>>
+    where
+        F: FnMut(usize) -> AppResult<Url>,
+    {
+        self.fetch_paginated_mapped(operation, build_url, |item| Ok(item.clone()))
+            .await
     }
 
     pub(super) async fn preview(&self) -> AppResult<MigrationPreview> {
@@ -114,27 +300,31 @@ impl SourceEmby {
                 "library listing",
             )
             .await?;
-        let mut users_url = self.endpoint(&["Users", "Query"])?;
-        users_url
-            .query_pairs_mut()
-            .append_pair("StartIndex", "0")
-            .append_pair("Limit", "10000");
-        let users_value = match self.get_json(users_url, "user listing").await {
-            Ok(value) => value,
+        let users_items = match self
+            .fetch_paginated_items("user listing", |start| {
+                let mut url = self.endpoint(&["Users", "Query"])?;
+                url.query_pairs_mut()
+                    .append_pair("StartIndex", &start.to_string())
+                    .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
+                Ok(url)
+            })
+            .await
+        {
+            Ok(items) => items,
             Err(_) => {
-                self.get_json(self.endpoint(&["Users"])?, "user listing")
-                    .await?
+                let fallback = self
+                    .get_json(self.endpoint(&["Users"])?, "user listing")
+                    .await?;
+                value_items(&fallback).to_vec()
             }
         };
 
+        let playback_reporting_available = self.has_playback_reporting().await;
         let libraries = value_items(&folders)
             .iter()
             .filter_map(source_library)
             .collect();
-        let users = value_items(&users_value)
-            .iter()
-            .filter_map(source_user)
-            .collect();
+        let users = users_items.iter().filter_map(source_user).collect();
         Ok(MigrationPreview {
             server_name: string_field(&system, "ServerName")
                 .or_else(|| string_field(&system, "Name"))
@@ -145,6 +335,9 @@ impl SourceEmby {
                 .unwrap_or_else(|| stable_identity(self.base_url.as_str())),
             libraries,
             users,
+            existing_users: Vec::new(),
+            playback_reporting_available,
+            current_playback_retention_days: 0,
         })
     }
 
@@ -225,10 +418,10 @@ impl SourceEmby {
                 "Primary,Backdrop,Thumb,Logo,Banner,Art,Disc",
             );
         let value = self.get_json(url, "item listing").await?;
+        let items = strict_value_items(&value, "item listing")?.to_vec();
         Ok(SourcePage {
-            total: usize_field(&value, "TotalRecordCount")
-                .unwrap_or_else(|| value_items(&value).len()),
-            items: value_items(&value).to_vec(),
+            total: usize_field(&value, "TotalRecordCount").filter(|t| *t > 0),
+            items,
         })
     }
 
@@ -251,40 +444,287 @@ impl SourceEmby {
                 "Primary,Backdrop,Thumb,Logo,Banner,Art,Disc",
             );
         let value = self.get_json(url, "collection listing").await?;
+        let items = strict_value_items(&value, "collection listing")?.to_vec();
         Ok(SourcePage {
-            total: usize_field(&value, "TotalRecordCount")
-                .unwrap_or_else(|| value_items(&value).len()),
-            items: value_items(&value).to_vec(),
+            total: usize_field(&value, "TotalRecordCount").filter(|t| *t > 0),
+            items,
         })
     }
 
     pub(super) async fn collection_members(&self, collection_id: &str) -> AppResult<Vec<Value>> {
-        let mut items = Vec::new();
-        loop {
+        self.fetch_paginated_items("collection members", |start| {
             let mut url = self.endpoint(&["Items"])?;
             url.query_pairs_mut()
                 .append_pair("ParentId", collection_id)
                 .append_pair("Recursive", "false")
-                .append_pair("IncludeItemTypes", "Movie")
+                .append_pair("IncludeItemTypes", "Movie,Series,Episode,Video")
                 .append_pair("GroupItems", "false")
                 .append_pair("EnableTotalRecordCount", "true")
                 .append_pair("Fields", SOURCE_COLLECTION_MEMBER_FIELDS)
-                .append_pair("StartIndex", &items.len().to_string())
+                .append_pair("StartIndex", &start.to_string())
                 .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string())
                 .append_pair("EnableImages", "false");
-            let value = self.get_json(url, "collection members").await?;
-            let total = usize_field(&value, "TotalRecordCount")
-                .unwrap_or_else(|| value_items(&value).len());
-            let page = value_items(&value);
-            if page.is_empty() {
-                break;
-            }
-            items.extend_from_slice(page);
-            if items.len() >= total {
-                break;
+            Ok(url)
+        })
+        .await
+    }
+
+    /// Batch-fetches `ProviderIds` for parent Series IDs (or generic item IDs)
+    /// so Episode/Season coordinate keys can be derived without N+1 requests.
+    pub(super) async fn items_provider_ids_by_ids(
+        &self,
+        ids: &[String],
+    ) -> AppResult<HashMap<String, Value>> {
+        let mut out = HashMap::new();
+        for chunk in ids.chunks(PERSON_BATCH_SIZE) {
+            let mut url = self.endpoint(&["Items"])?;
+            url.query_pairs_mut()
+                .append_pair("Ids", &chunk.join(","))
+                .append_pair("Fields", "ProviderIds")
+                .append_pair("Limit", &chunk.len().to_string())
+                .append_pair("EnableImages", "false");
+            let value = self.get_json(url, "parent provider IDs").await?;
+            for item in strict_value_items(&value, "parent provider IDs")? {
+                if let Some(id) = string_field(item, "Id") {
+                    out.insert(
+                        id,
+                        item.get("ProviderIds")
+                            .cloned()
+                            .unwrap_or_else(|| json!({})),
+                    );
+                }
             }
         }
-        Ok(items)
+        Ok(out)
+    }
+
+    /// Queries one slice of a source user's item states (played / resumable /
+    /// favorites) using Emby 4.8+ compatible `UserDataPlayCount,UserDataLastPlayedDate`
+    /// fields and converts each page immediately into compact DTOs.
+    pub(super) async fn user_items_by_filter(
+        &self,
+        source_user_id: &str,
+        kind: UserStateQueryKind,
+    ) -> AppResult<Vec<SourceUserItemState>> {
+        let op = match kind {
+            UserStateQueryKind::Played => "user played items",
+            UserStateQueryKind::Resumable => "user resumable items",
+            UserStateQueryKind::Favorites => "user favorite items",
+        };
+        let parsed = self
+            .fetch_paginated_mapped(
+                op,
+                |start| {
+                    let mut url = self.endpoint(&["Users", source_user_id, "Items"])?;
+                    let mut pairs = url.query_pairs_mut();
+                    pairs
+                        .append_pair("Recursive", "true")
+                        .append_pair("GroupItems", "false")
+                        .append_pair("GroupItemsIntoCollections", "false")
+                        .append_pair("EnableUserData", "true")
+                        .append_pair("EnableImages", "false")
+                        .append_pair("EnableTotalRecordCount", "true")
+                        .append_pair(
+                            "Fields",
+                            "Path,ProviderIds,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks,UserDataPlayCount,UserDataLastPlayedDate",
+                        )
+                        .append_pair("StartIndex", &start.to_string())
+                        .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
+                    match kind {
+                        UserStateQueryKind::Played => {
+                            pairs
+                                .append_pair("IsPlayed", "true")
+                                .append_pair("IncludeItemTypes", "Movie,Episode,Video");
+                        }
+                        UserStateQueryKind::Resumable => {
+                            pairs
+                                .append_pair("Filters", "IsResumable")
+                                .append_pair("IncludeItemTypes", "Movie,Episode,Video");
+                        }
+                        UserStateQueryKind::Favorites => {
+                            pairs
+                                .append_pair("IsFavorite", "true")
+                                .append_pair(
+                                    "IncludeItemTypes",
+                                    "Movie,Episode,Video,Series,Season",
+                                );
+                        }
+                    }
+                    drop(pairs);
+                    Ok(url)
+                },
+                |item| Ok(parse_source_user_item_state(item)),
+            )
+            .await?;
+
+        Ok(parsed.into_iter().flatten().collect())
+    }
+
+    /// Queries the user's favorite BoxSets independently so both Emby and
+    /// Linlang collection branches are reliably exercised.
+    pub(super) async fn user_favorite_boxset_ids(
+        &self,
+        source_user_id: &str,
+    ) -> AppResult<Vec<String>> {
+        let parsed = self
+            .fetch_paginated_mapped(
+                "user favorite collections",
+                |start| {
+                    let mut url = self.endpoint(&["Users", source_user_id, "Items"])?;
+                    url.query_pairs_mut()
+                        .append_pair("Recursive", "true")
+                        .append_pair("IncludeItemTypes", "BoxSet")
+                        .append_pair("IsFavorite", "true")
+                        .append_pair("EnableUserData", "true")
+                        .append_pair("EnableImages", "false")
+                        .append_pair("EnableTotalRecordCount", "true")
+                        .append_pair("StartIndex", &start.to_string())
+                        .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
+                    Ok(url)
+                },
+                |item| Ok(string_field(item, "Id")),
+            )
+            .await?;
+        Ok(parsed.into_iter().flatten().collect())
+    }
+
+    pub(super) async fn user_playlists(
+        &self,
+        source_user_id: &str,
+    ) -> AppResult<Vec<SourcePlaylistSummary>> {
+        let parsed = self
+            .fetch_paginated_mapped(
+                "user playlists",
+                |start| {
+                    let mut url = self.endpoint(&["Users", source_user_id, "Items"])?;
+                    url.query_pairs_mut()
+                        .append_pair("Recursive", "true")
+                        .append_pair("IncludeItemTypes", "Playlist")
+                        .append_pair("Fields", "MediaType")
+                        .append_pair("EnableImages", "false")
+                        .append_pair("EnableTotalRecordCount", "true")
+                        .append_pair("StartIndex", &start.to_string())
+                        .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
+                    Ok(url)
+                },
+                |item| {
+                    Ok(string_field(item, "Id").map(|id| SourcePlaylistSummary {
+                        id,
+                        name: string_field(item, "Name").unwrap_or_else(|| "未命名播放列表".into()),
+                        media_type: string_field(item, "MediaType"),
+                    }))
+                },
+            )
+            .await?;
+        Ok(parsed.into_iter().flatten().collect())
+    }
+
+    /// Returns `(valid_members, malformed_missing_id_count)` so incomplete DTOs
+    /// are counted as unresolved instead of silently dropped before container replacement.
+    pub(super) async fn playlist_items(
+        &self,
+        source_user_id: &str,
+        playlist_id: &str,
+    ) -> AppResult<(Vec<SourcePlaylistMember>, usize)> {
+        let parsed = self
+            .fetch_paginated_mapped(
+                "playlist items",
+                |start| {
+                    let mut url = self.endpoint(&["Playlists", playlist_id, "Items"])?;
+                    url.query_pairs_mut()
+                        .append_pair("UserId", source_user_id)
+                        .append_pair("Fields", SOURCE_COLLECTION_MEMBER_FIELDS)
+                        .append_pair("EnableImages", "false")
+                        .append_pair("EnableTotalRecordCount", "true")
+                        .append_pair("StartIndex", &start.to_string())
+                        .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
+                    Ok(url)
+                },
+                |item| {
+                    Ok(
+                        string_field(item, "Id").map(|source_item_id| SourcePlaylistMember {
+                            source_item_id,
+                            item_type: string_field(item, "Type").unwrap_or_else(|| "Video".into()),
+                            path: string_field(item, "Path"),
+                            provider_ids: item
+                                .get("ProviderIds")
+                                .cloned()
+                                .unwrap_or_else(|| json!({})),
+                            series_id: string_field(item, "SeriesId"),
+                            parent_index_number: i32_field(item, "ParentIndexNumber"),
+                            index_number: i32_field(item, "IndexNumber"),
+                        }),
+                    )
+                },
+            )
+            .await?;
+        let mut members = Vec::with_capacity(parsed.len());
+        let mut malformed = 0usize;
+        for entry in parsed {
+            match entry {
+                Some(m) => members.push(m),
+                None => malformed += 1,
+            }
+        }
+        Ok((members, malformed))
+    }
+
+    /// Fetches Playback Reporting `UserPlaylist` rows for the exact closed local
+    /// date interval `[win_start, win_end]`. Automatically bisects the window
+    /// (down to 1 day) if the response exceeds 32 MiB or times out.
+    pub(super) async fn user_playback_history_window(
+        &self,
+        source_user_id_raw: &str,
+        win_start: chrono::NaiveDate,
+        win_end: chrono::NaiveDate,
+    ) -> AppResult<Vec<SourcePlaybackHistoryRow>> {
+        let mut stack = vec![(win_start, win_end)];
+        let mut out = Vec::new();
+        while let Some((start, end)) = stack.pop() {
+            let days_span = (end - start).num_days().max(0);
+            let end_str = end.format("%Y-%m-%d").to_string();
+            let mut url = self.endpoint(&["user_usage_stats", "UserPlaylist"])?;
+            url.query_pairs_mut()
+                .append_pair("days", &days_span.to_string())
+                .append_pair("end_date", &end_str)
+                .append_pair("user_id", source_user_id_raw)
+                .append_pair("aggregate_data", "false");
+            match self.get_json_bounded(url, "playback history", None).await {
+                Ok(value) => {
+                    let rows = value.as_array().ok_or_else(|| {
+                        AppError::InternalError(
+                            "Source Emby playback history did not return a JSON array".into(),
+                        )
+                    })?;
+                    for row in rows {
+                        if let Some(parsed) = parse_source_playback_history_row(row) {
+                            // Clip immediately to this sub-window `[start, end]` so a server
+                            // that clamps `days=0` to `1` never duplicates the previous day's
+                            // rows across adjacent bisected windows.
+                            let Ok(row_date) =
+                                chrono::NaiveDate::parse_from_str(parsed.date.trim(), "%Y-%m-%d")
+                            else {
+                                continue;
+                            };
+                            if row_date < start || row_date > end {
+                                continue;
+                            }
+                            out.push(parsed);
+                        }
+                    }
+                }
+                Err(JsonFetchError::TooLarge | JsonFetchError::Timeout(_)) if days_span > 0 => {
+                    let mid = start + chrono::Duration::days(days_span / 2);
+                    // Push right half first so left half is processed first (oldest -> newest).
+                    if mid < end {
+                        stack.push((mid + chrono::Duration::days(1), end));
+                    }
+                    stack.push((start, mid));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(out)
     }
 
     pub(super) async fn people_by_ids(&self, ids: &[String]) -> AppResult<Vec<Value>> {
@@ -400,7 +840,100 @@ impl SourceEmby {
 
 pub(super) struct SourcePage {
     pub(super) items: Vec<Value>,
-    pub(super) total: usize,
+    pub(super) total: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageDecision {
+    Continue,
+    Done,
+}
+
+/// Shared safe pagination state machine used by both `fetch_paginated_mapped`
+/// and streaming library/collection page loops in `engine.rs`.
+///
+/// Guarantees:
+/// - Rejects exceeding `MAX_PAGINATION_PAGES`.
+/// - Rejects early empty pages before reaching a reported positive `TotalRecordCount`.
+/// - Continues when `TotalRecordCount` is absent/zero until an empty page arrives.
+/// - Rejects adjacent or non-adjacent repeated pages (keyed by `(Id, PlaylistItemId)`
+///   so legitimate duplicate playlist entries remain valid).
+pub(super) struct PageTracker {
+    operation: String,
+    start_index: usize,
+    pages_fetched: usize,
+    expected_total: Option<usize>,
+    seen_sigs: HashSet<Vec<(String, String)>>,
+}
+
+impl PageTracker {
+    pub(super) fn new(operation: impl Into<String>) -> Self {
+        Self {
+            operation: operation.into(),
+            start_index: 0,
+            pages_fetched: 0,
+            expected_total: None,
+            seen_sigs: HashSet::new(),
+        }
+    }
+
+    pub(super) fn expected_total(&self) -> Option<usize> {
+        self.expected_total
+    }
+
+    pub(super) fn next_start(&mut self) -> AppResult<usize> {
+        if self.pages_fetched >= MAX_PAGINATION_PAGES {
+            return Err(AppError::InternalError(format!(
+                "Source Emby {} exceeded maximum pagination limit ({MAX_PAGINATION_PAGES} pages)",
+                self.operation
+            )));
+        }
+        self.pages_fetched += 1;
+        Ok(self.start_index)
+    }
+
+    pub(super) fn record_page(
+        &mut self,
+        items: &[Value],
+        total: Option<usize>,
+    ) -> AppResult<PageDecision> {
+        if let Some(t) = total.filter(|t| *t > 0) {
+            self.expected_total = Some(self.expected_total.map_or(t, |prev| prev.max(t)));
+        }
+        if items.is_empty() {
+            if let Some(expected) = self.expected_total
+                && self.start_index < expected
+            {
+                return Err(AppError::InternalError(format!(
+                    "Source Emby {} truncated: empty page at StartIndex={} before TotalRecordCount={expected}",
+                    self.operation, self.start_index
+                )));
+            }
+            return Ok(PageDecision::Done);
+        }
+        let sig: Vec<(String, String)> = items
+            .iter()
+            .map(|item| {
+                (
+                    string_field(item, "Id").unwrap_or_default(),
+                    string_field(item, "PlaylistItemId").unwrap_or_default(),
+                )
+            })
+            .collect();
+        if !self.seen_sigs.insert(sig) {
+            return Err(AppError::InternalError(format!(
+                "Source Emby {} returned repeated page at StartIndex={}",
+                self.operation, self.start_index
+            )));
+        }
+        self.start_index = self.start_index.saturating_add(items.len());
+        if let Some(expected) = self.expected_total
+            && self.start_index >= expected
+        {
+            return Ok(PageDecision::Done);
+        }
+        Ok(PageDecision::Continue)
+    }
 }
 
 pub(super) struct DownloadedImage {
@@ -420,6 +953,88 @@ pub(super) struct MigrationImportCache {
     pub(super) imported_images: Arc<ImportedImageCache>,
     pub(super) people: PersonImportCache,
     pub(super) source_item_targets: HashMap<String, Uuid>,
+    pub(super) source_collection_targets: HashMap<String, Uuid>,
+    pub(super) series_provider_ids: HashMap<String, Value>,
+}
+
+fn parse_source_user_item_state(item: &Value) -> Option<SourceUserItemState> {
+    let source_item_id = string_field(item, "Id")?;
+    let item_type = string_field(item, "Type").unwrap_or_else(|| "Video".into());
+    let ud = item.get("UserData")?;
+    let played = ud.get("Played").and_then(Value::as_bool).unwrap_or(false);
+    let play_count = i32_field(ud, "PlayCount").unwrap_or(0).max(0);
+    let playback_position_ticks = i64_field(ud, "PlaybackPositionTicks").unwrap_or(0).max(0);
+    let is_favorite = ud
+        .get("IsFavorite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let last_played_date = date_field(ud, "LastPlayedDate");
+    let rating = f32_field(ud, "Rating");
+    let hide_from_resume = ud.get("HideFromResume").and_then(Value::as_bool);
+    if !played
+        && play_count == 0
+        && playback_position_ticks == 0
+        && !is_favorite
+        && last_played_date.is_none()
+        && rating.is_none()
+        && hide_from_resume.is_none()
+    {
+        return None;
+    }
+    Some(SourceUserItemState {
+        source_item_id,
+        item_type,
+        path: string_field(item, "Path"),
+        provider_ids: item
+            .get("ProviderIds")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        series_id: string_field(item, "SeriesId"),
+        parent_index_number: i32_field(item, "ParentIndexNumber"),
+        index_number: i32_field(item, "IndexNumber"),
+        played,
+        play_count,
+        playback_position_ticks,
+        is_favorite,
+        last_played_date,
+        rating,
+        hide_from_resume,
+    })
+}
+
+fn string_or_i64_field(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(|v| {
+        if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        } else {
+            v.as_i64().map(|n| n.to_string())
+        }
+    })
+}
+
+fn parse_source_playback_history_row(row: &Value) -> Option<SourcePlaybackHistoryRow> {
+    let date = string_field(row, "date")?;
+    let time = string_field(row, "time")?;
+    let user_id = string_field(row, "user_id")?;
+    let item_id = string_or_i64_field(row, "item_id").unwrap_or_default();
+    let item_name = string_field(row, "item_name")?;
+    let item_type = string_field(row, "item_type").unwrap_or_else(|| "Video".into());
+    let duration_secs = i32_field(row, "duration").unwrap_or(0);
+    if duration_secs < 0 {
+        return None;
+    }
+    let remote_address = string_field(row, "remote_address").unwrap_or_default();
+    Some(SourcePlaybackHistoryRow {
+        date,
+        time,
+        user_id,
+        item_id,
+        item_name,
+        item_type,
+        duration_secs,
+        remote_address,
+    })
 }
 
 pub(super) type ImportedImageKey = (String, Uuid, String, i32);

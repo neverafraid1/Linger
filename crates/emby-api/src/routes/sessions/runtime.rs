@@ -127,10 +127,10 @@ pub(super) async fn update_playback_runtime_state(
     report: &PlaybackProgressInfo,
     include_current_item_in_queue: bool,
 ) -> AppResult<Option<PauseTransition>> {
-    let queue = match play_queue_from_report(report, include_current_item_in_queue) {
-        Some(queue) => Some(publicize_play_queue(state, queue).await?),
-        None => None,
-    };
+    // Queue IDs are kept as received (clients already send public IDs and
+    // `GET /Sessions/PlayQueue` resolves both public IDs and legacy UUIDs at
+    // read time), keeping steady-state progress heartbeats completely DB-free.
+    let queue = play_queue_from_report(report, include_current_item_in_queue);
     let playlist_item_id = report
         .playlist_item_id
         .as_deref()
@@ -156,43 +156,6 @@ pub(super) async fn update_playback_runtime_state(
     })
     .await?;
     Ok(transition)
-}
-
-pub(super) async fn publicize_play_queue(
-    state: &ApiState,
-    mut queue: PlayQueueRuntime,
-) -> AppResult<PlayQueueRuntime> {
-    let parsed_ids: Vec<Option<Uuid>> = queue
-        .item_ids
-        .iter()
-        .map(|item_id| Uuid::parse_str(item_id).ok())
-        .collect();
-    let mut item_ids: Vec<Uuid> = parsed_ids.iter().flatten().copied().collect();
-    item_ids.sort_unstable();
-    item_ids.dedup();
-
-    // Clients commonly include the full play queue in every heartbeat. Fetch
-    // all internal IDs in one query instead of issuing one lookup per entry.
-    let public_ids: HashMap<Uuid, String> = if item_ids.is_empty() {
-        HashMap::new()
-    } else {
-        emby_db::repo::items::get_by_ids(&state.db, &item_ids)
-            .await?
-            .into_iter()
-            .map(|item| (item.id, item.public_id.to_string()))
-            .collect()
-    };
-    queue.item_ids = queue
-        .item_ids
-        .into_iter()
-        .zip(parsed_ids)
-        .map(|(item_id, parsed_id)| {
-            parsed_id
-                .and_then(|id| public_ids.get(&id).cloned())
-                .unwrap_or(item_id)
-        })
-        .collect();
-    Ok(queue)
 }
 
 pub(super) async fn publicize_control_command(

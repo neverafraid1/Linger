@@ -231,12 +231,16 @@ pub fn build_router(state: ApiState) -> Router {
             "/",
             axum::routing::get(|| async { Redirect::permanent("/web/") }),
         )
-        // Rewrite compatibility IDs only after authentication succeeds.  In
-        // particular, JSON rewriting may buffer a small request body and must
-        // not become unauthenticated database or memory work.
+        // Rewrite compatibility IDs and normalize Emby query parameters only
+        // after authentication succeeds (and inside TraceLayer/CatchPanicLayer)
+        // so unauthenticated malformed queries still receive 401 and every
+        // middleware stage has tracing & panic protection.
         .layer(middleware::from_fn_with_state(
             state.inner.clone(),
             crate::middleware::public_ids::rewrite_public_ids,
+        ))
+        .layer(middleware::from_fn(
+            crate::query::omit_empty_query_parameters,
         ))
         .layer(middleware::from_fn_with_state(
             state.inner.clone(),
@@ -292,9 +296,6 @@ pub fn build_router(state: ApiState) -> Router {
         )
         .layer(CatchPanicLayer::custom(
             crate::middleware::catch_panic::handle_panic,
-        ))
-        .layer(middleware::from_fn(
-            crate::query::omit_empty_query_parameters,
         ))
         .layer(middleware::map_response(normalize_json_content_type))
         .layer(

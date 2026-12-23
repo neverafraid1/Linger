@@ -7,6 +7,16 @@ macro_rules! trusted_sql {
     };
 }
 
+/// Per-user visibility policy (`MaxParentalRating` + `BlockedTags`) enforced
+/// consistently across items, people, taxonomy, TV folder counts, and library
+/// root counts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VisibilityPolicy<'a> {
+    pub parental_rating_limit: Option<i32>,
+    pub blocked_tags: Option<&'a [String]>,
+    pub tag_blocking_mode_inclusive: bool,
+}
+
 /// Normalizes user policy tags (`BlockedTags`) to match
 /// `linlang_normalized_text_array(tags)` in PostgreSQL (trimmed + lowercase,
 /// empty entries discarded). Returns `None` when no effective tags remain.
@@ -33,6 +43,23 @@ pub(crate) fn policy_filter_sql(
          AND ({tags_param}::TEXT[] IS NULL OR cardinality({tags_param}) = 0 OR \
               CASE WHEN {inclusive_param} THEN linlang_normalized_text_array({alias}.tags) ?| {tags_param} \
                    ELSE NOT (linlang_normalized_text_array({alias}.tags) ?| {tags_param}) END)"
+    )
+}
+
+/// Matches items directly under `$parent` (including library-root Movies and
+/// Series whose `parent_id` is `NULL` and `library_id = $parent`), or
+/// recursively anywhere under that library, series, or season when `$recursive`
+/// is true.
+pub(crate) fn parent_scope_sql(alias: &str, parent_param: &str, recursive_param: &str) -> String {
+    format!(
+        "({parent_param}::uuid IS NULL \
+          OR {alias}.parent_id = {parent_param} \
+          OR ({alias}.parent_id IS NULL AND {alias}.library_id = {parent_param}) \
+          OR ({recursive_param}::boolean AND (\
+              {alias}.library_id = {parent_param} \
+              OR {alias}.series_id = {parent_param} \
+              OR {alias}.season_id = {parent_param}\
+          )))"
     )
 }
 

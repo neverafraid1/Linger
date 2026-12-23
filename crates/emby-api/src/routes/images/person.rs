@@ -73,7 +73,8 @@ pub(crate) async fn serve_person_image(
     // Remote person images are normally requested with a size constraint.
     // Once that variant has been rendered, serving it directly avoids first
     // downloading the upstream original again on every client cache miss.
-    if let Some((data, mime)) = read_cached_rendered_image(state, &tag, q).await {
+    if let Some((data, mime)) = read_cached_rendered_image_for_unknown_remote(state, &tag, q).await
+    {
         return remote_person_image_response(data, mime, &tag, include_body);
     }
 
@@ -86,7 +87,8 @@ pub(crate) async fn serve_person_image(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
-    if let Some((data, mime)) = read_cached_rendered_image(state, &tag, q).await {
+    if let Some((data, mime)) = read_cached_rendered_image_for_unknown_remote(state, &tag, q).await
+    {
         return remote_person_image_response(data, mime, &tag, include_body);
     }
 
@@ -120,6 +122,18 @@ pub(crate) async fn serve_person_image(
                 match read_remote_image_bytes(resp).await {
                     Ok(bytes) => {
                         drop(download_permit);
+                        // Validate decoded image payload BEFORE persisting to
+                        // disk or PostgreSQL so HTTP 200 HTML/error pages never
+                        // poison `people.image_path` permanently.
+                        if let Err(error) = validate_and_measure_image(state, &bytes).await {
+                            tracing::warn!(
+                                url = %image_url,
+                                %error,
+                                "Rejecting invalid or corrupt remote person portrait"
+                            );
+                            return (StatusCode::BAD_GATEWAY, "Invalid remote image")
+                                .into_response();
+                        }
                         if let Some(identity_key) = identity_key.as_deref() {
                             let format = format_from_content_type(&source_mime)
                                 .unwrap_or_else(|| infer_image_format(&bytes));
@@ -415,7 +429,9 @@ pub(super) async fn serve_local_person_image(
             .body(Body::from_stream(ReaderStream::new(file)))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
-    if let Some((data, mime)) = read_cached_rendered_image(state, tag, q).await {
+    if let Some((data, mime)) =
+        read_cached_rendered_image_for_source(state, tag, source_mime, q).await
+    {
         let builder = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)

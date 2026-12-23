@@ -72,6 +72,19 @@ pub struct WebhookConfig {
     pub custom_headers: HashMap<String, String>,
 }
 
+fn event_filter_dimensions(event_id: &str) -> (bool, bool) {
+    let lower = event_id.to_ascii_lowercase();
+    let user_scoped =
+        lower.starts_with("playback.") || lower.starts_with("item.") || lower.starts_with("user.");
+    let device_scoped = lower.starts_with("playback.")
+        || lower.starts_with("item.")
+        || matches!(
+            lower.as_str(),
+            "user.authenticated" | "user.authenticationfailed"
+        );
+    (user_scoped, device_scoped)
+}
+
 impl WebhookConfig {
     pub fn from_row(row: &UserNotificationRow) -> Option<Self> {
         if !row.notifier_key.eq_ignore_ascii_case(NOTIFIER_KEY) {
@@ -145,12 +158,15 @@ impl WebhookConfig {
         if !self.event_ids.contains(&event_id.to_ascii_lowercase()) {
             return false;
         }
-        if let Some(ev_user_id) = user_id {
+        let (user_scoped, device_scoped) = event_filter_dimensions(event_id);
+        if user_scoped || user_id.is_some() {
             if self.is_self_notification {
-                if self.user_id != Some(ev_user_id) {
+                if user_id.is_none() || self.user_id != user_id {
                     return false;
                 }
-            } else if !self.user_ids.is_empty() && !self.user_ids.contains(&ev_user_id) {
+            } else if !self.user_ids.is_empty()
+                && !user_id.is_some_and(|ev_user_id| self.user_ids.contains(&ev_user_id))
+            {
                 return false;
             }
         }
@@ -160,13 +176,16 @@ impl WebhookConfig {
         {
             return false;
         }
-        if let Some(ev_device_id) = device_id.map(str::trim).filter(|d| !d.is_empty())
+        let normalized_device = device_id
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(str::to_ascii_lowercase);
+        let device_blocked = (device_scoped || normalized_device.is_some())
             && !self.device_ids.is_empty()
-            && !self.device_ids.contains(&ev_device_id.to_ascii_lowercase())
-        {
-            return false;
-        }
-        true
+            && !normalized_device
+                .as_deref()
+                .is_some_and(|ev_device| self.device_ids.contains(ev_device));
+        !device_blocked
     }
 }
 
@@ -432,6 +451,7 @@ impl WebhookService {
                 HashMap::new();
             let mut per_endpoint_queues: HashMap<Uuid, VecDeque<DeliveryBatch>> = HashMap::new();
             let mut inflight_endpoints: HashSet<Uuid> = HashSet::new();
+            let mut inflight_tasks: HashMap<tokio::task::Id, Uuid> = HashMap::new();
             let mut inflight: JoinSet<(Uuid, WebhookDeliveryRecord)> = JoinSet::new();
 
             loop {
@@ -452,17 +472,21 @@ impl WebhookService {
                             }
                         }
                         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight).await;
+                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                         while !inflight.is_empty() {
-                            match tokio::time::timeout_at(drain_deadline, inflight.join_next()).await {
-                                Ok(Some(Ok((endpoint_id, record)))) => {
+                            match tokio::time::timeout_at(drain_deadline, inflight.join_next_with_id()).await {
+                                Ok(Some(Ok((task_id, (endpoint_id, record))))) => {
+                                    inflight_tasks.remove(&task_id);
                                     inflight_endpoints.remove(&endpoint_id);
                                     self.record_delivery(record);
-                                    self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight).await;
+                                    self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                                 }
                                 Ok(Some(Err(error))) => {
+                                    if let Some(endpoint_id) = inflight_tasks.remove(&error.id()) {
+                                        inflight_endpoints.remove(&endpoint_id);
+                                    }
                                     warn!(%error, "Webhook delivery task failed during shutdown drain");
-                                    self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight).await;
+                                    self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                                 }
                                 Ok(None) | Err(_) => break,
                             }
@@ -474,7 +498,7 @@ impl WebhookService {
                             break;
                         };
                         self.handle_event(&state, event, &mut pending_groups, &mut per_endpoint_queues).await;
-                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight).await;
+                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                     }
                     _ = async {
                         if let Some(deadline) = next_deadline {
@@ -494,19 +518,23 @@ impl WebhookService {
                                 self.flush_series_group(&state, group, &mut per_endpoint_queues).await;
                             }
                         }
-                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight).await;
+                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                     }
-                    Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
+                    Some(joined) = inflight.join_next_with_id(), if !inflight.is_empty() => {
                         match joined {
-                            Ok((endpoint_id, record)) => {
+                            Ok((task_id, (endpoint_id, record))) => {
+                                inflight_tasks.remove(&task_id);
                                 inflight_endpoints.remove(&endpoint_id);
                                 self.record_delivery(record);
                             }
                             Err(error) => {
+                                if let Some(endpoint_id) = inflight_tasks.remove(&error.id()) {
+                                    inflight_endpoints.remove(&endpoint_id);
+                                }
                                 warn!(%error, "Webhook delivery worker task failed");
                             }
                         }
-                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight).await;
+                        self.pump_deliveries(&state, &mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                     }
                 }
             }
@@ -519,6 +547,7 @@ impl WebhookService {
         state: &AppState,
         per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
         inflight_endpoints: &mut HashSet<Uuid>,
+        inflight_tasks: &mut HashMap<tokio::task::Id, Uuid>,
         inflight: &mut JoinSet<(Uuid, WebhookDeliveryRecord)>,
     ) {
         while inflight.len() < MAX_CONCURRENT_DELIVERIES {
@@ -561,10 +590,11 @@ impl WebhookService {
                 }
             };
             inflight_endpoints.insert(endpoint_id);
-            inflight.spawn(async move {
+            let handle = inflight.spawn(async move {
                 let record = deliver_once(&client, &config, &payload, true).await;
                 (endpoint_id, record)
             });
+            inflight_tasks.insert(handle.id(), endpoint_id);
         }
     }
 
@@ -1528,6 +1558,11 @@ async fn deliver_once(
     }
 }
 
+fn is_blocked_metadata_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    octets == [169, 254, 169, 254] || octets == [169, 254, 170, 2]
+}
+
 pub fn validate_webhook_url(raw: &str) -> Result<reqwest::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1544,17 +1579,20 @@ pub fn validate_webhook_url(raw: &str) -> Result<reqwest::Url, String> {
     let Some(host) = parsed.host_str() else {
         return Err("Webhook URL must include a host".to_string());
     };
-    let lower_host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let lower_host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if lower_host == "metadata.google.internal" {
         return Err("Webhook URL target host is not allowed".to_string());
     }
     if let Ok(ip) = IpAddr::from_str(&lower_host) {
         let blocked = match ip {
-            IpAddr::V4(v4) => {
-                let octets = v4.octets();
-                octets == [169, 254, 169, 254] || octets == [169, 254, 170, 2]
+            IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
+            IpAddr::V6(v6) => {
+                v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                    || v6.to_ipv4_mapped().is_some_and(is_blocked_metadata_ipv4)
             }
-            IpAddr::V6(v6) => v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254],
         };
         if blocked {
             return Err("Webhook URL target metadata IP is not allowed".to_string());
@@ -1567,6 +1605,7 @@ pub fn validate_custom_headers(
     headers: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, String> {
     let mut clean = HashMap::with_capacity(headers.len());
+    let mut seen_lower = HashSet::with_capacity(headers.len());
     for (raw_name, raw_value) in headers {
         let name = raw_name.trim();
         let value = raw_value.trim();
@@ -1576,6 +1615,9 @@ pub fn validate_custom_headers(
         let lower = name.to_ascii_lowercase();
         if FORBIDDEN_CUSTOM_HEADERS.contains(&lower.as_str()) {
             return Err(format!("Header '{name}' cannot be overridden"));
+        }
+        if !seen_lower.insert(lower) {
+            return Err(format!("Duplicate custom header '{name}'"));
         }
         HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| format!("Invalid HTTP header name '{name}'"))?;
@@ -1646,6 +1688,90 @@ mod tests {
         assert!(validate_webhook_url("http://user:pass@example.com/hook").is_err());
         assert!(validate_webhook_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_webhook_url("http://metadata.google.internal/").is_err());
+    }
+
+    #[test]
+    fn url_validation_blocks_ipv4_mapped_ipv6_metadata_and_fqdn_trailing_dot() {
+        assert!(
+            validate_webhook_url("http://[::ffff:169.254.169.254]/latest/meta-data").is_err(),
+            "IPv4-mapped IPv6 AWS/GCP metadata address must be rejected"
+        );
+        assert!(
+            validate_webhook_url("http://[::ffff:169.254.170.2]/v2/credentials").is_err(),
+            "IPv4-mapped IPv6 AWS ECS metadata address must be rejected"
+        );
+        assert!(
+            validate_webhook_url("http://metadata.google.internal./computeMetadata/v1/").is_err(),
+            "trailing-dot FQDN for Google metadata host must be rejected"
+        );
+        assert!(
+            validate_webhook_url("http://[fd00:ec2::254]/latest/meta-data").is_err(),
+            "IPv6 AWS IMDSv2 address must be rejected"
+        );
+    }
+
+    #[test]
+    fn custom_header_validation_rejects_case_insensitive_duplicates() {
+        let mut dup = HashMap::new();
+        dup.insert("Authorization".into(), "Bearer first".into());
+        dup.insert("authorization".into(), "Bearer second".into());
+        assert!(
+            validate_custom_headers(&dup).is_err(),
+            "case-insensitive duplicate custom headers must be rejected"
+        );
+    }
+
+    #[test]
+    fn event_filter_blocks_missing_device_or_unknown_user_when_scoped() {
+        let user_a = Uuid::new_v4();
+        let lib_a = Uuid::new_v4();
+
+        let mut cfg = sample_config();
+        cfg.event_ids.insert("user.authenticationfailed".into());
+        cfg.user_ids.insert(user_a);
+        cfg.device_ids.insert("living-room-tv".into());
+
+        // Scoped device filter MUST reject playback events with empty or missing device_id.
+        assert!(
+            !cfg.matches_event("playback.start", Some(user_a), Some(lib_a), Some("")),
+            "empty device_id must not bypass device_ids filter on playback events"
+        );
+        assert!(
+            !cfg.matches_event("playback.start", Some(user_a), Some(lib_a), None),
+            "missing device_id must not bypass device_ids filter on playback events"
+        );
+        assert!(cfg.matches_event(
+            "playback.start",
+            Some(user_a),
+            Some(lib_a),
+            Some("Living-Room-TV")
+        ));
+
+        // Scoped user filter / self-notification MUST reject unknown-user auth failures (user_id=None).
+        assert!(
+            !cfg.matches_event(
+                "user.authenticationfailed",
+                None,
+                None,
+                Some("living-room-tv")
+            ),
+            "unknown-user auth failure must not bypass user_ids filter"
+        );
+        cfg.user_ids.clear();
+        cfg.is_self_notification = true;
+        cfg.user_id = Some(user_a);
+        assert!(
+            !cfg.matches_event(
+                "user.authenticationfailed",
+                None,
+                None,
+                Some("living-room-tv")
+            ),
+            "unknown-user auth failure must not bypass is_self_notification"
+        );
+
+        // Non-user, non-device library.new still matches without user/device context.
+        assert!(cfg.matches_event("library.new", None, Some(lib_a), None));
     }
 
     #[test]

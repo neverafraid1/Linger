@@ -7,9 +7,8 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
     extract::{Extension, Path, Query, State},
-    http::{StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
 };

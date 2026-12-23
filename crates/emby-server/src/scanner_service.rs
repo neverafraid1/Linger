@@ -2438,27 +2438,22 @@ pub(crate) async fn run_library_scan(
                                 read_series_local_metadata,
                             )
                             .await?;
-                            let series_id = resolved.id;
-                            let row = items::get_by_id(&state.db, series_id)
-                                .await?
-                                .ok_or_else(|| anyhow::anyhow!("Series {series_id} disappeared"))?;
-                            let has_identity = row.provider_ids != serde_json::json!({});
                             let series = HierarchyItem {
-                                id: series_id,
-                                needs_scrape: resolved.needs_scrape
-                                    || ((!is_incremental_scan || !series_images.is_empty())
-                                        && item_needs_image_scrape(
-                                            &row.r#type,
-                                            &row.image_tags,
-                                            opts,
-                                            &series_images,
-                                        )),
-                                force_title_search: resolved.force_title_search,
-                                display_name: Some(if has_identity {
-                                    row.name.clone()
+                                needs_scrape: resolved.needs_metadata_or_artwork(
+                                    "Series",
+                                    opts,
+                                    &series_images,
+                                    is_incremental_scan,
+                                ),
+                                display_name: Some(if resolved.has_provider_ids {
+                                    resolved
+                                        .display_name
+                                        .clone()
+                                        .unwrap_or_else(|| episode.series_name.clone())
                                 } else {
                                     episode.series_name.clone()
                                 }),
+                                ..resolved
                             };
                             scanned_series.insert(series_key, series.clone());
                             series
@@ -2471,7 +2466,7 @@ pub(crate) async fn run_library_scan(
                         let season = if let Some(season) = scanned_seasons.get(&season_key) {
                             season.clone()
                         } else {
-                            let season = ensure_season_item(
+                            let resolved = ensure_season_item(
                                 &state.db,
                                 lib.id,
                                 series.id,
@@ -2480,6 +2475,15 @@ pub(crate) async fn run_library_scan(
                                 episode.season_dir.as_deref(),
                             )
                             .await?;
+                            let season = HierarchyItem {
+                                needs_scrape: resolved.needs_metadata_or_artwork(
+                                    "Season",
+                                    opts,
+                                    &season_images,
+                                    is_incremental_scan,
+                                ),
+                                ..resolved
+                            };
                             scanned_seasons.insert(season_key, season.clone());
                             season
                         };
@@ -2762,7 +2766,7 @@ pub(crate) async fn run_library_scan(
                     let series = if let Some(series) = scanned_series.get(&series_key) {
                         series.clone()
                     } else {
-                        let series = ensure_series_item(
+                        let resolved = ensure_series_item(
                             &state.db,
                             lib.id,
                             &episode.series_name,
@@ -2773,6 +2777,15 @@ pub(crate) async fn run_library_scan(
                             read_series_local_metadata,
                         )
                         .await?;
+                        let series = HierarchyItem {
+                            needs_scrape: resolved.needs_metadata_or_artwork(
+                                "Series",
+                                opts,
+                                &series_images,
+                                is_incremental_scan,
+                            ),
+                            ..resolved
+                        };
                         scanned_series.insert(series_key, series.clone());
                         series
                     };
@@ -2784,7 +2797,7 @@ pub(crate) async fn run_library_scan(
                             .display_name
                             .as_deref()
                             .unwrap_or(&episode.series_name);
-                        let season = ensure_season_item(
+                        let resolved = ensure_season_item(
                             &state.db,
                             lib.id,
                             series.id,
@@ -2793,6 +2806,15 @@ pub(crate) async fn run_library_scan(
                             episode.season_dir.as_deref(),
                         )
                         .await?;
+                        let season = HierarchyItem {
+                            needs_scrape: resolved.needs_metadata_or_artwork(
+                                "Season",
+                                opts,
+                                &season_images,
+                                is_incremental_scan,
+                            ),
+                            ..resolved
+                        };
                         scanned_seasons.insert(season_key, season.clone());
                         season
                     };
@@ -3665,6 +3687,22 @@ pub(crate) async fn run_library_scan(
                 // probes, scrapes, previews, and intro markers finish so clients
                 // immediately observe the enriched metadata instead of stale stubs.
                 state.invalidate_media_read_cache().await;
+            }
+        } else if !scan_is_cancelled(&cancel_rx)
+            && detect_markers_after_scan
+            && (!is_incremental_scan || !touched_series_ids.is_empty())
+        {
+            let series_scope = is_incremental_scan.then_some(&touched_series_ids);
+            if let Err(error) = intro_detection::detect_intro_markers_scoped(
+                state,
+                Some(lib.id),
+                series_scope,
+                cancel_rx.clone(),
+                None,
+            )
+            .await
+            {
+                warn!("Intro marker detection after scan failed: {error:#}");
             }
         }
     }

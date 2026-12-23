@@ -167,3 +167,53 @@ fn remote_image_ip_filter_accepts_public_addresses() {
         );
     }
 }
+
+#[tokio::test]
+async fn remote_image_url_validator_rejects_private_ipv6_literals_even_with_proxy() {
+    for raw in [
+        "http://[::1]/poster.jpg",
+        "http://[::ffff:127.0.0.1]/poster.jpg",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[fe80::1]/poster.jpg",
+        "http://[fd00::1]/poster.jpg",
+        "http://127.0.0.1/poster.jpg",
+        "http://169.254.169.254/latest/meta-data/",
+    ] {
+        let url = reqwest::Url::parse(raw).unwrap();
+        assert!(
+            validate_remote_image_url(&url, true).await.is_err(),
+            "{raw} must be rejected even when HTTP proxy is configured"
+        );
+        assert!(
+            validate_remote_image_url(&url, false).await.is_err(),
+            "{raw} must be rejected without HTTP proxy"
+        );
+    }
+}
+
+#[test]
+fn proxied_remote_image_rejects_svg_html_and_sets_nosniff_for_raster_images() {
+    let svg = build_proxied_image_response(b"<svg onload=alert(1)></svg>".to_vec());
+    assert_eq!(svg.status(), StatusCode::BAD_REQUEST);
+
+    let html = build_proxied_image_response(b"<html><body>oops</body></html>".to_vec());
+    assert_eq!(html.status(), StatusCode::BAD_REQUEST);
+
+    let png_ok = build_proxied_image_response(b"\x89PNG\r\n\x1a\nrest".to_vec());
+    assert_eq!(png_ok.status(), StatusCode::OK);
+    assert_eq!(
+        png_ok.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        png_ok
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+
+    assert_eq!(canonical_image_type("primary"), "Primary");
+    assert_eq!(canonical_image_type("LOGO"), "Logo");
+    assert_eq!(canonical_image_type("backdrop"), "Backdrop");
+}

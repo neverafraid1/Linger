@@ -67,21 +67,50 @@ pub fn router() -> Router<ApiState> {
         .route("/web/stringset", get(web_stringset))
 }
 
-async fn get_branding_config() -> Response {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct BrandingConfigResponse<'a> {
+    login_disclaimer: &'a str,
+    custom_css: &'a str,
+}
+
+fn branding_config_response(login_disclaimer: &str, custom_css: &str) -> Response {
+    let body = serde_json::to_string(&BrandingConfigResponse {
+        login_disclaimer,
+        custom_css,
+    })
+    .unwrap_or_else(|_| r#"{"LoginDisclaimer":"","CustomCss":""}"#.to_string());
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-        r#"{"LoginDisclaimer":"","CustomCss":""}"#,
+        body,
     )
         .into_response()
 }
 
-async fn get_branding_css() -> Response {
+fn branding_css_response(custom_css: &str) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/css")
-        .body(Body::empty())
+        .body(Body::from(custom_css.to_owned()))
         .unwrap()
+}
+
+async fn get_branding_config(State(state): State<ApiState>) -> AppResult<Response> {
+    let settings = emby_db::repo::settings::get_all(&state.db).await?;
+    let disclaimer = settings
+        .get("login_disclaimer")
+        .map(String::as_str)
+        .unwrap_or("");
+    let css = settings.get("custom_css").map(String::as_str).unwrap_or("");
+    Ok(branding_config_response(disclaimer, css))
+}
+
+async fn get_branding_css(State(state): State<ApiState>) -> AppResult<Response> {
+    let css = emby_db::repo::settings::get(&state.db, "custom_css")
+        .await?
+        .unwrap_or_default();
+    Ok(branding_css_response(&css))
 }
 
 async fn serve_openapi() -> Response {
@@ -407,11 +436,11 @@ mod tests {
         http::{StatusCode, header},
     };
 
-    use super::{get_branding_config, get_branding_css};
+    use super::{branding_config_response, branding_css_response};
 
     #[tokio::test]
     async fn branding_configuration_matches_the_default_emby_response() {
-        let response = get_branding_config().await;
+        let response = branding_config_response("", "");
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -422,11 +451,17 @@ mod tests {
             to_bytes(response.into_body(), usize::MAX).await.unwrap(),
             br#"{"LoginDisclaimer":"","CustomCss":""}"#.as_slice()
         );
+
+        let configured = branding_config_response("Hello", "body { color: red; }");
+        assert_eq!(
+            to_bytes(configured.into_body(), usize::MAX).await.unwrap(),
+            br#"{"LoginDisclaimer":"Hello","CustomCss":"body { color: red; }"}"#.as_slice()
+        );
     }
 
     #[tokio::test]
     async fn branding_css_is_empty_until_custom_css_is_configured() {
-        let response = get_branding_css().await;
+        let response = branding_css_response("");
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -438,6 +473,12 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+
+        let configured = branding_css_response("body { opacity: 1; }");
+        assert_eq!(
+            to_bytes(configured.into_body(), usize::MAX).await.unwrap(),
+            b"body { opacity: 1; }".as_slice()
         );
     }
 }

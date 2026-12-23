@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::middleware::public_ids::resolve_optional_parent_id;
-use crate::routes::access::{parse_emby_query_user_id, visible_library_ids};
+use crate::routes::access::parse_emby_query_user_id;
 use crate::routes::images::{
     ImageQuery, format_to_mime, not_modified_image_response, quoted_etag,
     read_image_source_for_render, render_cached_stored_image, serve_person_image,
@@ -263,8 +263,14 @@ fn has_explicit_query_user_id(query: &TaxonomyQuery) -> bool {
         .is_some_and(|value| !value.is_empty())
 }
 
-fn taxonomy_result(values: Vec<String>, q: &TaxonomyQuery, kind: &str, server_id: &str) -> Value {
-    let page = paged_taxonomy_values(values, q);
+fn taxonomy_result(
+    values: Vec<String>,
+    q: &TaxonomyQuery,
+    kind: &str,
+    server_id: &str,
+    enable_chinese_search: bool,
+) -> Value {
+    let page = paged_taxonomy_values(values, q, enable_chinese_search);
     let items: Vec<Value> = page
         .items
         .iter()
@@ -281,7 +287,13 @@ async fn genre_taxonomy_result(
     values: Vec<String>,
     q: &TaxonomyQuery,
 ) -> AppResult<Value> {
-    let page = paged_taxonomy_values(values, q);
+    let enable_chinese_search = state
+        .runtime_config
+        .read()
+        .await
+        .enhancements
+        .enable_chinese_search;
+    let page = paged_taxonomy_values(values, q, enable_chinese_search);
     let records = ensure_genre_rows(state, &page.items).await?;
     // Generating a composite poster requires scanning candidate artwork and
     // decoding image files.  Do it only when that genre is opened/requested,
@@ -537,7 +549,11 @@ pub(crate) async fn clear_genre_auto_primary(state: &ApiState, id: Uuid) -> AppR
     emby_db::repo::taxonomy::clear_genre_auto_primary(&state.db, id).await
 }
 
-fn paged_taxonomy_values(values: Vec<String>, q: &TaxonomyQuery) -> PagedTaxonomyValues {
+fn paged_taxonomy_values(
+    values: Vec<String>,
+    q: &TaxonomyQuery,
+    enable_chinese_search: bool,
+) -> PagedTaxonomyValues {
     let search = q
         .search_term
         .as_deref()
@@ -549,9 +565,13 @@ fn paged_taxonomy_values(values: Vec<String>, q: &TaxonomyQuery) -> PagedTaxonom
         if value.is_empty() {
             continue;
         }
-        if search
-            .is_some_and(|term| !emby_core::chinese::matches_chinese_search(&[Some(value)], term))
-        {
+        if search.is_some_and(|term| {
+            if enable_chinese_search {
+                !emby_core::chinese::matches_chinese_search(&[Some(value)], term)
+            } else {
+                !value.to_lowercase().contains(&term.to_lowercase())
+            }
+        }) {
             continue;
         }
         unique
@@ -815,6 +835,10 @@ async fn list_persons(
     let favorite_filter = taxonomy_requested_is_favorite(&q);
     if let Some(is_favorite) = favorite_filter {
         let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
+        let policy = access.visibility_policy();
+        let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
+        let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
+        let recursive = q.recursive.unwrap_or(true);
         let search_term = q
             .search_term
             .as_deref()
@@ -832,9 +856,10 @@ async fn list_persons(
             user_id,
             is_favorite,
             &access.visible_library_ids,
-            access.parental_rating_limit,
-            access.policy_tags(),
-            access.policy_inclusive(),
+            policy,
+            include_types.as_deref(),
+            parent_id,
+            recursive,
             search_term,
             enable_chinese_search,
             sort_spec.is_primary_date_created(),
@@ -848,9 +873,10 @@ async fn list_persons(
             user_id,
             is_favorite,
             &access.visible_library_ids,
-            access.parental_rating_limit,
-            access.policy_tags(),
-            access.policy_inclusive(),
+            policy,
+            include_types.as_deref(),
+            parent_id,
+            recursive,
             search_term,
             enable_chinese_search,
         )
@@ -886,11 +912,12 @@ async fn list_persons(
     }
     let names = person_taxonomy_page_for_query(&state, &q, &auth).await?;
     let total = names.total;
-    let visible_libraries = visible_library_ids(&state, user_id).await?;
+    let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
     let stored_people = emby_db::repo::people::get_by_names_in_libraries(
         &state.db,
         &names.items,
-        &visible_libraries,
+        &access.visible_library_ids,
+        access.visibility_policy(),
     )
     .await?
     .into_iter()
@@ -1052,11 +1079,18 @@ async fn list_studios(
         return Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })));
     }
     let values = taxonomy_values_for_query(&state, &q, &auth, TaxonomyValueKind::Studios).await?;
+    let enable_chinese_search = state
+        .runtime_config
+        .read()
+        .await
+        .enhancements
+        .enable_chinese_search;
     Ok(Json(taxonomy_result(
         values,
         &q,
         "Studio",
         &state.config.server_id,
+        enable_chinese_search,
     )))
 }
 
@@ -1140,7 +1174,13 @@ async fn list_official_ratings(
             .is_some_and(|p| p.inclusive),
     )
     .await?;
-    let page = paged_taxonomy_values(rows, &q);
+    let enable_chinese_search = state
+        .runtime_config
+        .read()
+        .await
+        .enhancements
+        .enable_chinese_search;
+    let page = paged_taxonomy_values(rows, &q, enable_chinese_search);
     let ratings: Vec<Value> = page.items.iter().map(|r| json!({ "Name": r })).collect();
     Ok(Json(json!({
         "Items": ratings,

@@ -469,3 +469,428 @@ async fn test_update_user_data_requires_auth() {
         .unwrap();
     assert_eq!(resp.status(), 401);
 }
+
+/// Real playback lifecycle when clients omit `ItemId` on `/Sessions/Playing/Progress`
+/// and `/Sessions/Playing/Stopped` (relying on active session + `PlaySessionId`),
+/// plus negative-value clamping on `/Users/{uid}/Items/{iid}/UserData` and
+/// cross-user / playlist / collection authorization boundaries.
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_omitted_itemid_stop_persists_playstate_and_userdata_clamps_negatives_and_isolation() {
+    let app = TestApp::spawn().await;
+    let db_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let pool = emby_db::pool::create_pool(&db_url, 5).await.unwrap();
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+
+    let lib_a = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("SessLibA_{suffix}"),
+        "movies",
+        &serde_json::json!([format!("/tmp/sess_a_{suffix}")]),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let lib_b = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("SessLibB_{suffix}"),
+        "movies",
+        &serde_json::json!([format!("/tmp/sess_b_{suffix}")]),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+
+    let runtime_ticks = 100_000_000_000_i64;
+    let movie_a = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            library_id: lib_a,
+            item_type: "Movie".into(),
+            name: "Omitted Stop Film".into(),
+            sort_name: Some("omitted stop film".into()),
+            path: Some(format!("/tmp/sess_a_{suffix}/film1.mkv")),
+            run_time_ticks: Some(runtime_ticks),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let movie_a2 = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            library_id: lib_a,
+            item_type: "Movie".into(),
+            name: "Completion Film".into(),
+            sort_name: Some("completion film".into()),
+            path: Some(format!("/tmp/sess_a_{suffix}/film2.mkv")),
+            run_time_ticks: Some(runtime_ticks),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let movie_secret_b = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            library_id: lib_b,
+            item_type: "Movie".into(),
+            name: "Secret LibB Film".into(),
+            sort_name: Some("secret libb film".into()),
+            path: Some(format!("/tmp/sess_b_{suffix}/secret.mkv")),
+            run_time_ticks: Some(runtime_ticks),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let movie_a_pub = emby_db::repo::items::get_by_id(&pool, movie_a)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+    let movie_a2_pub = emby_db::repo::items::get_by_id(&pool, movie_a2)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+    let movie_secret_b_pub = emby_db::repo::items::get_by_id(&pool, movie_secret_b)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+
+    // User A sees ONLY lib_a; User B sees all libraries (both non-admin).
+    let policy_a = serde_json::json!({
+        "IsAdministrator": false,
+        "IsDisabled": false,
+        "EnableAllFolders": false,
+        "EnabledFolders": [lib_a.simple().to_string()],
+    });
+    let policy_b = serde_json::json!({
+        "IsAdministrator": false,
+        "IsDisabled": false,
+        "EnableAllFolders": true,
+        "EnabledFolders": [],
+    });
+    let user_a_name = format!("sess_ua_{suffix}");
+    let user_b_name = format!("sess_ub_{suffix}");
+    let user_a =
+        emby_db::repo::users::insert(&pool, &user_a_name, "", &policy_a, &serde_json::json!({}))
+            .await
+            .unwrap();
+    let _user_b =
+        emby_db::repo::users::insert(&pool, &user_b_name, "", &policy_b, &serde_json::json!({}))
+            .await
+            .unwrap();
+
+    let login_a: serde_json::Value = app
+        .post("/Users/AuthenticateByName")
+        .header(
+            "X-Emby-Authorization",
+            format!(r#"MediaBrowser Client="Test", Device="DevA", DeviceId="dev-a-{suffix}", Version="1.0""#),
+        )
+        .json(&serde_json::json!({ "Username": user_a_name, "Pw": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_a = login_a["AccessToken"].as_str().unwrap().to_string();
+    let auth_a = format!(
+        r#"MediaBrowser Client="Test", Device="DevA", DeviceId="dev-a-{suffix}", Version="1.0", Token="{token_a}""#
+    );
+
+    let login_b: serde_json::Value = app
+        .post("/Users/AuthenticateByName")
+        .header(
+            "X-Emby-Authorization",
+            format!(r#"MediaBrowser Client="Test", Device="DevB", DeviceId="dev-b-{suffix}", Version="1.0""#),
+        )
+        .json(&serde_json::json!({ "Username": user_b_name, "Pw": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_b = login_b["AccessToken"].as_str().unwrap().to_string();
+    let auth_b = format!(
+        r#"MediaBrowser Client="Test", Device="DevB", DeviceId="dev-b-{suffix}", Version="1.0", Token="{token_b}""#
+    );
+
+    // 1. Start movie_a with ItemId, then Stop WITHOUT ItemId at 40% -> resume position MUST persist!
+    assert_eq!(
+        app.post("/Sessions/Playing")
+            .header("X-Emby-Authorization", &auth_a)
+            .json(&serde_json::json!({
+                "ItemId": movie_a_pub.to_string(),
+                "PositionTicks": 0,
+                "PlaySessionId": "ps-omit-1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(
+        app.post("/Sessions/Playing/Stopped")
+            .header("X-Emby-Authorization", &auth_a)
+            .json(&serde_json::json!({
+                "PositionTicks": 40_000_000_000_i64,
+                "PlaySessionId": "ps-omit-1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let state_a1 = emby_db::repo::playstate::get(&pool, user_a, movie_a)
+        .await
+        .unwrap()
+        .expect("movie_a playstate must exist");
+    assert_eq!(
+        state_a1.playback_position_ticks, 40_000_000_000,
+        "Stopped without ItemId MUST still persist resume PositionTicks to user_item_data"
+    );
+    assert!(!state_a1.played);
+
+    // 2. Start movie_a2 with ItemId, then Stop WITHOUT ItemId at 95% -> MUST mark played=true & ticks=0!
+    assert_eq!(
+        app.post("/Sessions/Playing")
+            .header("X-Emby-Authorization", &auth_a)
+            .json(&serde_json::json!({
+                "ItemId": movie_a2_pub.to_string(),
+                "PositionTicks": 0,
+                "PlaySessionId": "ps-omit-2"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(
+        app.post("/Sessions/Playing/Stopped")
+            .header("X-Emby-Authorization", &auth_a)
+            .json(&serde_json::json!({
+                "PositionTicks": 95_000_000_000_i64,
+                "PlaySessionId": "ps-omit-2"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let state_a2 = emby_db::repo::playstate::get(&pool, user_a, movie_a2)
+        .await
+        .unwrap()
+        .expect("movie_a2 playstate must exist");
+    assert!(
+        state_a2.played,
+        "Stopped without ItemId at 95% MUST mark played=true in user_item_data"
+    );
+    assert_eq!(state_a2.playback_position_ticks, 0);
+
+    // 3. POST /Users/{uid}/Items/{id}/UserData must clamp negative PlaybackPositionTicks and PlayCount to 0.
+    assert_eq!(
+        app.post(&format!(
+            "/Users/{}/Items/{movie_a_pub}/UserData",
+            user_a.simple()
+        ))
+        .header("X-Emby-Authorization", &auth_a)
+        .json(&serde_json::json!({
+            "PlaybackPositionTicks": -9999,
+            "Played": false,
+            "PlayCount": -5
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        204
+    );
+    let clamped = emby_db::repo::playstate::get(&pool, user_a, movie_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        clamped.playback_position_ticks, 0,
+        "negative PlaybackPositionTicks must be clamped to 0"
+    );
+    assert_eq!(
+        clamped.play_count, 0,
+        "negative PlayCount must be clamped to 0"
+    );
+
+    // 4. Cross-user playstate isolation: User B cannot mutate User A's playstate (403).
+    assert_eq!(
+        app.post(&format!(
+            "/Users/{}/PlayedItems/{movie_a_pub}",
+            user_a.simple()
+        ))
+        .header("X-Emby-Authorization", &auth_b)
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+    assert_eq!(
+        app.post(&format!(
+            "/Users/{}/Items/{movie_a_pub}/UserData",
+            user_a.simple()
+        ))
+        .header("X-Emby-Authorization", &auth_b)
+        .json(&serde_json::json!({ "Played": true }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+
+    // 5. Playlist ownership, reordering, and duplicate removal.
+    let pl: serde_json::Value = app
+        .post(&format!(
+            "/Playlists?Name=UserAList&Ids={movie_a_pub},{movie_a2_pub},{movie_a_pub}"
+        ))
+        .header("X-Emby-Authorization", &auth_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pl_id = pl["Id"].as_str().unwrap();
+    assert_eq!(pl["ItemAddedCount"], 3);
+
+    // User B cannot view, add, remove, or reorder User A's playlist (403).
+    assert_eq!(
+        app.get_auth(&format!("/Playlists/{pl_id}/Items"), &token_b)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        app.post(&format!("/Playlists/{pl_id}/Items?Ids={movie_a_pub}"))
+            .header("X-Emby-Authorization", &auth_b)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // User A fetches playlist entries, moves entry 0 to index 2, verifies exact new order.
+    let pl_items: serde_json::Value = app
+        .get_auth(
+            &format!("/Playlists/{pl_id}/Items?UserId={}", user_a.simple()),
+            &token_a,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = pl_items["Items"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    let e0 = entries[0]["PlaylistItemId"].as_str().unwrap().to_string();
+    let e1 = entries[1]["PlaylistItemId"].as_str().unwrap().to_string();
+    let e2 = entries[2]["PlaylistItemId"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        app.post(&format!("/Playlists/{pl_id}/Items/{e0}/Move/2"))
+            .header("X-Emby-Authorization", &auth_a)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let reordered: serde_json::Value = app
+        .get_auth(&format!("/Playlists/{pl_id}/Items"), &token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reordered_ids: Vec<&str> = reordered["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["PlaylistItemId"].as_str().unwrap())
+        .collect();
+    assert_eq!(reordered_ids, vec![e1.as_str(), e2.as_str(), e0.as_str()]);
+
+    // Removing ONLY e0 keeps duplicate occurrence e2 intact!
+    assert_eq!(
+        app.delete(&format!("/Playlists/{pl_id}/Items?EntryIds={e0}"))
+            .header("X-Emby-Authorization", &auth_a)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let after_del: serde_json::Value = app
+        .get_auth(&format!("/Playlists/{pl_id}/Items"), &token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let after_del_ids: Vec<&str> = after_del["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["PlaylistItemId"].as_str().unwrap())
+        .collect();
+    assert_eq!(after_del_ids, vec![e1.as_str(), e2.as_str()]);
+
+    // 6. Collection ownership & library visibility boundary:
+    // User A creates a collection -> User B cannot mutate it (403);
+    // User A cannot create a collection with inaccessible LibB movie (404).
+    let col: serde_json::Value = app
+        .post(&format!("/Collections?Name=UserACol&Ids={movie_a_pub}"))
+        .header("X-Emby-Authorization", &auth_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let col_id = col["Id"].as_str().unwrap();
+    assert_eq!(
+        app.post(&format!("/Collections/{col_id}/Items?Ids={movie_a2_pub}"))
+            .header("X-Emby-Authorization", &auth_b)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        app.post(&format!(
+            "/Collections?Name=BlockedCol&Ids={movie_secret_b_pub}"
+        ))
+        .header("X-Emby-Authorization", &auth_a)
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        404
+    );
+}

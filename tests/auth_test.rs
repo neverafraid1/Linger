@@ -304,3 +304,564 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
     let removed_user_images = emby_db::repo::users::delete(&pool, user_id).await.unwrap();
     assert_eq!(removed_user_images.len(), 1);
 }
+
+fn replace_database_name_in_url(url: &str, db_name: &str) -> String {
+    let (without_query, query) = match url.split_once('?') {
+        Some((base, q)) => (base, Some(q)),
+        None => (url, None),
+    };
+    let slash_pos = without_query
+        .rfind('/')
+        .expect("database URL must contain a path slash");
+    let prefix = &without_query[..=slash_pos];
+    match query {
+        Some(q) => format!("{prefix}{db_name}?{q}"),
+        None => format!("{prefix}{db_name}"),
+    }
+}
+
+/// Regression test covering:
+/// 1. `POST /Users/{id}/Policy` omitting `IsDisabled` on a previously disabled
+///    user must synchronize `users.is_disabled` to `false` (no split-brain).
+/// 2. Legacy `POST /Users/{id}/Authenticate` must be reachable without an
+///    existing access token.
+/// 3. Login rejected for a disallowed device must NOT mutate `users.policy` in
+///    DB prior to rejection.
+/// 4. User-bound API keys must honor `EnableAllDevices` / `EnabledDevices`, and
+///    cached API keys must still reject requests arriving from a disabled device.
+#[tokio::test]
+#[ignore = "requires running PostgreSQL (run with --include-ignored)"]
+async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejection() {
+    let app = TestApp::spawn().await;
+    let database_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let pool = emby_db::pool::create_pool(&database_url, 4)
+        .await
+        .expect("Cannot connect to test database");
+    emby_db::pool::run_migrations(&pool)
+        .await
+        .expect("Test database migration failed");
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let admin_name = format!("auth-adm-{suffix}");
+    let alice_name = format!("auth-alice-{suffix}");
+    let bob_name = format!("auth-bob-{suffix}");
+
+    let admin_id = emby_db::repo::users::insert(
+        &pool,
+        &admin_name,
+        "",
+        &serde_json::json!({ "IsAdministrator": true, "EnableAllFolders": true }),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let alice_id = emby_db::repo::users::insert(
+        &pool,
+        &alice_name,
+        "",
+        &serde_json::json!({ "IsAdministrator": false, "IsDisabled": false, "EnableAllFolders": true }),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let bob_allowed_dev = format!("bob-allowed-{suffix}");
+    let bob_denied_dev = format!("bob-denied-{suffix}");
+    let bob_banned_dev = format!("bob-banned-{suffix}");
+    let bob_id = emby_db::repo::users::insert(
+        &pool,
+        &bob_name,
+        "",
+        &serde_json::json!({
+            "IsAdministrator": false,
+            "IsDisabled": false,
+            "EnableAllDevices": false,
+            "EnabledDevices": [bob_allowed_dev]
+        }),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+
+    // Authenticate admin
+    let admin_login: serde_json::Value = app
+        .post("/Users/AuthenticateByName")
+        .header(
+            "X-Emby-Authorization",
+            format!(r#"MediaBrowser Client="Test", Device="Test", DeviceId="adm-{suffix}", Version="1.0""#),
+        )
+        .json(&serde_json::json!({ "Username": admin_name, "Pw": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_token = admin_login["AccessToken"].as_str().unwrap().to_string();
+
+    // 1. Disable Alice via Policy, then re-enable via partial policy omitting IsDisabled.
+    let resp = app
+        .post(&format!("/Users/{alice_id}/Policy"))
+        .header("X-Emby-Token", &admin_token)
+        .json(&serde_json::json!({
+            "IsAdministrator": false,
+            "IsDisabled": true,
+            "EnableAllFolders": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+
+    let disabled_login = app
+        .post("/Users/AuthenticateByName")
+        .json(&serde_json::json!({ "Username": alice_name, "Pw": "" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_login.status(), 403);
+
+    // Partial policy update omits IsDisabled (default false in effective_user_policy).
+    let reenable_resp = app
+        .post(&format!("/Users/{alice_id}/Policy"))
+        .header("X-Emby-Token", &admin_token)
+        .json(&serde_json::json!({
+            "IsAdministrator": false,
+            "EnableAllFolders": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reenable_resp.status(), 204);
+
+    let alice_row = emby_db::repo::users::get_by_id(&pool, alice_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !alice_row.is_disabled,
+        "users.is_disabled must sync to false when policy omits IsDisabled"
+    );
+    let public_users: serde_json::Value = app
+        .get("/Users/Public")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        public_users
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["Name"].as_str() == Some(alice_name.as_str())),
+        "Re-enabled user must reappear in GET /Users/Public"
+    );
+
+    // 2. Unauthenticated POST /Users/{id}/Authenticate must succeed with valid credentials.
+    let id_login_resp = app
+        .post(&format!("/Users/{}/Authenticate", alice_id.simple()))
+        .header(
+            "X-Emby-Authorization",
+            format!(r#"MediaBrowser Client="LegacyClient", Device="TV", DeviceId="alice-id-dev-{suffix}", Version="1.0""#),
+        )
+        .json(&serde_json::json!({ "Pw": "" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        id_login_resp.status(),
+        200,
+        "Unauthenticated POST /Users/{{id}}/Authenticate must be public and succeed"
+    );
+    let id_login_body: serde_json::Value = id_login_resp.json().await.unwrap();
+    assert!(
+        id_login_body["AccessToken"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty()),
+        "POST /Users/{{id}}/Authenticate must issue an AccessToken"
+    );
+
+    // Wrong password on POST /Users/{id}/Authenticate returns 401.
+    let bad_pw_resp = app
+        .post(&format!("/Users/{}/Authenticate", alice_id.simple()))
+        .json(&serde_json::json!({ "Pw": "wrong-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pw_resp.status(), 401);
+
+    // 3. Login denied by user device policy must NOT mutate users.policy in PostgreSQL.
+    let denied_login = app
+        .post("/Users/AuthenticateByName")
+        .header(
+            "X-Emby-Authorization",
+            format!(r#"MediaBrowser Client="Test", Device="Test", DeviceId="{bob_denied_dev}", Version="1.0""#),
+        )
+        .json(&serde_json::json!({ "Username": bob_name, "Pw": "" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_login.status(), 403);
+    let bob_row_after_denied = emby_db::repo::users::get_by_id(&pool, bob_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        bob_row_after_denied
+            .policy
+            .get("AuthenticationProviderId")
+            .is_none(),
+        "Rejected device login must not mutate users.policy before authorization succeeds"
+    );
+
+    // 4. User-bound API key must enforce user_policy_allows_device, and cached API keys
+    //    must still enforce global device disablement on subsequent requests from banned devices.
+    let bob_api_key = format!("bob-key-{suffix}");
+    sqlx::query(
+        "INSERT INTO api_keys (key, name, user_id, app_version, ip_address) VALUES ($1, $2, $3, '1.0', '')",
+    )
+    .bind(&bob_api_key)
+    .bind("BobScopedApp")
+    .bind(bob_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let denied_key_resp = app
+        .get(&format!("/Users/{}", bob_id.simple()))
+        .header("X-Emby-Token", &bob_api_key)
+        .header("X-Emby-Device-Id", &bob_denied_dev)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        denied_key_resp.status() == 401 || denied_key_resp.status() == 403,
+        "User-bound API key from disallowed device must be rejected, got {}",
+        denied_key_resp.status()
+    );
+
+    let allowed_key_resp = app
+        .get(&format!("/Users/{}", bob_id.simple()))
+        .header("X-Emby-Token", &bob_api_key)
+        .header("X-Emby-Device-Id", &bob_allowed_dev)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed_key_resp.status(),
+        200,
+        "User-bound API key from allowed device must succeed"
+    );
+
+    // Mark bob_banned_dev disabled in devices table; even though bob_api_key is now cached,
+    // a request presenting bob_banned_dev MUST be rejected with 403.
+    sqlx::query(
+        "INSERT INTO devices (id, name, is_disabled) VALUES ($1, 'Banned Device', TRUE) \
+         ON CONFLICT (id) DO UPDATE SET is_disabled = TRUE",
+    )
+    .bind(&bob_banned_dev)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let banned_key_resp = app
+        .get(&format!("/Users/{}", bob_id.simple()))
+        .header("X-Emby-Token", &bob_api_key)
+        .header("X-Emby-Device-Id", &bob_banned_dev)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        banned_key_resp.status(),
+        403,
+        "Cached API key must still block requests arriving from a disabled device"
+    );
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM api_keys WHERE key = $1")
+        .bind(&bob_api_key)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM devices WHERE id = ANY($1)")
+        .bind(&[
+            bob_banned_dev,
+            bob_allowed_dev,
+            format!("adm-{suffix}"),
+            format!("alice-id-dev-{suffix}"),
+        ])
+        .execute(&pool)
+        .await;
+    let _ = emby_db::repo::users::delete(&pool, bob_id).await;
+    let _ = emby_db::repo::users::delete(&pool, alice_id).await;
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+}
+
+/// Regression test on a fresh isolated database covering:
+/// - `/Setup/Status` and `/Setup/InitialAdmin` first-run lifecycle
+/// - Refusing self-deletion (`DELETE /Users/{self}`)
+/// - Refusing deletion, demotion, or disabling of the last remaining active
+///   administrator (both via user session and unbound admin API key)
+/// - Allowing deletion/demotion/disabling once a second active administrator exists
+#[tokio::test]
+#[ignore = "requires running PostgreSQL (run with --include-ignored)"]
+async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() {
+    let base_db_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let admin_db_url = replace_database_name_in_url(&base_db_url, "postgres");
+    let isolated_db_name = format!(
+        "linlang_admin_guard_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let isolated_db_url = replace_database_name_in_url(&base_db_url, &isolated_db_name);
+
+    let maintenance_pool = emby_db::pool::create_pool(&admin_db_url, 2)
+        .await
+        .expect("Cannot connect to postgres maintenance database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{isolated_db_name}""#
+    )))
+    .execute(&maintenance_pool)
+    .await
+    .expect("Cannot create isolated test database");
+
+    let test_result = tokio::spawn({
+        let isolated_db_url = isolated_db_url.clone();
+        async move {
+            let app = TestApp::spawn_with_database_url(isolated_db_url.clone()).await;
+            let pool = emby_db::pool::create_pool(&isolated_db_url, 4)
+                .await
+                .unwrap();
+
+            // 1. First-run setup creates the sole initial administrator.
+            let status_before: serde_json::Value = app
+                .get("/Setup/Status")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(status_before["NeedsInitialAdmin"], true);
+
+            let setup_resp = app
+                .post("/Setup/InitialAdmin")
+                .json(&serde_json::json!({
+                    "Username": "sole_admin",
+                    "Password": "StrongPassword123!"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(setup_resp.status(), 204);
+
+            let duplicate_setup = app
+                .post("/Setup/InitialAdmin")
+                .json(&serde_json::json!({
+                    "Username": "another_admin",
+                    "Password": "StrongPassword123!"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(duplicate_setup.status(), 409);
+
+            // Authenticate sole_admin
+            let login: serde_json::Value = app
+                .post("/Users/AuthenticateByName")
+                .header(
+                    "X-Emby-Authorization",
+                    r#"MediaBrowser Client="Test", Device="Test", DeviceId="sole-admin-dev", Version="1.0""#,
+                )
+                .json(&serde_json::json!({
+                    "Username": "sole_admin",
+                    "Pw": "StrongPassword123!"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let admin_token = login["AccessToken"].as_str().unwrap().to_string();
+            let admin_id = login["User"]["Id"].as_str().unwrap().to_string();
+
+            // Create a non-admin member and an unbound admin API key
+            let member: serde_json::Value = app
+                .post("/Users/New")
+                .header("X-Emby-Token", &admin_token)
+                .json(&serde_json::json!({ "Name": "member" }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let member_id = member["Id"].as_str().unwrap().to_string();
+
+            assert_eq!(
+                app.post("/Auth/Keys?app=AdminGuard")
+                    .header("X-Emby-Token", &admin_token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                204
+            );
+            let keys: serde_json::Value = app
+                .get("/Auth/Keys")
+                .header("X-Emby-Token", &admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let api_key = keys["Items"][0]["AccessToken"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // 2. Sole active admin cannot be deleted (by self or via unbound API key),
+            //    demoted, or disabled.
+            let del_self = app
+                .delete(&format!("/Users/{admin_id}"))
+                .header("X-Emby-Token", &admin_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                del_self.status(),
+                400,
+                "Admin must not be able to delete themselves / last active admin"
+            );
+
+            let del_via_key = app
+                .post(&format!("/Users/{admin_id}/Delete"))
+                .header("X-Emby-Token", &api_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                del_via_key.status(),
+                400,
+                "Even an unbound API key must not delete the last active admin"
+            );
+
+            let demote_sole = app
+                .post(&format!("/Users/{admin_id}/Policy"))
+                .header("X-Emby-Token", &api_key)
+                .json(&serde_json::json!({
+                    "IsAdministrator": false,
+                    "IsDisabled": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                demote_sole.status(),
+                400,
+                "Must not demote the last active administrator"
+            );
+
+            let disable_sole = app
+                .post(&format!("/Users/{admin_id}/Policy"))
+                .header("X-Emby-Token", &api_key)
+                .json(&serde_json::json!({
+                    "IsAdministrator": true,
+                    "IsDisabled": true
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                disable_sole.status(),
+                400,
+                "Must not disable the last active administrator"
+            );
+
+            // 3. Promote member to a second active admin.
+            let promote_member = app
+                .post(&format!("/Users/{member_id}/Policy"))
+                .header("X-Emby-Token", &admin_token)
+                .json(&serde_json::json!({
+                    "IsAdministrator": true,
+                    "IsDisabled": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(promote_member.status(), 204);
+
+            // sole_admin STILL cannot delete themselves even with a second admin present.
+            let del_self_with_two = app
+                .delete(&format!("/Users/{admin_id}"))
+                .header("X-Emby-Token", &admin_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                del_self_with_two.status(),
+                400,
+                "Admin must not delete their own active account"
+            );
+
+            // With member active as admin, unbound API key CAN demote sole_admin.
+            let demote_first = app
+                .post(&format!("/Users/{admin_id}/Policy"))
+                .header("X-Emby-Token", &api_key)
+                .json(&serde_json::json!({
+                    "IsAdministrator": false,
+                    "IsDisabled": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(demote_first.status(), 204);
+
+            // Now member is the sole active admin -> disabling member MUST fail with 400.
+            let disable_new_sole = app
+                .post(&format!("/Users/{member_id}/Policy"))
+                .header("X-Emby-Token", &api_key)
+                .json(&serde_json::json!({
+                    "IsAdministrator": true,
+                    "IsDisabled": true
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                disable_new_sole.status(),
+                400,
+                "Must not disable the remaining sole active administrator"
+            );
+
+            // Deleting the now-demoted non-admin user via API key MUST succeed.
+            let del_demoted = app
+                .delete(&format!("/Users/{admin_id}"))
+                .header("X-Emby-Token", &api_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(del_demoted.status(), 204);
+
+            pool.close().await;
+            drop(app);
+        }
+    })
+    .await;
+
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"DROP DATABASE IF EXISTS "{isolated_db_name}" WITH (FORCE)"#
+    )))
+    .execute(&maintenance_pool)
+    .await;
+    maintenance_pool.close().await;
+
+    if let Err(err) = test_result {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}

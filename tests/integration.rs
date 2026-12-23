@@ -44,5 +44,7 @@ mod webhooks_test;
 mod scrobble_test;
 // Playback Reporting, Admin Statistics & Embyboss standard API compat
 mod playback_reporting_test;
+// Emby full one-click migration (libraries, collections, users, user data, playlists, playback history)
+mod emby_migration_test;
 // Content-identity UserDataKey decoupling & multi-version scrape deduplication
 mod user_data_decoupling_test;

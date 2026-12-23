@@ -69,8 +69,9 @@ struct CodecParameterDefinition {
 
 async fn get_ffmpeg_options(
     State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
-) -> impl IntoResponse {
+    Extension(auth): Extension<AuthenticatedUser>,
+) -> AppResult<impl IntoResponse> {
+    require_admin(&auth)?;
     let original_encoder_path = state.config.ffmpeg_path.display().to_string();
     let original_probe_path = state.config.ffprobe_path.display().to_string();
     let is_linux = cfg!(target_os = "linux");
@@ -90,12 +91,12 @@ async fn get_ffmpeg_options(
     options["UseCustomDetectPath"] = json!(false);
     options["LinuxVariables"] = ffmpeg_linux_variables_defaults();
 
-    Json(edit_object_container(
+    Ok(Json(edit_object_container(
         "FfmpegConfiguration",
         options,
         defaults,
         ffmpeg_editor_root(),
-    ))
+    )))
 }
 
 async fn update_ffmpeg_options(
@@ -314,9 +315,10 @@ fn ffmpeg_linux_variables_editor_item() -> Value {
 
 async fn get_codec_parameters(
     State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<CodecParametersQuery>,
 ) -> AppResult<impl IntoResponse> {
+    require_admin(&auth)?;
     let definition = resolve_codec_parameter_definition(&state, &query).await?;
     let mut object = saved_codec_parameters(&state, &definition).await?;
     object["SupportedPresets"] = json!(definition.supported_presets);
@@ -358,8 +360,9 @@ async fn get_tone_map_options(
 
 async fn get_full_tone_map_options(
     State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
+    require_admin(&auth)?;
     Ok(tone_map_options_container(&state).await?)
 }
 

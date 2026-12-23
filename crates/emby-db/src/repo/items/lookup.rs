@@ -181,60 +181,296 @@ pub async fn get_by_path(pool: &PgPool, path: &str) -> AppResult<Option<MediaIte
     Ok(row)
 }
 
-/// Resolve many physical paths without materializing the full media row for
-/// each match. Used by collection imports where only membership IDs are
-/// needed.
-pub async fn version_ids_by_paths(
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MigrationMediaCandidate {
+    pub version_id: Uuid,
+    pub entity_id: Uuid,
+    pub library_id: Uuid,
+    pub media_type: String,
+    pub user_data_key: String,
+    pub provider_ids: serde_json::Value,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct TvChildMigrationCandidate {
+    pub series_provider: String,
+    pub series_external_id: String,
+    pub version_id: Uuid,
+    pub entity_id: Uuid,
+    pub library_id: Uuid,
+    pub media_type: String,
+    pub parent_index_number: Option<i32>,
+    pub index_number: Option<i32>,
+    pub user_data_key: String,
+    pub series_provider_ids: serde_json::Value,
+    pub provider_ids: serde_json::Value,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PlaybackHistoryItemMeta {
+    pub item_id: Uuid,
+    pub item_public_id: String,
+    pub entity_id: Uuid,
+    pub series_id: Option<Uuid>,
+    pub series_name: Option<String>,
+}
+
+/// Resolves source Emby item IDs previously imported from `source_server_id`
+/// using `media_entities.extra_data->'LinlangEmbyImport'`.
+pub async fn version_candidates_by_emby_import(
+    pool: &PgPool,
+    source_server_id: &str,
+    source_item_ids: &[String],
+) -> AppResult<HashMap<String, Vec<MigrationMediaCandidate>>> {
+    if source_item_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        source_item_id: String,
+        version_id: Uuid,
+        entity_id: Uuid,
+        library_id: Uuid,
+        media_type: String,
+        user_data_key: String,
+        provider_ids: serde_json::Value,
+    }
+    let rows = sqlx::query_as::<_, Row>(
+        r#"SELECT e.extra_data->'LinlangEmbyImport'->>'ItemId' AS source_item_id,
+                  e.primary_version_id AS version_id,
+                  e.id AS entity_id,
+                  e.library_id,
+                  e.type AS media_type,
+                  e.user_data_key,
+                  e.provider_ids
+             FROM media_entities e
+            WHERE e.primary_version_id IS NOT NULL
+              AND e.extra_data->'LinlangEmbyImport'->>'ServerId' = $1
+              AND e.extra_data->'LinlangEmbyImport'->>'ItemId' = ANY($2)
+            ORDER BY e.date_created ASC, e.id ASC"#,
+    )
+    .bind(source_server_id)
+    .bind(source_item_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut map: HashMap<String, Vec<MigrationMediaCandidate>> = HashMap::new();
+    for r in rows {
+        map.entry(r.source_item_id)
+            .or_default()
+            .push(MigrationMediaCandidate {
+                version_id: r.version_id,
+                entity_id: r.entity_id,
+                library_id: r.library_id,
+                media_type: r.media_type,
+                user_data_key: r.user_data_key,
+                provider_ids: r.provider_ids,
+            });
+    }
+    Ok(map)
+}
+
+/// Resolves remapped physical file paths to candidate versions with their
+/// library, media type, canonical key, and provider IDs (preserving cross-library
+/// candidates so callers can disambiguate or detect ambiguity).
+pub async fn version_candidates_by_paths(
     pool: &PgPool,
     paths: &[String],
-) -> AppResult<HashMap<String, Uuid>> {
+) -> AppResult<HashMap<String, Vec<MigrationMediaCandidate>>> {
     if paths.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = sqlx::query_as::<_, (String, Uuid)>(
-        r#"SELECT DISTINCT ON (path) path, id
-             FROM media_versions
-            WHERE path = ANY($1)
-            ORDER BY path, date_modified DESC, id"#,
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        path: String,
+        version_id: Uuid,
+        entity_id: Uuid,
+        library_id: Uuid,
+        media_type: String,
+        user_data_key: String,
+        provider_ids: serde_json::Value,
+    }
+    let rows = sqlx::query_as::<_, Row>(
+        r#"SELECT v.path,
+                  v.id AS version_id,
+                  e.id AS entity_id,
+                  v.library_id,
+                  e.type AS media_type,
+                  e.user_data_key,
+                  e.provider_ids
+             FROM media_versions v
+             JOIN media_entities e ON e.id = v.entity_id
+            WHERE v.path = ANY($1)
+            ORDER BY v.date_modified DESC, v.id ASC"#,
     )
     .bind(paths)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().collect())
+
+    let mut map: HashMap<String, Vec<MigrationMediaCandidate>> = HashMap::new();
+    for r in rows {
+        map.entry(r.path)
+            .or_default()
+            .push(MigrationMediaCandidate {
+                version_id: r.version_id,
+                entity_id: r.entity_id,
+                library_id: r.library_id,
+                media_type: r.media_type,
+                user_data_key: r.user_data_key,
+                provider_ids: r.provider_ids,
+            });
+    }
+    Ok(map)
 }
 
-/// Resolve trusted movie provider identities to one playable version. Path
-/// and source-item matches should be preferred by callers because the same
-/// work may legitimately exist in multiple libraries.
-pub async fn movie_version_ids_by_provider(
+/// Resolves `(media_type, provider_lower, external_id_lower)` queries for
+/// Movie / Series entities via `media_entity_provider_ids`.
+pub async fn entity_candidates_by_providers(
     pool: &PgPool,
-    identities: &[(String, String)],
-) -> AppResult<HashMap<(String, String), Uuid>> {
-    if identities.is_empty() {
+    queries: &[(String, String, String)],
+) -> AppResult<HashMap<(String, String, String), Vec<MigrationMediaCandidate>>> {
+    if queries.is_empty() {
         return Ok(HashMap::new());
     }
-    let providers: Vec<String> = identities.iter().map(|value| value.0.clone()).collect();
-    let external_ids: Vec<String> = identities.iter().map(|value| value.1.clone()).collect();
-    let rows = sqlx::query_as::<_, (String, String, Uuid)>(
-        r#"SELECT DISTINCT ON (identity.provider, identity.external_id)
-                  identity.provider, identity.external_id, version.id
-             FROM UNNEST($1::text[], $2::text[]) AS identity(provider, external_id)
-             JOIN media_entity_provider_ids provider_id
-               ON LOWER(provider_id.provider) = LOWER(identity.provider)
-              AND LOWER(provider_id.external_id) = LOWER(identity.external_id)
-              AND provider_id.media_type = 'Movie'
-             JOIN media_versions version ON version.entity_id = provider_id.entity_id
-            ORDER BY identity.provider, identity.external_id,
-                     version.date_modified DESC, version.id"#,
+    let media_types: Vec<String> = queries.iter().map(|(t, _, _)| t.clone()).collect();
+    let providers: Vec<String> = queries.iter().map(|(_, p, _)| p.clone()).collect();
+    let ext_ids: Vec<String> = queries.iter().map(|(_, _, e)| e.clone()).collect();
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        media_type: String,
+        provider: String,
+        external_id: String,
+        version_id: Uuid,
+        entity_id: Uuid,
+        library_id: Uuid,
+        user_data_key: String,
+        provider_ids: serde_json::Value,
+    }
+    let rows = sqlx::query_as::<_, Row>(
+        r#"SELECT q.media_type,
+                  q.provider,
+                  q.external_id,
+                  e.primary_version_id AS version_id,
+                  e.id AS entity_id,
+                  e.library_id,
+                  e.user_data_key,
+                  e.provider_ids
+             FROM UNNEST($1::text[], $2::text[], $3::text[]) AS q(media_type, provider, external_id)
+             JOIN media_entity_provider_ids p
+               ON p.media_type = q.media_type
+              AND LOWER(p.provider) = LOWER(q.provider)
+              AND LOWER(p.external_id) = LOWER(q.external_id)
+             JOIN media_entities e ON e.id = p.entity_id
+            WHERE e.primary_version_id IS NOT NULL
+            ORDER BY e.date_created ASC, e.id ASC"#,
     )
+    .bind(&media_types)
     .bind(&providers)
-    .bind(&external_ids)
+    .bind(&ext_ids)
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(provider, external_id, id)| ((provider, external_id), id))
-        .collect())
+
+    let mut map: HashMap<(String, String, String), Vec<MigrationMediaCandidate>> = HashMap::new();
+    for r in rows {
+        let key = (
+            r.media_type.clone(),
+            r.provider.to_ascii_lowercase(),
+            r.external_id.to_ascii_lowercase(),
+        );
+        map.entry(key).or_default().push(MigrationMediaCandidate {
+            version_id: r.version_id,
+            entity_id: r.entity_id,
+            library_id: r.library_id,
+            media_type: r.media_type,
+            user_data_key: r.user_data_key,
+            provider_ids: r.provider_ids,
+        });
+    }
+    Ok(map)
+}
+
+/// Resolves Season and Episode candidates via parent `Series` provider bindings
+/// with SQL-side filtering by `(media_type, parent_index_number, index_number)`
+/// so large shows do not materialize unrelated episodes.
+pub type TvChildProviderQuery = (String, String, String, Option<i32>, Option<i32>);
+
+pub async fn tv_child_candidates_by_series_providers(
+    pool: &PgPool,
+    queries: &[TvChildProviderQuery],
+) -> AppResult<Vec<TvChildMigrationCandidate>> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let providers: Vec<String> = queries.iter().map(|(p, _, _, _, _)| p.clone()).collect();
+    let ext_ids: Vec<String> = queries.iter().map(|(_, e, _, _, _)| e.clone()).collect();
+    let media_types: Vec<String> = queries.iter().map(|(_, _, t, _, _)| t.clone()).collect();
+    let parent_indices: Vec<Option<i32>> = queries.iter().map(|(_, _, _, p, _)| *p).collect();
+    let child_indices: Vec<Option<i32>> = queries.iter().map(|(_, _, _, _, i)| *i).collect();
+    let rows = sqlx::query_as::<_, TvChildMigrationCandidate>(
+        r#"SELECT LOWER(sp.provider) AS series_provider,
+                  LOWER(sp.external_id) AS series_external_id,
+                  child.primary_version_id AS version_id,
+                  child.id AS entity_id,
+                  child.library_id,
+                  child.type AS media_type,
+                  child.parent_index_number,
+                  child.index_number,
+                  child.user_data_key,
+                  se.provider_ids AS series_provider_ids,
+                  child.provider_ids AS provider_ids
+             FROM UNNEST($1::text[], $2::text[], $3::text[], $4::integer[], $5::integer[])
+                  AS q(provider, external_id, media_type, parent_index_number, index_number)
+             JOIN media_entity_provider_ids sp
+               ON sp.media_type = 'Series'
+              AND LOWER(sp.provider) = LOWER(q.provider)
+              AND LOWER(sp.external_id) = LOWER(q.external_id)
+             JOIN media_entities se ON se.id = sp.entity_id
+             JOIN media_versions sv ON sv.entity_id = se.id
+             JOIN media_entities child
+               ON child.series_id = sv.id
+              AND child.type = q.media_type
+              AND child.index_number IS NOT DISTINCT FROM q.index_number
+              AND (
+                  q.media_type = 'Season'
+                  OR child.parent_index_number IS NOT DISTINCT FROM q.parent_index_number
+              )
+            WHERE child.primary_version_id IS NOT NULL
+            ORDER BY child.date_created ASC, child.id ASC"#,
+    )
+    .bind(&providers)
+    .bind(&ext_ids)
+    .bind(&media_types)
+    .bind(&parent_indices)
+    .bind(&child_indices)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Loads local playback reporting metadata for verified version UUIDs.
+pub async fn playback_history_item_meta_by_versions(
+    pool: &PgPool,
+    version_ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, PlaybackHistoryItemMeta>> {
+    if version_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, PlaybackHistoryItemMeta>(
+        r#"SELECT mv.id AS item_id,
+                  mv.public_id::TEXT AS item_public_id,
+                  mv.entity_id,
+                  me.series_id,
+                  se.name AS series_name
+             FROM media_versions mv
+             JOIN media_entities me ON me.id = mv.entity_id
+             LEFT JOIN media_versions sv ON sv.id = me.series_id
+             LEFT JOIN media_entities se ON se.id = sv.entity_id
+            WHERE mv.id = ANY($1)"#,
+    )
+    .bind(version_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.item_id, r)).collect())
 }
 
 pub async fn get_by_path_in_library(

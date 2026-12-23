@@ -71,7 +71,18 @@ pub async fn store_image_blob(
     let already_existed = tokio::fs::metadata(&path)
         .await
         .is_ok_and(|metadata| metadata.is_file());
-    if !already_existed {
+    if already_existed {
+        // Refresh mtime when reusing an existing blob so the daily orphan
+        // pruner's grace window never unlinks a blob that was just re-referenced
+        // after its snapshot query completed.
+        let touch_path = path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&touch_path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        })
+        .await;
+    } else {
         let temporary = directory.join(format!(".{tag}.{}.tmp", Uuid::new_v4()));
         tokio::fs::write(&temporary, bytes).await.map_err(|error| {
             AppError::IoError(std::io::Error::new(
@@ -367,6 +378,34 @@ mod tests {
         assert!(!first.already_existed);
         assert!(second.already_existed);
         assert_eq!(first.format, "png");
+        tokio::fs::remove_dir_all(cache_dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reusing_old_blob_refreshes_mtime_for_orphan_grace_window() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("linlang-image-mtime-{}", uuid::Uuid::new_v4()));
+        let png = b"\x89PNG\r\n\x1a\nreused-blob-mtime-test";
+        let first = store_image_blob(&cache_dir, png, Some("image/png"), Some("png"))
+            .await
+            .unwrap();
+        let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&first.path)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        let reused = store_image_blob(&cache_dir, png, Some("image/png"), Some("png"))
+            .await
+            .unwrap();
+        assert!(reused.already_existed);
+        let refreshed_mtime = std::fs::metadata(&reused.path).unwrap().modified().unwrap();
+        assert!(
+            refreshed_mtime > stale_time + std::time::Duration::from_secs(3600),
+            "reusing a stale blob must refresh mtime so the daily orphan pruner grace window protects it"
+        );
         tokio::fs::remove_dir_all(cache_dir).await.unwrap();
     }
 }

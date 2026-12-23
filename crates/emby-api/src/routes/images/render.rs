@@ -189,28 +189,39 @@ pub(super) fn rendered_image_cache_path(
         ))
 }
 
-/// Looks up a rendered variant without knowing the source MIME type.  Remote
-/// person artwork only learns that type from the upstream response, but the
-/// cache extension fully identifies the rendered representation.
-pub(super) async fn read_cached_rendered_image(
+/// Looks up a rendered variant for a known source MIME type so a cached
+/// explicit format (e.g. `?format=jpg`) never cross-contaminates a default
+/// request for a different source format (e.g. a transparent PNG logo).
+pub(super) async fn read_cached_rendered_image_for_source(
     state: &ApiState,
     source_tag: &str,
+    source_mime: &str,
     q: &ImageQuery,
 ) -> Option<(Vec<u8>, String)> {
     if !q.needs_render() {
         return None;
     }
+    let path = rendered_image_cache_path(state, source_tag, source_mime, q);
+    let data = tokio::fs::read(path).await.ok()?;
+    let mime = RenderImageFormat::from_request(q.format.as_deref(), source_mime)
+        .mime()
+        .to_string();
+    Some((data, mime))
+}
 
-    for source_mime in ["image/jpeg", "image/png", "image/webp"] {
-        let path = rendered_image_cache_path(state, source_tag, source_mime, q);
-        if let Ok(data) = tokio::fs::read(path).await {
-            let mime = RenderImageFormat::from_request(q.format.as_deref(), source_mime)
-                .mime()
-                .to_string();
-            return Some((data, mime));
-        }
+/// Looks up a rendered variant when the remote source MIME is not yet known.
+/// Only unambiguous requests with an explicit `format` can safely bypass the
+/// upstream MIME check; requests without `format` wait for the persisted local
+/// copy (which carries the exact source MIME) to avoid format cross-contamination.
+pub(super) async fn read_cached_rendered_image_for_unknown_remote(
+    state: &ApiState,
+    source_tag: &str,
+    q: &ImageQuery,
+) -> Option<(Vec<u8>, String)> {
+    if !q.needs_render() || !image_format_is_supported(q.format.as_deref()) {
+        return None;
     }
-    None
+    read_cached_rendered_image_for_source(state, source_tag, "image/jpeg", q).await
 }
 
 pub(crate) async fn render_cached_stored_image(

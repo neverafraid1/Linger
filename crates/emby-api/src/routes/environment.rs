@@ -72,6 +72,9 @@ async fn validate_path(
                     directory_not_found_response(path)
                 });
             }
+            if body.validate_writable == Some(true) {
+                verify_path_writable(path, expects_file, &metadata).await?;
+            }
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         Err(error)
@@ -101,6 +104,55 @@ async fn validate_path(
     }
 }
 
+async fn verify_path_writable(
+    path: &str,
+    expects_file: bool,
+    metadata: &std::fs::Metadata,
+) -> AppResult<()> {
+    let forbidden = || AppError::PlainText {
+        status: StatusCode::FORBIDDEN,
+        message: format!("Path is not writable: {path}"),
+    };
+    if metadata.permissions().readonly() {
+        return Err(forbidden());
+    }
+    if expects_file {
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .await
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+                    forbidden()
+                }
+                _ => AppError::IoError(error),
+            })?;
+    } else {
+        let probe = std::path::Path::new(path)
+            .join(format!(".linlang-write-probe-{}", uuid::Uuid::new_v4()));
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .await
+        {
+            Ok(_) => {
+                let _ = tokio::fs::remove_file(&probe).await;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                return Err(forbidden());
+            }
+            Err(error) => return Err(AppError::IoError(error)),
+        }
+    }
+    Ok(())
+}
+
 async fn get_default_browser(Extension(auth): Extension<AuthenticatedUser>) -> AppResult<Response> {
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
@@ -120,6 +172,9 @@ async fn list_directory(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DirectoryQuery>,
 ) -> AppResult<impl IntoResponse> {
+    if !auth.is_admin {
+        return Err(AppError::Forbidden("Admin access required".into()));
+    }
     let Some(path) = q.path.as_deref() else {
         return Ok(missing_path_response());
     };
@@ -145,6 +200,9 @@ async fn list_directory_post(
     Query(q): Query<DirectoryQuery>,
     Json(body): Json<DirectoryRequestBody>,
 ) -> AppResult<impl IntoResponse> {
+    if !auth.is_admin {
+        return Err(AppError::Forbidden("Admin access required".into()));
+    }
     let Some(path) = q.path.as_deref().or(body.path.as_deref()) else {
         return Ok(missing_path_response());
     };

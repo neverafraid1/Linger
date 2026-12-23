@@ -26,7 +26,6 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
-async-stream = { workspace = true }
 reqwest = { workspace = true }
 image = { workspace = true }
 libc = { workspace = true }

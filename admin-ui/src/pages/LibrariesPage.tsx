@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   ArrowUp,
   Check,
@@ -27,7 +28,6 @@ import {
   type LibraryOptions,
 } from '../types/library'
 import LibraryOptionsEditor from '../components/LibraryOptionsEditor'
-import EmbyMigrationModal from '../components/EmbyMigrationModal'
 import SafeImage from '../components/SafeImage'
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
@@ -48,6 +48,12 @@ import { cn } from '../lib/utils'
 const LIBRARIES_CACHE_KEY = 'page:libraries'
 const IMPORT_JOBS_CACHE_KEY = 'page:libraries:jobs'
 
+import {
+  applyMigrationProgressEvent,
+  getMigrationJobBadge,
+  isLibraryMigrationJob,
+} from './embyMigrationLogic'
+
 interface Library {
   Id: string
   Name: string
@@ -65,15 +71,6 @@ interface DirectoryItem {
   Type: 'Directory' | 'File'
 }
 
-function importStateMeta(state: EmbyImportJob['State']): { label: string; tone: 'neutral' | 'accent' | 'success' | 'danger' } {
-  switch (state) {
-    case 'Queued': return { label: '等待中', tone: 'neutral' }
-    case 'Running': return { label: '导入中', tone: 'accent' }
-    case 'Completed': return { label: '已完成', tone: 'success' }
-    case 'Failed': return { label: '失败', tone: 'danger' }
-  }
-}
-
 function ImportJobsPanel({
   jobs,
   onDismiss,
@@ -81,7 +78,7 @@ function ImportJobsPanel({
   jobs: EmbyImportJob[]
   onDismiss: (job: EmbyImportJob) => void
 }) {
-  const libraryJobs = jobs.filter(job => job.Scope !== 'Users').slice(0, 10)
+  const libraryJobs = jobs.filter(isLibraryMigrationJob).slice(0, 10)
   if (libraryJobs.length === 0) return null
 
   return (
@@ -91,7 +88,7 @@ function ImportJobsPanel({
           const active = job.State === 'Queued' || job.State === 'Running'
           const percent = job.Total > 0 ? Math.min(100, Math.round((job.Processed / job.Total) * 100)) : 0
           const retryLibraries = (job.Libraries || []).filter(library => library.State !== 'Completed')
-          const state = importStateMeta(job.State)
+          const state = getMigrationJobBadge(job)
           return (
             <div key={job.Id} className="px-5 py-3.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
@@ -670,8 +667,8 @@ export default function LibrariesPage() {
   const [hasLoaded, setHasLoaded] = useState(Boolean(cachedLibraries))
   const [scanning, setScanning] = useState(false)
   const [scanningLibraryId, setScanningLibraryId] = useState<string | null>(null)
+  const navigate = useNavigate()
   const [showCreate, setShowCreate] = useState(false)
-  const [showEmbyImport, setShowEmbyImport] = useState(false)
   const [foldersLib, setFoldersLib] = useState<Library | null>(null)
   const [editingLib, setEditingLib] = useState<Library | null>(null)
   const [savingOptions, setSavingOptions] = useState(false)
@@ -697,7 +694,7 @@ export default function LibrariesPage() {
   }, [])
 
   const hasActiveLibraryImport = importJobs.some(
-    job => job.Scope !== 'Users' && (job.State === 'Queued' || job.State === 'Running'),
+    job => isLibraryMigrationJob(job) && (job.State === 'Queued' || job.State === 'Running'),
   )
   const hadActiveImportRef = useRef(false)
   hadActiveImportRef.current = hasActiveLibraryImport
@@ -709,7 +706,7 @@ export default function LibrariesPage() {
       try {
         const jobs = await api.getEmbyImportJobs()
         const nextHasActive = jobs.some(
-          job => job.Scope !== 'Users' && (job.State === 'Queued' || job.State === 'Running'),
+          job => isLibraryMigrationJob(job) && (job.State === 'Queued' || job.State === 'Running'),
         )
         knownImportJobIdsRef.current = new Set(jobs.map(job => job.Id))
         setImportJobs(jobs)
@@ -732,58 +729,27 @@ export default function LibrariesPage() {
 
   useEffect(() => {
     return subscribeAdminEvents(event => {
+      if (event.MessageType === 'AdminEventsReconnected') {
+        void loadImportJobs(false)
+        return
+      }
       if (event.MessageType !== 'EmbyMigrationProgress' || !event.Data) return
       const data = event.Data
       const jobId = typeof data.JobId === 'string' ? data.JobId : ''
       const done = data.Done === true
       const isKnown = Boolean(jobId && knownImportJobIdsRef.current.has(jobId))
       if (isKnown) {
-        const nextState = typeof data.State === 'string' ? (data.State as EmbyImportJob['State']) : undefined
         setImportJobs(current => {
           const next = current.map(entry =>
-            entry.Id === jobId
-              ? {
-                  ...entry,
-                  State: nextState ?? entry.State,
-                  Phase: typeof data.Phase === 'string' ? data.Phase : entry.Phase,
-                  CurrentName:
-                    typeof data.CurrentName === 'string'
-                      ? data.CurrentName
-                      : data.CurrentName === null
-                        ? null
-                        : entry.CurrentName,
-                  CurrentType:
-                    typeof data.CurrentType === 'string'
-                      ? data.CurrentType
-                      : data.CurrentType === null
-                        ? null
-                        : entry.CurrentType,
-                  Processed: typeof data.Processed === 'number' ? data.Processed : entry.Processed,
-                  Total: typeof data.Total === 'number' ? data.Total : entry.Total,
-                  Imported: typeof data.Imported === 'number' ? data.Imported : entry.Imported,
-                  Skipped: typeof data.Skipped === 'number' ? data.Skipped : entry.Skipped,
-                  Failed: typeof data.Failed === 'number' ? data.Failed : entry.Failed,
-                  Message: typeof data.Message === 'string' ? data.Message : entry.Message,
-                  Error:
-                    typeof data.Error === 'string'
-                      ? data.Error
-                      : data.Error === null
-                        ? null
-                        : entry.Error,
-                }
-              : entry,
+            entry.Id === jobId ? applyMigrationProgressEvent(entry, data) : entry,
           )
           setCachedView(IMPORT_JOBS_CACHE_KEY, next)
           return next
         })
       }
       if (done || !isKnown) void loadImportJobs(false)
-      if (done) {
-        invalidateLibraryRelatedCaches()
-        loadLibraries()
-      }
     })
-  }, [invalidateLibraryRelatedCaches, loadImportJobs, loadLibraries])
+  }, [loadImportJobs])
 
   useEffect(() => {
     if (!hasActiveLibraryImport) return
@@ -925,9 +891,9 @@ export default function LibrariesPage() {
         count={libraries.length}
         actions={
           <>
-            <Button variant="secondary" onClick={() => setShowEmbyImport(true)}>
+            <Button variant="secondary" onClick={() => navigate('/emby-migration')}>
               <Download className="h-4 w-4" />
-              从 Emby 导入
+              从 Emby 迁移
             </Button>
             <Button variant="secondary" onClick={handleScanAll} disabled={scanning}>
               <RefreshCw className={cn('h-4 w-4', scanning && 'animate-spin')} />
@@ -1073,19 +1039,6 @@ export default function LibrariesPage() {
           onCreated={() => {
             invalidateLibraryRelatedCaches()
             loadLibraries()
-          }}
-        />
-      )}
-
-      {showEmbyImport && (
-        <EmbyMigrationModal
-          mode="libraries"
-          onClose={() => setShowEmbyImport(false)}
-          onStarted={() => void loadImportJobs(false)}
-          onCompleted={() => {
-            invalidateLibraryRelatedCaches()
-            loadLibraries()
-            void loadImportJobs(false)
           }}
         />
       )}

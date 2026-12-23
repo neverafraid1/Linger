@@ -21,6 +21,31 @@ const SELECT_COLS: &str = r#"
     entry.overview
 "#;
 
+async fn resolve_activity_user_id(pool: &PgPool, uid: Uuid) -> AppResult<Option<i64>> {
+    if let Some(existing) = sqlx::query_scalar::<_, i64>(
+        "SELECT activity_user_id FROM activity_log_user_ids WHERE user_id = $1",
+    )
+    .bind(uid)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(Some(existing));
+    }
+    sqlx::query(
+        "INSERT INTO activity_log_user_ids (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(uid)
+    .execute(pool)
+    .await?;
+    let resolved = sqlx::query_scalar::<_, i64>(
+        "SELECT activity_user_id FROM activity_log_user_ids WHERE user_id = $1",
+    )
+    .bind(uid)
+    .fetch_optional(pool)
+    .await?;
+    Ok(resolved)
+}
+
 pub async fn insert(
     pool: &PgPool,
     name: &str,
@@ -31,33 +56,63 @@ pub async fn insert(
     short_overview: Option<&str>,
     overview: Option<&str>,
 ) -> AppResult<i64> {
-    let activity_user_id: Option<i64> = if let Some(uid) = user_id {
-        if let Some(existing) = sqlx::query_scalar::<_, i64>(
-            "SELECT activity_user_id FROM activity_log_user_ids WHERE user_id = $1",
-        )
-        .bind(uid)
-        .fetch_optional(pool)
-        .await?
-        {
-            Some(existing)
-        } else {
-            sqlx::query(
-                "INSERT INTO activity_log_user_ids (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
-            )
-            .bind(uid)
-            .execute(pool)
-            .await?;
-            sqlx::query_scalar::<_, i64>(
-                "SELECT activity_user_id FROM activity_log_user_ids WHERE user_id = $1",
-            )
-            .bind(uid)
-            .fetch_optional(pool)
-            .await?
-        }
-    } else {
-        None
+    let activity_user_id = match user_id {
+        Some(uid) => resolve_activity_user_id(pool, uid).await?,
+        None => None,
     };
+    insert_row(
+        pool,
+        name,
+        log_type,
+        user_id,
+        activity_user_id,
+        item_id,
+        severity,
+        short_overview,
+        overview,
+    )
+    .await
+}
 
+/// Insert an activity entry for a user that has already been removed from
+/// `users`: preserves the stable numeric `activity_user_id` while writing
+/// `user_id = NULL` so the `activity_log_user_id_fkey` constraint is satisfied.
+pub async fn insert_for_deleted_user(
+    pool: &PgPool,
+    name: &str,
+    log_type: &str,
+    deleted_user_id: Uuid,
+    severity: &str,
+    short_overview: Option<&str>,
+    overview: Option<&str>,
+) -> AppResult<i64> {
+    let activity_user_id = resolve_activity_user_id(pool, deleted_user_id).await?;
+    insert_row(
+        pool,
+        name,
+        log_type,
+        None,
+        activity_user_id,
+        None,
+        severity,
+        short_overview,
+        overview,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_row(
+    pool: &PgPool,
+    name: &str,
+    log_type: &str,
+    user_id: Option<Uuid>,
+    activity_user_id: Option<i64>,
+    item_id: Option<Uuid>,
+    severity: &str,
+    short_overview: Option<&str>,
+    overview: Option<&str>,
+) -> AppResult<i64> {
     let id: i64 = sqlx::query_scalar(
         r#"INSERT INTO activity_log
                 (name, type, user_id, activity_user_id, item_id, severity, short_overview, overview)

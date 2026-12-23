@@ -30,9 +30,15 @@ use emby_api::state::{ApiState, LibraryScanRequest, ServerControl};
 use emby_core::{
     cache::RedisCache,
     config::{
-        AppConfig, DEFAULT_FS_WATCHER_CHANNEL_BUFFER, DEFAULT_MAX_CONCURRENT_TRANSCODES,
-        DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT, DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,
-        DEFAULT_SERVER_NAME, auto_probe_concurrency, normalize_hardware_acceleration,
+        AppConfig, DEFAULT_FS_WATCHER_CHANNEL_BUFFER, DEFAULT_ITEM_DETAIL_CACHE_LIMIT,
+        DEFAULT_MAX_CONCURRENT_TRANSCODES, DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT,
+        DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS, DEFAULT_SERVER_NAME,
+        MAX_CONCURRENT_TRANSCODES_LIMIT, MAX_DATABASE_MAX_CONNECTIONS,
+        MAX_IMAGE_RENDER_CONCURRENCY, MAX_ITEM_DETAIL_CACHE_LIMIT, MAX_ITEM_DTO_CONCURRENCY,
+        MAX_PASSWORD_VERIFICATION_CONCURRENCY, MIN_DATABASE_MAX_CONNECTIONS,
+        MIN_ITEM_DETAIL_CACHE_LIMIT, auto_probe_concurrency, database_max_connections_env_override,
+        default_image_render_concurrency, default_item_dto_concurrency,
+        default_password_verification_concurrency, normalize_hardware_acceleration,
     },
     linlang_build_revision, linlang_version,
     state::{AppState, FsEvent, non_empty_config_value},
@@ -66,7 +72,7 @@ mod video_previews;
 #[tokio::main]
 async fn main() {
     // 1. Load configuration
-    let config = match AppConfig::from_env() {
+    let mut config = match AppConfig::from_env() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("FATAL: Failed to load configuration: {e}");
@@ -91,7 +97,7 @@ async fn main() {
 
     // 3. Connect to PostgreSQL
     info!("Connecting to PostgreSQL...");
-    let pool = match create_pool(&config.database_url, config.database_max_connections).await {
+    let mut pool = match create_pool(&config.database_url, config.database_max_connections).await {
         Ok(p) => {
             info!(
                 max_connections = config.database_max_connections,
@@ -137,7 +143,45 @@ async fn main() {
         error!("FATAL: Cannot create required data directories: {error}");
         std::process::exit(1);
     }
-    // 7. Build AppState
+    // 7. Load persisted runtime settings from PostgreSQL once so database pool
+    // sizing and runtime concurrency gates are configured before building state.
+    let (settings, settings_loaded) = match emby_db::repo::settings::get_all(&pool).await {
+        Ok(settings) => (settings, true),
+        Err(error) => {
+            warn!("Cannot load persisted runtime settings: {error}");
+            (std::collections::HashMap::new(), false)
+        }
+    };
+    if database_max_connections_env_override().is_none()
+        && let Some(configured_max) = settings
+            .get("database_max_connections")
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| {
+                (MIN_DATABASE_MAX_CONNECTIONS..=MAX_DATABASE_MAX_CONNECTIONS).contains(value)
+            })
+        && configured_max != config.database_max_connections
+    {
+        match create_pool(&config.database_url, configured_max).await {
+            Ok(resized_pool) => {
+                pool.close().await;
+                pool = resized_pool;
+                config.database_max_connections = configured_max;
+                info!(
+                    max_connections = configured_max,
+                    "Applied persisted PostgreSQL pool size"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    requested = configured_max,
+                    %error,
+                    "Cannot resize PostgreSQL pool to persisted setting; keeping bootstrap pool"
+                );
+            }
+        }
+    }
+
+    // 8. Build AppState
     let redis_cache = match config.redis_url.as_deref().map(str::trim) {
         Some(url) if !url.is_empty() => {
             match RedisCache::connect(url, &config.redis_key_prefix).await {
@@ -169,16 +213,12 @@ async fn main() {
         .with_webhook_sender(webhook_tx)
         .with_scrobble_sender(scrobble_tx)
         .with_playback_reporting_queue(playback_reporting_queue.clone());
-
-    // 8. Load persisted runtime settings from PostgreSQL once and apply them
-    // to TranscodeManager, hardware acceleration, and RuntimeConfig.
-    let (settings, settings_loaded) = match emby_db::repo::settings::get_all(&pool).await {
-        Ok(settings) => (settings, true),
-        Err(error) => {
-            warn!("Cannot load persisted runtime settings: {error}");
-            (std::collections::HashMap::new(), false)
-        }
-    };
+    let item_detail_cache_limit = settings
+        .get("item_detail_cache_limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (MIN_ITEM_DETAIL_CACHE_LIMIT..=MAX_ITEM_DETAIL_CACHE_LIMIT).contains(value))
+        .unwrap_or(DEFAULT_ITEM_DETAIL_CACHE_LIMIT);
+    app_state.set_item_detail_cache_limit(item_detail_cache_limit);
     let configured_log_level = settings.get("log_level").cloned();
     let log_retention_days = if settings_loaded {
         resolve_log_retention_days(Ok::<_, std::convert::Infallible>(
@@ -202,7 +242,7 @@ async fn main() {
     let max_concurrent_transcodes = settings
         .get("max_concurrent_transcodes")
         .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=64).contains(value))
+        .filter(|value| (1..=MAX_CONCURRENT_TRANSCODES_LIMIT).contains(value))
         .unwrap_or(DEFAULT_MAX_CONCURRENT_TRANSCODES);
     info!(max_concurrent_transcodes, "Configured transcode capacity");
     let transcode_manager = Arc::new(TranscodeManager::with_max_concurrent(
@@ -262,6 +302,31 @@ async fn main() {
         .with_clouddrive(Arc::clone(&clouddrive_service))
         .with_scrobble(Arc::clone(&scrobble_state))
         .with_playback_reporting(Arc::clone(&playback_reporting_state));
+    let image_render_concurrency = settings
+        .get("image_render_concurrency")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=MAX_IMAGE_RENDER_CONCURRENCY).contains(value))
+        .unwrap_or_else(default_image_render_concurrency);
+    let item_dto_concurrency = settings
+        .get("item_dto_concurrency")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=MAX_ITEM_DTO_CONCURRENCY).contains(value))
+        .unwrap_or_else(default_item_dto_concurrency);
+    let password_verification_concurrency = settings
+        .get("password_verification_concurrency")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=MAX_PASSWORD_VERIFICATION_CONCURRENCY).contains(value))
+        .unwrap_or_else(default_password_verification_concurrency);
+    api_state.set_image_render_concurrency(image_render_concurrency);
+    api_state.set_item_dto_concurrency(item_dto_concurrency);
+    api_state.set_password_verification_concurrency(password_verification_concurrency);
+    info!(
+        item_detail_cache_limit,
+        image_render_concurrency,
+        item_dto_concurrency,
+        password_verification_concurrency,
+        "Configured runtime concurrency and cache limits"
+    );
 
     // Backfill Chinese pinyin search tokens & A–Z sort keys for pre-existing rows
     // in the background so server startup stays non-blocking.

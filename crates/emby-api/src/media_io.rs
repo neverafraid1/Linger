@@ -19,6 +19,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+/// Read buffer capacity for high-throughput media streaming, downloads, HLS
+/// segments, and backup transfers. Using 256 KiB instead of `ReaderStream`'s
+/// 4 KiB default cuts Tokio blocking-pool dispatches and `read()` syscalls by
+/// 64× under 100+ concurrent video streams.
+pub(crate) const MEDIA_STREAM_BUFFER_BYTES: usize = 256 * 1024;
+
 /// Removes an unpublished temporary file on error, timeout or cancellation.
 pub(crate) struct TempFileGuard {
     path: Option<PathBuf>,

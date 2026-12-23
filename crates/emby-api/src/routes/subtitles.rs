@@ -768,7 +768,11 @@ fn apply_subtitle_window(data: Vec<u8>, requested_format: &str, window: Subtitle
         Err(error) => return error.into_bytes(),
     };
 
-    let normalized = text.replace("\r\n", "\n");
+    let normalized = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let start_ticks = window.start_ticks.unwrap_or(0).max(0);
     let end_ticks = window
         .end_ticks
@@ -1101,23 +1105,25 @@ struct RemoteSubtitleQuery {
     is_hearing_impaired: Option<bool>,
 }
 
+async fn require_subtitle_downloading(state: &ApiState, user_id: Uuid) -> AppResult<()> {
+    if let Some(user_name) =
+        crate::routes::access::policy_denied_user_name(state, user_id, "EnableSubtitleDownloading")
+            .await?
+    {
+        return Err(AppError::Forbidden(format!(
+            "User {user_name} does not have access to SubtitleDownloading feature."
+        )));
+    }
+    Ok(())
+}
+
 async fn download_remote_subtitle(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, subtitle_id)): Path<(String, String)>,
     Query(q): Query<RemoteSubtitleQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if let Some(user_name) = crate::routes::access::policy_denied_user_name(
-        &state,
-        auth.user_id,
-        "EnableSubtitleDownloading",
-    )
-    .await?
-    {
-        return Err(AppError::Forbidden(format!(
-            "User {user_name} does not have access to SubtitleDownloading feature."
-        )));
-    }
+    require_subtitle_downloading(&state, auth.user_id).await?;
     let item_id = resolve_media_resource_id_cached(&state, &id)
         .await?
         .ok_or_else(|| AppError::PlainText {
@@ -1182,9 +1188,10 @@ async fn download_remote_subtitle(
 
 async fn download_provider_subtitle(
     State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     Path(subtitle_id): Path<String>,
 ) -> AppResult<Response> {
+    require_subtitle_downloading(&state, auth.user_id).await?;
     if !valid_remote_subtitle_id(&subtitle_id) || !opensubtitles_is_configured(&state).await {
         return Err(unavailable_remote_subtitle_error());
     }
@@ -1639,5 +1646,29 @@ mod tests {
         );
         assert!(text.contains("00:00:01.000 --> 00:00:03.500"));
         assert!(text.contains("Hello\nWorld"));
+    }
+
+    #[test]
+    fn subtitle_window_handles_utf8_bom_and_cr_line_endings() {
+        let input = "\u{feff}00:59.000 --> 01:00.000\rbefore\r\r01:20.500 --> 01:21.500\rkept\r";
+        let output = apply_subtitle_window(
+            input.as_bytes().to_vec(),
+            "vtt",
+            SubtitleWindow {
+                start_ticks: Some(800_000_000),
+                end_ticks: None,
+                copy_timestamps: false,
+            },
+        );
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            !text.contains("before"),
+            "BOM/CR cue before window must be dropped: {text:?}"
+        );
+        assert!(
+            text.contains("00:00.500 --> 00:01.500"),
+            "CR-separated cue inside window must be rebased: {text:?}"
+        );
+        assert!(text.contains("kept"));
     }
 }

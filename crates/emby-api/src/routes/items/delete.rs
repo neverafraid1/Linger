@@ -410,12 +410,11 @@ pub(super) async fn delete_item_by_id(
     auth: &AuthenticatedUser,
     item_id: Uuid,
 ) -> AppResult<()> {
-    if emby_db::repo::collections::get_by_id(&state.db, item_id)
-        .await?
-        .is_some()
-    {
-        if !auth.is_admin {
-            return Err(AppError::Forbidden("Admin access required".into()));
+    if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
+        if !auth.is_admin && collection.user_id != Some(auth.user_id) {
+            return Err(AppError::Forbidden(
+                "Cannot manage another user's collection".into(),
+            ));
         }
         let removed_images = emby_db::repo::collections::delete(&state.db, item_id).await?;
         crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;

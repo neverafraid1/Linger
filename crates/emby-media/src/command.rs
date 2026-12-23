@@ -85,8 +85,11 @@ pub fn supports_rw_timeout(input: &str) -> bool {
 pub fn build_stream_args(params: &TranscodeParams) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
 
-    // Seek before input for efficiency
-    if let Some(start) = params.start_time_secs {
+    // Seek before input for efficiency (ignore non-positive / non-finite offsets)
+    if let Some(start) = params
+        .start_time_secs
+        .filter(|start| start.is_finite() && *start > 0.0)
+    {
         args.extend(["-ss".into(), format!("{start:.3}")]);
     }
 
@@ -941,5 +944,21 @@ mod tests {
                 .any(|pair| pair == ["-movflags", "frag_keyframe+empty_moov+default_base_moof"]),
             "Direct pipe mp4 must emit fragmented movflags: {args:?}"
         );
+    }
+
+    #[test]
+    fn build_stream_args_ignores_non_positive_and_non_finite_start_times() {
+        for bad_start in [-5.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let args = build_stream_args(&TranscodeParams {
+                input: "/media/movie.mkv".into(),
+                start_time_secs: Some(bad_start),
+                container: "mpegts".into(),
+                ..Default::default()
+            });
+            assert!(
+                !args.iter().any(|a| a == "-ss"),
+                "Invalid start_time_secs {bad_start:?} must not emit -ss: {args:?}"
+            );
+        }
     }
 }

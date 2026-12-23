@@ -15,7 +15,7 @@ use tracing::debug;
 
 use crate::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
-    RemoteImageResult, shared_http_client,
+    RemoteImageResult, shared_http_client, validate_numeric_external_id,
 };
 
 const FANART_BASE: &str = "https://webservice.fanart.tv/v3";
@@ -125,8 +125,12 @@ impl MetadataProvider for FanartProvider {
         let series_id = hierarchy.first().copied().unwrap_or(external_id);
         let season_number = hierarchy.get(1).and_then(|value| value.parse::<i32>().ok());
         let path = match media_type {
-            MediaType::Movie => format!("/movies/{external_id}"),
+            MediaType::Movie => {
+                let movie_id = validate_numeric_external_id(external_id, "FanArt movie")?;
+                format!("/movies/{movie_id}")
+            }
             MediaType::Series | MediaType::Season | MediaType::Episode => {
+                let series_id = validate_numeric_external_id(series_id, "FanArt TV")?;
                 format!("/tv/{series_id}")
             }
             MediaType::Person => return Ok(vec![]),

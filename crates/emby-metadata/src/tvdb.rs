@@ -17,6 +17,7 @@ use tracing::debug;
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
     MetadataSearchResult, PersonInfo, RemoteImageResult, shared_http_client,
+    validate_numeric_external_id,
 };
 
 const TVDB_BASE: &str = "https://api4.thetvdb.com/v4";
@@ -602,6 +603,7 @@ impl TvdbProvider {
             source_name: Option<String>,
         }
 
+        let external_id = validate_numeric_external_id(external_id, "TVDB movie")?;
         let response: Response = self
             .get(&format!("/movies/{external_id}/extended?short=true"))
             .await?;
@@ -875,6 +877,7 @@ impl MetadataProvider for TvdbProvider {
             }
         }
 
+        let external_id = validate_numeric_external_id(external_id, "TVDB series")?;
         let path = format!("/series/{external_id}/extended");
 
         #[derive(Deserialize)]
@@ -917,17 +920,6 @@ impl MetadataProvider for TvdbProvider {
             name: String,
         }
         #[derive(Deserialize)]
-        struct TvdbCharacter {
-            name: Option<String>,
-            #[serde(rename = "type")]
-            char_type: Option<i32>,
-            role: Option<String>,
-            sort: Option<i32>,
-            image: Option<String>,
-            #[serde(rename = "peopleId")]
-            people_id: Option<i64>,
-        }
-        #[derive(Deserialize)]
         struct TvdbSeason {
             number: i32,
         }
@@ -952,25 +944,7 @@ impl MetadataProvider for TvdbProvider {
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tvdb".into(), external_id.to_string());
 
-        // Characters: type 1 = actor, type 3 = director
-        let actors: Vec<PersonInfo> = series
-            .characters
-            .iter()
-            .filter(|c| c.char_type == Some(1))
-            .map(|c| PersonInfo {
-                name: c.name.clone().unwrap_or_default(),
-                role: c.role.clone(),
-                order: c.sort,
-                image_url: c.image.clone(),
-                provider_ids: {
-                    let mut m = HashMap::new();
-                    if let Some(pid) = c.people_id {
-                        m.insert("TvdbPerson".into(), pid.to_string());
-                    }
-                    m
-                },
-            })
-            .collect();
+        let (actors, directors) = parse_tvdb_characters(&series.characters);
 
         let season_count = series
             .seasons
@@ -990,6 +964,7 @@ impl MetadataProvider for TvdbProvider {
             community_rating: emby_community_rating(series.score),
             genres: series.genres.into_iter().map(|g| g.name).collect(),
             studios: series.companies.into_iter().map(|c| c.name).collect(),
+            directors,
             actors,
             season_count,
             provider_ids,
@@ -1043,6 +1018,7 @@ impl MetadataProvider for TvdbProvider {
             MediaType::Series => "series",
             MediaType::Season | MediaType::Episode | MediaType::Person => return Ok(Vec::new()),
         };
+        let external_id = validate_numeric_external_id(external_id, "TVDB")?;
         let path = format!("/{entity}/{external_id}/artworks");
 
         #[derive(Deserialize)]
@@ -1104,6 +1080,7 @@ impl MetadataProvider for TvdbProvider {
         external_id: &str,
         _language: Option<&str>,
     ) -> AppResult<Vec<EpisodeCatalogEntry>> {
+        let external_id = validate_numeric_external_id(external_id, "TVDB series")?;
         #[derive(Deserialize)]
         struct Response {
             data: Episodes,
@@ -1175,13 +1152,93 @@ impl MetadataProvider for TvdbProvider {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TvdbCharacter {
+    /// Character/role name in TVDB v4 (e.g. "Walter White")
+    name: Option<String>,
+    /// Real person name in TVDB v4 (e.g. "Bryan Cranston")
+    #[serde(rename = "personName")]
+    person_name: Option<String>,
+    #[serde(rename = "peopleType")]
+    people_type: Option<String>,
+    /// TVDB v4 people type ID: 1 = Director, 3 = Actor
+    #[serde(rename = "type")]
+    char_type: Option<i32>,
+    sort: Option<i32>,
+    image: Option<String>,
+    #[serde(rename = "personImgURL")]
+    person_img_url: Option<String>,
+    #[serde(rename = "peopleId")]
+    people_id: Option<i64>,
+}
+
+fn parse_tvdb_characters(characters: &[TvdbCharacter]) -> (Vec<PersonInfo>, Vec<PersonInfo>) {
+    let mut actors = Vec::new();
+    let mut directors = Vec::new();
+    for c in characters {
+        let is_actor = c.char_type == Some(3)
+            || c.people_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("Actor"));
+        let is_director = c.char_type == Some(1)
+            || c.people_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("Director"));
+        if !is_actor && !is_director {
+            continue;
+        }
+        let Some(person_name) = c
+            .person_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let role = is_actor
+            .then(|| {
+                c.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let image_url = c
+            .person_img_url
+            .as_deref()
+            .or(c.image.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut provider_ids = HashMap::new();
+        if let Some(pid) = c.people_id {
+            provider_ids.insert("TvdbPerson".into(), pid.to_string());
+        }
+        let info = PersonInfo {
+            name: person_name,
+            role,
+            order: c.sort,
+            image_url,
+            provider_ids,
+        };
+        if is_actor {
+            actors.push(info);
+        } else if is_director {
+            directors.push(info);
+        }
+    }
+    (actors, directors)
+}
+
 #[cfg(test)]
 mod shared_limiter_tests {
     use std::sync::Arc;
 
     use tokio::sync::Semaphore;
 
-    use super::TvdbProvider;
+    use super::{TvdbCharacter, TvdbProvider, parse_tvdb_characters};
 
     #[test]
     fn can_replace_the_instance_rate_limiter() {
@@ -1211,5 +1268,46 @@ mod shared_limiter_tests {
     #[test]
     fn translation_language_preserves_unknown_provider_codes() {
         assert_eq!(TvdbProvider::translation_language(Some("nld")), "nld");
+    }
+
+    #[test]
+    fn parses_tvdb_v4_characters_for_actors_and_directors() {
+        let characters: Vec<TvdbCharacter> = serde_json::from_value(serde_json::json!([
+            {
+                "type": 3,
+                "peopleType": "Actor",
+                "personName": "Bryan Cranston",
+                "name": "Walter White",
+                "sort": 1,
+                "personImgURL": "https://artworks.thetvdb.com/bryan.jpg",
+                "peopleId": 12345
+            },
+            {
+                "type": 1,
+                "peopleType": "Director",
+                "personName": "Vince Gilligan",
+                "name": null,
+                "sort": 0,
+                "peopleId": 67890
+            }
+        ]))
+        .unwrap();
+
+        let (actors, directors) = parse_tvdb_characters(&characters);
+        assert_eq!(actors.len(), 1);
+        assert_eq!(actors[0].name, "Bryan Cranston");
+        assert_eq!(actors[0].role.as_deref(), Some("Walter White"));
+        assert_eq!(
+            actors[0].image_url.as_deref(),
+            Some("https://artworks.thetvdb.com/bryan.jpg")
+        );
+        assert_eq!(
+            actors[0].provider_ids.get("TvdbPerson").map(String::as_str),
+            Some("12345")
+        );
+
+        assert_eq!(directors.len(), 1);
+        assert_eq!(directors[0].name, "Vince Gilligan");
+        assert!(directors[0].role.is_none());
     }
 }

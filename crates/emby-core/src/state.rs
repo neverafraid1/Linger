@@ -2,8 +2,9 @@ use crate::{
     cache::{RedisCache, RedisCacheError},
     concurrency::{DynamicGate, RemoteStrmThrottle},
     config::{
-        AppConfig, DEFAULT_IO_SEMAPHORE_LIMIT, DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT,
-        DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS, auto_probe_concurrency,
+        AppConfig, DEFAULT_IO_SEMAPHORE_LIMIT, DEFAULT_ITEM_DETAIL_CACHE_LIMIT,
+        DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT, DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,
+        MAX_ITEM_DETAIL_CACHE_LIMIT, MIN_ITEM_DETAIL_CACHE_LIMIT, auto_probe_concurrency,
     },
 };
 use bytes::Bytes;
@@ -11,7 +12,7 @@ use dashmap::{DashMap, DashSet};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -25,11 +26,6 @@ const LOCAL_SHARED_SESSION_TTL: Duration = Duration::from_secs(5);
 const LOCAL_SESSION_CACHE_LIMIT: usize = 16_384;
 const LOCAL_DEVICE_DISABLED_CACHE_LIMIT: usize = 16_384;
 const LOCAL_PUBLIC_RESOURCE_ID_CACHE_LIMIT: usize = 262_144;
-// Detail JSON can be tens of KiB for a title with streams, chapters and cast.
-// Keep the process-local hot layer explicitly bounded and owned by AppState so
-// background workers (scans, metadata queue, playstate flusher) invalidate it
-// coherently alongside Redis.
-const LOCAL_ITEM_DETAIL_CACHE_LIMIT: usize = 1024;
 const RECENTLY_DELETED_PATH_TTL: Duration = Duration::from_secs(60);
 const RECENTLY_DELETED_PATH_LIMIT: usize = 4096;
 const LOG_BROADCAST_CAPACITY: usize = 512;
@@ -354,10 +350,11 @@ pub struct AppState {
     /// `public_resource_ids` and on bare-UUID lookups).
     pub media_resource_kinds: Arc<DashMap<Uuid, MediaResourceKind>>,
 
-    /// A small first-level cache for hot item detail payloads owned by
+    /// A bounded first-level cache for hot item detail payloads owned by
     /// AppState so every caller (API routes, scanner, background workers)
     /// invalidates it coherently with Redis.
     item_detail_local_cache: Arc<DashMap<String, LocalItemDetailCacheEntry>>,
+    item_detail_cache_limit: Arc<AtomicUsize>,
 
     /// A migration invokes its own index-only scan and then writes source
     /// metadata. Normal enrichment must not race those writes.
@@ -528,6 +525,7 @@ impl AppState {
             public_resource_ids: Arc::new(DashMap::new()),
             media_resource_kinds: Arc::new(DashMap::new()),
             item_detail_local_cache: Arc::new(DashMap::new()),
+            item_detail_cache_limit: Arc::new(AtomicUsize::new(DEFAULT_ITEM_DETAIL_CACHE_LIMIT)),
             active_library_imports: Arc::new(DashMap::new()),
             recently_deleted_paths: Arc::new(DashMap::new()),
             library_scan_locks: Arc::new(DashMap::new()),
@@ -1101,19 +1099,47 @@ impl AppState {
         );
     }
 
+    pub fn item_detail_cache_limit(&self) -> usize {
+        self.item_detail_cache_limit.load(Ordering::Relaxed)
+    }
+
+    pub fn set_item_detail_cache_limit(&self, limit: usize) {
+        let clamped = limit.clamp(MIN_ITEM_DETAIL_CACHE_LIMIT, MAX_ITEM_DETAIL_CACHE_LIMIT);
+        self.item_detail_cache_limit
+            .store(clamped, Ordering::Relaxed);
+        if self.item_detail_local_cache.len() > clamped {
+            let now = Instant::now();
+            self.item_detail_local_cache
+                .retain(|_, entry| entry.expires_at > now);
+            let excess = self.item_detail_local_cache.len().saturating_sub(clamped);
+            if excess > 0 {
+                let mut candidates: Vec<(Instant, String)> = self
+                    .item_detail_local_cache
+                    .iter()
+                    .map(|entry| (entry.value().expires_at, entry.key().clone()))
+                    .collect();
+                candidates.sort_by_key(|(expires_at, _)| *expires_at);
+                for (_, key) in candidates.into_iter().take(excess) {
+                    self.item_detail_local_cache.remove(&key);
+                }
+            }
+        }
+    }
+
     fn insert_local_item_detail_cache(
         &self,
         cache_key: String,
         value: LocalItemDetailCacheValue,
         ttl: Duration,
     ) {
+        let limit = self.item_detail_cache_limit();
         if !self.item_detail_local_cache.contains_key(&cache_key)
-            && self.item_detail_local_cache.len() >= LOCAL_ITEM_DETAIL_CACHE_LIMIT
+            && self.item_detail_local_cache.len() >= limit
         {
             let now = Instant::now();
             self.item_detail_local_cache
                 .retain(|_, entry| entry.expires_at > now);
-            if self.item_detail_local_cache.len() >= LOCAL_ITEM_DETAIL_CACHE_LIMIT
+            if self.item_detail_local_cache.len() >= limit
                 && let Some(key) = self
                     .item_detail_local_cache
                     .iter()
@@ -1188,6 +1214,81 @@ impl AppState {
                 ],
             )
             .await;
+    }
+
+    /// Store a shared item-detail JSON entry indexed under both the global
+    /// media read set and this specific item's invalidation set so single-item
+    /// media probes can invalidate just this title without flushing the global
+    /// browse cache for all users.
+    pub async fn cache_item_detail_json(
+        &self,
+        item_id: Uuid,
+        key: &str,
+        value: &serde_json::Value,
+        ttl: Duration,
+    ) {
+        let Some(redis) = &self.redis else { return };
+        let item_index = item_detail_index_key(item_id);
+        redis
+            .set_json_indexed(
+                key,
+                value,
+                ttl,
+                &[
+                    ("media-read-keys", MEDIA_READ_INDEX_TTL),
+                    (&item_index, MEDIA_READ_INDEX_TTL),
+                ],
+            )
+            .await;
+    }
+
+    /// Store a user-scoped item-detail JSON entry indexed under the global,
+    /// per-user, and per-item invalidation sets.
+    pub async fn cache_user_item_detail_json(
+        &self,
+        user_id: Uuid,
+        item_id: Uuid,
+        key: &str,
+        value: &serde_json::Value,
+        ttl: Duration,
+    ) {
+        let Some(redis) = &self.redis else { return };
+        let key = user_media_read_cache_key(user_id, key);
+        let user_index = format!("user-media-read-keys:{user_id}");
+        let item_index = item_detail_index_key(item_id);
+        redis
+            .set_json_indexed(
+                &key,
+                value,
+                ttl,
+                &[
+                    ("media-read-keys", MEDIA_READ_INDEX_TTL),
+                    (&user_index, MEDIA_READ_INDEX_TTL),
+                    (&item_index, MEDIA_READ_INDEX_TTL),
+                ],
+            )
+            .await;
+    }
+
+    /// Invalidate cached detail payloads for a specific set of item IDs
+    /// without clearing unrelated items or global browse/home read caches.
+    pub async fn invalidate_item_detail_caches(&self, item_ids: &[Uuid]) {
+        if item_ids.is_empty() {
+            return;
+        }
+        let markers: Vec<String> = item_ids.iter().map(|id| format!(":{id}")).collect();
+        self.item_detail_local_cache.retain(|key, _| {
+            !markers
+                .iter()
+                .any(|marker| key.ends_with(marker) || key.contains(&format!("{marker}:")))
+        });
+        let Some(redis) = &self.redis else { return };
+        for item_id in item_ids {
+            let item_index = item_detail_index_key(*item_id);
+            redis
+                .delete_indexed_members(&item_index, &["media-read-keys"])
+                .await;
+        }
     }
 
     pub async fn invalidate_media_read_cache(&self) {
@@ -1339,6 +1440,10 @@ fn device_session_index_key(device_id: &str) -> String {
 
 fn user_media_read_cache_key(user_id: Uuid, key: &str) -> String {
     format!("user-media:{user_id}:{key}")
+}
+
+fn item_detail_index_key(item_id: Uuid) -> String {
+    format!("item-detail-keys:{item_id}")
 }
 
 fn canonical_delete_suppression_key(path: &std::path::Path) -> String {
@@ -1538,5 +1643,84 @@ mod tests {
             now + std::time::Duration::from_secs(61),
             ttl,
         ));
+    }
+
+    #[tokio::test]
+    async fn item_detail_cache_limit_and_scoped_invalidation_preserve_unrelated_items() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
+            .unwrap();
+        let config = crate::config::AppConfig {
+            database_url: "postgres://postgres:postgres@127.0.0.1:1/unused".into(),
+            database_max_connections: 2,
+            redis_url: None,
+            redis_key_prefix: "test".into(),
+            server_host: "127.0.0.1".into(),
+            server_port: 8096,
+            ffmpeg_path: std::path::PathBuf::from("ffmpeg"),
+            ffprobe_path: std::path::PathBuf::from("ffprobe"),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "test-server".into(),
+            web_dir: None,
+        };
+        let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(4);
+        let (state, _act_rx, _prog_rx) = super::AppState::new(pool, config, fs_tx, None);
+
+        let user_id = Uuid::new_v4();
+        let item_a = Uuid::new_v4();
+        let item_b = Uuid::new_v4();
+        let ttl = std::time::Duration::from_secs(60);
+
+        state.cache_item_detail_locally(
+            format!("item-detail:shared:{item_a}"),
+            serde_json::json!({"id": "a"}),
+            ttl,
+        );
+        state.cache_item_detail_response_locally(
+            format!("item-detail:local:user:{user_id}:{item_a}:fields=abc"),
+            bytes::Bytes::from_static(b"{}"),
+            ttl,
+        );
+        state.cache_item_detail_locally(
+            format!("item-detail:shared:{item_b}"),
+            serde_json::json!({"id": "b"}),
+            ttl,
+        );
+
+        state.invalidate_item_detail_caches(&[item_a]).await;
+        assert!(
+            state
+                .cached_item_detail_locally(&format!("item-detail:shared:{item_a}"))
+                .is_none()
+        );
+        assert!(
+            state
+                .cached_item_detail_response_locally(&format!(
+                    "item-detail:local:user:{user_id}:{item_a}:fields=abc"
+                ))
+                .is_none()
+        );
+        assert!(
+            state
+                .cached_item_detail_locally(&format!("item-detail:shared:{item_b}"))
+                .is_some()
+        );
+
+        // Dynamic cache limit shrinks cleanly to minimum bound (256)
+        state.set_item_detail_cache_limit(512);
+        assert_eq!(state.item_detail_cache_limit(), 512);
+        for i in 0..300 {
+            state.cache_item_detail_locally(
+                format!("item-detail:shared:{}", Uuid::from_u128(i + 1)),
+                serde_json::json!({"i": i}),
+                ttl,
+            );
+        }
+        state.set_item_detail_cache_limit(256);
+        assert_eq!(state.item_detail_cache_limit(), 256);
+        assert!(state.item_detail_local_cache.len() <= 256);
     }
 }

@@ -8,6 +8,7 @@ import { Switch } from '../components/ui/switch'
 import { formatBytes } from '../lib/format'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
+import { appendLiveLogLines, mergeBufferedLogLines, parseLogStreamMessage } from './logsLogic'
 
 const LOG_FILES_CACHE_KEY = 'page:logs:files'
 
@@ -66,6 +67,9 @@ export default function LogsPage() {
   const [lineCount, setLineCount] = useState(500)
   const containerRef = useRef<HTMLDivElement>(null)
   const contentRequest = useRef(0)
+  const loadedLogRef = useRef('')
+  const tailLoadingRef = useRef(false)
+  const pendingWsLinesRef = useRef<string[]>([])
   const followBottomRef = useRef(followBottom)
   followBottomRef.current = followBottom
   const lineCountRef = useRef(lineCount)
@@ -88,15 +92,34 @@ export default function LogsPage() {
   const loadContent = useCallback(async () => {
     if (!selectedLog) return
     const request = ++contentRequest.current
+    const switchingLog = loadedLogRef.current !== selectedLog
+    tailLoadingRef.current = true
+    pendingWsLinesRef.current = []
+    if (switchingLog) {
+      setLoading(true)
+      setLines([])
+      setTotalLines(0)
+    }
     try {
       const result = await fetchLogTail(selectedLog, lineCount)
       if (request === contentRequest.current) {
-        setLines(result.lines)
-        setTotalLines(result.total)
+        const merged = mergeBufferedLogLines(
+          result.lines,
+          result.total,
+          pendingWsLinesRef.current,
+          lineCountRef.current,
+        )
+        pendingWsLinesRef.current = []
+        tailLoadingRef.current = false
+        loadedLogRef.current = selectedLog
+        setLines(merged.lines)
+        setTotalLines(merged.total)
         setError('')
       }
     } catch (e) {
       if (request === contentRequest.current) {
+        pendingWsLinesRef.current = []
+        tailLoadingRef.current = false
         setError(e instanceof Error ? e.message : '加载日志内容失败')
       }
     } finally {
@@ -106,9 +129,6 @@ export default function LogsPage() {
 
   useEffect(() => {
     if (!selectedLog) return
-    setLoading(true)
-    setLines([])
-    setTotalLines(0)
     void loadContent()
   }, [lineCount, selectedLog, loadContent])
 
@@ -138,17 +158,16 @@ export default function LogsPage() {
         setStreamState('live')
       }
       socket.onmessage = event => {
-        try {
-          const message = JSON.parse(event.data) as { MessageType?: string; Data?: { Lines?: unknown } }
-          const nextLines =
-            message.MessageType === 'LogLines' && Array.isArray(message.Data?.Lines)
-              ? message.Data.Lines.filter((line): line is string => typeof line === 'string')
-              : []
-          if (nextLines.length === 0) return
-          setLines(current => [...current, ...nextLines].slice(-lineCountRef.current))
-          setTotalLines(current => current + nextLines.length)
-          setError('')
-        } catch {}
+        if (typeof event.data !== 'string') return
+        const nextLines = parseLogStreamMessage(event.data)
+        if (nextLines.length === 0) return
+        if (tailLoadingRef.current) {
+          pendingWsLinesRef.current.push(...nextLines)
+          return
+        }
+        setLines(current => appendLiveLogLines(current, 0, nextLines, lineCountRef.current).lines)
+        setTotalLines(current => current + nextLines.length)
+        setError('')
       }
       socket.onerror = () => {
         if (socket?.readyState === WebSocket.OPEN) socket.close()

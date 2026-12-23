@@ -126,14 +126,14 @@ fn parse_srt(content: &str) -> AppResult<Vec<SubtitleCue>> {
 }
 
 fn parse_srt_timestamp(s: &str) -> Result<(u64, u64), String> {
-    let parts: Vec<&str> = s.split(" --> ").collect();
-    if parts.len() != 2 {
-        return Err(format!("Expected 'start --> end', got: {s}"));
-    }
-    Ok((
-        srt_ts_to_ms(parts[0].trim())?,
-        srt_ts_to_ms(parts[1].trim())?,
-    ))
+    let (start, end_and_settings) = s
+        .split_once("-->")
+        .ok_or_else(|| format!("Expected 'start --> end', got: {s}"))?;
+    let end = end_and_settings
+        .split_ascii_whitespace()
+        .next()
+        .ok_or_else(|| format!("Missing cue end timestamp: {s}"))?;
+    Ok((srt_ts_to_ms(start.trim())?, srt_ts_to_ms(end)?))
 }
 
 fn srt_ts_to_ms(s: &str) -> Result<u64, String> {
@@ -368,6 +368,17 @@ fn render_vtt(cues: &[SubtitleCue]) -> String {
 // ASS/SSA (simplified — strips formatting, preserves text + timing)
 // ============================================================
 
+fn strip_ascii_prefix_ignore_case<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    (line.len() >= prefix.len()
+        && line.is_char_boundary(prefix.len())
+        && line[..prefix.len()].eq_ignore_ascii_case(prefix))
+    .then(|| &line[prefix.len()..])
+}
+
+const DEFAULT_ASS_EVENT_FORMAT: &[&str] = &[
+    "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text",
+];
+
 fn parse_ass(content: &str) -> AppResult<Vec<SubtitleCue>> {
     let normalized = content
         .strip_prefix('\u{feff}')
@@ -391,16 +402,24 @@ fn parse_ass(content: &str) -> AppResult<Vec<SubtitleCue>> {
         if !in_events {
             continue;
         }
-        if let Some(format) = line.strip_prefix("Format:") {
-            format_indices = format.split(',').map(|s| s.trim().to_lowercase()).collect();
+        if let Some(format) = strip_ascii_prefix_ignore_case(line, "Format:") {
+            format_indices = format
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
             continue;
         }
-        if let Some(dialogue) = line.strip_prefix("Dialogue:") {
-            let fields: Vec<&str> = dialogue.splitn(format_indices.len(), ',').collect();
+        if let Some(dialogue) = strip_ascii_prefix_ignore_case(line, "Dialogue:") {
+            let active_format: Vec<&str> = if format_indices.is_empty() {
+                DEFAULT_ASS_EVENT_FORMAT.to_vec()
+            } else {
+                format_indices.iter().map(String::as_str).collect()
+            };
+            let fields: Vec<&str> = dialogue.splitn(active_format.len(), ',').collect();
             let get = |name: &str| -> Option<&str> {
-                format_indices
+                active_format
                     .iter()
-                    .position(|f| f == name)
+                    .position(|f| *f == name)
                     .and_then(|i| fields.get(i).copied())
             };
 
@@ -576,5 +595,34 @@ mod tests {
         let ass_cues = parse_ass(bom_ass).unwrap();
         assert_eq!(ass_cues.len(), 1);
         assert_eq!(ass_cues[0].text, "Hello World\nNext");
+    }
+
+    #[test]
+    fn srt_parser_handles_extended_coordinates_and_tight_arrow() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,500 X1:100 X2:500 Y1:400 Y2:450\nPositioned line\n\n2\n00:00:05,000-->00:00:07,250\nTight arrow\n";
+        let cues = parse_srt(srt).unwrap();
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].start_ms, 1_000);
+        assert_eq!(cues[0].end_ms, 3_500);
+        assert_eq!(cues[0].text, "Positioned line");
+        assert_eq!(cues[1].start_ms, 5_000);
+        assert_eq!(cues[1].end_ms, 7_250);
+        assert_eq!(cues[1].text, "Tight arrow");
+    }
+
+    #[test]
+    fn ass_parser_handles_case_insensitive_headers_and_default_events_format() {
+        let mixed_case = "[events]\nformat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\ndialogue: 0,0:00:02.00,0:00:04.50,Default,,0,0,0,,Line, with comma\n";
+        let cues = parse_ass(mixed_case).unwrap();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start_ms, 2_000);
+        assert_eq!(cues[0].end_ms, 4_500);
+        assert_eq!(cues[0].text, "Line, with comma");
+
+        let no_format =
+            "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Implicit layout\n";
+        let fallback_cues = parse_ass(no_format).unwrap();
+        assert_eq!(fallback_cues.len(), 1);
+        assert_eq!(fallback_cues[0].text, "Implicit layout");
     }
 }

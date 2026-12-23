@@ -3,7 +3,9 @@ import {
   Check,
   Copy,
   Cpu,
+  Database,
   Download,
+  Gauge,
   HardDrive,
   KeyRound,
   Network,
@@ -25,7 +27,7 @@ import {
 import { copyText } from '../clipboard'
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
-import { Field, Input } from '../components/ui/input'
+import { Field, Input, NumericInput } from '../components/ui/input'
 import { AlertBanner, Badge, LoadingState, PageHeader, SectionCard } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { SwitchRow } from '../components/ui/switch'
@@ -44,7 +46,9 @@ interface SettingsSnapshot {
 
 type SettingsDraft = Partial<Pick<ServerConfiguration,
   | 'ServerName' | 'LogLevel' | 'LogFileRetentionDays' | 'PreferredMetadataLanguage' | 'MetadataCountryCode'
-  | 'MaxConcurrentTranscodes' | 'HardwareAcceleration' | 'EnableLanDiscovery' | 'LanDiscoveryAdvertiseUrl'
+  | 'MaxConcurrentTranscodes' | 'ImageRenderConcurrency' | 'ItemDetailCacheLimit'
+  | 'ItemDtoConcurrency' | 'PasswordVerificationConcurrency' | 'DatabaseMaxConnections'
+  | 'HardwareAcceleration' | 'EnableLanDiscovery' | 'LanDiscoveryAdvertiseUrl'
   | 'ScanDeleteProtectMinItems' | 'ScanDeleteProtectMaxRatioPercent' | 'OpenSubtitlesUsername' | 'HttpProxy'
 >>
 
@@ -59,13 +63,14 @@ function removeSavedFields<T extends object>(current: T, submitted: T): T {
   return next
 }
 
-type SettingsSection = 'general' | 'transcode' | 'scan-network' | 'metadata' | 'backup'
+type SettingsSection = 'general' | 'transcode' | 'scan-network' | 'metadata' | 'advanced' | 'backup'
 
 const SECTIONS: Array<{ id: SettingsSection; label: string; icon: typeof Server }> = [
   { id: 'general', label: '常规', icon: SlidersHorizontal },
   { id: 'transcode', label: '转码', icon: Cpu },
   { id: 'scan-network', label: '扫描与网络', icon: Network },
   { id: 'metadata', label: '元数据与字幕', icon: KeyRound },
+  { id: 'advanced', label: '高级设置', icon: Gauge },
   { id: 'backup', label: '备份与恢复', icon: HardDrive },
 ]
 
@@ -423,12 +428,12 @@ export default function ServerSettingsPage() {
                       />
                     </Field>
                     <Field label="日志保留天数">
-                      <Input
-                        type="number"
+                      <NumericInput
                         min={1}
                         max={90}
+                        fallback={3}
                         value={merged.LogFileRetentionDays ?? 3}
-                        onChange={event => update('LogFileRetentionDays', Number(event.target.value))}
+                        onValueChange={value => update('LogFileRetentionDays', value)}
                       />
                     </Field>
                   </div>
@@ -483,16 +488,19 @@ export default function ServerSettingsPage() {
                     ]}
                   />
                 </Field>
-                <Field label="最大并发转码数">
-                  <Input
-                    type="number"
-                    min={1}
-                    max={64}
-                    value={merged.MaxConcurrentTranscodes ?? 5}
-                    onChange={event =>
-                      update('MaxConcurrentTranscodes', Math.min(64, Math.max(1, Number(event.target.value) || 1)))
-                    }
-                  />
+                <Field
+                  label="并发转码限制"
+                  hint="已统一收纳至「高级设置」中的并发控制面板（默认 5 路，支持 1–256）"
+                >
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setSection('advanced')}
+                  >
+                    <Gauge className="h-3.5 w-3.5" />
+                    前往高级设置（当前 {merged.MaxConcurrentTranscodes ?? 5} 路）
+                  </Button>
                 </Field>
               </div>
             </SectionCard>
@@ -503,25 +511,21 @@ export default function ServerSettingsPage() {
               <SectionCard title="扫描防误删保护" icon={<ShieldAlert className="h-4 w-4" />}>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <Field label="触发基线条目数">
-                    <Input
-                      type="number"
+                    <NumericInput
                       min={0}
                       max={1000000}
+                      fallback={50}
                       value={merged.ScanDeleteProtectMinItems ?? 50}
-                      onChange={event =>
-                        update('ScanDeleteProtectMinItems', Math.min(1000000, Math.max(0, Number(event.target.value) || 0)))
-                      }
+                      onValueChange={value => update('ScanDeleteProtectMinItems', value)}
                     />
                   </Field>
                   <Field label="单次最大删除比例 (%)" hint="防止掉挂载清空库，100 为不限制">
-                    <Input
-                      type="number"
+                    <NumericInput
                       min={0}
                       max={100}
+                      fallback={20}
                       value={merged.ScanDeleteProtectMaxRatioPercent ?? 20}
-                      onChange={event =>
-                        update('ScanDeleteProtectMaxRatioPercent', Math.min(100, Math.max(0, Number(event.target.value) || 0)))
-                      }
+                      onValueChange={value => update('ScanDeleteProtectMaxRatioPercent', value)}
                     />
                   </Field>
                 </div>
@@ -742,6 +746,100 @@ export default function ServerSettingsPage() {
                     className="font-mono text-xs"
                   />
                 </Field>
+              </SectionCard>
+            </>
+          )}
+
+          {section === 'advanced' && (
+            <>
+              <SectionCard title="并发控制" icon={<Gauge className="h-4 w-4" />}>
+                <p className="mb-4 text-xs text-ink-muted">
+                  以下并发参数保存后立即生效，无需重启；请结合主机 CPU 核数、内存与硬解会话上限合理调整。
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <Field
+                    label="最大并发转码数"
+                    hint="默认 5 路，范围 1–256；超出上限的新转码请求将等待或拒绝"
+                  >
+                    <NumericInput
+                      min={1}
+                      max={256}
+                      fallback={5}
+                      value={merged.MaxConcurrentTranscodes ?? 5}
+                      onValueChange={value => update('MaxConcurrentTranscodes', value)}
+                    />
+                  </Field>
+                  <Field
+                    label="图片缩放渲染并发数"
+                    hint="控制冷门海报/剧照实时解码缩放的并发通道（范围 1–32，多核高并发可调至 4–8）"
+                  >
+                    <NumericInput
+                      min={1}
+                      max={32}
+                      fallback={2}
+                      value={merged.ImageRenderConcurrency ?? 2}
+                      onValueChange={value => update('ImageRenderConcurrency', value)}
+                    />
+                  </Field>
+                  <Field
+                    label="大页条目组装并发数"
+                    hint="限制大列表 / 含 MediaStreams 条目序列化的并发数（范围 1–64）"
+                  >
+                    <NumericInput
+                      min={1}
+                      max={64}
+                      fallback={4}
+                      value={merged.ItemDtoConcurrency ?? 4}
+                      onValueChange={value => update('ItemDtoConcurrency', value)}
+                    />
+                  </Field>
+                  <Field
+                    label="密码验证并发数"
+                    hint="限制 Argon2 登录校验并发以保护主业务响应（范围 1–32）"
+                  >
+                    <NumericInput
+                      min={1}
+                      max={32}
+                      fallback={4}
+                      value={merged.PasswordVerificationConcurrency ?? 4}
+                      onValueChange={value => update('PasswordVerificationConcurrency', value)}
+                    />
+                  </Field>
+                </div>
+              </SectionCard>
+
+              <SectionCard title="缓存与数据库连接池" icon={<Database className="h-4 w-4" />}>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <Field
+                    label="进程内详情缓存容量"
+                    hint="单实例 L1 热门条目详情缓存上限（默认 1024，范围 256–65536，实时生效）"
+                  >
+                    <NumericInput
+                      min={256}
+                      max={65536}
+                      fallback={1024}
+                      value={merged.ItemDetailCacheLimit ?? 1024}
+                      onValueChange={value => update('ItemDetailCacheLimit', value)}
+                    />
+                  </Field>
+                  <Field
+                    label="PostgreSQL 最大连接池数"
+                    hint={
+                      merged.DatabaseMaxConnectionsEnvOverride
+                        ? `当前由环境变量 DATABASE_MAX_CONNECTIONS 覆盖（生效值 ${merged.ActiveDatabaseMaxConnections ?? 20}），移除环境变量后此处配置才生效`
+                        : `当前生效值 ${merged.ActiveDatabaseMaxConnections ?? 20}；修改后重启服务器生效（范围 2–200，请确保 PG max_connections 留有余量）`
+                    }
+                  >
+                    <NumericInput
+                      min={2}
+                      max={200}
+                      fallback={20}
+                      disabled={merged.DatabaseMaxConnectionsEnvOverride === true}
+                      value={merged.DatabaseMaxConnections ?? merged.ActiveDatabaseMaxConnections ?? 20}
+                      onValueChange={value => update('DatabaseMaxConnections', value)}
+                    />
+                  </Field>
+                </div>
               </SectionCard>
             </>
           )}

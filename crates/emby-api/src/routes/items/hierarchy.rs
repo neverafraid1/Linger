@@ -558,9 +558,15 @@ pub(crate) async fn attach_tv_folder_counts(
         return Ok(());
     }
 
-    let counts =
-        emby_db::repo::items::get_tv_folder_counts(&state.db, &series_ids, &season_ids, user_id)
-            .await?;
+    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+    let counts = emby_db::repo::items::get_tv_folder_counts(
+        &state.db,
+        &series_ids,
+        &season_ids,
+        user_id,
+        access.visibility_policy(),
+    )
+    .await?;
 
     for item in items {
         let Some(item_id) = item
@@ -1027,7 +1033,7 @@ pub(super) async fn root_folder_items(
         HashMap::new()
     };
     let root_child_counts = if requested_fields.contains("childcount") {
-        library_root_child_counts(state, &page_libraries).await?
+        library_root_child_counts(state, visibility_user_id, &page_libraries).await?
     } else {
         HashMap::new()
     };
@@ -1099,22 +1105,38 @@ pub(super) async fn root_folder_items(
 
 pub(super) async fn library_root_child_counts(
     state: &ApiState,
+    visibility_user_id: Option<Uuid>,
     libraries: &[emby_db::models::LibraryRow],
 ) -> AppResult<HashMap<Uuid, i64>> {
     if libraries.is_empty() {
         return Ok(HashMap::new());
     }
+    let access = match visibility_user_id {
+        Some(user_id) => {
+            Some(crate::routes::access::UserAccessContext::load(state, user_id).await?)
+        }
+        None => None,
+    };
+    let policy = access
+        .as_ref()
+        .map(crate::routes::access::UserAccessContext::visibility_policy)
+        .unwrap_or_default();
     let library_ids: Vec<_> = libraries.iter().map(|library| library.id).collect();
     let mut cache_library_ids = library_ids.clone();
     cache_library_ids.sort_unstable();
+    let mut cache_tags = policy.blocked_tags.unwrap_or_default().to_vec();
+    cache_tags.sort();
     let cache_key = format!(
-        "library-root-child-counts:{}",
+        "library-root-child-counts:{}:rating={:?}:tags={}:inc={}",
         hex::encode(sha2::Sha256::digest(
             cache_library_ids
                 .iter()
                 .flat_map(|id| id.as_bytes().iter().copied())
                 .collect::<Vec<u8>>(),
-        ))
+        )),
+        policy.parental_rating_limit,
+        cache_tags.join(","),
+        policy.tag_blocking_mode_inclusive,
     );
     if let Some(counts) = cached_library_root_child_counts(state, &cache_key).await {
         return Ok(counts);
@@ -1125,7 +1147,8 @@ pub(super) async fn library_root_child_counts(
         return Ok(counts);
     }
     let counts =
-        emby_db::repo::items::get_library_root_entity_counts(&state.db, &library_ids).await?;
+        emby_db::repo::items::get_library_root_entity_counts(&state.db, &library_ids, policy)
+            .await?;
     let counts = libraries
         .iter()
         .map(|library| {
@@ -1193,6 +1216,7 @@ pub(super) fn is_playlist_only_request(query: &ItemsQuery) -> bool {
     item_types.len() == 1 && item_types[0].eq_ignore_ascii_case("Playlist")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn playlist_folder_items(
     state: &ApiState,
     owner_user_id: Uuid,
@@ -1200,6 +1224,7 @@ pub(super) async fn playlist_folder_items(
     limit: Option<i64>,
     requested_ids: &[Uuid],
     restrict_to_requested_ids: bool,
+    excluded_tokens: &[String],
     search_term: Option<&str>,
     sort_by: Option<&str>,
     sort_order: Option<&str>,
@@ -1211,22 +1236,64 @@ pub(super) async fn playlist_folder_items(
     if is_folder == Some(false) {
         return Ok((Vec::new(), 0));
     }
+    let (enable_chinese_search, enable_pinyin_sort) = {
+        let rt = state.runtime_config.read().await;
+        (
+            rt.enhancements.enable_chinese_search,
+            rt.enhancements.enable_pinyin_sort,
+        )
+    };
     let search_term = search_term.map(str::trim).filter(|term| !term.is_empty());
     let mut rows = emby_db::repo::playlists::get_by_user(&state.db, owner_user_id).await?;
     rows.retain(|row| {
-        (!restrict_to_requested_ids || requested_ids.contains(&row.id))
-            && search_term.is_none_or(|term| row.name.to_lowercase().contains(&term.to_lowercase()))
+        let pub_id_str = row.public_id.to_string();
+        let uuid_str = row.id.to_string();
+        let simple_uuid = row.id.simple().to_string();
+        let not_excluded = excluded_tokens.is_empty()
+            || !excluded_tokens.iter().any(|tok| {
+                tok == &pub_id_str
+                    || tok.eq_ignore_ascii_case(&uuid_str)
+                    || tok.eq_ignore_ascii_case(&simple_uuid)
+            });
+        not_excluded
+            && (!restrict_to_requested_ids || requested_ids.contains(&row.id))
+            && search_term.is_none_or(|term| {
+                if enable_chinese_search {
+                    emby_core::chinese::matches_chinese_search(&[Some(row.name.as_str())], term)
+                } else {
+                    row.name.to_lowercase().contains(&term.to_lowercase())
+                }
+            })
     });
+    let sort_keys: HashMap<Uuid, String> = rows
+        .iter()
+        .map(|row| {
+            let key = if enable_pinyin_sort {
+                emby_core::chinese::pinyin_sort_key(&row.name, None)
+            } else {
+                row.name.to_lowercase()
+            };
+            (row.id, key)
+        })
+        .collect();
     let sort_spec = emby_db::repo::items::SortSpec::parse(sort_by, sort_order);
     let sort_by_date_created = sort_spec.is_primary_date_created();
     let descending = sort_spec.primary_direction.is_descending();
     rows.sort_by(|left, right| {
+        let left_key = sort_keys
+            .get(&left.id)
+            .map(String::as_str)
+            .unwrap_or(left.name.as_str());
+        let right_key = sort_keys
+            .get(&right.id)
+            .map(String::as_str)
+            .unwrap_or(right.name.as_str());
         let ordering = if sort_by_date_created {
             left.created_at
                 .cmp(&right.created_at)
-                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+                .then_with(|| left_key.cmp(right_key))
         } else {
-            left.name.to_lowercase().cmp(&right.name.to_lowercase())
+            left_key.cmp(right_key)
         };
         if descending {
             ordering.reverse()
@@ -1422,6 +1489,17 @@ pub(super) fn paginate_projected_items(
     (items.into_iter().skip(start).take(take).collect(), total)
 }
 
+/// Extra filter options for BoxSet browsing (`IsFolder`, `ExcludeItemIds`, and
+/// alphabetical range filters).
+#[derive(Default)]
+pub(super) struct BoxSetBrowseFilters<'a> {
+    pub is_folder: Option<bool>,
+    pub exclude_tokens: &'a [String],
+    pub name_starts_with: Option<&'a str>,
+    pub name_starts_with_or_greater: Option<&'a str>,
+    pub name_less_than: Option<&'a str>,
+}
+
 /// Count through the same visibility and favorite filters as BoxSet browsing.
 /// A zero limit skips sorting, artwork and DTO projection.
 pub(super) async fn visible_collection_count(
@@ -1441,6 +1519,7 @@ pub(super) async fn visible_collection_count(
         Some(0),
         &[],
         collection_ids,
+        &BoxSetBrowseFilters::default(),
         None,
         None,
         None,
@@ -1464,6 +1543,7 @@ pub(super) async fn collection_box_sets(
     limit: Option<i64>,
     list_item_ids: &[Uuid],
     collection_ids: &[Uuid],
+    extra: &BoxSetBrowseFilters<'_>,
     search_term: Option<&str>,
     sort_by: Option<&str>,
     sort_order: Option<&str>,
@@ -1482,6 +1562,7 @@ pub(super) async fn collection_box_sets(
         limit,
         list_item_ids,
         collection_ids,
+        extra,
         search_term,
         sort_by,
         sort_order,
@@ -1510,6 +1591,7 @@ pub(super) async fn collection_detail_item(
         None,
         &[],
         &[collection_id],
+        &BoxSetBrowseFilters::default(),
         None,
         None,
         None,
@@ -1594,10 +1676,11 @@ pub(super) async fn library_detail_item(
     let primary_tag = library_primary_image_tags(state, &[library.id])
         .await?
         .remove(&library.id);
-    let child_count = library_root_child_counts(state, std::slice::from_ref(&library))
-        .await?
-        .remove(&library.id)
-        .unwrap_or(0);
+    let child_count =
+        library_root_child_counts(state, Some(viewer_user_id), std::slice::from_ref(&library))
+            .await?
+            .remove(&library.id)
+            .unwrap_or(0);
     let mut item = crate::routes::library::collection_folder_base_item(
         &state.config.server_id,
         &library,
@@ -1621,6 +1704,7 @@ async fn collection_box_sets_with_projection(
     limit: Option<i64>,
     list_item_ids: &[Uuid],
     collection_ids: &[Uuid],
+    extra: &BoxSetBrowseFilters<'_>,
     search_term: Option<&str>,
     sort_by: Option<&str>,
     sort_order: Option<&str>,
@@ -1631,6 +1715,10 @@ async fn collection_box_sets_with_projection(
     image_type_limit: Option<i32>,
 ) -> AppResult<(Vec<Value>, i32)> {
     use emby_db::repo::items::{SortKey, SortSpec};
+
+    if extra.is_folder == Some(false) {
+        return Ok((Vec::new(), 0));
+    }
 
     let (enable_chinese_search, enable_pinyin_sort) = {
         let rt = state.runtime_config.read().await;
@@ -1654,7 +1742,46 @@ async fn collection_box_sets_with_projection(
     let rows: Vec<_> = rows
         .into_iter()
         .filter(|collection| {
-            (is_admin || collection.user_id.is_none() || collection.user_id == Some(viewer_user_id))
+            let pub_id_str = collection.public_id.to_string();
+            let uuid_str = collection.id.to_string();
+            let simple_uuid = collection.id.simple().to_string();
+            let not_excluded = extra.exclude_tokens.is_empty()
+                || !extra.exclude_tokens.iter().any(|tok| {
+                    tok == &pub_id_str
+                        || tok.eq_ignore_ascii_case(&uuid_str)
+                        || tok.eq_ignore_ascii_case(&simple_uuid)
+                });
+            let sort_key = if enable_pinyin_sort {
+                if !collection.pinyin_sort_name.is_empty() {
+                    collection.pinyin_sort_name.clone()
+                } else {
+                    emby_core::chinese::pinyin_sort_key(&collection.name, None)
+                }
+            } else {
+                collection.name.to_lowercase()
+            };
+            let matches_starts_with = extra
+                .name_starts_with
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .is_none_or(|prefix| sort_key.starts_with(&prefix.to_lowercase()));
+            let matches_starts_or_greater = extra
+                .name_starts_with_or_greater
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .is_none_or(|bound| sort_key.as_str() >= bound.to_lowercase().as_str());
+            let matches_less_than = extra
+                .name_less_than
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .is_none_or(|bound| sort_key.as_str() < bound.to_lowercase().as_str());
+            not_excluded
+                && matches_starts_with
+                && matches_starts_or_greater
+                && matches_less_than
+                && (is_admin
+                    || collection.user_id.is_none()
+                    || collection.user_id == Some(viewer_user_id))
                 && (collection_ids.is_empty() || collection_ids.contains(&collection.id))
         })
         .collect();

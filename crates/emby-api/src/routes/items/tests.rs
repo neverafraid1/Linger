@@ -868,3 +868,48 @@ async fn deep_delete_removes_only_a_regular_local_strm_target() {
     assert!(strm.exists());
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
+
+#[test]
+fn user_items_page_cache_key_bypasses_random_sort() {
+    let user_id = Uuid::new_v4();
+    let parent_id = Uuid::new_v4().to_string();
+    let make = |sort_by: &str| ItemsQuery {
+        parent_id: Some(parent_id.clone()),
+        recursive: Some(true),
+        limit: Some(20),
+        start_index: Some(0),
+        sort_by: Some(sort_by.into()),
+        ..Default::default()
+    };
+    assert!(user_items_page_cache_key(user_id, &make("SortName"), true, true).is_some());
+    assert!(
+        user_items_page_cache_key(user_id, &make("Random"), true, true).is_none(),
+        "SortBy=Random must never be cached"
+    );
+    assert!(
+        user_items_page_cache_key(user_id, &make("DateCreated,random"), true, true).is_none(),
+        "Any SortBy clause containing Random must bypass page cache"
+    );
+}
+
+#[test]
+fn can_page_virtual_people_in_database_rejects_non_sql_sorts_and_exclude_ids() {
+    let mut query = ItemQuery::default();
+    assert!(can_page_virtual_people_in_database(&query));
+
+    query.sort_by = Some("DateCreated".into());
+    assert!(can_page_virtual_people_in_database(&query));
+
+    query.sort_by = Some("CommunityRating".into());
+    assert!(
+        !can_page_virtual_people_in_database(&query),
+        "SQL person paging only supports Name/SortName/DateCreated ordering"
+    );
+
+    query.sort_by = Some("SortName".into());
+    query.exclude_ids = Some(vec![Uuid::new_v4()]);
+    assert!(
+        !can_page_virtual_people_in_database(&query),
+        "ExcludeItemIds must disable unfiltered SQL person paging"
+    );
+}

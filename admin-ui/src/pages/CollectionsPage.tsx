@@ -20,7 +20,6 @@ interface CollectionsSnapshot {
 
 export default function CollectionsPage() {
   const { confirm, prompt, toast } = useFeedback()
-  const isAdmin = api.getCachedUserSummary()?.isAdmin === true
   const cached = getCachedView<CollectionsSnapshot>(COLLECTIONS_CACHE_KEY)
   const [collections, setCollections] = useState<BaseItem[]>(() => cached?.items || [])
   const [selected, setSelected] = useState<BaseItem | null>(null)
@@ -198,7 +197,7 @@ export default function CollectionsPage() {
                         <div className="text-xs text-ink-faint tabular-nums">{collection.ChildCount} 项</div>
                       )}
                     </div>
-                    {isAdmin && (
+                    {collection.CanDelete === true && (
                       <Button
                         variant="ghost"
                         size="icon-sm"

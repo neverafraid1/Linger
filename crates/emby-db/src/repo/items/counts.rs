@@ -26,6 +26,7 @@ pub async fn count_by_type_for_user_in_libraries(
 
     if !has_policy_filters
         && (is_favorite.is_none() || (user_id.is_none() && is_favorite == Some(false)))
+        && has_complete_library_item_counts(pool, library_id, library_ids).await?
     {
         let rows: Vec<(String, i64)> = sqlx::query_as(
             r#"SELECT item_type, SUM(item_count)::BIGINT
@@ -106,6 +107,36 @@ pub async fn count_by_type_for_user_in_libraries(
     let rows: Vec<TypeCount> = query.build_query_as().fetch_all(pool).await?;
 
     Ok(rows.into_iter().map(|r| (r.r#type, r.count)).collect())
+}
+
+/// Returns `true` when every scoped library that holds at least one media
+/// entity has a precomputed row in `library_item_counts`. If any scoped library
+/// contains unrefreshed media, callers fall back to the exact `media_entities`
+/// count rather than summing a partial subset of libraries.
+pub(super) async fn has_complete_library_item_counts(
+    pool: &PgPool,
+    library_id: Option<Uuid>,
+    library_ids: Option<&[Uuid]>,
+) -> AppResult<bool> {
+    let missing: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (
+               SELECT 1
+                 FROM libraries l
+                WHERE ($1::uuid IS NULL OR l.id = $1)
+                  AND ($2::uuid[] IS NULL OR l.id = ANY($2))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM library_item_counts c WHERE c.library_id = l.id
+                  )
+                  AND EXISTS (
+                      SELECT 1 FROM media_entities m WHERE m.library_id = l.id
+                  )
+           )"#,
+    )
+    .bind(library_id)
+    .bind(library_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(!missing)
 }
 
 /// Refreshes the compact per-library counts after scanner maintenance. This is

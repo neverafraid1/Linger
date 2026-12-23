@@ -27,6 +27,7 @@ import CloudDrivePage from './pages/CloudDrivePage'
 import WebhooksPage from './pages/WebhooksPage'
 import ScrobbleProviderPage from './pages/ScrobbleProviderPage'
 import PlaybackStatsPage from './pages/PlaybackStatsPage'
+import EmbyMigrationPage from './pages/EmbyMigrationPage'
 
 function RequireAuth({ children }: { children: ReactNode }) {
   if (!api.isLoggedIn()) return <Navigate to="/login" replace />
@@ -108,6 +109,7 @@ export default function App() {
         <Route path="apikeys" element={<RequireAdmin><ApiKeysPage /></RequireAdmin>} />
         <Route path="devices" element={<RequireAdmin><DevicesPage /></RequireAdmin>} />
         <Route path="activity" element={<RequireAdmin><ActivityPage /></RequireAdmin>} />
+        <Route path="emby-migration" element={<RequireAdmin><EmbyMigrationPage /></RequireAdmin>} />
         <Route path="settings" element={<RequireAdmin><ServerSettingsPage /></RequireAdmin>} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

@@ -1607,3 +1607,214 @@ async fn test_scrobble_sync_pagination_resume_protection_and_token_refresh() {
     );
     assert!(disabled_acc.last_error.is_some());
 }
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_scrobble_import_protects_manual_unplayed_advances_force_full_cursor_and_rejects_bad_progress()
+ {
+    let (app, pool, trakt_mock, _ducklog_mock) = build_scrobble_test_app().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (user_id, token) =
+        create_and_login_user(&app, &pool, &format!("sc_prot_{suffix}"), false).await;
+    let (_other_user_id, other_token) =
+        create_and_login_user(&app, &pool, &format!("sc_other_{suffix}"), false).await;
+    let (lib_id, _lib_pub) =
+        insert_test_library(&pool, &format!("ScrobbleProtectMovies-{suffix}"), "movies").await;
+
+    let (unplayed_movie_id, unplayed_movie_pub) = insert_test_movie(
+        &pool,
+        lib_id,
+        "Manual Unplayed Film",
+        2024,
+        555_101,
+        100_000_000_000,
+    )
+    .await;
+    let (bad_prog_movie_id, _bad_prog_pub) = insert_test_movie(
+        &pool,
+        lib_id,
+        "Bad Progress Film",
+        2024,
+        555_102,
+        100_000_000_000,
+    )
+    .await;
+
+    // Bind Trakt account with fresh empty last_activities.
+    emby_db::repo::scrobble::upsert_tokens(
+        &pool,
+        user_id,
+        "trakt",
+        Some("protect_user"),
+        "trakt-access-1",
+        "trakt-refresh-1",
+        Utc::now() + ChronoDuration::hours(24),
+    )
+    .await
+    .unwrap();
+
+    // User manually marks `Manual Unplayed Film` played in the past, then clicks Mark Unplayed NOW.
+    let older_watch = Utc::now() - ChronoDuration::hours(6);
+    emby_db::repo::playstate::mark_played(&pool, user_id, unplayed_movie_id, older_watch)
+        .await
+        .unwrap();
+    let unplay_resp = app
+        .delete(&format!(
+            "/Users/{}/PlayedItems/{unplayed_movie_pub}",
+            user_id.simple()
+        ))
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unplay_resp.status(), StatusCode::OK);
+
+    // Remote Trakt still carries the older watched record (`older_watch`) AND a bogus 100% playback progress.
+    let older_iso = older_watch.to_rfc3339();
+    *trakt_mock.watched_movies.lock().unwrap() = vec![json!({
+        "plays": 2,
+        "last_watched_at": older_iso,
+        "movie": {
+            "title": "Manual Unplayed Film",
+            "year": 2024,
+            "ids": { "tmdb": 555_101 }
+        }
+    })];
+    *trakt_mock.playback_movies.lock().unwrap() = vec![json!({
+        "progress": 100.0,
+        "paused_at": Utc::now().to_rfc3339(),
+        "type": "movie",
+        "movie": {
+            "title": "Bad Progress Film",
+            "year": 2024,
+            "ids": { "tmdb": 555_102 }
+        }
+    })];
+    *trakt_mock.last_activities.lock().unwrap() = json!({
+        "all": "2026-08-01T10:00:00Z",
+        "movies": {
+            "watched_at": "2026-08-01T10:00:00Z",
+            "paused_at": "2026-08-01T10:00:00Z"
+        },
+        "episodes": {
+            "watched_at": "2026-08-01T10:00:00Z",
+            "paused_at": "2026-08-01T10:00:00Z"
+        }
+    });
+
+    // 1. ForceFull import MUST NOT resurrect the older remote watch over newer local Mark Unplayed,
+    //    AND MUST reject the 100.0% paused progress.
+    let force_res: Value = app
+        .post("/Linlang/Scrobble/trakt/Sync/Import?ForceFull=true")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(force_res["SkippedUnchanged"], false);
+
+    let after_unplayed = emby_db::repo::playstate::get(&pool, user_id, unplayed_movie_id)
+        .await
+        .unwrap()
+        .expect("unplayed user_item_data row should still exist");
+    assert!(
+        !after_unplayed.played,
+        "older remote watch MUST NOT resurrect played=true over a newer local manual Mark Unplayed"
+    );
+    assert_eq!(after_unplayed.play_count, 0);
+    assert_eq!(after_unplayed.last_played_date, None);
+
+    let bad_prog_row = emby_db::repo::playstate::get(&pool, user_id, bad_prog_movie_id)
+        .await
+        .unwrap();
+    assert!(
+        bad_prog_row.is_none() || bad_prog_row.as_ref().unwrap().playback_position_ticks == 0,
+        "100.0% remote paused progress must not write a past/at-EOF resume position: {bad_prog_row:?}"
+    );
+
+    // 2. Immediately following incremental import with unchanged last_activities MUST skip!
+    let next_inc: Value = app
+        .post("/Linlang/Scrobble/trakt/Sync/Import")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        next_inc["SkippedUnchanged"], true,
+        "ForceFull import must advance last_activities cursor so the next incremental import skips unchanged data"
+    );
+
+    // 3. A strictly NEWER remote watch timestamp (`now + 5min`) MUST still mark the item played again.
+    let newer_watch = Utc::now() + ChronoDuration::minutes(5);
+    *trakt_mock.watched_movies.lock().unwrap() = vec![json!({
+        "plays": 1,
+        "last_watched_at": newer_watch.to_rfc3339(),
+        "movie": {
+            "title": "Manual Unplayed Film",
+            "year": 2024,
+            "ids": { "tmdb": 555_101 }
+        }
+    })];
+    trakt_mock.etag_version.fetch_add(1, Ordering::SeqCst);
+    *trakt_mock.last_activities.lock().unwrap() = json!({
+        "all": "2026-08-01T11:00:00Z",
+        "movies": {
+            "watched_at": "2026-08-01T11:00:00Z",
+            "paused_at": "2026-08-01T10:00:00Z"
+        },
+        "episodes": {
+            "watched_at": "2026-08-01T10:00:00Z",
+            "paused_at": "2026-08-01T10:00:00Z"
+        }
+    });
+    let newer_import: Value = app
+        .post("/Linlang/Scrobble/trakt/Sync/Import")
+        .header("X-Emby-Authorization", emby_auth_header(&token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(newer_import["MoviesMarked"], 1);
+    let rewatched = emby_db::repo::playstate::get(&pool, user_id, unplayed_movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        rewatched.played,
+        "strictly newer remote watch MUST mark previously unplayed movie as played"
+    );
+
+    // 4. Per-user isolation: another logged-in user sees Connected=false and cannot touch user_id's binding.
+    let other_status: Value = app
+        .get_auth("/Linlang/Scrobble/trakt/Status", &other_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(other_status["Connected"], false);
+    assert_eq!(
+        app.post("/Linlang/Scrobble/trakt/Disconnect")
+            .header("X-Emby-Authorization", emby_auth_header(&other_token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        emby_db::repo::scrobble::get(&pool, user_id, "trakt")
+            .await
+            .unwrap()
+            .is_some(),
+        "another user's Disconnect must never affect user_id's scrobble account"
+    );
+}

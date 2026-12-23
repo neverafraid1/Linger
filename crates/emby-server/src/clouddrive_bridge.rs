@@ -129,22 +129,77 @@ pub(crate) fn plan_rename_events(
 
     let mut events = Vec::new();
 
-    // 1. Same-library renames -> atomic `FsEventKind::Renamed { from }`
+    // 1. Same-library renames -> atomic `FsEventKind::Renamed { from }` when
+    //    both endpoints stay directories or both stay media/sidecar files.
+    //    Media <-> non-media renames must split so old media entries are deleted
+    //    instead of becoming permanent ghost rows in PostgreSQL.
     for lib in &new_libs {
         if old_ids.contains(&lib.id) {
-            if !is_directory
-                && !should_ingest_created_file(old_path)
-                && !should_ingest_created_file(new_path)
-            {
+            if is_directory {
+                events.push(FsEvent {
+                    library_id: Some(lib.id),
+                    path: new_path.to_path_buf(),
+                    kind: FsEventKind::Renamed {
+                        from: old_path.to_path_buf(),
+                    },
+                });
                 continue;
             }
-            events.push(FsEvent {
-                library_id: Some(lib.id),
-                path: new_path.to_path_buf(),
-                kind: FsEventKind::Renamed {
-                    from: old_path.to_path_buf(),
-                },
-            });
+            let old_is_media = emby_scanner::formats::is_media_file(old_path);
+            let new_is_media = emby_scanner::formats::is_media_file(new_path);
+            if old_is_media && new_is_media {
+                events.push(FsEvent {
+                    library_id: Some(lib.id),
+                    path: new_path.to_path_buf(),
+                    kind: FsEventKind::Renamed {
+                        from: old_path.to_path_buf(),
+                    },
+                });
+            } else if old_is_media {
+                events.push(FsEvent {
+                    library_id: Some(lib.id),
+                    path: old_path.to_path_buf(),
+                    kind: FsEventKind::Deleted,
+                });
+                let roots = configured_library_root_paths(&lib.paths);
+                if let Some(target) =
+                    create_event_target_path_for_roots(new_path, false, true, &roots)
+                {
+                    events.push(FsEvent {
+                        library_id: Some(lib.id),
+                        path: target,
+                        kind: FsEventKind::Created,
+                    });
+                }
+            } else if new_is_media {
+                if let FileDeleteAction::RefreshParent(parent_dir) =
+                    plan_file_delete_action(old_path)
+                {
+                    events.push(FsEvent {
+                        library_id: Some(lib.id),
+                        path: parent_dir,
+                        kind: FsEventKind::Modified,
+                    });
+                }
+                let roots = configured_library_root_paths(&lib.paths);
+                if let Some(target) =
+                    create_event_target_path_for_roots(new_path, false, true, &roots)
+                {
+                    events.push(FsEvent {
+                        library_id: Some(lib.id),
+                        path: target,
+                        kind: FsEventKind::Created,
+                    });
+                }
+            } else if should_ingest_created_file(old_path) || should_ingest_created_file(new_path) {
+                events.push(FsEvent {
+                    library_id: Some(lib.id),
+                    path: new_path.to_path_buf(),
+                    kind: FsEventKind::Renamed {
+                        from: old_path.to_path_buf(),
+                    },
+                });
+            }
         }
     }
 
@@ -305,45 +360,46 @@ async fn dispatch_cloud_change(
             }
         }
         CloudFsChangeKind::Rename => {
-            // Pair source & destination paths by mount when 1:1 or equal-length
-            // so same-library renames keep atomic `FsEventKind::Renamed { from }`.
-            if !change.server_paths.is_empty()
-                && change.server_paths.len() == change.new_server_paths.len()
-            {
-                for (raw_old, raw_new) in change
-                    .server_paths
-                    .iter()
-                    .zip(change.new_server_paths.iter())
-                {
-                    let old_path = Path::new(raw_old);
-                    let new_path = Path::new(raw_new);
-                    for lib in matching_libraries(&libraries, new_path) {
-                        state.unmark_recently_deleted_path(lib.id, new_path);
-                    }
-                    let events =
-                        plan_rename_events(&libraries, old_path, new_path, change.is_directory);
-                    for event in events {
-                        if matches!(event.kind, FsEventKind::Deleted)
-                            && let Some(library_id) = event.library_id
-                            && !change.is_directory
-                            && state.was_recently_deleted_by_app(library_id, &event.path)
-                        {
-                            continue;
-                        }
-                        if matches!(event.kind, FsEventKind::Modified)
-                            && !tokio::fs::try_exists(&event.path).await.unwrap_or(false)
-                        {
-                            continue;
-                        }
-                        send_fs_event(state, event).await;
-                    }
+            // Use explicit per-mount `(old_server, new_server)` pairs so mounts
+            // covering both endpoints preserve atomic `FsEventKind::Renamed`,
+            // while mounts covering only one endpoint cleanly delete or create
+            // without ever cross-pairing unrelated mounts.
+            let mut paired_old: HashSet<&str> = HashSet::new();
+            let mut paired_new: HashSet<&str> = HashSet::new();
+            for (raw_old, raw_new) in &change.rename_pairs {
+                paired_old.insert(raw_old.as_str());
+                paired_new.insert(raw_new.as_str());
+                let old_path = Path::new(raw_old);
+                let new_path = Path::new(raw_new);
+                for lib in matching_libraries(&libraries, new_path) {
+                    state.unmark_recently_deleted_path(lib.id, new_path);
                 }
-            } else {
-                for raw_path in &change.server_paths {
+                let events =
+                    plan_rename_events(&libraries, old_path, new_path, change.is_directory);
+                for event in events {
+                    if matches!(event.kind, FsEventKind::Deleted)
+                        && let Some(library_id) = event.library_id
+                        && !change.is_directory
+                        && state.was_recently_deleted_by_app(library_id, &event.path)
+                    {
+                        continue;
+                    }
+                    if matches!(event.kind, FsEventKind::Modified)
+                        && !tokio::fs::try_exists(&event.path).await.unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    send_fs_event(state, event).await;
+                }
+            }
+            for raw_path in &change.server_paths {
+                if !paired_old.contains(raw_path.as_str()) {
                     handle_delete(state, &libraries, Path::new(raw_path), change.is_directory)
                         .await;
                 }
-                for raw_path in &change.new_server_paths {
+            }
+            for raw_path in &change.new_server_paths {
+                if !paired_new.contains(raw_path.as_str()) {
                     handle_create(
                         state,
                         &libraries,
@@ -658,5 +714,44 @@ mod tests {
         assert_eq!(staging_in.len(), 1);
         assert_eq!(staging_in[0].library_id, Some(movies));
         assert!(matches!(staging_in[0].kind, FsEventKind::Created));
+    }
+
+    #[test]
+    fn plan_rename_events_deletes_old_media_when_renamed_to_non_media_in_same_library() {
+        let movies = Uuid::from_u128(1);
+        let libs = vec![test_library(movies, json!(["/media/Movies"]), false)];
+
+        // Media -> junk (.mkv.bak): must emit Deleted for old media, NOT Renamed.
+        let to_bak = plan_rename_events(
+            &libs,
+            Path::new("/media/Movies/Inception/Inception.mkv"),
+            Path::new("/media/Movies/Inception/Inception.mkv.bak"),
+            false,
+        );
+        assert_eq!(to_bak.len(), 1);
+        assert_eq!(
+            to_bak[0].path,
+            PathBuf::from("/media/Movies/Inception/Inception.mkv")
+        );
+        assert!(
+            matches!(to_bak[0].kind, FsEventKind::Deleted),
+            "renaming media to .bak must emit Deleted, got {:?}",
+            to_bak[0].kind
+        );
+
+        // Media -> sidecar (.nfo): must emit Deleted for old media + Created for sidecar parent.
+        let to_nfo = plan_rename_events(
+            &libs,
+            Path::new("/media/Movies/Inception/Inception.mkv"),
+            Path::new("/media/Movies/Inception/Inception.nfo"),
+            false,
+        );
+        assert!(to_nfo.iter().any(|e| {
+            matches!(e.kind, FsEventKind::Deleted)
+                && e.path == Path::new("/media/Movies/Inception/Inception.mkv")
+        }));
+        assert!(to_nfo.iter().any(|e| {
+            matches!(e.kind, FsEventKind::Created) && e.path == Path::new("/media/Movies/Inception")
+        }));
     }
 }

@@ -279,6 +279,7 @@ pub(super) async fn report_playback_progress(
     let mut resolved_item_id: Option<Uuid> = None;
     let mut resolved_library_id: Option<Uuid> = None;
     let mut resolved_runtime_ticks: Option<i64> = None;
+    let mut resolved_item_path: Option<String> = None;
     if let Some(item_id_str) = &body.item_id
         && let Some(item_id) = resolve_playback_report_item_id(&state, item_id_str).await?
     {
@@ -289,7 +290,7 @@ pub(super) async fn report_playback_progress(
         // authorize once on cache miss, cache the runtime, and mark the
         // session's now-playing item so batched progress persists reliably.
         let pos = body.position_ticks.unwrap_or(0);
-        let (run_time_ticks, item_path) = match state.cached_playback_runtime(
+        match state.cached_playback_runtime(
             &auth.session_id,
             item_id,
             body.media_source_id.as_deref(),
@@ -303,7 +304,7 @@ pub(super) async fn report_playback_progress(
                 resolved_item_id = Some(cached.resolved_item_id);
                 resolved_library_id = cached.library_id;
                 resolved_runtime_ticks = cached.run_time_ticks;
-                (cached.run_time_ticks, cached.item_path)
+                resolved_item_path = cached.item_path;
             }
             None => {
                 let item = resolve_playback_media_item(
@@ -319,6 +320,7 @@ pub(super) async fn report_playback_progress(
                 let runtime = item.as_ref().and_then(|item| item.run_time_ticks);
                 resolved_runtime_ticks = runtime;
                 let path = item.and_then(|item| item.path);
+                resolved_item_path = path.clone();
                 state.cache_playback_runtime(
                     &auth.session_id,
                     item_id,
@@ -327,7 +329,7 @@ pub(super) async fn report_playback_progress(
                     body.media_source_id.clone(),
                     body.play_session_id.clone(),
                     runtime,
-                    path.clone(),
+                    path,
                 );
                 emby_db::repo::sessions::update_now_playing(
                     &state.db,
@@ -336,16 +338,24 @@ pub(super) async fn report_playback_progress(
                     Some(pos),
                 )
                 .await?;
-                (runtime, path)
             }
-        };
+        }
+    } else if let Some(cached) = state.cached_session_playback_runtime(&auth.session_id) {
+        logical_item_id = Some(cached.item_id);
+        resolved_item_id = Some(cached.resolved_item_id);
+        resolved_library_id = cached.library_id;
+        resolved_runtime_ticks = cached.run_time_ticks;
+        resolved_item_path = cached.item_path;
+    }
+    if let Some(item_id) = logical_item_id {
+        let pos = body.position_ticks.unwrap_or(0);
         trigger_clouddrive_prefetch_progress(
             &state,
             &auth.session_id,
             body.play_session_id.clone(),
-            item_path,
+            resolved_item_path,
             pos,
-            run_time_ticks,
+            resolved_runtime_ticks,
         );
         if body.played_to_completion == Some(true)
             && let Some(user_id) = playback_user
@@ -357,7 +367,7 @@ pub(super) async fn report_playback_progress(
                 user_id,
                 item_id,
                 pos,
-                run_time_ticks,
+                resolved_runtime_ticks,
                 Some(true),
                 occurred_at,
             )
@@ -374,7 +384,7 @@ pub(super) async fn report_playback_progress(
                         session_id: auth.session_id.clone(),
                         play_session_id: body.play_session_id.clone(),
                         position_ticks: Some(pos),
-                        run_time_ticks,
+                        run_time_ticks: resolved_runtime_ticks,
                         played_to_completion: true,
                     });
             }
@@ -384,7 +394,7 @@ pub(super) async fn report_playback_progress(
                 user_id: playback_user.unwrap_or(Uuid::nil()),
                 item_id,
                 position_ticks: pos,
-                run_time_ticks,
+                run_time_ticks: resolved_runtime_ticks,
                 played_to_completion: body.played_to_completion,
                 reported_at: occurred_at,
             })
@@ -398,14 +408,6 @@ pub(super) async fn report_playback_progress(
                 }
             }
         }
-    }
-    if resolved_item_id.is_none()
-        && let Some(cached) = state.cached_session_playback_runtime(&auth.session_id)
-    {
-        logical_item_id = Some(cached.item_id);
-        resolved_item_id = Some(cached.resolved_item_id);
-        resolved_library_id = cached.library_id;
-        resolved_runtime_ticks = cached.run_time_ticks;
     }
     let pause_transition =
         update_playback_runtime_state(&state, &auth.session_id, &body, false).await?;
@@ -561,7 +563,6 @@ pub(super) async fn report_playback_stopped(
             } else {
                 item.as_ref().and_then(|item| item.path.clone())
             };
-            let pos = body.position_ticks.unwrap_or(0);
             let resolved_item_id = if omit_ms {
                 matching_cached
                     .as_ref()
@@ -592,20 +593,6 @@ pub(super) async fn report_playback_stopped(
                 run_time_ticks,
                 scrobble_already_completed,
             ));
-            if let Some(user_id) = playback_user {
-                emby_db::repo::playstate::record_playback_progress(
-                    &state.db,
-                    user_id,
-                    item_id,
-                    pos,
-                    run_time_ticks,
-                    body.played_to_completion,
-                    occurred_at,
-                )
-                .await?;
-                state.invalidate_user_media_read_cache(user_id).await;
-                activity::record_playback_event(&state, &auth, user_id, item_id, false).await?;
-            }
         }
     } else {
         let (matched_active, cached_stopped) = state.clear_playback_runtime_if_matches(
@@ -624,6 +611,22 @@ pub(super) async fn report_playback_stopped(
                 cached.scrobble_completion_sent,
             ));
         }
+    }
+    if let (Some(user_id), Some(logical_item_id)) = (playback_user, stopped_logical_item_id) {
+        let pos = body.position_ticks.unwrap_or(0);
+        let run_time_ticks = stopped_webhook_ctx.and_then(|(_, _, rt, _)| rt);
+        emby_db::repo::playstate::record_playback_progress(
+            &state.db,
+            user_id,
+            logical_item_id,
+            pos,
+            run_time_ticks,
+            body.played_to_completion,
+            occurred_at,
+        )
+        .await?;
+        state.invalidate_user_media_read_cache(user_id).await;
+        activity::record_playback_event(&state, &auth, user_id, logical_item_id, false).await?;
     }
     trigger_clouddrive_prefetch_stopped(
         &state,
@@ -1287,12 +1290,14 @@ pub(super) async fn update_user_data(
     let playback_position = body
         .get("PlaybackPositionTicks")
         .and_then(|value| value.as_i64())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     let played = explicit_played.unwrap_or(false);
     let play_count = body
         .get("PlayCount")
         .and_then(|value| value.as_i64())
-        .and_then(|value| i32::try_from(value).ok());
+        .and_then(|value| i32::try_from(value).ok())
+        .map(|count| count.max(0));
     emby_db::repo::playstate::update_from_user_data(
         &state.db,
         user_id,

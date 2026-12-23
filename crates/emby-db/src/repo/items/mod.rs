@@ -22,9 +22,11 @@ pub use hierarchy::{
     get_tv_folder_child_paths, get_tv_folder_counts,
 };
 pub use lookup::{
-    CatchUpEpisodeRow, MarkerEpisodeRow, MarkerSeriesRow, ScannerMediaItemRow,
-    count_library_paths_under_prefix, count_library_physical_versions, entity_id_for_version,
-    existing_version_ids, find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy,
+    CatchUpEpisodeRow, MarkerEpisodeRow, MarkerSeriesRow, MigrationMediaCandidate,
+    PlaybackHistoryItemMeta, ScannerMediaItemRow, TvChildMigrationCandidate,
+    count_library_paths_under_prefix, count_library_physical_versions,
+    entity_candidates_by_providers, entity_id_for_version, existing_version_ids,
+    find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy,
     find_synthetic_season_by_number, find_synthetic_series_by_name_and_year,
     find_synthetic_series_by_path, find_synthetic_series_by_provider_ids, get_ancestors,
     get_by_entity_ids, get_by_entity_media_source_id, get_by_id, get_by_ids, get_by_path,
@@ -34,10 +36,11 @@ pub use lookup::{
     get_similar_items, is_version_locked, list_episode_intros, list_library_paths_under_prefix,
     list_library_physical_paths_after, list_library_video_items_after, list_marker_episodes,
     list_marker_series, list_orphaned_synthetic_seasons, list_orphaned_synthetic_series,
-    list_recent_episodes_for_catch_up_page, movie_version_ids_by_provider,
-    user_data_keys_for_versions, version_ids_by_paths,
+    list_recent_episodes_for_catch_up_page, playback_history_item_meta_by_versions,
+    tv_child_candidates_by_series_providers, user_data_keys_for_versions,
+    version_candidates_by_emby_import, version_candidates_by_paths,
 };
-pub use query::{ItemQuery, PagedResult, query_items};
+pub use query::{ItemQuery, PagedResult, canonical_item_type, query_items};
 pub use sort::{SortClause, SortDirection, SortKey, SortSpec};
 pub use versions::{
     AttachCanonicalOutcome, MergeVersionsResult, attach_version_to_existing_entity,

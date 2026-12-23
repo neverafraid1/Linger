@@ -52,6 +52,9 @@ pub struct CloudFsChange {
     pub is_directory: bool,
     pub server_paths: Vec<String>,
     pub new_server_paths: Vec<String>,
+    /// Per-mount `(old_server_path, new_server_path)` pairs for `Rename` events
+    /// where a single mount covers both source and destination.
+    pub rename_pairs: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -118,9 +121,8 @@ impl FileSystemChangeMonitor {
         guard.enabled = enabled;
         guard.running = false;
         guard.connected = false;
-        if !enabled {
-            guard.last_error = None;
-        }
+        // Clear any stale error from a previously configured/enabled endpoint.
+        guard.last_error = None;
     }
 
     fn set_connecting(&self) {
@@ -181,13 +183,11 @@ impl FileSystemChangeMonitor {
                 Ok(client) => Arc::clone(client),
                 Err(error) => {
                     self.set_disconnected(Some(error.clone()));
-                    if wait_backoff_or_signal(backoff, &mut snapshot_rx, &mut shutdown_rx).await {
-                        break;
-                    }
-                    if snapshot_rx.has_changed().unwrap_or(false) {
-                        backoff = self.initial_backoff;
-                    } else {
-                        backoff = (backoff * 2).min(self.max_backoff);
+                    match wait_backoff_or_signal(backoff, &mut snapshot_rx, &mut shutdown_rx).await
+                    {
+                        BackoffWake::Shutdown => break,
+                        BackoffWake::Reconfigured => backoff = self.initial_backoff,
+                        BackoffWake::Elapsed => backoff = (backoff * 2).min(self.max_backoff),
                     }
                     continue;
                 }
@@ -222,13 +222,11 @@ impl FileSystemChangeMonitor {
                     let message = error.to_string();
                     warn!(%message, backoff_secs = backoff.as_secs(), "CloudDrive2 push stream connect failed");
                     self.set_disconnected(Some(message));
-                    if wait_backoff_or_signal(backoff, &mut snapshot_rx, &mut shutdown_rx).await {
-                        break;
-                    }
-                    if snapshot_rx.has_changed().unwrap_or(false) {
-                        backoff = self.initial_backoff;
-                    } else {
-                        backoff = (backoff * 2).min(self.max_backoff);
+                    match wait_backoff_or_signal(backoff, &mut snapshot_rx, &mut shutdown_rx).await
+                    {
+                        BackoffWake::Shutdown => break,
+                        BackoffWake::Reconfigured => backoff = self.initial_backoff,
+                        BackoffWake::Elapsed => backoff = (backoff * 2).min(self.max_backoff),
                     }
                     continue;
                 }
@@ -298,13 +296,10 @@ impl FileSystemChangeMonitor {
                 backoff = self.initial_backoff;
             }
 
-            if wait_backoff_or_signal(backoff, &mut snapshot_rx, &mut shutdown_rx).await {
-                break;
-            }
-            if snapshot_rx.has_changed().unwrap_or(false) {
-                backoff = self.initial_backoff;
-            } else {
-                backoff = (backoff * 2).min(self.max_backoff);
+            match wait_backoff_or_signal(backoff, &mut snapshot_rx, &mut shutdown_rx).await {
+                BackoffWake::Shutdown => break,
+                BackoffWake::Reconfigured => backoff = self.initial_backoff,
+                BackoffWake::Elapsed => backoff = (backoff * 2).min(self.max_backoff),
             }
         }
 
@@ -329,14 +324,31 @@ impl FileSystemChangeMonitor {
             }
         };
 
-        let server_paths =
-            PathResolver::cloud_path_to_server_paths(&change.path, &mounts, client.overrides());
-        let new_server_paths = change
-            .new_path
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .map(|p| PathResolver::cloud_path_to_server_paths(p, &mounts, client.overrides()))
-            .unwrap_or_default();
+        let (server_paths, new_server_paths, rename_pairs) =
+            match (kind, change.new_path.as_deref().filter(|p| !p.is_empty())) {
+                (CloudFsChangeKind::Rename, Some(new_path)) => {
+                    let mapping = PathResolver::cloud_rename_to_server_mapping(
+                        &change.path,
+                        new_path,
+                        &mounts,
+                        client.overrides(),
+                    );
+                    (mapping.old_paths, mapping.new_paths, mapping.pairs)
+                }
+                (_, maybe_new) => {
+                    let old_paths = PathResolver::cloud_path_to_server_paths(
+                        &change.path,
+                        &mounts,
+                        client.overrides(),
+                    );
+                    let new_paths = maybe_new
+                        .map(|p| {
+                            PathResolver::cloud_path_to_server_paths(p, &mounts, client.overrides())
+                        })
+                        .unwrap_or_default();
+                    (old_paths, new_paths, Vec::new())
+                }
+            };
 
         let reported = (server_paths.len() + new_server_paths.len()) as i64;
         {
@@ -362,6 +374,7 @@ impl FileSystemChangeMonitor {
             is_directory: change.is_directory,
             server_paths,
             new_server_paths,
+            rename_pairs,
         };
         if tx.send(event).await.is_err() {
             debug!("CloudDrive2 FS change consumer channel closed");
@@ -380,17 +393,31 @@ async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Sleeps for `delay` unless snapshot changes or shutdown fires. Returns `true`
-/// if shutdown was requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffWake {
+    Shutdown,
+    Reconfigured,
+    Elapsed,
+}
+
+/// Sleeps for `delay` unless snapshot changes or shutdown fires. Distinguishes
+/// live reconfiguration from timer expiry because `watch::Receiver::changed`
+/// marks the snapshot seen before returning.
 async fn wait_backoff_or_signal(
     delay: Duration,
     snapshot_rx: &mut watch::Receiver<Arc<RuntimeSnapshot>>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
+) -> BackoffWake {
     tokio::select! {
-        _ = wait_shutdown(shutdown_rx) => true,
-        changed = snapshot_rx.changed() => changed.is_err(),
-        _ = tokio::time::sleep(delay) => false,
+        _ = wait_shutdown(shutdown_rx) => BackoffWake::Shutdown,
+        changed = snapshot_rx.changed() => {
+            if changed.is_err() {
+                BackoffWake::Shutdown
+            } else {
+                BackoffWake::Reconfigured
+            }
+        }
+        _ = tokio::time::sleep(delay) => BackoffWake::Elapsed,
     }
 }
 
@@ -657,6 +684,95 @@ mod tests {
         assert!(
             calls <= 2,
             "immediate trailer failure must NOT reset backoff to 60ms, saw {calls} attempts"
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn monitor_resets_backoff_on_live_reload_and_clears_error_when_url_cleared() {
+        let state = MockState::new();
+        state.push_fail_auth_count.store(100, Ordering::SeqCst);
+        let server = MockServer::start(state.clone()).await;
+
+        let bad_cfg = CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            enable_library_refresh: true,
+            ..Default::default()
+        };
+        let bad_client = Arc::new(CloudDriveClient::new(bad_cfg.clone()).unwrap());
+        let monitor = Arc::new(FileSystemChangeMonitor::new(
+            Duration::from_millis(80),
+            Duration::from_millis(2_000),
+        ));
+
+        let (snap_tx, snap_rx) = watch::channel(test_snapshot(bad_cfg.clone(), bad_client));
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let (tx, _rx) = mpsc::channel(16);
+
+        let handle = tokio::spawn({
+            let monitor = Arc::clone(&monitor);
+            async move {
+                monitor.run(snap_rx, tx, shut_rx).await;
+            }
+        });
+
+        // Wait for 2 failures so backoff escalates beyond initial_backoff (80ms -> 160ms -> 320ms).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.push_stream_calls.load(Ordering::SeqCst) < 2 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(monitor.status().last_error.is_some());
+
+        // 1. Live-reload with a new config while monitor is sleeping in backoff:
+        //    backoff must reset to initial_backoff (80ms), so 2 attempts on the
+        //    new failing server happen quickly (< 260ms) instead of sleeping 320ms+.
+        let state2 = MockState::new();
+        state2.push_fail_auth_count.store(100, Ordering::SeqCst);
+        let server2 = MockServer::start(state2.clone()).await;
+        let cfg2 = CloudDriveConfig {
+            cloud_drive_url: server2.url.clone(),
+            api_token: "valid-api-token".into(),
+            enable_library_refresh: true,
+            ..Default::default()
+        };
+        let client2 = Arc::new(CloudDriveClient::new(cfg2.clone()).unwrap());
+        let _ = snap_tx.send(test_snapshot(cfg2, client2));
+
+        let reload_start = tokio::time::Instant::now();
+        while state2.push_stream_calls.load(Ordering::SeqCst) < 2 {
+            assert!(
+                reload_start.elapsed() < Duration::from_millis(280),
+                "backoff did not reset after live reload during backoff sleep (calls={})",
+                state2.push_stream_calls.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 2. Clearing CloudDriveUrl while EnableLibraryRefresh stays true must
+        //    clear stale last_error in /CloudDrive/Status.
+        let cleared_cfg = CloudDriveConfig {
+            cloud_drive_url: String::new(),
+            enable_library_refresh: true,
+            ..Default::default()
+        };
+        let _ = snap_tx.send(Arc::new(RuntimeSnapshot {
+            config: cleared_cfg,
+            client: Err("CloudDrive2 URL is not configured.".into()),
+            prefetch: Arc::new(PlaybackPrefetchService::new()),
+        }));
+        let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while monitor.status().running {
+            assert!(tokio::time::Instant::now() < clear_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            monitor.status().last_error,
+            None,
+            "clearing CloudDriveUrl must clear stale last_error even when EnableLibraryRefresh=true"
         );
 
         let _ = shut_tx.send(true);

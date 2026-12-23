@@ -8,8 +8,285 @@ use uuid::Uuid;
 
 use crate::models::UserItemDataRow;
 use crate::repo::user_data_key::{
-    resolve_single_version_data_key_locked, resolve_version_data_keys_locked,
+    ResolvedMediaRef, resolve_media_refs_locked, resolve_single_version_data_key_locked,
+    resolve_version_data_keys_locked,
 };
+
+#[derive(Debug, Clone)]
+pub struct ImportedUserItemData {
+    pub media_ref: ResolvedMediaRef,
+    pub played: bool,
+    pub play_count: i32,
+    pub playback_position_ticks: i64,
+    pub is_favorite: bool,
+    pub last_played_date: Option<DateTime<Utc>>,
+    pub rating: Option<f32>,
+    pub hide_from_resume: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MergeImportedUserDataStats {
+    pub merged: usize,
+    pub deferred: usize,
+    pub skipped: usize,
+}
+
+/// Atomic watch-state snapshot shared between Emby filter-query fusion
+/// (`user_sync.rs`) and batch `data_key` deduplication (`playstate.rs`).
+#[derive(Debug, Clone)]
+pub struct WatchStateSnapshot {
+    pub played: bool,
+    pub play_count: i32,
+    pub playback_position_ticks: i64,
+    pub is_favorite: bool,
+    pub last_played_date: Option<DateTime<Utc>>,
+    pub rating: Option<f32>,
+    pub hide_from_resume: Option<bool>,
+}
+
+/// Single source of truth for comparing two watch-state snapshots of the same
+/// logical work. Compares BEFORE mutating `play_count` so equal-timestamp
+/// higher-`play_count` snapshots properly win tie-breaks (e.g. `hide_from_resume`).
+fn incoming_watch_snapshot_wins(
+    incoming: &WatchStateSnapshot,
+    existing: &WatchStateSnapshot,
+) -> bool {
+    match (incoming.last_played_date, existing.last_played_date) {
+        (Some(a), Some(b)) if a != b => a > b,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        _ => {
+            (
+                incoming.played,
+                incoming.playback_position_ticks,
+                incoming.play_count,
+            ) > (
+                existing.played,
+                existing.playback_position_ticks,
+                existing.play_count,
+            )
+        }
+    }
+}
+
+/// Non-destructively merges `incoming` into `existing` as one atomic snapshot:
+/// `(played, playback_position_ticks, last_played_date)` come from the winning
+/// snapshot, `is_favorite` is OR-ed, and `play_count` takes the maximum.
+pub fn merge_watch_snapshot(existing: &mut WatchStateSnapshot, incoming: WatchStateSnapshot) {
+    let incoming_wins = incoming_watch_snapshot_wins(&incoming, existing);
+    existing.is_favorite |= incoming.is_favorite;
+    if existing.rating.is_none() {
+        existing.rating = incoming.rating;
+    }
+    existing.play_count = existing.play_count.max(incoming.play_count);
+    if incoming_wins {
+        existing.played = incoming.played;
+        existing.playback_position_ticks = incoming.playback_position_ticks;
+        existing.last_played_date = incoming.last_played_date;
+        if incoming.hide_from_resume.is_some() {
+            existing.hide_from_resume = incoming.hide_from_resume;
+        }
+    } else if existing.hide_from_resume.is_none() {
+        existing.hide_from_resume = incoming.hide_from_resume;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AggregatedUserItemData {
+    snapshot: WatchStateSnapshot,
+    is_deferred: bool,
+}
+
+impl AggregatedUserItemData {
+    fn merge_with(&mut self, incoming: Self) {
+        self.is_deferred &= incoming.is_deferred;
+        merge_watch_snapshot(&mut self.snapshot, incoming.snapshot);
+    }
+}
+
+const LOCAL_HAS_NO_WATCH_SQL: &str = "(
+    user_item_data.playback_position_updated_at IS NULL
+    AND user_item_data.last_played_date IS NULL
+    AND NOT user_item_data.played
+    AND user_item_data.playback_position_ticks = 0
+    AND user_item_data.play_count = 0
+)";
+
+const SOURCE_IS_NEWER_SQL: &str = "(
+    EXCLUDED.last_played_date IS NOT NULL
+    AND (
+        GREATEST(user_item_data.playback_position_updated_at, user_item_data.last_played_date) IS NULL
+        OR EXCLUDED.last_played_date > GREATEST(user_item_data.playback_position_updated_at, user_item_data.last_played_date)
+    )
+)";
+
+const SOURCE_HAS_WATCH_SQL: &str = "(
+    EXCLUDED.played
+    OR EXCLUDED.playback_position_ticks > 0
+    OR EXCLUDED.play_count > 0
+    OR EXCLUDED.last_played_date IS NOT NULL
+)";
+
+/// Non-destructively merges a batch of imported Emby user item states into
+/// `user_item_data` inside a single transaction following Linlang's strict
+/// lock hierarchy (Tier 1d -> Tier 2a -> Tier 2c -> Tier 3 ordered by `data_key COLLATE "C"`).
+///
+/// Guarantees:
+/// - Deduplicates multiple source versions resolving to the same `data_key`
+///   within the batch (preventing PG18 `ON CONFLICT DO UPDATE` cardinality errors).
+/// - Protects local manual "Mark Unplayed" resets (`playback_position_updated_at IS NOT NULL`)
+///   and newer local watch/rewatch progress against older or undated source records.
+pub async fn merge_imported_user_data_batch(
+    pool: &PgPool,
+    user_id: Uuid,
+    entries: &[ImportedUserItemData],
+) -> AppResult<MergeImportedUserDataStats> {
+    if entries.is_empty() {
+        return Ok(MergeImportedUserDataStats::default());
+    }
+    let mut tx = pool.begin().await?;
+    let refs: Vec<ResolvedMediaRef> = entries.iter().map(|e| e.media_ref.clone()).collect();
+    let resolved_keys = resolve_media_refs_locked(&mut tx, &refs).await?;
+
+    let mut aggregated: HashMap<String, AggregatedUserItemData> = HashMap::new();
+    let mut skipped = 0usize;
+    for (entry, maybe_resolved) in entries.iter().zip(resolved_keys) {
+        let Some(resolved) = maybe_resolved else {
+            skipped += 1;
+            continue;
+        };
+        let candidate = AggregatedUserItemData {
+            snapshot: WatchStateSnapshot {
+                played: entry.played,
+                play_count: entry.play_count.max(0),
+                playback_position_ticks: entry.playback_position_ticks.max(0),
+                is_favorite: entry.is_favorite,
+                last_played_date: entry.last_played_date,
+                rating: entry.rating,
+                hide_from_resume: entry.hide_from_resume,
+            },
+            is_deferred: resolved.is_deferred,
+        };
+        aggregated
+            .entry(resolved.data_key)
+            .and_modify(|existing| existing.merge_with(candidate.clone()))
+            .or_insert(candidate);
+    }
+
+    if aggregated.is_empty() {
+        tx.commit().await?;
+        return Ok(MergeImportedUserDataStats {
+            merged: 0,
+            deferred: 0,
+            skipped,
+        });
+    }
+
+    let mut sorted: Vec<(String, AggregatedUserItemData)> = aggregated.into_iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let merged = sorted.len();
+    let deferred = sorted.iter().filter(|(_, v)| v.is_deferred).count();
+
+    let mut keys = Vec::with_capacity(merged);
+    let mut played_vec = Vec::with_capacity(merged);
+    let mut play_counts = Vec::with_capacity(merged);
+    let mut positions = Vec::with_capacity(merged);
+    let mut favorites = Vec::with_capacity(merged);
+    let mut last_played_dates: Vec<Option<DateTime<Utc>>> = Vec::with_capacity(merged);
+    let mut ratings: Vec<Option<f32>> = Vec::with_capacity(merged);
+    let mut hide_set_vec = Vec::with_capacity(merged);
+    let mut hide_val_vec = Vec::with_capacity(merged);
+
+    for (key, item) in sorted {
+        keys.push(key);
+        played_vec.push(item.snapshot.played);
+        play_counts.push(item.snapshot.play_count);
+        positions.push(item.snapshot.playback_position_ticks);
+        favorites.push(item.snapshot.is_favorite);
+        last_played_dates.push(item.snapshot.last_played_date);
+        ratings.push(item.snapshot.rating);
+        hide_set_vec.push(item.snapshot.hide_from_resume.is_some());
+        hide_val_vec.push(item.snapshot.hide_from_resume.unwrap_or(false));
+    }
+
+    let any_hide_set = hide_set_vec.iter().any(|&v| v);
+    let use_watch =
+        format!("({SOURCE_HAS_WATCH_SQL} AND ({LOCAL_HAS_NO_WATCH_SQL} OR {SOURCE_IS_NEWER_SQL}))");
+    let hide_update_clause = if any_hide_set {
+        format!(
+            "CASE WHEN (SELECT inc2.hide_set FROM incoming inc2 WHERE inc2.data_key = EXCLUDED.data_key LIMIT 1) AND ({LOCAL_HAS_NO_WATCH_SQL} OR {SOURCE_IS_NEWER_SQL}) THEN EXCLUDED.hide_from_resume ELSE user_item_data.hide_from_resume END"
+        )
+    } else {
+        "user_item_data.hide_from_resume".to_owned()
+    };
+    let cte_mod = if any_hide_set { "MATERIALIZED " } else { "" };
+
+    sqlx::query(trusted_sql!(
+        r#"WITH incoming AS {cte_mod}(
+               SELECT *
+                 FROM UNNEST(
+                     $2::text[],
+                     $3::boolean[],
+                     $4::integer[],
+                     $5::bigint[],
+                     $6::boolean[],
+                     $7::timestamptz[],
+                     $8::real[],
+                     $9::boolean[],
+                     $10::boolean[]
+                 ) AS inc(
+                     data_key, played, play_count, playback_position_ticks,
+                     is_favorite, last_played_date, rating, hide_set, hide_val
+                 )
+           )
+           INSERT INTO user_item_data (
+               user_id, data_key, playback_position_ticks, play_count,
+               is_favorite, played, last_played_date, rating,
+               hide_from_resume, playback_position_updated_at
+           )
+           SELECT $1,
+                  inc.data_key,
+                  inc.playback_position_ticks,
+                  inc.play_count,
+                  inc.is_favorite,
+                  inc.played,
+                  inc.last_played_date,
+                  inc.rating,
+                  CASE WHEN inc.hide_set THEN inc.hide_val ELSE FALSE END,
+                  inc.last_played_date
+             FROM incoming AS inc
+            ORDER BY inc.data_key COLLATE "C"
+           ON CONFLICT (user_id, data_key) DO UPDATE SET
+               is_favorite = user_item_data.is_favorite OR EXCLUDED.is_favorite,
+               rating = COALESCE(user_item_data.rating, EXCLUDED.rating),
+               played = CASE WHEN {use_watch} THEN EXCLUDED.played ELSE user_item_data.played END,
+               playback_position_ticks = CASE WHEN {use_watch} THEN EXCLUDED.playback_position_ticks ELSE user_item_data.playback_position_ticks END,
+               play_count = CASE WHEN {use_watch} THEN GREATEST(user_item_data.play_count, EXCLUDED.play_count) ELSE user_item_data.play_count END,
+               last_played_date = CASE WHEN {use_watch} THEN COALESCE(EXCLUDED.last_played_date, user_item_data.last_played_date) ELSE user_item_data.last_played_date END,
+               playback_position_updated_at = CASE WHEN {use_watch} THEN COALESCE(EXCLUDED.last_played_date, user_item_data.playback_position_updated_at) ELSE user_item_data.playback_position_updated_at END,
+               hide_from_resume = {hide_update_clause}"#
+    ))
+    .bind(user_id)
+    .bind(&keys)
+    .bind(&played_vec)
+    .bind(&play_counts)
+    .bind(&positions)
+    .bind(&favorites)
+    .bind(&last_played_dates)
+    .bind(&ratings)
+    .bind(&hide_set_vec)
+    .bind(&hide_val_vec)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(MergeImportedUserDataStats {
+        merged,
+        deferred,
+        skipped,
+    })
+}
 
 const SELECT_COLS: &str = "u.user_id, u.data_key, u.playback_position_ticks, u.play_count, u.is_favorite, u.played, u.last_played_date, u.rating, u.hide_from_resume";
 
@@ -169,6 +446,8 @@ pub async fn update_from_user_data(
     played: bool,
     play_count: Option<i32>,
 ) -> AppResult<()> {
+    let position_ticks = position_ticks.max(0);
+    let play_count = play_count.map(|count| count.max(0));
     let mut tx = pool.begin().await?;
     let Some(data_key) = resolve_single_version_data_key_locked(&mut tx, item_id).await? else {
         tx.commit().await?;
@@ -354,7 +633,7 @@ pub async fn record_playback_progress_batch(
             ), ordered AS (
                 SELECT user_id, data_key, position_ticks, played, reported_at
                 FROM valid
-                ORDER BY user_id, data_key
+                ORDER BY user_id, data_key COLLATE "C"
             ), persisted AS (
                 INSERT INTO user_item_data (
                     user_id, data_key, playback_position_ticks, played,
@@ -511,6 +790,7 @@ pub async fn mark_played_many(
            )
            SELECT $1, data_key, 0, TRUE, 1, $3, NOW(), FALSE
            FROM UNNEST($2::text[]) AS data_key
+           ORDER BY data_key COLLATE "C"
            ON CONFLICT (user_id, data_key) DO UPDATE SET
                played = TRUE,
                playback_position_ticks = 0,
@@ -552,6 +832,7 @@ pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[Uuid])
            )
            SELECT $1, data_key, FALSE, 0, NOW(), FALSE
            FROM UNNEST($2::text[]) AS data_key
+           ORDER BY data_key COLLATE "C"
            ON CONFLICT (user_id, data_key) DO UPDATE SET
                played = FALSE,
                playback_position_ticks = 0,

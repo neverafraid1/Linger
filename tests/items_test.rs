@@ -243,3 +243,1049 @@ async fn test_user_items_requires_auth() {
         .unwrap();
     assert_eq!(resp.status(), 401);
 }
+
+async fn m10_test_pool() -> sqlx::PgPool {
+    let database_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let pool = emby_db::pool::create_pool(&database_url, 4)
+        .await
+        .expect("Cannot connect to test database");
+    emby_db::pool::run_migrations(&pool)
+        .await
+        .expect("Test database migration failed");
+    pool
+}
+
+async fn m10_authenticate(app: &TestApp, username: &str, device_id: &str) -> String {
+    let auth_header = format!(
+        r#"MediaBrowser Client="M10Test", Device="Test", DeviceId="{device_id}", Version="1.0""#
+    );
+    let resp = app
+        .post("/Users/AuthenticateByName")
+        .header("X-Emby-Authorization", auth_header)
+        .json(&serde_json::json!({ "Username": username, "Pw": "" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    body["AccessToken"].as_str().unwrap().to_string()
+}
+
+/// Module 10 contract suite: unscoped `/Items?Recursive=true`, mixed sort,
+/// directory download guard, scoped `/Persons?IsFavorite`, case-insensitive item
+/// types, multi-version & virtual `ExcludeItemIds`, container/genre/studio
+/// filtering, Chinese search parity, partial library count safety, secondary
+/// episode `StartItemId`/`AdjacentTo`, separator-tolerant `AdditionalParts`,
+/// and BoxSet filter/admin favorite parity.
+#[tokio::test]
+#[ignore = "requires running PostgreSQL (run with --include-ignored)"]
+async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
+    use chrono::Utc;
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    let app = TestApp::spawn().await;
+    let pool = m10_test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let now = Utc::now();
+
+    let admin_name = format!("m10-items-adm-{suffix}");
+    let admin_id = emby_db::repo::users::insert(
+        &pool,
+        &admin_name,
+        "",
+        &json!({
+            "IsAdministrator": true,
+            "EnableAllFolders": true
+        }),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let token = m10_authenticate(&app, &admin_name, &format!("dev-m10-{suffix}")).await;
+
+    let temp_dir = std::env::temp_dir().join(format!("linlang-m10-{suffix}"));
+    let series_dir = temp_dir.join("ShowDir");
+    tokio::fs::create_dir_all(&series_dir).await.unwrap();
+
+    let lib_a = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("M10 Lib A {suffix}"),
+        "movies",
+        &json!([temp_dir.to_string_lossy().to_string()]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let lib_b = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("M10 Lib B {suffix}"),
+        "movies",
+        &json!([format!("/tmp/m10-lib-b-{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let tv_lib = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("M10 TV Lib {suffix}"),
+        "tvshows",
+        &json!([series_dir.to_string_lossy().to_string()]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    // Multi-version movie in lib_a: Container=matroska, object-form Genres, mixed-case Studios
+    let actor_a_key = format!("tmdb-m10-a-{suffix}");
+    let actor_b_key = format!("tmdb-m10-b-{suffix}");
+    let actor_a_name = format!("ActorA {suffix}");
+    let actor_b_name = format!("ActorB {suffix}");
+
+    let mv_v1 = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "三体：黑暗森林".into(),
+            sort_name: Some("santi heian senlin".into()),
+            item_type: "Movie".into(),
+            library_id: lib_a,
+            date_created: now,
+            community_rating: Some(9.2),
+            container: Some("matroska".into()),
+            genres: json!([{"Name": "Sci-Fi"}, "龙珠改"]),
+            studios: json!([{"Name": "A24"}]),
+            people: json!([{"Id": actor_a_key, "Name": actor_a_name, "Type": "Actor"}]),
+            provider_ids: json!({"Tmdb": format!("9101{suffix}")}),
+            path: Some(format!("{}/ThreeBody.1080p.mkv", temp_dir.display())),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mv_v2 = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "三体：黑暗森林".into(),
+            sort_name: Some("santi heian senlin".into()),
+            item_type: "Movie".into(),
+            library_id: lib_a,
+            date_created: now,
+            community_rating: Some(9.2),
+            container: Some("matroska".into()),
+            provider_ids: json!({"Tmdb": format!("9101{suffix}")}),
+            path: Some(format!("{}/ThreeBody.4K.mkv", temp_dir.display())),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Merge mv_v1 and mv_v2 into one multi-version Movie entity
+    emby_db::repo::items::merge_versions_into_primary(&pool, mv_v1, &[mv_v2])
+        .await
+        .unwrap();
+    let v1_row = emby_db::repo::items::get_by_id(&pool, mv_v1)
+        .await
+        .unwrap()
+        .unwrap();
+    let v2_row = emby_db::repo::items::get_by_id(&pool, mv_v2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v1_row.entity_id, v2_row.entity_id);
+
+    // Movie in lib_b: Container="mov,mp4,m4a,3gp,3g2,mj2", lower rating 5.5
+    let mv_b = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: format!("Low Rated MP4 {suffix}"),
+            sort_name: Some(format!("aaa low rated {suffix}")),
+            item_type: "Movie".into(),
+            library_id: lib_b,
+            date_created: now,
+            community_rating: Some(5.5),
+            container: Some("mov,mp4,m4a,3gp,3g2,mj2".into()),
+            people: json!([{"Id": actor_b_key, "Name": actor_b_name, "Type": "Actor"}]),
+            path: Some(format!("/tmp/m10-lib-b-{suffix}/low.mp4")),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // AdditionalParts with different separators (`Epic.Film.Part1.mkv` vs `Epic_Film_Part2.mkv`)
+    let part1_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Epic Film".into(),
+            sort_name: Some("epic film".into()),
+            item_type: "Movie".into(),
+            library_id: lib_a,
+            date_created: now,
+            path: Some(format!("{}/Epic.Film.Part1.mkv", temp_dir.display())),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let part2_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Epic Film".into(),
+            sort_name: Some("epic film".into()),
+            item_type: "Movie".into(),
+            library_id: lib_a,
+            date_created: now,
+            path: Some(format!("{}/Epic_Film_Part2.mkv", temp_dir.display())),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Series pointing to real directory on disk + Season + Episodes (ep2 has 2 versions)
+    let series_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "黑袍纠察队".into(),
+            sort_name: Some("heipao".into()),
+            item_type: "Series".into(),
+            library_id: tv_lib,
+            is_folder: true,
+            date_created: now,
+            path: Some(series_dir.to_string_lossy().to_string()),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let season_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "龙珠改第一季".into(),
+            sort_name: Some("season 01".into()),
+            item_type: "Season".into(),
+            library_id: tv_lib,
+            parent_id: Some(series_id),
+            series_id: Some(series_id),
+            index_number: Some(1),
+            is_folder: true,
+            is_synthetic: true,
+            date_created: now,
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ep1 = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "第一集 龙珠改".into(),
+            sort_name: Some("ep 01".into()),
+            item_type: "Episode".into(),
+            library_id: tv_lib,
+            parent_id: Some(season_id),
+            series_id: Some(series_id),
+            season_id: Some(season_id),
+            index_number: Some(1),
+            parent_index_number: Some(1),
+            date_created: now,
+            path: Some(format!("{}/S01E01.mkv", series_dir.display())),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ep2_v1 = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Ep 2".into(),
+            sort_name: Some("ep 02".into()),
+            item_type: "Episode".into(),
+            library_id: tv_lib,
+            parent_id: Some(season_id),
+            series_id: Some(series_id),
+            season_id: Some(season_id),
+            index_number: Some(2),
+            parent_index_number: Some(1),
+            date_created: now,
+            provider_ids: json!({"Tmdb": format!("8202{suffix}")}),
+            path: Some(format!("{}/S01E02.1080p.mkv", series_dir.display())),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ep2_v2 = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Ep 2".into(),
+            sort_name: Some("ep 02".into()),
+            item_type: "Episode".into(),
+            library_id: tv_lib,
+            parent_id: Some(season_id),
+            series_id: Some(series_id),
+            season_id: Some(season_id),
+            index_number: Some(2),
+            parent_index_number: Some(1),
+            date_created: now,
+            provider_ids: json!({"Tmdb": format!("8202{suffix}")}),
+            path: Some(format!("{}/S01E02.4K.mkv", series_dir.display())),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    emby_db::repo::items::merge_versions_into_primary(&pool, ep2_v1, &[ep2_v2])
+        .await
+        .unwrap();
+    let ep2_v1_row = emby_db::repo::items::get_by_id(&pool, ep2_v1)
+        .await
+        .unwrap()
+        .unwrap();
+    let ep2_v2_row = emby_db::repo::items::get_by_id(&pool, ep2_v2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ep2_v1_row.entity_id, ep2_v2_row.entity_id);
+    let ep3 = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Ep 3".into(),
+            sort_name: Some("ep 03".into()),
+            item_type: "Episode".into(),
+            library_id: tv_lib,
+            parent_id: Some(season_id),
+            series_id: Some(series_id),
+            season_id: Some(season_id),
+            index_number: Some(3),
+            parent_index_number: Some(1),
+            date_created: now,
+            path: Some(format!("{}/S01E03.mkv", series_dir.display())),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Materialize people and mark both ActorA (lib_a) & ActorB (lib_b) favorite
+    emby_db::repo::people::upsert_stubs(
+        &pool,
+        &[
+            emby_db::repo::people::PersonStub {
+                identity_key: actor_a_key.clone(),
+                name: actor_a_name.clone(),
+                provider_ids: json!({}),
+                image_url: None,
+            },
+            emby_db::repo::people::PersonStub {
+                identity_key: actor_b_key.clone(),
+                name: actor_b_name.clone(),
+                provider_ids: json!({}),
+                image_url: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let person_a = emby_db::repo::people::get_by_identity(&pool, &actor_a_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let person_b = emby_db::repo::people::get_by_identity(&pool, &actor_b_key)
+        .await
+        .unwrap()
+        .unwrap();
+    emby_db::repo::people::set_favorite(&pool, admin_id, person_a.id, true)
+        .await
+        .unwrap();
+    emby_db::repo::people::set_favorite(&pool, admin_id, person_b.id, true)
+        .await
+        .unwrap();
+
+    // BoxSets: Alpha (with mv_v1), Zulu (empty)
+    let box_alpha =
+        emby_db::repo::collections::insert_with_items(&pool, "Alpha Box", None, &[mv_v1], false)
+            .await
+            .unwrap();
+    let box_empty =
+        emby_db::repo::collections::insert_with_items(&pool, "Zulu Empty Box", None, &[], false)
+            .await
+            .unwrap();
+    let box_alpha_pub = emby_db::repo::collections::get_by_id(&pool, box_alpha)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+    let box_empty_pub = emby_db::repo::collections::get_by_id(&pool, box_empty)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+
+    // Playlist with Chinese name for Chinese search + ExcludeItemIds
+    let pl_id = emby_db::repo::playlists::insert(&pool, "龙珠改收藏", admin_id, Some("Video"))
+        .await
+        .unwrap();
+    let pl_pub = emby_db::repo::playlists::get_by_id(&pool, pl_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+
+    // Bug #1: Unscoped GET /Items?Recursive=true without UserId must return 200 (not 500),
+    // and EnableUserData=false must omit UserData on Person items.
+    let unscoped = app
+        .get("/Items?Recursive=true&EnableUserData=false&Limit=50")
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unscoped.status(),
+        200,
+        "Unscoped GET /Items?Recursive=true without UserId must return 200"
+    );
+    let unscoped_body: Value = unscoped.json().await.unwrap();
+    for item in unscoped_body["Items"].as_array().unwrap() {
+        assert!(
+            item.get("UserData").is_none(),
+            "EnableUserData=false must omit UserData on all items including Person: {item}"
+        );
+    }
+
+    // Bug #4: Mixed /Items with SortBy=CommunityRating&SortOrder=Descending (no Fields=)
+    let mixed_sorted: Value = app
+        .get("/Items?Recursive=true&SortBy=CommunityRating&SortOrder=Descending&Limit=50")
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mixed_names: Vec<&str> = mixed_sorted["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["Name"].as_str())
+        .collect();
+    let pos_high = mixed_names
+        .iter()
+        .position(|n| *n == "三体：黑暗森林")
+        .expect("high-rated movie missing");
+    let pos_low = mixed_names
+        .iter()
+        .position(|n| *n == format!("Low Rated MP4 {suffix}"))
+        .expect("low-rated movie missing");
+    assert!(
+        pos_high < pos_low,
+        "Mixed /Items SortBy=CommunityRating Descending must place 9.2 before 5.5 even without Fields=CommunityRating: {mixed_names:?}"
+    );
+
+    // Bug #5: Downloading a Series folder must fail cleanly (not 200 streaming a directory inode)
+    let series_dl = app
+        .get(&format!("/Items/{series_id}/Download"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        series_dl.status(),
+        200,
+        "GET /Items/{{series}}/Download must not return 200 for a folder"
+    );
+    let series_file = app
+        .get(&format!("/Items/{series_id}/File"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        series_file.status(),
+        200,
+        "GET /Items/{{series}}/File must not return 200 for a folder"
+    );
+
+    // Bug #6: GET /Persons?IsFavorite=true must honor ParentId and IncludeItemTypes
+    let scoped_fav_persons: Value = app
+        .get(&format!(
+            "/Persons?UserId={admin_id}&IsFavorite=true&ParentId={lib_a}&IncludeItemTypes=Movie"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scoped_fav_names: Vec<&str> = scoped_fav_persons["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["Name"].as_str())
+        .collect();
+    assert!(scoped_fav_names.contains(&actor_a_name.as_str()));
+    assert!(
+        !scoped_fav_names.contains(&actor_b_name.as_str()),
+        "GET /Persons?IsFavorite=true must honor ParentId scope: {scoped_fav_names:?}"
+    );
+
+    // Bug #7: Case-insensitive IncludeItemTypes & ExcludeItemTypes
+    let lower_movies: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&ParentId={lib_a}&IncludeItemTypes=movie"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !lower_movies["Items"].as_array().unwrap().is_empty(),
+        "IncludeItemTypes=movie (lowercase) must match Movie items"
+    );
+    let lower_suggestions: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Suggestions?IncludeItemTypes=movie"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !lower_suggestions["Items"].as_array().unwrap().is_empty(),
+        "/Suggestions?IncludeItemTypes=movie (lowercase) must match Movie items"
+    );
+
+    // Bug #8: ExcludeItemIds on secondary multi-version ID, BoxSet, Playlist, Person-only
+    let mv_v2_pub = emby_db::repo::items::get_by_id(&pool, mv_v2)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+    let excluded_mv: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&ParentId={lib_a}&IncludeItemTypes=Movie&ExcludeItemIds={mv_v2_pub}"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let excluded_mv_names: Vec<&str> = excluded_mv["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["Name"].as_str())
+        .collect();
+    assert!(
+        !excluded_mv_names.contains(&"三体：黑暗森林"),
+        "ExcludeItemIds with secondary multi-version ID must exclude the collapsed entity: {excluded_mv_names:?}"
+    );
+
+    let excluded_pl: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&IncludeItemTypes=Playlist&ExcludeItemIds={pl_pub}"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        excluded_pl["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["Id"].as_str() != Some(&pl_pub.to_string())),
+        "ExcludeItemIds must filter Playlist-only queries"
+    );
+
+    let excluded_person: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&IncludeItemTypes=Person&ExcludeItemIds={}",
+            person_a.public_id
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        excluded_person["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["Name"].as_str() != Some(actor_a_name.as_str())),
+        "ExcludeItemIds must filter Person-only queries"
+    );
+
+    // Bug #9: Containers (mkv -> matroska, mp4 -> mov,mp4,...), case-insensitive Genres (object-form) & Studios
+    let mkv_items: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&ParentId={lib_a}&Containers=mkv"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        mkv_items["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["Name"] == "三体：黑暗森林"),
+        "Containers=mkv must match container='matroska'"
+    );
+    let mp4_items: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&ParentId={lib_b}&Containers=mp4"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        mp4_items["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["Name"] == format!("Low Rated MP4 {suffix}")),
+        "Containers=mp4 must match container='mov,mp4,m4a,3gp,3g2,mj2'"
+    );
+    let genre_items: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&ParentId={lib_a}&Genres=sci-fi"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        genre_items["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["Name"] == "三体：黑暗森林"),
+        "Genres=sci-fi must match case-insensitively and handle object-form genres"
+    );
+    let studio_items: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&ParentId={lib_a}&Studios=a24"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        studio_items["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["Name"] == "三体：黑暗森林"),
+        "Studios=a24 must match 'A24' case-insensitively"
+    );
+
+    // Bug #10: Chinese search with whitespace/punctuation (`三体 黑暗森林` -> `三体：黑暗森林`),
+    // plus /Shows/{id}/Seasons, /Shows/{id}/Episodes, and Playlist Chinese search
+    let zh_items: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&ParentId={lib_a}"
+        ))
+        .query(&[("SearchTerm", "三体 黑暗森林")])
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        zh_items["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["Name"] == "三体：黑暗森林"),
+        "Chinese search '三体 黑暗森林' must match '三体：黑暗森林'"
+    );
+    let zh_seasons: Value = app
+        .get(&format!("/Shows/{series_id}/Seasons?SearchTerm=lzg"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        zh_seasons["Items"].as_array().unwrap().len(),
+        1,
+        "/Shows/{{id}}/Seasons must enable Chinese pinyin search"
+    );
+    let zh_episodes: Value = app
+        .get(&format!("/Shows/{series_id}/Episodes?SearchTerm=lzg"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        zh_episodes["Items"].as_array().unwrap().len(),
+        1,
+        "/Shows/{{id}}/Episodes must enable Chinese pinyin search"
+    );
+    let zh_playlists: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&IncludeItemTypes=Playlist&SearchTerm=lzg"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        zh_playlists["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["Name"] == "龙珠改收藏"),
+        "Playlist browse must honor Chinese pinyin search"
+    );
+
+    // Bug #11: Partial library_item_counts must not undercount across libraries
+    emby_db::repo::items::refresh_library_item_counts(&pool, lib_a)
+        .await
+        .unwrap();
+    // Deliberately delete lib_b's library_item_counts rows to simulate unrefreshed library
+    sqlx::query("DELETE FROM library_item_counts WHERE library_id = $1")
+        .bind(lib_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let multi_lib_counts = emby_db::repo::items::count_by_type_for_user_in_libraries(
+        &pool,
+        None,
+        Some(&[lib_a, lib_b]),
+        Some(admin_id),
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let movie_count = multi_lib_counts
+        .iter()
+        .find(|(t, _)| t == "Movie")
+        .map(|(_, c)| *c)
+        .unwrap_or(0);
+    // lib_a has 3 collapsed Movie entities (mv_v1/v2, part1, part2); lib_b has 1 (mv_b) => total 4
+    assert_eq!(
+        movie_count, 4,
+        "Partial library_item_counts coverage must not undercount movies across [lib_a, lib_b]"
+    );
+
+    // Bug #13: Secondary multi-version episode StartItemId & AdjacentTo + separator-tolerant AdditionalParts
+    let ep2_v2_pub = emby_db::repo::items::get_by_id(&pool, ep2_v2)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+    let eps_from_v2: Value = app
+        .get(&format!(
+            "/Shows/{series_id}/Episodes?StartItemId={ep2_v2_pub}"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep_names: Vec<&str> = eps_from_v2["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["Name"].as_str())
+        .collect();
+    assert_eq!(
+        ep_names,
+        vec!["Ep 2", "Ep 3"],
+        "StartItemId with secondary episode version ID must slice starting at Ep 2"
+    );
+
+    let additional_parts: Value = app
+        .get(&format!("/Videos/{part1_id}/AdditionalParts"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        additional_parts["Items"].as_array().unwrap().len(),
+        1,
+        "AdditionalParts must match sibling part with different filename separators (Epic.Film.Part1 vs Epic_Film_Part2)"
+    );
+
+    // Bug #14: BoxSet filters (IsFolder=false, NameStartsWith, ExcludeItemIds) & admin favoriting empty BoxSet
+    let box_non_folder: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&IncludeItemTypes=BoxSet&IsFolder=false"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        box_non_folder["Items"].as_array().unwrap().len(),
+        0,
+        "BoxSet query with IsFolder=false must return empty"
+    );
+    let box_prefix: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&IncludeItemTypes=BoxSet&NameStartsWith=A"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let box_prefix_names: Vec<&str> = box_prefix["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["Name"].as_str())
+        .collect();
+    assert_eq!(
+        box_prefix_names,
+        vec!["Alpha Box"],
+        "BoxSet browse must honor NameStartsWith"
+    );
+    let box_excluded: Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?Recursive=true&IncludeItemTypes=BoxSet&ExcludeItemIds={box_alpha_pub}"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        box_excluded["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["Id"].as_str() != Some(&box_alpha_pub.to_string())),
+        "BoxSet browse must honor ExcludeItemIds"
+    );
+    let fav_empty_box = app
+        .post(&format!("/Users/{admin_id}/FavoriteItems/{box_empty_pub}"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        fav_empty_box.status(),
+        200,
+        "Admin must be able to favorite an empty BoxSet without 404"
+    );
+
+    // Cleanup
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    let _ = emby_db::repo::collections::delete(&pool, box_alpha).await;
+    let _ = emby_db::repo::collections::delete(&pool, box_empty).await;
+    let _ = emby_db::repo::playlists::delete(&pool, pl_id).await;
+    for id in [
+        ep1, ep2_v1, ep2_v2, ep3, season_id, series_id, mv_v1, mv_v2, mv_b, part1_id, part2_id,
+    ] {
+        let _ = emby_db::repo::items::delete(&pool, id).await;
+    }
+    let _ = emby_db::repo::libraries::delete(&pool, lib_a).await;
+    let _ = emby_db::repo::libraries::delete(&pool, lib_b).await;
+    let _ = emby_db::repo::libraries::delete(&pool, tv_lib).await;
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+}

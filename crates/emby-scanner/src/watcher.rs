@@ -714,18 +714,24 @@ pub async fn run_debounce_loop_with_max_wait(
                         // The same path/directory may receive a rapid burst of writes.
                         // Reset the quiet-period timer up to `first_seen + max_wait` so
                         // bursts coalesce into one scan while sustained writes still flush.
-                        // Preserve an already-queued `Renamed { from }` when a follow-up
-                        // `Created`/`Modified` hits the same destination path so atomic
-                        // rename migration is not lost.
+                        // Preserve an already-queued `ManualRefresh` (full refresh)
+                        // or `Renamed { from }` (atomic rename migration) when a
+                        // follow-up incremental event hits the same path.
                         let (first_seen, merged_event) = match pending.get(&key) {
                             Some(existing) => {
-                                let merged = if matches!(
+                                let preserve_existing = matches!(
                                     (&existing.event.kind, &event.kind),
                                     (
+                                        FsEventKind::ManualRefresh,
+                                        FsEventKind::Created
+                                            | FsEventKind::Modified
+                                            | FsEventKind::Deleted
+                                    ) | (
                                         FsEventKind::Renamed { .. },
                                         FsEventKind::Created | FsEventKind::Modified
                                     )
-                                ) {
+                                );
+                                let merged = if preserve_existing {
                                     existing.event.clone()
                                 } else {
                                     event
@@ -1281,5 +1287,47 @@ mod tests {
             flushed.kind,
             FsEventKind::Renamed { from } if from == PathBuf::from("/media/Movies/Old.mkv")
         ));
+    }
+
+    #[tokio::test]
+    async fn debounce_preserves_manual_refresh_when_modified_follows() {
+        let (raw_tx, raw_rx) = mpsc::channel(8);
+        let (debounced_tx, mut debounced_rx) = mpsc::channel(8);
+        let library_id = Uuid::new_v4();
+
+        raw_tx
+            .send(FsEvent {
+                library_id: Some(library_id),
+                path: PathBuf::from("/media/Movies"),
+                kind: FsEventKind::ManualRefresh,
+            })
+            .await
+            .unwrap();
+        raw_tx
+            .send(FsEvent {
+                library_id: Some(library_id),
+                path: PathBuf::from("/media/Movies"),
+                kind: FsEventKind::Modified,
+            })
+            .await
+            .unwrap();
+        drop(raw_tx);
+
+        run_debounce_loop_with_max_wait(
+            raw_rx,
+            debounced_tx,
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            16,
+        )
+        .await;
+
+        let flushed = debounced_rx.recv().await.unwrap();
+        assert_eq!(flushed.path, PathBuf::from("/media/Movies"));
+        assert!(
+            matches!(flushed.kind, FsEventKind::ManualRefresh),
+            "ManualRefresh must not be downgraded to {:?} by a follow-up Modified event",
+            flushed.kind
+        );
     }
 }

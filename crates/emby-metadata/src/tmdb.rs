@@ -19,6 +19,7 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
     MetadataSearchResult, PersonInfo, RemoteImageResult, shared_http_client,
+    validate_numeric_external_id,
 };
 
 const TMDB_BASE: &str = "https://api.themoviedb.org/3";
@@ -187,6 +188,7 @@ impl TmdbProvider {
         external_id: &str,
         language: Option<&str>,
     ) -> AppResult<MetadataResult> {
+        let external_id = validate_numeric_external_id(external_id, "TMDB collection")?;
         #[derive(Deserialize)]
         struct TmdbCollectionDetail {
             id: i64,
@@ -214,6 +216,7 @@ impl TmdbProvider {
         &self,
         external_id: &str,
     ) -> AppResult<Vec<RemoteImageResult>> {
+        let external_id = validate_numeric_external_id(external_id, "TMDB collection")?;
         #[derive(Deserialize)]
         struct ImagesResponse {
             #[serde(default)]
@@ -274,7 +277,10 @@ impl TmdbProvider {
                 "TMDB season id must be series_id:season_number".into(),
             ));
         }
-        Ok((parts[0], parts[1]))
+        Ok((
+            validate_numeric_external_id(parts[0], "TMDB series")?,
+            validate_numeric_external_id(parts[1], "TMDB season")?,
+        ))
     }
 
     fn parse_episode_external_id(external_id: &str) -> AppResult<(&str, &str, &str)> {
@@ -288,7 +294,11 @@ impl TmdbProvider {
                 "TMDB episode id must be series_id:season_number:episode_number".into(),
             ));
         }
-        Ok((parts[0], parts[1], parts[2]))
+        Ok((
+            validate_numeric_external_id(parts[0], "TMDB series")?,
+            validate_numeric_external_id(parts[1], "TMDB season")?,
+            validate_numeric_external_id(parts[2], "TMDB episode")?,
+        ))
     }
 
     async fn get_season_metadata(
@@ -908,10 +918,19 @@ impl MetadataProvider for TmdbProvider {
             return self.get_episode_metadata(external_id, lang).await;
         }
         let endpoint = match media_type {
-            MediaType::Movie => format!("/movie/{external_id}"),
-            MediaType::Series => format!("/tv/{external_id}"),
+            MediaType::Movie => {
+                let id = validate_numeric_external_id(external_id, "TMDB movie")?;
+                format!("/movie/{id}")
+            }
+            MediaType::Series => {
+                let id = validate_numeric_external_id(external_id, "TMDB series")?;
+                format!("/tv/{id}")
+            }
             MediaType::Season | MediaType::Episode => unreachable!(),
-            MediaType::Person => format!("/person/{external_id}"),
+            MediaType::Person => {
+                let id = validate_numeric_external_id(external_id, "TMDB person")?;
+                format!("/person/{id}")
+            }
         };
         let appended = match media_type {
             MediaType::Movie => "credits,external_ids,release_dates",
@@ -1307,24 +1326,28 @@ impl MetadataProvider for TmdbProvider {
         media_type: MediaType,
     ) -> AppResult<Vec<RemoteImageResult>> {
         let endpoint = match media_type {
-            MediaType::Movie => format!("/movie/{external_id}/images"),
-            MediaType::Series => format!("/tv/{external_id}/images"),
+            MediaType::Movie => {
+                let id = validate_numeric_external_id(external_id, "TMDB movie")?;
+                format!("/movie/{id}/images")
+            }
+            MediaType::Series => {
+                let id = validate_numeric_external_id(external_id, "TMDB series")?;
+                format!("/tv/{id}/images")
+            }
             MediaType::Season => {
-                let parts: Vec<&str> = external_id.split(':').collect();
-                if parts.len() != 2 {
+                let Ok((series_id, season_num)) = Self::parse_season_external_id(external_id)
+                else {
                     return Ok(vec![]);
-                }
-                format!("/tv/{}/season/{}/images", parts[0], parts[1])
+                };
+                format!("/tv/{series_id}/season/{season_num}/images")
             }
             MediaType::Episode => {
-                let parts: Vec<&str> = external_id.split(':').collect();
-                if parts.len() != 3 {
+                let Ok((series_id, season_num, ep_num)) =
+                    Self::parse_episode_external_id(external_id)
+                else {
                     return Ok(vec![]);
-                }
-                format!(
-                    "/tv/{}/season/{}/episode/{}/images",
-                    parts[0], parts[1], parts[2]
-                )
+                };
+                format!("/tv/{series_id}/season/{season_num}/episode/{ep_num}/images")
             }
             _ => return Ok(vec![]),
         };
@@ -1415,6 +1438,7 @@ impl MetadataProvider for TmdbProvider {
         external_id: &str,
         language: Option<&str>,
     ) -> AppResult<Vec<EpisodeCatalogEntry>> {
+        let external_id = validate_numeric_external_id(external_id, "TMDB series")?;
         #[derive(Deserialize)]
         struct SeriesDetail {
             #[serde(default)]
@@ -1560,9 +1584,10 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use emby_core::error::AppError;
     use tokio::sync::Semaphore;
 
-    use crate::provider::{MetadataSearchQuery, MetadataSearchResult};
+    use crate::provider::{MediaType, MetadataProvider, MetadataSearchQuery, MetadataSearchResult};
 
     use super::{
         TmdbProvider, certification_country_chain, fallback_languages, normalized_search_key,
@@ -1633,5 +1658,28 @@ mod tests {
                     &result("Berlin 1933 - Tagebuch einer Großstadt", None),
                 )
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_path_traversal_external_ids_before_network() {
+        let provider = TmdbProvider::with_proxy("key".into(), 1, Some("http://127.0.0.1:1"));
+        for bad_id in ["../account", "123/credits", "123?api_key=x", "abc", ""] {
+            let err = provider
+                .get_metadata(bad_id, MediaType::Movie, None)
+                .await
+                .expect_err("path traversal / non-numeric TMDB ID must be rejected");
+            assert!(
+                matches!(err, AppError::ValidationError(_)),
+                "expected ValidationError for '{bad_id}', got {err:?}"
+            );
+            let col_err = provider
+                .get_collection_metadata(bad_id, None)
+                .await
+                .expect_err("path traversal / non-numeric TMDB collection ID must be rejected");
+            assert!(
+                matches!(col_err, AppError::ValidationError(_)),
+                "expected ValidationError for collection '{bad_id}', got {col_err:?}"
+            );
+        }
     }
 }

@@ -157,16 +157,21 @@ pub async fn get_tv_folder_avg_runtimes(
 /// Compute season/episode/unplayed child counts for Series and Season folders
 /// using separate focused queries so Series-only or Season-only pages avoid
 /// `UNION ALL` planning overhead and hit clean single-branch index plans.
+/// Enforces the viewer's parental-rating and tag visibility policy so blocked
+/// episodes never leak into folder counts or derived `Played` status.
 pub async fn get_tv_folder_counts(
     pool: &PgPool,
     series_ids: &[Uuid],
     season_ids: &[Uuid],
     user_id: Uuid,
+    policy: crate::repo::VisibilityPolicy<'_>,
 ) -> AppResult<HashMap<Uuid, TvFolderCountRow>> {
     let mut results = HashMap::with_capacity(series_ids.len() + season_ids.len());
+    let normalized_tags = crate::repo::normalize_policy_tags(policy.blocked_tags);
+    let policy_filter = crate::repo::policy_filter_sql("entity", "$3", "$4", "$5");
 
     if !series_ids.is_empty() {
-        let rows = sqlx::query_as::<_, TvFolderCountRow>(
+        let rows = sqlx::query_as::<_, TvFolderCountRow>(trusted_sql!(
             r#"SELECT target.id AS item_id,
                       0::BIGINT AS child_count,
                       0::BIGINT AS recursive_item_count,
@@ -183,11 +188,16 @@ pub async fn get_tv_folder_counts(
                             )
                       )::BIGINT AS unplayed_item_count
                FROM unnest($1::uuid[]) AS target(id)
-               LEFT JOIN media_entities entity ON entity.series_id = target.id
+               LEFT JOIN media_entities entity
+                 ON entity.series_id = target.id
+                AND {policy_filter}
                GROUP BY target.id"#,
-        )
+        ))
         .bind(series_ids)
         .bind(user_id)
+        .bind(policy.parental_rating_limit)
+        .bind(normalized_tags.as_deref())
+        .bind(policy.tag_blocking_mode_inclusive)
         .fetch_all(pool)
         .await?;
         for row in rows {
@@ -196,7 +206,7 @@ pub async fn get_tv_folder_counts(
     }
 
     if !season_ids.is_empty() {
-        let rows = sqlx::query_as::<_, TvFolderCountRow>(
+        let rows = sqlx::query_as::<_, TvFolderCountRow>(trusted_sql!(
             r#"SELECT target.id AS item_id,
                       COUNT(entity.id)::BIGINT AS child_count,
                       COUNT(entity.id)::BIGINT AS recursive_item_count,
@@ -215,10 +225,14 @@ pub async fn get_tv_folder_counts(
                LEFT JOIN media_entities entity
                  ON entity.type = 'Episode'
                 AND (entity.parent_id = target.id OR entity.season_id = target.id)
+                AND {policy_filter}
                GROUP BY target.id"#,
-        )
+        ))
         .bind(season_ids)
         .bind(user_id)
+        .bind(policy.parental_rating_limit)
+        .bind(normalized_tags.as_deref())
+        .bind(policy.tag_blocking_mode_inclusive)
         .fetch_all(pool)
         .await?;
         for row in rows {
@@ -230,24 +244,31 @@ pub async fn get_tv_folder_counts(
 }
 
 /// Per-library counts of `(Movie, Series, root_parent_null)` entities for
-/// populating root library folder `ChildCount`.
+/// populating root library folder `ChildCount`, filtered by viewer policy.
 pub async fn get_library_root_entity_counts(
     pool: &PgPool,
     library_ids: &[Uuid],
+    policy: crate::repo::VisibilityPolicy<'_>,
 ) -> AppResult<HashMap<Uuid, (i64, i64, i64)>> {
     if library_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(Uuid, i64, i64, i64)> = sqlx::query_as(
-        r#"SELECT library_id,
-                  COUNT(*) FILTER (WHERE type = 'Movie') AS movie_count,
-                  COUNT(*) FILTER (WHERE type = 'Series') AS series_count,
-                  COUNT(*) FILTER (WHERE parent_id IS NULL) AS root_count
-           FROM media_entities
-           WHERE library_id = ANY($1)
-           GROUP BY library_id"#,
-    )
+    let normalized_tags = crate::repo::normalize_policy_tags(policy.blocked_tags);
+    let policy_filter = crate::repo::policy_filter_sql("entity", "$2", "$3", "$4");
+    let rows: Vec<(Uuid, i64, i64, i64)> = sqlx::query_as(trusted_sql!(
+        r#"SELECT entity.library_id,
+                  COUNT(*) FILTER (WHERE entity.type = 'Movie') AS movie_count,
+                  COUNT(*) FILTER (WHERE entity.type = 'Series') AS series_count,
+                  COUNT(*) FILTER (WHERE entity.parent_id IS NULL) AS root_count
+           FROM media_entities AS entity
+           WHERE entity.library_id = ANY($1)
+             AND {policy_filter}
+           GROUP BY entity.library_id"#,
+    ))
     .bind(library_ids)
+    .bind(policy.parental_rating_limit)
+    .bind(normalized_tags.as_deref())
+    .bind(policy.tag_blocking_mode_inclusive)
     .fetch_all(pool)
     .await?;
     Ok(rows

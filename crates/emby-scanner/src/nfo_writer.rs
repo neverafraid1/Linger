@@ -100,9 +100,9 @@ pub fn nfo_path_for_media_item(media_path: &Path, item_type: &str) -> std::path:
 
 /// Build the NFO XML string.
 fn build_nfo_xml(data: &NfoWriteData) -> String {
-    let root = match data.item_type.as_str() {
+    let root = match data.item_type.trim().to_ascii_lowercase().as_str() {
         "tvshow" | "series" => "tvshow",
-        "season" | "Season" => "season",
+        "season" => "season",
         "episodedetails" | "episode" => "episodedetails",
         _ => "movie",
     };
@@ -299,5 +299,28 @@ mod tests {
             "Expected <season> root, got: {xml}"
         );
         assert!(xml.contains("</season>"));
+    }
+
+    #[test]
+    fn root_element_matches_emby_item_types_case_insensitively() {
+        for (item_type, expected_tag) in [
+            ("Series", "tvshow"),
+            ("TVShow", "tvshow"),
+            ("Season", "season"),
+            ("Episode", "episodedetails"),
+            ("EpisodeDetails", "episodedetails"),
+            ("Movie", "movie"),
+        ] {
+            let xml = build_nfo_xml(&NfoWriteData {
+                item_type: item_type.into(),
+                title: Some("Sample".into()),
+                ..Default::default()
+            });
+            assert!(
+                xml.contains(&format!("<{expected_tag}>"))
+                    && xml.contains(&format!("</{expected_tag}>")),
+                "item_type={item_type} should emit <{expected_tag}>, got:\n{xml}"
+            );
+        }
     }
 }

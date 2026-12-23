@@ -170,20 +170,23 @@ pub async fn record_user_deleted(
     user_id: Uuid,
     user_name: &str,
 ) -> AppResult<()> {
-    record_user_event(
-        state,
-        user_id,
+    let context = activity_context(state).await?;
+    let name = if context.chinese {
+        format!("已从 {} 删除了用户 {user_name}", context.server_name)
+    } else {
+        format!("User {user_name} was deleted from {}", context.server_name)
+    };
+    emby_db::repo::activity::insert_for_deleted_user(
+        &state.db,
+        &name,
         "user.deleted",
-        |context| {
-            if context.chinese {
-                format!("已从 {} 删除了用户 {user_name}", context.server_name)
-            } else {
-                format!("User {user_name} was deleted from {}", context.server_name)
-            }
-        },
+        user_id,
+        "Info",
         None,
+        Some(&activity_overview(&context, None)),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 pub async fn record_user_authenticated(

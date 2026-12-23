@@ -220,6 +220,11 @@ impl FrameDecoder {
             return Ok(None);
         }
         let flags = self.buf[0];
+        if flags != DATA_FRAME_FLAG && flags != TRAILER_FRAME_FLAG {
+            return Err(GrpcWebError::Framing(format!(
+                "unsupported gRPC-Web frame flags: 0x{flags:02x}"
+            )));
+        }
         let length =
             u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
         if length > self.max_frame_bytes {
@@ -318,10 +323,12 @@ impl GrpcWebChannel {
         }
 
         let unary_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(STREAM_CONNECT_TIMEOUT)
             .timeout(UNARY_TIMEOUT)
             .build()?;
         let stream_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(STREAM_CONNECT_TIMEOUT)
             .build()?;
 
@@ -350,6 +357,7 @@ impl GrpcWebChannel {
             .post(url)
             .header(header::CONTENT_TYPE, GRPC_WEB_CONTENT_TYPE)
             .header(header::ACCEPT, GRPC_WEB_CONTENT_TYPE)
+            .header("grpc-accept-encoding", "identity")
             .header("x-grpc-web", "1")
             .body(framed);
         if let Some(token) = bearer_token.filter(|t| !t.is_empty()) {
@@ -708,5 +716,76 @@ mod tests {
             .err()
             .expect("stalled headers must time out");
         assert!(matches!(err, GrpcWebError::Timeout(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn frame_decoder_rejects_compressed_and_reserved_flag_bits() {
+        for raw in [
+            vec![0x01, 0x00, 0x00, 0x00, 0x02, 0x1f, 0x8b],
+            vec![0x81, 0x00, 0x00, 0x00, 0x02, 0x1f, 0x8b],
+            vec![0x42, 0x00, 0x00, 0x00, 0x00],
+        ] {
+            let mut dec = FrameDecoder::new(1024);
+            dec.push(&raw);
+            assert!(
+                matches!(dec.next_frame(), Err(GrpcWebError::Framing(_))),
+                "invalid gRPC-Web flags 0x{:02x} must fail framing validation",
+                raw[0]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn grpc_web_channel_does_not_follow_http_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let capture_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let capture_addr = capture_listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let captured_flag = std::sync::Arc::clone(&captured);
+        let capture_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = capture_listener.accept().await {
+                captured_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{capture_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let channel = GrpcWebChannel::new(format!("http://{redirect_addr}")).unwrap();
+        let err = channel
+            .unary::<crate::proto::EmptyRequest, crate::proto::CloudDriveSystemInfo>(
+                "clouddrive.CloudDriveFileSrv",
+                "GetSystemInfo",
+                &crate::proto::EmptyRequest,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GrpcWebError::HttpStatus { status: 307, .. }),
+            "redirect must fail immediately with HttpStatus(307), got {err:?}"
+        );
+        assert!(
+            !captured.load(std::sync::atomic::Ordering::SeqCst),
+            "gRPC-Web client must NEVER follow redirects or replay POST body cross-origin"
+        );
+        redirect_task.abort();
+        capture_task.abort();
     }
 }

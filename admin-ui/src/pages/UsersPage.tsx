@@ -1,4 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { Download, Pencil, Plus, Trash2, UserRound } from 'lucide-react'
 import {
   api,
@@ -11,7 +12,6 @@ import {
   type UserPolicy,
 } from '../api'
 import SafeImage from '../components/SafeImage'
-import EmbyMigrationModal from '../components/EmbyMigrationModal'
 import LibraryDisplayPreferencesEditor from '../components/LibraryDisplayPreferencesEditor'
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
@@ -597,8 +597,8 @@ export default function UsersPage() {
   const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
   const [error, setError] = useState('')
   const [editUser, setEditUser] = useState<User | null>(null)
+  const navigate = useNavigate()
   const [showNew, setShowNew] = useState(false)
-  const [showEmbyImport, setShowEmbyImport] = useState(false)
 
   const load = useCallback((pageNumber = 0) => {
     setLoading(true)
@@ -650,9 +650,9 @@ export default function UsersPage() {
         count={total}
         actions={
           <>
-            <Button variant="secondary" onClick={() => setShowEmbyImport(true)}>
+            <Button variant="secondary" onClick={() => navigate('/emby-migration')}>
               <Download className="h-4 w-4" />
-              从 Emby 导入
+              从 Emby 迁移
             </Button>
             <Button variant="primary" onClick={() => setShowNew(true)}>
               <Plus className="h-4 w-4" />
@@ -719,9 +719,6 @@ export default function UsersPage() {
 
       {editUser && <EditUserModal user={editUser} onClose={() => setEditUser(null)} onSaved={() => load(page)} />}
       {showNew && <NewUserModal onClose={() => setShowNew(false)} onCreated={() => load(page)} />}
-      {showEmbyImport && (
-        <EmbyMigrationModal mode="users" onClose={() => setShowEmbyImport(false)} onCompleted={() => load(0)} />
-      )}
     </div>
   )
 }

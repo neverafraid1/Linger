@@ -805,12 +805,14 @@ pub(crate) async fn queue_missing_playback_media_info(
     state: &ApiState,
     rows: &[emby_db::models::MediaItemRow],
 ) {
+    let affected_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     for row in rows {
         if !media_info_is_missing(row) {
             continue;
         }
         let state = state.clone();
         let row = row.clone();
+        let affected_ids = affected_ids.clone();
         let Some(probe_claim) = state.try_claim_media_info_probe(row.id) else {
             continue;
         };
@@ -818,11 +820,10 @@ pub(crate) async fn queue_missing_playback_media_info(
             let _probe_claim = probe_claim;
             match probe_media_info_on_demand(&state, &row).await {
                 Ok(Some(_)) => {
-                    // Detail/list payloads may have been cached while the
-                    // asynchronous probe ran. Clear them only after the
-                    // technical facts are persisted so the next client read
-                    // sees the completed MediaSource rather than a stale 0.
-                    state.invalidate_media_read_cache().await;
+                    // Only invalidate detail entries for this item/version
+                    // group so a single background probe does not flush global
+                    // home/browse caches for all concurrent users.
+                    state.invalidate_item_detail_caches(&affected_ids).await;
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -985,7 +986,8 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
         }
     }
     if hydrated_any {
-        state.invalidate_media_read_cache().await;
+        let affected_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+        state.invalidate_item_detail_caches(&affected_ids).await;
     }
 }
 

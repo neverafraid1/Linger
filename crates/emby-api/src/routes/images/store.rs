@@ -4,7 +4,7 @@ pub(crate) async fn image_http_client(state: &ApiState) -> AppResult<reqwest::Cl
     state.image_http_client().await
 }
 
-async fn validate_and_measure_image(
+pub(super) async fn validate_and_measure_image(
     state: &ApiState,
     body: &[u8],
 ) -> AppResult<(Option<i32>, Option<i32>)> {
@@ -44,11 +44,8 @@ pub(crate) async fn save_image_bytes(
         ));
     }
     let index = index.into();
-    let image_type = if image_type.eq_ignore_ascii_case("Backdrop") {
-        "Backdrop"
-    } else {
-        image_type
-    };
+    let image_type = canonical_image_type(image_type);
+    let image_type = image_type.as_str();
     let index = index.or_else(|| (image_type != "Backdrop").then_some(0));
     if owner_type == "Person" && (!image_type.eq_ignore_ascii_case("Primary") || index != Some(0)) {
         return Err(AppError::ValidationError(
@@ -137,9 +134,14 @@ pub(super) async fn delete_image_rows(
         }
         return Ok(());
     }
+    let image_type = canonical_image_type(image_type);
     let (owner_type, owner_id) = image_storage_owner(state, owner_type, owner_id).await?;
     let paths = emby_db::repo::images::delete_owner_images(
-        &state.db, owner_type, owner_id, image_type, index,
+        &state.db,
+        owner_type,
+        owner_id,
+        &image_type,
+        index,
     )
     .await?;
     remove_unreferenced_image_paths(state, &paths).await;

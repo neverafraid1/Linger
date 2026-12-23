@@ -334,6 +334,23 @@ async fn audio_stream_container(
     .await
 }
 
+async fn media_playback_denial(state: &ApiState, user_id: uuid::Uuid) -> Option<Response> {
+    match crate::routes::access::policy_denied_user_name(state, user_id, "EnableMediaPlayback")
+        .await
+    {
+        Ok(Some(user_name)) => Some(
+            (
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "text/plain")],
+                format!("User {user_name} does not have access to MediaPlayback feature."),
+            )
+                .into_response(),
+        ),
+        Ok(None) => None,
+        Err(error) => Some(error.into_response()),
+    }
+}
+
 async fn stream_item_head(
     state: &ApiState,
     auth: &AuthenticatedUser,
@@ -346,6 +363,9 @@ async fn stream_item_head(
         Ok(item) => item,
         Err(response) => return response,
     };
+    if let Some(response) = media_playback_denial(state, auth.user_id).await {
+        return response;
+    }
 
     let path = match resolve_play_path(&row) {
         Some(p) => p,
@@ -446,21 +466,8 @@ async fn stream_item(
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
 
-    if let Some(user_name) =
-        crate::routes::access::policy_denied_user_name(state, auth.user_id, "EnableMediaPlayback")
-            .await
-            .map_err(|error| error.into_response())
-            .transpose()
-    {
-        return match user_name {
-            Ok(name) => (
-                StatusCode::FORBIDDEN,
-                [(header::CONTENT_TYPE, "text/plain")],
-                format!("User {name} does not have access to MediaPlayback feature."),
-            )
-                .into_response(),
-            Err(response) => response,
-        };
+    if let Some(response) = media_playback_denial(state, auth.user_id).await {
+        return response;
     }
 
     // Check if direct play (static=true)
@@ -769,7 +776,10 @@ pub(crate) async fn serve_file_with_range(
                 }
 
                 let limited = tokio::io::AsyncReadExt::take(file, length);
-                let stream = ReaderStream::new(limited);
+                let stream = ReaderStream::with_capacity(
+                    limited,
+                    crate::media_io::MEDIA_STREAM_BUFFER_BYTES,
+                );
                 let body = Body::from_stream(stream);
 
                 return Response::builder()
@@ -791,7 +801,8 @@ pub(crate) async fn serve_file_with_range(
     // 无 Range 头，返回完整文件
     match tokio::fs::File::open(path).await {
         Ok(file) => {
-            let stream = ReaderStream::new(file);
+            let stream =
+                ReaderStream::with_capacity(file, crate::media_io::MEDIA_STREAM_BUFFER_BYTES);
             let body = Body::from_stream(stream);
             Response::builder()
                 .status(StatusCode::OK)
@@ -907,20 +918,8 @@ async fn hls_master(
         return (StatusCode::NOT_FOUND, "Item has no file path").into_response();
     }
 
-    let playback_denied =
-        crate::routes::access::policy_denied_user_name(&state, auth.user_id, "EnableMediaPlayback")
-            .await;
-    match playback_denied {
-        Ok(Some(user_name)) => {
-            return (
-                StatusCode::FORBIDDEN,
-                [(header::CONTENT_TYPE, "text/plain")],
-                format!("User {user_name} does not have access to MediaPlayback feature."),
-            )
-                .into_response();
-        }
-        Ok(None) => {}
-        Err(error) => return error.into_response(),
+    if let Some(response) = media_playback_denial(&state, auth.user_id).await {
+        return response;
     }
 
     let video_transcoding_enabled = crate::routes::access::policy_denied_user_name(
@@ -959,23 +958,8 @@ async fn hls_media_playlist(
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
 
-    match crate::routes::access::policy_denied_user_name(
-        &state,
-        auth.user_id,
-        "EnableMediaPlayback",
-    )
-    .await
-    {
-        Ok(Some(user_name)) => {
-            return (
-                StatusCode::FORBIDDEN,
-                [(header::CONTENT_TYPE, "text/plain")],
-                format!("User {user_name} does not have access to MediaPlayback feature."),
-            )
-                .into_response();
-        }
-        Ok(None) => {}
-        Err(error) => return error.into_response(),
+    if let Some(response) = media_playback_denial(&state, auth.user_id).await {
+        return response;
     }
 
     let session_id = q
@@ -1115,14 +1099,19 @@ async fn hls_master_head(
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    match resolve_streaming_item(&state, &auth, &id, q.media_source_id.as_deref()).await {
-        Ok(_) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(response) => response,
+    if let Err(response) =
+        resolve_streaming_item(&state, &auth, &id, q.media_source_id.as_deref()).await
+    {
+        return response;
     }
+    if let Some(response) = media_playback_denial(&state, auth.user_id).await {
+        return response;
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn wait_for_playlist(
@@ -1883,7 +1872,8 @@ async fn serve_hls_segment(
     match find_hls_segment_path(state, item_id, user_id, segment_id, ext).await {
         Ok(Some(path)) => match tokio::fs::File::open(&path).await {
             Ok(file) => {
-                let stream = ReaderStream::new(file);
+                let stream =
+                    ReaderStream::with_capacity(file, crate::media_io::MEDIA_STREAM_BUFFER_BYTES);
                 let body = Body::from_stream(stream);
                 Response::builder()
                     .status(StatusCode::OK)
@@ -2025,9 +2015,48 @@ async fn list_active_encodings_head(
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
-struct CancelEncodingsQuery {
-    device_id: Option<String>,
-    play_session_id: Option<String>,
+pub(crate) struct CancelEncodingsQuery {
+    pub(crate) device_id: Option<String>,
+    pub(crate) play_session_id: Option<String>,
+}
+
+pub(crate) async fn cancel_active_encodings(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    q: &CancelEncodingsQuery,
+) -> AppResult<StatusCode> {
+    if let Some(session_id) = q
+        .play_session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if !auth.is_admin
+            && state
+                .transcode_manager
+                .session_owned_by_other_device(session_id, &auth.device_id)
+        {
+            return Err(AppError::Forbidden(
+                "Cannot cancel another device's transcode".into(),
+            ));
+        }
+        if auth.is_admin {
+            state.transcode_manager.cancel(session_id);
+            state.transcode_manager.cleanup_hls(session_id).await;
+        } else {
+            state
+                .transcode_manager
+                .stop_for_device(session_id, &auth.device_id)
+                .await;
+        }
+    } else if let Some(device_id) = q.device_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if !auth.is_admin && device_id != auth.device_id {
+            return Err(AppError::Forbidden(
+                "Cannot cancel another device's transcodes".into(),
+            ));
+        }
+        state.transcode_manager.stop_all_for_device(device_id).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn cancel_active_encodings_inline(
@@ -2035,28 +2064,7 @@ async fn cancel_active_encodings_inline(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CancelEncodingsQuery>,
 ) -> AppResult<StatusCode> {
-    if let Some(session_id) = q.play_session_id.as_deref() {
-        if !auth.is_admin
-            && state
-                .transcode_manager
-                .active_tasks
-                .get(session_id)
-                .is_some_and(|task| task.device_id != auth.device_id)
-        {
-            return Err(AppError::Forbidden(
-                "Cannot cancel another device's transcode".into(),
-            ));
-        }
-        state.transcode_manager.cancel(session_id);
-    } else if let Some(device_id) = q.device_id.as_deref() {
-        if !auth.is_admin && device_id != auth.device_id {
-            return Err(AppError::Forbidden(
-                "Cannot cancel another device's transcodes".into(),
-            ));
-        }
-        state.transcode_manager.cancel_by_device(device_id);
-    }
-    Ok(StatusCode::NO_CONTENT)
+    cancel_active_encodings(&state, &auth, &q).await
 }
 
 #[cfg(test)]

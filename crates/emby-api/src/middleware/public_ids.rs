@@ -304,10 +304,11 @@ fn collect_body_tokens_inner(
                 if is_id_key {
                     collect_token_value(nested, tokens);
                 }
-                // Playback reports carry a queue of { Id, PlaylistItemId }.
-                // Only queue item objects may use a bare numeric Id here.
-                let child_allows_plain_id = key == "nowplayingqueue";
-                collect_body_tokens_inner(nested, child_allows_plain_id, tokens);
+                // `NowPlayingQueue` entries carry opaque queue IDs that are
+                // stored verbatim and resolved only when `/Sessions/PlayQueue`
+                // is queried; rewriting them to internal UUIDs on every
+                // progress heartbeat serves no purpose.
+                collect_body_tokens_inner(nested, false, tokens);
             }
         }
         serde_json::Value::Array(items) => {
@@ -356,8 +357,7 @@ fn replace_body_tokens(
                 if is_id_key {
                     replace_token_value(nested, replacements);
                 }
-                let child_allows_plain_id = key == "nowplayingqueue";
-                replace_body_tokens(nested, replacements, child_allows_plain_id);
+                replace_body_tokens(nested, replacements, false);
             }
         }
         serde_json::Value::Array(items) => {
@@ -659,7 +659,7 @@ mod tests {
         )]);
         super::replace_body_tokens(&mut value, &replacements, true);
         assert_eq!(value["ItemId"], replacements["12"]);
-        assert_eq!(value["NowPlayingQueue"][0]["Id"], replacements["12"]);
+        assert_eq!(value["NowPlayingQueue"][0]["Id"], 12);
         assert_eq!(value["NowPlayingQueue"][0]["PlaylistItemId"], "1");
         assert_eq!(value["DeviceId"], "12");
     }

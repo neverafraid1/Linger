@@ -49,13 +49,21 @@ impl TestApp {
     /// Reads `TEST_DATABASE_URL` or `DATABASE_URL` from the environment.
     /// Falls back to `postgres://linlang:password@localhost:5432/linlang_test`.
     pub async fn spawn() -> Self {
-        Self::spawn_inner(false, None, false).await
+        Self::spawn_inner(None, false, None, false, None).await
+    }
+
+    /// Spawn a test application backed by a caller-supplied isolated PostgreSQL
+    /// database URL (used by global-state tests such as first-run setup and
+    /// last-administrator protection so parallel tests cannot interfere).
+    #[allow(dead_code)]
+    pub async fn spawn_with_database_url(db_url: String) -> Self {
+        Self::spawn_inner(Some(db_url), false, None, false, None).await
     }
 
     /// Spawn a test application with the live in-process WebhookDispatcher.
     #[allow(dead_code)]
     pub async fn spawn_with_webhooks() -> Self {
-        Self::spawn_inner(true, None, false).await
+        Self::spawn_inner(None, true, None, false, None).await
     }
 
     /// Spawn a test application with the live in-process ScrobbleDispatcher
@@ -64,13 +72,22 @@ impl TestApp {
     pub async fn spawn_with_scrobble(
         overrides: emby_api::scrobble::ScrobbleRuntimeOverrides,
     ) -> Self {
-        Self::spawn_inner(false, Some(overrides), false).await
+        Self::spawn_inner(None, false, Some(overrides), false, None).await
     }
 
     /// Spawn a test application with the live in-process PlaybackReportingWorker.
     #[allow(dead_code)]
     pub async fn spawn_with_playback_reporting() -> Self {
-        Self::spawn_inner(false, None, true).await
+        Self::spawn_inner(None, false, None, true, None).await
+    }
+
+    /// Spawn a test application with a custom library scan handler (used by
+    /// Emby migration end-to-end tests so `scan_library_and_wait` succeeds in-process).
+    #[allow(dead_code)]
+    pub async fn spawn_with_library_scan(
+        scan_tx: tokio::sync::mpsc::Sender<emby_api::state::LibraryScanRequest>,
+    ) -> Self {
+        Self::spawn_inner(None, false, None, false, Some(scan_tx)).await
     }
 
     /// Deterministically flushes all queued playback reporting events & active
@@ -102,13 +119,19 @@ impl TestApp {
     }
 
     async fn spawn_inner(
+        db_url_override: Option<String>,
         enable_webhooks: bool,
         scrobble_overrides: Option<emby_api::scrobble::ScrobbleRuntimeOverrides>,
         enable_playback_reporting: bool,
+        library_scan_tx: Option<tokio::sync::mpsc::Sender<emby_api::state::LibraryScanRequest>>,
     ) -> Self {
-        let db_url = std::env::var("TEST_DATABASE_URL")
-            .or_else(|_| std::env::var("DATABASE_URL"))
-            .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+        let db_url = db_url_override.unwrap_or_else(|| {
+            std::env::var("TEST_DATABASE_URL")
+                .or_else(|_| std::env::var("DATABASE_URL"))
+                .unwrap_or_else(|_| {
+                    "postgres://linlang:password@localhost:5432/linlang_test".into()
+                })
+        });
 
         let pool = create_pool(&db_url, 5)
             .await
@@ -173,6 +196,9 @@ impl TestApp {
         }
         if let Some(pr) = pr_state.as_ref() {
             api_state = api_state.with_playback_reporting(Arc::clone(pr));
+        }
+        if let Some(scan_tx) = library_scan_tx {
+            api_state = api_state.with_library_scan_sender(scan_tx);
         }
         let webhook_shutdown_tx = webhook_rx.map(|rx| {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);

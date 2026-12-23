@@ -14,7 +14,8 @@ use crate::{
         PathMappingDto, PathMappingsDto, ResolveResultDto,
     },
     path::{
-        PathFormat, PathResolver, PrefixOverride, apply_prefix_overrides, parse_prefix_overrides,
+        PathFormat, PathResolver, PrefixOverride, apply_prefix_overrides, join_canonical,
+        parse_prefix_overrides,
     },
     proto::{
         CancelFilePrefetchRequest, CloudDriveFile, CloudDrivePushMessage, CloudDriveSystemInfo,
@@ -493,7 +494,7 @@ impl CloudDriveClient {
                 continue;
             }
             let server_prefix = apply_prefix_overrides(&mount.mount_path, &self.overrides);
-            let source = mount.source_dir;
+            let source = PathFormat::canonical(&mount.source_dir);
 
             if source != "/" {
                 match self.find_file_by_path(&source).await {
@@ -540,8 +541,10 @@ impl CloudDriveClient {
                     if api.user_name.is_empty() {
                         continue;
                     }
+                    let raw_child_mounted =
+                        join_canonical(&mount.mount_path, &format!("/{}", child.name));
                     let child_server_path =
-                        PathFormat::canonical(&format!("{server_prefix}/{}", child.name));
+                        apply_prefix_overrides(&raw_child_mounted, &self.overrides);
                     let child_cloud_path = if child.full_path_name.is_empty() {
                         format!("/{}", child.name)
                     } else {
@@ -877,6 +880,39 @@ mod tests {
         assert!(
             !res.refreshed && res.error.is_some(),
             "empty HTTP 200 without grpc-status trailer must NOT be reported as Refreshed=true: {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_cloud_accounts_handles_root_override_and_backslash_source_dir() {
+        let state = MockState::new();
+        *state.mounts.lock().unwrap() = vec![test_mount("/CloudNAS", r"\")];
+        state.subfiles.lock().unwrap().insert(
+            "/".into(),
+            vec![MockCloudFile {
+                name: "115(10001)".into(),
+                full_path: "/115(10001)".into(),
+                size: 0,
+                is_dir: true,
+                cloud_api: Some(("115".into(), "u10001".into(), "My115".into())),
+            }],
+        );
+        let server = MockServer::start(state).await;
+
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            path_prefix_overrides: "/CloudNAS=>/".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let accounts = client.get_cloud_accounts().await;
+        assert!(accounts.error.is_none(), "unexpected error: {accounts:?}");
+        assert_eq!(accounts.clouds.len(), 1);
+        assert_eq!(
+            accounts.clouds[0].server_path, "/115(10001)",
+            "root override must not produce corrupted UNC double-slash path"
         );
     }
 

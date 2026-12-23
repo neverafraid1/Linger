@@ -1,4 +1,5 @@
 // Linlang API 客户端
+import { buildSubtitleUploadPayload } from './lib/subtitleUpload'
 import { clearViewCache } from './lib/viewCache'
 
 const BASE = ''  // 相对路径，生产环境和开发代理都能用
@@ -305,12 +306,41 @@ export interface EmbyMigrationUser {
   Configuration: UserConfiguration
 }
 
+export interface EmbyMigrationTargetUser {
+  Id: string
+  Name: string
+  IsAdministrator: boolean
+  IsDisabled: boolean
+  SourceServerId?: string | null
+  SourceUserId?: string | null
+}
+
 export interface EmbyMigrationPreview {
   ServerName: string
   ServerVersion: string
   ServerId: string
   Libraries: EmbyMigrationLibrary[]
   Users: EmbyMigrationUser[]
+  ExistingUsers: EmbyMigrationTargetUser[]
+  PlaybackReportingAvailable: boolean
+  CurrentPlaybackRetentionDays: number
+}
+
+export interface EmbyMigrationModuleSummary {
+  Imported: number
+  Linked: number
+  Deferred: number
+  Skipped: number
+  Failed: number
+}
+
+export interface EmbyMigrationSummary {
+  Libraries?: EmbyMigrationModuleSummary
+  Collections?: EmbyMigrationModuleSummary
+  Users?: EmbyMigrationModuleSummary
+  UserData?: EmbyMigrationModuleSummary
+  Playlists?: EmbyMigrationModuleSummary
+  PlaybackHistory?: EmbyMigrationModuleSummary
 }
 
 export interface EmbyImportJob {
@@ -328,6 +358,7 @@ export interface EmbyImportJob {
   Failed: number
   Message: string
   Error?: string | null
+  SummaryJson?: EmbyMigrationSummary | null
   CreatedAt: string
   StartedAt?: string | null
   CompletedAt?: string | null
@@ -347,14 +378,27 @@ export interface EmbyImportAccepted {
   State: 'Queued'
 }
 
+export interface EmbyMigrationUserMapping {
+  SourceUserId: string
+  TargetUserId: string | null
+}
+
 export interface EmbyMigrationRequest {
   ServerUrl: string
   ApiKey: string
+  ExpectedServerId?: string
   LibraryIds: string[]
   UserIds: string[]
   ImportAllLibraries: boolean
   ImportAllUsers: boolean
   PathMappings: Array<{ From: string; To: string }>
+  UserMappings?: EmbyMigrationUserMapping[]
+  ImportUserData?: boolean
+  ImportPlaylists?: boolean
+  ReplaceExistingPlaylists?: boolean
+  ImportPlaybackHistory?: boolean
+  PlaybackHistoryDays?: number
+  SourceTzOffsetMinutes?: number
 }
 
 export interface BackupStatus {
@@ -542,6 +586,7 @@ export interface ScheduledTask {
     IntervalTicks?: number
     TimeOfDayTicks?: number
     DayOfWeek?: string
+    MaxRuntimeTicks?: number | null
   }>
 }
 
@@ -634,6 +679,13 @@ export interface ServerConfiguration {
   LibraryMonitorDelaySeconds?: number
   SimultaneousStreamLimit?: number
   MaxConcurrentTranscodes?: number
+  ImageRenderConcurrency?: number
+  ItemDetailCacheLimit?: number
+  ItemDtoConcurrency?: number
+  PasswordVerificationConcurrency?: number
+  DatabaseMaxConnections?: number
+  ActiveDatabaseMaxConnections?: number
+  DatabaseMaxConnectionsEnvOverride?: boolean
   HardwareAcceleration?: string
   EnableHardwareEncoding?: boolean
   EnableLanDiscovery?: boolean
@@ -990,9 +1042,15 @@ function connectAdminEvents() {
   const ws = new WebSocket(`${protocol}//${window.location.host}${path}`)
   adminWs = ws
   ws.onopen = () => {
+    const wasReconnect = adminWsAttempts > 0
     adminWsAttempts = 0
     if (adminWs !== ws || adminEventListeners.size === 0) {
       ws.close()
+      return
+    }
+    if (wasReconnect) {
+      const reconnectEvent: AdminWsEvent = { MessageType: 'AdminEventsReconnected' }
+      adminEventListeners.forEach(listener => listener(reconnectEvent))
     }
   }
   ws.onmessage = event => {
@@ -1385,8 +1443,10 @@ export const api = {
     return request('POST', `/Items/${id}/RemoteSearch/Subtitles/${encodeURIComponent(subtitleId)}`)
   },
 
-  async uploadSubtitle(id: string, file: File): Promise<void> {
-    return requestBytes('POST', `/Items/${id}/Subtitles`, file, file.type || 'application/x-subrip')
+  async uploadSubtitle(id: string, file: File, language = 'und'): Promise<void> {
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    const payload = buildSubtitleUploadPayload(file.name, bytes, language)
+    return request('POST', `/Items/${id}/Subtitles`, payload)
   },
 
   async deleteSubtitle(id: string, index: number): Promise<void> {

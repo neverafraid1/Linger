@@ -3,6 +3,16 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SERVER_NAME: &str = "Linlang";
 pub const DEFAULT_MAX_CONCURRENT_TRANSCODES: usize = 5;
+pub const MAX_CONCURRENT_TRANSCODES_LIMIT: usize = 256;
+pub const DEFAULT_DATABASE_MAX_CONNECTIONS: u32 = 20;
+pub const MIN_DATABASE_MAX_CONNECTIONS: u32 = 2;
+pub const MAX_DATABASE_MAX_CONNECTIONS: u32 = 200;
+pub const DEFAULT_ITEM_DETAIL_CACHE_LIMIT: usize = 1024;
+pub const MIN_ITEM_DETAIL_CACHE_LIMIT: usize = 256;
+pub const MAX_ITEM_DETAIL_CACHE_LIMIT: usize = 65_536;
+pub const MAX_IMAGE_RENDER_CONCURRENCY: usize = 32;
+pub const MAX_ITEM_DTO_CONCURRENCY: usize = 64;
+pub const MAX_PASSWORD_VERIFICATION_CONCURRENCY: usize = 32;
 pub const DEFAULT_IO_SEMAPHORE_LIMIT: usize = 50;
 pub const DEFAULT_FS_WATCHER_DEBOUNCE_SECS: u64 = 5;
 pub const DEFAULT_FS_WATCHER_POLL_INTERVAL_SECS: u64 = 300;
@@ -132,11 +142,9 @@ impl AppConfig {
             env_string("POSTGRES_PASSWORD"),
             env_string("POSTGRES_DB"),
         )?;
-        let database_max_connections = env_parsed(
-            "DATABASE_MAX_CONNECTIONS",
-            default_database_max_connections(),
-        )?
-        .clamp(2, 200);
+        let database_max_connections =
+            env_parsed("DATABASE_MAX_CONNECTIONS", DEFAULT_DATABASE_MAX_CONNECTIONS)?
+                .clamp(MIN_DATABASE_MAX_CONNECTIONS, MAX_DATABASE_MAX_CONNECTIONS);
         let redis_url = env_string("REDIS_URL");
         let redis_key_prefix =
             env_string("REDIS_KEY_PREFIX").unwrap_or_else(default_redis_key_prefix);
@@ -310,8 +318,22 @@ fn default_host() -> String {
 fn default_port() -> u16 {
     8096
 }
-fn default_database_max_connections() -> u32 {
-    20
+pub fn database_max_connections_env_override() -> Option<u32> {
+    env_string("DATABASE_MAX_CONNECTIONS")
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .map(|value| value.clamp(MIN_DATABASE_MAX_CONNECTIONS, MAX_DATABASE_MAX_CONNECTIONS))
+}
+
+pub fn default_image_render_concurrency() -> usize {
+    available_logical_cpus().clamp(1, 2)
+}
+
+pub fn default_item_dto_concurrency() -> usize {
+    available_logical_cpus().clamp(2, 8)
+}
+
+pub fn default_password_verification_concurrency() -> usize {
+    available_logical_cpus().clamp(1, 4)
 }
 fn default_redis_key_prefix() -> String {
     "linlang:v1".to_string()

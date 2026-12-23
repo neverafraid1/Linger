@@ -53,7 +53,11 @@ async fn ws_handler(
     Query(q): Query<WsQuery>,
 ) -> impl IntoResponse {
     let api_key = q.api_key.unwrap_or_default();
-    let device_id = q.device_id.unwrap_or_else(|| auth.device_id.clone());
+    let device_id = q
+        .device_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| auth.device_id.clone());
 
     ws.on_upgrade(move |socket| handle_socket(socket, state, auth, api_key, device_id))
 }
@@ -91,12 +95,18 @@ async fn handle_socket(
         .then(|| state.ws_admin_broadcast_tx.subscribe());
     let mut sessions_rx = None;
     // Remote-control commands are addressed to one active session, never
-    // broadcast to every connected client.
-    let session_id = auth.session_id.clone();
+    // broadcast to every connected client. API-key connections with distinct
+    // `?deviceId=` values get isolated slots so concurrent devices neither
+    // evict each other nor miss `DELETE /Devices?Id=` eviction.
+    let session_id = if auth.is_api_key && device_id != auth.device_id {
+        format!("{}:{device_id}", auth.session_id)
+    } else {
+        auth.session_id.clone()
+    };
     let (connection_id, mut session_rx) = state.register_ws_connection(
         session_id.clone(),
         auth.user_id,
-        auth.device_id.clone(),
+        device_id.clone(),
         &auth.token,
     );
     let _connection_guard = WsConnectionGuard {

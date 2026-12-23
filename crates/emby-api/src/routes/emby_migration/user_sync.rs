@@ -1,0 +1,864 @@
+//! Per-user migration stages:
+//! 1. Watch state, resume progress, and favorites (`user_item_data` + `user_collection_data`)
+//! 2. Personal video playlists (`playlists` + `playlist_items`)
+//! 3. Optional Playback Reporting history (`playback_activity`)
+
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveTime, Utc};
+use emby_core::error::AppResult;
+use emby_db::repo::{
+    collections, items,
+    playback_reporting::{ImportedPlaybackActivity, uuid_to_raw},
+    playlists,
+    playstate::{self, ImportedUserItemData},
+    user_data_key::ResolvedMediaRef,
+};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+use super::*;
+
+const USER_DATA_BATCH_SIZE: usize = 200;
+const PLAYBACK_HISTORY_WINDOW_DAYS: i64 = 90;
+const PLAYBACK_HISTORY_BATCH_SIZE: usize = 200;
+
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedMigrationUser {
+    pub(super) source_user_id: String,
+    pub(super) target_user_id: Uuid,
+    pub(super) target_name: String,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct UserDataSyncStats {
+    pub(super) imported: usize,
+    pub(super) deferred: usize,
+    pub(super) skipped: usize,
+    pub(super) failed: usize,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PlaylistSyncStats {
+    pub(super) imported: usize,
+    pub(super) deferred: usize,
+    pub(super) skipped: usize,
+    pub(super) failed: usize,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PlaybackHistorySyncStats {
+    pub(super) imported: usize,
+    pub(super) skipped: usize,
+    pub(super) failed: usize,
+}
+
+fn merge_source_user_item_states(
+    existing: &mut SourceUserItemState,
+    incoming: SourceUserItemState,
+) {
+    let mut snapshot = playstate::WatchStateSnapshot {
+        played: existing.played,
+        play_count: existing.play_count,
+        playback_position_ticks: existing.playback_position_ticks,
+        is_favorite: existing.is_favorite,
+        last_played_date: existing.last_played_date,
+        rating: existing.rating,
+        hide_from_resume: existing.hide_from_resume,
+    };
+    playstate::merge_watch_snapshot(
+        &mut snapshot,
+        playstate::WatchStateSnapshot {
+            played: incoming.played,
+            play_count: incoming.play_count,
+            playback_position_ticks: incoming.playback_position_ticks,
+            is_favorite: incoming.is_favorite,
+            last_played_date: incoming.last_played_date,
+            rating: incoming.rating,
+            hide_from_resume: incoming.hide_from_resume,
+        },
+    );
+    existing.played = snapshot.played;
+    existing.play_count = snapshot.play_count;
+    existing.playback_position_ticks = snapshot.playback_position_ticks;
+    existing.is_favorite = snapshot.is_favorite;
+    existing.last_played_date = snapshot.last_played_date;
+    existing.rating = snapshot.rating;
+    existing.hide_from_resume = snapshot.hide_from_resume;
+    if existing.path.is_none() {
+        existing.path = incoming.path;
+    }
+    if existing.series_id.is_none() {
+        existing.series_id = incoming.series_id;
+    }
+}
+
+fn logical_media_group_key(
+    media_ref: &ResolvedMediaRef,
+    local_udks: &HashMap<Uuid, String>,
+) -> String {
+    match media_ref {
+        ResolvedMediaRef::LocalVersion { version_id, .. } => local_udks
+            .get(version_id)
+            .map(|udk| format!("k:{udk}"))
+            .unwrap_or_else(|| media_ref.batch_group_key()),
+        ResolvedMediaRef::DeferredProviderKey { canonical_key, .. } => {
+            format!("k:{canonical_key}")
+        }
+    }
+}
+
+/// Imports watched status, resume positions, play counts, and favorites
+/// (including favorite BoxSets) for one resolved user.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn sync_user_data_for_user(
+    state: &ApiState,
+    source: &SourceEmby,
+    user: &ResolvedMigrationUser,
+    source_server_id: &str,
+    mappings: &[PathMapping],
+    source_library_targets: &HashMap<String, Uuid>,
+    import_cache: &mut MigrationImportCache,
+    stats: &mut UserDataSyncStats,
+) -> AppResult<()> {
+    let mut by_source_id: HashMap<String, SourceUserItemState> = HashMap::new();
+
+    for kind in [
+        UserStateQueryKind::Played,
+        UserStateQueryKind::Resumable,
+        UserStateQueryKind::Favorites,
+    ] {
+        let items = source
+            .user_items_by_filter(&user.source_user_id, kind)
+            .await?;
+        for item in items {
+            by_source_id
+                .entry(item.source_item_id.clone())
+                .and_modify(|existing| merge_source_user_item_states(existing, item.clone()))
+                .or_insert(item);
+        }
+    }
+
+    let mut states: Vec<SourceUserItemState> = by_source_id.into_values().collect();
+    states.sort_by(|a, b| a.source_item_id.cmp(&b.source_item_id));
+
+    // Resolve all items first, then deterministically group by logical media
+    // identity before slicing write batches so multiple versions of the same
+    // work always aggregate inside one transaction instead of splitting across
+    // arbitrary 200-item boundaries.
+    let mut resolved_entries: Vec<(String, ImportedUserItemData)> =
+        Vec::with_capacity(states.len());
+    for chunk in states.chunks(USER_DATA_BATCH_SIZE) {
+        let descriptors: Vec<SourceMediaDescriptor> = chunk
+            .iter()
+            .map(SourceMediaDescriptor::from_user_state)
+            .collect();
+        ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids)
+            .await?;
+        let resolved = resolve_media_batch(
+            state,
+            source_server_id,
+            &descriptors,
+            mappings,
+            &import_cache.source_item_targets,
+            source_library_targets,
+            &import_cache.series_provider_ids,
+        )
+        .await?;
+
+        let local_version_ids: Vec<Uuid> = resolved
+            .iter()
+            .filter_map(|maybe_ref| match maybe_ref {
+                Some(ResolvedMediaRef::LocalVersion { version_id, .. }) => Some(*version_id),
+                _ => None,
+            })
+            .collect();
+        let local_udks = items::user_data_keys_for_versions(&state.db, &local_version_ids).await?;
+
+        for (item, maybe_ref) in chunk.iter().zip(resolved) {
+            let Some(media_ref) = maybe_ref else {
+                stats.skipped += 1;
+                continue;
+            };
+            let group_key = logical_media_group_key(&media_ref, &local_udks);
+            // Emby Series/Season played flags are derived from child episodes;
+            // only carry favorite/rating for container rows to avoid bogus playstate.
+            let is_container = matches!(item.item_type.as_str(), "Series" | "Season");
+            resolved_entries.push((
+                group_key,
+                ImportedUserItemData {
+                    media_ref,
+                    played: if is_container { false } else { item.played },
+                    play_count: if is_container { 0 } else { item.play_count },
+                    playback_position_ticks: if is_container {
+                        0
+                    } else {
+                        item.playback_position_ticks
+                    },
+                    is_favorite: item.is_favorite,
+                    last_played_date: if is_container {
+                        None
+                    } else {
+                        item.last_played_date
+                    },
+                    rating: item.rating,
+                    hide_from_resume: if is_container {
+                        None
+                    } else {
+                        item.hide_from_resume
+                    },
+                },
+            ));
+        }
+    }
+
+    resolved_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut idx = 0usize;
+    while idx < resolved_entries.len() {
+        let mut end = (idx + USER_DATA_BATCH_SIZE).min(resolved_entries.len());
+        while end < resolved_entries.len() && resolved_entries[end].0 == resolved_entries[end - 1].0
+        {
+            end += 1;
+        }
+        let batch: Vec<ImportedUserItemData> = resolved_entries[idx..end]
+            .iter()
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let batch_stats =
+            playstate::merge_imported_user_data_batch(&state.db, user.target_user_id, &batch)
+                .await?;
+        stats.imported += batch_stats.merged;
+        stats.deferred += batch_stats.deferred;
+        stats.skipped += batch_stats.skipped;
+        idx = end;
+    }
+
+    // Separate BoxSet favorite query (safe against mixed-type Emby/Linlang query semantics).
+    match source.user_favorite_boxset_ids(&user.source_user_id).await {
+        Ok(boxset_ids) => {
+            for source_boxset_id in boxset_ids {
+                let target_collection_id = if let Some(&cid) = import_cache
+                    .source_collection_targets
+                    .get(&source_boxset_id)
+                {
+                    Some(cid)
+                } else {
+                    collections::id_by_source_identity(
+                        &state.db,
+                        source_server_id,
+                        &source_boxset_id,
+                    )
+                    .await?
+                };
+                if let Some(collection_id) = target_collection_id {
+                    collections::set_favorite(&state.db, user.target_user_id, collection_id, true)
+                        .await?;
+                    stats.imported += 1;
+                } else {
+                    stats.skipped += 1;
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                user = %user.target_name,
+                %error,
+                "Emby migration could not load user favorite collections"
+            );
+            stats.failed += 1;
+        }
+    }
+
+    state
+        .invalidate_user_media_read_cache(user.target_user_id)
+        .await;
+    Ok(())
+}
+
+/// Imports personal video playlists for one resolved user, preserving exact
+/// order and legitimate duplicates. Protects existing local playlists against
+/// accidental overwrite or incomplete source fetches.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn sync_playlists_for_user(
+    state: &ApiState,
+    source: &SourceEmby,
+    user: &ResolvedMigrationUser,
+    source_server_id: &str,
+    mappings: &[PathMapping],
+    source_library_targets: &HashMap<String, Uuid>,
+    replace_existing_playlists: bool,
+    import_cache: &mut MigrationImportCache,
+    stats: &mut PlaylistSyncStats,
+) -> AppResult<()> {
+    let source_playlists = source.user_playlists(&user.source_user_id).await?;
+
+    for pl in source_playlists {
+        if pl
+            .media_type
+            .as_deref()
+            .is_some_and(|mt| mt.eq_ignore_ascii_case("Audio"))
+        {
+            stats.skipped += 1;
+            continue;
+        }
+
+        let existing = playlists::find_by_source_identity(
+            &state.db,
+            user.target_user_id,
+            source_server_id,
+            &pl.id,
+        )
+        .await?;
+        if existing.is_some() && !replace_existing_playlists {
+            stats.skipped += 1;
+            continue;
+        }
+
+        let (members, malformed_members) = match source
+            .playlist_items(&user.source_user_id, &pl.id)
+            .await
+        {
+            Ok(m) => m,
+            Err(error) => {
+                tracing::warn!(
+                    user = %user.target_name,
+                    playlist = %pl.name,
+                    %error,
+                    "Emby migration could not fetch playlist items; preserving existing playlist"
+                );
+                stats.failed += 1;
+                continue;
+            }
+        };
+
+        // Keep only playable video items (Movie / Episode / Video).
+        let video_members: Vec<&SourcePlaylistMember> = members
+            .iter()
+            .filter(|m| matches!(m.item_type.as_str(), "Movie" | "Episode" | "Video"))
+            .collect();
+        if video_members.is_empty() && malformed_members == 0 && !members.is_empty() {
+            // Non-video (e.g., music/photo) playlist without explicit MediaType="Audio".
+            stats.skipped += 1;
+            continue;
+        }
+
+        let descriptors: Vec<SourceMediaDescriptor> = video_members
+            .iter()
+            .map(|m| SourceMediaDescriptor::from_playlist_member(m))
+            .collect();
+        if let Err(error) =
+            ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids)
+                .await
+        {
+            tracing::warn!(
+                user = %user.target_name,
+                playlist = %pl.name,
+                %error,
+                "Emby migration could not fetch parent series IDs for playlist; preserving existing playlist"
+            );
+            stats.failed += 1;
+            continue;
+        }
+        let resolved = resolve_media_batch(
+            state,
+            source_server_id,
+            &descriptors,
+            mappings,
+            &import_cache.source_item_targets,
+            source_library_targets,
+            &import_cache.series_provider_ids,
+        )
+        .await?;
+
+        let mut refs = Vec::with_capacity(resolved.len());
+        let mut unresolved = malformed_members;
+        for maybe_ref in resolved {
+            match maybe_ref {
+                Some(r) => refs.push(r),
+                None => unresolved += 1,
+            }
+        }
+
+        // Never overwrite an already-imported playlist if any playable member
+        // failed to resolve (or had malformed DTOs) on a re-run.
+        if existing.is_some() && unresolved > 0 {
+            tracing::warn!(
+                user = %user.target_name,
+                playlist = %pl.name,
+                unresolved,
+                "Refusing to overwrite existing playlist because some source items could not be resolved"
+            );
+            stats.skipped += 1;
+            continue;
+        }
+
+        // Avoid creating a brand-new empty playlist when every source item failed resolution.
+        if existing.is_none()
+            && (!video_members.is_empty() || malformed_members > 0)
+            && refs.is_empty()
+        {
+            stats.skipped += 1;
+            continue;
+        }
+
+        let media_type = pl.media_type.as_deref().or(Some("Video"));
+        let outcome = playlists::upsert_imported_with_refs(
+            &state.db,
+            user.target_user_id,
+            source_server_id,
+            &pl.id,
+            &pl.name,
+            media_type,
+            &refs,
+            replace_existing_playlists,
+            unresolved > 0,
+        )
+        .await?;
+        match outcome {
+            playlists::PlaylistUpsertOutcome::Created { deferred_count, .. }
+            | playlists::PlaylistUpsertOutcome::Replaced { deferred_count, .. } => {
+                stats.imported += 1;
+                if deferred_count > 0 {
+                    stats.deferred += 1;
+                }
+            }
+            playlists::PlaylistUpsertOutcome::SkippedExisting { .. }
+            | playlists::PlaylistUpsertOutcome::PreservedIncomplete { .. } => {
+                stats.skipped += 1;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(super) fn normalize_raw_uid(raw: &str) -> String {
+    raw.trim().replace('-', "").to_ascii_lowercase()
+}
+
+pub(super) fn compute_playback_import_key(
+    source_server_id: &str,
+    norm_source_uid: &str,
+    source_item_id: &str,
+    date: &str,
+    time: &str,
+    occurrence: usize,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(source_server_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(norm_source_uid.as_bytes());
+    hasher.update(b"|");
+    hasher.update(source_item_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(date.as_bytes());
+    hasher.update(b"|");
+    hasher.update(time.as_bytes());
+    hasher.update(b"|");
+    hasher.update(occurrence.to_string().as_bytes());
+    let digest = hasher.finalize();
+    format!("emby-pr:{}", hex::encode(&digest[..24]))
+}
+
+/// Splits the closed interval `[earliest, latest]` into non-overlapping closed
+/// sub-windows of at most `max_window_days` days each (oldest -> newest).
+pub(super) fn split_closed_date_windows(
+    earliest: NaiveDate,
+    latest: NaiveDate,
+    max_window_days: i64,
+) -> Vec<(NaiveDate, NaiveDate)> {
+    if earliest > latest {
+        return Vec::new();
+    }
+    let step = max_window_days.max(1);
+    let mut out = Vec::new();
+    let mut cur = earliest;
+    while cur <= latest {
+        let end = (cur + ChronoDuration::days(step - 1)).min(latest);
+        out.push((cur, end));
+        if end >= latest {
+            break;
+        }
+        cur = end + ChronoDuration::days(1);
+    }
+    out
+}
+
+fn parse_local_playback_timestamp(
+    date_str: &str,
+    time_str: &str,
+    tz_offset_mins: i32,
+) -> Option<(NaiveDate, DateTime<Utc>)> {
+    let date = NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d").ok()?;
+    let time = NaiveTime::parse_from_str(time_str.trim(), "%H:%M:%S")
+        .or_else(|_| NaiveTime::parse_from_str(time_str.trim(), "%H:%M"))
+        .ok()?;
+    let local_naive = date.and_time(time);
+    let utc_dt = local_naive.and_utc() - ChronoDuration::minutes(i64::from(tz_offset_mins));
+    Some((date, utc_dt))
+}
+
+fn extract_episode_series_name_fallback(item_type: &str, item_name: &str) -> Option<String> {
+    if !item_type.eq_ignore_ascii_case("Episode") {
+        return None;
+    }
+    // Emby Playback Reporting formats episodes as `<Series Name> - sXXeYY - <Episode Title>`.
+    let bytes = item_name.as_bytes();
+    let lower = item_name.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices(" - s") {
+        let rest = &bytes[idx + 4..];
+        let mut i = 0;
+        while i < rest.len() && rest[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > 0 && i < rest.len() && rest[i] == b'e' {
+            let mut j = i + 1;
+            while j < rest.len() && rest[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                let prefix = item_name[..idx].trim();
+                if !prefix.is_empty() {
+                    return Some(prefix.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Imports Playback Reporting history for one resolved user across non-overlapping
+/// closed date windows, using a duration-independent idempotency fingerprint.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn sync_playback_history_for_user(
+    state: &ApiState,
+    source: &SourceEmby,
+    user: &ResolvedMigrationUser,
+    source_server_id: &str,
+    history_days: i32,
+    source_tz_offset_minutes: Option<i32>,
+    import_cache: &MigrationImportCache,
+    stats: &mut PlaybackHistorySyncStats,
+) -> AppResult<()> {
+    let tz_mins = source_tz_offset_minutes
+        .unwrap_or_else(|| Local::now().offset().local_minus_utc() / 60)
+        .clamp(-720, 840);
+    let effective_days = if history_days <= 0 {
+        3650
+    } else {
+        history_days.clamp(1, 3650)
+    };
+    let today_local = (Utc::now() + ChronoDuration::minutes(i64::from(tz_mins))).date_naive();
+    let earliest_local = today_local - ChronoDuration::days(i64::from(effective_days - 1));
+    let windows =
+        split_closed_date_windows(earliest_local, today_local, PLAYBACK_HISTORY_WINDOW_DAYS);
+
+    let norm_source_uid = normalize_raw_uid(&user.source_user_id);
+    let target_uid_raw = uuid_to_raw(user.target_user_id);
+
+    for (win_start, win_end) in windows {
+        let rows = source
+            .user_playback_history_window(&norm_source_uid, win_start, win_end)
+            .await?;
+        if rows.is_empty() {
+            continue;
+        }
+
+        // Filter to rows strictly belonging to this source user (`client.rs`
+        // already clipped every sub-window row to `[win_start, win_end]`).
+        let mut valid_rows: Vec<(SourcePlaybackHistoryRow, DateTime<Utc>)> = Vec::new();
+        for row in rows {
+            if normalize_raw_uid(&row.user_id) != norm_source_uid {
+                stats.skipped += 1;
+                continue;
+            }
+            let Some((_, started_at)) =
+                parse_local_playback_timestamp(&row.date, &row.time, tz_mins)
+            else {
+                stats.skipped += 1;
+                continue;
+            };
+            valid_rows.push((row, started_at));
+        }
+        if valid_rows.is_empty() {
+            continue;
+        }
+
+        // Sort deterministically (including duration as stable tie-breaker for
+        // identical same-second events) before assigning occurrence indices so
+        // reversed response ordering on re-runs never inflates durations.
+        valid_rows.sort_by(|(a, ta), (b, tb)| {
+            ta.cmp(tb)
+                .then_with(|| a.item_id.cmp(&b.item_id))
+                .then_with(|| a.item_name.cmp(&b.item_name))
+                .then_with(|| a.item_type.cmp(&b.item_type))
+                .then_with(|| a.remote_address.cmp(&b.remote_address))
+                .then_with(|| a.duration_secs.cmp(&b.duration_secs))
+        });
+
+        // Resolve local media metadata for any source item IDs known via this job
+        // or previous `LinlangEmbyImport` markers.
+        let mut marker_lookup_ids: Vec<String> = valid_rows
+            .iter()
+            .filter(|(r, _)| !r.item_id.is_empty())
+            .map(|(r, _)| r.item_id.clone())
+            .filter(|id| !import_cache.source_item_targets.contains_key(id))
+            .collect();
+        marker_lookup_ids.sort();
+        marker_lookup_ids.dedup();
+        let marker_map = items::version_candidates_by_emby_import(
+            &state.db,
+            source_server_id,
+            &marker_lookup_ids,
+        )
+        .await?;
+
+        let mut version_ids_to_load: Vec<Uuid> = Vec::new();
+        let mut source_to_version: HashMap<String, Uuid> = HashMap::new();
+        for (r, _) in &valid_rows {
+            if r.item_id.is_empty() || source_to_version.contains_key(&r.item_id) {
+                continue;
+            }
+            if let Some(&vid) = import_cache.source_item_targets.get(&r.item_id) {
+                source_to_version.insert(r.item_id.clone(), vid);
+                version_ids_to_load.push(vid);
+            } else if let Some(cands) = marker_map.get(&r.item_id)
+                && cands.len() == 1
+            {
+                let vid = cands[0].version_id;
+                source_to_version.insert(r.item_id.clone(), vid);
+                version_ids_to_load.push(vid);
+            }
+        }
+        version_ids_to_load.sort_unstable();
+        version_ids_to_load.dedup();
+        let meta_map =
+            items::playback_history_item_meta_by_versions(&state.db, &version_ids_to_load).await?;
+
+        let mut occ_counter: HashMap<(String, String, String), usize> = HashMap::new();
+        let mut entries = Vec::with_capacity(valid_rows.len());
+        for (row, started_at) in valid_rows {
+            let occ_key = (row.item_id.clone(), row.date.clone(), row.time.clone());
+            let occ = occ_counter
+                .entry(occ_key)
+                .and_modify(|c| *c += 1)
+                .or_insert(0);
+            let import_key = compute_playback_import_key(
+                source_server_id,
+                &norm_source_uid,
+                &row.item_id,
+                &row.date,
+                &row.time,
+                *occ,
+            );
+            let local_meta = source_to_version
+                .get(&row.item_id)
+                .and_then(|vid| meta_map.get(vid));
+            let play_secs = row.duration_secs.max(0);
+            let updated_at = started_at + ChronoDuration::seconds(i64::from(play_secs));
+            let series_name = local_meta
+                .and_then(|m| m.series_name.clone())
+                .or_else(|| extract_episode_series_name_fallback(&row.item_type, &row.item_name));
+
+            entries.push(ImportedPlaybackActivity {
+                source_import_key: import_key,
+                started_at,
+                updated_at,
+                user_id: user.target_user_id,
+                user_id_raw: target_uid_raw.clone(),
+                user_name_snapshot: user.target_name.clone(),
+                item_id: local_meta.map(|m| m.item_id),
+                // Never copy foreign Emby numeric IDs into Linlang's `item_public_id`.
+                item_public_id: local_meta
+                    .map(|m| m.item_public_id.clone())
+                    .unwrap_or_default(),
+                entity_id: local_meta.map(|m| m.entity_id),
+                series_id: local_meta.and_then(|m| m.series_id),
+                series_name,
+                item_type: row.item_type,
+                item_name: row.item_name,
+                playback_method: "Unknown".into(),
+                remote_address: row.remote_address,
+                play_duration_secs: play_secs,
+            });
+        }
+
+        for chunk in entries.chunks(PLAYBACK_HISTORY_BATCH_SIZE) {
+            let res = emby_db::repo::playback_reporting::insert_imported_activities_batch(
+                &state.db, chunk,
+            )
+            .await?;
+            stats.imported += res.inserted + res.updated;
+            stats.skipped += res.conflict_skipped;
+            if res.conflict_skipped > 0 {
+                tracing::warn!(
+                    user = %user.target_name,
+                    source_user = %user.source_user_id,
+                    conflict_skipped = res.conflict_skipped,
+                    "Skipped imported playback history rows whose source_import_key already belongs to a different Linlang user (user mapping changed)"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_date_windows_do_not_overlap_or_skip_days() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        let windows = split_closed_date_windows(start, end, 90);
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].0, start);
+        assert_eq!(windows.last().unwrap().1, end);
+        for pair in windows.windows(2) {
+            assert_eq!(
+                pair[0].1 + ChronoDuration::days(1),
+                pair[1].0,
+                "adjacent windows must touch with zero overlap and zero gap"
+            );
+        }
+    }
+
+    #[test]
+    fn playback_import_key_is_independent_of_duration_and_distinguishes_same_second_occurrences() {
+        let k0 = compute_playback_import_key("srv1", "u1", "42", "2026-12-22", "20:00:00", 0);
+        let k0_repeat =
+            compute_playback_import_key("srv1", "u1", "42", "2026-12-22", "20:00:00", 0);
+        let k1 = compute_playback_import_key("srv1", "u1", "42", "2026-12-22", "20:00:00", 1);
+        assert_eq!(k0, k0_repeat);
+        assert_ne!(k0, k1);
+        assert!(k0.starts_with("emby-pr:"));
+    }
+
+    #[test]
+    fn episode_series_fallback_handles_hyphenated_titles() {
+        assert_eq!(
+            extract_episode_series_name_fallback(
+                "Episode",
+                "Star Wars - The Clone Wars - s01e02 - Ambush"
+            )
+            .as_deref(),
+            Some("Star Wars - The Clone Wars")
+        );
+        assert_eq!(
+            extract_episode_series_name_fallback("Movie", "Star Wars - Episode IV"),
+            None
+        );
+    }
+
+    #[test]
+    fn merge_source_user_item_states_keeps_newer_rewatch_unplayed_not_played_true() {
+        let t1 = Utc::now() - ChronoDuration::hours(2);
+        let t2 = Utc::now() - ChronoDuration::hours(1);
+        let mut played_snapshot = SourceUserItemState {
+            source_item_id: "m1".into(),
+            item_type: "Movie".into(),
+            path: None,
+            provider_ids: json!({ "Tmdb": "42" }),
+            series_id: None,
+            parent_index_number: None,
+            index_number: None,
+            played: true,
+            play_count: 1,
+            playback_position_ticks: 0,
+            is_favorite: false,
+            last_played_date: Some(t1),
+            rating: None,
+            hide_from_resume: None,
+        };
+        let newer_rewatch = SourceUserItemState {
+            played: false,
+            play_count: 1,
+            playback_position_ticks: 5_000,
+            is_favorite: true,
+            last_played_date: Some(t2),
+            ..played_snapshot.clone()
+        };
+        merge_source_user_item_states(&mut played_snapshot, newer_rewatch);
+        assert!(
+            !played_snapshot.played,
+            "newer rewatch snapshot must keep played=false so Linlang resume query shows it"
+        );
+        assert_eq!(played_snapshot.playback_position_ticks, 5_000);
+        assert_eq!(played_snapshot.last_played_date, Some(t2));
+        assert!(played_snapshot.is_favorite);
+        assert_eq!(played_snapshot.play_count, 1);
+    }
+
+    #[test]
+    fn merge_source_user_item_states_clears_stale_position_when_newer_played_arrives() {
+        let t1 = Utc::now() - ChronoDuration::hours(2);
+        let t2 = Utc::now() - ChronoDuration::hours(1);
+        let mut resume_snapshot = SourceUserItemState {
+            source_item_id: "m1".into(),
+            item_type: "Movie".into(),
+            path: None,
+            provider_ids: json!({ "Tmdb": "42" }),
+            series_id: None,
+            parent_index_number: None,
+            index_number: None,
+            played: false,
+            play_count: 0,
+            playback_position_ticks: 5_000,
+            is_favorite: false,
+            last_played_date: Some(t1),
+            rating: None,
+            hide_from_resume: None,
+        };
+        let newer_finished = SourceUserItemState {
+            played: true,
+            play_count: 1,
+            playback_position_ticks: 0,
+            is_favorite: false,
+            last_played_date: Some(t2),
+            ..resume_snapshot.clone()
+        };
+        merge_source_user_item_states(&mut resume_snapshot, newer_finished);
+        assert!(resume_snapshot.played);
+        assert_eq!(
+            resume_snapshot.playback_position_ticks, 0,
+            "newer completed watch must clear stale resume position"
+        );
+        assert_eq!(resume_snapshot.last_played_date, Some(t2));
+        assert_eq!(resume_snapshot.play_count, 1);
+    }
+
+    #[test]
+    fn merge_source_user_item_states_uses_higher_play_count_tiebreaker_before_mutating() {
+        let ts = Utc::now() - ChronoDuration::hours(1);
+        let mut existing = SourceUserItemState {
+            source_item_id: "m1".into(),
+            item_type: "Movie".into(),
+            path: None,
+            provider_ids: json!({ "Tmdb": "42" }),
+            series_id: None,
+            parent_index_number: None,
+            index_number: None,
+            played: true,
+            play_count: 1,
+            playback_position_ticks: 0,
+            is_favorite: false,
+            last_played_date: Some(ts),
+            rating: None,
+            hide_from_resume: Some(false),
+        };
+        let incoming = SourceUserItemState {
+            play_count: 3,
+            hide_from_resume: Some(true),
+            ..existing.clone()
+        };
+        merge_source_user_item_states(&mut existing, incoming);
+        assert_eq!(existing.play_count, 3);
+        assert_eq!(
+            existing.hide_from_resume,
+            Some(true),
+            "equal-timestamp higher play_count snapshot must win tie-break before play_count is mutated to max"
+        );
+    }
+}

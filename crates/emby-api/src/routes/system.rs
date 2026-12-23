@@ -12,9 +12,14 @@ use axum::{
 };
 use emby_core::{
     config::{
-        DEFAULT_MAX_CONCURRENT_TRANSCODES, DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT,
-        DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS, DEFAULT_SERVER_NAME,
-        normalize_hardware_acceleration,
+        DEFAULT_ITEM_DETAIL_CACHE_LIMIT, DEFAULT_MAX_CONCURRENT_TRANSCODES,
+        DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT, DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,
+        DEFAULT_SERVER_NAME, MAX_CONCURRENT_TRANSCODES_LIMIT, MAX_DATABASE_MAX_CONNECTIONS,
+        MAX_IMAGE_RENDER_CONCURRENCY, MAX_ITEM_DETAIL_CACHE_LIMIT, MAX_ITEM_DTO_CONCURRENCY,
+        MAX_PASSWORD_VERIFICATION_CONCURRENCY, MIN_DATABASE_MAX_CONNECTIONS,
+        MIN_ITEM_DETAIL_CACHE_LIMIT, database_max_connections_env_override,
+        default_image_render_concurrency, default_item_dto_concurrency,
+        default_password_verification_concurrency, normalize_hardware_acceleration,
     },
     error::{AppError, AppResult},
     linlang_version,
@@ -376,7 +381,9 @@ async fn get_log_by_name(
 }
 
 /// Streams appended log lines after the client has loaded its initial history.
-/// Subscribes to the in-process tracing broadcast channel (no disk polling).
+/// Subscribes to the in-process tracing broadcast channel (no disk polling) and
+/// registers in `ws_connections` so session logout, user disable, device removal,
+/// or admin demotion immediately terminates the stream.
 async fn stream_log_lines(
     ws: WebSocketUpgrade,
     State(state): State<ApiState>,
@@ -390,17 +397,31 @@ async fn stream_log_lines(
     // Subscribe BEFORE checking the file tail so no log line emitted during
     // upgrade can slip between the initial offset and the live stream.
     let log_rx = state.log_broadcast_tx.subscribe();
-    let initial_offset = tokio::fs::metadata(&log_path)
-        .await
-        .map(|metadata| metadata.len())
-        .map_err(|error| {
-            AppError::InternalError(format!("Cannot inspect log file '{name}': {error}"))
-        })?;
+    let initial_offset = match tokio::fs::metadata(&log_path).await {
+        Ok(metadata) if metadata.is_file() => metadata.len(),
+        Ok(_) => return Err(AppError::NotFound(format!("Log file '{name}' not found"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::NotFound(format!("Log file '{name}' not found")));
+        }
+        Err(error) => {
+            return Err(AppError::InternalError(format!(
+                "Cannot inspect log file '{name}': {error}"
+            )));
+        }
+    };
     let is_active_log = is_active_log_file(&logs_dir, &safe_name).await;
 
     Ok(ws
         .on_upgrade(move |socket| {
-            stream_log_file(socket, log_path, initial_offset, log_rx, is_active_log)
+            stream_log_file(
+                socket,
+                state,
+                auth,
+                log_path,
+                initial_offset,
+                log_rx,
+                is_active_log,
+            )
         })
         .into_response())
 }
@@ -449,13 +470,41 @@ async fn send_log_lines(socket: &mut WebSocket, lines: Vec<String>) -> bool {
     socket.send(Message::Text(payload.into())).await.is_ok()
 }
 
+struct LogWsGuard {
+    state: ApiState,
+    session_key: String,
+    connection_id: u64,
+}
+
+impl Drop for LogWsGuard {
+    fn drop(&mut self) {
+        self.state
+            .unregister_ws_connection(&self.session_key, self.connection_id);
+    }
+}
+
 async fn stream_log_file(
     mut socket: WebSocket,
+    state: ApiState,
+    auth: AuthenticatedUser,
     log_path: std::path::PathBuf,
     initial_offset: u64,
     mut log_rx: tokio::sync::broadcast::Receiver<String>,
     is_active_log: bool,
 ) {
+    let session_key = format!("log-stream:{}:{}", auth.session_id, uuid::Uuid::new_v4());
+    let (connection_id, mut revocation_rx) = state.register_ws_connection(
+        session_key.clone(),
+        auth.user_id,
+        auth.device_id.clone(),
+        &auth.token,
+    );
+    let _guard = LogWsGuard {
+        state: state.clone(),
+        session_key,
+        connection_id,
+    };
+
     // Flush any bytes appended between the client's history fetch and the WS upgrade once.
     if let Ok(metadata) = tokio::fs::metadata(&log_path).await
         && metadata.len() > initial_offset
@@ -478,17 +527,33 @@ async fn stream_log_file(
         }
     }
 
+    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(30));
+    ping_interval.tick().await;
+
     if !is_active_log {
-        // Archived log files are immutable; keep the socket open for pings/close only.
-        while let Some(message) = socket.recv().await {
-            match message {
-                Ok(Message::Close(_)) | Err(_) => break,
-                Ok(Message::Ping(payload)) => {
-                    if socket.send(Message::Pong(payload)).await.is_err() {
+        // Archived log files are immutable; keep the socket open for pings/close/revocation only.
+        loop {
+            tokio::select! {
+                message = socket.recv() => match message {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                },
+                revoked = revocation_rx.recv() => {
+                    if matches!(revoked, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        let _ = socket.send(Message::Close(None)).await;
                         break;
                     }
                 }
-                Ok(_) => {}
+                _ = ping_interval.tick() => {
+                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
         return;
@@ -505,6 +570,17 @@ async fn stream_log_file(
                 }
                 Some(Ok(_)) => {}
             },
+            revoked = revocation_rx.recv() => {
+                if matches!(revoked, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+            _ = ping_interval.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
             received = log_rx.recv() => match received {
                 Ok(first_line) => {
                     // Drain any immediately queued lines into one WebSocket frame.
@@ -969,6 +1045,28 @@ async fn get_configuration(
             "max_concurrent_transcodes",
             DEFAULT_MAX_CONCURRENT_TRANSCODES as i64,
         ),
+        "ImageRenderConcurrency": num_setting(
+            "image_render_concurrency",
+            default_image_render_concurrency() as i64,
+        ),
+        "ItemDetailCacheLimit": num_setting(
+            "item_detail_cache_limit",
+            DEFAULT_ITEM_DETAIL_CACHE_LIMIT as i64,
+        ),
+        "ItemDtoConcurrency": num_setting(
+            "item_dto_concurrency",
+            default_item_dto_concurrency() as i64,
+        ),
+        "PasswordVerificationConcurrency": num_setting(
+            "password_verification_concurrency",
+            default_password_verification_concurrency() as i64,
+        ),
+        "DatabaseMaxConnections": num_setting(
+            "database_max_connections",
+            i64::from(state.config.database_max_connections),
+        ),
+        "ActiveDatabaseMaxConnections": i64::from(state.config.database_max_connections),
+        "DatabaseMaxConnectionsEnvOverride": database_max_connections_env_override().is_some(),
         "HardwareAcceleration": resolved_hardware_acceleration_setting(&db_settings),
         "EnableHardwareEncoding": resolved_hardware_acceleration_setting(&db_settings) != "none",
         "EnableLanDiscovery": bool_setting("discovery_enabled", true),
@@ -1108,22 +1206,69 @@ async fn update_configuration(
         None => None,
     };
 
-    let max_concurrent_transcodes_update =
-        match body.get("MaxConcurrentTranscodes").and_then(Value::as_i64) {
-            Some(max_concurrent_transcodes) => {
-                if !(1..=64).contains(&max_concurrent_transcodes) {
-                    return Err(AppError::ValidationError(
-                        "MaxConcurrentTranscodes must be between 1 and 64".into(),
-                    ));
-                }
-                db_updates.push((
-                    "max_concurrent_transcodes",
-                    Some(max_concurrent_transcodes.to_string()),
-                ));
-                Some(max_concurrent_transcodes as usize)
-            }
-            None => None,
-        };
+    let parse_bounded_i64 = |field: &str, min: i64, max: i64| -> AppResult<Option<i64>> {
+        match body.get(field).and_then(Value::as_i64) {
+            Some(value) if (min..=max).contains(&value) => Ok(Some(value)),
+            Some(_) => Err(AppError::ValidationError(format!(
+                "{field} must be between {min} and {max}"
+            ))),
+            None => Ok(None),
+        }
+    };
+
+    let max_concurrent_transcodes_update = parse_bounded_i64(
+        "MaxConcurrentTranscodes",
+        1,
+        MAX_CONCURRENT_TRANSCODES_LIMIT as i64,
+    )?
+    .map(|value| {
+        db_updates.push(("max_concurrent_transcodes", Some(value.to_string())));
+        value as usize
+    });
+
+    let image_render_concurrency_update = parse_bounded_i64(
+        "ImageRenderConcurrency",
+        1,
+        MAX_IMAGE_RENDER_CONCURRENCY as i64,
+    )?
+    .map(|value| {
+        db_updates.push(("image_render_concurrency", Some(value.to_string())));
+        value as usize
+    });
+
+    let item_detail_cache_limit_update = parse_bounded_i64(
+        "ItemDetailCacheLimit",
+        MIN_ITEM_DETAIL_CACHE_LIMIT as i64,
+        MAX_ITEM_DETAIL_CACHE_LIMIT as i64,
+    )?
+    .map(|value| {
+        db_updates.push(("item_detail_cache_limit", Some(value.to_string())));
+        value as usize
+    });
+
+    let item_dto_concurrency_update =
+        parse_bounded_i64("ItemDtoConcurrency", 1, MAX_ITEM_DTO_CONCURRENCY as i64)?.map(|value| {
+            db_updates.push(("item_dto_concurrency", Some(value.to_string())));
+            value as usize
+        });
+
+    let password_verification_concurrency_update = parse_bounded_i64(
+        "PasswordVerificationConcurrency",
+        1,
+        MAX_PASSWORD_VERIFICATION_CONCURRENCY as i64,
+    )?
+    .map(|value| {
+        db_updates.push(("password_verification_concurrency", Some(value.to_string())));
+        value as usize
+    });
+
+    if let Some(value) = parse_bounded_i64(
+        "DatabaseMaxConnections",
+        i64::from(MIN_DATABASE_MAX_CONNECTIONS),
+        i64::from(MAX_DATABASE_MAX_CONNECTIONS),
+    )? {
+        db_updates.push(("database_max_connections", Some(value.to_string())));
+    }
 
     if let Some(retention_days) = body
         .get("LogFileRetentionDays")
@@ -1269,6 +1414,7 @@ async fn update_configuration(
     save_str!("preferred_metadata_language", "PreferredMetadataLanguage");
     save_str!("metadata_country_code", "MetadataCountryCode");
     save_bool!("enable_remote_access", "EnableRemoteAccess");
+    save_bool!("is_behind_proxy", "IsBehindProxy");
     save_bool!(
         "enable_case_sensitive_item_ids",
         "EnableCaseSensitiveItemIds"
@@ -1454,6 +1600,38 @@ async fn update_configuration(
         );
     }
 
+    if let Some(limit) = image_render_concurrency_update {
+        state.set_image_render_concurrency(limit);
+        tracing::info!(
+            image_render_concurrency = limit,
+            "Image render concurrency updated live via admin UI"
+        );
+    }
+
+    if let Some(limit) = item_detail_cache_limit_update {
+        state.set_item_detail_cache_limit(limit);
+        tracing::info!(
+            item_detail_cache_limit = limit,
+            "Item detail local cache limit updated live via admin UI"
+        );
+    }
+
+    if let Some(limit) = item_dto_concurrency_update {
+        state.set_item_dto_concurrency(limit);
+        tracing::info!(
+            item_dto_concurrency = limit,
+            "Item DTO concurrency updated live via admin UI"
+        );
+    }
+
+    if let Some(limit) = password_verification_concurrency_update {
+        state.set_password_verification_concurrency(limit);
+        tracing::info!(
+            password_verification_concurrency = limit,
+            "Password verification concurrency updated live via admin UI"
+        );
+    }
+
     if let Some(preference) = hardware_acceleration_update {
         apply_hardware_acceleration(&state, preference).await;
     }
@@ -1587,18 +1765,38 @@ async fn update_config_section(
             .map_err(|error| AppError::InternalError(error.to_string()))?;
         updates.push((config_section_setting_key(&key, field), encoded));
     }
-    if let Some(enabled) = hardware_encoding_toggle {
-        let preference = if enabled { "auto" } else { "none" };
-        updates.push(("hardware_acceleration".to_string(), preference.to_string()));
+    let effective_hw_preference = if let Some(enabled) = hardware_encoding_toggle {
+        if enabled {
+            // Preserve an explicitly selected hardware backend (`vaapi`, `qsv`,
+            // `nvenc`) when the Encoding section is saved with hardware
+            // encoding still enabled.
+            let current = state
+                .runtime_config
+                .read()
+                .await
+                .hardware_acceleration
+                .clone();
+            if current.eq_ignore_ascii_case("none") || current.trim().is_empty() {
+                Some("auto".to_string())
+            } else {
+                Some(current)
+            }
+        } else {
+            Some("none".to_string())
+        }
+    } else {
+        None
+    };
+    if let Some(ref preference) = effective_hw_preference {
+        updates.push(("hardware_acceleration".to_string(), preference.clone()));
     }
     let refs: Vec<(&str, Option<&str>)> = updates
         .iter()
         .map(|(setting_key, encoded)| (setting_key.as_str(), Some(encoded.as_str())))
         .collect();
     emby_db::repo::settings::apply_batch(&state.db, &refs).await?;
-    if let Some(enabled) = hardware_encoding_toggle {
-        let preference = if enabled { "auto" } else { "none" };
-        state.runtime_config.write().await.hardware_acceleration = preference.to_string();
+    if let Some(ref preference) = effective_hw_preference {
+        state.runtime_config.write().await.hardware_acceleration = preference.clone();
         apply_hardware_acceleration(&state, preference).await;
     }
     Ok(StatusCode::NO_CONTENT)

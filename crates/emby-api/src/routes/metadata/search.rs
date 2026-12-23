@@ -2,40 +2,55 @@ use super::*;
 
 pub(super) async fn search_movie(
     State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
+    if !auth.is_admin {
+        return Err(AppError::Forbidden("Admin access required".into()));
+    }
     search_remote(state, body, "Movie").await
 }
 
 pub(super) async fn search_series(
     State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
+    if !auth.is_admin {
+        return Err(AppError::Forbidden("Admin access required".into()));
+    }
     search_remote(state, body, "Series").await
 }
 
 pub(super) async fn search_empty(
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     Json(_body): Json<Value>,
-) -> impl IntoResponse {
-    Json(json!([]))
+) -> AppResult<impl IntoResponse> {
+    if !auth.is_admin {
+        return Err(AppError::Forbidden("Admin access required".into()));
+    }
+    Ok(Json(json!([])))
 }
 
 pub(super) async fn search_person(
     State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
+    if !auth.is_admin {
+        return Err(AppError::Forbidden("Admin access required".into()));
+    }
     search_remote(state, body, "Person").await
 }
 
 pub(super) async fn search_box_set(
     State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
+    if !auth.is_admin {
+        return Err(AppError::Forbidden("Admin access required".into()));
+    }
     search_remote(state, body, "BoxSet").await
 }
 
@@ -59,39 +74,7 @@ pub(super) async fn get_remote_search_image(
         Some(url) if !url.trim().is_empty() => url,
         _ => return (StatusCode::BAD_REQUEST, "ImageUrl required").into_response(),
     };
-    let _download_permit = match state.acquire_remote_image_download_permit().await {
-        Ok(permit) => permit,
-        Err(error) => return error.into_response(),
-    };
-    match crate::routes::images::send_remote_image_request(&state, reqwest::Method::GET, &url).await
-    {
-        Ok(resp) => {
-            if !resp.status().is_success() {
-                return (resp.status(), "Remote image request failed").into_response();
-            }
-            let content_type = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("image/jpeg")
-                .to_string();
-            let bytes = match crate::routes::images::read_remote_image_bytes(resp).await {
-                Ok(bytes) => bytes,
-                Err(error) => return error.into_response(),
-            };
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::CONTENT_LENGTH, bytes.len().to_string())
-                .body(Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
-        Err(error @ AppError::ValidationError(_)) => error.into_response(),
-        Err(error) => {
-            tracing::warn!(url = %url, %error, "Failed to fetch remote search image");
-            (StatusCode::BAD_GATEWAY, "Failed to fetch remote image").into_response()
-        }
-    }
+    crate::routes::images::proxy_remote_image_response(&state, &url).await
 }
 
 pub(super) async fn search_remote(
@@ -417,8 +400,9 @@ pub(super) async fn apply_search_result(
     } else {
         Vec::new()
     };
-    // Applying a search result can update provider IDs before the background
-    // scrape fills the remaining metadata.
+    // Applying a search result can merge/split entities or update provider IDs
+    // before the background scrape fills the remaining metadata.
+    let _ = emby_db::repo::items::refresh_library_item_counts(&state.db, row.library_id).await;
     state.invalidate_media_read_cache().await;
 
     let cache_dir = state.config.cache_dir.clone();

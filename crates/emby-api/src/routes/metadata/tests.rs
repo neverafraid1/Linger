@@ -338,3 +338,54 @@ fn parental_rating_options_match_emby_order_and_values() {
         ])
     );
 }
+
+#[test]
+fn remote_image_provider_ids_resolve_hierarchy_and_movie_tvdb_correctly() {
+    use emby_metadata::provider::MediaType;
+    use std::collections::HashMap;
+
+    let empty = HashMap::new();
+    let movie_ids = HashMap::from([
+        ("Tmdb".to_string(), "27205".to_string()),
+        ("Tvdb".to_string(), "444".to_string()),
+    ]);
+    let movie = resolve_remote_image_provider_ids(MediaType::Movie, &movie_ids, &empty, None, None);
+    assert_eq!(movie.tmdb_id.as_deref(), Some("27205"));
+    assert_eq!(movie.tvdb_id.as_deref(), Some("444"));
+    assert_eq!(movie.fanart_id.as_deref(), Some("27205"));
+
+    let series_ids = HashMap::from([
+        ("Tmdb".to_string(), "1396".to_string()),
+        ("Tvdb".to_string(), "81189".to_string()),
+    ]);
+    // Season without TmdbSeries/Tvdb on itself must inherit from parent Series
+    // with proper `:season` hierarchy keys for TMDB, TVDB, and FanArt.
+    let season =
+        resolve_remote_image_provider_ids(MediaType::Season, &empty, &series_ids, None, Some(2));
+    assert_eq!(season.tmdb_id.as_deref(), Some("1396:2"));
+    assert_eq!(season.tvdb_id.as_deref(), Some("81189:2"));
+    assert_eq!(season.fanart_id.as_deref(), Some("81189:2"));
+
+    // Episode must format `series:season:episode` for TMDB/TVDB and use the
+    // parent Series TVDB ID for FanArt (never the episode's own TVDB ID).
+    let episode_ids = HashMap::from([("Tvdb".to_string(), "349232".to_string())]);
+    let episode = resolve_remote_image_provider_ids(
+        MediaType::Episode,
+        &episode_ids,
+        &series_ids,
+        Some(1),
+        Some(5),
+    );
+    assert_eq!(episode.tmdb_id.as_deref(), Some("1396:1:5"));
+    assert_eq!(episode.tvdb_id.as_deref(), Some("349232"));
+    assert_eq!(episode.fanart_id.as_deref(), Some("81189"));
+
+    let episode_no_own_tvdb = resolve_remote_image_provider_ids(
+        MediaType::Episode,
+        &empty,
+        &series_ids,
+        Some(1),
+        Some(5),
+    );
+    assert_eq!(episode_no_own_tvdb.tvdb_id.as_deref(), Some("81189:1:5"));
+}

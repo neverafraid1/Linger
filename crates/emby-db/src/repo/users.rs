@@ -71,6 +71,99 @@ pub async fn name_exists(pool: &PgPool, name: &str) -> AppResult<bool> {
     Ok(count > 0)
 }
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MigrationTargetUserRow {
+    pub id: Uuid,
+    pub name: String,
+    pub policy: JsonValue,
+    pub is_disabled: bool,
+    pub source_server_id: Option<String>,
+    pub source_user_id: Option<String>,
+}
+
+pub async fn list_migration_targets(pool: &PgPool) -> AppResult<Vec<MigrationTargetUserRow>> {
+    let rows = sqlx::query_as::<_, MigrationTargetUserRow>(
+        r#"SELECT id, name, policy, is_disabled, source_server_id, source_user_id
+             FROM users
+            ORDER BY name"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn find_by_source_identity(
+    pool: &PgPool,
+    source_server_id: &str,
+    source_user_id: &str,
+) -> AppResult<Option<UserRow>> {
+    let row = sqlx::query_as::<_, UserRow>(trusted_sql!(
+        "SELECT {SELECT_COLS} FROM users WHERE source_server_id = $1 AND source_user_id = $2"
+    ))
+    .bind(source_server_id)
+    .bind(source_user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn find_ids_by_source_identities(
+    pool: &PgPool,
+    source_server_id: &str,
+    source_user_ids: &[String],
+) -> AppResult<std::collections::HashMap<String, Uuid>> {
+    if source_user_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(
+        r#"SELECT source_user_id, id
+             FROM users
+            WHERE source_server_id = $1
+              AND source_user_id = ANY($2)"#,
+    )
+    .bind(source_server_id)
+    .bind(source_user_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn insert_imported(
+    pool: &PgPool,
+    name: &str,
+    password_hash: &str,
+    policy: &JsonValue,
+    configuration: &JsonValue,
+    source_server_id: &str,
+    source_user_id: &str,
+) -> AppResult<Uuid> {
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO users (
+               name, password_hash, policy, configuration, is_disabled,
+               source_server_id, source_user_id
+           )
+           VALUES (
+               $1, $2, $3, $4,
+               CASE
+                   WHEN jsonb_typeof($3->'IsDisabled') = 'boolean'
+                   THEN ($3->>'IsDisabled')::boolean
+                   ELSE FALSE
+               END,
+               $5, $6
+           )
+           RETURNING id"#,
+    )
+    .bind(name)
+    .bind(password_hash)
+    .bind(policy)
+    .bind(configuration)
+    .bind(source_server_id)
+    .bind(source_user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
 pub async fn insert(
     pool: &PgPool,
     name: &str,
@@ -166,7 +259,7 @@ pub async fn update_policy(pool: &PgPool, id: Uuid, policy: &JsonValue) -> AppRe
                is_disabled = CASE
                    WHEN jsonb_typeof($2->'IsDisabled') = 'boolean'
                    THEN ($2->>'IsDisabled')::boolean
-                   ELSE is_disabled
+                   ELSE FALSE
                END
            WHERE id = $1"#,
     )
@@ -177,29 +270,70 @@ pub async fn update_policy(pool: &PgPool, id: Uuid, policy: &JsonValue) -> AppRe
     Ok(())
 }
 
-/// Atomically persist policy/disabled state and revoke any sessions that are
-/// no longer allowed under the updated policy.
-pub async fn update_policy_and_revoke_sessions(
-    pool: &PgPool,
+pub enum UpdateUserPolicyResult {
+    Updated,
+    NotFound,
+    LastActiveAdmin,
+}
+
+pub enum DeleteUserResult {
+    Deleted(Vec<String>),
+    NotFound,
+    LastActiveAdmin,
+}
+
+fn user_is_active_admin(is_disabled: bool, policy: &JsonValue) -> bool {
+    let policy_disabled = policy
+        .get("IsDisabled")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let policy_admin = policy
+        .get("IsAdministrator")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    !is_disabled && !policy_disabled && policy_admin
+}
+
+async fn has_other_active_admin(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    excluded_user_id: Uuid,
+) -> AppResult<bool> {
+    let exists: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (
+               SELECT 1
+               FROM users
+               WHERE id <> $1
+                 AND is_disabled = FALSE
+                 AND COALESCE(policy->'IsDisabled', 'false'::jsonb) <> 'true'::jsonb
+                 AND COALESCE(policy->'IsAdministrator', 'false'::jsonb) = 'true'::jsonb
+           )"#,
+    )
+    .bind(excluded_user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}
+
+async fn apply_policy_and_revoke_sessions_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
     policy: &JsonValue,
     revoke_all_tokens: bool,
     enabled_devices: Option<&[String]>,
 ) -> AppResult<()> {
-    let mut tx = pool.begin().await?;
     sqlx::query(
         r#"UPDATE users
            SET policy = $2,
                is_disabled = CASE
                    WHEN jsonb_typeof($2->'IsDisabled') = 'boolean'
                    THEN ($2->>'IsDisabled')::boolean
-                   ELSE is_disabled
+                   ELSE FALSE
                END
            WHERE id = $1"#,
     )
     .bind(id)
     .bind(policy)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     if revoke_all_tokens {
@@ -219,7 +353,7 @@ pub async fn update_policy_and_revoke_sessions(
                   OR id IN (SELECT session_id FROM revoked)"#,
         )
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     } else if let Some(allowed_devices) = enabled_devices {
         sqlx::query(
@@ -240,11 +374,66 @@ pub async fn update_policy_and_revoke_sessions(
         )
         .bind(id)
         .bind(allowed_devices)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
+    Ok(())
+}
+
+/// Atomically persist policy/disabled state and revoke any sessions that are
+/// no longer allowed under the updated policy.
+pub async fn update_policy_and_revoke_sessions(
+    pool: &PgPool,
+    id: Uuid,
+    policy: &JsonValue,
+    revoke_all_tokens: bool,
+    enabled_devices: Option<&[String]>,
+) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    apply_policy_and_revoke_sessions_in_tx(&mut tx, id, policy, revoke_all_tokens, enabled_devices)
+        .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Atomically persist a policy update while guaranteeing the server never loses
+/// its last remaining active administrator under concurrent updates.
+pub async fn update_policy_and_revoke_sessions_guarded(
+    pool: &PgPool,
+    id: Uuid,
+    policy: &JsonValue,
+    revoke_all_tokens: bool,
+    enabled_devices: Option<&[String]>,
+) -> AppResult<UpdateUserPolicyResult> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(INITIAL_ADMIN_LOCK_ID)
+        .execute(&mut *tx)
+        .await?;
+    let Some((current_disabled, current_policy)): Option<(bool, JsonValue)> =
+        sqlx::query_as("SELECT is_disabled, policy FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
+        tx.rollback().await?;
+        return Ok(UpdateUserPolicyResult::NotFound);
+    };
+
+    let currently_active_admin = user_is_active_admin(current_disabled, &current_policy);
+    let next_is_active_admin = user_is_active_admin(false, policy);
+    if currently_active_admin
+        && !next_is_active_admin
+        && !has_other_active_admin(&mut tx, id).await?
+    {
+        tx.rollback().await?;
+        return Ok(UpdateUserPolicyResult::LastActiveAdmin);
+    }
+
+    apply_policy_and_revoke_sessions_in_tx(&mut tx, id, policy, revoke_all_tokens, enabled_devices)
+        .await?;
+    tx.commit().await?;
+    Ok(UpdateUserPolicyResult::Updated)
 }
 
 /// Atomically read, mutate, and persist a user's `configuration` JSONB under a
@@ -330,6 +519,41 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
         .await?;
     tx.commit().await?;
     Ok(removed_images)
+}
+
+/// Atomically delete a user and its polymorphic `images` rows while refusing to
+/// remove the server's last remaining active administrator.
+pub async fn delete_guarded(pool: &PgPool, id: Uuid) -> AppResult<DeleteUserResult> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(INITIAL_ADMIN_LOCK_ID)
+        .execute(&mut *tx)
+        .await?;
+    let Some((is_disabled, policy)): Option<(bool, JsonValue)> =
+        sqlx::query_as("SELECT is_disabled, policy FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
+        tx.rollback().await?;
+        return Ok(DeleteUserResult::NotFound);
+    };
+    if user_is_active_admin(is_disabled, &policy) && !has_other_active_admin(&mut tx, id).await? {
+        tx.rollback().await?;
+        return Ok(DeleteUserResult::LastActiveAdmin);
+    }
+    let removed_images: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM images WHERE owner_type = 'User' AND owner_id = $1 RETURNING path",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(DeleteUserResult::Deleted(removed_images))
 }
 
 pub async fn count(pool: &PgPool) -> AppResult<i64> {

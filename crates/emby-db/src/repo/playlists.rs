@@ -110,6 +110,167 @@ pub async fn insert_with_items(
     Ok((id, item_count))
 }
 
+pub async fn find_by_source_identity(
+    pool: &PgPool,
+    user_id: Uuid,
+    source_server_id: &str,
+    source_item_id: &str,
+) -> AppResult<Option<Uuid>> {
+    let id = sqlx::query_scalar(
+        "SELECT id FROM playlists WHERE user_id = $1 AND source_server_id = $2 AND source_item_id = $3",
+    )
+    .bind(user_id)
+    .bind(source_server_id)
+    .bind(source_item_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistUpsertOutcome {
+    Created {
+        id: Uuid,
+        member_count: usize,
+        deferred_count: usize,
+    },
+    Replaced {
+        id: Uuid,
+        member_count: usize,
+        deferred_count: usize,
+    },
+    SkippedExisting {
+        id: Uuid,
+    },
+    PreservedIncomplete {
+        id: Uuid,
+    },
+}
+
+/// Upserts an imported user playlist under the strict Tier 1d -> Tier 2a ->
+/// Tier 2c -> Tier 3 lock hierarchy, preserving exact item order and
+/// intentional duplicates.
+///
+/// When `replace_existing` is `false` and the playlist already exists for this
+/// `(user_id, source_server_id, source_item_id)`, existing contents are left
+/// untouched (`SkippedExisting`). When the playlist already exists and either
+/// `had_unresolved_before_lock` is `true` or any member fails post-lock
+/// resolution, existing contents are preserved (`PreservedIncomplete`).
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_imported_with_refs(
+    pool: &PgPool,
+    user_id: Uuid,
+    source_server_id: &str,
+    source_item_id: &str,
+    name: &str,
+    media_type: Option<&str>,
+    member_refs: &[crate::repo::user_data_key::ResolvedMediaRef],
+    replace_existing: bool,
+    had_unresolved_before_lock: bool,
+) -> AppResult<PlaylistUpsertOutcome> {
+    let mut transaction = pool.begin().await?;
+    let resolved_keys =
+        crate::repo::user_data_key::resolve_media_refs_locked(&mut transaction, member_refs)
+            .await?;
+    let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
+
+    let existing_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM playlists WHERE user_id = $1 AND source_server_id = $2 AND source_item_id = $3 FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(source_server_id)
+    .bind(source_item_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+
+    if let Some(id) = existing_id {
+        if !replace_existing {
+            transaction.commit().await?;
+            return Ok(PlaylistUpsertOutcome::SkippedExisting { id });
+        }
+        if had_unresolved_before_lock || any_missing_post_lock {
+            transaction.commit().await?;
+            return Ok(PlaylistUpsertOutcome::PreservedIncomplete { id });
+        }
+    }
+
+    let existed = existing_id.is_some();
+    let mut deferred_count = 0usize;
+    let ordered_keys: Vec<String> = resolved_keys
+        .into_iter()
+        .flatten()
+        .map(|resolved| {
+            if resolved.is_deferred {
+                deferred_count += 1;
+            }
+            resolved.data_key
+        })
+        .collect();
+
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO playlists (name, user_id, media_type, source_server_id, source_item_id)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (user_id, source_server_id, source_item_id)
+               WHERE source_server_id IS NOT NULL AND source_item_id IS NOT NULL
+           DO UPDATE SET
+               name = EXCLUDED.name,
+               media_type = EXCLUDED.media_type
+           RETURNING id"#,
+    )
+    .bind(name)
+    .bind(user_id)
+    .bind(media_type)
+    .bind(source_server_id)
+    .bind(source_item_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+
+    sqlx::query("DELETE FROM playlist_items WHERE playlist_id = $1")
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+
+    if !ordered_keys.is_empty() {
+        let entry_ids: Vec<i64> = (0..ordered_keys.len())
+            .map(|index| {
+                i64::try_from(index)
+                    .unwrap_or(i64::MAX - 1)
+                    .saturating_add(1)
+            })
+            .collect();
+        let sort_orders: Vec<i32> = (0..ordered_keys.len())
+            .map(|index| i32::try_from(index).unwrap_or(i32::MAX))
+            .collect();
+        sqlx::query(
+            r#"INSERT INTO playlist_items (playlist_id, entry_id, data_key, sort_order)
+               SELECT $1, entry_id, data_key, sort_order
+               FROM UNNEST($2::bigint[], $3::text[], $4::integer[])
+                    AS entries(entry_id, data_key, sort_order)"#,
+        )
+        .bind(id)
+        .bind(&entry_ids)
+        .bind(&ordered_keys)
+        .bind(&sort_orders)
+        .execute(&mut *transaction)
+        .await?;
+    }
+
+    transaction.commit().await?;
+    if existed {
+        Ok(PlaylistUpsertOutcome::Replaced {
+            id,
+            member_count: ordered_keys.len(),
+            deferred_count,
+        })
+    } else {
+        Ok(PlaylistUpsertOutcome::Created {
+            id,
+            member_count: ordered_keys.len(),
+            deferred_count,
+        })
+    }
+}
+
 pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
     sqlx::query("DELETE FROM playlists WHERE id = $1")
         .bind(id)

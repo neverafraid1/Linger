@@ -23,7 +23,7 @@ import {
 } from '../api'
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
-import { Field, Input, Textarea } from '../components/ui/input'
+import { Field, Input, NumericInput, Textarea } from '../components/ui/input'
 import {
   AlertBanner,
   Badge,
@@ -492,17 +492,12 @@ export default function CloudDrivePage() {
                       hint="范围 1–256 MB，默认 32 MB"
                       className="max-w-xs"
                     >
-                      <Input
-                        type="number"
+                      <NumericInput
                         min={1}
                         max={256}
+                        fallback={32}
                         value={effectiveHeadMb}
-                        onChange={e =>
-                          patchDraft(
-                            'PrefetchHeadMegabytes',
-                            Math.min(256, Math.max(1, Number(e.target.value) || 32)),
-                          )
-                        }
+                        onValueChange={value => patchDraft('PrefetchHeadMegabytes', value)}
                       />
                     </Field>
                   )}

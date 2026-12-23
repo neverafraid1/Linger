@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useMemo } from 'react'
 import { Clock3, LoaderCircle, Play, Plus, RefreshCw, Settings2, Square, Trash2 } from 'lucide-react'
 import { api, type ScheduledTask } from '../api'
 import { useFeedback } from '../components/Feedback'
@@ -10,61 +10,22 @@ import { Select } from '../components/ui/select'
 import { formatElapsedDuration, formatRelativeTime } from '../lib/format'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
+import {
+  DAYS_OF_WEEK,
+  TICKS_PER_HOUR,
+  TRIGGER_TYPES,
+  defaultTrigger,
+  openDraftTriggers,
+  serializeScheduleTriggers,
+  timeOfDayTicks,
+  timeOfDayValue,
+  triggerSummary,
+  type DraftScheduleTrigger,
+  type ScheduleTrigger,
+  type ScheduleTriggerType,
+} from './scheduledTasksLogic'
 
 const TASKS_CACHE_KEY = 'page:tasks'
-
-const TICKS_PER_HOUR = 36_000_000_000
-const TICKS_PER_SECOND = 10_000_000
-const TICKS_PER_DAY = TICKS_PER_HOUR * 24
-
-type ScheduleTrigger = NonNullable<ScheduledTask['Triggers']>[number]
-type DraftScheduleTrigger = ScheduleTrigger & { _intervalInput?: string }
-type ScheduleTriggerType = 'IntervalTrigger' | 'DailyTrigger' | 'WeeklyTrigger' | 'StartupTrigger'
-
-const triggerTypes: Array<{ value: ScheduleTriggerType; label: string }> = [
-  { value: 'IntervalTrigger', label: '按间隔' },
-  { value: 'DailyTrigger', label: '每天' },
-  { value: 'WeeklyTrigger', label: '每周' },
-  { value: 'StartupTrigger', label: '启动时' },
-]
-
-const daysOfWeek = [
-  { value: 'Sunday', label: '星期日' },
-  { value: 'Monday', label: '星期一' },
-  { value: 'Tuesday', label: '星期二' },
-  { value: 'Wednesday', label: '星期三' },
-  { value: 'Thursday', label: '星期四' },
-  { value: 'Friday', label: '星期五' },
-  { value: 'Saturday', label: '星期六' },
-]
-
-function defaultTrigger(type: ScheduleTriggerType = 'IntervalTrigger'): DraftScheduleTrigger {
-  switch (type) {
-    case 'DailyTrigger': return { Type: type, TimeOfDayTicks: 0 }
-    case 'WeeklyTrigger': return { Type: type, DayOfWeek: 'Monday', TimeOfDayTicks: 0 }
-    case 'StartupTrigger': return { Type: type }
-    default: return { Type: type, IntervalTicks: TICKS_PER_HOUR * 24, _intervalInput: '24' }
-  }
-}
-
-function timeOfDayValue(ticks?: number): string {
-  const seconds = Math.round((ticks ?? 0) / TICKS_PER_SECOND)
-  if (!Number.isFinite(seconds) || seconds < 0 || seconds >= 24 * 60 * 60) return '00:00:00'
-  const hours = Math.floor(seconds / 3600)
-  const minutes = Math.floor((seconds % 3600) / 60)
-  const remainingSeconds = seconds % 60
-  return [hours, minutes, remainingSeconds].map(value => String(value).padStart(2, '0')).join(':')
-}
-
-function timeOfDayTicks(value: string): number | null {
-  const match = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value)
-  if (!match) return null
-  const hours = Number(match[1])
-  const minutes = Number(match[2])
-  const seconds = Number(match[3] || 0)
-  if (hours > 23 || minutes > 59 || seconds > 59) return null
-  return (hours * 3600 + minutes * 60 + seconds) * TICKS_PER_SECOND
-}
 
 function statusMeta(status?: string): { label: string; tone: 'neutral' | 'success' | 'danger' | 'warning' } {
   switch (status) {
@@ -76,24 +37,9 @@ function statusMeta(status?: string): { label: string; tone: 'neutral' | 'succes
   }
 }
 
-function triggerSummary(trigger: ScheduleTrigger): string {
-  switch (trigger.Type) {
-    case 'IntervalTrigger': {
-      const ticks = trigger.IntervalTicks
-      return ticks && ticks > 0 ? `每 ${Math.round((ticks / TICKS_PER_HOUR) * 100) / 100} 小时` : '按间隔'
-    }
-    case 'DailyTrigger': return `每天 ${timeOfDayValue(trigger.TimeOfDayTicks)}`
-    case 'WeeklyTrigger': {
-      const day = daysOfWeek.find(entry => entry.value === trigger.DayOfWeek)?.label || trigger.DayOfWeek || '每周'
-      return `${day} ${timeOfDayValue(trigger.TimeOfDayTicks)}`
-    }
-    case 'StartupTrigger': return '启动时'
-    default: return trigger.Type
-  }
-}
-
 export default function ScheduledTasksPage() {
   const { toast } = useFeedback()
+  const tzOffsetMinutes = useMemo(() => -new Date().getTimezoneOffset(), [])
   const cached = getCachedView<ScheduledTask[]>(TASKS_CACHE_KEY)
   const [tasks, setTasks] = useState<ScheduledTask[]>(() => cached || [])
   const [loading, setLoading] = useState(!cached)
@@ -148,14 +94,7 @@ export default function ScheduledTasksPage() {
 
   function openSchedule(task: ScheduledTask) {
     setScheduleTask(task)
-    setScheduleTriggers(
-      (task.Triggers || []).map(trigger => ({
-        ...trigger,
-        ...(trigger.Type === 'IntervalTrigger'
-          ? { _intervalInput: String((trigger.IntervalTicks ?? TICKS_PER_HOUR * 24) / TICKS_PER_HOUR) }
-          : {}),
-      })),
-    )
+    setScheduleTriggers(openDraftTriggers(task.Triggers || [], tzOffsetMinutes))
   }
 
   function updateScheduleTrigger(index: number, update: Partial<DraftScheduleTrigger>) {
@@ -170,51 +109,11 @@ export default function ScheduledTasksPage() {
     )
   }
 
-  function serializeScheduleTriggers(): ScheduleTrigger[] {
-    return scheduleTriggers.map((trigger, index) => {
-      const position = `第 ${index + 1} 个触发器`
-      switch (trigger.Type) {
-        case 'IntervalTrigger': {
-          const rawInput = trigger._intervalInput
-          const hours =
-            rawInput !== undefined
-              ? rawInput.trim() === ''
-                ? Number.NaN
-                : Number(rawInput)
-              : Number(trigger.IntervalTicks ?? 0) / TICKS_PER_HOUR
-          if (!Number.isFinite(hours) || hours <= 0 || hours > 8760) {
-            throw new Error(`${position}间隔需在 0–8760 小时之间`)
-          }
-          return { Type: 'IntervalTrigger', IntervalTicks: Math.round(hours * TICKS_PER_HOUR) }
-        }
-        case 'DailyTrigger': {
-          const ticks = trigger.TimeOfDayTicks
-          if (!Number.isInteger(ticks) || (ticks ?? -1) < 0 || (ticks ?? TICKS_PER_DAY) >= TICKS_PER_DAY) {
-            throw new Error(`${position}时间无效`)
-          }
-          return { Type: 'DailyTrigger', TimeOfDayTicks: ticks }
-        }
-        case 'WeeklyTrigger': {
-          const ticks = trigger.TimeOfDayTicks
-          if (!daysOfWeek.some(day => day.value === trigger.DayOfWeek)) throw new Error(`${position}星期无效`)
-          if (!Number.isInteger(ticks) || (ticks ?? -1) < 0 || (ticks ?? TICKS_PER_DAY) >= TICKS_PER_DAY) {
-            throw new Error(`${position}时间无效`)
-          }
-          return { Type: 'WeeklyTrigger', DayOfWeek: trigger.DayOfWeek, TimeOfDayTicks: ticks }
-        }
-        case 'StartupTrigger':
-          return { Type: 'StartupTrigger' }
-        default:
-          throw new Error(`${position}类型不受支持`)
-      }
-    })
-  }
-
   async function saveSchedule() {
     if (!scheduleTask) return
     let triggers: ScheduleTrigger[]
     try {
-      triggers = serializeScheduleTriggers()
+      triggers = serializeScheduleTriggers(scheduleTriggers, tzOffsetMinutes)
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '计划无效')
       return
@@ -283,7 +182,7 @@ export default function ScheduledTasksPage() {
                     const status = statusMeta(r?.Status)
                     const schedule =
                       task.Triggers && task.Triggers.length > 0
-                        ? task.Triggers.map(triggerSummary).join(' · ')
+                        ? task.Triggers.map(trigger => triggerSummary(trigger, tzOffsetMinutes)).join(' · ')
                         : '仅手动'
                     return (
                       <div key={task.Id} className="flex items-center gap-3.5 px-4 py-3.5 transition-colors hover:bg-subtle/60">
@@ -398,7 +297,7 @@ export default function ScheduledTasksPage() {
                     value={trigger.Type}
                     onValueChange={v => changeTriggerType(index, v as ScheduleTriggerType)}
                     disabled={scheduleSaving}
-                    options={triggerTypes}
+                    options={TRIGGER_TYPES}
                   />
                 </Field>
 
@@ -426,7 +325,7 @@ export default function ScheduledTasksPage() {
                 )}
 
                 {(trigger.Type === 'DailyTrigger' || trigger.Type === 'WeeklyTrigger') && (
-                  <Field label="时间">
+                  <Field label="时间（本地时区）">
                     <Input
                       type="time"
                       step="1"
@@ -446,7 +345,7 @@ export default function ScheduledTasksPage() {
                       value={trigger.DayOfWeek || 'Monday'}
                       onValueChange={v => updateScheduleTrigger(index, { DayOfWeek: v })}
                       disabled={scheduleSaving}
-                      options={daysOfWeek}
+                      options={DAYS_OF_WEEK}
                     />
                   </Field>
                 )}

@@ -178,3 +178,26 @@ fn api_key_paging_uses_reference_integer_rules() {
     assert_eq!(api_key_page_window(Some(-1), None), (0, 1, true));
     assert_eq!(api_key_page_window(None, Some(0)), (0, 0, true));
 }
+
+#[test]
+fn play_queue_from_report_preserves_client_public_ids_without_rewriting() {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "ItemId": "100",
+        "NowPlayingQueue": [
+            { "Id": 100, "PlaylistItemId": "playlistItem0" },
+            { "Id": "101", "PlaylistItemId": "playlistItem1" }
+        ],
+        "PlaylistIndex": 0,
+        "PlaylistLength": 2
+    }))
+    .unwrap();
+    let report = parse_playback_body(Bytes::from(body)).unwrap();
+    let queue = play_queue_from_report(&report, false).expect("queue must be extracted");
+    assert_eq!(queue.item_ids, vec!["100", "101"]);
+    assert_eq!(
+        queue.playlist_item_ids,
+        vec!["playlistItem0", "playlistItem1"]
+    );
+    assert_eq!(queue.playlist_index, 0);
+    assert_eq!(queue.playlist_length, 2);
+}

@@ -626,6 +626,7 @@ pub(super) async fn item_detail_payload(
             .await;
             return Ok(value);
         }
+        let row_id = row.id;
         let value = build_item_detail_payload(state, row).await?;
         state.cache_item_detail_locally(
             cache_key.clone(),
@@ -633,7 +634,7 @@ pub(super) async fn item_detail_payload(
             ITEM_DETAIL_SHARED_CACHE_TTL,
         );
         state
-            .cache_media_read_json(&cache_key, &value, ITEM_DETAIL_SHARED_CACHE_TTL)
+            .cache_item_detail_json(row_id, &cache_key, &value, ITEM_DETAIL_SHARED_CACHE_TTL)
             .await;
         return Ok(value);
     }

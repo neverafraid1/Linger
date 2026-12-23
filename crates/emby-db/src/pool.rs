@@ -43,3 +43,17 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateE
     let migrator = sqlx::migrate::Migrator::new(migration_path).await?;
     migrator.run(pool).await
 }
+
+/// Drops and recreates the `public` schema using a dedicated short-lived
+/// connection so a full backup restore can load dumps from older migrations
+/// without failing on newer tables' foreign keys to `users(id)` etc.
+pub async fn reset_public_schema(database_url: &str) -> Result<(), sqlx::Error> {
+    use sqlx::{Connection, Executor};
+
+    let options = PgConnectOptions::from_str(database_url)?;
+    let mut conn = sqlx::PgConnection::connect_with(&options).await?;
+    conn.execute("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;")
+        .await?;
+    conn.close().await?;
+    Ok(())
+}

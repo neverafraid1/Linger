@@ -596,6 +596,9 @@ async fn emby_user_day_items(
     let day = parse_naive_date(Some(&date_str), today_in_offset(tz))?;
     let (start_utc, end_utc) = local_date_range_to_utc(day, day, tz);
     let normalized_uid = normalize_user_id_raw(&user_id_raw);
+    if normalized_uid.is_empty() {
+        return Err(AppError::ValidationError("Invalid user_id".into()));
+    }
     let cfg = state.playback_reporting.get_config().await;
     let filter = PlaybackStatsFilter {
         start_utc: Some(start_utc),

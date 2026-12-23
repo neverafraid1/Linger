@@ -986,3 +986,597 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
     let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
     let _ = emby_db::repo::users::delete(&pool, restricted_id).await;
 }
+
+/// Contract 5: A non-admin who owns a private collection (`CanDelete: true`)
+/// must be able to delete their own collection via `DELETE /Items/{id}`, while
+/// remaining forbidden from deleting shared server collections or another
+/// user's private collection.
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn private_collection_owner_can_delete_own_collection_but_not_shared_or_others() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+
+    let owner_name = format!("col-owner-{suffix}");
+    let other_name = format!("col-other-{suffix}");
+    let owner_id = emby_db::repo::users::insert(
+        &pool,
+        &owner_name,
+        "",
+        &json!({ "IsAdministrator": false, "EnableAllFolders": true }),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let other_id = emby_db::repo::users::insert(
+        &pool,
+        &other_name,
+        "",
+        &json!({ "IsAdministrator": false, "EnableAllFolders": true }),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let owner_token = authenticate(&app, &owner_name, &format!("col-own-{suffix}")).await;
+
+    let lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("Col Delete Lib {suffix}"),
+        "movies",
+        &json!(["/tmp/col-del-lib"]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let movie_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: format!("Col Film {suffix}"),
+            sort_name: Some("col film".into()),
+            item_type: "Movie".into(),
+            library_id: lib_id,
+            date_created: Utc::now(),
+            path: Some(format!("/tmp/col-del-lib/movie-{suffix}.mkv")),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let owned_col_id = emby_db::repo::collections::insert_with_items(
+        &pool,
+        &format!("Owned Col {suffix}"),
+        Some(owner_id),
+        &[movie_id],
+        false,
+    )
+    .await
+    .unwrap();
+    let shared_col_id = emby_db::repo::collections::insert_with_items(
+        &pool,
+        &format!("Shared Col {suffix}"),
+        None,
+        &[movie_id],
+        false,
+    )
+    .await
+    .unwrap();
+    let other_col_id = emby_db::repo::collections::insert_with_items(
+        &pool,
+        &format!("Other Col {suffix}"),
+        Some(other_id),
+        &[movie_id],
+        false,
+    )
+    .await
+    .unwrap();
+
+    let owned_pub = emby_db::repo::collections::get_by_id(&pool, owned_col_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+    let shared_pub = emby_db::repo::collections::get_by_id(&pool, shared_col_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+    let other_pub = emby_db::repo::collections::get_by_id(&pool, other_col_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .public_id;
+
+    // 1. Owner cannot delete shared server collection -> 403
+    let shared_del = app
+        .delete(&format!("/Items/{shared_pub}"))
+        .header("X-Emby-Token", &owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shared_del.status(), 403);
+
+    // 2. Owner cannot delete another user's private collection -> 403
+    let other_del = app
+        .delete(&format!("/Items/{other_pub}"))
+        .header("X-Emby-Token", &owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_del.status(), 403);
+
+    // 3. Owner CAN delete their own private collection -> 204
+    let own_del = app
+        .delete(&format!("/Items/{owned_pub}"))
+        .header("X-Emby-Token", &owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        own_del.status(),
+        204,
+        "Private collection owner (advertised CanDelete=true) must be able to delete their own collection"
+    );
+    assert!(
+        emby_db::repo::collections::get_by_id(&pool, owned_col_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "Owned private collection must be removed from DB after 204"
+    );
+
+    // Cleanup
+    let _ = emby_db::repo::collections::delete(&pool, shared_col_id).await;
+    let _ = emby_db::repo::collections::delete(&pool, other_col_id).await;
+    let _ = emby_db::repo::items::delete(&pool, movie_id).await;
+    let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
+    let _ = emby_db::repo::users::delete(&pool, owner_id).await;
+    let _ = emby_db::repo::users::delete(&pool, other_id).await;
+}
+
+/// Module 10 contract: MaxParentalRating and BlockedTags must be enforced
+/// consistently across Person endpoints, TV folder counts/derived Played state,
+/// and root library ChildCount (no cross-user cache leak).
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_count() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let now = Utc::now();
+
+    let admin_name = format!("m10-admin-{suffix}");
+    let restricted_name = format!("m10-restricted-{suffix}");
+    let lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("M10 Policy Lib {suffix}"),
+        "movies",
+        &json!([format!("/tmp/m10-policy-{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let tv_lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("M10 Policy TV {suffix}"),
+        "tvshows",
+        &json!([format!("/tmp/m10-policy-tv-{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    let admin_id = emby_db::repo::users::insert(
+        &pool,
+        &admin_name,
+        "",
+        &json!({
+            "IsAdministrator": true,
+            "EnableAllFolders": true
+        }),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let restricted_id = emby_db::repo::users::insert(
+        &pool,
+        &restricted_name,
+        "",
+        &json!({
+            "IsAdministrator": false,
+            "EnableAllFolders": false,
+            "EnabledFolders": [lib_id.simple().to_string(), tv_lib_id.simple().to_string()],
+            "MaxParentalRating": 5,
+            "BlockedTags": ["restricted-tag"]
+        }),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    let admin_token = authenticate(&app, &admin_name, &format!("dev-m10-adm-{suffix}")).await;
+    let restricted_token =
+        authenticate(&app, &restricted_name, &format!("dev-m10-rst-{suffix}")).await;
+
+    let safe_actor_key = format!("tmdb-m10-safe-{suffix}");
+    let blocked_actor_key = format!("tmdb-m10-blocked-{suffix}");
+    let safe_actor_name = format!("M10SafeActor {suffix}");
+    let blocked_actor_name = format!("M10BlockedActor {suffix}");
+
+    // Safe movie (G) + Blocked movie (R + blocked tag)
+    let safe_movie_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: format!("M10 Safe Movie {suffix}"),
+            sort_name: Some("m10 safe movie".into()),
+            item_type: "Movie".into(),
+            library_id: lib_id,
+            date_created: now,
+            official_rating: Some("G".into()),
+            path: Some(format!("/tmp/m10-policy-{suffix}/safe.mkv")),
+            people: json!([{"Id": safe_actor_key, "Name": safe_actor_name, "Type": "Actor"}]),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let blocked_movie_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: format!("M10 Blocked Movie {suffix}"),
+            sort_name: Some("m10 blocked movie".into()),
+            item_type: "Movie".into(),
+            library_id: lib_id,
+            date_created: now,
+            official_rating: Some("R".into()),
+            path: Some(format!("/tmp/m10-policy-{suffix}/blocked.mkv")),
+            people: json!([{"Id": blocked_actor_key, "Name": blocked_actor_name, "Type": "Actor"}]),
+            tags: json!(["restricted-tag"]),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    emby_db::repo::people::upsert_stubs(
+        &pool,
+        &[
+            emby_db::repo::people::PersonStub {
+                identity_key: safe_actor_key.clone(),
+                name: safe_actor_name.clone(),
+                provider_ids: json!({}),
+                image_url: None,
+            },
+            emby_db::repo::people::PersonStub {
+                identity_key: blocked_actor_key.clone(),
+                name: blocked_actor_name.clone(),
+                provider_ids: json!({}),
+                image_url: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let blocked_person = emby_db::repo::people::get_by_identity(&pool, &blocked_actor_key)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Series with 1 safe watched episode (G) + 1 blocked unwatched episode (R)
+    let series_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: format!("M10 Policy Series {suffix}"),
+            sort_name: Some("m10 policy series".into()),
+            item_type: "Series".into(),
+            library_id: tv_lib_id,
+            is_folder: true,
+            date_created: now,
+            official_rating: Some("G".into()),
+            path: Some(format!("/tmp/m10-policy-tv-{suffix}/show")),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let season_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Season 1".into(),
+            sort_name: Some("season 01".into()),
+            item_type: "Season".into(),
+            library_id: tv_lib_id,
+            parent_id: Some(series_id),
+            series_id: Some(series_id),
+            index_number: Some(1),
+            is_folder: true,
+            is_synthetic: true,
+            date_created: now,
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ep_safe = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Ep 1 Safe".into(),
+            sort_name: Some("ep 01".into()),
+            item_type: "Episode".into(),
+            library_id: tv_lib_id,
+            parent_id: Some(season_id),
+            series_id: Some(series_id),
+            season_id: Some(season_id),
+            index_number: Some(1),
+            parent_index_number: Some(1),
+            official_rating: Some("G".into()),
+            date_created: now,
+            path: Some(format!("/tmp/m10-policy-tv-{suffix}/show/S01E01.mkv")),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ep_blocked = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Ep 2 Blocked".into(),
+            sort_name: Some("ep 02".into()),
+            item_type: "Episode".into(),
+            library_id: tv_lib_id,
+            parent_id: Some(season_id),
+            series_id: Some(series_id),
+            season_id: Some(season_id),
+            index_number: Some(2),
+            parent_index_number: Some(1),
+            official_rating: Some("R".into()),
+            tags: json!(["restricted-tag"]),
+            date_created: now,
+            path: Some(format!("/tmp/m10-policy-tv-{suffix}/show/S01E02.mkv")),
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    emby_db::repo::playstate::mark_played(&pool, restricted_id, ep_safe, now)
+        .await
+        .unwrap();
+
+    // 1. Blocked-only actor must NOT leak via /Users/{uid}/Items?IncludeItemTypes=Person,
+    //    /Items?Ids={blocked_public_id}, /Persons/{name}, or /Users/{uid}/Items/{blocked_public_id}
+    let user_people: Value = app
+        .get(&format!(
+            "/Users/{restricted_id}/Items?Recursive=true&IncludeItemTypes=Person"
+        ))
+        .header("X-Emby-Token", &restricted_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let user_people_names: Vec<&str> = user_people["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["Name"].as_str())
+        .collect();
+    assert!(user_people_names.contains(&safe_actor_name.as_str()));
+    assert!(
+        !user_people_names.contains(&blocked_actor_name.as_str()),
+        "Blocked-only actor leaked into /Users/{{uid}}/Items?IncludeItemTypes=Person: {user_people_names:?}"
+    );
+
+    let by_id: Value = app
+        .get(&format!("/Items?Ids={}", blocked_person.public_id))
+        .header("X-Emby-Token", &restricted_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        by_id["Items"].as_array().unwrap().len(),
+        0,
+        "Blocked-only actor leaked via /Items?Ids={{public_id}}"
+    );
+
+    let by_name_resp = app
+        .get(&format!(
+            "/Persons/{}?UserId={restricted_id}",
+            blocked_actor_name.replace(' ', "%20")
+        ))
+        .header("X-Emby-Token", &restricted_token)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        by_name_resp.status(),
+        200,
+        "Blocked-only actor must be rejected on /Persons/{{name}} (Emby returns 500 not-found)"
+    );
+
+    let item_detail_resp = app
+        .get(&format!(
+            "/Users/{restricted_id}/Items/{}",
+            blocked_person.public_id
+        ))
+        .header("X-Emby-Token", &restricted_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        item_detail_resp.status(),
+        404,
+        "Blocked-only actor must return 404 on /Users/{{uid}}/Items/{{person_id}}"
+    );
+
+    // 2. Series TV folder counts & derived Played filter must exclude blocked episodes
+    let series_list: Value = app
+        .get(&format!(
+            "/Users/{restricted_id}/Items?Recursive=true&IncludeItemTypes=Series&IsPlayed=true&Fields=RecursiveItemCount"
+        ))
+        .header("X-Emby-Token", &restricted_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let series_items = series_list["Items"].as_array().unwrap();
+    assert_eq!(
+        series_items.len(),
+        1,
+        "Series with all VISIBLE episodes played must match IsPlayed=true (got {series_list})"
+    );
+    assert_eq!(
+        series_items[0]["RecursiveItemCount"], 1,
+        "Series RecursiveItemCount must exclude blocked episodes"
+    );
+    assert_eq!(
+        series_items[0]["UserData"]["UnplayedItemCount"], 0,
+        "Series UnplayedItemCount must exclude blocked episodes"
+    );
+    assert_eq!(
+        series_items[0]["UserData"]["Played"], true,
+        "Series Played must derive from visible episodes only"
+    );
+
+    // 3. Library root ChildCount: warm cache as admin (2 movies), then verify restricted user sees 1
+    let admin_lib: Value = app
+        .get(&format!("/Users/{admin_id}/Items/{lib_id}"))
+        .header("X-Emby-Token", &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_lib["ChildCount"], 2);
+
+    let restricted_lib: Value = app
+        .get(&format!("/Users/{restricted_id}/Items/{lib_id}"))
+        .header("X-Emby-Token", &restricted_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        restricted_lib["ChildCount"], 1,
+        "Restricted user's library ChildCount must exclude blocked movies and never reuse admin's cached count"
+    );
+
+    // Cleanup
+    for id in [
+        ep_safe,
+        ep_blocked,
+        season_id,
+        series_id,
+        safe_movie_id,
+        blocked_movie_id,
+    ] {
+        let _ = emby_db::repo::items::delete(&pool, id).await;
+    }
+    let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
+    let _ = emby_db::repo::libraries::delete(&pool, tv_lib_id).await;
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+    let _ = emby_db::repo::users::delete(&pool, restricted_id).await;
+}

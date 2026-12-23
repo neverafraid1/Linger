@@ -1,7 +1,7 @@
 import { imageUrl } from '../api'
 
 export function formatRuntime(ticks?: number, style: 'short' | 'zh' = 'short'): string {
-  if (!ticks) return ''
+  if (ticks == null || !Number.isFinite(ticks) || ticks <= 0) return ''
   const mins = Math.round(ticks / 600_000_000)
   if (style === 'zh') {
     if (mins < 60) return `${mins}分钟`
@@ -12,7 +12,7 @@ export function formatRuntime(ticks?: number, style: 'short' | 'zh' = 'short'): 
 }
 
 export function formatDuration(ticks?: number): string {
-  if (!ticks) return ''
+  if (ticks == null || !Number.isFinite(ticks) || ticks <= 0) return ''
   const totalSecs = Math.floor(ticks / 10_000_000)
   const h = Math.floor(totalSecs / 3600)
   const m = Math.floor((totalSecs % 3600) / 60)
@@ -23,7 +23,10 @@ export function formatDuration(ticks?: number): string {
 
 export function formatElapsedDuration(start?: string, end?: string): string {
   if (!start || !end) return ''
-  const ms = Math.max(0, new Date(end).getTime() - new Date(start).getTime())
+  const startMs = new Date(start).getTime()
+  const endMs = new Date(end).getTime()
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return ''
+  const ms = Math.max(0, endMs - startMs)
   if (ms < 1000) return `${ms}ms`
   const secs = Math.floor(ms / 1000)
   if (secs < 60) return `${secs}s`
@@ -36,7 +39,9 @@ export function formatRelativeTime(
 ): string {
   if (!dateStr) return opts?.empty ?? '-'
   const date = new Date(dateStr)
-  const diffMs = Date.now() - date.getTime()
+  const ts = date.getTime()
+  if (!Number.isFinite(ts)) return opts?.empty ?? '-'
+  const diffMs = Date.now() - ts
   const secs = Math.max(0, Math.floor(diffMs / 1000))
   if (secs < 60) return opts?.justNow ? '刚刚' : `${secs}秒前`
   const mins = Math.floor(secs / 60)
@@ -51,7 +56,9 @@ export function formatRelativeTime(
 
 export function formatDateTime(dateStr?: string, empty = '-'): string {
   if (!dateStr) return empty
-  return new Date(dateStr).toLocaleString('zh-CN', {
+  const date = new Date(dateStr)
+  if (!Number.isFinite(date.getTime())) return empty
+  return date.toLocaleString('zh-CN', {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -71,6 +78,7 @@ export function formatBytes(
   const mb = kb * 1024
   const gb = mb * 1024
   if (opts?.binary) {
+    if (bytes < kb) return `${bytes} B`
     if (bytes < mb) return `${Math.round(bytes / kb)} KiB`
     if (bytes < gb) return `${(bytes / mb).toFixed(1)} MiB`
     return `${(bytes / gb).toFixed(2)} GiB`
@@ -99,5 +107,7 @@ export function itemImageUrl(
   if (opts?.maxHeight) qs.set('maxHeight', String(opts.maxHeight))
   if (opts?.quality) qs.set('quality', String(opts.quality))
   const query = qs.toString()
-  return imageUrl(`/Items/${id}/Images/${type}${indexSuffix}${query ? `?${query}` : ''}`)
+  return imageUrl(
+    `/Items/${encodeURIComponent(id)}/Images/${encodeURIComponent(type)}${indexSuffix}${query ? `?${query}` : ''}`,
+  )
 }

@@ -635,7 +635,19 @@ pub async fn apply_remote_watched_batch(
         plays_list.push(plays);
     }
 
-    let result = sqlx::query(
+    // Protect a newer local manual "Mark Unplayed" reset (`played=FALSE`,
+    // `ticks=0`, `last_played_date IS NULL`, `playback_position_updated_at`
+    // strictly newer than the incoming remote watch) so older remote history
+    // never resurrects an explicitly cleared item.
+    const MANUAL_UNPLAYED_IS_NEWER: &str = "(
+        user_item_data.played = FALSE
+        AND user_item_data.playback_position_ticks = 0
+        AND user_item_data.last_played_date IS NULL
+        AND user_item_data.playback_position_updated_at IS NOT NULL
+        AND user_item_data.playback_position_updated_at > EXCLUDED.last_played_date
+    )";
+
+    let result = sqlx::query(trusted_sql!(
         r#"INSERT INTO user_item_data (
                 user_id, data_key, playback_position_ticks, played, play_count,
                 last_played_date, playback_position_updated_at, hide_from_resume
@@ -643,6 +655,7 @@ pub async fn apply_remote_watched_batch(
            SELECT $1, d.data_key, 0, TRUE, d.plays, d.watched_at, d.watched_at, FALSE
            FROM UNNEST($2::text[], $3::timestamptz[], $4::int4[])
                 AS d(data_key, watched_at, plays)
+           ORDER BY d.data_key COLLATE "C"
            ON CONFLICT (user_id, data_key) DO UPDATE SET
                played = CASE
                    WHEN user_item_data.playback_position_ticks > 0
@@ -668,18 +681,21 @@ pub async fn apply_remote_watched_batch(
                    THEN EXCLUDED.last_played_date
                    ELSE user_item_data.playback_position_updated_at
                END
-           WHERE (
-                 user_item_data.played = FALSE
-                 AND NOT (
-                     user_item_data.playback_position_ticks > 0
-                     AND user_item_data.playback_position_updated_at IS NOT NULL
-                     AND user_item_data.playback_position_updated_at > EXCLUDED.last_played_date
-                 )
-             )
-              OR user_item_data.last_played_date IS NULL
-              OR EXCLUDED.last_played_date > user_item_data.last_played_date
-              OR user_item_data.play_count < EXCLUDED.play_count"#,
-    )
+           WHERE NOT {MANUAL_UNPLAYED_IS_NEWER}
+             AND (
+               (
+                   user_item_data.played = FALSE
+                   AND NOT (
+                       user_item_data.playback_position_ticks > 0
+                       AND user_item_data.playback_position_updated_at IS NOT NULL
+                       AND user_item_data.playback_position_updated_at > EXCLUDED.last_played_date
+                   )
+               )
+               OR user_item_data.last_played_date IS NULL
+               OR EXCLUDED.last_played_date > user_item_data.last_played_date
+               OR user_item_data.play_count < EXCLUDED.play_count
+             )"#
+    ))
     .bind(user_id)
     .bind(&keys)
     .bind(&watched_ats)
@@ -720,7 +736,7 @@ pub async fn apply_remote_unwatched_batch(
                 WHERE user_id = $1
                   AND data_key = ANY($2)
                   AND played = TRUE
-                ORDER BY data_key ASC
+                ORDER BY data_key COLLATE "C" ASC
                   FOR UPDATE
            )
            UPDATE user_item_data u
@@ -795,6 +811,7 @@ pub async fn apply_remote_resume_batch(
            SELECT $1, d.data_key, d.position_ticks, FALSE, 0, d.paused_at, d.paused_at, FALSE
            FROM UNNEST($2::text[], $3::int8[], $4::timestamptz[])
                 AS d(data_key, position_ticks, paused_at)
+           ORDER BY d.data_key COLLATE "C"
            ON CONFLICT (user_id, data_key) DO UPDATE SET
                playback_position_ticks = EXCLUDED.playback_position_ticks,
                playback_position_updated_at = EXCLUDED.playback_position_updated_at,

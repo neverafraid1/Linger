@@ -137,6 +137,11 @@ pub(super) async fn update_item_handler(
     if update.people.is_some() {
         emby_db::repo::people::materialize_item_credits(&state.db, updated_id).await?;
     }
+    if let Some(updated_row) = emby_db::repo::items::get_by_id(&state.db, updated_id).await? {
+        let _ =
+            emby_db::repo::items::refresh_library_item_counts(&state.db, updated_row.library_id)
+                .await;
+    }
     state.invalidate_media_read_cache().await;
     Ok(StatusCode::NO_CONTENT)
 }

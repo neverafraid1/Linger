@@ -7,13 +7,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    convert::Infallible,
     path::Path,
     sync::{Arc, LazyLock, Weak},
     time::{Duration, Instant},
 };
 
-use async_stream::stream;
 use axum::{
     Json, Router,
     extract::{Extension, Path as AxumPath, State},
@@ -21,7 +19,6 @@ use axum::{
     routing::{delete, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use reqwest::{Client, Url};
@@ -56,12 +53,15 @@ pub(super) const SOURCE_PERSON_FIELDS: &str =
     "ProviderIds,Overview,ExternalUrls,ImageTags,DateCreated,PremiereDate,ProductionLocations";
 pub(super) const SOURCE_COLLECTION_FIELDS: &str =
     "ProviderIds,Overview,LockedFields,ImageTags,BackdropImageTags";
-pub(super) const SOURCE_COLLECTION_MEMBER_FIELDS: &str = "Path,ProviderIds";
+pub(super) const SOURCE_COLLECTION_MEMBER_FIELDS: &str =
+    "Path,ProviderIds,SeriesId,ParentIndexNumber,IndexNumber";
 
 mod artwork_people;
 mod client;
 mod engine;
 mod mapping;
+mod resolver;
+mod user_sync;
 
 #[cfg(test)]
 mod tests;
@@ -70,6 +70,8 @@ use artwork_people::*;
 use client::*;
 use engine::*;
 use mapping::*;
+use resolver::*;
+use user_sync::*;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -91,6 +93,8 @@ pub(super) struct MigrationRequest {
     pub(super) server_url: String,
     pub(super) api_key: String,
     #[serde(default)]
+    pub(super) expected_server_id: Option<String>,
+    #[serde(default)]
     pub(super) library_ids: Vec<String>,
     #[serde(default)]
     pub(super) user_ids: Vec<String>,
@@ -100,6 +104,27 @@ pub(super) struct MigrationRequest {
     pub(super) import_all_users: bool,
     #[serde(default)]
     pub(super) path_mappings: Vec<PathMapping>,
+    #[serde(default)]
+    pub(super) user_mappings: Vec<UserMapping>,
+    #[serde(default)]
+    pub(super) import_user_data: bool,
+    #[serde(default)]
+    pub(super) import_playlists: bool,
+    #[serde(default)]
+    pub(super) replace_existing_playlists: bool,
+    #[serde(default)]
+    pub(super) import_playback_history: bool,
+    #[serde(default)]
+    pub(super) playback_history_days: Option<i32>,
+    #[serde(default)]
+    pub(super) source_tz_offset_minutes: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct UserMapping {
+    pub(super) source_user_id: String,
+    pub(super) target_user_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -107,6 +132,17 @@ pub(super) struct MigrationRequest {
 pub(super) struct PathMapping {
     pub(super) from: String,
     pub(super) to: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct TargetUserSummary {
+    pub(super) id: Uuid,
+    pub(super) name: String,
+    pub(super) is_administrator: bool,
+    pub(super) is_disabled: bool,
+    pub(super) source_server_id: Option<String>,
+    pub(super) source_user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +181,30 @@ pub(super) struct MigrationPreview {
     pub(super) server_id: String,
     pub(super) libraries: Vec<SourceLibrary>,
     pub(super) users: Vec<SourceUser>,
+    pub(super) existing_users: Vec<TargetUserSummary>,
+    pub(super) playback_reporting_available: bool,
+    pub(super) current_playback_retention_days: i32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct ModuleSummary {
+    pub(super) imported: usize,
+    pub(super) linked: usize,
+    pub(super) deferred: usize,
+    pub(super) skipped: usize,
+    pub(super) failed: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct MigrationSummary {
+    pub(super) libraries: ModuleSummary,
+    pub(super) collections: ModuleSummary,
+    pub(super) users: ModuleSummary,
+    pub(super) user_data: ModuleSummary,
+    pub(super) playlists: ModuleSummary,
+    pub(super) playback_history: ModuleSummary,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -161,17 +221,11 @@ pub(super) struct MigrationProgress {
     pub(super) message: String,
     pub(super) done: bool,
     pub(super) error: Option<String>,
+    #[serde(default)]
+    pub(super) summary: MigrationSummary,
 }
 
 impl MigrationProgress {
-    pub(super) fn line(&self) -> Bytes {
-        let mut encoded = serde_json::to_vec(self).unwrap_or_else(|_| {
-            br#"{"Phase":"error","Message":"Cannot encode import progress","Done":true}"#.to_vec()
-        });
-        encoded.push(b'\n');
-        Bytes::from(encoded)
-    }
-
     pub(super) fn fail(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.phase = "error".into();
@@ -197,13 +251,33 @@ pub(super) struct ImportJobDetails {
 }
 
 pub(super) async fn preview(
-    State(_state): State<ApiState>,
+    State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(request): Json<SourceConnectionRequest>,
 ) -> AppResult<Json<MigrationPreview>> {
     require_admin(&auth)?;
     let source = SourceEmby::new(&request.server_url, &request.api_key)?;
-    Ok(Json(source.preview_with_images().await?))
+    let mut preview = source.preview_with_images().await?;
+    let existing_users = emby_db::repo::users::list_migration_targets(&state.db)
+        .await?
+        .into_iter()
+        .map(|u| TargetUserSummary {
+            id: u.id,
+            name: u.name,
+            is_administrator: u
+                .policy
+                .get("IsAdministrator")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            is_disabled: u.is_disabled,
+            source_server_id: u.source_server_id,
+            source_user_id: u.source_user_id,
+        })
+        .collect();
+    preview.existing_users = existing_users;
+    preview.current_playback_retention_days =
+        state.playback_reporting.get_config().await.retention_days;
+    Ok(Json(preview))
 }
 
 fn preview_image_data_url(image: DownloadedImage) -> Option<String> {
@@ -229,26 +303,111 @@ pub(super) async fn import(
     Json(request): Json<MigrationRequest>,
 ) -> AppResult<(StatusCode, Json<ImportAccepted>)> {
     require_admin(&auth)?;
-    if !request.import_all_libraries
-        && !request.import_all_users
-        && request.library_ids.is_empty()
-        && request.user_ids.is_empty()
-    {
+    let has_libraries = request.import_all_libraries || !request.library_ids.is_empty();
+    let has_users = request.import_all_users || !request.user_ids.is_empty();
+    let has_user_modules =
+        request.import_user_data || request.import_playlists || request.import_playback_history;
+    if !has_libraries && !has_users {
         return Err(AppError::ValidationError(
             "Select at least one library or user".into(),
         ));
     }
+    if has_user_modules && !has_users {
+        return Err(AppError::ValidationError(
+            "Select at least one user when importing user data, playlists, or playback history"
+                .into(),
+        ));
+    }
+    if let Some(days) = request.playback_history_days
+        && !(0..=3650).contains(&days)
+    {
+        return Err(AppError::ValidationError(
+            "PlaybackHistoryDays must be between 0 and 3650".into(),
+        ));
+    }
+    if let Some(tz) = request.source_tz_offset_minutes
+        && !(-720..=840).contains(&tz)
+    {
+        return Err(AppError::ValidationError(
+            "SourceTzOffsetMinutes must be between -720 and 840".into(),
+        ));
+    }
+
+    // Synchronous user-mapping validation BEFORE creating the background job.
+    let selected_user_set: HashSet<&str> = request.user_ids.iter().map(String::as_str).collect();
+    let mut seen_source_users = HashSet::new();
+    let mut seen_target_users = HashSet::new();
+    let mut target_user_ids_to_verify = Vec::new();
+    for mapping in &request.user_mappings {
+        let src = mapping.source_user_id.trim();
+        if src.is_empty() {
+            return Err(AppError::ValidationError(
+                "UserMappings.SourceUserId must not be empty".into(),
+            ));
+        }
+        if !seen_source_users.insert(src.to_owned()) {
+            return Err(AppError::ValidationError(format!(
+                "Duplicate UserMappings entry for source user {src}"
+            )));
+        }
+        if !request.import_all_users && !selected_user_set.contains(src) {
+            return Err(AppError::ValidationError(format!(
+                "UserMappings references unselected source user {src}"
+            )));
+        }
+        if let Some(target_id) = mapping.target_user_id {
+            if !seen_target_users.insert(target_id) {
+                return Err(AppError::ValidationError(
+                    "Multiple source users cannot map to the same Linlang target user".into(),
+                ));
+            }
+            target_user_ids_to_verify.push(target_id);
+        }
+    }
+    if !target_user_ids_to_verify.is_empty() {
+        let existing_names =
+            emby_db::repo::users::get_names_by_ids(&state.db, &target_user_ids_to_verify).await?;
+        let existing_ids: HashSet<Uuid> = existing_names.into_iter().map(|(id, _)| id).collect();
+        for target_id in target_user_ids_to_verify {
+            if !existing_ids.contains(&target_id) {
+                return Err(AppError::ValidationError(format!(
+                    "Mapped Linlang target user {target_id} does not exist"
+                )));
+            }
+        }
+    }
+    if let Some(expected_srv) = request
+        .expected_server_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !request.import_all_users
+        && !request.user_ids.is_empty()
+    {
+        let mapping_by_source: HashMap<String, Option<Uuid>> = request
+            .user_mappings
+            .iter()
+            .map(|m| (m.source_user_id.trim().to_owned(), m.target_user_id))
+            .collect();
+        validate_effective_user_targets(
+            &state.db,
+            expected_srv,
+            &request.user_ids,
+            &mapping_by_source,
+        )
+        .await?;
+    }
+
     let source = SourceEmby::new(&request.server_url, &request.api_key)?;
     let mappings = validate_path_mappings(request.path_mappings.clone())?;
     let permit = state.try_begin_emby_migration()?;
-    let scope = match (
-        request.import_all_libraries || !request.library_ids.is_empty(),
-        request.import_all_users || !request.user_ids.is_empty(),
-    ) {
-        (true, true) => "LibrariesAndUsers",
-        (true, false) => "Libraries",
-        (false, true) => "Users",
-        (false, false) => unreachable!("selection was validated above"),
+    let scope = match (has_libraries, has_users, has_user_modules) {
+        (true, true, true) => "Full",
+        (true, true, false) => "LibrariesAndUsers",
+        (true, false, _) => "Libraries",
+        (false, true, true) => "UsersAndData",
+        (false, true, false) => "Users",
+        (false, false, _) => unreachable!("selection was validated above"),
     };
     let job = import_jobs::create(&state.db, scope, source.base_url.as_str()).await?;
     let job_id = job.id;
@@ -327,6 +486,45 @@ pub(super) async fn delete_job(
         ));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn validate_effective_user_targets(
+    pool: &emby_db::PgPool,
+    source_server_id: &str,
+    selected_source_user_ids: &[String],
+    user_mapping_by_source: &HashMap<String, Option<Uuid>>,
+) -> AppResult<()> {
+    let mut unmapped_source_ids = Vec::new();
+    for src_id in selected_source_user_ids {
+        let explicit = user_mapping_by_source.get(src_id).copied().flatten();
+        if explicit.is_none() {
+            unmapped_source_ids.push(src_id.clone());
+        }
+    }
+    let auto_resumed = emby_db::repo::users::find_ids_by_source_identities(
+        pool,
+        source_server_id,
+        &unmapped_source_ids,
+    )
+    .await?;
+
+    let mut seen_targets: HashMap<Uuid, String> = HashMap::new();
+    for src_id in selected_source_user_ids {
+        let effective = user_mapping_by_source
+            .get(src_id)
+            .copied()
+            .flatten()
+            .or_else(|| auto_resumed.get(src_id).copied());
+        if let Some(target_id) = effective
+            && let Some(prev_src) = seen_targets.insert(target_id, src_id.clone())
+            && prev_src != *src_id
+        {
+            return Err(AppError::ValidationError(format!(
+                "Multiple source users ({prev_src} and {src_id}) resolve to the same Linlang target user {target_id}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {

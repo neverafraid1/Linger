@@ -20,24 +20,7 @@ pub enum TaxonomyKind {
     People,
 }
 
-/// Matches items directly under `$parent` (including library-root Movies and
-/// Series whose `parent_id` is `NULL` and `library_id = $parent`), or
-/// recursively anywhere under that library, series, or season when `$recursive`
-/// is true.
-fn parent_scope_sql(alias: &str, parent_param: &str, recursive_param: &str) -> String {
-    format!(
-        "({parent_param}::uuid IS NULL \
-          OR {alias}.parent_id = {parent_param} \
-          OR ({alias}.parent_id IS NULL AND {alias}.library_id = {parent_param}) \
-          OR ({recursive_param}::boolean AND (\
-              {alias}.library_id = {parent_param} \
-              OR {alias}.series_id = {parent_param} \
-              OR {alias}.season_id = {parent_param}\
-          )))"
-    )
-}
-
-use crate::repo::{normalize_policy_tags, policy_filter_sql};
+use crate::repo::{normalize_policy_tags, parent_scope_sql, policy_filter_sql};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn list_values(
@@ -285,29 +268,56 @@ pub async fn list_person_page(
         } else {
             None
         };
+        let compact_search = if enable_chinese_search {
+            let compact = emby_core::chinese::compact_search_query(term);
+            (!compact.is_empty() && normalized_search.as_deref() != Some(compact.as_str()))
+                .then_some(compact)
+        } else {
+            None
+        };
         let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
-        let (matched_people_cte, offset_param, limit_param) = if normalized_search.is_some() {
+        let compact_pattern = compact_search.as_deref().map(escape_like_substring);
+        let (matched_people_cte, offset_param, limit_param) = if normalized_search.is_some()
+            && compact_search.is_some()
+        {
             (
                 r#"matched_people AS (
-                       SELECT person.identity_key
-                         FROM people person
-                        WHERE (linlang_search_bigrams(person.name) @> linlang_search_bigrams($9)
-                               AND person.name ILIKE $10 ESCAPE '\')
-                           OR (person.search_text <> ''
-                               AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($11)
-                               AND person.search_text LIKE $12 ESCAPE '\')
-                   ),"#,
+                           SELECT person.identity_key
+                             FROM people person
+                            WHERE (linlang_search_bigrams(person.name) @> linlang_search_bigrams($9)
+                                   AND person.name ILIKE $10 ESCAPE '\')
+                               OR (person.search_text <> ''
+                                   AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($11)
+                                   AND person.search_text LIKE $12 ESCAPE '\')
+                               OR (person.search_text <> ''
+                                   AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($13)
+                                   AND person.search_text LIKE $14 ESCAPE '\')
+                       ),"#,
+                "$15",
+                "$16",
+            )
+        } else if normalized_search.is_some() {
+            (
+                r#"matched_people AS (
+                           SELECT person.identity_key
+                             FROM people person
+                            WHERE (linlang_search_bigrams(person.name) @> linlang_search_bigrams($9)
+                                   AND person.name ILIKE $10 ESCAPE '\')
+                               OR (person.search_text <> ''
+                                   AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($11)
+                                   AND person.search_text LIKE $12 ESCAPE '\')
+                       ),"#,
                 "$13",
                 "$14",
             )
         } else {
             (
                 r#"matched_people AS (
-                       SELECT person.identity_key
-                         FROM people person
-                        WHERE linlang_search_bigrams(person.name) @> linlang_search_bigrams($9)
-                          AND person.name ILIKE $10 ESCAPE '\'
-                   ),"#,
+                           SELECT person.identity_key
+                             FROM people person
+                            WHERE linlang_search_bigrams(person.name) @> linlang_search_bigrams($9)
+                              AND person.name ILIKE $10 ESCAPE '\'
+                       ),"#,
                 "$11",
                 "$12",
             )
@@ -357,6 +367,9 @@ pub async fn list_person_page(
             .bind(search_pattern);
         if let (Some(norm), Some(norm_pattern)) = (normalized_search, normalized_pattern) {
             query = query.bind(norm).bind(norm_pattern);
+        }
+        if let (Some(compact), Some(compact_pattern)) = (compact_search, compact_pattern) {
+            query = query.bind(compact).bind(compact_pattern);
         }
         let rows = query.bind(start).bind(limit).fetch_all(pool).await?;
         return Ok(rows);

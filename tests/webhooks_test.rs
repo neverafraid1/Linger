@@ -21,6 +21,11 @@ use uuid::Uuid;
 
 use crate::common::{TestApp, emby_auth_header};
 
+/// Serializes integration tests that mutate global `user_notifications` rows and
+/// emit global events (`user.authenticationfailed`, `notifications.admin`) on the
+/// shared test database so concurrent `TestApp` instances never cross-deliver.
+static WEBHOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug, Clone)]
 struct CapturedWebhook {
     content_type: String,
@@ -428,6 +433,7 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
+    let _guard = WEBHOOK_TEST_LOCK.lock().await;
     let app = TestApp::spawn_with_webhooks().await;
     let pool = db_pool().await;
     let (admin_id, admin_token) = create_admin_and_login(&app, &pool).await;
@@ -904,4 +910,303 @@ async fn test_webhooks_multiversion_playback_and_omitted_itemid_pause_stop() {
         .await;
     let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
     receiver_handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no_retry() {
+    let _guard = WEBHOOK_TEST_LOCK.lock().await;
+    let app = TestApp::spawn_with_webhooks().await;
+    let pool = db_pool().await;
+    let (admin_id, admin_token) = create_admin_and_login(&app, &pool).await;
+    let auth_hdr = emby_auth_header(&admin_token);
+    let (hook_url, receiver, receiver_handle) = spawn_mock_receiver().await;
+
+    // Seed one library and one movie to verify LibraryIds only accepts real libraries.
+    let lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("wh-val-{}", Uuid::new_v4().simple()),
+        "movies",
+        &json!(["/media/val"]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let movie_id = items::insert(
+        &pool,
+        &MediaItemInsert {
+            name: "NotALibrary".into(),
+            item_type: "Movie".into(),
+            library_id: lib_id,
+            path: Some("/media/val/movie.mkv".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let movie = items::get_by_id(&pool, movie_id).await.unwrap().unwrap();
+
+    // 1. Passing a Movie public_id or a random nonexistent UUID in LibraryIds MUST return 400.
+    let bad_movie_lib = app
+        .post("/Notifications/Services/Configured")
+        .header("X-Emby-Authorization", &auth_hdr)
+        .json(&json!({
+            "NotifierKey": "webhooks",
+            "FriendlyName": "BadLibMovie",
+            "Enabled": true,
+            "LibraryIds": [movie.public_id.to_string()],
+            "EventIds": ["library.new"],
+            "Options": { "Url": hook_url }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_movie_lib.status(),
+        StatusCode::BAD_REQUEST,
+        "Movie public_id must be rejected in LibraryIds"
+    );
+
+    let bad_uuid_lib = app
+        .post("/Notifications/Services/Configured")
+        .header("X-Emby-Authorization", &auth_hdr)
+        .json(&json!({
+            "NotifierKey": "webhooks",
+            "FriendlyName": "BadLibUuid",
+            "Enabled": true,
+            "LibraryIds": [Uuid::new_v4().to_string()],
+            "EventIds": ["library.new"],
+            "Options": { "Url": hook_url }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_uuid_lib.status(),
+        StatusCode::BAD_REQUEST,
+        "nonexistent UUID must be rejected in LibraryIds"
+    );
+
+    // 2. Save custom header -> update with ClearCustomHeaders=true -> test no longer sends old header.
+    let created: Value = app
+        .post("/Notifications/Services/Configured")
+        .header("X-Emby-Authorization", &auth_hdr)
+        .json(&json!({
+            "NotifierKey": "webhooks",
+            "FriendlyName": "HeaderClearTest",
+            "Enabled": true,
+            "UserIds": [admin_id.simple().to_string()],
+            "EventIds": ["user.authenticationfailed"],
+            "Options": { "Url": hook_url, "EnableMultipartFormData": "false" },
+            "CustomHeaders": { "X-Webhook-Secret": "to-be-cleared" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scoped_id = created["Id"].as_str().unwrap().to_string();
+    assert_eq!(created["HasCustomHeaders"], true);
+
+    let cleared: Value = app
+        .post("/Notifications/Services/Configured")
+        .header("X-Emby-Authorization", &auth_hdr)
+        .json(&json!({
+            "Id": scoped_id,
+            "NotifierKey": "webhooks",
+            "FriendlyName": "HeaderClearTest",
+            "Enabled": true,
+            "UserIds": [admin_id.simple().to_string()],
+            "EventIds": ["user.authenticationfailed"],
+            "Options": { "Url": hook_url, "EnableMultipartFormData": "false" },
+            "ClearCustomHeaders": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared.get("HasCustomHeaders").is_none());
+
+    let test_res: Value = app
+        .post("/Linlang/Webhooks/Test")
+        .header("X-Emby-Authorization", &auth_hdr)
+        .json(&json!({
+            "Id": scoped_id,
+            "NotifierKey": "webhooks",
+            "FriendlyName": "HeaderClearTest",
+            "Enabled": true,
+            "Options": { "Url": hook_url, "EnableMultipartFormData": "false" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_res["Ok"], true);
+    let captured = wait_for_events(&receiver, 1).await;
+    assert_eq!(
+        captured[0].custom_secret, None,
+        "cleared custom header must no longer be sent"
+    );
+
+    // 3. Unknown-user auth failure MUST NOT fire a webhook scoped to UserIds=[admin_id],
+    //    while an unscoped webhook receives it once and rate-limits the immediate duplicate.
+    let (global_url, global_receiver, global_handle) = spawn_mock_receiver().await;
+    let global_cfg: Value = app
+        .post("/Notifications/Services/Configured")
+        .header("X-Emby-Authorization", &auth_hdr)
+        .json(&json!({
+            "NotifierKey": "webhooks",
+            "FriendlyName": "GlobalAuthFailed",
+            "Enabled": true,
+            "EventIds": ["user.authenticationfailed"],
+            "Options": { "Url": global_url, "EnableMultipartFormData": "false" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let global_id = global_cfg["Id"].as_str().unwrap().to_string();
+
+    let unknown_user = format!("ghost_{}", Uuid::new_v4().simple());
+    for _ in 0..2 {
+        let resp = app
+            .post("/Users/AuthenticateByName")
+            .header("X-Emby-Authorization", emby_auth_header(""))
+            .json(&json!({ "Username": unknown_user, "Pw": "bad" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let global_events = wait_for_events(&global_receiver, 1).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let global_after = global_receiver.received.lock().unwrap().clone();
+    assert_eq!(
+        global_after.len(),
+        1,
+        "repeated auth failures for same unknown user must be rate-limited to 1 webhook; got {}",
+        global_after.len()
+    );
+    assert_eq!(
+        global_events[0].payload["Event"],
+        "user.authenticationfailed"
+    );
+    let scoped_after = receiver.received.lock().unwrap().clone();
+    assert_eq!(
+        scoped_after.len(),
+        1,
+        "user-scoped webhook MUST NOT receive unknown-user auth failure; got {:?}",
+        scoped_after
+            .iter()
+            .map(|e| &e.payload["Event"])
+            .collect::<Vec<_>>()
+    );
+
+    // 4. Non-retryable 400 response must attempt exactly once and appear in /Deliveries, then DELETE clears it.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = Arc::clone(&attempts);
+    let err_router = Router::new().route(
+        "/bad400",
+        post(move || {
+            let attempts = Arc::clone(&attempts_c);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                StatusCode::BAD_REQUEST
+            }
+        }),
+    );
+    let err_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err_url = format!("http://{}/bad400", err_listener.local_addr().unwrap());
+    let err_handle = tokio::spawn(async move {
+        let _ = axum::serve(err_listener, err_router).await;
+    });
+
+    let err_cfg: Value = app
+        .post("/Notifications/Services/Configured")
+        .header("X-Emby-Authorization", &auth_hdr)
+        .json(&json!({
+            "NotifierKey": "webhooks",
+            "FriendlyName": "Always400",
+            "Enabled": true,
+            "EventIds": ["notifications.admin"],
+            "Options": { "Url": err_url, "EnableMultipartFormData": "false" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let err_id = err_cfg["Id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        app.post("/Notifications/Admin?Name=Check400&Description=NoRetry")
+            .header("X-Emby-Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // Wait briefly to confirm no retry occurs after the initial 400 (retry delay would be 500ms).
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "400 Bad Request webhook response must not be retried"
+    );
+
+    let deliveries: Vec<Value> = app
+        .get_auth("/Linlang/Webhooks/Deliveries", &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        deliveries.iter().any(|d| d["EndpointName"] == "Always400"
+            && d["Success"] == false
+            && d["StatusCode"] == 400),
+        "failed 400 delivery must be recorded in /Linlang/Webhooks/Deliveries"
+    );
+
+    assert_eq!(
+        app.delete("/Linlang/Webhooks/Deliveries")
+            .header("X-Emby-Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let cleared_deliveries: Vec<Value> = app
+        .get_auth("/Linlang/Webhooks/Deliveries", &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared_deliveries.is_empty());
+
+    // Cleanup
+    for id in [scoped_id, global_id, err_id] {
+        let _ = app
+            .delete(&format!("/Notifications/Services/Configured?Id={id}"))
+            .header("X-Emby-Authorization", &auth_hdr)
+            .send()
+            .await;
+    }
+    let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
+    receiver_handle.abort();
+    global_handle.abort();
+    err_handle.abort();
 }

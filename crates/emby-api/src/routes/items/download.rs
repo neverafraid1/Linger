@@ -63,6 +63,9 @@ pub(super) async fn serve_item_file(
                 .into_response());
         }
     }
+    if row.is_folder {
+        return Err(AppError::NotFound("Item has no downloadable file".into()));
+    }
     let path = resolve_download_path(&row)
         .ok_or_else(|| AppError::NotFound("Item has no file path".into()))?;
 
@@ -81,6 +84,9 @@ pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> AppR
             format!("Cannot open file: {e}"),
         ))
     })?;
+    if !metadata.is_file() {
+        return Err(AppError::NotFound("Item has no downloadable file".into()));
+    }
     let file_size = metadata.len();
 
     let content_type = match std::path::Path::new(path)
@@ -133,8 +139,10 @@ pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> AppR
                     ))
                 })?;
             let length = end - start + 1;
-            let stream =
-                tokio_util::io::ReaderStream::new(tokio::io::AsyncReadExt::take(file, length));
+            let stream = tokio_util::io::ReaderStream::with_capacity(
+                tokio::io::AsyncReadExt::take(file, length),
+                crate::media_io::MEDIA_STREAM_BUFFER_BYTES,
+            );
             return Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, content_type)
@@ -159,7 +167,10 @@ pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> AppR
             format!("Cannot open file: {e}"),
         ))
     })?;
-    let stream = tokio_util::io::ReaderStream::new(file);
+    let stream = tokio_util::io::ReaderStream::with_capacity(
+        file,
+        crate::media_io::MEDIA_STREAM_BUFFER_BYTES,
+    );
     let body = axum::body::Body::from_stream(stream);
 
     axum::response::Response::builder()

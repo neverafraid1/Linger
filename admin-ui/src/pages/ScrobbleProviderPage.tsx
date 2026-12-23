@@ -22,6 +22,7 @@ import {
   type ScrobbleProviderId,
   type ScrobbleStatus,
 } from '../api'
+import { copyText } from '../clipboard'
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
 import {
@@ -271,7 +272,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
   async function handleCopyCode() {
     if (!deviceFlow) return
     try {
-      await navigator.clipboard.writeText(deviceFlow.UserCode)
+      await copyText(deviceFlow.UserCode)
       setCopiedCode(true)
       window.setTimeout(() => setCopiedCode(false), 1800)
     } catch {

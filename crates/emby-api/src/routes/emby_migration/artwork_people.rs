@@ -496,7 +496,14 @@ pub(super) async fn save_person_image(
 }
 
 pub(super) enum UserImportOutcome {
-    Imported,
+    Imported {
+        target_user_id: Uuid,
+        target_name: String,
+    },
+    LinkedExisting {
+        target_user_id: Uuid,
+        target_name: String,
+    },
     Skipped,
 }
 
@@ -506,10 +513,40 @@ pub(super) async fn import_user(
     source_user: &SourceUser,
     source_server_id: &str,
     source_library_targets: &HashMap<String, Uuid>,
+    explicit_target_user_id: Option<Uuid>,
 ) -> AppResult<UserImportOutcome> {
+    // 1. Explicit mapping to an existing Linlang user: NEVER mutate credentials,
+    //    enabled state, policy, configuration, or avatar.
+    if let Some(target_id) = explicit_target_user_id {
+        let target = emby_db::repo::users::get_by_id(&state.db, target_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::ValidationError(format!("Target user {target_id} no longer exists"))
+            })?;
+        return Ok(UserImportOutcome::LinkedExisting {
+            target_user_id: target.id,
+            target_name: target.name,
+        });
+    }
+
+    // 2. Server-managed source identity match: safely resume/continue a user
+    //    created by a previous migration from this same source Emby server.
+    if let Some(existing) =
+        emby_db::repo::users::find_by_source_identity(&state.db, source_server_id, &source_user.id)
+            .await?
+    {
+        return Ok(UserImportOutcome::LinkedExisting {
+            target_user_id: existing.id,
+            target_name: existing.name,
+        });
+    }
+
+    // 3. Unmapped same-name local user: refuse to implicitly write data without
+    //    explicit administrator confirmation via `UserMappings`.
     if emby_db::repo::users::name_exists(&state.db, &source_user.name).await? {
         return Ok(UserImportOutcome::Skipped);
     }
+
     let mut policy = users::effective_user_policy(&source_user.policy);
     rewrite_user_library_policy(&mut policy, source_library_targets);
     if let Some(policy) = policy.as_object_mut() {
@@ -534,12 +571,14 @@ pub(super) async fn import_user(
             .map_err(|error| {
                 AppError::InternalError(format!("Imported user password task failed: {error}"))
             })??;
-    let user_id = emby_db::repo::users::insert(
+    let user_id = emby_db::repo::users::insert_imported(
         &state.db,
         &source_user.name,
         &password_hash,
         &policy,
         &configuration,
+        source_server_id,
+        &source_user.id,
     )
     .await?;
     if source_user.primary_image_tag.is_some()
@@ -550,7 +589,10 @@ pub(super) async fn import_user(
         // retry can only see as a name conflict.
         tracing::warn!(user = %source_user.name, %error, "Cannot import Emby user image");
     }
-    Ok(UserImportOutcome::Imported)
+    Ok(UserImportOutcome::Imported {
+        target_user_id: user_id,
+        target_name: source_user.name.clone(),
+    })
 }
 
 pub(super) async fn import_user_image(
@@ -574,21 +616,67 @@ pub(super) async fn import_user_image(
     .await
 }
 
+fn map_library_id_list(entries: &[Value], mappings: &HashMap<String, Uuid>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(entries.len());
+    let mut seen = HashSet::new();
+    for source_id in entries.iter().filter_map(Value::as_str) {
+        if let Some(library_id) = lookup_source_library_target(mappings, source_id)
+            && seen.insert(library_id)
+        {
+            out.push(Value::String(library_id.simple().to_string()));
+        }
+    }
+    out
+}
+
 pub(super) fn rewrite_user_library_policy(policy: &mut Value, mappings: &HashMap<String, Uuid>) {
     let Some(policy) = policy.as_object_mut() else {
         return;
     };
     for key in ["EnabledFolders", "EnableContentDeletionFromFolders"] {
-        let mapped = policy
+        let source_entries = policy
             .get(key)
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter_map(|source_id| mappings.get(source_id))
-            .map(|library_id| Value::String(library_id.simple().to_string()))
-            .collect::<Vec<_>>();
+            .cloned()
+            .unwrap_or_default();
+        let mapped = map_library_id_list(&source_entries, mappings);
+        if key == "EnabledFolders"
+            && policy
+                .get("EnableAllFolders")
+                .and_then(Value::as_bool)
+                .is_some_and(|all| !all)
+            && !source_entries.is_empty()
+            && mapped.is_empty()
+        {
+            tracing::warn!(
+                "Imported restricted user had EnabledFolders that did not match any mapped Linlang library; keeping EnabledFolders empty"
+            );
+        }
         policy.insert(key.into(), Value::Array(mapped));
+    }
+    // `BlockedMediaFolders` is an Emby compatibility field that may hold either
+    // library IDs/GUIDs or library names (used by external bots/plugins).
+    // Rewrite recognized IDs to Linlang GUIDs while preserving unmapped names.
+    if let Some(blocked) = policy
+        .get("BlockedMediaFolders")
+        .and_then(Value::as_array)
+        .cloned()
+    {
+        let mut rewritten = Vec::with_capacity(blocked.len());
+        for entry in blocked {
+            if let Some(raw) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let value = lookup_source_library_target(mappings, raw)
+                    .map(|id| id.simple().to_string())
+                    .unwrap_or_else(|| raw.to_string());
+                if !rewritten
+                    .iter()
+                    .any(|v: &Value| v.as_str() == Some(value.as_str()))
+                {
+                    rewritten.push(Value::String(value));
+                }
+            }
+        }
+        policy.insert("BlockedMediaFolders".into(), Value::Array(rewritten));
     }
 }
 
@@ -605,15 +693,12 @@ pub(super) fn rewrite_user_library_configuration(
         "LatestItemsExcludes",
         "MyMediaExcludes",
     ] {
-        let mapped = configuration
+        let source_entries = configuration
             .get(key)
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter_map(|source_id| mappings.get(source_id))
-            .map(|library_id| Value::String(library_id.simple().to_string()))
-            .collect::<Vec<_>>();
+            .cloned()
+            .unwrap_or_default();
+        let mapped = map_library_id_list(&source_entries, mappings);
         configuration.insert(key.into(), Value::Array(mapped));
     }
 }

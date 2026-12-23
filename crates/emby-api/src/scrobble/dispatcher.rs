@@ -299,6 +299,7 @@ pub fn start_scrobble_dispatcher(
     tokio::spawn(async move {
         let mut queues: HashMap<AccountKey, VecDeque<QueuedWork>> = HashMap::new();
         let mut in_flight_accounts: HashSet<AccountKey> = HashSet::new();
+        let mut in_flight_tasks: HashMap<tokio::task::Id, AccountKey> = HashMap::new();
         let mut active_tasks: JoinSet<AccountKey> = JoinSet::new();
         let mut shutting_down = false;
 
@@ -324,11 +325,12 @@ pub fn start_scrobble_dispatcher(
                 } else {
                     REALTIME_RATE_WAIT_BUDGET
                 };
-                active_tasks.spawn(async move {
+                let handle = active_tasks.spawn(async move {
                     deliver_batch(&state_clone, &scrobble_clone, next_key, batch, rate_budget)
                         .await;
                     next_key
                 });
+                in_flight_tasks.insert(handle.id(), next_key);
             }
 
             if shutting_down && active_tasks.is_empty() && queues.is_empty() {
@@ -337,9 +339,18 @@ pub fn start_scrobble_dispatcher(
             }
 
             if shutting_down {
-                if let Some(joined) = active_tasks.join_next().await {
-                    if let Ok(done_key) = joined {
-                        in_flight_accounts.remove(&done_key);
+                if let Some(joined) = active_tasks.join_next_with_id().await {
+                    match joined {
+                        Ok((task_id, done_key)) => {
+                            in_flight_tasks.remove(&task_id);
+                            in_flight_accounts.remove(&done_key);
+                        }
+                        Err(error) => {
+                            if let Some(done_key) = in_flight_tasks.remove(&error.id()) {
+                                in_flight_accounts.remove(&done_key);
+                            }
+                            warn!(%error, "Scrobble delivery worker task failed during shutdown");
+                        }
                     }
                 } else {
                     break;
@@ -373,9 +384,18 @@ pub fn start_scrobble_dispatcher(
                         }
                     }
                 }
-                Some(joined) = active_tasks.join_next(), if !active_tasks.is_empty() => {
-                    if let Ok(done_key) = joined {
-                        in_flight_accounts.remove(&done_key);
+                Some(joined) = active_tasks.join_next_with_id(), if !active_tasks.is_empty() => {
+                    match joined {
+                        Ok((task_id, done_key)) => {
+                            in_flight_tasks.remove(&task_id);
+                            in_flight_accounts.remove(&done_key);
+                        }
+                        Err(error) => {
+                            if let Some(done_key) = in_flight_tasks.remove(&error.id()) {
+                                in_flight_accounts.remove(&done_key);
+                            }
+                            warn!(%error, "Scrobble delivery worker task failed");
+                        }
                     }
                 }
             }

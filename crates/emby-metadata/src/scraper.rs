@@ -769,11 +769,15 @@ pub async fn scrape_item_full(
     } else {
         HashMap::new()
     };
+    let nfo_conflicts_with_stored =
+        has_conflicting_provider_id(&current_row.provider_ids, &nfo_provider_ids);
     let mut local_provider_ids = nfo_provider_ids.clone();
-    for (provider, id) in &stored_db_provider_ids {
-        local_provider_ids
-            .entry(provider.clone())
-            .or_insert_with(|| id.clone());
+    if !nfo_conflicts_with_stored {
+        for (provider, id) in &stored_db_provider_ids {
+            local_provider_ids
+                .entry(provider.clone())
+                .or_insert_with(|| id.clone());
+        }
     }
     for (provider, id) in &path_provider_ids {
         local_provider_ids
@@ -948,11 +952,13 @@ pub async fn scrape_item_full(
                 }
             }
         }
-        for (provider, id) in &existing_provider_ids {
-            if !id.trim().is_empty() {
-                discovered_provider_ids
-                    .entry(provider.clone())
-                    .or_insert_with(|| id.clone());
+        if !nfo_conflicts_with_stored {
+            for (provider, id) in &existing_provider_ids {
+                if !id.trim().is_empty() {
+                    discovered_provider_ids
+                        .entry(provider.clone())
+                        .or_insert_with(|| id.clone());
+                }
             }
         }
         for (provider, id) in &path_provider_ids {
@@ -1212,11 +1218,13 @@ pub async fn scrape_item_full(
     // identity mapping, image records, and cache filename prefix.
     let provider_ids_json =
         serde_json::to_value(&merged.provider_ids).unwrap_or(serde_json::json!({}));
+    let replace_provider_ids = nfo_conflicts_with_stored || options.force_title_search;
     item_id = update_metadata(
         pool,
         item_id,
         &MediaItemUpdate {
             provider_ids: Some(provider_ids_json.clone()),
+            replace_provider_ids,
             ..Default::default()
         },
     )
@@ -1627,25 +1635,47 @@ pub async fn scrape_item_full(
         premiere_date: resolved_premiere_date,
         end_date: resolved_end_date,
         run_time_ticks: resolved_run_time_ticks,
-        index_number: if options.fill_missing_only {
-            existing_row
-                .index_number
-                .is_none()
-                .then_some(merged.episode_number)
-                .flatten()
-        } else {
-            merged.episode_number
+        index_number: match item_type {
+            "Season" => {
+                if options.fill_missing_only {
+                    existing_row
+                        .index_number
+                        .is_none()
+                        .then_some(merged.season_number)
+                        .flatten()
+                } else {
+                    merged.season_number
+                }
+            }
+            "Episode" => {
+                if options.fill_missing_only {
+                    existing_row
+                        .index_number
+                        .is_none()
+                        .then_some(merged.episode_number)
+                        .flatten()
+                } else {
+                    merged.episode_number
+                }
+            }
+            _ => None,
         },
-        parent_index_number: if options.fill_missing_only {
-            existing_row
-                .parent_index_number
-                .is_none()
-                .then_some(merged.season_number)
-                .flatten()
-        } else {
-            merged.season_number
+        parent_index_number: match item_type {
+            "Episode" => {
+                if options.fill_missing_only {
+                    existing_row
+                        .parent_index_number
+                        .is_none()
+                        .then_some(merged.season_number)
+                        .flatten()
+                } else {
+                    merged.season_number
+                }
+            }
+            _ => None,
         },
         provider_ids: Some(provider_ids_json),
+        replace_provider_ids,
         people: resolved_people.clone(),
         genres: resolved_genres,
         studios: resolved_studios,
@@ -2607,9 +2637,7 @@ async fn image_external_id(
                 }
             }
             MediaType::Season | MediaType::Episode => {
-                tvdb_hierarchy_provider_key(pool, item_id, media_type)
-                    .await?
-                    .or_else(|| merged.provider_ids.get("Tvdb").cloned())
+                tvdb_hierarchy_provider_key(pool, item_id, media_type).await?
             }
             MediaType::Person => None,
         },

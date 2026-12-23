@@ -8,6 +8,21 @@ pub(super) fn value_items(value: &Value) -> &[Value] {
         .unwrap_or_default()
 }
 
+/// Strict variant for migration pagination endpoints: requires either a JSON
+/// array or an object containing an `"Items"` array so malformed/error payloads
+/// are never silently treated as empty lists.
+pub(super) fn strict_value_items<'a>(value: &'a Value, operation: &str) -> AppResult<&'a [Value]> {
+    value
+        .as_array()
+        .or_else(|| value.get("Items").and_then(Value::as_array))
+        .map(Vec::as_slice)
+        .ok_or_else(|| {
+            AppError::InternalError(format!(
+                "Source Emby {operation} response is missing an Items array"
+            ))
+        })
+}
+
 pub(super) fn string_field(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)
@@ -187,7 +202,20 @@ pub(super) fn validate_path_mappings(
             ));
         }
     }
-    mappings.sort_by(|left, right| right.from.len().cmp(&left.from.len()));
+    let mut seen_from: HashMap<String, String> = HashMap::new();
+    for mapping in &mappings {
+        let key = mapping.from.to_ascii_lowercase();
+        if let Some(prev_to) = seen_from.get(&key)
+            && prev_to != &mapping.to
+        {
+            return Err(AppError::ValidationError(format!(
+                "Conflicting PathMappings for source prefix '{}': '{}' vs '{}'",
+                mapping.from, prev_to, mapping.to
+            )));
+        }
+        seen_from.insert(key, mapping.to.clone());
+    }
+    mappings.sort_by_key(|mapping| std::cmp::Reverse(mapping.from.len()));
     Ok(mappings)
 }
 
@@ -307,6 +335,56 @@ pub(super) async fn upsert_imported_library(
     Ok((id, import_guard))
 }
 
+pub(super) fn normalize_source_library_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(uuid) = Uuid::parse_str(trimmed) {
+        uuid.simple().to_string()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(super) fn register_source_library_target(
+    mappings: &mut HashMap<String, Uuid>,
+    source_id: &str,
+    library_id: Uuid,
+) {
+    let trimmed = source_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    mappings.insert(trimmed.to_owned(), library_id);
+    let normalized = normalize_source_library_key(trimmed);
+    if normalized != trimmed {
+        mappings.insert(normalized, library_id);
+    }
+}
+
+pub(super) fn lookup_source_library_target(
+    mappings: &HashMap<String, Uuid>,
+    source_id: &str,
+) -> Option<Uuid> {
+    let trimmed = source_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(&id) = mappings.get(trimmed) {
+        return Some(id);
+    }
+    let normalized = normalize_source_library_key(trimmed);
+    if let Some(&id) = mappings.get(&normalized) {
+        return Some(id);
+    }
+    if let Ok(uuid) = Uuid::parse_str(trimmed) {
+        for (key, &target) in mappings {
+            if Uuid::parse_str(key.trim()).is_ok_and(|k| k == uuid) {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
 pub(super) async fn imported_library_id_map(
     state: &ApiState,
     server_id: &str,
@@ -321,7 +399,7 @@ pub(super) async fn imported_library_id_map(
         }
         for key in ["LibraryId", "LibraryGuid", "ItemId"] {
             if let Some(source_id) = marker.get(key).and_then(Value::as_str) {
-                result.insert(source_id.to_owned(), library.id);
+                register_source_library_target(&mut result, source_id, library.id);
             }
         }
     }
@@ -372,69 +450,6 @@ pub(super) async fn physical_target(
     Ok(Some(target.id))
 }
 
-pub(super) async fn resolve_collection_members(
-    state: &ApiState,
-    source_members: &[Value],
-    mappings: &[PathMapping],
-    source_item_targets: &HashMap<String, Uuid>,
-) -> AppResult<(Vec<Uuid>, usize)> {
-    let paths = source_members
-        .iter()
-        .filter_map(|item| string_field(item, "Path"))
-        .map(|path| remap_path(&path, mappings))
-        .collect::<Vec<_>>();
-    let path_matches = items::version_ids_by_paths(&state.db, &paths).await?;
-    let mut identities = Vec::new();
-    for member in source_members {
-        let Some(provider_ids) = member.get("ProviderIds") else {
-            continue;
-        };
-        for provider in ["Tmdb", "Tvdb", "Imdb"] {
-            if let Some(external_id) = provider_id(provider_ids, provider) {
-                let identity = (
-                    provider.to_ascii_lowercase(),
-                    external_id.to_ascii_lowercase(),
-                );
-                if !identities.contains(&identity) {
-                    identities.push(identity);
-                }
-            }
-        }
-    }
-    let provider_matches = items::movie_version_ids_by_provider(&state.db, &identities).await?;
-
-    let mut resolved = Vec::with_capacity(source_members.len());
-    let mut unmatched = 0usize;
-    for member in source_members {
-        let source_match = string_field(member, "Id")
-            .as_deref()
-            .and_then(|id| source_item_targets.get(id))
-            .copied();
-        let path_match = string_field(member, "Path")
-            .map(|path| remap_path(&path, mappings))
-            .as_deref()
-            .and_then(|path| path_matches.get(path))
-            .copied();
-        let provider_match = member.get("ProviderIds").and_then(|provider_ids| {
-            ["Tmdb", "Tvdb", "Imdb"].into_iter().find_map(|provider| {
-                let external_id = provider_id(provider_ids, provider)?;
-                provider_matches
-                    .get(&(
-                        provider.to_ascii_lowercase(),
-                        external_id.to_ascii_lowercase(),
-                    ))
-                    .copied()
-            })
-        });
-        if let Some(target_id) = source_match.or(path_match).or(provider_match) {
-            resolved.push(target_id);
-        } else {
-            unmatched += 1;
-        }
-    }
-    Ok((resolved, unmatched))
-}
-
 pub(super) fn hierarchy_target(
     source_item: &Value,
     context: &LibraryImportContext,
@@ -460,7 +475,7 @@ pub(super) async fn import_source_item(
     mappings: &[PathMapping],
     source_server_id: &str,
     people_cache: &PersonImportCache,
-) -> AppResult<()> {
+) -> AppResult<Uuid> {
     let people = normalized_people(source_item, source_server_id, people_cache);
     let mut extra_data = Map::new();
     if let Some(series_name) = string_field(source_item, "SeriesName") {
@@ -554,7 +569,7 @@ pub(super) async fn import_source_item(
         }
         items::update_chapters(&state.db, target_id, &chapters).await?;
     }
-    Ok(())
+    Ok(target_id)
 }
 
 pub(super) async fn import_media_info(

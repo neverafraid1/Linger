@@ -417,6 +417,7 @@ export default function ItemDetailModal({
         () => api.refreshItemMetadata(item.Id, replaceAll, canRefreshChildren && recursiveRefresh),
       )
     } catch (e: unknown) {
+      setScrapeMsg('')
       setScrapeError(e instanceof Error ? e.message : String(e))
     } finally {
       setScraping(false)
@@ -450,6 +451,7 @@ export default function ItemDetailModal({
         () => api.applySearchResult(item.Id, providerIds, fromSeriesSearch ? 'Series' : undefined),
       )
     } catch (e: unknown) {
+      setScrapeMsg('')
       setScrapeError(e instanceof Error ? e.message : String(e))
     } finally {
       setScraping(false)
@@ -468,6 +470,7 @@ export default function ItemDetailModal({
         },
       )
     } catch (e: unknown) {
+      setScrapeMsg('')
       setScrapeError(e instanceof Error ? e.message : String(e))
     } finally {
       setScraping(false)
@@ -527,7 +530,7 @@ export default function ItemDetailModal({
     if (!file) return
     setSubtitleBusy(true); setSubtitleError(''); setSubtitleMessage('')
     try {
-      await api.uploadSubtitle(item.Id, file)
+      await api.uploadSubtitle(item.Id, file, subtitleLanguage)
       await refreshSubtitles('字幕已上传并添加到媒体信息')
     } catch (error) {
       setSubtitleError(error instanceof Error ? error.message : '字幕上传失败')

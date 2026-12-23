@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
 use serde::Serialize;
+use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
@@ -23,6 +24,7 @@ pub struct EmbyImportJobRow {
     pub failed: i64,
     pub message: String,
     pub error: Option<String>,
+    pub summary_json: Value,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
@@ -59,6 +61,7 @@ pub struct ProgressUpdate<'a> {
     pub message: &'a str,
     pub done: bool,
     pub error: Option<&'a str>,
+    pub summary_json: Option<&'a Value>,
 }
 
 pub async fn create(pool: &PgPool, scope: &str, source_url: &str) -> AppResult<EmbyImportJobRow> {
@@ -67,7 +70,7 @@ pub async fn create(pool: &PgPool, scope: &str, source_url: &str) -> AppResult<E
            VALUES ($1, $2, '等待后台任务启动')
            RETURNING id, scope, source_url, state, phase, current_name, current_type,
                      processed, total, imported, skipped, failed, message, error,
-                     created_at, started_at, completed_at"#,
+                     summary_json, created_at, started_at, completed_at"#,
     )
     .bind(scope)
     .bind(source_url)
@@ -111,6 +114,7 @@ pub async fn update(pool: &PgPool, id: Uuid, progress: ProgressUpdate<'_>) -> Ap
            SET state = $2, phase = $3, current_name = $4, current_type = $5,
                processed = $6, total = $7, imported = $8, skipped = $9, failed = $10,
                message = $11, error = $12,
+               summary_json = COALESCE($14, summary_json),
                completed_at = CASE WHEN $13 THEN NOW() ELSE NULL END
            WHERE id = $1"#,
     )
@@ -127,6 +131,7 @@ pub async fn update(pool: &PgPool, id: Uuid, progress: ProgressUpdate<'_>) -> Ap
     .bind(progress.message)
     .bind(progress.error)
     .bind(progress.done)
+    .bind(progress.summary_json)
     .execute(pool)
     .await?;
     Ok(())
@@ -136,7 +141,7 @@ pub async fn list(pool: &PgPool) -> AppResult<Vec<EmbyImportJobRow>> {
     Ok(sqlx::query_as(
         r#"SELECT id, scope, source_url, state, phase, current_name, current_type,
                   processed, total, imported, skipped, failed, message, error,
-                  created_at, started_at, completed_at
+                  summary_json, created_at, started_at, completed_at
            FROM emby_import_jobs
            ORDER BY created_at DESC"#,
     )

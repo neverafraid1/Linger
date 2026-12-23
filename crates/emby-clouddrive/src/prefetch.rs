@@ -105,14 +105,20 @@ fn build_start_ranges(size: i64, head: u64) -> Vec<ByteRange> {
         }];
     }
     let total = size as u64;
+    let first_len = head.min(total);
     let mut ranges = vec![ByteRange {
         start: 0,
-        length: head.min(total),
+        length: first_len,
     }];
     if total > head.saturating_add(TAIL_BYTES) {
         ranges.push(ByteRange {
             start: total - TAIL_BYTES,
             length: TAIL_BYTES,
+        });
+    } else if total > first_len {
+        ranges.push(ByteRange {
+            start: first_len,
+            length: total - first_len,
         });
     }
     ranges
@@ -235,12 +241,21 @@ impl PrefetchState {
         now: Instant,
     ) -> (u64, Option<String>) {
         let generation = self.next_generation();
+        // If a client re-emits Playing on the same `(auth_session_id,
+        // play_session_id)` for the exact same file (e.g. seek/track-switch or
+        // clients that omit PlaySessionId), retain its active cloud_path ref so
+        // we never close the live CloudDrive2 reader mid-stream.
+        let preserved_cloud_path = self
+            .instances
+            .get(&key)
+            .filter(|old| old.canon_server_path == canon_path)
+            .and_then(|old| old.cloud_path.clone());
         let prev = self.instances.insert(
             key,
             ActivePlaybackInstance {
                 generation,
                 canon_server_path: canon_path,
-                cloud_path: None,
+                cloud_path: preserved_cloud_path,
                 last_seen: now,
                 next_hint_done: false,
                 next_hint_in_flight: false,
@@ -1303,5 +1318,52 @@ mod tests {
         svc.on_playback_stopped(Some(&client), &sess_b, Some(path))
             .await;
         assert_eq!(state.closed_readers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn build_start_ranges_covers_file_tail_between_head_and_head_plus_tail() {
+        let head = 32 * 1024 * 1024;
+        let size = 34 * 1024 * 1024;
+        let ranges = build_start_ranges(size, head);
+        let covered_end = ranges.iter().map(|r| r.start + r.length).max().unwrap_or(0);
+        assert_eq!(
+            covered_end, size as u64,
+            "tail bytes must be prefetched when head < size <= head + TAIL_BYTES: {ranges:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_playing_on_same_instance_key_does_not_close_live_reader() {
+        let state = base_state();
+        state.files.lock().unwrap().push(MockCloudFile {
+            name: "Movie.mkv".into(),
+            full_path: "/115/Movies/Movie.mkv".into(),
+            size: 50 * 1024 * 1024,
+            is_dir: false,
+            cloud_api: None,
+        });
+        let server = MockServer::start(state.clone()).await;
+        let cfg = CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            ..Default::default()
+        };
+        let client = CloudDriveClient::new(cfg.clone()).unwrap();
+        let svc = PlaybackPrefetchService::new();
+
+        let key = PlaybackInstanceKey::new("sess-1", None);
+        let path = "/CloudNAS/115/Movies/Movie.mkv";
+        svc.on_playback_start(&client, &cfg, key.clone(), path)
+            .await;
+        svc.on_playback_start(&client, &cfg, key, path).await;
+
+        assert!(
+            state.cancelled_prefetches.lock().unwrap().is_empty(),
+            "duplicate Playing for same file must not cancel active prefetch"
+        );
+        assert!(
+            state.closed_readers.lock().unwrap().is_empty(),
+            "duplicate Playing for same file must not close active reader mid-stream"
+        );
     }
 }

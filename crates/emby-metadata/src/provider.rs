@@ -8,8 +8,24 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use emby_core::error::AppResult;
+use emby_core::error::{AppError, AppResult};
 use reqwest::Client;
+
+/// Validate that a provider external identifier is strictly ASCII digits so
+/// untrusted input cannot inject path traversal (`..`, `/`) or query/fragment
+/// characters into upstream metadata API URLs carrying server credentials.
+pub(crate) fn validate_numeric_external_id<'a>(
+    external_id: &'a str,
+    provider_name: &str,
+) -> AppResult<&'a str> {
+    let trimmed = external_id.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::ValidationError(format!(
+            "Invalid {provider_name} external id"
+        )));
+    }
+    Ok(trimmed)
+}
 
 /// Reuse connection pools across scans and short-lived manual refresh
 /// providers. Metadata-provider credentials remain on individual requests;

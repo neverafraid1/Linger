@@ -1379,3 +1379,166 @@ async fn test_embyboss_standard_api_compat_and_user_activity_sync() {
         .unwrap();
     assert_eq!(del.status(), StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_playback_reporting_percent_filter_hyphenated_tv_fallback_and_invalid_day_user_id() {
+    let _serial_guard = GLOBAL_PLAYBACK_STATS_TEST_LOCK.lock().await;
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let (_admin_id, _admin_token, _) =
+        create_and_login_user(&app, &pool, &format!("pr_edge_admin_{suffix}"), true).await;
+    let (user_a_id, user_a_token, _) =
+        create_and_login_user(&app, &pool, &format!("pr_edge_a_{suffix}"), false).await;
+    let (user_b_id, _user_b_token, _) =
+        create_and_login_user(&app, &pool, &format!("pr_edge_b_{suffix}"), false).await;
+    let api_key = format!("pr-edge-{suffix}");
+    emby_db::repo::api_keys::insert(&pool, &api_key, "PrEdgeKey", "1.0", "", 0, "", "")
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let user_a_raw = user_a_id.simple().to_string();
+    let user_b_raw = user_b_id.simple().to_string();
+
+    // Seed 1) Movie with literal `%` in title ("100% Wolf")
+    //      2) Imported/historical hyphenated TV episodes WITHOUT series_id / series_name
+    //      3) Another user's movie activity on the same day
+    for (uid, uid_raw, uname, item_type, item_name) in [
+        (
+            user_a_id,
+            user_a_raw.as_str(),
+            "user_a",
+            "Movie",
+            "100% Wolf",
+        ),
+        (
+            user_a_id,
+            user_a_raw.as_str(),
+            "user_a",
+            "Episode",
+            "Star Wars - The Clone Wars - s01e01 - Ambush",
+        ),
+        (
+            user_a_id,
+            user_a_raw.as_str(),
+            "user_a",
+            "Episode",
+            "Star Wars - The Clone Wars - s01e02 - Rising Malevolence",
+        ),
+        (
+            user_b_id,
+            user_b_raw.as_str(),
+            "user_b",
+            "Movie",
+            "Other User Film",
+        ),
+    ] {
+        emby_db::repo::playback_reporting::insert_activity(
+            &pool,
+            &emby_db::repo::playback_reporting::NewPlaybackActivity {
+                started_at: now,
+                updated_at: now,
+                user_id: Some(uid),
+                user_id_raw: uid_raw.to_string(),
+                user_name_snapshot: uname.to_string(),
+                item_id: None,
+                item_public_id: "0".into(),
+                entity_id: None,
+                series_id: None,
+                series_name: None,
+                item_type: item_type.into(),
+                item_name: item_name.into(),
+                playback_method: "DirectPlay".into(),
+                transcode_reasons: String::new(),
+                client_name: "TestClient".into(),
+                device_id: "dev-edge".into(),
+                device_name: "EdgeDev".into(),
+                remote_address: "127.0.0.1".into(),
+                play_duration_secs: 600,
+                pause_duration_secs: 0,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // 1. Substring search with literal `%` (`FilterName=100%`) MUST find "100% Wolf".
+    let playlist: Vec<Value> = app
+        .get(&format!(
+            "/emby/user_usage_stats/UserPlaylist?days=7&user_id={user_a_raw}&filter_name=100%25&api_key={api_key}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        playlist.len(),
+        1,
+        "FilterName='100%' without '*' wildcard must match '100% Wolf' as substring; got {playlist:?}"
+    );
+    assert_eq!(playlist[0]["item_name"], "100% Wolf");
+
+    // 2. TvShowsReport for historical/imported episodes without series_name MUST preserve
+    //    hyphenated series titles ("Star Wars - The Clone Wars", NOT truncated "Star Wars").
+    let tv_report: Vec<Value> = app
+        .get(&format!(
+            "/emby/user_usage_stats/TvShowsReport?days=7&user_id={user_a_raw}&api_key={api_key}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        tv_report
+            .iter()
+            .any(|row| row["label"] == "Star Wars - The Clone Wars" && row["count"] == 2),
+        "TvShowsReport must preserve full hyphenated series title when series_name is NULL; got {tv_report:?}"
+    );
+
+    // 3. GetItems with a user_id that normalizes to empty ("---") MUST return 400 Bad Request,
+    //    NEVER silently drop the user filter and leak every user's day items!
+    let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let bad_day_resp = app
+        .get(&format!(
+            "/emby/user_usage_stats/---/{today_str}/GetItems?api_key={api_key}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_day_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "GetItems with empty-after-normalization user_id must return 400 instead of dumping all users"
+    );
+
+    // 4. Non-admin users MUST get 403 Forbidden across all Playback Reporting endpoints.
+    for path in [
+        "/Linlang/PlaybackStats/History",
+        "/Linlang/PlaybackStats/Settings",
+        "/emby/user_usage_stats/UserPlaylist",
+        &format!("/emby/user_usage_stats/{user_a_raw}/{today_str}/GetItems"),
+        "/emby/user_usage_stats/session_list",
+        "/emby/user_usage_stats/user_list",
+    ] {
+        let resp = app.get_auth(path, &user_a_token).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "non-admin must receive 403 on {path}"
+        );
+    }
+    let cleanup_forbidden = app
+        .post("/Linlang/PlaybackStats/Cleanup")
+        .header("X-Emby-Authorization", emby_auth_header(&user_a_token))
+        .json(&json!({ "Mode": "expired" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleanup_forbidden.status(), StatusCode::FORBIDDEN);
+}

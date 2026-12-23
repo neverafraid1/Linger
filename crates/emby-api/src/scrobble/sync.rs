@@ -116,21 +116,20 @@ pub async fn import_user(
         account.last_etags.as_object().cloned().unwrap_or_default();
     let saved_etags_for_cond = (!force_full).then_some(next_etags.clone());
 
-    let remote_activities: Option<LastActivitiesSnapshot> = if force_full {
-        None
-    } else {
-        scrobble_state
-            .client
-            .get_last_activities(
-                app_state,
-                user_id,
-                provider,
-                Some(binding_version),
-                SYNC_RATE_WAIT_BUDGET,
-                cancel_rx.as_deref_mut(),
-            )
-            .await?
-    };
+    // Always capture the current `last_activities` snapshot (even on
+    // `force_full = true`) so every category that succeeds advances the
+    // incremental cursor and avoids a redundant full re-fetch on the next sync.
+    let remote_activities: Option<LastActivitiesSnapshot> = scrobble_state
+        .client
+        .get_last_activities(
+            app_state,
+            user_id,
+            provider,
+            Some(binding_version),
+            SYNC_RATE_WAIT_BUDGET,
+            cancel_rx.as_deref_mut(),
+        )
+        .await?;
 
     let movies_watched_changed = account.import_watched_enabled
         && should_fetch_category(
@@ -1158,6 +1157,17 @@ fn match_watched_episodes(
     (updates, matched_keys)
 }
 
+/// Converts a Trakt/DuckLog playback percentage `(0.0, 100.0)` into valid
+/// in-bounds ticks strictly below `runtime_ticks`, rejecting NaN/infinite,
+/// zero/negative, or at/past-EOF (`>= 100%`) percentages.
+fn resume_ticks_from_progress(progress: f64, runtime_ticks: i64) -> Option<i64> {
+    if !progress.is_finite() || progress <= 0.0 || progress >= 100.0 || runtime_ticks <= 0 {
+        return None;
+    }
+    let ticks = ((progress / 100.0) * runtime_ticks as f64).round() as i64;
+    (ticks > 0 && ticks < runtime_ticks).then_some(ticks)
+}
+
 fn match_resume_movies(
     local_movies: &[SyncableMovieRow],
     remote_playback: &[RemotePlaybackItem],
@@ -1185,8 +1195,7 @@ fn match_resume_movies(
         {
             continue;
         }
-        let position_ticks = ((remote.progress / 100.0) * runtime as f64).round() as i64;
-        if position_ticks > 0 {
+        if let Some(position_ticks) = resume_ticks_from_progress(remote.progress, runtime) {
             updates.push(RemoteResumeUpdate {
                 version_id: local.version_id,
                 position_ticks,
@@ -1235,8 +1244,7 @@ fn match_resume_episodes(
         {
             continue;
         }
-        let position_ticks = ((remote.progress / 100.0) * runtime as f64).round() as i64;
-        if position_ticks > 0 {
+        if let Some(position_ticks) = resume_ticks_from_progress(remote.progress, runtime) {
             updates.push(RemoteResumeUpdate {
                 version_id: local.version_id,
                 position_ticks,
@@ -1322,5 +1330,116 @@ mod tests {
         assert_eq!(updates[0].version_id, ep_special.version_id);
         assert!(matched.contains("ep:special"));
         assert!(!matched.contains("ep:missing"));
+    }
+
+    #[test]
+    fn resume_matching_rejects_nan_negative_and_at_or_above_100_percent_progress() {
+        let runtime = 100_000_000_000_i64;
+        let mk_movie = |tmdb: i64| SyncableMovieRow {
+            version_id: Uuid::new_v4(),
+            library_id: Uuid::new_v4(),
+            data_key: format!("movie:tmdb:{tmdb}"),
+            name: format!("Movie {tmdb}"),
+            production_year: Some(2024),
+            provider_ids: json!({ "Tmdb": tmdb.to_string() }),
+            run_time_ticks: Some(runtime),
+            played: false,
+            play_count: 0,
+            last_played_date: None,
+            playback_position_ticks: 0,
+            playback_position_updated_at: None,
+        };
+        let movies = vec![
+            mk_movie(101),
+            mk_movie(102),
+            mk_movie(103),
+            mk_movie(104),
+            mk_movie(105),
+            mk_movie(106),
+        ];
+        let now = Utc::now();
+        let remote = vec![
+            RemotePlaybackItem {
+                is_movie: true,
+                ids: ExternalMediaIds {
+                    tmdb: Some(101),
+                    imdb: None,
+                    tvdb: None,
+                },
+                season: None,
+                number: None,
+                progress: 100.0,
+                paused_at: now,
+            },
+            RemotePlaybackItem {
+                is_movie: true,
+                ids: ExternalMediaIds {
+                    tmdb: Some(102),
+                    imdb: None,
+                    tvdb: None,
+                },
+                season: None,
+                number: None,
+                progress: 125.0,
+                paused_at: now,
+            },
+            RemotePlaybackItem {
+                is_movie: true,
+                ids: ExternalMediaIds {
+                    tmdb: Some(103),
+                    imdb: None,
+                    tvdb: None,
+                },
+                season: None,
+                number: None,
+                progress: f64::NAN,
+                paused_at: now,
+            },
+            RemotePlaybackItem {
+                is_movie: true,
+                ids: ExternalMediaIds {
+                    tmdb: Some(104),
+                    imdb: None,
+                    tvdb: None,
+                },
+                season: None,
+                number: None,
+                progress: -10.0,
+                paused_at: now,
+            },
+            RemotePlaybackItem {
+                is_movie: true,
+                ids: ExternalMediaIds {
+                    tmdb: Some(105),
+                    imdb: None,
+                    tvdb: None,
+                },
+                season: None,
+                number: None,
+                progress: 0.0,
+                paused_at: now,
+            },
+            RemotePlaybackItem {
+                is_movie: true,
+                ids: ExternalMediaIds {
+                    tmdb: Some(106),
+                    imdb: None,
+                    tvdb: None,
+                },
+                season: None,
+                number: None,
+                progress: 42.5,
+                paused_at: now,
+            },
+        ];
+
+        let updates = match_resume_movies(&movies, &remote, &HashMap::new());
+        assert_eq!(
+            updates.len(),
+            1,
+            "only valid (0, 100) progress should produce a resume update; got {updates:?}"
+        );
+        assert_eq!(updates[0].version_id, movies[5].version_id);
+        assert_eq!(updates[0].position_ticks, 42_500_000_000);
     }
 }

@@ -284,6 +284,8 @@ pub(super) async fn serve_image(
         }
     }
 
+    let image_type = canonical_image_type(image_type);
+    let image_type = image_type.as_str();
     let row = match emby_db::repo::images::get_owner_image(
         &state.db,
         owner.storage_type,
@@ -359,7 +361,9 @@ pub(super) async fn serve_image(
             // library revisits the same image URLs frequently while scrolling;
             // checking the rendered cache first keeps that hot path to one
             // small filesystem read instead of a potentially huge allocation.
-            if let Some((data, mime)) = read_cached_rendered_image(state, &img.tag, &q).await {
+            if let Some((data, mime)) =
+                read_cached_rendered_image_for_source(state, &img.tag, source_mime, &q).await
+            {
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, mime)
@@ -471,6 +475,8 @@ pub(super) async fn serve_image_head(
         }
     }
 
+    let image_type = canonical_image_type(image_type);
+    let image_type = image_type.as_str();
     let row = match emby_db::repo::images::get_owner_image(
         &state.db,
         owner.storage_type,
@@ -490,7 +496,14 @@ pub(super) async fn serve_image_head(
                 return response;
             }
             if q.needs_render() {
-                if let Some((data, mime)) = read_cached_rendered_image(state, &img.tag, &q).await {
+                let source_mime = img
+                    .format
+                    .as_deref()
+                    .map(format_to_mime)
+                    .unwrap_or("image/jpeg");
+                if let Some((data, mime)) =
+                    read_cached_rendered_image_for_source(state, &img.tag, source_mime, &q).await
+                {
                     return Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, mime)
@@ -501,16 +514,27 @@ pub(super) async fn serve_image_head(
                         .body(Body::empty())
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
-                let source_mime = img
-                    .format
-                    .as_deref()
-                    .map(format_to_mime)
-                    .unwrap_or("image/jpeg");
+                let source_path = FsPath::new(&img.path);
+                match crate::media_io::probe_local_file(source_path).await {
+                    crate::media_io::LocalFileProbe::File(_) => {}
+                    crate::media_io::LocalFileProbe::Missing => {
+                        cleanup_missing_image_record(state, owner.storage_type, &img).await;
+                        return missing_owned_image_response(state, owner, id, image_type, false)
+                            .await;
+                    }
+                    crate::media_io::LocalFileProbe::Unavailable(error) => {
+                        return crate::media_io::image_unavailable_response(
+                            &img.path,
+                            "head_metadata",
+                            &error,
+                        );
+                    }
+                }
                 let (data, mime) = match render_cached_stored_image_from_path(
                     state,
                     user_id,
                     &img.tag,
-                    FsPath::new(&img.path),
+                    source_path,
                     source_mime,
                     &q,
                 )
@@ -518,9 +542,7 @@ pub(super) async fn serve_image_head(
                 {
                     Ok(rendered) => rendered,
                     Err(error) => {
-                        tracing::warn!(path = %img.path, %error, "Cannot render stored image");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image")
-                            .into_response();
+                        return crate::media_io::image_render_error_response(&img.path, error);
                     }
                 };
                 return Response::builder()
@@ -662,7 +684,9 @@ pub(super) async fn serve_chapter_image(
         ));
     }
 
-    if let Some((data, mime)) = read_cached_rendered_image(state, &asset.tag, q).await {
+    if let Some((data, mime)) =
+        read_cached_rendered_image_for_source(state, &asset.tag, "image/jpeg", q).await
+    {
         let mut builder = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)

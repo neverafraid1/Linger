@@ -147,6 +147,7 @@ pub(super) async fn update_image_index(
     }
     let request_id = parse_image_owner_id(&state, &id).await?;
     let owner = resolve_image_owner_result(&state, request_id).await?;
+    let image_type = canonical_image_type(&image_type);
     let swapped = emby_db::repo::images::swap_owner_image_index(
         &state.db,
         owner.storage_type,
@@ -332,7 +333,13 @@ pub(super) async fn validate_remote_image_url(
     let host = url
         .host_str()
         .ok_or_else(|| AppError::ValidationError("Image URL must contain a host".into()))?;
-    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    // `reqwest::Url::host_str()` wraps IPv6 literals in square brackets (`[::1]`),
+    // so strip brackets before `IpAddr` parsing to avoid bypassing IP validation.
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let lower_host = bare_host.trim_end_matches('.').to_ascii_lowercase();
     if lower_host == "localhost"
         || lower_host.ends_with(".localhost")
         || lower_host.ends_with(".local")
@@ -342,16 +349,16 @@ pub(super) async fn validate_remote_image_url(
             "Image URL resolves to a private or reserved address".into(),
         ));
     }
-    if let Ok(address) = host.parse::<IpAddr>() {
+    if let Ok(address) = bare_host.parse::<IpAddr>() {
         validate_remote_ip(address)
     } else if has_proxy {
         // When an explicit HTTP proxy is configured, domain DNS resolution
         // happens on the proxy side (local DNS may be unreachable or return
-        // proxy-side synthetic addresses). Literal private IPs and local
-        // hostnames are still blocked above.
+        // proxy-side synthetic addresses). Literal private IPs (IPv4 & IPv6)
+        // and local hostnames are still blocked above.
         Ok(())
     } else {
-        let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+        let addresses: Vec<_> = tokio::net::lookup_host((bare_host, port))
             .await
             .map_err(|error| {
                 AppError::ValidationError(format!("Cannot resolve image host: {error}"))
@@ -406,6 +413,11 @@ pub(super) fn is_public_ipv6(address: Ipv6Addr) -> bool {
         return is_public_ipv4(mapped);
     }
     let segments = address.segments();
+    // Reject deprecated IPv4-compatible IPv6 (`::/96`) and NAT64 (`64:ff9b::/96`)
+    // ranges whose embedded IPv4 address could target internal networks.
+    if segments[..6] == [0; 6] || (segments[0] == 0x0064 && segments[1] == 0xff9b) {
+        return false;
+    }
     !(address.is_unspecified()
         || address.is_loopback()
         || (segments[0] & 0xfe00) == 0xfc00
@@ -433,6 +445,50 @@ pub(super) struct RemoteImageQuery {
     pub(super) image_url: Option<String>,
 }
 
+/// Validate that a remote image proxy payload is a supported raster image
+/// (rejecting HTML/SVG/active content) and build a safe response with sniffed
+/// raster `Content-Type` and `X-Content-Type-Options: nosniff`.
+pub(super) fn build_proxied_image_response(bytes: Vec<u8>) -> Response {
+    if !has_image_signature(&bytes) {
+        return AppError::ValidationError("Remote resource is not a supported raster image".into())
+            .into_response();
+    }
+    let content_type = format_to_mime(infer_image_format(&bytes));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(crate) async fn proxy_remote_image_response(state: &ApiState, url: &str) -> Response {
+    let _download_permit = match state.acquire_remote_image_download_permit().await {
+        Ok(permit) => permit,
+        Err(error) => return error.into_response(),
+    };
+    match send_remote_image_request(state, reqwest::Method::GET, url).await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            if !status.is_success() {
+                return status.into_response();
+            }
+            let bytes = match read_remote_image_bytes(resp).await {
+                Ok(bytes) => bytes,
+                Err(error) => return error.into_response(),
+            };
+            build_proxied_image_response(bytes)
+        }
+        Err(error @ AppError::ValidationError(_)) => error.into_response(),
+        Err(error) => {
+            tracing::warn!(url = %url, %error, "Failed to fetch remote image");
+            (StatusCode::BAD_GATEWAY, "Failed to fetch remote image").into_response()
+        }
+    }
+}
+
 pub(super) async fn get_remote_image(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -442,41 +498,8 @@ pub(super) async fn get_remote_image(
         return AppError::Forbidden("Admin access required".into()).into_response();
     }
     let url = match q.image_url {
-        Some(u) => u,
-        None => return (StatusCode::BAD_REQUEST, "image_url required").into_response(),
+        Some(u) if !u.trim().is_empty() => u,
+        _ => return (StatusCode::BAD_REQUEST, "image_url required").into_response(),
     };
-    let _download_permit = match state.acquire_remote_image_download_permit().await {
-        Ok(permit) => permit,
-        Err(error) => return error.into_response(),
-    };
-    match send_remote_image_request(&state, reqwest::Method::GET, &url).await {
-        Ok(resp) => {
-            let status =
-                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            if !status.is_success() {
-                return status.into_response();
-            }
-            let content_type = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("image/jpeg")
-                .to_string();
-            let bytes = match read_remote_image_bytes(resp).await {
-                Ok(bytes) => bytes,
-                Err(error) => return error.into_response(),
-            };
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::CONTENT_LENGTH, bytes.len().to_string())
-                .body(Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
-        Err(error @ AppError::ValidationError(_)) => error.into_response(),
-        Err(error) => {
-            tracing::warn!(url = %url, %error, "Failed to fetch remote image");
-            (StatusCode::BAD_GATEWAY, "Failed to fetch remote image").into_response()
-        }
-    }
+    proxy_remote_image_response(&state, &url).await
 }

@@ -10,6 +10,22 @@ pub(crate) struct HierarchyItem {
     pub(crate) needs_scrape: bool,
     pub(crate) force_title_search: bool,
     pub(crate) display_name: Option<String>,
+    pub(crate) image_tags: serde_json::Value,
+    pub(crate) has_provider_ids: bool,
+}
+
+impl HierarchyItem {
+    pub(crate) fn needs_metadata_or_artwork(
+        &self,
+        item_type: &str,
+        lib_opts: &serde_json::Value,
+        local_images: &[PathBuf],
+        is_incremental_scan: bool,
+    ) -> bool {
+        self.needs_scrape
+            || ((!is_incremental_scan || !local_images.is_empty())
+                && item_needs_image_scrape(item_type, &self.image_tags, lib_opts, local_images))
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -591,6 +607,8 @@ pub(crate) async fn ensure_series_item(
                 needs_scrape: false,
                 force_title_search: false,
                 display_name: Some(row.name),
+                image_tags: row.image_tags,
+                has_provider_ids: true,
             });
         }
         let search_name_changed = row
@@ -632,6 +650,8 @@ pub(crate) async fn ensure_series_item(
             needs_scrape: true,
             force_title_search: search_changed,
             display_name: Some(row.name),
+            image_tags: row.image_tags,
+            has_provider_ids: false,
         });
     }
 
@@ -675,6 +695,8 @@ pub(crate) async fn ensure_series_item(
         needs_scrape: true,
         force_title_search: false,
         display_name: Some(name.to_string()),
+        image_tags: serde_json::json!({}),
+        has_provider_ids: false,
     })
 }
 
@@ -727,11 +749,14 @@ pub(crate) async fn ensure_season_item(
             };
             emby_db::repo::items::update_metadata(pool, row.id, &update).await?;
         }
+        let has_provider_ids = row.provider_ids != serde_json::json!({});
         return Ok(HierarchyItem {
             id: row.id,
-            needs_scrape: row.provider_ids == serde_json::json!({}),
+            needs_scrape: !has_provider_ids,
             force_title_search: false,
             display_name: Some(display_name),
+            image_tags: row.image_tags,
+            has_provider_ids,
         });
     }
 
@@ -774,5 +799,7 @@ pub(crate) async fn ensure_season_item(
         needs_scrape: true,
         force_title_search: false,
         display_name: Some(name),
+        image_tags: serde_json::json!({}),
+        has_provider_ids: false,
     })
 }

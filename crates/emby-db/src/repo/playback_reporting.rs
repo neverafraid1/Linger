@@ -415,6 +415,212 @@ async fn insert_activity_inner(
 }
 
 #[derive(Debug, Clone)]
+pub struct ImportedPlaybackActivity {
+    pub source_import_key: String,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub user_id: Uuid,
+    pub user_id_raw: String,
+    pub user_name_snapshot: String,
+    pub item_id: Option<Uuid>,
+    pub item_public_id: String,
+    pub entity_id: Option<Uuid>,
+    pub series_id: Option<Uuid>,
+    pub series_name: Option<String>,
+    pub item_type: String,
+    pub item_name: String,
+    pub playback_method: String,
+    pub remote_address: String,
+    pub play_duration_secs: i32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ImportPlaybackHistoryResult {
+    pub inserted: usize,
+    pub updated: usize,
+    pub conflict_skipped: usize,
+}
+
+/// Idempotently upserts imported Playback Reporting history rows using the
+/// partial unique index on `source_import_key`.
+///
+/// Re-runs safely:
+/// - Update `play_duration_secs` monotonically (`GREATEST`) when an in-progress
+///   source play finished longer on a subsequent import;
+/// - Backfill `item_id` / `item_public_id` / `entity_id` / `series_id` / `series_name`
+///   once media libraries are imported;
+/// - Refuse to overwrite a row owned by a different target `user_id` (counting it
+///   as `conflict_skipped`).
+pub async fn insert_imported_activities_batch(
+    pool: &PgPool,
+    entries: &[ImportedPlaybackActivity],
+) -> AppResult<ImportPlaybackHistoryResult> {
+    if entries.is_empty() {
+        return Ok(ImportPlaybackHistoryResult::default());
+    }
+
+    // Deduplicate within the batch by `source_import_key` so PostgreSQL's
+    // `ON CONFLICT DO UPDATE` never touches the same target row twice.
+    let mut dedup: std::collections::HashMap<String, ImportedPlaybackActivity> =
+        std::collections::HashMap::with_capacity(entries.len());
+    for entry in entries {
+        dedup
+            .entry(entry.source_import_key.clone())
+            .and_modify(|existing| {
+                if entry.play_duration_secs > existing.play_duration_secs {
+                    existing.play_duration_secs = entry.play_duration_secs;
+                    existing.updated_at = existing.updated_at.max(entry.updated_at);
+                }
+                if existing.item_id.is_none() && entry.item_id.is_some() {
+                    existing.item_id = entry.item_id;
+                    existing.item_public_id = entry.item_public_id.clone();
+                    existing.entity_id = entry.entity_id;
+                    existing.series_id = entry.series_id;
+                    existing.series_name = entry.series_name.clone();
+                }
+            })
+            .or_insert_with(|| entry.clone());
+    }
+
+    let mut ordered: Vec<ImportedPlaybackActivity> = dedup.into_values().collect();
+    ordered.sort_by(|a, b| a.source_import_key.cmp(&b.source_import_key));
+    let total = ordered.len();
+
+    let mut import_keys = Vec::with_capacity(total);
+    let mut started_ats = Vec::with_capacity(total);
+    let mut updated_ats = Vec::with_capacity(total);
+    let mut user_ids = Vec::with_capacity(total);
+    let mut user_id_raws = Vec::with_capacity(total);
+    let mut user_names = Vec::with_capacity(total);
+    let mut item_ids = Vec::with_capacity(total);
+    let mut item_public_ids = Vec::with_capacity(total);
+    let mut entity_ids = Vec::with_capacity(total);
+    let mut series_ids = Vec::with_capacity(total);
+    let mut series_names = Vec::with_capacity(total);
+    let mut item_types = Vec::with_capacity(total);
+    let mut item_names = Vec::with_capacity(total);
+    let mut playback_methods = Vec::with_capacity(total);
+    let mut remote_addresses = Vec::with_capacity(total);
+    let mut play_durations = Vec::with_capacity(total);
+
+    for e in ordered {
+        import_keys.push(e.source_import_key);
+        started_ats.push(e.started_at);
+        updated_ats.push(e.updated_at.max(e.started_at));
+        user_ids.push(e.user_id);
+        user_id_raws.push(e.user_id_raw);
+        user_names.push(e.user_name_snapshot);
+        item_ids.push(e.item_id);
+        item_public_ids.push(e.item_public_id);
+        entity_ids.push(e.entity_id);
+        series_ids.push(e.series_id);
+        series_names.push(e.series_name);
+        item_types.push(e.item_type);
+        item_names.push(e.item_name);
+        playback_methods.push(e.playback_method);
+        remote_addresses.push(e.remote_address);
+        play_durations.push(e.play_duration_secs.max(0));
+    }
+
+    let outcomes: Vec<bool> = sqlx::query_scalar(
+        r#"INSERT INTO playback_activity (
+               source_import_key, started_at, updated_at,
+               user_id, user_id_raw, user_name_snapshot,
+               item_id, item_public_id, entity_id, series_id, series_name,
+               item_type, item_name, playback_method, transcode_reasons,
+               client_name, device_id, device_name, remote_address,
+               play_duration_secs, pause_duration_secs
+           )
+           SELECT inc.source_import_key,
+                  inc.started_at,
+                  inc.updated_at,
+                  inc.user_id,
+                  inc.user_id_raw,
+                  inc.user_name_snapshot,
+                  inc.item_id,
+                  inc.item_public_id,
+                  inc.entity_id,
+                  inc.series_id,
+                  inc.series_name,
+                  inc.item_type,
+                  inc.item_name,
+                  inc.playback_method,
+                  '',
+                  '',
+                  '',
+                  '',
+                  inc.remote_address,
+                  inc.play_duration_secs,
+                  0
+             FROM UNNEST(
+                 $1::text[],
+                 $2::timestamptz[],
+                 $3::timestamptz[],
+                 $4::uuid[],
+                 $5::text[],
+                 $6::text[],
+                 $7::uuid[],
+                 $8::text[],
+                 $9::uuid[],
+                 $10::uuid[],
+                 $11::text[],
+                 $12::text[],
+                 $13::text[],
+                 $14::text[],
+                 $15::text[],
+                 $16::integer[]
+             ) AS inc(
+                 source_import_key, started_at, updated_at,
+                 user_id, user_id_raw, user_name_snapshot,
+                 item_id, item_public_id, entity_id, series_id, series_name,
+                 item_type, item_name, playback_method, remote_address,
+                 play_duration_secs
+             )
+           ON CONFLICT (source_import_key) WHERE source_import_key IS NOT NULL
+           DO UPDATE SET
+               play_duration_secs = GREATEST(playback_activity.play_duration_secs, EXCLUDED.play_duration_secs),
+               updated_at = GREATEST(playback_activity.updated_at, EXCLUDED.updated_at),
+               item_id = COALESCE(playback_activity.item_id, EXCLUDED.item_id),
+               item_public_id = CASE
+                   WHEN playback_activity.item_public_id = '' THEN EXCLUDED.item_public_id
+                   ELSE playback_activity.item_public_id
+               END,
+               entity_id = COALESCE(playback_activity.entity_id, EXCLUDED.entity_id),
+               series_id = COALESCE(playback_activity.series_id, EXCLUDED.series_id),
+               series_name = COALESCE(playback_activity.series_name, EXCLUDED.series_name)
+           WHERE playback_activity.user_id = EXCLUDED.user_id
+           RETURNING (xmax = 0) AS inserted"#,
+    )
+    .bind(&import_keys)
+    .bind(&started_ats)
+    .bind(&updated_ats)
+    .bind(&user_ids)
+    .bind(&user_id_raws)
+    .bind(&user_names)
+    .bind(&item_ids)
+    .bind(&item_public_ids)
+    .bind(&entity_ids)
+    .bind(&series_ids)
+    .bind(&series_names)
+    .bind(&item_types)
+    .bind(&item_names)
+    .bind(&playback_methods)
+    .bind(&remote_addresses)
+    .bind(&play_durations)
+    .fetch_all(pool)
+    .await?;
+
+    let inserted = outcomes.iter().filter(|&&is_ins| is_ins).count();
+    let updated = outcomes.len().saturating_sub(inserted);
+    let conflict_skipped = total.saturating_sub(outcomes.len());
+    Ok(ImportPlaybackHistoryResult {
+        inserted,
+        updated,
+        conflict_skipped,
+    })
+}
+
+#[derive(Debug, Clone)]
 pub struct ActivityDurationUpdate {
     pub id: i64,
     pub play_duration_secs: i32,
@@ -856,25 +1062,34 @@ pub async fn query_top_tv_shows(
     filter: &PlaybackStatsFilter,
     limit: Option<i64>,
 ) -> AppResult<Vec<MediaRankingRow>> {
-    let mut qb = QueryBuilder::<Postgres>::new(
+    // Extract series title from Emby PlaybackReporting formatted episode names
+    // (`"{SeriesName} - s01e01 - {Episode}"`) before falling back to
+    // `SPLIT_PART` so hyphenated series like `"Star Wars - The Clone Wars"` are
+    // never truncated when `series_name` is NULL.
+    const SHOW_LABEL_EXPR: &str = r#"COALESCE(
+        NULLIF(pa.series_name, ''),
+        NULLIF(
+            BTRIM(
+                NULLIF(
+                    REGEXP_REPLACE(pa.item_name, '\s+-\s+s[0-9]+e[0-9]+(\s+-\s+.*)?$', '', 'i'),
+                    pa.item_name
+                )
+            ),
+            ''
+        ),
+        NULLIF(SPLIT_PART(pa.item_name, ' - ', 1), ''),
+        pa.item_name
+    )"#;
+    let mut qb = QueryBuilder::<Postgres>::new(format!(
         r#"WITH filtered AS (
-               SELECT COALESCE(
-                          pa.series_id::text,
-                          NULLIF(pa.series_name, ''),
-                          NULLIF(SPLIT_PART(pa.item_name, ' - ', 1), ''),
-                          pa.item_name
-                      ) AS group_key,
-                      COALESCE(
-                          NULLIF(pa.series_name, ''),
-                          NULLIF(SPLIT_PART(pa.item_name, ' - ', 1), ''),
-                          pa.item_name
-                      ) AS show_label,
+               SELECT COALESCE(pa.series_id::text, {SHOW_LABEL_EXPR}) AS group_key,
+                      {SHOW_LABEL_EXPR} AS show_label,
                       pa.item_public_id,
                       pa.started_at,
                       pa.id,
                       GREATEST(pa.play_duration_secs - pa.pause_duration_secs, 0)::BIGINT AS net_secs
-               FROM playback_activity pa"#,
-    );
+               FROM playback_activity pa"#
+    ));
     push_stats_where(&mut qb, filter);
     qb.push(
         r#" AND pa.item_type = 'Episode'
@@ -971,6 +1186,20 @@ pub async fn query_user_activity_summary(
     Ok(rows)
 }
 
+fn build_playlist_name_like_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_wildcard = trimmed.contains('*');
+    let converted = escape_like(trimmed).replace('*', "%");
+    Some(if has_wildcard {
+        converted
+    } else {
+        format!("%{converted}%")
+    })
+}
+
 pub async fn query_user_playlist(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
@@ -978,21 +1207,7 @@ pub async fn query_user_playlist(
     aggregate: bool,
 ) -> AppResult<Vec<UserPlaylistRow>> {
     let tz = clamp_tz_offset_mins(filter.tz_offset_mins);
-    let name_pattern = filter_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let escaped = s
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            let converted = escaped.replace('*', "%");
-            if converted.contains('%') {
-                converted
-            } else {
-                format!("%{converted}%")
-            }
-        });
+    let name_pattern = filter_name.and_then(build_playlist_name_like_pattern);
 
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT TO_CHAR((pa.started_at AT TIME ZONE 'UTC') + make_interval(mins => ",
@@ -1365,5 +1580,26 @@ mod tests {
             Some(BreakdownDimension::UserId)
         );
         assert_eq!(BreakdownDimension::parse("DROP TABLE"), None);
+    }
+
+    #[test]
+    fn playlist_name_like_pattern_preserves_substring_search_for_literal_percent_and_wildcards() {
+        assert_eq!(
+            build_playlist_name_like_pattern("100%").as_deref(),
+            Some("%100\\%%")
+        );
+        assert_eq!(
+            build_playlist_name_like_pattern("100%*").as_deref(),
+            Some("100\\%%")
+        );
+        assert_eq!(
+            build_playlist_name_like_pattern("a_b\\c").as_deref(),
+            Some("%a\\_b\\\\c%")
+        );
+        assert_eq!(
+            build_playlist_name_like_pattern("*Interstellar*").as_deref(),
+            Some("%Interstellar%")
+        );
+        assert_eq!(build_playlist_name_like_pattern("   "), None);
     }
 }

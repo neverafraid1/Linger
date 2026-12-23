@@ -17,7 +17,7 @@ import {
 import { cn } from '../lib/utils'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog'
-import { Field, Input } from './ui/input'
+import { Field, Input, NumericInput } from './ui/input'
 import { Select } from './ui/select'
 import { SwitchRow } from './ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
@@ -158,27 +158,23 @@ function ImageOptionsTable({
                   {IMAGE_TYPE_LABELS[row.Type] || row.Type}
                 </span>
               </label>
-              <Input
-                type="number"
+              <NumericInput
                 min={0}
                 max={10}
+                fallback={0}
                 disabled={!enabled}
                 value={row.Limit}
-                onChange={e =>
-                  updateRow(row.Type, { Limit: Math.min(10, Math.max(0, Number(e.target.value) || 0)) })
-                }
+                onValueChange={value => updateRow(row.Type, { Limit: value })}
                 className="h-8 px-2 text-xs tabular-nums"
               />
-              <Input
-                type="number"
+              <NumericInput
                 min={0}
                 max={7680}
                 step={160}
+                fallback={0}
                 disabled={!enabled}
                 value={row.MinWidth}
-                onChange={e =>
-                  updateRow(row.Type, { MinWidth: Math.min(7680, Math.max(0, Number(e.target.value) || 0)) })
-                }
+                onValueChange={value => updateRow(row.Type, { MinWidth: value })}
                 placeholder="0"
                 className="h-8 px-2 text-xs tabular-nums"
               />
@@ -333,15 +329,12 @@ export default function LibraryOptionsEditor({
                   />
                 </Field>
                 <Field label="忽略样片阈值（MB）" hint="含 sample 且小于此体积的文件将被跳过，0 为关闭">
-                  <Input
-                    type="number"
+                  <NumericInput
                     min={0}
                     max={4096}
+                    fallback={0}
                     value={sampleIgnoreMb}
-                    onChange={event => {
-                      const mb = Math.min(4096, Math.max(0, Number(event.target.value) || 0))
-                      set('SampleIgnoreSize', mb * 1024 * 1024)
-                    }}
+                    onValueChange={mb => set('SampleIgnoreSize', mb * 1024 * 1024)}
                   />
                 </Field>
               </div>
@@ -419,14 +412,12 @@ export default function LibraryOptionsEditor({
                   />
                   {options.ImportCollections && (
                     <Field label="合集最少电影数" className="max-w-[180px]">
-                      <Input
-                        type="number"
+                      <NumericInput
                         min={1}
                         max={20}
+                        fallback={2}
                         value={options.MinCollectionItems ?? 2}
-                        onChange={e =>
-                          set('MinCollectionItems', Math.min(20, Math.max(1, Number(e.target.value) || 1)))
-                        }
+                        onValueChange={value => set('MinCollectionItems', value)}
                       />
                     </Field>
                   )}

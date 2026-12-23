@@ -56,6 +56,7 @@ pub struct NfoActor {
 #[derive(Default)]
 struct NfoParseState {
     current_tag: String,
+    current_text: String,
     current_actor: NfoActor,
     in_actor: bool,
     in_ratings: bool,
@@ -104,7 +105,6 @@ pub async fn parse_file(path: &Path) -> AppResult<NfoMetadata> {
 pub fn parse_str(content: &str) -> AppResult<NfoMetadata> {
     let mut meta = NfoMetadata::default();
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
 
     let mut buf = Vec::new();
     let mut state = NfoParseState::default();
@@ -113,6 +113,7 @@ pub fn parse_str(content: &str) -> AppResult<NfoMetadata> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 state.current_tag = String::from_utf8_lossy(e.name().as_ref()).to_lowercase();
+                state.current_text.clear();
                 match state.current_tag.as_str() {
                     "actor" => {
                         state.in_actor = true;
@@ -135,6 +136,13 @@ pub fn parse_str(content: &str) -> AppResult<NfoMetadata> {
             }
             Ok(Event::End(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_lowercase();
+                if state.current_tag == tag {
+                    let text = state.current_text.trim().to_string();
+                    if !text.is_empty() {
+                        apply_nfo_text(&mut meta, &mut state, text);
+                    }
+                }
+                state.current_text.clear();
                 match tag.as_str() {
                     "actor" => {
                         if state.in_actor && !state.current_actor.name.is_empty() {
@@ -162,19 +170,22 @@ pub fn parse_str(content: &str) -> AppResult<NfoMetadata> {
                 state.current_tag.clear();
             }
             Ok(Event::Text(e)) => {
-                let text = match e.xml10_content() {
-                    Ok(t) => t.trim().to_string(),
-                    Err(_) => continue,
-                };
-                if text.is_empty() {
-                    continue;
+                if !state.current_tag.is_empty()
+                    && let Ok(text) = e.xml10_content()
+                {
+                    state.current_text.push_str(&text);
                 }
-                apply_nfo_text(&mut meta, &mut state, text);
             }
             Ok(Event::CData(e)) => {
-                let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
-                if !text.is_empty() {
-                    apply_nfo_text(&mut meta, &mut state, text);
+                if !state.current_tag.is_empty() {
+                    state
+                        .current_text
+                        .push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if !state.current_tag.is_empty() {
+                    append_xml_general_ref(&mut state.current_text, &e);
                 }
             }
             Ok(Event::Eof) => break,
@@ -189,6 +200,22 @@ pub fn parse_str(content: &str) -> AppResult<NfoMetadata> {
     }
 
     Ok(meta)
+}
+
+fn append_xml_general_ref(target: &mut String, reference: &quick_xml::events::BytesRef<'_>) {
+    if let Ok(Some(ch)) = reference.resolve_char_ref() {
+        target.push(ch);
+        return;
+    }
+    if let Ok(name) = reference.decode() {
+        if let Some(resolved) = quick_xml::escape::resolve_xml_entity(name.as_ref()) {
+            target.push_str(resolved);
+        } else {
+            target.push('&');
+            target.push_str(name.as_ref());
+            target.push(';');
+        }
+    }
 }
 
 fn xml_attribute(event: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
@@ -397,5 +424,29 @@ mod tests {
         let meta = parse_str(nfo).unwrap();
         assert_eq!(meta.title.as_deref(), Some("Tom & Jerry"));
         assert_eq!(meta.plot.as_deref(), Some("A < B & C > D"));
+    }
+
+    #[test]
+    fn decodes_xml_entities_without_splitting_or_truncating_text() {
+        let nfo = r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>Tom &amp; Jerry &lt;Classic&gt;</title>
+  <plot>Batman &amp; Robin&#39;s &quot;Final&quot; Night &#x26; Dawn</plot>
+  <genre>Sci-Fi &amp; Fantasy</genre>
+  <actor>
+    <name>Conan O&apos;Brien</name>
+    <role>Host &amp; Narrator</role>
+  </actor>
+</movie>"#;
+        let meta = parse_str(nfo).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Tom & Jerry <Classic>"));
+        assert_eq!(
+            meta.plot.as_deref(),
+            Some("Batman & Robin's \"Final\" Night & Dawn")
+        );
+        assert_eq!(meta.genres, vec!["Sci-Fi & Fantasy"]);
+        assert_eq!(meta.actors.len(), 1);
+        assert_eq!(meta.actors[0].name, "Conan O'Brien");
+        assert_eq!(meta.actors[0].role.as_deref(), Some("Host & Narrator"));
     }
 }
