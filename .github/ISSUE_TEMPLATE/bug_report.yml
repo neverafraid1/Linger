@@ -1,0 +1,77 @@
+name: 问题反馈（Bug / 客户端兼容）
+description: 反馈程序异常、播放/转码问题、扫描刮削问题或 Emby 客户端兼容性问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量补充以下基础信息，方便快速定位问题。提交日志或截图前请注意隐藏数据库密码、API Key、Token 与公网域名等敏感信息。
+
+  - type: input
+    id: version
+    attributes:
+      label: Linlang 版本
+      description: 可在 Web 管理端「概览」/「系统设置 → 运行信息」或容器启动日志中查看
+      placeholder: 例如：v0.0.4 / latest（附镜像构建日期或 commit）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deploy_env
+    attributes:
+      label: 部署方式与运行环境
+      options:
+        - Docker Compose（Linux x86_64 / amd64）
+        - Docker Compose（Linux ARM64）
+        - NAS Docker（飞牛 fnOS / 群晖 / 威联通 / 绿联 / 极空间等）
+        - 源码自行编译
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: client
+    attributes:
+      label: 客户端及版本（如涉及）
+      description: 涉及 Emby 第三方客户端或 Web 管理端时请填写，无关可留空
+      placeholder: 例如：Infuse 8.x / SenPlayer / CapyPlayer / Hills / Emby 官方客户端 / Chrome Web 管理端
+
+  - type: dropdown
+    id: media_source
+    attributes:
+      label: 媒体来源 / 相关功能（如涉及）
+      options:
+        - 不涉及 / 通用问题
+        - 本地硬盘媒体
+        - .strm 文件 / 302 直链
+        - 网盘挂载（CloudDrive2 / OpenList / rclone 等）
+        - 硬件 / 软件转码与字幕
+        - 从 Emby 迁移 / 备份恢复
+        - 元数据刮削 / 媒体增强
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 请简述你期望的行为与实际发生的现象
+      placeholder: 例如：在 Infuse 中点击某部剧集播放时报错 404 / 扫描媒体库后未识别季度...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 如果问题可以稳定复现，请列出关键操作步骤
+      placeholder: |
+        1. 进入 ...
+        2. 点击 / 操作 ...
+        3. 出现 ...
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志或截图
+      description: 可通过 `docker logs linlang --tail 200` 获取关键报错日志，也可直接拖拽上传截图（请注意脱敏）
+      placeholder: 请粘贴相关错误日志或直接拖拽截图到此处...

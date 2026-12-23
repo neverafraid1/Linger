@@ -1,0 +1,29 @@
+name: 功能建议（Feature Request）
+description: 提出新功能想法、Emby 协议补全或管理端体验改进建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 期望的新功能或改进
+      description: 请简要说明你希望 Linlang 支持的功能或优化方向
+      placeholder: 例如：希望在媒体库页面支持...
+    validations:
+      required: true
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: 使用场景
+      description: 希望解决什么实际问题，或配合哪款 Emby 客户端使用？
+      placeholder: 例如：平时使用 XX 客户端观看剧集时，缺少 XX 能力导致...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reference
+    attributes:
+      label: 参考方案或补充说明（可选）
+      description: 可附上 Emby 原版行为说明、接口线索或截图参考
+      placeholder: 可留空...

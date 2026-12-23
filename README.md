@@ -127,7 +127,7 @@ docker compose up -d
 
 ## 问题反馈
 
-使用过程中遇到 Bug、客户端兼容性问题或有功能建议，欢迎直接提交 [GitHub Issue](https://github.com/neverafraid1/Linlang/issues)。
+使用过程中遇到 Bug、客户端兼容性问题或有功能建议，欢迎直接提交 [GitHub Issue](https://github.com/neverafraid1/Linlang/issues/new/choose)。
 
 ---
 
