@@ -33,6 +33,46 @@ pub fn decode_image_with_limits(source: &[u8]) -> Result<image::DynamicImage, im
     reader.decode()
 }
 
+/// Reads image dimensions from format headers without decompressing full pixel
+/// buffers, while rejecting unknown formats, zero dimensions, and images
+/// exceeding `MAX_STORED_IMAGE_BYTES` or `MAX_RENDER_DIMENSION`.
+pub fn read_image_dimensions_with_limits(source: &[u8]) -> Result<(u32, u32), image::ImageError> {
+    if source.is_empty() {
+        return Err(image::ImageError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "image source is empty",
+        )));
+    }
+    if source.len() as u64 > MAX_STORED_IMAGE_BYTES {
+        return Err(image::ImageError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "image source exceeds the 64 MiB render limit",
+        )));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(source)).with_guessed_format()?;
+    if reader.format().is_none() {
+        return Err(image::ImageError::Unsupported(
+            image::error::UnsupportedError::from_format_and_kind(
+                image::error::ImageFormatHint::Unknown,
+                image::error::UnsupportedErrorKind::Format(image::error::ImageFormatHint::Unknown),
+            ),
+        ));
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_RENDER_DIMENSION);
+    limits.max_image_height = Some(MAX_RENDER_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
+    reader.limits(limits);
+    let (width, height) = reader.into_dimensions()?;
+    if width == 0 || height == 0 || width > MAX_RENDER_DIMENSION || height > MAX_RENDER_DIMENSION {
+        return Err(image::ImageError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "image dimensions exceed limits",
+        )));
+    }
+    Ok((width, height))
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredImageBlob {
     pub path: PathBuf,
@@ -338,7 +378,10 @@ fn normalized_image_format(
 
 #[cfg(test)]
 mod tests {
-    use super::{image_content_tag, image_extension, store_image_blob};
+    use super::{
+        MAX_RENDER_DIMENSION, image_content_tag, image_extension,
+        read_image_dimensions_with_limits, store_image_blob,
+    };
 
     #[test]
     fn rejects_non_images_and_truncated_payloads() {
@@ -411,5 +454,28 @@ mod tests {
             "reusing a stale blob must refresh mtime so the daily orphan pruner grace window protects it"
         );
         tokio::fs::remove_dir_all(cache_dir).await.unwrap();
+    }
+
+    #[test]
+    fn read_image_dimensions_with_limits_parses_valid_headers_and_rejects_invalid() {
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::new(17, 29);
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        assert_eq!(
+            read_image_dimensions_with_limits(&png_bytes).unwrap(),
+            (17, 29)
+        );
+
+        assert!(read_image_dimensions_with_limits(&[]).is_err());
+        assert!(read_image_dimensions_with_limits(b"not an image").is_err());
+
+        // Patch PNG IHDR width/height (bytes 16..24) to exceed MAX_RENDER_DIMENSION.
+        let mut oversized = png_bytes.clone();
+        oversized[16..20].copy_from_slice(&(MAX_RENDER_DIMENSION + 1).to_be_bytes());
+        assert!(read_image_dimensions_with_limits(&oversized).is_err());
     }
 }

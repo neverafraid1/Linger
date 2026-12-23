@@ -861,11 +861,13 @@ async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop
     );
 
     let source = spawn_mock_source(router).await;
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let mut rx = spawn_source_page_stream(
         source.clone(),
         "lib-1".into(),
         "动画电影".into(),
         "Movie,Episode,Video",
+        cancel_rx.clone(),
     );
 
     let mut collected_ids = Vec::new();
@@ -889,6 +891,7 @@ async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop
         "lib-1".into(),
         "动画电影".into(),
         "Movie,Episode,Video",
+        cancel_rx,
     );
     let first = rx_short.recv().await.unwrap().unwrap();
     assert_eq!(first.start, 0);
@@ -949,4 +952,163 @@ async fn bounded_stream_pipeline_runs_workers_concurrently_and_drains_all_result
     );
     let errors: Vec<_> = seen.iter().filter_map(|r| r.as_ref().err()).collect();
     assert_eq!(errors, vec![&"boom-7".to_string()]);
+}
+
+#[test]
+fn migration_progress_cancel_marks_terminal_cancelled_state_without_error() {
+    let mut progress = MigrationProgress {
+        phase: "metadata".into(),
+        current_name: Some("Episode 1".into()),
+        current_type: Some("Episode".into()),
+        ..Default::default()
+    };
+    progress.cancel("已手动停止导入任务");
+    assert!(progress.done);
+    assert!(progress.cancelled);
+    assert_eq!(progress.phase, "cancelled");
+    assert_eq!(progress.message, "已手动停止导入任务");
+    assert!(progress.error.is_none());
+    assert!(progress.current_name.is_none());
+    assert!(progress.current_type.is_none());
+}
+
+#[tokio::test]
+async fn migration_cancel_registry_signals_matching_job_and_clears_on_drop() {
+    let registry = crate::state::EmbyMigrationCancelRegistry::default();
+    let job_a = Uuid::new_v4();
+    let job_b = Uuid::new_v4();
+
+    assert!(!registry.cancel(job_a));
+
+    let (mut rx, guard) = registry.register(job_a);
+    assert!(!*rx.borrow());
+    assert!(!registry.cancel(job_b));
+    assert!(!*rx.borrow());
+
+    assert!(registry.cancel(job_a));
+    rx.changed().await.unwrap();
+    assert!(*rx.borrow());
+
+    drop(guard);
+    assert!(!registry.cancel(job_a));
+}
+
+#[test]
+fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunks() {
+    let mut cache = PersonImportCache::default();
+    let items = vec![json!({
+        "People": [
+            { "Id": "p1", "Name": "Hayao Miyazaki", "Type": "Director", "Role": "" },
+            { "Id": "p2", "Name": "Joe Hisaishi", "Type": "Composer" }
+        ]
+    })];
+    assert!(has_uncached_people(&items, &cache));
+
+    cache
+        .identities
+        .insert("p1".into(), "tmdb-person-608".into());
+    cache.person_ids.insert("p1".into(), 101);
+    cache
+        .primary_image_tags
+        .insert("p1".into(), "tag-608".into());
+    cache.completed.insert("p1".into());
+    assert!(has_uncached_people(&items, &cache));
+
+    cache
+        .identities
+        .insert("p2".into(), "tmdb-person-609".into());
+    cache.person_ids.insert("p2".into(), 102);
+    cache.completed.insert("p2".into());
+    assert!(!has_uncached_people(&items, &cache));
+    assert!(!has_uncached_people(
+        &[json!({ "Name": "NoPeople" })],
+        &cache
+    ));
+
+    let people = normalized_people(&items[0], "srv-1", &cache);
+    let arr = people.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["Id"], "tmdb-person-608");
+    assert_eq!(arr[0]["PublicId"], "101");
+    assert_eq!(arr[0]["PrimaryImageTag"], "tag-608");
+    assert_eq!(arr[1]["Id"], "tmdb-person-609");
+    assert_eq!(arr[1]["PublicId"], "102");
+    assert!(arr[1].get("PrimaryImageTag").is_none());
+}
+
+#[tokio::test]
+async fn directory_presence_cache_checks_files_within_roots_and_caches_readdir() {
+    let root = tempfile::tempdir().unwrap();
+    let lib_root = root.path().join("tv");
+    let season_dir = lib_root.join("Show").join("Season 01");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    let ep1 = season_dir.join("S01E01.mkv");
+    let ep2 = season_dir.join("S01E02.strm");
+    let outside = root.path().join("outside.mkv");
+    std::fs::write(&ep1, b"video").unwrap();
+    std::fs::write(&ep2, b"http://example.test/video.mkv").unwrap();
+    std::fs::write(&outside, b"outside").unwrap();
+
+    let allowed_roots = vec![lib_root.clone()];
+    let mut cache = DirectoryPresenceCache::default();
+
+    assert!(cache.file_exists(&ep1, &allowed_roots).await);
+    assert!(cache.file_exists(&ep2, &allowed_roots).await);
+    assert!(
+        !cache
+            .file_exists(&season_dir.join("S01E03.mkv"), &allowed_roots)
+            .await
+    );
+    assert_eq!(cache.cached_dir_count(), 1);
+    assert!(!cache.file_exists(&season_dir, &allowed_roots).await);
+    assert!(!cache.file_exists(&outside, &allowed_roots).await);
+    let traversal = lib_root
+        .join("Show")
+        .join("..")
+        .join("..")
+        .join("outside.mkv");
+    assert!(!cache.file_exists(&traversal, &allowed_roots).await);
+    assert!(!path_is_within_roots(
+        Path::new("tv/Show/S01E01.mkv"),
+        &allowed_roots
+    ));
+    assert_eq!(cache.cached_dir_count(), 2);
+}
+
+#[test]
+fn derive_episode_hierarchy_paths_handles_season_flat_and_root_layouts() {
+    let roots = vec![std::path::PathBuf::from("/media/tv")];
+
+    assert_eq!(
+        derive_episode_hierarchy_paths(
+            Path::new("/media/tv/Show A/Season 01/Show A S01E01.mkv"),
+            &roots
+        ),
+        (
+            Some("/media/tv/Show A".into()),
+            Some("/media/tv/Show A/Season 01".into()),
+        )
+    );
+    assert_eq!(
+        derive_episode_hierarchy_paths(
+            Path::new("/media/tv/Show A/Specials/Show A S00E01.mkv"),
+            &roots
+        ),
+        (
+            Some("/media/tv/Show A".into()),
+            Some("/media/tv/Show A/Specials".into()),
+        )
+    );
+    assert_eq!(
+        derive_episode_hierarchy_paths(Path::new("/media/tv/Show B/Show B S01E01.mkv"), &roots),
+        (Some("/media/tv/Show B".into()), None)
+    );
+    assert_eq!(
+        derive_episode_hierarchy_paths(Path::new("/media/tv/Seasons of Love/S01E01.mkv"), &roots),
+        (Some("/media/tv/Seasons of Love".into()), None)
+    );
+    assert_eq!(
+        derive_episode_hierarchy_paths(Path::new("/media/tv/Loose S01E01.mkv"), &roots),
+        (None, None)
+    );
 }

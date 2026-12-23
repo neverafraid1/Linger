@@ -320,6 +320,14 @@ export function nextSelectionsAfterSubmit(
   }
 }
 
+export function isMigrationJobActive(job: Pick<EmbyImportJob, 'State'>): boolean {
+  return job.State === 'Queued' || job.State === 'Running'
+}
+
+export function isMigrationJobFinished(job: Pick<EmbyImportJob, 'State'>): boolean {
+  return job.State === 'Completed' || job.State === 'Failed' || job.State === 'Cancelled'
+}
+
 export function getMigrationJobBadge(
   job: Pick<EmbyImportJob, 'State' | 'Failed'>,
 ): { label: string; tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' } {
@@ -331,6 +339,8 @@ export function getMigrationJobBadge(
     case 'Completed':
       if (job.Failed > 0) return { label: '已完成（部分失败）', tone: 'warning' }
       return { label: '已完成', tone: 'success' }
+    case 'Cancelled':
+      return { label: '已停止', tone: 'warning' }
     case 'Failed':
       return { label: '失败', tone: 'danger' }
   }

@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Server,
+  Square,
   Trash2,
   Users,
   X,
@@ -39,6 +40,8 @@ import {
   getMigrationJobBadge,
   getSourceLibraryDisplayMeta,
   hasUnmappedSameNameWarning,
+  isMigrationJobActive,
+  isMigrationJobFinished,
   isPathCoveredByMappings,
   nextSelectionsAfterSubmit,
   parseTimezoneOffsetInput,
@@ -73,6 +76,7 @@ const PHASE_LABELS: Record<string, string> = {
   playlist: '同步播放列表',
   playback_history: '导入播放统计历史',
   complete: '迁移完成',
+  cancelled: '已停止',
   error: '发生错误',
 }
 
@@ -148,6 +152,7 @@ export default function EmbyMigrationPage() {
   const [jobs, setJobs] = useState<EmbyImportJob[]>([])
   const [activeJobId, setActiveJobId] = useState<string | null>(null)
   const [loadingJobs, setLoadingJobs] = useState(true)
+  const [cancellingJobIds, setCancellingJobIds] = useState<Set<string>>(new Set())
   const knownJobIdsRef = useRef<Set<string>>(new Set())
   const syncRequestSeqRef = useRef(0)
 
@@ -165,9 +170,20 @@ export default function EmbyMigrationPage() {
       if (seq !== syncRequestSeqRef.current) return
       knownJobIdsRef.current = new Set(result.map(entry => entry.Id))
       setJobs(result)
+      setCancellingJobIds(prev => {
+        if (prev.size === 0) return prev
+        const next = new Set(prev)
+        for (const id of prev) {
+          const found = result.find(j => j.Id === id)
+          if (!found || isMigrationJobFinished(found)) {
+            next.delete(id)
+          }
+        }
+        return next.size === prev.size ? prev : next
+      })
       setActiveJobId(prev => {
         if (prev && result.some(j => j.Id === prev)) return prev
-        const running = result.find(j => j.State === 'Running' || j.State === 'Queued')
+        const running = result.find(j => isMigrationJobActive(j))
         return running ? running.Id : prev
       })
     } catch (reason) {
@@ -210,7 +226,7 @@ export default function EmbyMigrationPage() {
   }, [syncJobs])
 
   const hasRunningJob = useMemo(
-    () => jobs.some(j => j.State === 'Queued' || j.State === 'Running'),
+    () => jobs.some(j => isMigrationJobActive(j)),
     [jobs],
   )
 
@@ -394,7 +410,7 @@ export default function EmbyMigrationPage() {
         Id: accepted.Id,
         Scope: libIds.length > 0 && userIds.length > 0 ? 'Full' : libIds.length > 0 ? 'Libraries' : 'UsersAndData',
         SourceUrl: serverUrl.trim(),
-        State: accepted.State,
+        State: accepted.State === 'Cancelling' ? 'Running' : accepted.State,
         Phase: 'queued',
         CurrentName: null,
         CurrentType: null,
@@ -426,6 +442,29 @@ export default function EmbyMigrationPage() {
       setError(reason instanceof Error ? reason.message : '提交迁移任务失败')
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  async function handleCancelJob(job: EmbyImportJob) {
+    const ok = await feedback.confirm({
+      title: '停止迁移任务',
+      description: '确定要停止当前正在运行的迁移任务吗？已导入的数据会保留，未完成的部分可稍后重新发起迁移。',
+      confirmLabel: '停止任务',
+      danger: true,
+    })
+    if (!ok) return
+    setCancellingJobIds(curr => new Set(curr).add(job.Id))
+    try {
+      await api.cancelEmbyImportJob(job.Id)
+      feedback.toast.success('已请求停止迁移任务')
+      void syncJobs(false)
+    } catch (reason) {
+      setCancellingJobIds(curr => {
+        const next = new Set(curr)
+        next.delete(job.Id)
+        return next
+      })
+      feedback.toast.error(reason instanceof Error ? reason.message : '停止迁移任务失败')
     }
   }
 
@@ -1009,9 +1048,22 @@ export default function EmbyMigrationPage() {
             )
           }
           action={
-            <Badge tone={getMigrationJobBadge(activeJob).tone}>
-              {getMigrationJobBadge(activeJob).label}
-            </Badge>
+            <div className="flex items-center gap-2">
+              <Badge tone={getMigrationJobBadge(activeJob).tone}>
+                {getMigrationJobBadge(activeJob).label}
+              </Badge>
+              {isMigrationJobActive(activeJob) && (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={cancellingJobIds.has(activeJob.Id)}
+                  onClick={() => void handleCancelJob(activeJob)}
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                  {cancellingJobIds.has(activeJob.Id) ? '正在停止...' : '停止任务'}
+                </Button>
+              )}
+            </div>
           }
         >
           <div className="space-y-3">
@@ -1028,7 +1080,11 @@ export default function EmbyMigrationPage() {
               <div
                 className={cn(
                   'h-full rounded-full transition-all',
-                  activeJob.Error ? 'bg-rose-500' : activeJob.Failed > 0 ? 'bg-amber-500' : 'bg-accent',
+                  activeJob.Error
+                    ? 'bg-rose-500'
+                    : activeJob.State === 'Cancelled' || activeJob.Failed > 0
+                      ? 'bg-amber-500'
+                      : 'bg-accent',
                 )}
                 style={{
                   width: `${
@@ -1059,7 +1115,9 @@ export default function EmbyMigrationPage() {
                         ? 'success'
                         : lib.State === 'Failed'
                           ? 'danger'
-                          : 'neutral'
+                          : lib.State === 'Cancelled'
+                            ? 'warning'
+                            : 'neutral'
                     }
                   >
                     {lib.Name} · {lib.State}
@@ -1082,7 +1140,8 @@ export default function EmbyMigrationPage() {
           <div className="divide-y divide-line rounded-xl border border-line bg-canvas/40">
             {jobs.map(job => {
               const badge = getMigrationJobBadge(job)
-              const finished = job.State === 'Completed' || job.State === 'Failed'
+              const active = isMigrationJobActive(job)
+              const finished = isMigrationJobFinished(job)
               return (
                 <div
                   key={job.Id}
@@ -1115,6 +1174,18 @@ export default function EmbyMigrationPage() {
                       {job.Failed > 0 && <span className="text-rose-500">失败 {job.Failed}</span>}
                     </div>
                   </button>
+                  {active && (
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      disabled={cancellingJobIds.has(job.Id)}
+                      title="停止迁移任务"
+                      onClick={() => void handleCancelJob(job)}
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      {cancellingJobIds.has(job.Id) ? '停止中...' : '停止'}
+                    </Button>
+                  )}
                   {finished && (
                     <Button
                       variant="ghost"

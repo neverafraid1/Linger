@@ -95,6 +95,7 @@ pub(super) async fn sync_user_data_for_user(
     mappings: &[PathMapping],
     source_library_targets: &HashMap<String, i64>,
     import_cache: &mut MigrationImportCache,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     stats: &mut ModuleSummary,
 ) -> AppResult<()> {
     let mut by_source_id: HashMap<String, SourceUserItemState> = HashMap::new();
@@ -104,9 +105,11 @@ pub(super) async fn sync_user_data_for_user(
         UserStateQueryKind::Resumable,
         UserStateQueryKind::Favorites,
     ] {
-        let items = source
-            .user_items_by_filter(&user.source_user_id, kind)
-            .await?;
+        let items = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => return Ok(()),
+            res = source.user_items_by_filter(&user.source_user_id, kind) => res?,
+        };
         for item in items {
             by_source_id
                 .entry(item.source_item_id.clone())
@@ -125,12 +128,18 @@ pub(super) async fn sync_user_data_for_user(
     let mut resolved_entries: Vec<(String, ImportedUserItemData)> =
         Vec::with_capacity(states.len());
     for chunk in states.chunks(USER_DATA_BATCH_SIZE) {
+        if is_cancelled(cancel_rx) {
+            return Ok(());
+        }
         let descriptors: Vec<SourceMediaDescriptor> = chunk
             .iter()
             .map(SourceMediaDescriptor::from_user_state)
             .collect();
-        ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids)
-            .await?;
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => return Ok(()),
+            res = ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids) => res?,
+        }
         let resolved = resolve_media_batch(
             state,
             source_server_id,
@@ -192,6 +201,12 @@ pub(super) async fn sync_user_data_for_user(
 
     let mut idx = 0usize;
     while idx < resolved_entries.len() {
+        if is_cancelled(cancel_rx) {
+            state
+                .invalidate_user_media_read_cache(user.target_user_id)
+                .await;
+            return Ok(());
+        }
         let mut end = (idx + USER_DATA_BATCH_SIZE).min(resolved_entries.len());
         while end < resolved_entries.len() && resolved_entries[end].0 == resolved_entries[end - 1].0
         {
@@ -211,7 +226,17 @@ pub(super) async fn sync_user_data_for_user(
     }
 
     // Separate BoxSet favorite query (safe against mixed-type Emby/Linlang query semantics).
-    match source.user_favorite_boxset_ids(&user.source_user_id).await {
+    let boxset_res = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => {
+            state
+                .invalidate_user_media_read_cache(user.target_user_id)
+                .await;
+            return Ok(());
+        }
+        res = source.user_favorite_boxset_ids(&user.source_user_id) => res,
+    };
+    match boxset_res {
         Ok(boxset_ids) => {
             for source_boxset_id in boxset_ids {
                 let target_collection_id = if let Some(&cid) = import_cache
@@ -265,11 +290,19 @@ pub(super) async fn sync_playlists_for_user(
     source_library_targets: &HashMap<String, i64>,
     replace_existing_playlists: bool,
     import_cache: &mut MigrationImportCache,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     stats: &mut ModuleSummary,
 ) -> AppResult<()> {
-    let source_playlists = source.user_playlists(&user.source_user_id).await?;
+    let source_playlists = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => return Ok(()),
+        res = source.user_playlists(&user.source_user_id) => res?,
+    };
 
     for pl in source_playlists {
+        if is_cancelled(cancel_rx) {
+            return Ok(());
+        }
         if pl
             .media_type
             .as_deref()
@@ -291,10 +324,12 @@ pub(super) async fn sync_playlists_for_user(
             continue;
         }
 
-        let (members, malformed_members) = match source
-            .playlist_items(&user.source_user_id, &pl.id)
-            .await
-        {
+        let items_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => return Ok(()),
+            res = source.playlist_items(&user.source_user_id, &pl.id) => res,
+        };
+        let (members, malformed_members) = match items_res {
             Ok(m) => m,
             Err(error) => {
                 tracing::warn!(
@@ -511,6 +546,7 @@ pub(super) async fn sync_playback_history_for_user(
     history_days: i32,
     source_tz_offset_minutes: Option<i32>,
     import_cache: &MigrationImportCache,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     stats: &mut ModuleSummary,
 ) -> AppResult<()> {
     let tz_mins = source_tz_offset_minutes
@@ -530,9 +566,11 @@ pub(super) async fn sync_playback_history_for_user(
     let target_uid_raw = uuid_to_raw(user.target_user_id);
 
     for (win_start, win_end) in windows {
-        let rows = source
-            .user_playback_history_window(&norm_source_uid, win_start, win_end)
-            .await?;
+        let rows = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => return Ok(()),
+            res = source.user_playback_history_window(&norm_source_uid, win_start, win_end) => res?,
+        };
         if rows.is_empty() {
             continue;
         }

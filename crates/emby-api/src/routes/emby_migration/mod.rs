@@ -1,9 +1,10 @@
 //! Administrator-driven migration from another Emby server.
 //!
 //! The preview endpoint exposes selectable libraries and users. The import
-//! endpoint creates a persistent background job. Media files are scanned by
-//! Linlang's one serialized scanner before source metadata, stream
-//! information, chapters, people, and artwork are applied.
+//! endpoint creates a persistent background job that streams source Emby items
+//! directly into Linlang after verifying physical file presence on disk (no
+//! pre-scan), then imports artwork, collections, users, watch state, playlists,
+//! and Playback Reporting history.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -49,7 +50,7 @@ pub(super) const ARTWORK_PIPELINE_BUFFER: usize = 32;
 pub(super) const MAX_SOURCE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const PREVIEW_IMAGE_SIZE: u32 = 96;
 pub(super) const MAX_PREVIEW_IMAGE_BYTES: usize = 512 * 1024;
-pub(super) const SOURCE_ITEM_FIELDS: &str = "Path,ParentId,SeriesId,SeriesName,SeasonName,ProviderIds,Overview,Taglines,OriginalTitle,SortName,ForcedSortName,PremiereDate,EndDate,ProductionYear,ProductionLocations,CommunityRating,CriticRating,OfficialRating,Status,AirDays,AirTime,RunTimeTicks,IndexNumber,ParentIndexNumber,People,Genres,Studios,Tags,ExternalUrls,RemoteTrailers,LockedFields,MediaSources,MediaStreams,Chapters,Width,Height,Size,Container,ImageTags,BackdropImageTags";
+pub(super) const SOURCE_ITEM_FIELDS: &str = "Path,ParentId,SeriesId,SeriesName,SeasonName,ProviderIds,Overview,Taglines,OriginalTitle,SortName,ForcedSortName,DateCreated,PremiereDate,EndDate,ProductionYear,ProductionLocations,CommunityRating,CriticRating,OfficialRating,Status,AirDays,AirTime,RunTimeTicks,IndexNumber,ParentIndexNumber,People,Genres,Studios,Tags,ExternalUrls,RemoteTrailers,LockedFields,MediaSources,MediaStreams,Chapters,Width,Height,Size,Container,ImageTags,BackdropImageTags";
 pub(super) const SOURCE_PERSON_FIELDS: &str =
     "ProviderIds,Overview,ExternalUrls,ImageTags,DateCreated,PremiereDate,ProductionLocations";
 pub(super) const SOURCE_COLLECTION_FIELDS: &str =
@@ -79,6 +80,7 @@ pub fn router() -> Router<ApiState> {
         .route("/Linlang/Import/Emby/Preview", post(preview))
         .route("/Linlang/Import/Emby", post(import).get(list_jobs))
         .route("/Linlang/Import/Emby/{id}", delete(delete_job))
+        .route("/Linlang/Import/Emby/{id}/Cancel", post(cancel_job))
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +235,8 @@ pub(super) struct MigrationProgress {
     pub(super) failed: usize,
     pub(super) message: String,
     pub(super) done: bool,
+    #[serde(default)]
+    pub(super) cancelled: bool,
     pub(super) error: Option<String>,
     #[serde(default)]
     pub(super) summary: MigrationSummary,
@@ -257,6 +261,17 @@ impl MigrationProgress {
         self.phase = "error".into();
         self.message = message.clone();
         self.error = Some(message);
+        self.cancelled = false;
+        self.done = true;
+    }
+
+    pub(super) fn cancel(&mut self, message: impl Into<String>) {
+        self.phase = "cancelled".into();
+        self.current_name = None;
+        self.current_type = None;
+        self.message = message.into();
+        self.error = None;
+        self.cancelled = true;
         self.done = true;
     }
 }
@@ -471,12 +486,20 @@ pub(super) async fn import(
         (false, true, false) => "Users",
         (false, false, _) => unreachable!("selection was validated above"),
     };
-    let job = import_jobs::create(&state.db, scope, source.base_url.as_str()).await?;
-    let job_id = job.id;
+    let job_id = Uuid::new_v4();
+    let (cancel_rx, cancel_guard) = state.register_emby_migration_cancel(job_id);
+    import_jobs::create_with_id(&state.db, job_id, scope, source.base_url.as_str()).await?;
     let supervisor_state = state.clone();
     tokio::spawn(async move {
         let handle = tokio::spawn(run_import_job(
-            state, source, request, mappings, permit, job_id,
+            state,
+            source,
+            request,
+            mappings,
+            permit,
+            job_id,
+            cancel_rx,
+            cancel_guard,
         ));
         if let Err(join_err) = handle.await {
             let reason = if join_err.is_panic() {
@@ -493,6 +516,50 @@ pub(super) async fn import(
         Json(ImportAccepted {
             id: job_id,
             state: "Queued",
+        }),
+    ))
+}
+
+pub(super) async fn cancel_job(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    AxumPath(job_id): AxumPath<Uuid>,
+) -> AppResult<(StatusCode, Json<ImportAccepted>)> {
+    require_admin(&auth)?;
+    if state.cancel_emby_migration(job_id) {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(ImportAccepted {
+                id: job_id,
+                state: "Cancelling",
+            }),
+        ));
+    }
+    let cancelled = import_jobs::mark_cancelled(&state.db, job_id, "已手动停止导入任务").await?;
+    if !cancelled {
+        return Err(AppError::NotFound(
+            "Running or queued Emby import job not found".into(),
+        ));
+    }
+    state.broadcast_admin_ws(emby_core::state::WsMessage {
+        message_type: "EmbyMigrationProgress".into(),
+        data: json!({
+            "JobId": job_id,
+            "State": "Cancelled",
+            "Phase": "cancelled",
+            "CurrentName": null,
+            "CurrentType": null,
+            "Message": "已手动停止导入任务",
+            "Done": true,
+            "Error": null,
+        }),
+        message_id: Uuid::new_v4().to_string(),
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(ImportAccepted {
+            id: job_id,
+            state: "Cancelled",
         }),
     ))
 }
@@ -530,7 +597,7 @@ pub(super) async fn delete_job(
     let deleted = emby_db::repo::import_jobs::delete_finished(&state.db, job_id).await?;
     if !deleted {
         return Err(AppError::NotFound(
-            "Completed or failed Emby import job not found".into(),
+            "Finished Emby import job not found".into(),
         ));
     }
     Ok(StatusCode::NO_CONTENT)

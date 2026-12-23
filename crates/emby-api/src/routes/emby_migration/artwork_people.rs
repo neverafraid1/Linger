@@ -1,25 +1,18 @@
 use super::*;
 
-pub(super) async fn import_item_artwork(
+pub(super) async fn import_entity_artwork(
     state: &ApiState,
     source: &SourceEmby,
     source_item: &Value,
-    target_id: i64,
+    entity_id: i64,
     imported_images: &Arc<ImportedImageCache>,
 ) -> AppResult<()> {
-    let Some(entity_id) = items::entity_id_for_version(&state.db, target_id).await? else {
-        // Emby can expose stale library records whose media item was removed
-        // before its artwork phase. There is nothing safe to attach artwork
-        // to, so treat it as an expected source-side omission.
-        tracing::debug!(item_id = %target_id, "Skipping artwork for Emby item without an entity");
-        return Ok(());
-    };
     import_artwork(
         state,
         source,
         source_item,
-        "Item",
-        target_id,
+        "Entity",
+        entity_id,
         "Entity",
         entity_id,
         imported_images,
@@ -58,7 +51,7 @@ pub(super) async fn import_artwork(
                 .image("Items", &source_id, &image_type, index)
                 .await?
             {
-                images::save_image_bytes(
+                images::save_imported_image_bytes(
                     state,
                     owner_type,
                     owner_id,
@@ -142,7 +135,7 @@ pub(super) async fn import_library_artwork(
         )
         .await?
     {
-        images::save_image_bytes(
+        images::save_imported_image_bytes(
             state,
             "Library",
             library_id,
@@ -154,6 +147,17 @@ pub(super) async fn import_library_artwork(
         .await?;
     }
     Ok(())
+}
+
+pub(super) fn has_uncached_people(source_items: &[Value], cache: &PersonImportCache) -> bool {
+    source_items.iter().any(|item| {
+        item.get("People")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|person| string_field(person, "Id"))
+            .any(|id| !cache.completed.contains(&id))
+    })
 }
 
 pub(super) async fn prepare_people(
@@ -232,6 +236,11 @@ pub(super) async fn prepare_people(
             cache.identities.insert(source_id.clone(), identity.clone());
             if let Some(row) = rows.get(identity) {
                 cache.person_ids.insert(source_id.clone(), row.id);
+                if let Some(tag) = row.primary_image_tag.as_deref().filter(|t| !t.is_empty()) {
+                    cache
+                        .primary_image_tags
+                        .insert(source_id.clone(), tag.to_owned());
+                }
             }
         }
         let completed = futures_util::stream::iter(staged.into_iter().map(
@@ -256,6 +265,7 @@ pub(super) async fn prepare_people(
                         .and_then(Value::as_str)
                         .or_else(|| detail.get("PrimaryImageTag").and_then(Value::as_str))
                         .is_some_and(|tag| !tag.is_empty());
+                    let mut cleared_missing_image = false;
                     let reusable_local_image = if let Some(row) = &row
                         && let (Some(path), Some(tag)) =
                             (row.image_path.as_deref(), row.primary_image_tag.as_deref())
@@ -273,6 +283,8 @@ pub(super) async fn prepare_people(
                                 .await
                                 {
                                     tracing::warn!(person = %name, %error, "Cannot clear missing person image reference");
+                                } else {
+                                    cleared_missing_image = true;
                                 }
                                 None
                             }
@@ -355,7 +367,12 @@ pub(super) async fn prepare_people(
                     {
                         images::remove_unreferenced_image_paths(&state, &[old_path]).await;
                     }
-                    Ok::<String, AppError>(source_id)
+                    let final_tag = image_tag.or_else(|| {
+                        (!cleared_missing_image)
+                            .then(|| row.and_then(|r| r.primary_image_tag))
+                            .flatten()
+                    });
+                    Ok::<(String, Option<String>), AppError>((source_id, final_tag))
                 }
             },
         ))
@@ -365,7 +382,12 @@ pub(super) async fn prepare_people(
         let mut first_error = None;
         for result in completed {
             match result {
-                Ok(source_id) => {
+                Ok((source_id, final_tag)) => {
+                    if let Some(tag) = final_tag.filter(|t| !t.is_empty()) {
+                        cache.primary_image_tags.insert(source_id.clone(), tag);
+                    } else {
+                        cache.primary_image_tags.remove(&source_id);
+                    }
                     cache.completed.insert(source_id);
                 }
                 Err(error) => {
@@ -414,6 +436,12 @@ pub(super) fn normalized_people(
             });
             if let Some(person_id) = source_id.as_deref().and_then(|id| cache.person_ids.get(id)) {
                 credit["PublicId"] = json!(person_id.to_string());
+            }
+            if let Some(tag) = source_id
+                .as_deref()
+                .and_then(|id| cache.primary_image_tags.get(id))
+            {
+                credit["PrimaryImageTag"] = json!(tag);
             }
             Some(credit)
         })

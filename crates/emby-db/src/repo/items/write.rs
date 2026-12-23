@@ -8,11 +8,13 @@ use uuid::Uuid;
 use super::versions::{
     CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, canonical_entity_for_version,
     canonical_entity_for_version_with_options, create_provisional_entity, lock_entities_ordered,
-    lock_presentations_ordered, lock_source_group, lock_version_scope_advisory,
-    lock_versions_ordered_mixed, migrate_version_references, move_presentation_to_entity,
-    split_version_into_singleton_presentation,
+    lock_presentations_ordered, lock_provider_identities, lock_source_group,
+    lock_version_scope_advisory, lock_versions_ordered_mixed, migrate_version_references,
+    move_presentation_to_entity, split_version_into_singleton_presentation,
 };
-use crate::repo::user_data_key::{KeySyncExtra, KeySyncMode, sync_locked_entities_user_data_keys};
+use crate::repo::user_data_key::{
+    KeySyncExtra, KeySyncMode, merge_content_keys_in_tx, sync_locked_entities_user_data_keys,
+};
 
 async fn resolve_insert_user_data_key_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -368,6 +370,340 @@ async fn insert_without_source_group(
             .map_err(AppError::DatabaseError)?;
         Ok((id, entity_id))
     }
+}
+
+const INSERT_MIGRATED_SQL: &str = r#"WITH next_ver AS MATERIALIZED (
+               SELECT nextval('public.emby_public_media_id_seq') AS id
+           ), entity AS (
+               INSERT INTO media_entities (
+                   name, original_title, sort_name, type, parent_id, series_id, season_id,
+                   index_number, parent_index_number, production_year, community_rating,
+                   official_rating, date_created, date_modified, premiere_date, end_date,
+                   is_folder, library_id, overview, tagline, provider_ids,
+                   image_tags, backdrop_image_tags, people, genres, studios, tags,
+                   external_urls, remote_trailers, locked_fields, extra_data,
+                   search_text, pinyin_sort_name,
+                   is_locked, tmdb_collection_id, tmdb_collection_name, user_data_key
+               ) VALUES (
+                   $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
+                   $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,
+                   $46,$47,$48,$49,$50,$55
+               ) RETURNING id
+           ), presentation AS (
+               INSERT INTO media_presentations (
+                   entity_id, library_id, source_group, date_created, date_modified
+               ) SELECT id, $18, NULL, $13, $14 FROM entity
+               RETURNING id
+           ), version AS (
+               INSERT INTO media_versions (
+                   id, entity_id, presentation_id, library_id, path, is_synthetic, date_created,
+                   date_modified, run_time_ticks, video_codec, audio_codec, width, height,
+                   average_frame_rate, container, size, media_sources, media_streams, chapters,
+                   extra_data, source_group, strm_target,
+                   intro_start_ticks, intro_end_ticks, credits_start_ticks
+               ) SELECT next_ver.id, entity.id, presentation.id, $18, $32, $33, $13, $14, $34, $35, $36,
+                        $37, $38, $39, $40, $41,
+                        COALESCE(
+                            (
+                                SELECT jsonb_agg(
+                                    CASE
+                                        WHEN jsonb_typeof(src.value) = 'object' THEN
+                                            jsonb_set(
+                                                jsonb_set(
+                                                    src.value,
+                                                    '{Id}',
+                                                    to_jsonb(
+                                                        CASE WHEN src.ordinality = 1
+                                                             THEN 'mediasource_' || next_ver.id::text
+                                                             ELSE 'mediasource_' || next_ver.id::text || '_' || (src.ordinality - 1)::text
+                                                        END
+                                                    ),
+                                                    true
+                                                ),
+                                                '{ItemId}',
+                                                to_jsonb(next_ver.id::text),
+                                                true
+                                            )
+                                        ELSE src.value
+                                    END
+                                    ORDER BY src.ordinality
+                                )
+                                FROM jsonb_array_elements(
+                                    CASE WHEN jsonb_typeof($42::jsonb) = 'array' THEN $42::jsonb ELSE '[]'::jsonb END
+                                ) WITH ORDINALITY AS src(value, ordinality)
+                            ),
+                            '[]'::jsonb
+                        ),
+                        $43, $44, $45, NULL, $51, $52, $53, $54
+                 FROM next_ver CROSS JOIN entity CROSS JOIN presentation
+               RETURNING id, entity_id
+           ) SELECT id, entity_id FROM version"#;
+
+async fn exec_insert_migrated_cte<'e, E>(
+    executor: E,
+    row: &MediaItemInsert,
+    extracted: &ExtractedInsertFields,
+    provider_ids: &JsonValue,
+    user_data_key: &str,
+) -> AppResult<(i64, i64)>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let (search_text, pinyin_sort_name) = crate::repo::search_index::entity_search_and_sort_keys(
+        &row.name,
+        row.original_title.as_deref(),
+        row.sort_name.as_deref(),
+        &extracted.entity_extra_data,
+    );
+    sqlx::query_as::<_, (i64, i64)>(INSERT_MIGRATED_SQL)
+        .bind(&row.name)
+        .bind(&row.original_title)
+        .bind(&row.sort_name)
+        .bind(&row.item_type)
+        .bind(row.parent_id)
+        .bind(row.series_id)
+        .bind(row.season_id)
+        .bind(row.index_number)
+        .bind(row.parent_index_number)
+        .bind(row.production_year)
+        .bind(normalized_community_rating(row.community_rating))
+        .bind(&row.official_rating)
+        .bind(row.date_created)
+        .bind(row.date_modified)
+        .bind(row.premiere_date)
+        .bind(row.end_date)
+        .bind(row.is_folder)
+        .bind(row.library_id)
+        .bind(&row.overview)
+        .bind(&row.tagline)
+        .bind(provider_ids)
+        .bind(&row.image_tags)
+        .bind(&row.backdrop_image_tags)
+        .bind(&row.people)
+        .bind(&row.genres)
+        .bind(&row.studios)
+        .bind(&row.tags)
+        .bind(&row.external_urls)
+        .bind(&row.remote_trailers)
+        .bind(&row.locked_fields)
+        .bind(&extracted.entity_extra_data)
+        .bind(&row.path)
+        .bind(row.is_synthetic)
+        .bind(row.run_time_ticks)
+        .bind(&row.video_codec)
+        .bind(&row.audio_codec)
+        .bind(row.width)
+        .bind(row.height)
+        .bind(row.average_frame_rate)
+        .bind(&row.container)
+        .bind(row.size)
+        .bind(&row.media_sources)
+        .bind(&row.media_streams)
+        .bind(&row.chapters)
+        .bind(&extracted.version_extra_data)
+        .bind(&search_text)
+        .bind(&pinyin_sort_name)
+        .bind(extracted.is_locked)
+        .bind(&extracted.tmdb_collection_id)
+        .bind(&extracted.tmdb_collection_name)
+        .bind(&extracted.strm_target)
+        .bind(extracted.intro_start_ticks)
+        .bind(extracted.intro_end_ticks)
+        .bind(extracted.credits_start_ticks)
+        .bind(user_data_key)
+        .fetch_one(executor)
+        .await
+        .map_err(AppError::DatabaseError)
+}
+
+/// Inserts a migrated item with complete metadata, media sources (with
+/// `mediasource_{version_id}` rewritten in SQL), streams, chapters, and
+/// canonical provider bindings in ONE transaction for new entities, while
+/// delegating multi-version provider collisions to [`update_metadata`] so
+/// canonical merging never duplicates lock-hierarchy logic.
+pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppResult<(i64, i64)> {
+    let extracted = extract_insert_fields(row);
+    let identities =
+        crate::repo::user_data_key::trusted_provider_pairs_from_json(&row.provider_ids);
+    let needs_parent_lock =
+        row.parent_id.is_some() || row.series_id.is_some() || row.season_id.is_some();
+
+    if identities.is_empty() {
+        if !needs_parent_lock {
+            let user_data_key = crate::repo::user_data_key::derive_entity_user_data_key_for_insert(
+                &row.item_type,
+                &row.provider_ids,
+                None,
+                row.parent_index_number,
+                row.index_number,
+            );
+            return exec_insert_migrated_cte(
+                pool,
+                row,
+                &extracted,
+                &row.provider_ids,
+                &user_data_key,
+            )
+            .await;
+        }
+        let mut tx = pool.begin().await?;
+        let user_data_key = resolve_insert_user_data_key_in_tx(&mut tx, row).await?;
+        let ids =
+            exec_insert_migrated_cte(&mut *tx, row, &extracted, &row.provider_ids, &user_data_key)
+                .await?;
+        tx.commit().await?;
+        return Ok(ids);
+    }
+
+    // Fast path for brand-new entities carrying trusted ProviderIds:
+    // obey Tier 1c -> Tier 1d -> Tier 2a lock hierarchy strictly.
+    let mut tx = pool.begin().await?;
+    lock_provider_identities(&mut tx, row.library_id, &row.item_type, &identities).await?;
+    let providers: Vec<&str> = identities.iter().map(|(p, _)| p.as_str()).collect();
+    let external_ids: Vec<&str> = identities.iter().map(|(_, e)| e.as_str()).collect();
+    let has_existing_owner: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (
+               SELECT 1
+                 FROM UNNEST($3::text[], $4::text[]) AS q(provider, external_id)
+                 JOIN media_entity_provider_ids p
+                   ON p.library_id = $1
+                  AND p.media_type = $2
+                  AND p.provider = q.provider
+                  AND p.external_id = q.external_id
+           )"#,
+    )
+    .bind(row.library_id)
+    .bind(&row.item_type)
+    .bind(&providers)
+    .bind(&external_ids)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if !has_existing_owner {
+        // Only acquire Tier 1d cross-library UDK locks and run alias-key merges
+        // when multiple providers (or parent Series + Episode providers) can
+        // produce secondary alias keys (e.g. IMDb -> TMDB watch-history upgrade).
+        let series_provider_probe = if matches!(row.item_type.as_str(), "Season" | "Episode")
+            && let Some(series_ver_id) = row.series_id
+        {
+            sqlx::query_scalar::<_, JsonValue>(
+                r#"SELECT se.provider_ids
+                     FROM media_versions sv
+                     JOIN media_entities se ON se.id = sv.entity_id
+                    WHERE sv.id = $1"#,
+            )
+            .bind(series_ver_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+        let preliminary_keys = crate::repo::user_data_key::derive_entity_user_data_keys(
+            0,
+            &row.item_type,
+            &row.provider_ids,
+            series_provider_probe.as_ref(),
+            row.parent_index_number,
+            row.index_number,
+        );
+        let needs_alias_merge = !preliminary_keys.alias_keys.is_empty();
+        if needs_alias_merge {
+            let mut udk_scopes = crate::repo::user_data_key::cross_library_scopes_for_provider_ids(
+                &row.item_type,
+                &row.provider_ids,
+            );
+            for key in std::iter::once(&preliminary_keys.canonical_key)
+                .chain(preliminary_keys.alias_keys.iter())
+            {
+                if let Some(scope) = crate::repo::user_data_key::cross_library_key_lock_scope(key) {
+                    udk_scopes.push(scope);
+                }
+            }
+            crate::repo::user_data_key::lock_udk_scopes_advisory(&mut tx, &udk_scopes).await?;
+        }
+        let user_data_key = resolve_insert_user_data_key_in_tx(&mut tx, row).await?;
+        let (version_id, entity_id) =
+            exec_insert_migrated_cte(&mut *tx, row, &extracted, &row.provider_ids, &user_data_key)
+                .await?;
+        sqlx::query(
+            r#"INSERT INTO media_entity_provider_ids
+                   (entity_id, library_id, media_type, provider, external_id)
+               SELECT $1, $2, $3, q.provider, q.external_id
+                 FROM UNNEST($4::text[], $5::text[]) AS q(provider, external_id)
+               ON CONFLICT DO NOTHING"#,
+        )
+        .bind(entity_id)
+        .bind(row.library_id)
+        .bind(&row.item_type)
+        .bind(&providers)
+        .bind(&external_ids)
+        .execute(&mut *tx)
+        .await?;
+        if needs_alias_merge {
+            let final_alias_keys: Vec<String> = preliminary_keys
+                .alias_keys
+                .into_iter()
+                .filter(|key| key != &user_data_key)
+                .collect();
+            if !final_alias_keys.is_empty() {
+                let target_keys = vec![user_data_key.clone(); final_alias_keys.len()];
+                merge_content_keys_in_tx(&mut tx, &final_alias_keys, &target_keys).await?;
+            }
+        }
+        tx.commit().await?;
+        return Ok((version_id, entity_id));
+    }
+
+    // Multi-version sibling collision (e.g. second resolution of the same movie):
+    // insert the physical version with empty provider_ids, then delegate full
+    // canonical entity merging & lock invariants to `update_metadata`.
+    tx.rollback().await?;
+    let empty_providers = serde_json::json!({});
+    let (version_id, fallback_entity_id) = if needs_parent_lock {
+        let mut insert_tx = pool.begin().await?;
+        let provisional_row_key_row = MediaItemInsert {
+            item_type: row.item_type.clone(),
+            parent_id: row.parent_id,
+            series_id: row.series_id,
+            season_id: row.season_id,
+            index_number: row.index_number,
+            parent_index_number: row.parent_index_number,
+            provider_ids: empty_providers.clone(),
+            ..Default::default()
+        };
+        let user_data_key =
+            resolve_insert_user_data_key_in_tx(&mut insert_tx, &provisional_row_key_row).await?;
+        let ids = exec_insert_migrated_cte(
+            &mut *insert_tx,
+            row,
+            &extracted,
+            &empty_providers,
+            &user_data_key,
+        )
+        .await?;
+        insert_tx.commit().await?;
+        ids
+    } else {
+        let user_data_key = crate::repo::user_data_key::derive_entity_user_data_key_for_insert(
+            &row.item_type,
+            &empty_providers,
+            None,
+            row.parent_index_number,
+            row.index_number,
+        );
+        exec_insert_migrated_cte(pool, row, &extracted, &empty_providers, &user_data_key).await?
+    };
+    let merge_update = MediaItemUpdate {
+        provider_ids: Some(row.provider_ids.clone()),
+        index_number: row.index_number,
+        parent_index_number: row.parent_index_number,
+        ..Default::default()
+    };
+    let surviving_version_id = update_metadata(pool, version_id, &merge_update).await?;
+    let surviving_entity_id = super::entity_id_for_version(pool, surviving_version_id)
+        .await?
+        .unwrap_or(fallback_entity_id);
+    Ok((surviving_version_id, surviving_entity_id))
 }
 
 pub(super) fn normalized_community_rating(value: Option<f32>) -> Option<f32> {

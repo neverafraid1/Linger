@@ -349,7 +349,7 @@ export interface EmbyImportJob {
   Id: string
   Scope: string
   SourceUrl: string
-  State: 'Queued' | 'Running' | 'Completed' | 'Failed'
+  State: 'Queued' | 'Running' | 'Completed' | 'Failed' | 'Cancelled'
   Phase: string
   CurrentName?: string | null
   CurrentType?: string | null
@@ -371,13 +371,13 @@ export interface EmbyImportJobLibrary {
   SourceLibraryId: string
   Name: string
   CollectionType: string
-  State: 'Pending' | 'Running' | 'Completed' | 'Failed'
+  State: 'Pending' | 'Running' | 'Completed' | 'Failed' | 'Cancelled'
   Error?: string | null
 }
 
 export interface EmbyImportAccepted {
   Id: string
-  State: 'Queued'
+  State: 'Queued' | 'Cancelling' | 'Cancelled'
 }
 
 export interface EmbyMigrationUserMapping {
@@ -1880,6 +1880,10 @@ export const api = {
 
   async getEmbyImportJobs(): Promise<EmbyImportJob[]> {
     return request('GET', '/Linlang/Import/Emby')
+  },
+
+  async cancelEmbyImportJob(id: string): Promise<EmbyImportAccepted> {
+    return request('POST', `/Linlang/Import/Emby/${encodeURIComponent(id)}/Cancel`)
   },
 
   async deleteEmbyImportJob(id: string): Promise<void> {

@@ -483,6 +483,7 @@ pub async fn is_version_locked(pool: &PgPool, version_id: i64) -> AppResult<bool
 #[derive(Debug, sqlx::FromRow)]
 pub struct ScannerMediaItemRow {
     pub id: i64,
+    pub entity_id: i64,
     pub name: String,
     pub r#type: String,
     pub parent_id: Option<i64>,
@@ -513,7 +514,7 @@ pub async fn get_scanner_items_by_paths(
         return Ok(Vec::new());
     }
     Ok(sqlx::query_as(
-        r#"SELECT version.id, entity.name, entity.type AS "type",
+        r#"SELECT version.id, version.entity_id, entity.name, entity.type AS "type",
                   entity.parent_id, entity.series_id, entity.season_id,
                   entity.index_number, entity.parent_index_number,
                   entity.production_year, version.path,

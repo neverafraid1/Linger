@@ -469,6 +469,68 @@ pub struct BackupStatus {
     pub message: Option<String>,
 }
 
+type ActiveMigrationCancel = Arc<StdMutex<Option<(Uuid, watch::Sender<bool>)>>>;
+
+/// Tracks the cooperative cancellation channel for the single active Emby
+/// migration job. Registering a job returns an RAII guard that automatically
+/// clears the entry when the worker exits or panics.
+#[derive(Default)]
+pub(crate) struct EmbyMigrationCancelRegistry {
+    active: ActiveMigrationCancel,
+}
+
+pub(crate) struct EmbyMigrationCancelGuard {
+    active: ActiveMigrationCancel,
+    job_id: Uuid,
+}
+
+impl Drop for EmbyMigrationCancelGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.as_ref().is_some_and(|(id, _)| *id == self.job_id) {
+            *active = None;
+        }
+    }
+}
+
+impl EmbyMigrationCancelRegistry {
+    pub(crate) fn register(
+        &self,
+        job_id: Uuid,
+    ) -> (watch::Receiver<bool>, EmbyMigrationCancelGuard) {
+        let (tx, rx) = watch::channel(false);
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = Some((job_id, tx));
+        (
+            rx,
+            EmbyMigrationCancelGuard {
+                active: Arc::clone(&self.active),
+                job_id,
+            },
+        )
+    }
+
+    pub(crate) fn cancel(&self, job_id: Uuid) -> bool {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((active_id, tx)) = active.as_ref()
+            && *active_id == job_id
+        {
+            tx.send_replace(true);
+            return true;
+        }
+        false
+    }
+}
+
 /// Extended state used by all emby-api route handlers.
 /// Wraps the core AppState and adds the TranscodeManager.
 #[derive(Clone)]
@@ -571,6 +633,7 @@ pub struct ApiState {
     /// A complete Emby migration can scan many files and download many cached
     /// images. Only one request may perform that work at a time.
     emby_migration_semaphore: Arc<tokio::sync::Semaphore>,
+    emby_migration_cancel: Arc<EmbyMigrationCancelRegistry>,
     /// Full archive generation and recovery are filesystem and database-wide
     /// operations and therefore run one at a time.
     pub(crate) backup_operation: Arc<StdMutex<BackupStatus>>,
@@ -622,6 +685,7 @@ impl ApiState {
             image_http_client: Arc::new(ProxyHttpClientCache::new()),
             video_codec_info: Arc::new(tokio::sync::OnceCell::new()),
             emby_migration_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            emby_migration_cancel: Arc::new(EmbyMigrationCancelRegistry::default()),
             backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
         }
     }
@@ -666,7 +730,18 @@ impl ApiState {
             .map_err(|_| AppError::ValidationError("An Emby migration is already running".into()))
     }
 
-    pub(crate) async fn scan_library_and_wait(&self, library_id: i64) -> AppResult<()> {
+    pub(crate) fn register_emby_migration_cancel(
+        &self,
+        job_id: Uuid,
+    ) -> (watch::Receiver<bool>, EmbyMigrationCancelGuard) {
+        self.emby_migration_cancel.register(job_id)
+    }
+
+    pub(crate) fn cancel_emby_migration(&self, job_id: Uuid) -> bool {
+        self.emby_migration_cancel.cancel(job_id)
+    }
+
+    pub async fn scan_library_and_wait(&self, library_id: i64) -> AppResult<()> {
         let Some(tx) = &self.library_scan_tx else {
             return Err(AppError::ServiceUnavailable(
                 "同步媒体库扫描服务暂不可用".into(),

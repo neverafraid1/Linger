@@ -1010,6 +1010,7 @@ pub(super) struct DownloadedImage {
 pub(super) struct PersonImportCache {
     pub(super) identities: HashMap<String, String>,
     pub(super) person_ids: HashMap<String, i64>,
+    pub(super) primary_image_tags: HashMap<String, String>,
     pub(super) completed: HashSet<String>,
 }
 

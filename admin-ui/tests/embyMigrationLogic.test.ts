@@ -11,6 +11,8 @@ import {
   getSourceLibraryDisplayMeta,
   hasUnmappedSameNameWarning,
   isLibraryMigrationJob,
+  isMigrationJobActive,
+  isMigrationJobFinished,
   isPathCoveredByMappings,
   collectSelectedPathStatus,
   nextSelectionsAfterSubmit,
@@ -315,4 +317,22 @@ test('nextSelectionsAfterSubmit unchecks submitted libraries and users while kee
   )
   assert.deepEqual(Array.from(allSubmitted.selectedLibraries), [])
   assert.deepEqual(Array.from(allSubmitted.selectedUsers), [])
+})
+
+test('recognises Cancelled jobs as finished with a distinct stopped badge', () => {
+  assert.equal(isMigrationJobActive({ State: 'Queued' }), true)
+  assert.equal(isMigrationJobActive({ State: 'Running' }), true)
+  assert.equal(isMigrationJobActive({ State: 'Completed' }), false)
+  assert.equal(isMigrationJobActive({ State: 'Failed' }), false)
+  assert.equal(isMigrationJobActive({ State: 'Cancelled' }), false)
+
+  assert.equal(isMigrationJobFinished({ State: 'Queued' }), false)
+  assert.equal(isMigrationJobFinished({ State: 'Running' }), false)
+  assert.equal(isMigrationJobFinished({ State: 'Completed' }), true)
+  assert.equal(isMigrationJobFinished({ State: 'Failed' }), true)
+  assert.equal(isMigrationJobFinished({ State: 'Cancelled' }), true)
+
+  const badge = getMigrationJobBadge({ State: 'Cancelled', Failed: 0 })
+  assert.equal(badge.label, '已停止')
+  assert.equal(badge.tone, 'warning')
 })

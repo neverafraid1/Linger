@@ -40,7 +40,7 @@ async fn wait_for_job_done(app: &TestApp, token: &str, job_id: &str) -> Value {
             .unwrap();
         if let Some(job) = jobs.into_iter().find(|j| j["Id"] == job_id) {
             let state = job["State"].as_str().unwrap_or("");
-            if state == "Completed" || state == "Failed" {
+            if state == "Completed" || state == "Failed" || state == "Cancelled" {
                 return job;
             }
         }
@@ -526,128 +526,6 @@ async fn spawn_mock_emby(state: MockEmbyState) -> String {
     format!("http://{addr}")
 }
 
-/// Inserts minimal scanned placeholder media rows for our test directories when
-/// `scan_library_and_wait` fires during `emby_migration`.
-async fn seed_scanned_media_for_library(
-    pool: &emby_db::PgPool,
-    library_id: i64,
-    movie_dir: &str,
-    tv_dir: &str,
-) {
-    let lib = emby_db::repo::libraries::get_by_id(pool, library_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let paths: Vec<String> = lib
-        .paths
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(ToString::to_string)
-        .collect();
-    if paths.iter().any(|p| p == movie_dir) {
-        for filename in ["MigMovie.1080p.mkv", "MigMovie.4K.mkv"] {
-            let full = format!("{movie_dir}/MigMovie/{filename}");
-            if emby_db::repo::items::get_by_path_in_library(pool, library_id, &full)
-                .await
-                .unwrap()
-                .is_none()
-            {
-                let ins = emby_db::repo::items::MediaItemInsert {
-                    library_id,
-                    name: "MigMovie".into(),
-                    sort_name: Some("migmovie".into()),
-                    item_type: "Movie".into(),
-                    path: Some(full),
-                    is_folder: false,
-                    ..Default::default()
-                };
-                let _ = emby_db::repo::items::insert(pool, &ins).await.unwrap();
-            }
-        }
-    } else if paths.iter().any(|p| p == tv_dir) {
-        let series_path = format!("{tv_dir}/MigShow");
-        let series_id =
-            match emby_db::repo::items::get_by_path_in_library(pool, library_id, &series_path)
-                .await
-                .unwrap()
-            {
-                Some(row) => row.id,
-                None => emby_db::repo::items::insert(
-                    pool,
-                    &emby_db::repo::items::MediaItemInsert {
-                        library_id,
-                        name: "MigShow".into(),
-                        sort_name: Some("migshow".into()),
-                        item_type: "Series".into(),
-                        path: Some(series_path.clone()),
-                        is_folder: true,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap(),
-            };
-        for (season_num, ep_file, ep_name) in [
-            (0, "Season 00/MigShow.S00E01.mkv", "Special Pilot"),
-            (1, "Season 01/MigShow.S01E01.mkv", "Episode One"),
-        ] {
-            let season_path = format!("{series_path}/Season {season_num:02}");
-            let season_id =
-                match emby_db::repo::items::get_by_path_in_library(pool, library_id, &season_path)
-                    .await
-                    .unwrap()
-                {
-                    Some(row) => row.id,
-                    None => emby_db::repo::items::insert(
-                        pool,
-                        &emby_db::repo::items::MediaItemInsert {
-                            library_id,
-                            parent_id: Some(series_id),
-                            series_id: Some(series_id),
-                            name: format!("Season {season_num}"),
-                            sort_name: Some(format!("season {season_num:02}")),
-                            item_type: "Season".into(),
-                            index_number: Some(season_num),
-                            path: Some(season_path),
-                            is_folder: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .unwrap(),
-                };
-            let ep_path = format!("{series_path}/{ep_file}");
-            if emby_db::repo::items::get_by_path_in_library(pool, library_id, &ep_path)
-                .await
-                .unwrap()
-                .is_none()
-            {
-                let _ = emby_db::repo::items::insert(
-                    pool,
-                    &emby_db::repo::items::MediaItemInsert {
-                        library_id,
-                        parent_id: Some(season_id),
-                        series_id: Some(series_id),
-                        season_id: Some(season_id),
-                        name: ep_name.into(),
-                        sort_name: Some(ep_name.to_lowercase()),
-                        item_type: "Episode".into(),
-                        parent_index_number: Some(season_num),
-                        index_number: Some(1),
-                        path: Some(ep_path),
-                        is_folder: false,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            }
-        }
-    }
-}
-
 #[tokio::test]
 #[ignore]
 async fn test_emby_full_migration_libraries_collections_users_userdata_playlists_and_history() {
@@ -656,27 +534,17 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     let root = std::env::temp_dir().join(format!("linlang-emby-mig-{suffix}"));
     let movie_dir = root.join("movies");
     let tv_dir = root.join("tv");
-    std::fs::create_dir_all(&movie_dir).unwrap();
-    std::fs::create_dir_all(&tv_dir).unwrap();
+    std::fs::create_dir_all(movie_dir.join("MigMovie")).unwrap();
+    std::fs::create_dir_all(tv_dir.join("MigShow/Season 00")).unwrap();
+    std::fs::create_dir_all(tv_dir.join("MigShow/Season 01")).unwrap();
+    std::fs::write(movie_dir.join("MigMovie/MigMovie.1080p.mkv"), b"1080p").unwrap();
+    std::fs::write(movie_dir.join("MigMovie/MigMovie.4K.mkv"), b"4k").unwrap();
+    std::fs::write(tv_dir.join("MigShow/Season 00/MigShow.S00E01.mkv"), b"s0e1").unwrap();
+    std::fs::write(tv_dir.join("MigShow/Season 01/MigShow.S01E01.mkv"), b"s1e1").unwrap();
     let movie_dir_str = movie_dir.to_string_lossy().into_owned();
     let tv_dir_str = tv_dir.to_string_lossy().into_owned();
 
-    let (scan_tx, mut scan_rx) =
-        tokio::sync::mpsc::channel::<emby_api::state::LibraryScanRequest>(16);
-    {
-        let pool = pool.clone();
-        let movie_dir_str = movie_dir_str.clone();
-        let tv_dir_str = tv_dir_str.clone();
-        tokio::spawn(async move {
-            while let Some(req) = scan_rx.recv().await {
-                seed_scanned_media_for_library(&pool, req.library_id, &movie_dir_str, &tv_dir_str)
-                    .await;
-                let _ = req.completion.send(Ok(()));
-            }
-        });
-    }
-
-    let app = TestApp::spawn_with_library_scan(scan_tx).await;
+    let app = TestApp::spawn().await;
     let admin_name = format!("mig_admin_{suffix}");
     let (admin_id, admin_token) = create_and_login_admin(&app, &pool, &admin_name).await;
     let admin_before = emby_db::repo::users::get_by_id(&pool, admin_id)
@@ -3294,85 +3162,7 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
     std::fs::write(&movie_file, b"movie").unwrap();
     std::fs::write(&ep_file, b"episode").unwrap();
 
-    let (scan_tx, mut scan_rx) =
-        tokio::sync::mpsc::channel::<emby_api::state::LibraryScanRequest>(8);
-    {
-        let pool = pool.clone();
-        let movie_file_scan = movie_file.to_string_lossy().into_owned();
-        let ep_file_scan = ep_file.to_string_lossy().into_owned();
-        let tv_dir_scan = tv_dir.to_string_lossy().into_owned();
-        tokio::spawn(async move {
-            while let Some(req) = scan_rx.recv().await {
-                if let Ok(Some(lib)) =
-                    emby_db::repo::libraries::get_by_id(&pool, req.library_id).await
-                {
-                    if lib.r#type == "movies" {
-                        let _ = emby_db::repo::items::insert(
-                            &pool,
-                            &emby_db::repo::items::MediaItemInsert {
-                                library_id: req.library_id,
-                                item_type: "Movie".into(),
-                                name: "Visible Film".into(),
-                                sort_name: Some("visible film".into()),
-                                path: Some(movie_file_scan.clone()),
-                                ..Default::default()
-                            },
-                        )
-                        .await;
-                    } else if lib.r#type == "tvshows"
-                        && let Ok(series_id) = emby_db::repo::items::insert(
-                            &pool,
-                            &emby_db::repo::items::MediaItemInsert {
-                                library_id: req.library_id,
-                                item_type: "Series".into(),
-                                name: "Restricted Show".into(),
-                                sort_name: Some("restricted show".into()),
-                                path: Some(format!("{tv_dir_scan}/Restricted Show")),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        && let Ok(season_id) = emby_db::repo::items::insert(
-                            &pool,
-                            &emby_db::repo::items::MediaItemInsert {
-                                library_id: req.library_id,
-                                item_type: "Season".into(),
-                                name: "Season 1".into(),
-                                sort_name: Some("season 0001".into()),
-                                parent_id: Some(series_id),
-                                series_id: Some(series_id),
-                                index_number: Some(1),
-                                path: Some(format!("{tv_dir_scan}/Restricted Show/Season 1")),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                    {
-                        let _ = emby_db::repo::items::insert(
-                            &pool,
-                            &emby_db::repo::items::MediaItemInsert {
-                                library_id: req.library_id,
-                                item_type: "Episode".into(),
-                                name: "Secret Pilot".into(),
-                                sort_name: Some("secret pilot".into()),
-                                parent_id: Some(season_id),
-                                series_id: Some(series_id),
-                                season_id: Some(season_id),
-                                parent_index_number: Some(1),
-                                index_number: Some(1),
-                                path: Some(ep_file_scan.clone()),
-                                ..Default::default()
-                            },
-                        )
-                        .await;
-                    }
-                }
-                let _ = req.completion.send(Ok(()));
-            }
-        });
-    }
-
-    let app = TestApp::spawn_with_library_scan(scan_tx).await;
+    let app = TestApp::spawn().await;
     let (admin_id, admin_token) =
         create_and_login_admin(&app, &pool, &format!("mig_vis_admin_{suffix}")).await;
     let _ = admin_id;
@@ -3503,7 +3293,7 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
                 async move {
                     let parent = q.get("ParentId").map(String::as_str).unwrap_or("");
                     let include = q.get("IncludeItemTypes").map(String::as_str).unwrap_or("");
-                    if parent == "lib-movies" && include == "Movie" {
+                    if parent == "lib-movies" && include.contains("Movie") {
                         return Json(json!({
                             "Items": [{
                                 "Id": "src-vis-m1",
@@ -3516,7 +3306,7 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
                         }))
                         .into_response();
                     }
-                    if parent == "lib-tv" && include == "Episode" {
+                    if parent == "lib-tv" && include.contains("Episode") {
                         return Json(json!({
                             "Items": [{
                                 "Id": "src-vis-ep1",
@@ -3533,7 +3323,7 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
                         }))
                         .into_response();
                     }
-                    if parent == "lib-tv" && include == "Series" {
+                    if parent == "lib-tv" && include.contains("Series") {
                         return Json(json!({
                             "Items": [{
                                 "Id": "src-vis-s1",
@@ -4074,4 +3864,709 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
         row_b.play_count, 9,
         "Imdb-only second physical version sharing local entity_id MUST aggregate in the same batch as Tmdb version"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_cancel() {
+    let pool = test_pool().await;
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let root = std::env::temp_dir().join(format!("linlang-direct-mig-{suffix}"));
+    let movie_dir = root.join("movies");
+    let tv_dir = root.join("tv");
+    std::fs::create_dir_all(movie_dir.join("Direct Film (2024)")).unwrap();
+    std::fs::create_dir_all(movie_dir.join("Strm Film (2024)")).unwrap();
+    std::fs::create_dir_all(tv_dir.join("Direct Show/Season 00")).unwrap();
+    std::fs::create_dir_all(tv_dir.join("Direct Show/Season 01")).unwrap();
+
+    let m1080 = movie_dir.join("Direct Film (2024)/Direct Film 1080p.mkv");
+    let m4k = movie_dir.join("Direct Film (2024)/Direct Film 4K.mkv");
+    let mstrm = movie_dir.join("Strm Film (2024)/Strm Film.strm");
+    let ep0 = tv_dir.join("Direct Show/Season 00/Direct Show S00E01.mkv");
+    let ep1 = tv_dir.join("Direct Show/Season 01/Direct Show S01E01.mkv");
+    std::fs::write(&m1080, b"1080p").unwrap();
+    std::fs::write(&m4k, b"4k").unwrap();
+    std::fs::write(&mstrm, b"https://cdn.example.test/strm-film.mkv\n").unwrap();
+    std::fs::write(&ep0, b"special").unwrap();
+    std::fs::write(&ep1, b"ep1").unwrap();
+
+    // Deliberately spawn WITHOUT `library_scan_tx` to prove direct migration
+    // does NOT require a pre-scan.
+    let app = TestApp::spawn().await;
+    let (admin_id, admin_token) =
+        create_and_login_admin(&app, &pool, &format!("direct_mig_admin_{suffix}")).await;
+    let (_, regular_token, _) = app
+        .create_and_login_user(&pool, &format!("direct_mig_user_{suffix}"), false)
+        .await;
+
+    let srv_id = format!("srv-direct-{suffix}");
+    let movie_tmdb = unique_tmdb().to_string();
+    let movie_imdb = format!("tt{}", unique_tmdb());
+    let strm_tmdb = unique_tmdb().to_string();
+    let series_tmdb = unique_tmdb().to_string();
+    let actor_tmdb = unique_tmdb().to_string();
+    // Seed pre-existing IMDb watch history to prove `insert_migrated_item`
+    // upgrades alias keys (`movie:imdb:*` -> `movie:tmdb:*`) on fresh insert.
+    sqlx::query(
+        r#"INSERT INTO user_item_data (user_id, data_key, played, play_count, is_favorite)
+           VALUES ($1, $2, TRUE, 4, TRUE)"#,
+    )
+    .bind(admin_id)
+    .bind(format!("movie:imdb:{movie_imdb}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Valid 1x1 transparent PNG (67 bytes).
+    let tiny_png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let stall_items = Arc::new(AtomicBool::new(false));
+    let entered_stall = Arc::new(tokio::sync::Notify::new());
+    let release_stall = Arc::new(tokio::sync::Notify::new());
+    let stall_images = Arc::new(AtomicBool::new(false));
+    let entered_image_stall = Arc::new(tokio::sync::Notify::new());
+    let release_image_stall = Arc::new(tokio::sync::Notify::new());
+
+    let movie_dir_s = movie_dir.to_string_lossy().into_owned();
+    let tv_dir_s = tv_dir.to_string_lossy().into_owned();
+    let m1080_s = m1080.to_string_lossy().into_owned();
+    let m4k_s = m4k.to_string_lossy().into_owned();
+    let mstrm_s = mstrm.to_string_lossy().into_owned();
+    let ghost_movie_s = movie_dir
+        .join("Ghost Film/Ghost.mkv")
+        .to_string_lossy()
+        .into_owned();
+    let ep0_s = ep0.to_string_lossy().into_owned();
+    let ep1_s = ep1.to_string_lossy().into_owned();
+    let ghost_ep_s = tv_dir
+        .join("Ghost Show/Season 01/Ghost S01E01.mkv")
+        .to_string_lossy()
+        .into_owned();
+
+    let srv_c = srv_id.clone();
+    let movie_dir_c = movie_dir_s.clone();
+    let tv_dir_c = tv_dir_s.clone();
+    let movie_tmdb_c = movie_tmdb.clone();
+    let movie_imdb_c = movie_imdb.clone();
+    let strm_tmdb_c = strm_tmdb.clone();
+    let series_tmdb_c = series_tmdb.clone();
+    let actor_tmdb_c = actor_tmdb.clone();
+    let m1080_c = m1080_s.clone();
+    let m4k_c = m4k_s.clone();
+    let mstrm_c = mstrm_s.clone();
+    let ghost_movie_c = ghost_movie_s.clone();
+    let ep0_c = ep0_s.clone();
+    let ep1_c = ep1_s.clone();
+    let ghost_ep_c = ghost_ep_s.clone();
+    let png_c = tiny_png.clone();
+    let stall_c = Arc::clone(&stall_items);
+    let entered_c = Arc::clone(&entered_stall);
+    let release_c = Arc::clone(&release_stall);
+    let stall_img_c = Arc::clone(&stall_images);
+    let entered_img_c = Arc::clone(&entered_image_stall);
+    let release_img_c = Arc::clone(&release_image_stall);
+
+    let mock_router = Router::new()
+        .route(
+            "/System/Info",
+            get(move || {
+                let srv = srv_c.clone();
+                async move {
+                    Json(json!({ "ServerName": "DirectEmby", "Version": "4.9.1.0", "Id": srv }))
+                }
+            }),
+        )
+        .route(
+            "/Library/VirtualFolders",
+            get(move || {
+                let md = movie_dir_c.clone();
+                let td = tv_dir_c.clone();
+                async move {
+                    Json(json!([
+                        {
+                            "Id": "lib-movies",
+                            "ItemId": "lib-movies",
+                            "Name": "Direct Movies",
+                            "CollectionType": "movies",
+                            "Locations": [md],
+                            "LibraryOptions": {}
+                        },
+                        {
+                            "Id": "lib-tv",
+                            "ItemId": "lib-tv",
+                            "Name": "Direct TV",
+                            "CollectionType": "tvshows",
+                            "Locations": [td],
+                            "LibraryOptions": {}
+                        }
+                    ]))
+                }
+            }),
+        )
+        .route(
+            "/Users/Query",
+            get(|| async { Json(json!({ "Items": [], "TotalRecordCount": 0 })) }),
+        )
+        .route(
+            "/user_usage_stats/type_filter_list",
+            get(|| async { StatusCode::NOT_FOUND }),
+        )
+        .route(
+            "/Items/{id}/Images/{image_type}",
+            get({
+                let png = png_c.clone();
+                let stall_img = Arc::clone(&stall_img_c);
+                let entered_img = Arc::clone(&entered_img_c);
+                let release_img = Arc::clone(&release_img_c);
+                move |AxumPath((id, _image_type)): AxumPath<(String, String)>| {
+                    let png = png.clone();
+                    let stall_img = Arc::clone(&stall_img);
+                    let entered_img = Arc::clone(&entered_img);
+                    let release_img = Arc::clone(&release_img);
+                    async move {
+                        if id == "m-1080" && stall_img.load(Ordering::SeqCst) {
+                            entered_img.notify_one();
+                            release_img.notified().await;
+                        }
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "image/png")],
+                            png,
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/Items/{id}/Images/{image_type}/{index}",
+            get(move || {
+                let png = png_c.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "image/png")],
+                        png,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/Items",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let movie_tmdb = movie_tmdb_c.clone();
+                let movie_imdb = movie_imdb_c.clone();
+                let strm_tmdb = strm_tmdb_c.clone();
+                let series_tmdb = series_tmdb_c.clone();
+                let actor_tmdb = actor_tmdb_c.clone();
+                let m1080 = m1080_c.clone();
+                let m4k = m4k_c.clone();
+                let mstrm = mstrm_c.clone();
+                let ghost_movie = ghost_movie_c.clone();
+                let ep0 = ep0_c.clone();
+                let ep1 = ep1_c.clone();
+                let ghost_ep = ghost_ep_c.clone();
+                let stall = Arc::clone(&stall_c);
+                let entered = Arc::clone(&entered_c);
+                let release = Arc::clone(&release_c);
+                async move {
+                    if stall.load(Ordering::SeqCst) {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    if let Some(ids) = q.get("Ids") {
+                        if ids.contains("p-actor-1") {
+                            return Json(json!({
+                                "Items": [{
+                                    "Id": "p-actor-1",
+                                    "Name": "Direct Actor",
+                                    "ProviderIds": { "Tmdb": actor_tmdb },
+                                    "ImageTags": { "Primary": "actor-img" },
+                                    "Overview": "Famous actor"
+                                }],
+                                "TotalRecordCount": 1
+                            }));
+                        }
+                        return Json(json!({ "Items": [], "TotalRecordCount": 0 }));
+                    }
+                    let parent_id = q.get("ParentId").map(String::as_str).unwrap_or("");
+                    let include_types = q.get("IncludeItemTypes").map(String::as_str).unwrap_or("");
+                    if parent_id == "lib-movies" {
+                        if include_types.contains("Movie") {
+                            let items = vec![
+                                json!({
+                                    "Id": "m-1080",
+                                    "Name": "Direct Film",
+                                    "Type": "Movie",
+                                    "ProductionYear": 2024,
+                                    "Path": m1080,
+                                    "ProviderIds": { "Tmdb": movie_tmdb, "Imdb": movie_imdb },
+                                    "ImageTags": { "Primary": "m-poster" },
+                                    "People": [{ "Id": "p-actor-1", "Name": "Direct Actor", "Type": "Actor", "Role": "Lead" }],
+                                    "MediaSources": [{
+                                        "Id": "emby-src-1",
+                                        "Path": m1080,
+                                        "Container": "mkv",
+                                        "Size": 4_000_000_000i64,
+                                        "Bitrate": 8_000_000,
+                                        "RunTimeTicks": 60_000_000_000i64,
+                                        "MediaStreams": [
+                                            { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 1920, "Height": 1080 },
+                                            { "Index": 1, "Type": "Audio", "Codec": "aac" }
+                                        ]
+                                    }],
+                                    "Chapters": [{ "StartPositionTicks": 0, "Name": "Intro", "ImagePath": "/emby-private/ch0.jpg" }]
+                                }),
+                                json!({
+                                    "Id": "m-4k",
+                                    "Name": "Direct Film",
+                                    "Type": "Movie",
+                                    "ProductionYear": 2024,
+                                    "Path": m4k,
+                                    "ProviderIds": { "Tmdb": movie_tmdb },
+                                    "MediaSources": [{
+                                        "Id": "emby-src-2",
+                                        "Path": m4k,
+                                        "Container": "mkv",
+                                        "Size": 12_000_000_000i64,
+                                        "Bitrate": 24_000_000,
+                                        "RunTimeTicks": 60_000_000_000i64,
+                                        "MediaStreams": [
+                                            { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160 },
+                                            { "Index": 1, "Type": "Audio", "Codec": "eac3" }
+                                        ]
+                                    }]
+                                }),
+                                json!({
+                                    "Id": "m-strm",
+                                    "Name": "Strm Film",
+                                    "Type": "Movie",
+                                    "ProductionYear": 2024,
+                                    "Path": mstrm,
+                                    "ProviderIds": { "Tmdb": strm_tmdb }
+                                }),
+                                json!({
+                                    "Id": "m-ghost",
+                                    "Name": "Ghost Film",
+                                    "Type": "Movie",
+                                    "Path": ghost_movie,
+                                    "ProviderIds": { "Tmdb": "9999991" }
+                                }),
+                            ];
+                            return Json(json!({ "Items": items, "TotalRecordCount": 4 }));
+                        }
+                    } else if parent_id == "lib-tv" {
+                        if include_types.contains("Episode") {
+                            let items = vec![
+                                json!({
+                                    "Id": "ep-0",
+                                    "Name": "Special",
+                                    "Type": "Episode",
+                                    "SeriesId": "tv-series-1",
+                                    "SeriesName": "Direct Show",
+                                    "ParentId": "tv-s0",
+                                    "ParentIndexNumber": 0,
+                                    "IndexNumber": 1,
+                                    "Path": ep0,
+                                    "RunTimeTicks": 15_000_000_000i64,
+                                    "ProviderIds": {}
+                                }),
+                                json!({
+                                    "Id": "ep-1",
+                                    "Name": "Pilot",
+                                    "Type": "Episode",
+                                    "SeriesId": "tv-series-1",
+                                    "SeriesName": "Direct Show",
+                                    "ParentId": "tv-s1",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 1,
+                                    "Path": ep1,
+                                    "RunTimeTicks": 25_000_000_000i64,
+                                    "ProviderIds": {},
+                                    "People": [{ "Id": "p-actor-1", "Name": "Direct Actor", "Type": "Actor", "Role": "Guest" }],
+                                    "MediaSources": [{
+                                        "Id": "emby-ep1",
+                                        "Path": ep1,
+                                        "Container": "mkv",
+                                        "Size": 1_500_000_000i64,
+                                        "Bitrate": 5_000_000,
+                                        "RunTimeTicks": 25_000_000_000i64,
+                                        "MediaStreams": [
+                                            { "Index": 0, "Type": "Video", "Codec": "h264", "Width": 1920, "Height": 1080 },
+                                            { "Index": 1, "Type": "Audio", "Codec": "aac" }
+                                        ]
+                                    }],
+                                    "Chapters": [{ "StartPositionTicks": 1_000_000_000i64, "Name": "Opening", "MarkerType": "IntroStart" }]
+                                }),
+                                json!({
+                                    "Id": "ep-ghost",
+                                    "Name": "Ghost Ep",
+                                    "Type": "Episode",
+                                    "SeriesId": "tv-series-ghost",
+                                    "SeriesName": "Ghost Show",
+                                    "ParentId": "tv-ghost-s1",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 1,
+                                    "Path": ghost_ep,
+                                    "ProviderIds": {}
+                                }),
+                            ];
+                            return Json(json!({ "Items": items, "TotalRecordCount": 3 }));
+                        }
+                        if include_types.contains("Series") {
+                            let items = vec![
+                                json!({
+                                    "Id": "tv-series-1",
+                                    "Name": "Direct Show",
+                                    "Type": "Series",
+                                    "Overview": "Direct show overview",
+                                    "ProviderIds": { "Tmdb": series_tmdb },
+                                    "ImageTags": { "Primary": "s-poster" }
+                                }),
+                                json!({
+                                    "Id": "tv-s0",
+                                    "Name": "Specials",
+                                    "Type": "Season",
+                                    "SeriesId": "tv-series-1",
+                                    "IndexNumber": 0,
+                                    "ProviderIds": {}
+                                }),
+                                json!({
+                                    "Id": "tv-s1",
+                                    "Name": "Season 1",
+                                    "Type": "Season",
+                                    "SeriesId": "tv-series-1",
+                                    "IndexNumber": 1,
+                                    "ProviderIds": {}
+                                }),
+                                json!({
+                                    "Id": "tv-series-ghost",
+                                    "Name": "Ghost Show",
+                                    "Type": "Series",
+                                    "ProviderIds": { "Tmdb": "9999992" }
+                                }),
+                            ];
+                            return Json(json!({ "Items": items, "TotalRecordCount": 4 }));
+                        }
+                    }
+                    Json(json!({ "Items": [], "TotalRecordCount": 0 }))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock_router).await.unwrap() });
+
+    // 1. Direct incremental migration WITHOUT any scanner!
+    let start_resp = app
+        .post("/Linlang/Import/Emby")
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .json(&json!({
+            "ServerUrl": mock_url,
+            "ApiKey": "mock-key",
+            "ExpectedServerId": srv_id,
+            "LibraryIds": ["lib-movies", "lib-tv"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::ACCEPTED);
+    let job_id = start_resp.json::<Value>().await.unwrap()["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let job = wait_for_job_done(&app, &admin_token, &job_id).await;
+    assert_eq!(job["State"], "Completed", "direct migration failed: {job}");
+    assert_eq!(job["Failed"], 0, "unexpected failures: {job}");
+    assert!(
+        job["Skipped"].as_i64().unwrap_or(0) >= 3,
+        "ghost movie + ghost episode + ghost series must be skipped: {job}"
+    );
+
+    // Multi-version movies share ONE canonical entity with proper mediasource_{id},
+    // chapters stripped of Emby ImagePath, and people containing PublicId + PrimaryImageTag!
+    let v1080 = emby_db::repo::items::get_by_path(&pool, &m1080_s)
+        .await
+        .unwrap()
+        .expect("1080p movie must be imported directly");
+    let v4k = emby_db::repo::items::get_by_path(&pool, &m4k_s)
+        .await
+        .unwrap()
+        .expect("4K movie must be imported directly");
+    assert_eq!(
+        v1080.entity_id, v4k.entity_id,
+        "multi-version movies sharing Tmdb ID must merge onto one canonical entity"
+    );
+    assert_eq!(
+        v1080.media_sources[0]["Id"],
+        format!("mediasource_{}", v1080.id)
+    );
+    assert_eq!(
+        v4k.media_sources[0]["Id"],
+        format!("mediasource_{}", v4k.id)
+    );
+    assert!(
+        v1080.chapters[0].get("ImagePath").is_none(),
+        "source Emby private ImagePath must be stripped from chapters"
+    );
+    let first_person = &v1080.people[0];
+    assert!(
+        first_person["PublicId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "people must carry PublicId without cache_item_person_projection: {first_person}"
+    );
+    assert!(
+        first_person["PrimaryImageTag"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "people must carry PrimaryImageTag from PersonImportCache: {first_person}"
+    );
+
+    // STRM target parsed directly from .strm file!
+    let vstrm = emby_db::repo::items::get_by_path(&pool, &mstrm_s)
+        .await
+        .unwrap()
+        .expect("strm movie must be imported directly");
+    assert_eq!(
+        vstrm.strm_target.as_deref(),
+        Some("https://cdn.example.test/strm-film.mkv")
+    );
+
+    // Ghost files & ghost series must NOT exist in DB!
+    assert!(
+        emby_db::repo::items::get_by_path(&pool, &ghost_movie_s)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        emby_db::repo::items::get_by_path(&pool, &ghost_ep_s)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let ghost_series_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM media_entities WHERE name = 'Ghost Show' AND library_id = $1",
+    )
+    .bind(
+        emby_db::repo::items::get_by_path(&pool, &ep1_s)
+            .await
+            .unwrap()
+            .unwrap()
+            .library_id,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ghost_series_count, 0,
+        "ghost Series with no disk files must not be created"
+    );
+
+    // TV hierarchy + user_data_key + chapters + library_item_counts verified!
+    let ep1_row = emby_db::repo::items::get_by_path(&pool, &ep1_s)
+        .await
+        .unwrap()
+        .expect("Episode 1 must be imported directly");
+    assert!(ep1_row.series_id.is_some() && ep1_row.season_id.is_some());
+    assert_eq!(ep1_row.intro_start_ticks, Some(1_000_000_000));
+    let ep1_udk: String =
+        sqlx::query_scalar("SELECT user_data_key FROM media_entities WHERE id = $1")
+            .bind(ep1_row.entity_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ep1_udk, format!("episode:tmdb:{series_tmdb}:s1:e1"));
+
+    let movie_count: i64 = sqlx::query_scalar(
+        "SELECT item_count FROM library_item_counts WHERE library_id = $1 AND item_type = 'Movie'",
+    )
+    .bind(v1080.library_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        movie_count, 2,
+        "2 unique movie entities (Direct Film + Strm Film)"
+    );
+
+    // Pre-existing IMDb watch history must have upgraded to TMDB canonical key on fresh insert.
+    let upgraded_ud: (bool, i32, bool) = sqlx::query_as(
+        "SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = $1 AND data_key = $2",
+    )
+    .bind(admin_id)
+    .bind(format!("movie:tmdb:{movie_tmdb}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(upgraded_ud, (true, 4, true));
+
+    // Non-admin Cancel must be rejected with 403; Cancel on finished job returns 404.
+    let forbidden_cancel = app
+        .post(&format!("/Linlang/Import/Emby/{job_id}/Cancel"))
+        .header("X-Emby-Authorization", emby_auth_header(&regular_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_cancel.status(), StatusCode::FORBIDDEN);
+    let finished_cancel = app
+        .post(&format!("/Linlang/Import/Emby/{job_id}/Cancel"))
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finished_cancel.status(), StatusCode::NOT_FOUND);
+
+    // 2. Idempotent re-run succeeds with 0 failures and no duplicate versions!
+    let rerun_resp = app
+        .post("/Linlang/Import/Emby")
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .json(&json!({
+            "ServerUrl": mock_url,
+            "ApiKey": "mock-key",
+            "ExpectedServerId": srv_id,
+            "LibraryIds": ["lib-movies", "lib-tv"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rerun_resp.status(), StatusCode::ACCEPTED);
+    let rerun_id = rerun_resp.json::<Value>().await.unwrap()["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rerun_job = wait_for_job_done(&app, &admin_token, &rerun_id).await;
+    assert_eq!(rerun_job["State"], "Completed", "rerun failed: {rerun_job}");
+    assert_eq!(rerun_job["Failed"], 0);
+
+    // 3. Cancel / Stop running migration job via POST /Linlang/Import/Emby/{id}/Cancel!
+    stall_items.store(true, Ordering::SeqCst);
+    let cancel_start = app
+        .post("/Linlang/Import/Emby")
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .json(&json!({
+            "ServerUrl": mock_url,
+            "ApiKey": "mock-key",
+            "ExpectedServerId": srv_id,
+            "LibraryIds": ["lib-movies", "lib-tv"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_start.status(), StatusCode::ACCEPTED);
+    let cancel_job_id = cancel_start.json::<Value>().await.unwrap()["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Wait until the worker is actively blocked fetching /Items.
+    tokio::time::timeout(Duration::from_secs(5), entered_stall.notified())
+        .await
+        .expect("worker must enter stalled /Items request");
+
+    let cancel_resp = app
+        .post(&format!("/Linlang/Import/Emby/{cancel_job_id}/Cancel"))
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::ACCEPTED);
+
+    let cancelled_job = wait_for_job_done(&app, &admin_token, &cancel_job_id).await;
+    assert_eq!(
+        cancelled_job["State"], "Cancelled",
+        "job must finish in Cancelled state: {cancelled_job}"
+    );
+    assert_eq!(cancelled_job["Phase"], "cancelled");
+    assert!(cancelled_job["Error"].is_null());
+    assert!(
+        cancelled_job["Libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["State"] == "Cancelled")
+    );
+
+    // Cancelled job can be deleted cleanly AND releases the migration semaphore!
+    let del_resp = app
+        .delete(&format!("/Linlang/Import/Emby/{cancel_job_id}"))
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    stall_items.store(false, Ordering::SeqCst);
+    release_stall.notify_waiters();
+    let after_cancel = app
+        .post("/Linlang/Import/Emby")
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .json(&json!({
+            "ServerUrl": mock_url,
+            "ApiKey": "mock-key",
+            "ExpectedServerId": srv_id,
+            "LibraryIds": ["lib-movies"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_cancel.status(),
+        StatusCode::ACCEPTED,
+        "semaphore must be released after cancellation"
+    );
+    let after_id = after_cancel.json::<Value>().await.unwrap()["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let after_job = wait_for_job_done(&app, &admin_token, &after_id).await;
+    assert_eq!(after_job["State"], "Completed");
+
+    // 4. Cancel during stalled artwork download MUST abort immediately (never hang in join()).
+    stall_images.store(true, Ordering::SeqCst);
+    let art_cancel_start = app
+        .post("/Linlang/Import/Emby")
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .json(&json!({
+            "ServerUrl": mock_url,
+            "ApiKey": "mock-key",
+            "ExpectedServerId": srv_id,
+            "LibraryIds": ["lib-movies"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(art_cancel_start.status(), StatusCode::ACCEPTED);
+    let art_cancel_id = art_cancel_start.json::<Value>().await.unwrap()["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::timeout(Duration::from_secs(5), entered_image_stall.notified())
+        .await
+        .expect("artwork pipeline must enter stalled image download");
+    let art_cancel_resp = app
+        .post(&format!("/Linlang/Import/Emby/{art_cancel_id}/Cancel"))
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(art_cancel_resp.status(), StatusCode::ACCEPTED);
+    // Must complete promptly BEFORE `release_image_stall` is ever notified!
+    let art_cancelled = tokio::time::timeout(
+        Duration::from_secs(3),
+        wait_for_job_done(&app, &admin_token, &art_cancel_id),
+    )
+    .await
+    .expect("cancelling during artwork drain must abort immediately without waiting on join()");
+    assert_eq!(art_cancelled["State"], "Cancelled");
+    stall_images.store(false, Ordering::SeqCst);
+    release_image_stall.notify_waiters();
+
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -49,13 +49,14 @@ pub use write::{
     DeletedMediaCleanup, EpisodeStructureUpdate, MediaItemInsert, MediaItemUpdate,
     RenamedPathOutcome, add_entity_tags_for_version, apply_manual_identification, delete,
     delete_many, delete_orphaned_synthetic_tv_containers, edit_media_streams, insert,
-    insert_with_status, invalidate_media_info_for_version, mark_chapters_probed_empty,
-    merge_chapter_images, merge_intro_markers, migrate_renamed_directory_paths,
-    migrate_renamed_file_path, persist_probed_media, remove_alternate_media_sources,
-    remove_entity_tags_for_version, reset_metadata_fields_for_versions,
-    reset_provider_identity_for_version, set_item_public, sync_external_subtitles, update_chapters,
-    update_media_info, update_metadata, update_scanned_display_name, update_strm_target,
-    update_tv_episode_structure, update_version_path,
+    insert_migrated_item, insert_with_status, invalidate_media_info_for_version,
+    mark_chapters_probed_empty, merge_chapter_images, merge_intro_markers,
+    migrate_renamed_directory_paths, migrate_renamed_file_path, persist_probed_media,
+    remove_alternate_media_sources, remove_entity_tags_for_version,
+    reset_metadata_fields_for_versions, reset_provider_identity_for_version, set_item_public,
+    sync_external_subtitles, update_chapters, update_media_info, update_metadata,
+    update_scanned_display_name, update_strm_target, update_tv_episode_structure,
+    update_version_path,
 };
 
 pub(super) const MEDIA_ITEM_FROM: &str = r#"

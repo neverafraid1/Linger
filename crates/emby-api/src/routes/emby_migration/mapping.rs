@@ -1,4 +1,148 @@
+use std::{ffi::OsString, path::PathBuf};
+
 use super::*;
+
+/// Caches `read_dir` file listings per parent folder so direct Emby migration
+/// can verify physical file presence in O(folders) instead of O(files) over
+/// network/FUSE mounts such as CloudDrive2.
+#[derive(Default)]
+pub(super) struct DirectoryPresenceCache {
+    dirs: HashMap<PathBuf, Option<HashSet<OsString>>>,
+}
+
+impl DirectoryPresenceCache {
+    #[cfg(test)]
+    pub(super) fn cached_dir_count(&self) -> usize {
+        self.dirs.len()
+    }
+
+    pub(super) async fn file_exists(&mut self, path: &Path, allowed_roots: &[PathBuf]) -> bool {
+        if !path_is_within_roots(path, allowed_roots) {
+            return false;
+        }
+        let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        if let Some(cached) = self.dirs.get(parent) {
+            return cached
+                .as_ref()
+                .is_some_and(|entries| entries.contains(file_name));
+        }
+        match tokio::fs::read_dir(parent).await {
+            Ok(mut rd) => {
+                let mut names = HashSet::new();
+                let mut read_complete = true;
+                loop {
+                    match rd.next_entry().await {
+                        Ok(Some(entry)) => {
+                            let is_dir = entry
+                                .file_type()
+                                .await
+                                .map(|ft| ft.is_dir())
+                                .unwrap_or(false);
+                            if !is_dir {
+                                names.insert(entry.file_name());
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            tracing::warn!(
+                                dir = %parent.display(),
+                                %error,
+                                "Transient read_dir error during Emby import; falling back to direct stat without caching partial directory"
+                            );
+                            read_complete = false;
+                            break;
+                        }
+                    }
+                }
+                if read_complete {
+                    let present = names.contains(file_name);
+                    self.dirs.insert(parent.to_path_buf(), Some(names));
+                    present
+                } else {
+                    tokio::fs::metadata(path)
+                        .await
+                        .is_ok_and(|meta| meta.is_file())
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                self.dirs.insert(parent.to_path_buf(), None);
+                false
+            }
+            Err(_) => tokio::fs::metadata(path)
+                .await
+                .is_ok_and(|meta| meta.is_file()),
+        }
+    }
+}
+
+pub(super) fn path_is_within_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    allowed_roots
+        .iter()
+        .any(|root| path != root && path.starts_with(root))
+}
+
+fn is_season_folder_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "specials" | "season" | "season unknown") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("season") {
+        let digits = rest.trim_start_matches([' ', '.', '_', '-']);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('s')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    trimmed.starts_with('第') && trimmed.ends_with('季')
+}
+
+/// Derives `(series_folder_path, season_folder_path)` from a remapped episode
+/// file path while guaranteeing returned paths stay strictly below one of the
+/// library's `allowed_roots`.
+pub(super) fn derive_episode_hierarchy_paths(
+    episode_path: &Path,
+    allowed_roots: &[PathBuf],
+) -> (Option<String>, Option<String>) {
+    let Some(parent) = episode_path.parent() else {
+        return (None, None);
+    };
+    if !path_is_within_roots(parent, allowed_roots) {
+        return (None, None);
+    }
+    let parent_name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if is_season_folder_name(parent_name) {
+        let season_path = Some(parent.to_string_lossy().into_owned());
+        let series_path = parent
+            .parent()
+            .filter(|grandparent| path_is_within_roots(grandparent, allowed_roots))
+            .map(|grandparent| grandparent.to_string_lossy().into_owned());
+        return (series_path, season_path);
+    }
+    (Some(parent.to_string_lossy().into_owned()), None)
+}
 
 pub(super) fn value_items(value: &Value) -> &[Value] {
     value
@@ -407,48 +551,44 @@ pub(super) async fn imported_library_id_map(
     Ok(result)
 }
 
-pub(super) async fn physical_target(
-    state: &ApiState,
-    library_id: i64,
+pub(super) struct ExistingPhysicalTarget {
+    pub(super) id: i64,
+    pub(super) entity_id: i64,
+    pub(super) item_type: String,
+    pub(super) series_id: Option<i64>,
+    pub(super) season_id: Option<i64>,
+}
+
+pub(super) fn record_episode_hierarchy_context(
     source_item: &Value,
-    mappings: &[PathMapping],
+    series_id: Option<i64>,
+    season_id: Option<i64>,
     context: &mut LibraryImportContext,
-) -> AppResult<Option<i64>> {
-    let Some(source_path) = string_field(source_item, "Path") else {
-        return Ok(None);
-    };
-    let target_path = remap_path(&source_path, mappings);
-    let Some(target) = items::get_by_path_in_library(&state.db, library_id, &target_path).await?
-    else {
-        return Ok(None);
-    };
-    if target.r#type == "Episode" {
-        if let (Some(source_series_id), Some(target_series_id)) =
-            (string_field(source_item, "SeriesId"), target.series_id)
-        {
-            context
-                .source_series_targets
-                .insert(source_series_id.clone(), target_series_id);
-            if let Some(target_season_id) = target.season_id {
-                context.source_series_season_targets.insert(
-                    (
-                        source_series_id,
-                        i32_field(source_item, "ParentIndexNumber"),
-                    ),
-                    target_season_id,
-                );
-            }
-        }
-        if let (Some(source_parent_id), Some(target_season_id)) =
-            (string_field(source_item, "ParentId"), target.season_id)
-            && string_field(source_item, "SeriesId").as_deref() != Some(source_parent_id.as_str())
-        {
-            context
-                .source_season_targets
-                .insert(source_parent_id, target_season_id);
+) {
+    if let (Some(source_series_id), Some(target_series_id)) =
+        (string_field(source_item, "SeriesId"), series_id)
+    {
+        context
+            .source_series_targets
+            .insert(source_series_id.clone(), target_series_id);
+        if let Some(target_season_id) = season_id {
+            context.source_series_season_targets.insert(
+                (
+                    source_series_id,
+                    i32_field(source_item, "ParentIndexNumber"),
+                ),
+                target_season_id,
+            );
         }
     }
-    Ok(Some(target.id))
+    if let (Some(source_parent_id), Some(target_season_id)) =
+        (string_field(source_item, "ParentId"), season_id)
+        && string_field(source_item, "SeriesId").as_deref() != Some(source_parent_id.as_str())
+    {
+        context
+            .source_season_targets
+            .insert(source_parent_id, target_season_id);
+    }
 }
 
 pub(super) fn hierarchy_target(source_item: &Value, context: &LibraryImportContext) -> Option<i64> {
@@ -466,15 +606,7 @@ pub(super) fn hierarchy_target(source_item: &Value, context: &LibraryImportConte
     }
 }
 
-pub(super) async fn import_source_item(
-    state: &ApiState,
-    source_item: &Value,
-    target_id: i64,
-    mappings: &[PathMapping],
-    source_server_id: &str,
-    people_cache: &PersonImportCache,
-) -> AppResult<i64> {
-    let people = normalized_people(source_item, source_server_id, people_cache);
+fn build_item_extra_data(source_item: &Value, source_server_id: &str) -> Map<String, Value> {
     let mut extra_data = Map::new();
     if let Some(series_name) = string_field(source_item, "SeriesName") {
         extra_data.insert("SeriesName".into(), json!(series_name));
@@ -513,84 +645,62 @@ pub(super) async fn import_source_item(
             "ItemId": string_field(source_item, "Id"),
         }),
     );
-    let update = MediaItemUpdate {
-        name: string_field(source_item, "Name"),
-        original_title: string_field(source_item, "OriginalTitle"),
-        sort_name: string_field(source_item, "SortName"),
-        overview: string_field(source_item, "Overview"),
-        tagline: source_item
-            .get("Taglines")
-            .and_then(Value::as_array)
-            .and_then(|values| values.first())
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| string_field(source_item, "Tagline")),
-        production_year: i32_field(source_item, "ProductionYear"),
-        community_rating: f32_field(source_item, "CommunityRating"),
-        official_rating: string_field(source_item, "OfficialRating"),
-        premiere_date: date_field(source_item, "PremiereDate"),
-        end_date: date_field(source_item, "EndDate"),
-        run_time_ticks: i64_field(source_item, "RunTimeTicks"),
-        index_number: i32_field(source_item, "IndexNumber"),
-        parent_index_number: i32_field(source_item, "ParentIndexNumber"),
-        provider_ids: source_item.get("ProviderIds").cloned(),
-        people: Some(people),
-        genres: source_item.get("Genres").cloned(),
-        studios: source_item.get("Studios").cloned(),
-        tags: source_item.get("Tags").cloned(),
-        external_urls: source_item.get("ExternalUrls").cloned(),
-        remote_trailers: source_item.get("RemoteTrailers").cloned(),
-        locked_fields: source_item.get("LockedFields").cloned(),
-        extra_data: Some(Value::Object(extra_data)),
-        ..Default::default()
-    };
-    let target_id = items::update_metadata(&state.db, target_id, &update).await?;
-    people::cache_item_person_projection(&state.db, target_id).await?;
-
-    if matches!(
-        string_field(source_item, "Type").as_deref(),
-        Some("Movie" | "Episode" | "Video")
-    ) {
-        import_media_info(state, source_item, target_id, mappings).await?;
-    }
-    if let Some(chapters) = source_item.get("Chapters").filter(|value| value.is_array()) {
-        let mut chapters = chapters.clone();
-        // An Emby ImagePath points into the source server's private cache.
-        // Chapter artwork is copied through the image API below, so never
-        // persist that inaccessible filesystem path in Linlang.
-        if let Some(chapters) = chapters.as_array_mut() {
-            for chapter in chapters {
-                if let Some(chapter) = chapter.as_object_mut() {
-                    chapter.remove("ImagePath");
-                }
-            }
-        }
-        items::update_chapters(&state.db, target_id, &chapters).await?;
-    }
-    Ok(target_id)
+    extra_data
 }
 
-pub(super) async fn import_media_info(
-    state: &ApiState,
+fn extract_tagline(source_item: &Value) -> Option<String> {
+    source_item
+        .get("Taglines")
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| string_field(source_item, "Tagline"))
+}
+
+fn extract_sanitized_chapters(source_item: &Value) -> Option<Value> {
+    let mut chapters = source_item
+        .get("Chapters")
+        .filter(|value| value.is_array())?
+        .clone();
+    // An Emby ImagePath points into the source server's private cache.
+    // Chapter artwork is copied through the image API below, so never
+    // persist that inaccessible filesystem path in Linlang.
+    if let Some(chapters) = chapters.as_array_mut() {
+        for chapter in chapters {
+            if let Some(chapter) = chapter.as_object_mut() {
+                chapter.remove("ImagePath");
+            }
+        }
+    }
+    Some(chapters)
+}
+
+struct PreparedMediaInfo {
+    sources: Value,
+    streams: Value,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+    width: Option<i32>,
+    height: Option<i32>,
+    average_frame_rate: Option<f32>,
+    container: Option<String>,
+    size: Option<i64>,
+    run_time_ticks: Option<i64>,
+}
+
+fn prepare_media_info(
     source_item: &Value,
-    target_id: i64,
+    target_id: Option<i64>,
     mappings: &[PathMapping],
-) -> AppResult<()> {
-    let target = items::get_by_id(&state.db, target_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {target_id} not found")))?;
+) -> Option<PreparedMediaInfo> {
     let mut media_sources = source_item
         .get("MediaSources")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     if imported_media_info_is_incomplete(source_item, &media_sources) {
-        tracing::debug!(
-            item_id = %target.id,
-            item_name = %target.name,
-            "Skipping incomplete Emby media info"
-        );
-        return Ok(());
+        return None;
     }
     for (index, media_source) in media_sources.iter_mut().enumerate() {
         let Some(object) = media_source.as_object_mut() else {
@@ -599,15 +709,17 @@ pub(super) async fn import_media_info(
         if let Some(path) = object.get("Path").and_then(Value::as_str) {
             object.insert("Path".into(), json!(remap_path(path, mappings)));
         }
-        object.insert(
-            "Id".into(),
-            json!(if index == 0 {
-                format!("mediasource_{}", target.id)
-            } else {
-                format!("mediasource_{}_{}", target.id, index)
-            }),
-        );
-        object.insert("ItemId".into(), json!(target.id.to_string()));
+        if let Some(target_id) = target_id {
+            object.insert(
+                "Id".into(),
+                json!(if index == 0 {
+                    format!("mediasource_{target_id}")
+                } else {
+                    format!("mediasource_{target_id}_{index}")
+                }),
+            );
+            object.insert("ItemId".into(), json!(target_id.to_string()));
+        }
         object.remove("DirectStreamUrl");
         object.remove("TranscodingUrl");
         if let Some(streams) = object.get_mut("MediaStreams") {
@@ -640,34 +752,540 @@ pub(super) async fn import_media_info(
         })
     });
     let first_source = sources.as_array().and_then(|values| values.first());
+    Some(PreparedMediaInfo {
+        video_codec: video_stream
+            .and_then(|value| value.get("Codec"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        audio_codec: audio_stream
+            .and_then(|value| value.get("Codec"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        width: video_stream
+            .and_then(|value| i32_field(value, "Width"))
+            .or_else(|| i32_field(source_item, "Width")),
+        height: video_stream
+            .and_then(|value| i32_field(value, "Height"))
+            .or_else(|| i32_field(source_item, "Height")),
+        average_frame_rate: video_stream.and_then(|value| f32_field(value, "AverageFrameRate")),
+        container: first_source
+            .and_then(|value| value.get("Container"))
+            .and_then(Value::as_str)
+            .or_else(|| source_item.get("Container").and_then(Value::as_str))
+            .map(str::to_owned),
+        size: first_source
+            .and_then(|value| i64_field(value, "Size"))
+            .or_else(|| i64_field(source_item, "Size")),
+        run_time_ticks: first_source
+            .and_then(|value| i64_field(value, "RunTimeTicks"))
+            .or_else(|| i64_field(source_item, "RunTimeTicks")),
+        sources,
+        streams,
+    })
+}
+
+async fn resolve_strm_target_if_applicable(target_path: &Path) -> Option<String> {
+    if !emby_scanner::formats::is_strm_file(target_path) {
+        return None;
+    }
+    let content = match emby_media::strm::read_strm_file(target_path).await {
+        Ok(content) => content,
+        Err(error) => {
+            tracing::warn!(path = %target_path.display(), %error, "Cannot read STRM file during Emby import");
+            return None;
+        }
+    };
+    emby_media::strm::resolve_strm_target(target_path, &content).map(|src| match src {
+        emby_media::strm::MediaSource::Local { path } => path.to_string_lossy().into_owned(),
+        emby_media::strm::MediaSource::Remote { url } => url,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_direct_episode_hierarchy(
+    state: &ApiState,
+    library_id: i64,
+    source_item: &Value,
+    target_path: &Path,
+    allowed_roots: &[PathBuf],
+    source_server_id: &str,
+    context: &mut LibraryImportContext,
+) -> AppResult<(i64, i64)> {
+    let source_series_id = string_field(source_item, "SeriesId");
+    let source_parent_id = string_field(source_item, "ParentId");
+    let season_number = i32_field(source_item, "ParentIndexNumber");
+    let (series_folder_path, season_folder_path) =
+        derive_episode_hierarchy_paths(target_path, allowed_roots);
+    let series_name = string_field(source_item, "SeriesName")
+        .or_else(|| {
+            series_folder_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Unknown Series".into());
+
+    let series_id = if let Some(sid) = source_series_id
+        .as_deref()
+        .and_then(|id| context.source_series_targets.get(id).copied())
+    {
+        sid
+    } else {
+        let mut matched_series = None;
+        if let Some(src_sid) = source_series_id.as_deref() {
+            let candidates = items::version_candidates_by_emby_import(
+                &state.db,
+                source_server_id,
+                &[src_sid.to_owned()],
+            )
+            .await?;
+            matched_series = candidates
+                .get(src_sid)
+                .and_then(|list| {
+                    list.iter()
+                        .find(|c| c.library_id == library_id && c.media_type == "Series")
+                })
+                .map(|c| c.version_id);
+        }
+        let mut insert_series_path = series_folder_path.clone();
+        if matched_series.is_none()
+            && let Some(path) = insert_series_path.as_deref()
+        {
+            if let Some(existing_series) =
+                items::find_synthetic_series_by_path(&state.db, library_id, path).await?
+            {
+                let existing_src_id = existing_series
+                    .extra_data
+                    .get("LinlangEmbyImport")
+                    .and_then(|m| m.get("ItemId"))
+                    .and_then(Value::as_str);
+                if existing_src_id.is_none() || existing_src_id == source_series_id.as_deref() {
+                    matched_series = Some(existing_series.id);
+                } else {
+                    insert_series_path = None;
+                }
+            } else if items::get_by_path_in_library(&state.db, library_id, path)
+                .await?
+                .is_some()
+            {
+                insert_series_path = None;
+            }
+        }
+        let series_id = if let Some(id) = matched_series {
+            id
+        } else {
+            let mut extra = Map::new();
+            if let Some(src_sid) = source_series_id.as_deref() {
+                extra.insert(
+                    "LinlangEmbyImport".into(),
+                    json!({ "ServerId": source_server_id, "ItemId": src_sid }),
+                );
+            }
+            let row = items::MediaItemInsert {
+                name: series_name.clone(),
+                sort_name: Some(series_name.to_lowercase()),
+                item_type: "Series".into(),
+                library_id,
+                path: insert_series_path,
+                date_created: Utc::now(),
+                is_folder: true,
+                is_synthetic: true,
+                media_sources: json!([]),
+                media_streams: json!([]),
+                provider_ids: json!({}),
+                image_tags: json!({}),
+                backdrop_image_tags: json!([]),
+                people: json!([]),
+                genres: json!([]),
+                studios: json!([]),
+                tags: json!([]),
+                chapters: json!([]),
+                external_urls: json!([]),
+                remote_trailers: json!([]),
+                locked_fields: json!([]),
+                extra_data: Value::Object(extra),
+                ..Default::default()
+            };
+            items::insert(&state.db, &row).await?
+        };
+        if let Some(src_sid) = source_series_id.as_ref() {
+            context
+                .source_series_targets
+                .insert(src_sid.clone(), series_id);
+        }
+        series_id
+    };
+
+    let cached_season = source_parent_id
+        .as_deref()
+        .filter(|pid| source_series_id.as_deref() != Some(*pid))
+        .and_then(|pid| context.source_season_targets.get(pid).copied())
+        .or_else(|| {
+            source_series_id.as_ref().and_then(|sid| {
+                context
+                    .source_series_season_targets
+                    .get(&(sid.clone(), season_number))
+                    .copied()
+            })
+        });
+
+    let season_id = if let Some(sid) = cached_season {
+        sid
+    } else if let Some(existing_season) =
+        items::find_synthetic_season_by_number(&state.db, library_id, series_id, season_number)
+            .await?
+    {
+        existing_season.id
+    } else {
+        let season_name = string_field(source_item, "SeasonName").unwrap_or_else(|| {
+            season_number
+                .map(|n| format!("Season {n}"))
+                .unwrap_or_else(|| "Season Unknown".into())
+        });
+        let insert_season_path = if let Some(path) = season_folder_path.as_deref()
+            && items::get_by_path_in_library(&state.db, library_id, path)
+                .await?
+                .is_none()
+        {
+            Some(path.to_owned())
+        } else {
+            None
+        };
+        let mut extra = json!({
+            "SeriesName": series_name,
+            "SeasonName": season_name,
+        });
+        if let Some(pid) = source_parent_id
+            .as_deref()
+            .filter(|pid| source_series_id.as_deref() != Some(*pid))
+            && let Some(obj) = extra.as_object_mut()
+        {
+            obj.insert(
+                "LinlangEmbyImport".into(),
+                json!({ "ServerId": source_server_id, "ItemId": pid }),
+            );
+        }
+        let row = items::MediaItemInsert {
+            name: season_name.clone(),
+            sort_name: Some(format!(
+                "{:04}-{}",
+                season_number.unwrap_or(-1),
+                season_name.to_lowercase()
+            )),
+            item_type: "Season".into(),
+            library_id,
+            parent_id: Some(series_id),
+            series_id: Some(series_id),
+            index_number: season_number,
+            path: insert_season_path,
+            date_created: Utc::now(),
+            is_folder: true,
+            is_synthetic: true,
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({}),
+            image_tags: json!({}),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!([]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: extra,
+            ..Default::default()
+        };
+        items::insert(&state.db, &row).await?
+    };
+
+    record_episode_hierarchy_context(source_item, Some(series_id), Some(season_id), context);
+    Ok((series_id, season_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn import_new_physical_item(
+    state: &ApiState,
+    library_id: i64,
+    source_item: &Value,
+    target_path: &str,
+    allowed_roots: &[PathBuf],
+    mappings: &[PathMapping],
+    source_server_id: &str,
+    people_cache: &PersonImportCache,
+    context: &mut LibraryImportContext,
+) -> AppResult<(i64, i64)> {
+    let target_fs_path = Path::new(target_path);
+    let item_type = match string_field(source_item, "Type").as_deref() {
+        Some("Movie") => "Movie",
+        Some("Episode") => "Episode",
+        _ => "Video",
+    };
+    let (parent_id, series_id, season_id) = if item_type == "Episode" {
+        let (sid, season_id) = ensure_direct_episode_hierarchy(
+            state,
+            library_id,
+            source_item,
+            target_fs_path,
+            allowed_roots,
+            source_server_id,
+            context,
+        )
+        .await?;
+        (Some(season_id), Some(sid), Some(season_id))
+    } else {
+        (None, None, None)
+    };
+
+    let name = string_field(source_item, "Name")
+        .or_else(|| {
+            target_fs_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "未命名媒体".into());
+    let sort_name = string_field(source_item, "SortName").or_else(|| Some(name.to_lowercase()));
+    let strm_target = resolve_strm_target_if_applicable(target_fs_path).await;
+    let is_strm = emby_scanner::formats::is_strm_file(target_fs_path);
+    let prepared = prepare_media_info(source_item, None, mappings);
+    let chapters = extract_sanitized_chapters(source_item).unwrap_or_else(|| json!([]));
+    let people = normalized_people(source_item, source_server_id, people_cache);
+    let extra_data = build_item_extra_data(source_item, source_server_id);
+    let (
+        media_sources,
+        media_streams,
+        video_codec,
+        audio_codec,
+        width,
+        height,
+        average_frame_rate,
+        container,
+        size,
+        run_time_ticks,
+    ) = if let Some(info) = prepared {
+        (
+            info.sources,
+            info.streams,
+            info.video_codec,
+            info.audio_codec,
+            info.width,
+            info.height,
+            info.average_frame_rate,
+            info.container.or_else(|| is_strm.then(|| "strm".into())),
+            info.size,
+            info.run_time_ticks
+                .or_else(|| i64_field(source_item, "RunTimeTicks")),
+        )
+    } else {
+        let fallback_container = if is_strm {
+            Some("strm".into())
+        } else {
+            source_item
+                .get("Container")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    target_fs_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                })
+        };
+        let fallback_size = if is_strm {
+            Some(0)
+        } else {
+            i64_field(source_item, "Size")
+        };
+        (
+            json!([]),
+            json!([]),
+            None,
+            None,
+            i32_field(source_item, "Width"),
+            i32_field(source_item, "Height"),
+            None,
+            fallback_container,
+            fallback_size,
+            i64_field(source_item, "RunTimeTicks"),
+        )
+    };
+
+    let row = items::MediaItemInsert {
+        name,
+        original_title: string_field(source_item, "OriginalTitle"),
+        sort_name,
+        item_type: item_type.to_owned(),
+        parent_id,
+        series_id,
+        season_id,
+        index_number: i32_field(source_item, "IndexNumber"),
+        parent_index_number: i32_field(source_item, "ParentIndexNumber"),
+        production_year: i32_field(source_item, "ProductionYear"),
+        community_rating: f32_field(source_item, "CommunityRating"),
+        official_rating: string_field(source_item, "OfficialRating"),
+        date_created: date_field(source_item, "DateCreated").unwrap_or_else(Utc::now),
+        date_modified: Some(Utc::now()),
+        premiere_date: date_field(source_item, "PremiereDate"),
+        end_date: date_field(source_item, "EndDate"),
+        run_time_ticks,
+        is_folder: false,
+        is_synthetic: false,
+        path: Some(target_path.to_owned()),
+        source_group: None,
+        library_id,
+        overview: string_field(source_item, "Overview"),
+        tagline: extract_tagline(source_item),
+        video_codec,
+        audio_codec,
+        width,
+        height,
+        average_frame_rate,
+        container,
+        size,
+        media_sources,
+        media_streams,
+        provider_ids: source_item
+            .get("ProviderIds")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        image_tags: json!({}),
+        backdrop_image_tags: json!([]),
+        people,
+        genres: source_item
+            .get("Genres")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+        studios: source_item
+            .get("Studios")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+        tags: source_item
+            .get("Tags")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+        chapters,
+        external_urls: source_item
+            .get("ExternalUrls")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+        remote_trailers: source_item
+            .get("RemoteTrailers")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+        locked_fields: source_item
+            .get("LockedFields")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+        extra_data: Value::Object(extra_data),
+        strm_target,
+        ..Default::default()
+    };
+    items::insert_migrated_item(&state.db, &row).await
+}
+
+pub(super) async fn import_source_item(
+    state: &ApiState,
+    source_item: &Value,
+    target_id: i64,
+    known_entity_id: Option<i64>,
+    mappings: &[PathMapping],
+    source_server_id: &str,
+    people_cache: &PersonImportCache,
+) -> AppResult<(i64, i64)> {
+    let people = normalized_people(source_item, source_server_id, people_cache);
+    let extra_data = build_item_extra_data(source_item, source_server_id);
+    let update = MediaItemUpdate {
+        name: string_field(source_item, "Name"),
+        original_title: string_field(source_item, "OriginalTitle"),
+        sort_name: string_field(source_item, "SortName"),
+        overview: string_field(source_item, "Overview"),
+        tagline: extract_tagline(source_item),
+        production_year: i32_field(source_item, "ProductionYear"),
+        community_rating: f32_field(source_item, "CommunityRating"),
+        official_rating: string_field(source_item, "OfficialRating"),
+        premiere_date: date_field(source_item, "PremiereDate"),
+        end_date: date_field(source_item, "EndDate"),
+        run_time_ticks: i64_field(source_item, "RunTimeTicks"),
+        index_number: i32_field(source_item, "IndexNumber"),
+        parent_index_number: i32_field(source_item, "ParentIndexNumber"),
+        provider_ids: source_item.get("ProviderIds").cloned(),
+        people: Some(people),
+        genres: source_item.get("Genres").cloned(),
+        studios: source_item.get("Studios").cloned(),
+        tags: source_item.get("Tags").cloned(),
+        external_urls: source_item.get("ExternalUrls").cloned(),
+        remote_trailers: source_item.get("RemoteTrailers").cloned(),
+        locked_fields: source_item.get("LockedFields").cloned(),
+        extra_data: Some(Value::Object(extra_data)),
+        ..Default::default()
+    };
+    let surviving_target_id = items::update_metadata(&state.db, target_id, &update).await?;
+
+    if matches!(
+        string_field(source_item, "Type").as_deref(),
+        Some("Movie" | "Episode" | "Video")
+    ) {
+        import_media_info(state, source_item, surviving_target_id, mappings).await?;
+    }
+    if let Some(chapters) = extract_sanitized_chapters(source_item) {
+        items::update_chapters(&state.db, surviving_target_id, &chapters).await?;
+    }
+    let entity_id = match known_entity_id {
+        Some(entity_id)
+            if surviving_target_id == target_id
+                && source_item
+                    .get("ProviderIds")
+                    .and_then(Value::as_object)
+                    .is_none_or(Map::is_empty) =>
+        {
+            entity_id
+        }
+        _ => items::entity_id_for_version(&state.db, surviving_target_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::NotFound(format!("Entity for item {surviving_target_id} not found"))
+            })?,
+    };
+    Ok((surviving_target_id, entity_id))
+}
+
+pub(super) async fn import_media_info(
+    state: &ApiState,
+    source_item: &Value,
+    target_id: i64,
+    mappings: &[PathMapping],
+) -> AppResult<()> {
+    let Some(info) = prepare_media_info(source_item, Some(target_id), mappings) else {
+        tracing::debug!(
+            item_id = %target_id,
+            item_name = %string_field(source_item, "Name").unwrap_or_default(),
+            "Skipping incomplete Emby media info"
+        );
+        return Ok(());
+    };
     items::update_media_info(
         &state.db,
         target_id,
-        &sources,
-        &streams,
-        video_stream
-            .and_then(|value| value.get("Codec"))
-            .and_then(Value::as_str),
-        audio_stream
-            .and_then(|value| value.get("Codec"))
-            .and_then(Value::as_str),
-        video_stream
-            .and_then(|value| i32_field(value, "Width"))
-            .or_else(|| i32_field(source_item, "Width")),
-        video_stream
-            .and_then(|value| i32_field(value, "Height"))
-            .or_else(|| i32_field(source_item, "Height")),
-        video_stream.and_then(|value| f32_field(value, "AverageFrameRate")),
-        first_source
-            .and_then(|value| value.get("Container"))
-            .and_then(Value::as_str)
-            .or_else(|| source_item.get("Container").and_then(Value::as_str)),
-        first_source
-            .and_then(|value| i64_field(value, "Size"))
-            .or_else(|| i64_field(source_item, "Size")),
-        first_source
-            .and_then(|value| i64_field(value, "RunTimeTicks"))
-            .or_else(|| i64_field(source_item, "RunTimeTicks")),
+        &info.sources,
+        &info.streams,
+        info.video_codec.as_deref(),
+        info.audio_codec.as_deref(),
+        info.width,
+        info.height,
+        info.average_frame_rate,
+        info.container.as_deref(),
+        info.size,
+        info.run_time_ticks,
     )
     .await
 }

@@ -12,6 +12,7 @@ use base64::{Engine as _, engine::general_purpose};
 use emby_core::error::{AppError, AppResult};
 use emby_metadata::images::{
     MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES, decode_image_with_limits,
+    read_image_dimensions_with_limits,
 };
 use futures_util::StreamExt;
 use image::{GenericImageView, imageops::FilterType};
@@ -71,7 +72,10 @@ pub(crate) use render::{
     format_to_mime, not_modified_image_response, quoted_etag, read_image_source_for_render,
     render_cached_stored_image,
 };
-pub(crate) use store::{remove_unreferenced_image_paths, save_image_bytes, save_user_image_bytes};
+pub(crate) use store::{
+    remove_unreferenced_image_paths, save_image_bytes, save_imported_image_bytes,
+    save_user_image_bytes,
+};
 
 /// Normalize standard Emby image type names to canonical PascalCase so
 /// case-insensitive URL/query parameters (e.g. `primary`, `LOGO`) never

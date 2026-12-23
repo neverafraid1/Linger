@@ -22,6 +22,12 @@ pub(super) async fn validate_and_measure_image(
     Ok((i32::try_from(width).ok(), i32::try_from(height).ok()))
 }
 
+fn measure_imported_image_header(body: &[u8]) -> AppResult<(Option<i32>, Option<i32>)> {
+    let (width, height) = read_image_dimensions_with_limits(body)
+        .map_err(|_| AppError::ValidationError("Invalid or corrupt image data".into()))?;
+    Ok((i32::try_from(width).ok(), i32::try_from(height).ok()))
+}
+
 pub(crate) async fn save_image_bytes(
     state: &ApiState,
     owner_type: &'static str,
@@ -31,6 +37,55 @@ pub(crate) async fn save_image_bytes(
     body: &[u8],
     content_type: Option<&str>,
 ) -> AppResult<()> {
+    save_image_bytes_inner(
+        state,
+        owner_type,
+        owner_id,
+        image_type,
+        index.into(),
+        body,
+        content_type,
+        false,
+    )
+    .await
+}
+
+/// Fast path for bulk Emby migration artwork: validates image headers and
+/// reads dimensions without decompressing full RGB pixels or contending with
+/// the interactive `image_render_concurrency` lane limit.
+pub(crate) async fn save_imported_image_bytes(
+    state: &ApiState,
+    owner_type: &'static str,
+    owner_id: i64,
+    image_type: &str,
+    index: impl Into<Option<i32>>,
+    body: &[u8],
+    content_type: Option<&str>,
+) -> AppResult<()> {
+    save_image_bytes_inner(
+        state,
+        owner_type,
+        owner_id,
+        image_type,
+        index.into(),
+        body,
+        content_type,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_image_bytes_inner(
+    state: &ApiState,
+    owner_type: &'static str,
+    owner_id: i64,
+    image_type: &str,
+    index: Option<i32>,
+    body: &[u8],
+    content_type: Option<&str>,
+    header_only: bool,
+) -> AppResult<()> {
     if body.is_empty() {
         return Err(AppError::ValidationError("Image payload is empty".into()));
     }
@@ -39,7 +94,6 @@ pub(crate) async fn save_image_bytes(
             "Image exceeds the 64 MiB storage limit".into(),
         ));
     }
-    let index = index.into();
     let image_type = canonical_image_type(image_type);
     let image_type = image_type.as_str();
     let index = index.or_else(|| (image_type != "Backdrop").then_some(0));
@@ -71,7 +125,11 @@ pub(crate) async fn save_image_bytes(
     }
     // Validate & measure before persisting the blob so corrupt payloads never
     // produce orphaned files or invalid database image rows.
-    let (width, height) = validate_and_measure_image(state, body).await?;
+    let (width, height) = if header_only {
+        measure_imported_image_header(body)?
+    } else {
+        validate_and_measure_image(state, body).await?
+    };
     let stored = emby_metadata::images::store_image_blob(
         &state.config.cache_dir,
         body,
@@ -108,7 +166,9 @@ pub(crate) async fn save_image_bytes(
     if let Some(old_path) = old_path.filter(|path| path != &image_path_string) {
         remove_unreferenced_image_paths(state, &[old_path]).await;
     }
-    state.invalidate_media_read_cache().await;
+    if !header_only {
+        state.invalidate_media_read_cache().await;
+    }
     Ok(())
 }
 
