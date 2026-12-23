@@ -256,16 +256,34 @@ pub(crate) fn spawn_supervised_scheduled_task<F>(state: AppState, key: String, t
 where
     F: std::future::Future<Output = Result<(), String>> + Send + 'static,
 {
-    // Register synchronously so shutdown also covers tasks awaiting their first poll.
-    let active = state.track_active_job();
-    let (mut cancel_rx, registration) = state.register_job_cancellation(format!("task:{key}"));
+    let Some(mut claim) = state.take_claimed_task(&key) else {
+        // Shutdown already took ownership while the event was in transit.
+        return;
+    };
     tokio::spawn(async move {
-        let _active = active;
-        let _registration = registration;
-        let outcome = run_scheduled_worker(&key, task_fut, &mut cancel_rx).await;
-        let reason = *cancel_rx.borrow();
+        let outcome = run_scheduled_worker(&key, task_fut, &mut claim.cancel_rx).await;
+        let reason = *claim.cancel_rx.borrow();
         finish_scheduled_task(&state, &key, outcome, reason).await;
+        drop(claim);
     });
+}
+
+/// Drain claims independently of the watcher, which may be blocked on filesystem I/O.
+pub(crate) fn cancel_queued_scheduled_tasks(state: &AppState) {
+    for key in state.claimed_task_keys() {
+        let Some(claim) = state.take_claimed_task(&key) else {
+            continue;
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let reason = claim
+                .cancel_rx
+                .borrow()
+                .unwrap_or(CancelReason::ServerShutdown);
+            finish_scheduled_task(&state, &key, Ok(()), Some(reason)).await;
+            drop(claim);
+        });
+    }
 }
 
 async fn run_scheduled_worker<F>(
@@ -597,22 +615,9 @@ pub(crate) async fn start_fs_watcher(
                         Ok(())
                     });
                 } else {
-                    match emby_db::repo::tasks::finish_by_key(
-                        &state_for_events.db,
-                        &key,
-                        Some("Scheduled task is not implemented by Linlang."),
-                    )
-                    .await
-                    {
-                        Ok(Some(completion)) => {
-                            emit_task_completion_webhook(&state_for_events, completion);
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            warn!("Cannot record unsupported scheduled task failure: {error}");
-                        }
-                    }
-                    state_for_events.notify_scheduled_tasks();
+                    spawn_supervised_scheduled_task(state_for_events.clone(), key, async {
+                        Err("Scheduled task is not implemented by Linlang.".into())
+                    });
                 }
                 continue;
             }
@@ -881,30 +886,6 @@ async fn process_scan_request(
     mount_protection: &SharedMountProtection,
 ) {
     let include_active_imports = !request.completions.is_empty();
-    let scan = run_library_scan(
-        state,
-        request.library_id,
-        request.incremental_paths.as_ref(),
-        request.skip_enrichment,
-        include_active_imports,
-        request
-            .refresh
-            .as_ref()
-            .map(|refresh| refresh.cancel_rx.clone()),
-        Some(mount_protection),
-    );
-    if let Some(mut refresh) = request.refresh {
-        // The supervisor may have finished cancellation while the scan was queued.
-        let result = tokio::select! {
-            biased;
-            _ = refresh.completion.closed() => return,
-            result = scan => result,
-        };
-        let _ = refresh
-            .completion
-            .send(result.map_err(|error| error.to_string()));
-        return;
-    }
     let outcome = if !include_active_imports
         && request
             .library_id
@@ -912,7 +893,22 @@ async fn process_scan_request(
     {
         Err("Library scan rejected because an Emby import is in progress".to_string())
     } else {
-        scan.await.map_err(|error| error.to_string())
+        dispatch_scan(
+            request.refresh,
+            request.has_non_scheduled_work,
+            |cancel_rx| {
+                run_library_scan(
+                    state,
+                    request.library_id,
+                    request.incremental_paths.as_ref(),
+                    request.skip_enrichment,
+                    include_active_imports,
+                    cancel_rx,
+                    Some(mount_protection),
+                )
+            },
+        )
+        .await
     };
     if let Err(error) = &outcome {
         warn!("Library scan failed: {error}");
@@ -922,13 +918,58 @@ async fn process_scan_request(
     }
 }
 
+async fn dispatch_scan<F>(
+    refresh: Option<ScheduledRefresh>,
+    has_non_scheduled_work: bool,
+    run: impl FnOnce(Option<watch::Receiver<bool>>) -> F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    // Shared work must also ignore cooperative cancellation inside the scanner.
+    let cancel_rx = refresh
+        .as_ref()
+        .filter(|_| !has_non_scheduled_work)
+        .map(|refresh| refresh.cancel_rx.clone());
+    let scan = run(cancel_rx);
+    tokio::pin!(scan);
+    if let Some(mut refresh) = refresh {
+        tokio::select! {
+            biased;
+            _ = refresh.completion.closed() => {
+                if !has_non_scheduled_work {
+                    return Ok(());
+                }
+            }
+            result = &mut scan => {
+                let outcome = result.map_err(|error| error.to_string());
+                let _ = refresh.completion.send(outcome.clone());
+                return outcome;
+            }
+        }
+    }
+    scan.await.map_err(|error| error.to_string())
+}
+
 #[derive(Default)]
 pub(crate) struct PendingScan {
     pub(crate) refresh: Option<ScheduledRefresh>,
+    has_non_scheduled_work: bool,
     pub(crate) incremental_paths: std::collections::HashSet<PathBuf>,
     pub(crate) full_scan: bool,
     pub(crate) skip_enrichment: bool,
     pub(crate) completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
+}
+
+impl PendingScan {
+    fn merge_work(&mut self, refresh: Option<ScheduledRefresh>) {
+        self.has_non_scheduled_work |= refresh.is_none();
+        self.refresh = refresh.or_else(|| {
+            self.refresh
+                .take()
+                .filter(|refresh| !refresh.completion.is_closed())
+        });
+    }
 }
 
 pub(crate) type PendingScanQueue =
@@ -937,6 +978,7 @@ pub(crate) type PendingScanQueue =
 pub(crate) struct ScanRequest {
     pub(crate) library_id: Option<i64>,
     pub(crate) refresh: Option<ScheduledRefresh>,
+    has_non_scheduled_work: bool,
     pub(crate) incremental_paths: Option<std::collections::HashSet<PathBuf>>,
     pub(crate) skip_enrichment: bool,
     pub(crate) completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
@@ -959,6 +1001,7 @@ pub(crate) async fn queue_synchronous_scan_request(
     // enable remote media probing, marker detection, or metadata enrichment.
     scans.push_front(PendingScan {
         full_scan: true,
+        has_non_scheduled_work: true,
         skip_enrichment: request.skip_enrichment,
         completions: vec![request.completion],
         ..PendingScan::default()
@@ -988,12 +1031,16 @@ pub(crate) async fn queue_scan_request_with_path(
     incremental_path: Option<PathBuf>,
 ) {
     let mut pending = pending.lock().await;
+    if refresh.as_ref().is_some_and(|r| r.completion.is_closed()) {
+        return;
+    }
     if library_id.is_none() {
         let mut synchronous = PendingScanQueue::new();
         let mut global = PendingScan::default();
         for (library_id, requests) in pending.drain() {
             for request in requests {
                 if request.completions.is_empty() {
+                    global.has_non_scheduled_work |= request.has_non_scheduled_work;
                     global.refresh = global.refresh.or(request.refresh);
                 } else {
                     synchronous
@@ -1003,14 +1050,12 @@ pub(crate) async fn queue_scan_request_with_path(
                 }
             }
         }
-        global.refresh = refresh.or(global.refresh);
+        global.merge_work(refresh);
         global.full_scan = true;
         pending.insert(None, std::collections::VecDeque::from([global]));
         pending.extend(synchronous);
     } else if let Some(global) = pending.get_mut(&None).and_then(|scans| scans.front_mut()) {
-        if refresh.is_some() {
-            global.refresh = refresh;
-        }
+        global.merge_work(refresh);
     } else {
         let requests = pending.entry(library_id).or_default();
         let regular_index = requests
@@ -1021,9 +1066,7 @@ pub(crate) async fn queue_scan_request_with_path(
         }
         let regular_index = regular_index.unwrap_or(requests.len() - 1);
         let request = &mut requests[regular_index];
-        if refresh.is_some() {
-            request.refresh = refresh;
-        }
+        request.merge_work(refresh);
         match incremental_path {
             Some(path) if !request.full_scan => {
                 let already_covered = request
@@ -1054,7 +1097,10 @@ pub(crate) async fn queue_scan_request_with_path(
                                 .extend(first_chunk.iter().cloned());
                         }
                         for extra_chunk in chunks {
-                            let mut batch = PendingScan::default();
+                            let mut batch = PendingScan {
+                                has_non_scheduled_work: true,
+                                ..PendingScan::default()
+                            };
                             batch.incremental_paths.extend(extra_chunk.iter().cloned());
                             requests.push_back(batch);
                         }
@@ -1082,6 +1128,7 @@ pub(crate) async fn take_scan_request(
         return Some(ScanRequest {
             library_id: None,
             refresh: request.refresh,
+            has_non_scheduled_work: request.has_non_scheduled_work,
             incremental_paths: None,
             skip_enrichment: request.skip_enrichment,
             completions: request.completions,
@@ -1096,6 +1143,7 @@ pub(crate) async fn take_scan_request(
     Some(ScanRequest {
         library_id: next,
         refresh: request.refresh,
+        has_non_scheduled_work: request.has_non_scheduled_work,
         incremental_paths: (!request.full_scan && !request.incremental_paths.is_empty())
             .then_some(request.incremental_paths),
         skip_enrichment: request.skip_enrichment,
@@ -3307,6 +3355,62 @@ pub(crate) async fn remove_orphaned_tv_hierarchy(
 mod tests {
     use super::*;
     use crate::tests::{mount_movie_paths, mount_test_state, seed_mount_test_library_and_movies};
+
+    #[tokio::test]
+    async fn cancelled_global_refresh_still_scans_coalesced_filesystem_work() {
+        for cancel_first in [true, false] {
+            let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+            let (cancel, cancel_rx) = watch::channel(false);
+            let (completion, receiver) = oneshot::channel();
+            let mut receiver = Some(receiver);
+            let refresh = ScheduledRefresh {
+                cancel_rx,
+                completion,
+            };
+            queue_scan_request(&pending, None, Some(refresh)).await;
+            if cancel_first {
+                cancel.send_replace(true);
+                drop(receiver.take());
+            }
+            let path = PathBuf::from("/media/new.mkv");
+            queue_incremental_scan_request(&pending, 7, path).await;
+            cancel.send_replace(true);
+            drop(receiver);
+
+            let request = take_scan_request(&pending).await.unwrap();
+            assert_eq!(request.refresh.is_none(), cancel_first);
+            assert!(request.library_id.is_none() && request.incremental_paths.is_none());
+            let mut scanned = false;
+            let flag = &mut scanned;
+            let result = dispatch_scan(
+                request.refresh,
+                request.has_non_scheduled_work,
+                |rx| async move {
+                    assert!(rx.is_none());
+                    *flag = true;
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(result.is_ok() && scanned);
+            assert!(take_scan_request(&pending).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_exclusive_refresh_never_polls_the_scan() {
+        let (completion, receiver) = oneshot::channel();
+        let refresh = ScheduledRefresh {
+            cancel_rx: watch::channel(false).1,
+            completion,
+        };
+        drop(receiver);
+        let result = dispatch_scan(Some(refresh), false, |_| async {
+            panic!("exclusive refresh was already cancelled")
+        })
+        .await;
+        assert!(result.is_ok());
+    }
 
     #[test]
     fn dropped_budget_releases_unwritten_slots_and_keeps_actual_deletions() {

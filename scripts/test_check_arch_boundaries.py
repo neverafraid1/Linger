@@ -15,6 +15,8 @@ APP = "crates/emby-app"
 API = "crates/emby-api"
 ROUTES = f"{API}/src/routes"
 CEILING_RULE = "emby-api-route-complexity-ceiling"
+DOCKER_RULE = "dockerfile-workspace-members"
+DOCKERFILE = "docker/Dockerfile"
 
 
 def load_guard_module():
@@ -47,6 +49,10 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source + "\n", encoding="utf-8")
+
+    def write_routes(self, declarations: str) -> None:
+        self.write(f"{API}/src/lib.rs", "pub mod routes;")
+        self.write(f"{ROUTES}/mod.rs", declarations)
 
     def run_guard(self, ceiling: int | None = None) -> tuple[int, str]:
         options = {} if ceiling is None else {"max_api_route_complexity_exemptions": ceiling}
@@ -89,6 +95,50 @@ axum = []
         path = f"{APP}/Cargo.toml"
         (self.root / path).unlink()
         self.assert_violation(path, 1, "emby-app-manifest")
+
+    def test_dockerfile_requires_each_crate_manifest_and_placeholder(self) -> None:
+        self.write("Cargo.toml", f'[workspace]\nmembers = ["{APP}", "crates/server", "tests"]')
+        self.assert_clean()  # A workspace without a Dockerfile has no cache layer.
+        server = '''COPY crates/server/Cargo.toml crates/server/
+RUN mkdir -p crates/server/src && \\
+    echo "fn main() {}" > crates/server/src/main.rs'''
+        copy = f"COPY {APP}/Cargo.toml {APP}/"
+        stub = f'RUN echo "pub fn placeholder() {{}}" > {APP}/src/lib.rs'
+        self.write(DOCKERFILE, f"{server}\n{copy}\n{stub}")
+        self.assert_clean()
+
+        for missing, source in (
+            ("COPY", f"{server}\n# {copy}\n{stub}"),
+            ("COPY", f"{server}\nCOPY {APP}/Cargo.toml crates/server/\n{stub}"),
+            ("placeholder", f'{server}\n{copy}\n# {stub}\nRUN echo "> {APP}/src/lib.rs"'),
+        ):
+            with self.subTest(source=source):
+                self.write(DOCKERFILE, source)
+                status, output = self.run_guard()
+                self.assertEqual(status, 1, output)
+                self.assertIn(f"{DOCKERFILE}:1: {DOCKER_RULE}: missing {missing}", output)
+                self.assertIn(APP, output)
+                self.assertIn("1 violations", output)
+
+        self.write(DOCKERFILE, server)
+        status, output = self.run_guard()
+        self.assertEqual(status, 1, output)
+        self.assertEqual(output.count(f": {DOCKER_RULE}: "), 2, output)
+        self.assertIn(f"{APP}/Cargo.toml", output)
+        self.assertIn(f"{APP}/src/lib.rs", output)
+
+    def test_dockerfile_expands_workspace_globs_and_exclusions(self) -> None:
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\nexclude = ["crates/emby-db"]')
+        cache = "\n".join(
+            f"COPY {member}/Cargo.toml {member}/\n"
+            f"RUN echo 'pub fn placeholder() {{}}' > {member}/src/lib.rs"
+            for member in (APP, API)
+        )
+        self.write(DOCKERFILE, cache)
+        self.assert_clean()
+        self.write("crates/new/Cargo.toml", "[dependencies]")
+        self.write(DOCKERFILE, f"{cache}\nCOPY crates/new/Cargo.toml crates/new/")
+        self.assert_violation(DOCKERFILE, 1, DOCKER_RULE)
 
     def test_app_manifest_rejects_http_and_upper_layers(self) -> None:
         path = f"{APP}/Cargo.toml"
@@ -184,12 +234,82 @@ pub(crate) mod tests {
 mod local { #![cfg(test)] extern crate sqlx; }
 #[cfg(test)] fn helper(x: [u8; 2]) { sqlx::query("y"); }'''
         self.write(path, source)
+        self.write_routes("mod items { #[cfg(test)] mod tests; }")
         self.write(f"{ROUTES}/items/tests.rs", "use sqlx;")
         self.assert_clean()
         for cfg in ("not(test)", "any(test, unix)"):
             with self.subTest(cfg=cfg):
                 self.write(path, f"{source}\n#[cfg({cfg})]\nuse sqlx;")
                 self.assert_violation(path, 11, "emby-api-no-sqlx")
+
+    def test_api_test_filenames_alone_never_exempt_production(self) -> None:
+        for declaration, file in (
+            ("mod tests;", "tests.rs"),
+            ("pub(crate) mod test_mock;", "test_mock.rs"),
+            ("mod tests { mod helper; }", "tests/helper.rs"),
+            ("", "tests/orphan.rs"),
+        ):
+            with self.subTest(file=file):
+                self.write_routes(declaration)
+                path = f"{ROUTES}/{file}"
+                self.write(path, "use sqlx::Row;")
+                self.assert_violation(path, 1, "emby-api-no-sqlx")
+                self.write(path, "#[expect(clippy::cognitive_complexity)] fn f() {}")
+                self.assert_violation(path, 1, CEILING_RULE, ceiling=0)
+                self.write(path, "")
+
+    def test_api_external_test_modules_inherit_parent_gates(self) -> None:
+        self.write_routes("#[cfg(test)] pub(crate) mod tests;\nmod service;")
+        self.write(f"{ROUTES}/tests.rs", "mod helper;\nuse sqlx::Row;")
+        self.write(f"{ROUTES}/tests/helper.rs", "#[expect(clippy::cognitive_complexity)] fn f() {}")
+        self.write(f"{ROUTES}/service.rs", "#[cfg(all(test, unix))] mod fixtures;")
+        self.write(f"{ROUTES}/service/fixtures/mod.rs", "mod db;")
+        self.write(f"{ROUTES}/service/fixtures/db.rs", "use sqlx;")
+        self.assert_clean(ceiling=0)
+
+    def test_api_any_production_declaration_wins_even_across_roots(self) -> None:
+        self.write(f"{API}/src/lib.rs", "#[cfg(test)] mod tests;")
+        self.write(f"{API}/src/tests/mod.rs", "mod helper;")
+        path = f"{API}/src/tests/helper.rs"
+        self.write(path, "use sqlx::Row;")
+        self.assert_clean()
+        for gate in (
+            "", "#[cfg(not(test))]", "#[cfg(any(test, unix))]",
+            "#[cfg_attr(test, allow(dead_code))]",
+        ):
+            with self.subTest(gate=gate):
+                self.write(f"{API}/src/main.rs", f"{gate} mod tests;")
+                self.assert_violation(path, 1, "emby-api-no-sqlx")
+
+    def test_api_test_only_path_does_not_exempt_default_module(self) -> None:
+        self.write_routes('#[cfg_attr(test, path = "test_mock.rs")] mod service;')
+        self.write(f"{ROUTES}/test_mock.rs", "use sqlx;")
+        self.assert_clean()
+        path = f"{ROUTES}/service.rs"
+        self.write(path, "use sqlx;")
+        self.assert_violation(path, 1, "emby-api-no-sqlx")
+        self.write(path, "")
+        self.write_routes('#[cfg(test)] mod test_mock;\n#[path = r#"../routes/test_mock.rs"#] mod live;')
+        self.assert_violation(f"{ROUTES}/test_mock.rs", 1, "emby-api-no-sqlx")
+
+    def test_api_module_gates_respect_scope_and_ignore_quoted_declarations(self) -> None:
+        self.write_routes('''mod tests {
+    #![cfg(test)]
+    mod helper;
+}
+// #[cfg(test)] mod test_mock;
+const EXAMPLE: &str = "#[cfg(test)] mod test_mock;";''')
+        self.write(f"{ROUTES}/tests/helper.rs", "use sqlx;")
+        self.assert_clean()
+        path = f"{ROUTES}/test_mock.rs"
+        self.write(path, "use sqlx;")
+        self.assert_violation(path, 1, "emby-api-no-sqlx")
+
+    def test_app_rejects_http_in_external_test_module(self) -> None:
+        self.write(f"{APP}/src/lib.rs", "#[cfg(test)] mod tests;")
+        path = f"{APP}/src/tests.rs"
+        self.write(path, "use axum::Json;")
+        self.assert_violation(path, 1, "emby-app-no-http")
 
     def test_test_only_attributes_do_not_hide_production_code(self) -> None:
         path = f"{ROUTES}/handler.rs"
@@ -247,6 +367,7 @@ fn handler() {}
                 self.assert_violation(path, 2, CEILING_RULE, ceiling=1)
 
     def test_ceiling_ignores_tests_other_lints_literals_and_non_routes(self) -> None:
+        self.write_routes("mod a;\n#[cfg(test)] mod tests;")
         self.write(f"{ROUTES}/a.rs", r'''// #[expect(clippy::cognitive_complexity)]
 /* #[allow(clippy::cognitive_complexity)] */
 const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;

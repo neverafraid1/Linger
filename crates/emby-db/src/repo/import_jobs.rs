@@ -108,16 +108,24 @@ pub async fn mark_failed(pool: &PgPool, id: Uuid, error: &str) -> AppResult<()> 
 }
 
 pub async fn mark_cancelled(pool: &PgPool, id: Uuid, message: &str) -> AppResult<bool> {
-    Ok(cancel_jobs(pool, Some(id), None, message).await? > 0)
+    Ok(cancel_jobs(pool, Some(id), None, message, None).await? > 0)
 }
 
-pub async fn mark_cancelled_with_reason(
+/// Persist the worker's final snapshot and settle its unfinished libraries together.
+pub async fn finish_cancelled_with_progress(
     pool: &PgPool,
     id: Uuid,
-    error: &str,
-    message: &str,
+    progress: &ProgressUpdate<'_>,
 ) -> AppResult<bool> {
-    Ok(cancel_jobs(pool, Some(id), Some(error), message).await? > 0)
+    let affected = cancel_jobs(
+        pool,
+        Some(id),
+        progress.error,
+        progress.message,
+        Some(progress),
+    )
+    .await?;
+    Ok(affected > 0)
 }
 
 /// Startup recovery passes no id and also reconciles orphaned pending library
@@ -127,6 +135,7 @@ async fn cancel_jobs(
     id: Option<Uuid>,
     error: Option<&str>,
     message: &str,
+    progress: Option<&ProgressUpdate<'_>>,
 ) -> AppResult<u64> {
     let mut transaction = pool.begin().await?;
     let affected = sqlx::query(
@@ -137,6 +146,12 @@ async fn cancel_jobs(
                   current_type = NULL,
                   message = $2,
                   error = $3,
+                  processed = COALESCE($4, processed),
+                  total = COALESCE($5, total),
+                  imported = COALESCE($6, imported),
+                  skipped = COALESCE($7, skipped),
+                  failed = COALESCE($8, failed),
+                  summary_json = COALESCE($9, summary_json),
                   completed_at = NOW()
             WHERE ($1::uuid IS NULL OR id = $1)
               AND state IN ('Queued', 'Running')"#,
@@ -144,6 +159,12 @@ async fn cancel_jobs(
     .bind(id)
     .bind(message)
     .bind(error)
+    .bind(progress.map(|p| progress_count(p.processed)))
+    .bind(progress.map(|p| progress_count(p.total)))
+    .bind(progress.map(|p| progress_count(p.imported)))
+    .bind(progress.map(|p| progress_count(p.skipped)))
+    .bind(progress.map(|p| progress_count(p.failed)))
+    .bind(progress.and_then(|p| p.summary_json))
     .execute(&mut *transaction)
     .await?
     .rows_affected();
@@ -163,22 +184,8 @@ async fn cancel_jobs(
     Ok(affected)
 }
 
-pub async fn cancel_unfinished_libraries(
-    pool: &PgPool,
-    job_id: Uuid,
-    reason: &str,
-) -> AppResult<()> {
-    sqlx::query(
-        r#"UPDATE emby_import_job_libraries
-              SET state = 'Cancelled', error = $2
-            WHERE job_id = $1
-              AND state IN ('Pending', 'Running')"#,
-    )
-    .bind(job_id)
-    .bind(reason)
-    .execute(pool)
-    .await?;
-    Ok(())
+fn progress_count(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 pub async fn update(pool: &PgPool, id: Uuid, progress: ProgressUpdate<'_>) -> AppResult<()> {
@@ -208,11 +215,11 @@ pub async fn update(pool: &PgPool, id: Uuid, progress: ProgressUpdate<'_>) -> Ap
     .bind(progress.phase)
     .bind(progress.current_name)
     .bind(progress.current_type)
-    .bind(i64::try_from(progress.processed).unwrap_or(i64::MAX))
-    .bind(i64::try_from(progress.total).unwrap_or(i64::MAX))
-    .bind(i64::try_from(progress.imported).unwrap_or(i64::MAX))
-    .bind(i64::try_from(progress.skipped).unwrap_or(i64::MAX))
-    .bind(i64::try_from(progress.failed).unwrap_or(i64::MAX))
+    .bind(progress_count(progress.processed))
+    .bind(progress_count(progress.total))
+    .bind(progress_count(progress.imported))
+    .bind(progress_count(progress.skipped))
+    .bind(progress_count(progress.failed))
     .bind(progress.message)
     .bind(progress.error)
     .bind(progress.done)
@@ -337,6 +344,7 @@ pub async fn cancel_interrupted(pool: &PgPool) -> AppResult<u64> {
         None,
         Some("SERVER_SHUTDOWN: Linlang restarted before this import finished"),
         "服务重启导致导入中断",
+        None,
     )
     .await
 }

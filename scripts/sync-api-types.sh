@@ -6,8 +6,10 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 GENERATED_DIR=admin-ui/src/api/generated
 
-# export_bindings removes stale .ts files before writing the DTOs and index.
-cargo test --package emby-dto --features ts-bindings --locked export_bindings "$@"
+# A filter matching zero tests succeeds, so only count files from this run.
+mkdir -p "$GENERATED_DIR"
+rm -f "$GENERATED_DIR"/*.ts
+cargo test --package emby-dto --features ts-bindings --locked "$@" admin::export_bindings -- --exact
 
 if [[ ! -f "$GENERATED_DIR/index.ts" || ! -s "$GENERATED_DIR/index.ts" ]]; then
   echo "Missing or empty $GENERATED_DIR/index.ts" >&2

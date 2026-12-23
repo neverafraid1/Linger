@@ -57,7 +57,7 @@ use tracing_subscriber::{
     util::SubscriberInitExt,
 };
 
-use crate::scanner_service::start_fs_watcher;
+use crate::scanner_service::{cancel_queued_scheduled_tasks, start_fs_watcher};
 use crate::workers::{
     prune_rolled_logs, resolve_log_retention_days, start_activity_updater,
     start_log_retention_worker, start_orphaned_image_cache_retention_worker,
@@ -522,7 +522,8 @@ async fn main() {
         worker_shutdown_rx.clone(),
     )
     .await;
-    start_scheduled_task_runner(app_state.clone(), worker_shutdown_rx.clone());
+    let (scheduler_shutdown_tx, scheduler_shutdown_rx) = watch::channel(false);
+    let scheduler = start_scheduled_task_runner(app_state.clone(), scheduler_shutdown_rx);
     start_log_retention_worker(pool.clone(), log_dir.clone(), worker_shutdown_rx.clone());
     let _rendered_image_cache_handle = start_rendered_image_cache_retention_worker(
         config.cache_dir.clone(),
@@ -665,42 +666,15 @@ async fn main() {
     });
     let (result, ()) = tokio::join!(async { server.await }, async {
         let _ = shutdown_rx.await;
-        tokio::join!(
-            async { app_state.cancel_all_jobs(CancelReason::ServerShutdown) },
-            transcode_manager.shutdown_all(),
-        );
+        let _ = scheduler_shutdown_tx.send(true);
+        app_state.cancel_all_jobs(CancelReason::ServerShutdown);
+        transcode_manager.shutdown_all().await;
     });
     if let Err(error) = result {
         error!("Server error: {error}");
     }
 
-    // Signal background workers to stop and flush buffered session activity,
-    // playback progress, and deleted-media updates before exiting.
-    let _ = worker_shutdown_tx.send(true);
-    const WORKER_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
-    let flush_workers = async {
-        for (worker, handle) in flush_handles {
-            if let Err(error) = handle.await {
-                warn!(worker, %error, "Background worker ended with error during shutdown flush");
-            }
-        }
-    };
-    let (flushed, drained) = tokio::join!(
-        tokio::time::timeout(WORKER_SHUTDOWN_FLUSH_TIMEOUT, flush_workers),
-        app_state.wait_for_active_jobs(WORKER_SHUTDOWN_FLUSH_TIMEOUT),
-    );
-    if flushed.is_err() {
-        warn!(
-            timeout_secs = WORKER_SHUTDOWN_FLUSH_TIMEOUT.as_secs(),
-            "Timed out waiting for background workers to flush pending state during shutdown"
-        );
-    }
-    if !drained {
-        warn!(
-            timeout_secs = WORKER_SHUTDOWN_FLUSH_TIMEOUT.as_secs(),
-            "Timed out waiting for active jobs to persist terminal state during shutdown"
-        );
-    }
+    drain_jobs_and_flush_workers(&app_state, scheduler, worker_shutdown_tx, flush_handles).await;
 
     match *server_control_rx.borrow() {
         ServerControl::Restart => {
@@ -711,6 +685,59 @@ async fn main() {
         }
         ServerControl::Shutdown => info!("Server stopped through System/Shutdown"),
         ServerControl::None => info!("Server stopped"),
+    }
+}
+
+const ACTIVE_JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const WORKER_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn drain_jobs_and_flush_workers(
+    state: &AppState,
+    mut scheduler: tokio::task::JoinHandle<()>,
+    worker_shutdown_tx: watch::Sender<bool>,
+    flush_handles: impl IntoIterator<Item = (&'static str, tokio::task::JoinHandle<()>)>,
+) {
+    let started = tokio::time::Instant::now();
+    let deadline = started + ACTIVE_JOB_SHUTDOWN_TIMEOUT;
+    // Settle existing claims immediately, then catch any batch already being claimed.
+    cancel_queued_scheduled_tasks(state);
+    match tokio::time::timeout_at(deadline, &mut scheduler).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(%error, "Scheduled task runner ended with an error"),
+        Err(_) => {
+            scheduler.abort();
+            warn!("Timed out stopping the scheduled task runner");
+        }
+    }
+    cancel_queued_scheduled_tasks(state);
+    let remaining = ACTIVE_JOB_SHUTDOWN_TIMEOUT.saturating_sub(started.elapsed());
+    if !state.wait_for_active_jobs(remaining).await {
+        warn!(
+            timeout_secs = ACTIVE_JOB_SHUTDOWN_TIMEOUT.as_secs(),
+            "Timed out waiting for active jobs to persist terminal state during shutdown"
+        );
+    }
+
+    // Keep consumers alive for final webhooks and activity, reserving at least
+    // two seconds for their flush even when a producer stalls.
+    let _ = worker_shutdown_tx.send(true);
+    let flush_budget =
+        WORKER_SHUTDOWN_FLUSH_TIMEOUT - started.elapsed().min(ACTIVE_JOB_SHUTDOWN_TIMEOUT);
+    let flush_workers = async {
+        for (worker, handle) in flush_handles {
+            if let Err(error) = handle.await {
+                warn!(worker, %error, "Background worker ended with error during shutdown flush");
+            }
+        }
+    };
+    if tokio::time::timeout(flush_budget, flush_workers)
+        .await
+        .is_err()
+    {
+        warn!(
+            timeout_secs = flush_budget.as_secs_f64(),
+            "Timed out waiting for background workers to flush pending state during shutdown"
+        );
     }
 }
 

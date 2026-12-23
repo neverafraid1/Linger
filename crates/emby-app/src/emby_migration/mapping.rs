@@ -215,6 +215,7 @@ pub fn source_library(value: &Value) -> Option<SourceLibrary> {
         missing_locations: Vec::new(),
         library_options: value
             .get("LibraryOptions")
+            .filter(|v| !v.is_null())
             .cloned()
             .unwrap_or_else(|| json!({})),
         supported: matches!(collection_type.as_str(), "movies" | "tvshows" | "boxsets"),
@@ -234,9 +235,14 @@ pub(super) fn source_user(value: &Value) -> Option<SourceUser> {
                 .get("ImageTags")
                 .and_then(|tags| string_field(tags, "Primary"))
         }),
-        policy: value.get("Policy").cloned().unwrap_or_else(|| json!({})),
+        policy: value
+            .get("Policy")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
         configuration: value
             .get("Configuration")
+            .filter(|v| !v.is_null())
             .cloned()
             .unwrap_or_else(|| json!({})),
     })
@@ -1324,5 +1330,25 @@ pub fn remap_media_stream_paths(streams: &mut Value, mappings: &[PathMapping]) {
         if let Some(path) = stream.get("Path").and_then(Value::as_str) {
             stream.insert("Path".into(), json!(remap_path(path, mappings)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_normalizes_explicit_null_settings_to_objects() {
+        let library = source_library(&json!({"Id": "library", "LibraryOptions": null})).unwrap();
+        let user = source_user(&json!({
+            "Id": "user",
+            "Name": "Example",
+            "Policy": null,
+            "Configuration": null
+        }))
+        .unwrap();
+        assert_eq!(library.library_options, json!({}));
+        assert_eq!(user.policy, json!({}));
+        assert_eq!(user.configuration, json!({}));
     }
 }

@@ -4,7 +4,6 @@ use emby_core::{
     error::{AppError, AppResult},
     state::AppState,
 };
-use emby_media::transcode::TranscodeManager;
 use uuid::Uuid;
 
 pub use emby_media::bif::{BifAsset, BifFrame, BifManifest, empty_bif_bytes};
@@ -51,7 +50,6 @@ fn parse_bif_item_id(id: &str) -> AppResult<Option<i64>> {
 /// Look up a streamable BIF. A cache miss must never start a transcode.
 pub async fn accessible_bif_asset(
     state: &AppState,
-    _transcode_manager: &TranscodeManager,
     user_id: Uuid,
     id: &str,
     requested_width: Option<i32>,

@@ -85,11 +85,16 @@ fn orphaned_image_prune_keeps_references_and_rendered_variants() {
     std::fs::remove_dir_all(cache_dir).unwrap();
 }
 
-fn scheduled_refresh() -> ScheduledRefresh {
-    ScheduledRefresh {
+fn scheduled_refresh() -> (
+    ScheduledRefresh,
+    tokio::sync::oneshot::Receiver<Result<(), String>>,
+) {
+    let (completion, receiver) = tokio::sync::oneshot::channel();
+    let refresh = ScheduledRefresh {
         cancel_rx: watch::channel(false).1,
-        completion: tokio::sync::oneshot::channel().0,
-    }
+        completion,
+    };
+    (refresh, receiver)
 }
 
 #[tokio::test]
@@ -101,7 +106,8 @@ async fn global_scan_request_coalesces_pending_library_scans() {
     queue_scan_request(&pending, Some(first), None).await;
     queue_scan_request(&pending, Some(first), None).await;
     queue_scan_request(&pending, Some(second), None).await;
-    queue_scan_request(&pending, None, Some(scheduled_refresh())).await;
+    let (refresh, _receiver) = scheduled_refresh();
+    queue_scan_request(&pending, None, Some(refresh)).await;
     queue_scan_request(&pending, None, None).await;
     queue_scan_request(&pending, Some(first), None).await;
 
@@ -126,7 +132,8 @@ async fn synchronous_import_scan_survives_a_global_refresh() {
         },
     )
     .await;
-    queue_scan_request(&pending, None, Some(scheduled_refresh())).await;
+    let (refresh, _receiver) = scheduled_refresh();
+    queue_scan_request(&pending, None, Some(refresh)).await;
 
     let global = take_scan_request(&pending).await.unwrap();
     assert_eq!(global.library_id, None);
@@ -2171,6 +2178,90 @@ async fn full_scan_respects_tripped_realtime_delete_breaker_below_min_items() ->
 }
 
 #[tokio::test]
+async fn shutdown_waits_for_scheduler_and_final_webhook_before_flushing() -> anyhow::Result<()> {
+    use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
+    use tokio::sync::oneshot;
+
+    let url = "postgres://localhost:1/unused";
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy(url)?;
+    let config = server_test_config(Path::new("."), url.into());
+    let (state, _, _) = AppState::new(pool, config, mpsc::channel(1).0, None);
+    let (webhooks, mut events) = mpsc::channel(1);
+    let state = state.with_webhook_sender(webhooks);
+    let (stop, mut stopping) = watch::channel(false);
+    let (flushed, observed) = oneshot::channel();
+    let worker = tokio::spawn(async move {
+        wait_for_shutdown(&mut stopping).await;
+        let _ = flushed.send(events.try_recv());
+    });
+
+    let producer = state.clone();
+    let scheduler = tokio::spawn(async move {
+        let guard = producer.track_active_job();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            producer.emit_webhook(WebhookEvent::ScheduledTask {
+                kind: TaskWebhookKind::Cancelled,
+                task_id: "test".into(),
+                task_key: "test".into(),
+                task_name: "test".into(),
+                error_message: None,
+            });
+            drop(guard);
+        });
+    });
+    let shutdown = drain_jobs_and_flush_workers(&state, scheduler, stop, [("webhooks", worker)]);
+    tokio::time::timeout(Duration::from_secs(1), shutdown).await?;
+    assert!(matches!(
+        observed.await??,
+        WebhookEvent::ScheduledTask { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 database"]
+async fn shutdown_settles_claims_still_in_the_event_queue() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use emby_db::repo::tasks;
+
+    let (_temp, mut state) = mount_test_state().await?;
+    let (tx, mut events) = mpsc::channel(1);
+    state.fs_event_tx = tx;
+    let key = format!("queued-test-{}", uuid::Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO scheduled_tasks (id, name, key, state, started_at)
+         VALUES ($1, 'Queued task', $1, 'Running', NOW())",
+    )
+    .bind(&key)
+    .execute(&state.db)
+    .await?;
+    tasks::enqueue_claimed_task(&state, &key).await?;
+    assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
+    assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 1);
+    cancel_queued_scheduled_tasks(&state);
+    assert!(state.wait_for_active_jobs(Duration::from_secs(3)).await);
+    let task = tasks::get_by_key(&state.db, &key)
+        .await?
+        .context("missing task")?;
+    assert_eq!(task.state, "Idle");
+    let result = task.last_execution_result.context("missing cancellation")?;
+    assert_eq!(result["Status"], "Cancelled");
+    assert!(
+        result["ErrorMessage"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("SERVER_SHUTDOWN:"))
+    );
+    assert!(events.try_recv().is_ok());
+    assert!(state.take_claimed_task(&key).is_none());
+    sqlx::query("DELETE FROM scheduled_tasks WHERE key = $1")
+        .bind(&key)
+        .execute(&state.db)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 database"]
 async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel_webhook()
 -> anyhow::Result<()> {
@@ -2194,6 +2285,7 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
         let (started, ready) = tokio::sync::oneshot::channel();
         let worker = state.clone();
         let worker_key = key.clone();
+        state.track_claimed_task(&key);
         spawn_supervised_scheduled_task(state.clone(), key.clone(), async move {
             let (mut rx, _guard) = worker.register_task_cancellation(worker_key);
             let _ = started.send(());
@@ -2249,6 +2341,75 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
     Ok(())
 }
 
+// Startup recovery scans all unfinished jobs in the disposable database.
+static IMPORT_JOB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 database"]
+async fn import_shutdown_persists_final_snapshot_and_library_errors() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use emby_db::repo::import_jobs;
+
+    let _guard = IMPORT_JOB_TEST_LOCK.lock().await;
+    let (_, pool) = disposable_test_pool().await?;
+    let id = uuid::Uuid::new_v4();
+    import_jobs::create_with_id(&pool, id, "Libraries", "https://emby.invalid").await?;
+    assert!(import_jobs::mark_running(&pool, id).await?);
+    let libraries = ["pending", "running", "done"].map(|name| import_jobs::ImportLibrary {
+        source_library_id: name,
+        name,
+        collection_type: "movies",
+    });
+    import_jobs::register_libraries(&pool, id, &libraries).await?;
+    import_jobs::mark_library_running(&pool, id, "running").await?;
+    import_jobs::mark_library_completed(&pool, id, "done").await?;
+    let summary = json!({"Libraries": {"Imported": 1}});
+    let progress = import_jobs::ProgressUpdate {
+        phase: "cancelled",
+        current_name: None,
+        current_type: None,
+        processed: 9,
+        total: 12,
+        imported: 6,
+        skipped: 2,
+        failed: 1,
+        message: "服务关闭导致导入中断",
+        done: true,
+        cancelled: true,
+        error: Some("SERVER_SHUTDOWN: Linlang shutting down"),
+        summary_json: Some(&summary),
+    };
+    assert!(import_jobs::finish_cancelled_with_progress(&pool, id, &progress).await?);
+    assert!(!import_jobs::finish_cancelled_with_progress(&pool, id, &progress).await?);
+    let job = import_jobs::list(&pool)
+        .await?
+        .into_iter()
+        .find(|job| job.id == id)
+        .context("missing cancelled import job")?;
+    assert_eq!(job.state, "Cancelled");
+    assert_eq!(job.phase, progress.phase);
+    assert!(job.current_name.is_none() && job.current_type.is_none());
+    assert_eq!((job.processed, job.total), (9, 12));
+    assert_eq!((job.imported, job.skipped, job.failed), (6, 2, 1));
+    assert_eq!(job.message, progress.message);
+    assert_eq!(job.error.as_deref(), progress.error);
+    assert_eq!(job.summary_json, summary);
+    assert!(job.completed_at.is_some());
+    let rows = import_jobs::list_libraries(&pool, &[id]).await?;
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        if row.source_library_id == "done" {
+            assert_eq!(row.state, "Completed");
+            assert!(row.error.is_none());
+        } else {
+            assert_eq!(row.state, "Cancelled");
+            assert_eq!(row.error, job.error);
+        }
+    }
+    assert!(import_jobs::delete_finished(&pool, id).await?);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 database"]
 async fn import_jobs_cancel_interrupted_marks_cancelled_with_server_shutdown() -> anyhow::Result<()>
@@ -2256,6 +2417,7 @@ async fn import_jobs_cancel_interrupted_marks_cancelled_with_server_shutdown() -
     use anyhow::Context;
     use emby_db::repo::import_jobs;
 
+    let _guard = IMPORT_JOB_TEST_LOCK.lock().await;
     let (_, pool) = disposable_test_pool().await?;
     let id = uuid::Uuid::new_v4();
     import_jobs::create_with_id(&pool, id, "Libraries", "https://emby.invalid").await?;

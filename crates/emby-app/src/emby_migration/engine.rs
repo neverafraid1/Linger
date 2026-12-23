@@ -7,6 +7,7 @@ struct ProgressReporter<'a> {
     state: &'a AppState,
     job_id: Uuid,
     progress: MigrationProgress,
+    dirty_libraries: HashSet<i64>,
     completed: bool,
 }
 
@@ -20,14 +21,13 @@ impl<'a> ProgressReporter<'a> {
                 message: "正在读取源 Emby 配置".into(),
                 ..Default::default()
             },
+            dirty_libraries: HashSet::new(),
             completed: false,
         }
     }
 
-    async fn emit(&mut self) {
-        let summary_json =
-            serde_json::to_value(&self.progress.summary).unwrap_or_else(|_| json!({}));
-        let update = import_jobs::ProgressUpdate {
+    fn snapshot<'s>(&'s self, summary_json: &'s Value) -> import_jobs::ProgressUpdate<'s> {
+        import_jobs::ProgressUpdate {
             phase: &self.progress.phase,
             current_name: self.progress.current_name.as_deref(),
             current_type: self.progress.current_type.as_deref(),
@@ -40,8 +40,14 @@ impl<'a> ProgressReporter<'a> {
             done: self.progress.done,
             cancelled: self.progress.cancelled,
             error: self.progress.error.as_deref(),
-            summary_json: Some(&summary_json),
-        };
+            summary_json: Some(summary_json),
+        }
+    }
+
+    async fn emit(&mut self) {
+        let summary_json =
+            serde_json::to_value(&self.progress.summary).unwrap_or_else(|_| json!({}));
+        let update = self.snapshot(&summary_json);
         if let Err(error) = import_jobs::update(&self.state.db, self.job_id, update).await {
             tracing::error!(job_id = %self.job_id, %error, "Cannot persist Emby import progress");
             if self.progress.done {
@@ -135,64 +141,57 @@ async fn finish_cancelled(reporter: &mut ProgressReporter<'_>, reason: CancelRea
     let state = reporter.state;
     let job_id = reporter.job_id;
     reporter.progress.cancel(reason);
-    if let Some(error) = reporter.progress.error.as_deref() {
-        // Commit both levels before any potentially slow cache invalidation.
-        match import_jobs::mark_cancelled_with_reason(
-            &state.db,
-            job_id,
-            error,
-            &reporter.progress.message,
-        )
-        .await
-        {
-            Ok(true) => reporter.broadcast(json!(reporter.progress.summary)),
-            Ok(false) => return,
-            Err(error) => {
-                tracing::error!(%job_id, %error, "Cannot persist Emby import shutdown");
-            }
+    let summary_json =
+        serde_json::to_value(&reporter.progress.summary).unwrap_or_else(|_| json!({}));
+    let update = reporter.snapshot(&summary_json);
+    match import_jobs::finish_cancelled_with_progress(&state.db, job_id, &update).await {
+        Ok(true) => reporter.broadcast(summary_json),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::error!(%job_id, %error, "Cannot persist Emby import cancellation");
         }
-    } else if let Err(error) =
-        import_jobs::cancel_unfinished_libraries(&state.db, job_id, "任务已手动停止").await
-    {
-        tracing::warn!(%job_id, %error, "Cannot mark unfinished Emby import libraries as cancelled");
+    }
+    for library_id in reporter.dirty_libraries.drain() {
+        if let Err(error) = items::refresh_library_item_counts(&state.db, library_id).await {
+            tracing::warn!(
+                %job_id,
+                library_id,
+                %error,
+                "Cannot refresh counts after Emby import cancellation"
+            );
+        }
     }
     state.invalidate_all_visible_library_ids().await;
     state.invalidate_media_read_cache().await;
-    if reason == CancelReason::UserRequested {
-        reporter.emit().await;
-    }
 }
 
-pub(super) async fn run_import_job(
-    state: AppState,
-    source: SourceEmby,
-    request: MigrationRequest,
-    mappings: Vec<PathMapping>,
+async fn begin_import_job(
+    state: &AppState,
     job_id: Uuid,
-    mut cancel_rx: ImportCancellation,
-) {
-    let mut reporter = ProgressReporter::new(&state, job_id);
+    cancel_rx: &ImportCancellation,
+    reporter: &mut ProgressReporter<'_>,
+) -> bool {
     let initial_reason = *cancel_rx.borrow();
     if let Some(reason) = initial_reason {
-        finish_cancelled(&mut reporter, reason).await;
-        return;
+        finish_cancelled(reporter, reason).await;
+        return false;
     }
     let started = import_jobs::mark_running(&state.db, job_id).await;
     let start_reason = *cancel_rx.borrow();
     if let Some(reason) = start_reason {
-        finish_cancelled(&mut reporter, reason).await;
-        return;
+        finish_cancelled(reporter, reason).await;
+        return false;
     }
     match started {
         Ok(true) => {}
         Ok(false) => {
             tracing::info!(%job_id, "Emby import job is no longer queued; skipping start");
-            return;
+            return false;
         }
         Err(error) => {
             tracing::error!(%job_id, %error, "Cannot mark Emby import job as running");
-            fail_job_and_broadcast(&state, job_id, "无法启动后台导入任务").await;
-            return;
+            fail_job_and_broadcast(state, job_id, "无法启动后台导入任务").await;
+            return false;
         }
     }
     state.broadcast_admin_ws(emby_core::state::WsMessage {
@@ -204,13 +203,28 @@ pub(super) async fn run_import_job(
         }),
         message_id: Uuid::new_v4().to_string(),
     });
+    true
+}
+
+pub(super) async fn run_import_job(
+    state: AppState,
+    source: SourceEmby,
+    request: MigrationRequest,
+    mappings: Vec<PathMapping>,
+    job_id: Uuid,
+    mut cancel_rx: ImportCancellation,
+) {
+    let mut reporter = ProgressReporter::new(&state, job_id);
+    if !begin_import_job(&state, job_id, &cancel_rx, &mut reporter).await {
+        return;
+    }
 
     // Manual cancellation uses the existing cooperative cleanup points. During
     // shutdown even a stalled upstream request must yield to the terminal write.
-    let mut shutdown = cancel_rx.clone();
-    tokio::select! {
+    let mut shutdown_rx = state.subscribe_job_shutdown();
+    let forced_shutdown = tokio::select! {
         biased;
-        Ok(_) = shutdown.wait_for(|reason| *reason == Some(CancelReason::ServerShutdown)) => {}
+        Ok(_) = shutdown_rx.wait_for(|&shutting_down| shutting_down) => true,
         () = execute_import_job(
             &state,
             &source,
@@ -219,7 +233,12 @@ pub(super) async fn run_import_job(
             job_id,
             &mut cancel_rx,
             &mut reporter,
-        ) => {}
+        ) => false,
+    };
+    if forced_shutdown {
+        let reason = cancel_rx.borrow().unwrap_or(CancelReason::ServerShutdown);
+        finish_cancelled(&mut reporter, reason).await;
+        return;
     }
 
     if !reporter.completed {
@@ -1179,7 +1198,6 @@ async fn import_media_page_item(
     hierarchy: bool,
     global_index: usize,
     pass_total: usize,
-    library_imported_any: &mut bool,
     cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) -> bool {
@@ -1196,6 +1214,9 @@ async fn import_media_page_item(
         ),
     );
 
+    // A forced stop can drop the future between a committed item write and
+    // its return, so mark the target before the first possible write.
+    reporter.dirty_libraries.insert(target.library_id);
     let import_outcome = target
         .import_item(
             &source_item,
@@ -1207,7 +1228,6 @@ async fn import_media_page_item(
         .await;
     match import_outcome {
         Ok(Some((surviving_target_id, entity_id))) => {
-            *library_imported_any = true;
             if let Some(source_id) = string_field(&source_item, "Id") {
                 import_cache
                     .source_item_targets
@@ -1287,7 +1307,6 @@ async fn import_media_library(
         return;
     };
     let library_id = target.library_id;
-    let mut library_imported_any = false;
     let artwork_state = state.clone();
     let artwork_source = source.clone();
     let artwork_images = Arc::clone(&import_cache.imported_images);
@@ -1396,7 +1415,6 @@ async fn import_media_library(
                         hierarchy,
                         start.saturating_add(item_offset + 1),
                         pass_total,
-                        &mut library_imported_any,
                         cancel_rx,
                         reporter,
                     )
@@ -1431,9 +1449,6 @@ async fn import_media_library(
     .await;
     if is_cancelled(cancel_rx) {
         progress.artwork.abort();
-        if library_imported_any {
-            let _ = items::refresh_library_item_counts(&state.db, library_id).await;
-        }
         return;
     }
     progress.artwork.join().await;
@@ -1508,6 +1523,8 @@ async fn finish_media_library(
             %error,
             "Emby import could not refresh library item counts"
         );
+    } else {
+        reporter.dirty_libraries.remove(&library_id);
     }
 
     let artwork = import_library_artwork(state, source, source_library, library_id);
@@ -1933,7 +1950,7 @@ async fn import_users_stage(
     source_library_targets: &HashMap<String, i64>,
     user_mapping_by_source: &HashMap<String, Option<Uuid>>,
     extra_user_stages: usize,
-    cancel_rx: &ImportCancellation,
+    cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) -> Vec<ResolvedMigrationUser> {
     let mut resolved_users = Vec::new();
@@ -1958,6 +1975,7 @@ async fn import_users_stage(
             source_server_id,
             source_library_targets,
             explicit_target,
+            cancel_rx,
         )
         .await
         {

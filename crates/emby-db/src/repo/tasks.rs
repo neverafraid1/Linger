@@ -309,18 +309,25 @@ async fn start_returning_key(pool: &PgPool, id: &str) -> AppResult<StartTaskKeyR
 /// runner channel, rolling the persisted row back via [`finish_by_key`] if the
 /// channel is closed so the task never strands in `Running`.
 pub async fn enqueue_claimed_task(state: &AppState, key: &str) -> AppResult<()> {
-    if state
-        .fs_event_tx
-        .send(FsEvent {
-            library_id: None,
-            path: std::path::PathBuf::from("/"),
-            kind: FsEventKind::RunScheduledTask {
-                key: key.to_string(),
-            },
-        })
-        .await
-        .is_err()
-    {
+    state.track_claimed_task(key);
+    let mut shutdown = state.subscribe_job_shutdown();
+    let event = FsEvent {
+        library_id: None,
+        path: std::path::PathBuf::from("/"),
+        kind: FsEventKind::RunScheduledTask {
+            key: key.to_string(),
+        },
+    };
+    let sent = tokio::select! {
+        biased;
+        // Shutdown takes queued claims directly, even if this channel is full.
+        _ = shutdown.wait_for(|&stopping| stopping) => return Ok(()),
+        sent = state.fs_event_tx.send(event) => sent,
+    };
+    if sent.is_err() {
+        let Some(_claim) = state.take_claimed_task(key) else {
+            return Ok(());
+        };
         match finish_by_key(
             &state.db,
             key,
@@ -363,6 +370,13 @@ pub async fn enqueue_claimed_task(state: &AppState, key: &str) -> AppResult<()> 
 /// rollback if enqueue fails.
 pub async fn dispatch_by_id(state: &AppState, id: &str) -> AppResult<StartTaskResult> {
     ensure_builtin_tasks(&state.db).await?;
+    // Cover the claim query until enqueue installs the per-key guard.
+    let _claiming = state.track_active_job();
+    if *state.subscribe_job_shutdown().borrow() {
+        return Err(AppError::ServiceUnavailable(
+            "Server is shutting down".into(),
+        ));
+    }
     let key = match start_returning_key(&state.db, id).await? {
         StartTaskKeyResult::Started(key) => key,
         StartTaskKeyResult::NotFound => return Ok(StartTaskResult::NotFound),
@@ -619,7 +633,25 @@ pub async fn recover_interrupted_tasks(pool: &PgPool) -> AppResult<()> {
     Ok(())
 }
 
-pub async fn take_due_tasks(pool: &PgPool) -> AppResult<Vec<ScheduledTaskRow>> {
+pub async fn take_due_tasks(
+    pool: &PgPool,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> AppResult<Vec<ScheduledTaskRow>> {
+    // Dropping an autocommit UPDATE could leave Running rows without their
+    // returned keys. Allow shutdown to roll back only before COMMIT begins.
+    let (tx, started) = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|&stopping| stopping) => return Ok(Vec::new()),
+        result = claim_due_tasks(pool) => result?,
+    };
+    tx.commit().await?;
+    Ok(started)
+}
+
+async fn claim_due_tasks(
+    pool: &PgPool,
+) -> AppResult<(Transaction<'static, Postgres>, Vec<ScheduledTaskRow>)> {
+    let mut tx = pool.begin().await?;
     // Claim all currently due idle tasks in one atomic statement so a transient
     // database error mid-loop can never strand earlier claimed tasks in Running.
     let started: Vec<ScheduledTaskRow> = sqlx::query_as(
@@ -638,9 +670,9 @@ pub async fn take_due_tasks(pool: &PgPool) -> AppResult<Vec<ScheduledTaskRow>> {
                      target.state, target.current_progress, target.last_execution_result,
                      target.triggers, target.is_hidden, target.started_at, target.next_run_at"#,
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(started)
+    Ok((tx, started))
 }
 
 /// Returns seconds until the earliest idle scheduled task becomes due according
@@ -780,6 +812,15 @@ async fn finish_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopped_scheduler_skips_the_claim_query() -> AppResult<()> {
+        let pool = PgPool::connect_lazy("postgres://localhost:1/unused")?;
+        pool.close().await;
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(true);
+        assert!(take_due_tasks(&pool, &mut shutdown).await?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn accepts_empty_or_interval_triggers() {

@@ -1,7 +1,7 @@
 //! Cancellation and shutdown coordination for persistent background jobs.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -24,10 +24,19 @@ impl CancelReason {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct JobCancellationRegistry {
     entries: Arc<DashMap<String, watch::Sender<Option<CancelReason>>>>,
-    shutting_down: Arc<AtomicBool>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
+}
+
+impl Default for JobCancellationRegistry {
+    fn default() -> Self {
+        Self {
+            entries: Arc::default(),
+            shutdown_tx: Arc::new(watch::channel(false).0),
+        }
+    }
 }
 
 impl JobCancellationRegistry {
@@ -43,7 +52,7 @@ impl JobCancellationRegistry {
         let (sender, receiver) = watch::channel(None);
         self.entries.insert(key.clone(), sender.clone());
         // An in-flight request may register after the broadcast passed this shard.
-        if self.shutting_down.load(Ordering::Acquire) {
+        if *self.shutdown_tx.borrow() {
             Self::signal(&sender, CancelReason::ServerShutdown);
         }
         let guard = JobCancelGuard {
@@ -56,6 +65,11 @@ impl JobCancellationRegistry {
 
     pub(crate) fn subscribe(&self, key: &str) -> Option<watch::Receiver<Option<CancelReason>>> {
         self.entries.get(key).map(|entry| entry.subscribe())
+    }
+
+    /// Shutdown interrupts work even if a user already chose the job's reason.
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     // The first request determines the persisted reason and webhook policy.
@@ -82,7 +96,8 @@ impl JobCancellationRegistry {
     /// cancels late registrations while HTTP requests and worker queues drain.
     pub fn cancel_all(&self, reason: CancelReason) -> usize {
         if reason == CancelReason::ServerShutdown {
-            self.shutting_down.store(true, Ordering::Release);
+            // Retain shutdown for late registrations even with no current listeners.
+            self.shutdown_tx.send_replace(true);
         }
         self.entries
             .iter()
@@ -138,6 +153,8 @@ impl ActiveJobTracker {
             loop {
                 // Register before checking the count so the last drop cannot be missed.
                 let notified = self.inner.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.active_count() == 0 {
                     return;
                 }
@@ -188,6 +205,40 @@ mod tests {
 
         let (late, _guard) = registry.register(key);
         assert_eq!(*late.borrow(), Some(CancelReason::ServerShutdown));
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_job_already_cancelled_by_the_user() {
+        let registry = JobCancellationRegistry::new();
+        let (cancel_rx, _guard) = registry.register("import:test");
+        let mut shutdown_rx = registry.subscribe_shutdown();
+        assert!(registry.cancel("import:test", CancelReason::UserRequested));
+        assert!(!*shutdown_rx.borrow());
+        assert_eq!(registry.cancel_all(CancelReason::ServerShutdown), 0);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), shutdown_rx.changed()).await,
+            Ok(Ok(()))
+        ));
+        assert!(*shutdown_rx.borrow());
+        assert!(*registry.subscribe_shutdown().borrow());
+        assert_eq!(*cancel_rx.borrow(), Some(CancelReason::UserRequested));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_observes_last_drop_racing_waiter_registration() {
+        let tracker = ActiveJobTracker::new();
+        for _ in 0..256 {
+            let guard = tracker.track();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let start = Arc::clone(&barrier);
+            let dropper = tokio::spawn(async move {
+                start.wait().await;
+                drop(guard);
+            });
+            barrier.wait().await;
+            assert!(tracker.wait_for_drain(Duration::from_secs(1)).await);
+            assert!(dropper.await.is_ok());
+        }
     }
 
     #[tokio::test]

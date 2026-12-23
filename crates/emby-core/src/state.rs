@@ -304,6 +304,14 @@ impl Drop for TaskCancellationGuard {
     }
 }
 
+/// The queue and the supervisor transfer exclusive ownership of a persisted run.
+/// Keep cancellation registered until after its terminal write and webhook.
+pub struct ClaimedTask {
+    pub cancel_rx: watch::Receiver<Option<CancelReason>>,
+    _registration: JobCancelGuard,
+    _active: ActiveJobGuard,
+}
+
 /// 全局应用状态，通过 Axum State 提取器注入所有路由 Handler
 #[derive(Clone)]
 pub struct AppState {
@@ -415,6 +423,7 @@ pub struct AppState {
 
     job_cancellations: JobCancellationRegistry,
     active_jobs: ActiveJobTracker,
+    claimed_tasks: Arc<DashMap<String, ClaimedTask>>,
 
     /// 活跃会话上报通道：auth 中间件每次命中缓存时尝试发送 session id，
     /// 后台任务批量更新 last_activity_date，避免每次请求都写数据库。
@@ -524,6 +533,7 @@ impl AppState {
             scheduled_tasks_notify: Arc::new(Notify::new()),
             job_cancellations: JobCancellationRegistry::new(),
             active_jobs: ActiveJobTracker::new(),
+            claimed_tasks: Arc::new(DashMap::new()),
             activity_tx,
             playback_progress_tx,
             webhook_tx: None,
@@ -745,12 +755,41 @@ impl AppState {
         self.job_cancellations.cancel_all(reason)
     }
 
+    pub fn subscribe_job_shutdown(&self) -> watch::Receiver<bool> {
+        self.job_cancellations.subscribe_shutdown()
+    }
+
     pub fn track_active_job(&self) -> ActiveJobGuard {
         self.active_jobs.track()
     }
 
     pub async fn wait_for_active_jobs(&self, timeout: Duration) -> bool {
         self.active_jobs.wait_for_drain(timeout).await
+    }
+
+    pub fn track_claimed_task(&self, key: &str) {
+        let active = self.track_active_job();
+        let (cancel_rx, registration) = self.register_job_cancellation(format!("task:{key}"));
+        self.claimed_tasks.insert(
+            key.to_owned(),
+            ClaimedTask {
+                cancel_rx,
+                _registration: registration,
+                _active: active,
+            },
+        );
+    }
+
+    pub fn claimed_task_keys(&self) -> Vec<String> {
+        self.claimed_tasks
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    /// Only one of dispatch, enqueue failure, or shutdown can settle this claim.
+    pub fn take_claimed_task(&self, key: &str) -> Option<ClaimedTask> {
+        self.claimed_tasks.remove(key).map(|(_, claim)| claim)
     }
 
     /// Subscribe to the supervisor's registration without replacing it. A worker
@@ -1589,6 +1628,25 @@ mod tests {
 
         assert_eq!(sessions.len(), 1);
         assert!(sessions.contains_key("fresh"));
+    }
+
+    #[tokio::test]
+    async fn claimed_task_stays_registered_and_active_across_queue_handoff() {
+        let state = test_state();
+        let key = "RefreshLibrary";
+        state.track_claimed_task(key);
+        assert!(!state.wait_for_active_jobs(std::time::Duration::ZERO).await);
+        assert!(state.cancel_running_task(key));
+        let claim = state.take_claimed_task(key).unwrap();
+        assert!(state.take_claimed_task(key).is_none());
+        assert!(!state.wait_for_active_jobs(std::time::Duration::ZERO).await);
+        assert_eq!(
+            *claim.cancel_rx.borrow(),
+            Some(super::CancelReason::UserRequested)
+        );
+        drop(claim);
+        assert!(!state.cancel_running_task(key));
+        assert!(state.wait_for_active_jobs(std::time::Duration::ZERO).await);
     }
 
     #[tokio::test]

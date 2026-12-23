@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Check Cargo and Rust boundaries between the HTTP, application and lower crates."""
+"""Check Docker workspace coverage, Cargo dependencies and Rust source boundaries."""
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shlex
 import sys
 import tomllib
+from itertools import pairwise
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,12 +73,58 @@ def dependencies(manifest: dict, inherited: dict):
                 yield (*prefix, table, name), package
 
 
+def workspace_crates(root: Path, patterns: list[str]):
+    for pattern in patterns:
+        member = Path(pattern).as_posix()
+        if not member.startswith("crates/"):
+            continue
+        if any(char in member for char in "*?["):
+            for manifest in root.glob(f"{member}/Cargo.toml"):
+                yield manifest.parent.relative_to(root).as_posix()
+        else:
+            yield member
+
+
+def dockerfile_violations(root: Path, workspace: dict):
+    path = root / "docker/Dockerfile"
+    if not path.is_file():
+        return
+
+    # Join Docker continuations before parsing shell redirections. A comment
+    # or a quoted example of a stub must not satisfy the cache layer check.
+    lines = path.read_text(encoding="utf-8").splitlines()
+    source = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+    copies, stubs = set(), set()
+    for line in source.replace("\\\n", " ").splitlines():
+        fields = line.split(maxsplit=1)
+        if len(fields) != 2:
+            continue
+        instruction, args = fields
+        if instruction.upper() == "COPY":
+            copies.add(tuple(shlex.split(args)))
+        elif instruction.upper() == "RUN":
+            shell = shlex.shlex(args, posix=True, punctuation_chars=True)
+            shell.whitespace_split = True
+            stubs.update(target for op, target in pairwise(shell) if op == ">")
+
+    rule = "dockerfile-workspace-members"
+    members = set(workspace_crates(root, workspace.get("members", [])))
+    members.difference_update(workspace_crates(root, workspace.get("exclude", [])))
+    for member in sorted(members):
+        manifest = (f"{member}/Cargo.toml", f"{member}/")
+        if manifest not in copies:
+            yield path, 1, rule, f"missing COPY {manifest[0]} {manifest[1]}"
+        if not stubs.intersection({f"{member}/src/lib.rs", f"{member}/src/main.rs"}):
+            yield path, 1, rule, f"missing placeholder for {member}/src/lib.rs or main.rs"
+
+
 def manifest_violations(root: Path):
     workspace = root / "Cargo.toml"
     inherited = {}
     if workspace.is_file():
-        data = tomllib.loads(workspace.read_text(encoding="utf-8"))
-        inherited = data.get("workspace", {}).get("dependencies", {})
+        data = tomllib.loads(workspace.read_text(encoding="utf-8")).get("workspace", {})
+        inherited = data.get("dependencies", {})
+        yield from dockerfile_violations(root, data)
 
     for crate, (rule, forbidden) in MANIFEST_RULES.items():
         path = root / "crates" / crate / "Cargo.toml"
@@ -133,7 +182,8 @@ def lex(source: str) -> tuple[list[str], list[int]]:
         if word == "/*":
             pos = comment_end(source, pos)
         elif not word.startswith("//"):
-            words.append("<literal>" if match["literal"] else word.removeprefix("r#"))
+            # Keep the opaque literal for resolving #[path = "..."] modules.
+            words.append(word if match["literal"] else word.removeprefix("r#"))
             lines.append(line)
         line += source.count("\n", match.start(), pos)
     return words, lines
@@ -226,9 +276,74 @@ def use_roots(words: list[str], pairs: dict[int, int], i: int):
         yield i
 
 
-def scan_source(source: str, crate: str) -> tuple[list[tuple[int, str]], list[int]]:
-    words, lines = lex(source)
-    pairs = delimiter_pairs(words)
+def path_attribute(attr: list[str], base: Path) -> Path | None:
+    if len(attr) == 3 and attr[:2] == ["path", "="]:
+        match = re.fullmatch(r'(?:r#*)?"([^"]+)"#*', attr[2])
+        if match:
+            return Path(os.path.normpath(base / match[1]))
+    return None
+
+
+def module_paths(attrs, directory: Path, path_base: Path, name: str, gated: bool):
+    """A conditional path can select a test file without gating the default file."""
+    for _, _, attr in attrs:
+        if path := path_attribute(attr, path_base):
+            yield path, gated
+            return
+        if attr[:2] == ["cfg_attr", "("]:
+            args = arguments(attr)
+            test_path = test_only(next(args, []))
+            for arg in args:
+                if path := path_attribute(arg, path_base):
+                    yield path, gated or test_path
+    yield directory / f"{name}.rs", gated
+    yield directory / name / "mod.rs", gated
+
+
+def module_declarations(
+    words: list[str], pairs: dict[int, int], directory: Path, path_base: Path,
+    i: int = 0, in_tests: bool = False,
+):
+    """Resolve external modules, descending into inline modules but skipping other bodies."""
+    while i < len(words) and words[i] != "}":
+        i, attrs = attributes(words, pairs, i)
+        gated = in_tests or any(attr[:1] == ["cfg"] and test_only(attr) for _, _, attr in attrs)
+        if attrs and attrs[0][1]:  # Inner #![cfg(test)] gates the entire module.
+            in_tests = gated
+            continue
+        if words[i:i + 1] == ["pub"]:
+            i += 1
+            if words[i:i + 1] == ["("]:
+                i = pairs.get(i, i) + 1
+        if i + 2 >= len(words) or words[i] != "mod":
+            i = pairs.get(i, i) + 1
+            continue
+        name, delimiter = words[i + 1:i + 3]
+        if delimiter == ";":
+            yield from module_paths(attrs, directory, path_base, name, gated)
+        elif delimiter == "{":
+            child = directory / name
+            yield from module_declarations(words, pairs, child, child, i + 3, gated)
+        i = pairs.get(i + 2, i + 2) + 1
+
+
+def test_only_modules(src: Path, modules: dict[Path, list[tuple[Path, bool]]]) -> set[Path]:
+    """Unresolved files and files reachable in any production build stay in scope."""
+    production, tests = set(), set()
+    pending = [(src / "lib.rs", False), (src / "main.rs", False)]
+    while pending:
+        path, gated = pending.pop()
+        reached = tests if gated else production
+        if path in reached or path not in modules:
+            continue
+        reached.add(path)
+        pending.extend((child, gated or local_gate) for child, local_gate in modules[path])
+    return tests - production
+
+
+def scan_source(
+    words: list[str], lines: list[int], pairs: dict[int, int], crate: str
+) -> tuple[list[tuple[int, str]], list[int]]:
     _, forbidden = SOURCE_RULES[crate]
     references, exemptions = [], []
     imports = set()
@@ -263,16 +378,24 @@ def source_violations(root: Path, ceiling: int):
     exemptions = []
     for crate, (rule, _) in SOURCE_RULES.items():
         src = root / "crates" / crate / "src"
+        findings, modules = {}, {}
         for path in sorted(src.rglob("*.rs")):
-            relative = path.relative_to(src)
-            if crate == "emby-api" and (
-                path.name in {"tests.rs", "test_mock.rs"} or "tests" in relative.parts
-            ):
+            words, lines = lex(path.read_text(encoding="utf-8"))
+            pairs = delimiter_pairs(words)
+            findings[path] = scan_source(words, lines, pairs, crate)
+            if crate == "emby-api":
+                directory = path.parent
+                if path.name != "mod.rs" and path not in (src / "lib.rs", src / "main.rs"):
+                    directory = path.with_suffix("")
+                modules[path] = list(module_declarations(words, pairs, directory, path.parent))
+
+        excluded = test_only_modules(src, modules)
+        for path, (references, lines) in findings.items():
+            if path in excluded:
                 continue
-            references, lines = scan_source(path.read_text(encoding="utf-8"), crate)
             for line, name in references:
                 yield path, line, rule, f"{crate} must not reference {name}"
-            if crate == "emby-api" and relative.parts[0] == "routes":
+            if crate == "emby-api" and path.relative_to(src).parts[0] == "routes":
                 exemptions.extend((path, line) for line in lines)
 
     if len(exemptions) > ceiling:

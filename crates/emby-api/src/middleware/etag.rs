@@ -70,6 +70,7 @@ fn is_eligible_response(response: &Response) -> bool {
     let headers = response.headers();
     response.status() == StatusCode::OK
         && !headers.contains_key(header::ETAG)
+        && !headers.contains_key(header::CONTENT_ENCODING)
         && response.body().size_hint().lower() <= MAX_JSON_ETAG_BYTES as u64
         && headers
             .get(header::CONTENT_TYPE)
@@ -155,7 +156,8 @@ pub(crate) fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
 
 fn merged_vary_header(headers: &HeaderMap) -> HeaderValue {
     // Include Accept-Encoding on the 304 too, where compression won't add it.
-    const VARY: &str = "X-Emby-Authorization, X-Emby-Token, Authorization, Accept-Encoding";
+    const VARY: &str =
+        "X-Emby-Authorization, X-Emby-Token, X-MediaBrowser-Token, Authorization, Accept-Encoding";
     if !headers.contains_key(header::VARY) {
         return HeaderValue::from_static(VARY);
     }
@@ -268,6 +270,7 @@ mod tests {
         for name in [
             "x-emby-authorization",
             "x-emby-token",
+            "x-mediabrowser-token",
             "authorization",
             "accept-encoding",
         ] {
@@ -301,7 +304,6 @@ mod tests {
                     Response::builder()
                         .header(header::CONTENT_TYPE, "Application/JSON ; charset=utf-8")
                         .header(header::CONTENT_LENGTH, JSON.len())
-                        .header(header::CONTENT_ENCODING, "identity")
                         .header(header::DATE, DATE)
                         .header(header::EXPIRES, DATE)
                         .header(header::CONTENT_LOCATION, "/catalog")
@@ -410,6 +412,31 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert!(!response.headers().contains_key(header::ETAG));
         assert!(body_bytes(response).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn etag_middleware_passes_through_pre_encoded_json() {
+        let json = format!(r#"{{"name":"{}"}}"#, "x".repeat(2048));
+        let encoded = Router::new()
+            .route(
+                "/",
+                get(move || async move { json_response(Body::from(json)) }),
+            )
+            .layer(CompressionLayer::new().gzip(true));
+        let app = encoded
+            .clone()
+            .layer(middleware::from_fn(json_etag_middleware));
+        let gzip = || Request::get("/").header(header::ACCEPT_ENCODING, "gzip");
+        let original = body_bytes(send(&encoded, gzip()).await).await;
+        assert!(original.starts_with(&[0x1f, 0x8b]));
+
+        for request in [gzip(), gzip().header(header::IF_NONE_MATCH, "*")] {
+            let response = send(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+            assert!(!response.headers().contains_key(header::ETAG));
+            assert_eq!(body_bytes(response).await, original);
+        }
     }
 
     #[tokio::test]

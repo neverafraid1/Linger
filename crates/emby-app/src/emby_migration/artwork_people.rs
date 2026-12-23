@@ -520,6 +520,7 @@ pub(super) async fn import_user(
     source_server_id: &str,
     source_library_targets: &HashMap<String, i64>,
     explicit_target_user_id: Option<Uuid>,
+    cancel_rx: &mut ImportCancellation,
 ) -> AppResult<UserImportOutcome> {
     // 1. Explicit mapping to an existing Linlang user: NEVER mutate credentials,
     //    enabled state, policy, configuration, or avatar.
@@ -587,7 +588,7 @@ pub(super) async fn import_user(
     )
     .await?;
     if source_user.primary_image_tag.is_some()
-        && let Err(error) = import_user_image(state, source, source_user, user_id).await
+        && let Err(error) = import_user_image(state, source, source_user, user_id, cancel_rx).await
     {
         // The account itself is valid and intentionally disabled. Do not turn
         // a transient avatar failure into a partially-created import that a
@@ -605,8 +606,10 @@ pub(super) async fn import_user_image(
     source: &SourceEmby,
     source_user: &SourceUser,
     user_id: Uuid,
+    cancel_rx: &mut ImportCancellation,
 ) -> AppResult<()> {
-    let Some(image) = source.image("Users", &source_user.id, "Primary", 0).await? else {
+    let download = source.image("Users", &source_user.id, "Primary", 0);
+    let Some(Some(image)) = until_cancelled(cancel_rx, download).await.transpose()? else {
         return Ok(());
     };
     save_user_image_bytes(
