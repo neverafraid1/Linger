@@ -14,9 +14,13 @@ use axum::{
 use emby_core::{
     error::{AppError, AppResult},
     library_options::effective_library_options,
-    state::{ENHANCEMENTS_SETTING_KEY, EnhancementConfig},
+    state::{ENHANCEMENTS_SETTING_KEY, EnhancementConfig, MediaInfoPersistMode},
 };
-use serde::{Deserialize, Serialize};
+use emby_dto::admin::{
+    BackgroundTriggerResponse, EnhancementGlobalConfig, EnhancementsPayload,
+    LibraryEnhancementEntry, LibraryEnhancementPatch, MediaInfoPersistMode as PersistModeDto,
+    UpdateEnhancementsRequest,
+};
 use serde_json::{Value, json};
 
 use crate::middleware::auth::AuthenticatedUser;
@@ -39,59 +43,47 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct LibraryEnhancementEntry {
-    pub id: String,
-    pub name: String,
-    pub collection_type: String,
-    pub extract_media_info: bool,
-    pub refresh_metadata: bool,
-    pub marker_detection: bool,
-    pub marker_detection_on_scan: bool,
-    pub chapter_image_extraction: bool,
-    pub chapter_image_extraction_on_scan: bool,
-    pub thumbnail_interval_seconds: i64,
+fn global_config_view(cfg: &EnhancementConfig) -> EnhancementGlobalConfig {
+    EnhancementGlobalConfig {
+        media_info_concurrency: cfg.media_info_concurrency,
+        metadata_scrape_concurrency: cfg.metadata_scrape_concurrency,
+        marker_detection_concurrency: cfg.marker_detection_concurrency,
+        extract_remote_strm_media_info: cfg.extract_remote_strm_media_info,
+        remote_strm_probe_interval_ms: cfg.remote_strm_probe_interval_ms,
+        prefer_strm_mediainfo_sidecar: cfg.prefer_strm_mediainfo_sidecar,
+        persist_media_info_mode: match cfg.persist_media_info_mode {
+            MediaInfoPersistMode::Off => PersistModeDto::Off,
+            MediaInfoPersistMode::Central => PersistModeDto::Central,
+            MediaInfoPersistMode::Alongside => PersistModeDto::Alongside,
+        },
+        enable_chinese_search: cfg.enable_chinese_search,
+        enable_pinyin_sort: cfg.enable_pinyin_sort,
+        enable_episode_catch_up: cfg.enable_episode_catch_up,
+        episode_catch_up_lookback_days: cfg.episode_catch_up_lookback_days,
+        episode_catch_up_refresh_non_chinese_titles: cfg
+            .episode_catch_up_refresh_non_chinese_titles,
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct EnhancementsPayload {
-    pub global: EnhancementConfig,
-    pub libraries: Vec<LibraryEnhancementEntry>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct UpdateEnhancementsRequest {
-    global: Option<EnhancementConfig>,
-    libraries: Option<Vec<LibraryEnhancementPatch>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct LibraryEnhancementPatch {
-    #[serde(deserialize_with = "deserialize_id_string")]
-    id: String,
-    extract_media_info: Option<bool>,
-    refresh_metadata: Option<bool>,
-    marker_detection: Option<bool>,
-    marker_detection_on_scan: Option<bool>,
-    chapter_image_extraction: Option<bool>,
-    chapter_image_extraction_on_scan: Option<bool>,
-    thumbnail_interval_seconds: Option<i64>,
-}
-
-fn deserialize_id_string<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Value::deserialize(deserializer)? {
-        Value::String(s) => Ok(s),
-        Value::Number(n) => Ok(n.to_string()),
-        other => Err(serde::de::Error::custom(format!(
-            "expected string or numeric library ID, got {other}"
-        ))),
+fn runtime_config(cfg: EnhancementGlobalConfig) -> EnhancementConfig {
+    EnhancementConfig {
+        media_info_concurrency: cfg.media_info_concurrency,
+        metadata_scrape_concurrency: cfg.metadata_scrape_concurrency,
+        marker_detection_concurrency: cfg.marker_detection_concurrency,
+        extract_remote_strm_media_info: cfg.extract_remote_strm_media_info,
+        remote_strm_probe_interval_ms: cfg.remote_strm_probe_interval_ms,
+        prefer_strm_mediainfo_sidecar: cfg.prefer_strm_mediainfo_sidecar,
+        persist_media_info_mode: match cfg.persist_media_info_mode {
+            PersistModeDto::Off => MediaInfoPersistMode::Off,
+            PersistModeDto::Central => MediaInfoPersistMode::Central,
+            PersistModeDto::Alongside => MediaInfoPersistMode::Alongside,
+        },
+        enable_chinese_search: cfg.enable_chinese_search,
+        enable_pinyin_sort: cfg.enable_pinyin_sort,
+        enable_episode_catch_up: cfg.enable_episode_catch_up,
+        episode_catch_up_lookback_days: cfg.episode_catch_up_lookback_days,
+        episode_catch_up_refresh_non_chinese_titles: cfg
+            .episode_catch_up_refresh_non_chinese_titles,
     }
 }
 
@@ -118,7 +110,7 @@ fn build_library_entry(lib: &emby_db::models::LibraryRow) -> LibraryEnhancementE
 }
 
 async fn load_enhancements_payload(state: &ApiState) -> AppResult<EnhancementsPayload> {
-    let global = state.runtime_config.read().await.enhancements.clone();
+    let global = global_config_view(&state.runtime_config.read().await.enhancements);
     let libs = emby_db::repo::libraries::get_all(&state.db).await?;
     let libraries = libs.iter().map(build_library_entry).collect();
     Ok(EnhancementsPayload { global, libraries })
@@ -160,7 +152,7 @@ async fn update_enhancements(
 
     let global_update = match body.global {
         Some(global) => {
-            let sanitized = global.sanitized();
+            let sanitized = runtime_config(global).sanitized();
             let serialized = serde_json::to_string(&sanitized).map_err(|e| {
                 AppError::InternalError(format!("Failed to serialize enhancements: {e}"))
             })?;
@@ -278,14 +270,6 @@ async fn update_enhancements(
     Ok(Json(load_enhancements_payload(&state).await?))
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct BackgroundTriggerResponse {
-    started: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-}
-
 struct AtomicFlagResetGuard(Arc<AtomicBool>);
 
 impl Drop for AtomicFlagResetGuard {
@@ -370,5 +354,31 @@ async fn trigger_catch_up_refresh(
         emby_db::repo::tasks::StartTaskResult::NotFound => Err(AppError::InternalError(
             "Catch-up scheduled task registration missing".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_dto_preserves_runtime_defaults_and_persistence_modes() -> serde_json::Result<()> {
+        for mode in ["off", "central", "alongside"] {
+            let partial = json!({
+                "PersistMediaInfoMode": mode,
+                "MediaInfoConcurrency": 25,
+                "EnablePinyinSort": false,
+            });
+            let original: EnhancementConfig = serde_json::from_value(partial.clone())?;
+            let dto: EnhancementGlobalConfig = serde_json::from_value(partial)?;
+            let config = runtime_config(dto);
+            assert_eq!(config, original);
+            let saved = config.sanitized();
+            assert_eq!(
+                serde_json::to_value(global_config_view(&saved))?,
+                serde_json::to_value(saved)?
+            );
+        }
+        Ok(())
     }
 }

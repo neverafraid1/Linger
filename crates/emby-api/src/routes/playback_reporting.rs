@@ -21,10 +21,18 @@ use emby_core::{
     playback_reporting::PlaybackReportingConfig,
 };
 use emby_db::repo::playback_reporting::{
-    BreakdownDimension, PlaybackHistoryFilter, PlaybackStatsFilter, clamp_tz_offset_mins,
+    AssetBucketRow, BreakdownDimension, BreakdownRow, DailyTotalRow, MediaRankingRow,
+    PlaybackHistoryFilter, PlaybackStatsFilter, UserActivitySummaryRow, clamp_tz_offset_mins,
     normalize_user_id_raw, uuid_to_raw,
 };
-use serde::{Deserialize, Serialize};
+use emby_dto::admin::{
+    LibraryAssetBucket, LibraryAssetSummary, PlaybackBreakdownItem, PlaybackDailyPoint,
+    PlaybackHistoryEntry, PlaybackHistoryPage, PlaybackHistoryQuery, PlaybackMediaRank,
+    PlaybackStatsCleanupRequest, PlaybackStatsCleanupResult, PlaybackStatsSettings,
+    PlaybackStatsSummary, PlaybackStatsSummaryQuery, PlaybackStatsTotals, PlaybackStatsUserOption,
+    PlaybackUserRank, UpdatePlaybackStatsSettingsPayload,
+};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
@@ -812,19 +820,6 @@ async fn emby_session_list(
 
 // ── Linlang Admin UI `/Linlang/PlaybackStats/*` Handlers ────────
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct AdminSummaryQuery {
-    #[serde(alias = "days")]
-    days: Option<i32>,
-    #[serde(alias = "userId", alias = "user_id")]
-    user_id: Option<String>,
-    #[serde(alias = "itemType", alias = "item_type")]
-    item_type: Option<String>,
-    #[serde(alias = "tzOffsetMinutes", alias = "tz_offset_minutes")]
-    tz_offset_minutes: Option<i32>,
-}
-
 type AdminDateBounds = (
     Option<NaiveDate>,
     Option<NaiveDate>,
@@ -849,11 +844,101 @@ fn build_admin_date_bounds(days: Option<i32>, tz_offset_mins: i32) -> AppResult<
     ))
 }
 
+fn daily_trend(
+    rows: Vec<DailyTotalRow>,
+    from_date: Option<NaiveDate>,
+    to_date: Option<NaiveDate>,
+) -> Vec<PlaybackDailyPoint> {
+    let (Some(mut day), Some(end)) = (from_date, to_date) else {
+        return rows
+            .into_iter()
+            .map(|row| PlaybackDailyPoint {
+                date: row.day,
+                play_count: row.play_count,
+                duration_secs: row.total_duration_secs,
+            })
+            .collect();
+    };
+
+    // Zero-fill missing days only for a finite window.
+    let totals: HashMap<_, _> = rows
+        .into_iter()
+        .map(|row| (row.day, (row.play_count, row.total_duration_secs)))
+        .collect();
+    let mut points = Vec::new();
+    while day <= end {
+        let date = day.format("%Y-%m-%d").to_string();
+        let (play_count, duration_secs) = totals.get(&date).copied().unwrap_or_default();
+        points.push(PlaybackDailyPoint {
+            date,
+            play_count,
+            duration_secs,
+        });
+        day += ChronoDuration::days(1);
+    }
+    points
+}
+
+async fn available_users(state: &ApiState) -> AppResult<Vec<PlaybackStatsUserOption>> {
+    let users = emby_db::repo::users::get_all(&state.db).await?;
+    Ok(users
+        .into_iter()
+        .map(|user| PlaybackStatsUserOption {
+            id: uuid_to_raw(user.id),
+            name: user.name,
+        })
+        .collect())
+}
+
+fn top_users(mut rows: Vec<UserActivitySummaryRow>) -> Vec<PlaybackUserRank> {
+    rows.sort_by_key(|row| std::cmp::Reverse(row.total_time_secs));
+    rows.into_iter()
+        .take(10)
+        .map(|row| PlaybackUserRank {
+            user_id: row.user_id_raw,
+            user_name: row.user_name,
+            play_count: row.total_count,
+            duration_secs: row.total_time_secs,
+            last_played_at: row.latest_date,
+            last_item_name: row.latest_item_name,
+        })
+        .collect()
+}
+
+fn breakdown(rows: Vec<BreakdownRow>) -> Vec<PlaybackBreakdownItem> {
+    rows.into_iter()
+        .take(10)
+        .map(|row| PlaybackBreakdownItem {
+            label: row.label,
+            count: row.count,
+            duration_secs: row.time_secs,
+        })
+        .collect()
+}
+
+fn media_ranking(rows: Vec<MediaRankingRow>) -> Vec<PlaybackMediaRank> {
+    rows.into_iter()
+        .map(|row| PlaybackMediaRank {
+            label: row.label,
+            item_id: row.item_id.map(|id| id.to_string()).unwrap_or_default(),
+            count: row.count,
+            duration_secs: row.time_secs,
+        })
+        .collect()
+}
+
+fn asset_bucket(row: AssetBucketRow) -> LibraryAssetBucket {
+    LibraryAssetBucket {
+        label: row.label,
+        count: row.count,
+    }
+}
+
 async fn admin_summary(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<AdminSummaryQuery>,
-) -> AppResult<impl IntoResponse> {
+    Query(q): Query<PlaybackStatsSummaryQuery>,
+) -> AppResult<Json<PlaybackStatsSummary>> {
     require_admin(&auth)?;
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
     let (from_date, to_date, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
@@ -919,90 +1004,8 @@ async fn admin_summary(
         emby_db::repo::playback_reporting::query_type_filter_list(&state.db),
     )?;
 
-    // Zero-fill daily trend when a finite day window is selected.
-    let daily_trend: Vec<Value> = if let (Some(from), Some(to)) = (from_date, to_date) {
-        let map: HashMap<String, (i64, i64)> = daily_raw
-            .into_iter()
-            .map(|r| (r.day, (r.play_count, r.total_duration_secs)))
-            .collect();
-        let mut out = Vec::new();
-        let mut cur = from;
-        while cur <= to {
-            let key = cur.format("%Y-%m-%d").to_string();
-            let (plays, secs) = map.get(&key).copied().unwrap_or((0, 0));
-            out.push(json!({
-                "Date": key,
-                "PlayCount": plays,
-                "DurationSecs": secs,
-            }));
-            cur += ChronoDuration::days(1);
-        }
-        out
-    } else {
-        daily_raw
-            .into_iter()
-            .map(|r| {
-                json!({
-                    "Date": r.day,
-                    "PlayCount": r.play_count,
-                    "DurationSecs": r.total_duration_secs,
-                })
-            })
-            .collect()
-    };
-
-    let all_users = emby_db::repo::users::get_all(&state.db).await?;
-    let user_options: Vec<Value> = all_users
-        .into_iter()
-        .map(|u| json!({ "Id": uuid_to_raw(u.id), "Name": u.name }))
-        .collect();
-
-    let mut top_users: Vec<Value> = user_rows
-        .into_iter()
-        .map(|u| {
-            json!({
-                "UserId": u.user_id_raw,
-                "UserName": u.user_name,
-                "PlayCount": u.total_count,
-                "DurationSecs": u.total_time_secs,
-                "LastPlayedAt": u.latest_date,
-                "LastItemName": u.latest_item_name,
-            })
-        })
-        .collect();
-    top_users.sort_by(|a, b| {
-        let tb = b["DurationSecs"].as_i64().unwrap_or(0);
-        let ta = a["DurationSecs"].as_i64().unwrap_or(0);
-        tb.cmp(&ta)
-    });
-    top_users.truncate(10);
-
-    let map_breakdown = |rows: Vec<emby_db::repo::playback_reporting::BreakdownRow>| -> Vec<Value> {
-        rows.into_iter()
-            .take(10)
-            .map(|r| {
-                json!({
-                    "Label": r.label,
-                    "Count": r.count,
-                    "DurationSecs": r.time_secs,
-                })
-            })
-            .collect()
-    };
-
-    let map_ranking =
-        |rows: Vec<emby_db::repo::playback_reporting::MediaRankingRow>| -> Vec<Value> {
-            rows.into_iter()
-                .map(|r| {
-                    json!({
-                        "Label": r.label,
-                        "ItemId": r.item_id.map(|id| id.to_string()).unwrap_or_default(),
-                        "Count": r.count,
-                        "DurationSecs": r.time_secs,
-                    })
-                })
-                .collect()
-        };
+    let daily_trend = daily_trend(daily_raw, from_date, to_date);
+    let users = available_users(&state).await?;
 
     // Hide Movie/Episode ranking sections only when user explicitly filtered
     // exclusively to an incompatible media type.
@@ -1011,70 +1014,61 @@ async fn admin_summary(
     let show_episodes =
         item_types.is_empty() || item_types.iter().any(|t| t.eq_ignore_ascii_case("Episode"));
 
-    Ok(Json(json!({
-        "Enabled": cfg.enabled,
-        "Totals": {
-            "TotalPlays": totals.total_plays,
-            "TotalDurationSecs": totals.total_duration_secs,
-            "ActiveUsers": totals.active_users,
-            "DirectPlayCount": totals.direct_play_count,
-            "DirectStreamCount": totals.direct_stream_count,
-            "TranscodeCount": totals.transcode_count,
-            "OtherMethodCount": totals.other_method_count,
+    Ok(Json(PlaybackStatsSummary {
+        enabled: cfg.enabled,
+        totals: PlaybackStatsTotals {
+            total_plays: totals.total_plays,
+            total_duration_secs: totals.total_duration_secs,
+            active_users: totals.active_users,
+            direct_play_count: totals.direct_play_count,
+            direct_stream_count: totals.direct_stream_count,
+            transcode_count: totals.transcode_count,
+            other_method_count: totals.other_method_count,
         },
-        "DailyTrend": daily_trend,
-        "HourlyHeatmap": hourly_heatmap,
-        "TopMovies": if show_movies { map_ranking(top_movies) } else { Vec::new() },
-        "TopShows": if show_episodes { map_ranking(top_shows) } else { Vec::new() },
-        "TopUsers": top_users,
-        "ByClient": map_breakdown(by_client),
-        "ByDevice": map_breakdown(by_device),
-        "ByMethod": map_breakdown(by_method),
-        "ByItemType": map_breakdown(by_item_type),
-        "LibraryAssets": {
-            "MovieCount": library_assets.movie_count,
-            "SeriesCount": library_assets.series_count,
-            "EpisodeCount": library_assets.episode_count,
-            "TotalRuntimeTicks": library_assets.total_runtime_ticks,
-            "LocalStorageBytes": library_assets.local_storage_bytes,
-            "ByResolution": library_assets.by_resolution.into_iter().map(|b| json!({ "Label": b.label, "Count": b.count })).collect::<Vec<_>>(),
-            "ByVideoCodec": library_assets.by_video_codec.into_iter().map(|b| json!({ "Label": b.label, "Count": b.count })).collect::<Vec<_>>(),
+        daily_trend,
+        hourly_heatmap,
+        top_movies: if show_movies {
+            media_ranking(top_movies)
+        } else {
+            Vec::new()
         },
-        "Users": user_options,
-        "ItemTypes": available_types,
-    })))
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct AdminHistoryQuery {
-    #[serde(alias = "days")]
-    days: Option<i32>,
-    #[serde(alias = "userId", alias = "user_id")]
-    user_id: Option<String>,
-    #[serde(alias = "itemType", alias = "item_type")]
-    item_type: Option<String>,
-    #[serde(alias = "search")]
-    search: Option<String>,
-    #[serde(alias = "client")]
-    client: Option<String>,
-    #[serde(alias = "device")]
-    device: Option<String>,
-    #[serde(alias = "remoteAddress", alias = "remote_address")]
-    remote_address: Option<String>,
-    #[serde(alias = "tzOffsetMinutes", alias = "tz_offset_minutes")]
-    tz_offset_minutes: Option<i32>,
-    #[serde(alias = "startIndex", alias = "start_index")]
-    start_index: Option<i64>,
-    #[serde(alias = "limit")]
-    limit: Option<i64>,
+        top_shows: if show_episodes {
+            media_ranking(top_shows)
+        } else {
+            Vec::new()
+        },
+        top_users: top_users(user_rows),
+        by_client: breakdown(by_client),
+        by_device: breakdown(by_device),
+        by_method: breakdown(by_method),
+        by_item_type: breakdown(by_item_type),
+        library_assets: LibraryAssetSummary {
+            movie_count: library_assets.movie_count,
+            series_count: library_assets.series_count,
+            episode_count: library_assets.episode_count,
+            total_runtime_ticks: library_assets.total_runtime_ticks,
+            local_storage_bytes: library_assets.local_storage_bytes,
+            by_resolution: library_assets
+                .by_resolution
+                .into_iter()
+                .map(asset_bucket)
+                .collect(),
+            by_video_codec: library_assets
+                .by_video_codec
+                .into_iter()
+                .map(asset_bucket)
+                .collect(),
+        },
+        users,
+        item_types: available_types,
+    }))
 }
 
 async fn admin_history(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<AdminHistoryQuery>,
-) -> AppResult<impl IntoResponse> {
+    Query(q): Query<PlaybackHistoryQuery>,
+) -> AppResult<Json<PlaybackHistoryPage>> {
     require_admin(&auth)?;
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
     let (_, _, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
@@ -1102,32 +1096,30 @@ async fn admin_history(
     };
     let (rows, total) =
         emby_db::repo::playback_reporting::query_history_page(&state.db, &filter).await?;
-    let items: Vec<Value> = rows
+    let items = rows
         .into_iter()
-        .map(|r| {
-            json!({
-                "Id": r.id,
-                "StartedAt": r.started_at,
-                "UserId": r.user_id_raw,
-                "UserName": r.user_name,
-                "ItemId": r.item_id.map(|id| id.to_string()).unwrap_or_default(),
-                "ItemType": r.item_type,
-                "ItemName": r.item_name,
-                "SeriesName": r.series_name,
-                "PlaybackMethod": r.playback_method,
-                "ClientName": r.client_name,
-                "DeviceName": r.device_name,
-                "RemoteAddress": r.remote_address,
-                "PlayDurationSecs": r.play_duration_secs,
-                "PauseDurationSecs": r.pause_duration_secs,
-                "NetDurationSecs": r.net_duration_secs,
-            })
+        .map(|row| PlaybackHistoryEntry {
+            id: row.id,
+            started_at: row.started_at,
+            user_id: row.user_id_raw,
+            user_name: row.user_name,
+            item_id: row.item_id.map(|id| id.to_string()).unwrap_or_default(),
+            item_type: row.item_type,
+            item_name: row.item_name,
+            series_name: row.series_name,
+            playback_method: row.playback_method,
+            client_name: row.client_name,
+            device_name: row.device_name,
+            remote_address: row.remote_address,
+            play_duration_secs: row.play_duration_secs,
+            pause_duration_secs: row.pause_duration_secs,
+            net_duration_secs: row.net_duration_secs,
         })
         .collect();
-    Ok(Json(json!({
-        "Items": items,
-        "TotalRecordCount": total,
-    })))
+    Ok(Json(PlaybackHistoryPage {
+        items,
+        total_record_count: total,
+    }))
 }
 
 async fn admin_delete_history_item(
@@ -1145,55 +1137,37 @@ async fn admin_delete_history_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct AdminSettingsDto {
-    enabled: bool,
-    retention_days: i32,
-    ignore_short_plays: bool,
-    min_duration_secs: i32,
+fn settings_view(
+    cfg: PlaybackReportingConfig,
     ignored_user_ids: Vec<String>,
-    available_users: Vec<Value>,
-}
-
-async fn admin_get_settings(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
-    require_admin(&auth)?;
-    let cfg = state.playback_reporting.get_config().await;
-    let ignored_user_ids = emby_db::repo::playback_reporting::list_ignored_users(&state.db).await?;
-    let available_users: Vec<Value> = emby_db::repo::users::get_all(&state.db)
-        .await?
-        .into_iter()
-        .map(|u| json!({ "Id": uuid_to_raw(u.id), "Name": u.name }))
-        .collect();
-    Ok(Json(AdminSettingsDto {
+    available_users: Option<Vec<PlaybackStatsUserOption>>,
+) -> PlaybackStatsSettings {
+    PlaybackStatsSettings {
         enabled: cfg.enabled,
         retention_days: cfg.retention_days,
         ignore_short_plays: cfg.ignore_short_plays,
         min_duration_secs: cfg.min_duration_secs,
         ignored_user_ids,
         available_users,
-    }))
+    }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct AdminUpdateSettingsBody {
-    enabled: bool,
-    retention_days: i32,
-    ignore_short_plays: bool,
-    min_duration_secs: i32,
-    #[serde(default)]
-    ignored_user_ids: Option<Vec<String>>,
+async fn admin_get_settings(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+) -> AppResult<Json<PlaybackStatsSettings>> {
+    require_admin(&auth)?;
+    let cfg = state.playback_reporting.get_config().await;
+    let ignored_user_ids = emby_db::repo::playback_reporting::list_ignored_users(&state.db).await?;
+    let users = available_users(&state).await?;
+    Ok(Json(settings_view(cfg, ignored_user_ids, Some(users))))
 }
 
 async fn admin_update_settings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<AdminUpdateSettingsBody>,
-) -> AppResult<impl IntoResponse> {
+    Json(body): Json<UpdatePlaybackStatsSettingsPayload>,
+) -> AppResult<Json<PlaybackStatsSettings>> {
     require_admin(&auth)?;
     let next = PlaybackReportingConfig {
         enabled: body.enabled,
@@ -1211,26 +1185,14 @@ async fn admin_update_settings(
         )
         .await?;
     let ignored_user_ids = emby_db::repo::playback_reporting::list_ignored_users(&state.db).await?;
-    Ok(Json(json!({
-        "Enabled": saved.enabled,
-        "RetentionDays": saved.retention_days,
-        "IgnoreShortPlays": saved.ignore_short_plays,
-        "MinDurationSecs": saved.min_duration_secs,
-        "IgnoredUserIds": ignored_user_ids,
-    })))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct AdminCleanupBody {
-    mode: String,
+    Ok(Json(settings_view(saved, ignored_user_ids, None)))
 }
 
 async fn admin_cleanup(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<AdminCleanupBody>,
-) -> AppResult<impl IntoResponse> {
+    Json(body): Json<PlaybackStatsCleanupRequest>,
+) -> AppResult<Json<PlaybackStatsCleanupResult>> {
     require_admin(&auth)?;
     let deleted = match body.mode.trim().to_ascii_lowercase().as_str() {
         "expired" => {
@@ -1254,12 +1216,46 @@ async fn admin_cleanup(
             )));
         }
     };
-    Ok(Json(json!({ "DeletedCount": deleted })))
+    Ok(Json(PlaybackStatsCleanupResult {
+        deleted_count: deleted,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admin_trend_fills_only_bounded_windows() -> Result<(), Box<dyn std::error::Error>> {
+        let rows = vec![DailyTotalRow {
+            day: "2024-03-01".into(),
+            play_count: 2,
+            total_duration_secs: 180,
+        }];
+        let from = "2024-02-29".parse::<NaiveDate>()?;
+        let to = "2024-03-01".parse::<NaiveDate>()?;
+        let point = json!({"Date": "2024-03-01", "PlayCount": 2, "DurationSecs": 180});
+        assert_eq!(
+            serde_json::to_value(daily_trend(rows.clone(), Some(from), Some(to)))?,
+            json!([{"Date": "2024-02-29", "PlayCount": 0, "DurationSecs": 0}, point])
+        );
+        assert_eq!(
+            serde_json::to_value(daily_trend(rows, None, None))?,
+            json!([point])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn admin_settings_distinguish_no_users_from_omitted_users() -> serde_json::Result<()> {
+        let cfg = PlaybackReportingConfig::default();
+        let get = serde_json::to_value(settings_view(cfg.clone(), vec![], Some(vec![])))?;
+        let post = serde_json::to_value(settings_view(cfg, vec![], None))?;
+        assert_eq!(get["AvailableUsers"], json!([]));
+        assert!(post.get("AvailableUsers").is_none());
+        assert_eq!(post["IgnoredUserIds"], json!([]));
+        Ok(())
+    }
 
     #[test]
     fn local_day_uses_next_midnight_as_exclusive_end() -> AppResult<()> {

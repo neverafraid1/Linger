@@ -1059,7 +1059,7 @@ async fn get_configuration(
 async fn get_metadata_provider_settings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
+) -> AppResult<Json<emby_dto::admin::MetadataProviderSettings>> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let settings = emby_db::repo::settings::get_all(&state.db).await?;
     let tmdb = configured_secret(&settings, "tmdb_api_key");
@@ -1069,21 +1069,21 @@ async fn get_metadata_provider_settings(
     let opensubtitles_password = configured_secret(&settings, "opensubtitles_password");
     let opensubtitles_username = configured_secret(&settings, "opensubtitles_username");
     let configured_username = opensubtitles_username.is_some();
-    Ok(Json(json!({
-        "TmdbApiKey": masked_secret(&tmdb),
-        "TmdbApiKeyConfigured": tmdb.is_some(),
-        "TvdbApiKey": masked_secret(&tvdb),
-        "TvdbApiKeyConfigured": tvdb.is_some(),
-        "FanartApiKey": masked_secret(&fanart),
-        "FanartApiKeyConfigured": fanart.is_some(),
-        "OpenSubtitlesApiKey": masked_secret(&opensubtitles),
-        "OpenSubtitlesApiKeyConfigured": opensubtitles.is_some(),
-        "OpenSubtitlesUsername": opensubtitles_username.unwrap_or_default(),
-        "OpenSubtitlesUsernameConfigured": configured_username,
-        "OpenSubtitlesPassword": masked_secret(&opensubtitles_password),
-        "OpenSubtitlesPasswordConfigured": opensubtitles_password.is_some(),
-        "HttpProxy": settings.get("http_proxy").cloned().unwrap_or_default(),
-    })))
+    Ok(Json(emby_dto::admin::MetadataProviderSettings {
+        tmdb_api_key: masked_secret(&tmdb).map(str::to_owned),
+        tmdb_api_key_configured: tmdb.is_some(),
+        tvdb_api_key: masked_secret(&tvdb).map(str::to_owned),
+        tvdb_api_key_configured: tvdb.is_some(),
+        fanart_api_key: masked_secret(&fanart).map(str::to_owned),
+        fanart_api_key_configured: fanart.is_some(),
+        open_subtitles_api_key: masked_secret(&opensubtitles).map(str::to_owned),
+        open_subtitles_api_key_configured: opensubtitles.is_some(),
+        open_subtitles_username: opensubtitles_username.unwrap_or_default(),
+        open_subtitles_username_configured: configured_username,
+        open_subtitles_password: masked_secret(&opensubtitles_password).map(str::to_owned),
+        open_subtitles_password_configured: opensubtitles_password.is_some(),
+        http_proxy: settings.get("http_proxy").cloned().unwrap_or_default(),
+    }))
 }
 
 #[expect(

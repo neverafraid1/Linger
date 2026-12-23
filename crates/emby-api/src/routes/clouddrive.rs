@@ -10,13 +10,16 @@ use axum::{
 use emby_clouddrive::{
     CLOUDDRIVE_SETTING_KEY, ChangeMonitorStatusDto, CloudAccountsDto, CloudDriveConfig,
     CloudDriveInfoDto, CloudDriveService, DirectPlaybackResultDto, NotifyFolderResultDto,
-    PathMappingsDto, PrefetchStatusDto, ResolveResultDto, TestConnectionResult,
+    PathMappingsDto, PrefetchStatusDto, ResolveResultDto,
 };
 use emby_core::{
     error::{AppError, AppResult},
     linlang_version,
 };
-use serde::{Deserialize, Serialize};
+use emby_dto::admin::{
+    CloudDriveConfigView, CloudDrivePathMapping, CloudDriveTestResult,
+    UpdateCloudDriveConfigPayload,
+};
 use serde_json::Value;
 
 use crate::middleware::auth::AuthenticatedUser;
@@ -46,47 +49,17 @@ pub fn router() -> Router<ApiState> {
         .route("/Linlang/CloudDrive/Test", post(test_connection))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct CloudDriveConfigView {
-    pub cloud_drive_url: String,
-    pub has_api_token: bool,
-    pub username: String,
-    pub has_password: bool,
-    pub enable_library_refresh: bool,
-    pub enable_playback_prefetch: bool,
-    pub prefetch_head_megabytes: i32,
-    pub path_prefix_overrides: String,
-}
-
-impl From<&CloudDriveConfig> for CloudDriveConfigView {
-    fn from(cfg: &CloudDriveConfig) -> Self {
-        Self {
-            cloud_drive_url: cfg.cloud_drive_url.clone(),
-            has_api_token: !cfg.api_token.is_empty(),
-            username: cfg.username.clone(),
-            has_password: !cfg.password.is_empty(),
-            enable_library_refresh: cfg.enable_library_refresh,
-            enable_playback_prefetch: cfg.enable_playback_prefetch,
-            prefetch_head_megabytes: cfg.prefetch_head_megabytes,
-            path_prefix_overrides: cfg.path_prefix_overrides.clone(),
-        }
+fn config_view(cfg: &CloudDriveConfig) -> CloudDriveConfigView {
+    CloudDriveConfigView {
+        cloud_drive_url: cfg.cloud_drive_url.clone(),
+        has_api_token: !cfg.api_token.is_empty(),
+        username: cfg.username.clone(),
+        has_password: !cfg.password.is_empty(),
+        enable_library_refresh: cfg.enable_library_refresh,
+        enable_playback_prefetch: cfg.enable_playback_prefetch,
+        prefetch_head_megabytes: cfg.prefetch_head_megabytes,
+        path_prefix_overrides: cfg.path_prefix_overrides.clone(),
     }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct UpdateCloudDriveConfigRequest {
-    pub cloud_drive_url: Option<String>,
-    pub api_token: Option<String>,
-    pub clear_api_token: Option<bool>,
-    pub username: Option<String>,
-    pub password: Option<String>,
-    pub clear_password: Option<bool>,
-    pub enable_library_refresh: Option<bool>,
-    pub enable_playback_prefetch: Option<bool>,
-    pub prefetch_head_megabytes: Option<i32>,
-    pub path_prefix_overrides: Option<String>,
 }
 
 /// Case-insensitive Emby query parameter extractor supporting form `+` decoding,
@@ -121,7 +94,7 @@ pub(crate) fn parse_bool_flag(value: &str) -> Option<bool> {
 /// validating non-empty URLs.
 pub(crate) fn merge_config_update(
     current: &CloudDriveConfig,
-    patch: UpdateCloudDriveConfigRequest,
+    patch: UpdateCloudDriveConfigPayload,
 ) -> Result<CloudDriveConfig, String> {
     let mut next = current.clone();
     let mut origin_changed = false;
@@ -285,13 +258,13 @@ async fn get_config(
         return Err(AppError::Forbidden("Admin access required".into()));
     }
     let cfg = state.clouddrive.config();
-    Ok(Json(CloudDriveConfigView::from(&cfg)))
+    Ok(Json(config_view(&cfg)))
 }
 
 async fn update_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Json(patch): Json<UpdateCloudDriveConfigRequest>,
+    Json(patch): Json<UpdateCloudDriveConfigPayload>,
 ) -> AppResult<Json<CloudDriveConfigView>> {
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
@@ -304,32 +277,82 @@ async fn update_config(
     })?;
     emby_db::repo::settings::set(&state.db, CLOUDDRIVE_SETTING_KEY, &serialized).await?;
     state.clouddrive.reconfigure(next.clone());
-    Ok(Json(CloudDriveConfigView::from(&next)))
+    Ok(Json(config_view(&next)))
+}
+
+fn test_config_draft(current: CloudDriveConfig, body: &[u8]) -> AppResult<CloudDriveConfig> {
+    if body.is_empty() {
+        return Ok(current);
+    }
+    let patch: UpdateCloudDriveConfigPayload = serde_json::from_slice(body).map_err(|error| {
+        // This endpoint exposes Serde's expected struct name in the JSON validation error.
+        let detail = error.to_string();
+        let location = format!(" at line {} column {}", error.line(), error.column());
+        let expected = format!("expected struct UpdateCloudDriveConfigPayload{location}");
+        let message = match detail.strip_suffix(&expected) {
+            Some(prefix) => {
+                format!("{prefix}expected struct UpdateCloudDriveConfigRequest{location}")
+            }
+            None => detail,
+        };
+        AppError::ValidationError(format!("Invalid request body: {message}"))
+    })?;
+    merge_config_update(&current, patch).map_err(AppError::ValidationError)
 }
 
 async fn test_connection(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     body: Bytes,
-) -> AppResult<Json<TestConnectionResult>> {
+) -> AppResult<Json<CloudDriveTestResult>> {
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let current = state.clouddrive.config();
-    let draft = if body.is_empty() {
-        current
-    } else {
-        let patch: UpdateCloudDriveConfigRequest = serde_json::from_slice(&body)
-            .map_err(|error| AppError::ValidationError(format!("Invalid request body: {error}")))?;
-        merge_config_update(&current, patch).map_err(AppError::ValidationError)?
-    };
-    Ok(Json(CloudDriveService::test_connection(draft).await))
+    let draft = test_config_draft(state.clouddrive.config(), &body)?;
+    let result = CloudDriveService::test_connection(draft).await;
+    Ok(Json(CloudDriveTestResult {
+        ok: result.ok,
+        connected: result.connected,
+        authenticated: result.authenticated,
+        system_ready: result.system_ready,
+        account_name: result.account_name,
+        mount_count: result.mount_count,
+        mappings: result
+            .mappings
+            .into_iter()
+            .map(|mapping| CloudDrivePathMapping {
+                server_prefix: mapping.server_prefix,
+                cloud_path: mapping.cloud_path,
+                is_mounted: mapping.is_mounted,
+                local_mount: mapping.local_mount,
+                read_only: mapping.read_only,
+            })
+            .collect(),
+        error: result.error,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::middleware::path_normalizer::canonicalize_emby_path;
+
+    #[test]
+    fn connection_test_distinguishes_empty_body_patch_and_invalid_json() -> AppResult<()> {
+        let current = CloudDriveConfig {
+            prefetch_head_megabytes: 0,
+            ..Default::default()
+        };
+        assert_eq!(test_config_draft(current.clone(), b"")?, current);
+        let draft = test_config_draft(current.clone(), br#"{"PrefetchHeadMegabytes":12}"#)?;
+        assert_eq!(draft.prefetch_head_megabytes, 12);
+        assert!(matches!(
+            test_config_draft(current, b"null"),
+            Err(AppError::ValidationError(message))
+                if message.contains("expected struct UpdateCloudDriveConfigRequest")
+        ));
+        Ok(())
+    }
 
     #[test]
     fn extract_query_param_handles_case_duplicates_and_comma_doubling() {
@@ -370,7 +393,7 @@ mod tests {
 
         let switched = merge_config_update(
             &current,
-            UpdateCloudDriveConfigRequest {
+            UpdateCloudDriveConfigPayload {
                 cloud_drive_url: Some("http://192.168.1.99:19798".into()),
                 ..Default::default()
             },
@@ -387,7 +410,7 @@ mod tests {
 
         let switched_with_new = merge_config_update(
             &current,
-            UpdateCloudDriveConfigRequest {
+            UpdateCloudDriveConfigPayload {
                 cloud_drive_url: Some("http://192.168.1.99:19798".into()),
                 api_token: Some("new-host-token".into()),
                 ..Default::default()
@@ -401,7 +424,7 @@ mod tests {
         assert!(
             merge_config_update(
                 &current,
-                UpdateCloudDriveConfigRequest {
+                UpdateCloudDriveConfigPayload {
                     cloud_drive_url: Some("http://user:pass@127.0.0.1:19798".into()),
                     ..Default::default()
                 },
@@ -426,7 +449,7 @@ mod tests {
         // Omitting secrets preserves them
         let merged = merge_config_update(
             &current,
-            UpdateCloudDriveConfigRequest {
+            UpdateCloudDriveConfigPayload {
                 prefetch_head_megabytes: Some(32),
                 ..Default::default()
             },
@@ -439,7 +462,7 @@ mod tests {
         // Explicit clear removes them
         let cleared = merge_config_update(
             &current,
-            UpdateCloudDriveConfigRequest {
+            UpdateCloudDriveConfigPayload {
                 clear_api_token: Some(true),
                 password: Some(String::new()),
                 ..Default::default()
@@ -452,7 +475,7 @@ mod tests {
         // Invalid URL scheme rejected
         let bad = merge_config_update(
             &current,
-            UpdateCloudDriveConfigRequest {
+            UpdateCloudDriveConfigPayload {
                 cloud_drive_url: Some("ftp://127.0.0.1:19798".into()),
                 ..Default::default()
             },

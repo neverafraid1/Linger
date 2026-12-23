@@ -18,7 +18,11 @@ use emby_core::{
     state::MediaResourceKind,
 };
 use emby_db::repo::scrobble::ScrobbleAccountOptionsUpdate;
-use serde::{Deserialize, Serialize};
+use emby_dto::admin::{
+    ScrobbleAvailableLibrary, ScrobbleDeviceCodeStart, ScrobbleDevicePollResult,
+    ScrobbleDevicePollStatus, ScrobbleExportReport, ScrobbleImportQuery, ScrobbleImportReport,
+    ScrobbleLogEntry, ScrobbleOptionsPayload, ScrobbleProviderId, ScrobbleStatus,
+};
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -58,73 +62,6 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct ImportQuery {
-    #[serde(alias = "forceFull", alias = "force_full")]
-    force_full: Option<bool>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct AvailableLibraryDto {
-    id: String,
-    name: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct ScrobbleStatusDto {
-    provider: String,
-    display_name: String,
-    configured: bool,
-    connected: bool,
-    enabled: bool,
-    remote_username: Option<String>,
-    supports_collection: bool,
-    scrobble_enabled: bool,
-    sync_manual_playstate: bool,
-    sync_favorites: bool,
-    sync_collection: bool,
-    import_watched_enabled: bool,
-    import_playback_progress: bool,
-    skip_unwatched_import: bool,
-    excluded_library_ids: Vec<String>,
-    available_libraries: Vec<AvailableLibraryDto>,
-    last_sync_at: Option<chrono::DateTime<chrono::Utc>>,
-    last_error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct UpdateOptionsBody {
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default = "default_true")]
-    scrobble_enabled: bool,
-    #[serde(default = "default_true")]
-    sync_manual_playstate: bool,
-    #[serde(default)]
-    sync_favorites: bool,
-    #[serde(default)]
-    sync_collection: bool,
-    #[serde(default = "default_true")]
-    import_watched_enabled: bool,
-    #[serde(default = "default_true")]
-    import_playback_progress: bool,
-    #[serde(default = "default_true")]
-    skip_unwatched_import: bool,
-    #[serde(
-        default,
-        deserialize_with = "crate::resource_ids::deserialize_media_id_vec"
-    )]
-    excluded_library_ids: Vec<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
 fn parse_provider(raw: &str) -> AppResult<ScrobbleProvider> {
     ScrobbleProvider::parse(raw)
         .ok_or_else(|| AppError::NotFound(format!("Unknown scrobble provider '{raw}'")))
@@ -144,7 +81,7 @@ async fn get_status(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> AppResult<Json<ScrobbleStatus>> {
     let provider = parse_provider(&provider_raw)?;
     let user_id = require_interactive_user(&auth)?;
 
@@ -154,13 +91,17 @@ async fn get_status(
     let mut available_libraries = Vec::new();
     for lib in all_libraries {
         if visible_set.contains(&lib.id) {
-            available_libraries.push(AvailableLibraryDto {
+            available_libraries.push(ScrobbleAvailableLibrary {
                 id: lib.id.to_string(),
                 name: lib.name,
             });
         }
     }
 
+    let provider_id = match provider {
+        ScrobbleProvider::Trakt => ScrobbleProviderId::Trakt,
+        ScrobbleProvider::DuckLog => ScrobbleProviderId::DuckLog,
+    };
     let configured = state.scrobble.client.is_configured(provider);
     let account = emby_db::repo::scrobble::get(&state.db, user_id, provider.as_str()).await?;
     let dto = match account {
@@ -171,8 +112,8 @@ async fn get_status(
                 .filter(|id| visible_set.contains(id))
                 .map(ToString::to_string)
                 .collect();
-            ScrobbleStatusDto {
-                provider: provider.as_str().into(),
+            ScrobbleStatus {
+                provider: provider_id,
                 display_name: provider.display_name().into(),
                 configured,
                 connected: true,
@@ -192,8 +133,8 @@ async fn get_status(
                 last_error: acc.last_error,
             }
         }
-        None => ScrobbleStatusDto {
-            provider: provider.as_str().into(),
+        None => ScrobbleStatus {
+            provider: provider_id,
             display_name: provider.display_name().into(),
             configured,
             connected: false,
@@ -220,7 +161,7 @@ async fn start_device_code(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> AppResult<Json<ScrobbleDeviceCodeStart>> {
     let provider = parse_provider(&provider_raw)?;
     let user_id = require_interactive_user(&auth)?;
 
@@ -230,14 +171,20 @@ async fn start_device_code(
         .start_device_flow(&state.inner, user_id, provider)
         .await
         .map_err(|err| err.into_api_error())?;
-    Ok(Json(dto))
+    Ok(Json(ScrobbleDeviceCodeStart {
+        user_code: dto.user_code,
+        verification_url: dto.verification_url,
+        activate_url: dto.activate_url,
+        expires_in: dto.expires_in,
+        interval: dto.interval,
+    }))
 }
 
 async fn poll_device_code(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> AppResult<Json<ScrobbleDevicePollResult>> {
     let provider = parse_provider(&provider_raw)?;
     let user_id = require_interactive_user(&auth)?;
 
@@ -247,7 +194,20 @@ async fn poll_device_code(
         .poll_device_flow(&state.inner, user_id, provider)
         .await
         .map_err(|err| err.into_api_error())?;
-    if result.status == "authorized" {
+    let status = match result.status.as_str() {
+        "pending" => ScrobbleDevicePollStatus::Pending,
+        "authorized" => ScrobbleDevicePollStatus::Authorized,
+        "expired" => ScrobbleDevicePollStatus::Expired,
+        "denied" => ScrobbleDevicePollStatus::Denied,
+        "not_found" => ScrobbleDevicePollStatus::NotFound,
+        "error" => ScrobbleDevicePollStatus::Error,
+        _ => {
+            return Err(AppError::InternalError(
+                "Unknown scrobble device poll status".into(),
+            ));
+        }
+    };
+    if status == ScrobbleDevicePollStatus::Authorized {
         if let Err(err) = state.scrobble.reload(&state.inner).await {
             tracing::warn!(%err, "Failed to reload scrobble cache after authorization");
         }
@@ -259,7 +219,12 @@ async fn poll_device_code(
             .scrobble
             .push_log(user_id, provider, "oauth.connect", true, detail);
     }
-    Ok(Json(result))
+    Ok(Json(ScrobbleDevicePollResult {
+        status,
+        interval: result.interval,
+        remote_username: result.remote_username,
+        error: result.error,
+    }))
 }
 
 async fn disconnect_account(
@@ -303,8 +268,8 @@ async fn update_options(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-    Json(body): Json<UpdateOptionsBody>,
-) -> AppResult<impl IntoResponse> {
+    Json(body): Json<ScrobbleOptionsPayload>,
+) -> AppResult<StatusCode> {
     let provider = parse_provider(&provider_raw)?;
     let user_id = require_interactive_user(&auth)?;
 
@@ -377,8 +342,8 @@ async fn trigger_import(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-    Query(query): Query<ImportQuery>,
-) -> AppResult<impl IntoResponse> {
+    Query(query): Query<ScrobbleImportQuery>,
+) -> AppResult<Json<ScrobbleImportReport>> {
     let provider = parse_provider(&provider_raw)?;
     let user_id = require_interactive_user(&auth)?;
     let force_full = query.force_full.unwrap_or(false);
@@ -393,31 +358,53 @@ async fn trigger_import(
     )
     .await
     .map_err(|err| err.into_api_error())?;
-    Ok(Json(report))
+    Ok(Json(ScrobbleImportReport {
+        movies_marked: report.movies_marked,
+        episodes_marked: report.episodes_marked,
+        unmarked: report.unmarked,
+        progress_updated: report.progress_updated,
+        skipped_unchanged: report.skipped_unchanged,
+    }))
 }
 
 async fn trigger_export(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> AppResult<Json<ScrobbleExportReport>> {
     let provider = parse_provider(&provider_raw)?;
     let user_id = require_interactive_user(&auth)?;
 
     let report = export_user(&state.inner, &state.scrobble, user_id, provider, None)
         .await
         .map_err(|err| err.into_api_error())?;
-    Ok(Json(report))
+    Ok(Json(ScrobbleExportReport {
+        movies_exported: report.movies_exported,
+        episodes_exported: report.episodes_exported,
+        collection_exported: report.collection_exported,
+    }))
 }
 
 async fn get_logs(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
-) -> AppResult<impl IntoResponse> {
+) -> AppResult<Json<Vec<ScrobbleLogEntry>>> {
     let provider = parse_provider(&provider_raw)?;
     let user_id = require_interactive_user(&auth)?;
-    Ok(Json(state.scrobble.get_logs(user_id, provider)))
+    let logs = state
+        .scrobble
+        .get_logs(user_id, provider)
+        .into_iter()
+        .map(|entry| ScrobbleLogEntry {
+            timestamp: entry.timestamp,
+            provider: entry.provider,
+            action: entry.action,
+            success: entry.success,
+            detail: entry.detail,
+        })
+        .collect();
+    Ok(Json(logs))
 }
 
 async fn clear_logs(
