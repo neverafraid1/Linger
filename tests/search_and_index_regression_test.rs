@@ -1,0 +1,785 @@
+//! PG18 regression tests for:
+//! 1. Unified `search_text` superset & `enable_chinese_search` toggle parity
+//!    (Traditional/Simplified/Pinyin/1-character titles/raw-SQL fallback/no path matching).
+//! 2. Trigger-maintained `media_versions.has_subtitles` across all stream mutation paths.
+//! 3. PG18 planner verification for pruned & partialized indexes (and 0 GIN on `media_versions`).
+
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::common::{TestApp, test_pool};
+use emby_db::repo::VisibilityPolicy;
+use emby_db::repo::items::{ItemQuery, MediaItemInsert};
+
+async fn explain_plan(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, sql: &str) -> String {
+    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
+        .fetch_all(&mut **tx)
+        .await
+        .unwrap();
+    rows.into_iter()
+        .map(|(l,)| l)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn movie_insert(
+    library_id: i64,
+    name: &str,
+    path: String,
+    media_streams: serde_json::Value,
+    people: serde_json::Value,
+) -> MediaItemInsert {
+    MediaItemInsert {
+        name: name.to_string(),
+        sort_name: Some(name.to_lowercase()),
+        item_type: "Movie".to_string(),
+        path: Some(path),
+        library_id,
+        container: Some("mkv".to_string()),
+        size: Some(2048),
+        media_sources: json!([]),
+        media_streams,
+        people,
+        genres: json!(["Sci-Fi", "Drama"]),
+        studios: json!([{"Name": "TestStudio"}]),
+        tags: json!(["classic"]),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_search_text_superset_and_chinese_toggle_parity() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (admin_id, token, _) = app
+        .create_and_login_user(&pool, &format!("srch_{suffix}"), true)
+        .await;
+
+    let lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("SearchParityLib_{suffix}"),
+        "movies",
+        &json!([format!("/tmp/search_parity_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let tv_lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("SearchParityTv_{suffix}"),
+        "tvshows",
+        &json!([format!("/tmp/search_parity_tv_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    let trad_actor_key = format!("tmdb:trad-actor-{suffix}");
+    let trad_actor_name = format!("周星馳{suffix}");
+    let path_only_token = format!("RawPathOnlyToken{suffix}");
+
+    // 1. Seed movies via standard repo insert (populates unified search_text)
+    let trad_movie_id = emby_db::repo::items::insert(
+        &pool,
+        &movie_insert(
+            lib_id,
+            "龍珠改",
+            format!("/tmp/search_parity_{suffix}/{path_only_token}/dragon.mkv"),
+            json!([]),
+            json!([{"Id": trad_actor_key, "Name": trad_actor_name, "Type": "Actor"}]),
+        ),
+    )
+    .await
+    .unwrap();
+    emby_db::repo::people::materialize_item_credits(&pool, trad_movie_id)
+        .await
+        .unwrap();
+
+    for (title, fname) in [
+        ("流浪地球", "earth.mkv"),
+        ("X", "single_x.mkv"),
+        ("龙", "single_han.mkv"),
+        ("三体：黑暗森林", "santi.mkv"),
+    ] {
+        emby_db::repo::items::insert(
+            &pool,
+            &movie_insert(
+                lib_id,
+                title,
+                format!("/tmp/search_parity_{suffix}/{fname}"),
+                json!([]),
+                json!([]),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Seed an Episode whose path contains the path-only token (must NOT match SearchTerm)
+    emby_db::repo::items::insert(
+        &pool,
+        &MediaItemInsert {
+            name: "Ordinary Episode".to_string(),
+            sort_name: Some("ordinary episode".to_string()),
+            item_type: "Episode".to_string(),
+            path: Some(format!(
+                "/tmp/search_parity_tv_{suffix}/{path_only_token}_S01E01.mkv"
+            )),
+            library_id: tv_lib_id,
+            container: Some("mkv".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. Raw SQL insert omitting `search_text` -> PG BEFORE INSERT trigger must populate fallback
+    let raw_movie_name = format!("RawSqlMovie{suffix}");
+    let raw_ent_id: i64 = sqlx::query_scalar(
+        "INSERT INTO media_entities (library_id, name, type, is_folder) VALUES ($1, $2, 'Movie', FALSE) RETURNING id",
+    )
+    .bind(lib_id)
+    .bind(&raw_movie_name)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let raw_pres_id: i64 = sqlx::query_scalar(
+        "INSERT INTO media_presentations (entity_id, library_id) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(raw_ent_id)
+    .bind(lib_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media_versions (entity_id, presentation_id, library_id, path, entity_type) VALUES ($1, $2, $3, $4, 'Movie')",
+    )
+    .bind(raw_ent_id)
+    .bind(raw_pres_id)
+    .bind(lib_id)
+    .bind(format!("/tmp/search_parity_{suffix}/raw_sql.mkv"))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Raw SQL person insert omitting `search_text` + credit
+    let raw_actor_key = format!("raw-actor-{suffix}");
+    let raw_actor_name = format!("RawSqlActor{suffix}");
+    sqlx::query("INSERT INTO people (identity_key, name) VALUES ($1, $2)")
+        .bind(&raw_actor_key)
+        .bind(&raw_actor_name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO person_credits (entity_id, library_id, identity_key, name, role, person_type, sort_order) VALUES ($1, $2, $3, $4, 'Lead', 'Actor', 0)",
+    )
+    .bind(raw_ent_id)
+    .bind(lib_id)
+    .bind(&raw_actor_key)
+    .bind(&raw_actor_name)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Collection with Traditional Chinese name
+    let col_name = format!("龍珠合集{suffix}");
+    emby_db::repo::collections::insert(&pool, &col_name, Some(admin_id), false)
+        .await
+        .unwrap();
+
+    let query_names = |term: &str, enable_chinese: bool, libs: Vec<i64>| {
+        let pool = pool.clone();
+        let term = term.to_string();
+        async move {
+            let res = emby_db::repo::items::query_items(
+                &pool,
+                &ItemQuery {
+                    library_ids: Some(libs),
+                    name_contains: Some(term),
+                    enable_chinese_search: enable_chinese,
+                    collapse_media_versions: true,
+                    limit: Some(50),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            res.items.into_iter().map(|r| r.name).collect::<Vec<_>>()
+        }
+    };
+
+    // 3. enable_chinese_search = true parity checks
+    for (term, expected) in [
+        ("龙珠改", "龍珠改"),
+        ("龍珠改", "龍珠改"),
+        ("lzg", "龍珠改"),
+        ("三体 黑暗森林", "三体：黑暗森林"),
+        ("X", "X"),
+        ("龙", "龙"),
+        (raw_movie_name.as_str(), raw_movie_name.as_str()),
+    ] {
+        let got = query_names(term, true, vec![lib_id, tv_lib_id]).await;
+        assert!(
+            got.iter().any(|n| n == expected),
+            "enable_chinese_search=true term={term:?} expected {expected:?}, got {got:?}"
+        );
+    }
+
+    // Path-only token must NOT match Movies or Episodes (Emby-native metadata-only SearchTerm)
+    let path_hits_on = query_names(&path_only_token, true, vec![lib_id, tv_lib_id]).await;
+    assert!(
+        path_hits_on.is_empty(),
+        "SearchTerm must not match raw media_versions.path (chinese=true), got {path_hits_on:?}"
+    );
+    let path_hits_off = query_names(&path_only_token, false, vec![lib_id, tv_lib_id]).await;
+    assert!(
+        path_hits_off.is_empty(),
+        "SearchTerm must not match raw media_versions.path (chinese=false), got {path_hits_off:?}"
+    );
+
+    // 4. enable_chinese_search = false strict parity (no pinyin or T->S leak!)
+    let exact_trad = query_names("龍珠改", false, vec![lib_id]).await;
+    assert_eq!(exact_trad, vec!["龍珠改"]);
+
+    let simp_on_trad_off = query_names("龙珠改", false, vec![lib_id]).await;
+    assert!(
+        !simp_on_trad_off.iter().any(|n| n == "龍珠改"),
+        "enable_chinese_search=false must not match Traditional 龍珠改 with Simplified 龙珠改: {simp_on_trad_off:?}"
+    );
+
+    let pinyin_off = query_names("lzg", false, vec![lib_id]).await;
+    assert!(
+        pinyin_off.is_empty(),
+        "enable_chinese_search=false must not leak pinyin lzg: {pinyin_off:?}"
+    );
+
+    let single_x_off = query_names("X", false, vec![lib_id]).await;
+    assert_eq!(single_x_off, vec!["X"]);
+
+    let raw_sql_off = query_names(&raw_movie_name, false, vec![lib_id]).await;
+    assert_eq!(raw_sql_off, vec![raw_movie_name.clone()]);
+
+    // 5. People search (`people.rs` + `taxonomy.rs`) under both modes
+    let vis = VisibilityPolicy::default();
+    for term in [
+        format!("周星驰{suffix}"),
+        trad_actor_name.clone(),
+        "zxc".to_string(),
+        raw_actor_name.clone(),
+    ] {
+        let people_rows = emby_db::repo::people::list_page_in_libraries(
+            &pool,
+            &[lib_id],
+            vis,
+            Some(&term),
+            true,
+            false,
+            false,
+            0,
+            20,
+        )
+        .await
+        .unwrap();
+        let names: Vec<String> = people_rows.into_iter().map(|p| p.name).collect();
+        let expected = if term == raw_actor_name {
+            &raw_actor_name
+        } else {
+            &trad_actor_name
+        };
+        assert!(
+            names.contains(expected),
+            "people search (chinese=true) term={term:?} expected {expected:?}, got {names:?}"
+        );
+    }
+
+    let people_off_exact = emby_db::repo::people::list_page_in_libraries(
+        &pool,
+        &[lib_id],
+        vis,
+        Some(&trad_actor_name),
+        false,
+        false,
+        false,
+        0,
+        20,
+    )
+    .await
+    .unwrap();
+    assert_eq!(people_off_exact.len(), 1);
+    assert_eq!(people_off_exact[0].name, trad_actor_name);
+
+    let people_off_pinyin = emby_db::repo::people::list_page_in_libraries(
+        &pool,
+        &[lib_id],
+        vis,
+        Some("zxc"),
+        false,
+        false,
+        false,
+        0,
+        20,
+    )
+    .await
+    .unwrap();
+    assert!(
+        people_off_pinyin.is_empty(),
+        "people search (chinese=false) must not leak pinyin"
+    );
+
+    let people_off_simp = emby_db::repo::people::list_page_in_libraries(
+        &pool,
+        &[lib_id],
+        vis,
+        Some(&format!("周星驰{suffix}")),
+        false,
+        false,
+        false,
+        0,
+        20,
+    )
+    .await
+    .unwrap();
+    assert!(
+        people_off_simp.is_empty(),
+        "people search (chinese=false) must not cross-match Simplified onto Traditional"
+    );
+
+    // Taxonomy `list_person_page` parity (verifies taxonomy.rs matched_people CTE)
+    let tax_on = emby_db::repo::taxonomy::list_person_page(
+        &pool,
+        &["Movie"],
+        &[lib_id],
+        None,
+        None,
+        true,
+        None,
+        None,
+        false,
+        Some("zxc"),
+        true,
+        false,
+        0,
+        20,
+    )
+    .await
+    .unwrap();
+    assert!(
+        tax_on
+            .iter()
+            .any(|(name, _)| name.as_deref() == Some(trad_actor_name.as_str())),
+        "taxonomy people search (chinese=true) should match pinyin zxc: {tax_on:?}"
+    );
+    let tax_off = emby_db::repo::taxonomy::list_person_page(
+        &pool,
+        &["Movie"],
+        &[lib_id],
+        None,
+        None,
+        true,
+        None,
+        None,
+        false,
+        Some("zxc"),
+        false,
+        false,
+        0,
+        20,
+    )
+    .await
+    .unwrap();
+    assert!(
+        tax_off.iter().all(|(name, _)| name.is_none()),
+        "taxonomy people search (chinese=false) must not leak pinyin zxc: {tax_off:?}"
+    );
+
+    // Collections (`collections.rs`) parity
+    let col_on =
+        emby_db::repo::collections::list_filtered(&pool, Some(&format!("龙珠合集{suffix}")), true)
+            .await
+            .unwrap();
+    assert!(col_on.iter().any(|c| c.name == col_name));
+    let col_off_exact = emby_db::repo::collections::list_filtered(&pool, Some(&col_name), false)
+        .await
+        .unwrap();
+    assert!(col_off_exact.iter().any(|c| c.name == col_name));
+    let col_off_simp =
+        emby_db::repo::collections::list_filtered(&pool, Some(&format!("龙珠合集{suffix}")), false)
+            .await
+            .unwrap();
+    assert!(!col_off_simp.iter().any(|c| c.name == col_name));
+
+    // Smoke-check HTTP /Users/{id}/Items?SearchTerm=
+    let http_resp: serde_json::Value = app
+        .get(&format!(
+            "/Users/{admin_id}/Items?ParentId={lib_id}&Recursive=true&SearchTerm={path_only_token}"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_resp["Items"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_has_subtitles_trigger_sync_and_filter() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (admin_id, token, _) = app
+        .create_and_login_user(&pool, &format!("sub_{suffix}"), true)
+        .await;
+
+    let lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("SubTriggerLib_{suffix}"),
+        "movies",
+        &json!([format!("/tmp/sub_trigger_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    let movie_a = emby_db::repo::items::insert(
+        &pool,
+        &movie_insert(
+            lib_id,
+            "Movie With Sub",
+            format!("/tmp/sub_trigger_{suffix}/a.mkv"),
+            json!([
+                {"Index": 0, "Type": "Video", "Codec": "hevc"},
+                {"Index": 1, "Type": "Subtitle", "Codec": "srt", "Language": "chi"}
+            ]),
+            json!([]),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let movie_b = emby_db::repo::items::insert(
+        &pool,
+        &movie_insert(
+            lib_id,
+            "Movie Without Sub",
+            format!("/tmp/sub_trigger_{suffix}/b.mkv"),
+            json!([{"Index": 0, "Type": "Video", "Codec": "hevc"}]),
+            json!([]),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let fetch_ids = |has_sub: bool| {
+        let client = app.client.clone();
+        let url = format!(
+            "{}/Users/{admin_id}/Items?ParentId={lib_id}&Recursive=true&IncludeItemTypes=Movie&HasSubtitles={has_sub}",
+            app.base_url
+        );
+        let token = token.clone();
+        async move {
+            let body: serde_json::Value = client
+                .get(&url)
+                .header("X-Emby-Token", &token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut ids: Vec<String> = body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|i| i["Id"].as_str().map(str::to_string))
+                .collect();
+            ids.sort();
+            ids
+        }
+    };
+
+    let mut both = vec![movie_a.to_string(), movie_b.to_string()];
+    both.sort();
+
+    // 1. Initial insert state
+    assert_eq!(fetch_ids(true).await, vec![movie_a.to_string()]);
+    assert_eq!(fetch_ids(false).await, vec![movie_b.to_string()]);
+
+    // 2. update_media_info adds subtitle to B -> false -> true
+    emby_db::repo::items::update_media_info(
+        &pool,
+        movie_b,
+        &json!([]),
+        &json!([
+            {"Index": 0, "Type": "Video", "Codec": "hevc"},
+            {"Index": 1, "Type": "Subtitle", "Codec": "ass", "Language": "eng"}
+        ]),
+        Some("hevc"),
+        None,
+        Some(1920),
+        Some(1080),
+        None,
+        Some("mkv"),
+        Some(2048),
+        Some(72_000_000_000),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fetch_ids(true).await, both);
+    assert!(fetch_ids(false).await.is_empty());
+
+    // 3. edit_media_streams removes subtitle from A -> true -> false
+    emby_db::repo::items::edit_media_streams(&pool, movie_a, |streams| {
+        streams.retain(|s| s.get("Type").and_then(|v| v.as_str()) != Some("Subtitle"));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(fetch_ids(true).await, vec![movie_b.to_string()]);
+    assert_eq!(fetch_ids(false).await, vec![movie_a.to_string()]);
+
+    // 4. invalidate_media_info_for_version clears streams on B -> true -> false
+    emby_db::repo::items::invalidate_media_info_for_version(&pool, movie_b)
+        .await
+        .unwrap();
+    assert!(fetch_ids(true).await.is_empty());
+    assert_eq!(fetch_ids(false).await, both);
+
+    // 5. Malformed non-array JSONB must not raise a trigger error and must yield has_subtitles = FALSE
+    sqlx::query("UPDATE media_versions SET media_streams = '{}'::jsonb WHERE id = $1")
+        .bind(movie_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let flag: bool = sqlx::query_scalar("SELECT has_subtitles FROM media_versions WHERE id = $1")
+        .bind(movie_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!flag);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_pg18_planner_uses_pruned_partial_indexes() {
+    let _app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+
+    // 1. Structural schema assertions via pg_indexes
+    let version_gin_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'media_versions' AND indexdef ILIKE '%USING gin%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        version_gin_count, 0,
+        "media_versions must have 0 GIN indexes after convergence"
+    );
+
+    for dropped in [
+        "media_entities_studios_idx",
+        "media_entities_search_bigram_idx",
+        "media_entities_catalog_search_bigram_idx",
+        "media_entities_parent_sort_name_idx",
+        "media_entities_series_presentation_idx",
+        "people_name_bigram_idx",
+        "media_versions_streams_idx",
+        "media_versions_path_bigram_idx",
+        "media_versions_non_episode_path_bigram_idx",
+        "person_credits_library_identity_idx",
+        "person_credits_library_name_idx",
+    ] {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = $1)",
+        )
+        .bind(dropped)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!exists, "dropped index {dropped} must not exist in schema");
+    }
+
+    let emby_import_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'media_entities_emby_import_idx')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        emby_import_exists,
+        "media_entities_emby_import_idx must be preserved"
+    );
+
+    // Seed rows + ANALYZE so planner statistics exist
+    let lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("PlanIdxLib_{suffix}"),
+        "movies",
+        &json!([format!("/tmp/plan_idx_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let movie_id = emby_db::repo::items::insert(
+        &pool,
+        &movie_insert(
+            lib_id,
+            "Planner Test Movie",
+            format!("/tmp/plan_idx_{suffix}/m.mkv"),
+            json!([{"Index": 0, "Type": "Subtitle", "Codec": "srt"}]),
+            json!([{"Id": format!("tmdb:plan-{suffix}"), "Name": "Planner Actor", "Type": "Actor"}]),
+        ),
+    )
+    .await
+    .unwrap();
+    emby_db::repo::people::materialize_item_credits(&pool, movie_id)
+        .await
+        .unwrap();
+    sqlx::query("ANALYZE media_entities, media_versions, people")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 2. Assert PG18 planner naturally selects each retained & partialized index
+    //    (seed 500 non-matching filler rows inside a rolled-back transaction so
+    //    selectivity mirrors real libraries rather than a 60-row table).
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        r#"WITH filler AS (
+               SELECT
+                   nextval(pg_get_serial_sequence('public.media_entities', 'id')) AS eid,
+                   nextval(pg_get_serial_sequence('public.media_presentations', 'id')) AS pid,
+                   nextval('public.emby_public_media_id_seq') AS vid,
+                   i
+               FROM generate_series(1, 500) AS g(i)
+           ),
+           ins_e AS (
+               INSERT INTO media_entities (id, library_id, name, type, is_folder, genres, tags, search_text)
+               SELECT eid, $1, 'Filler Unrelated ' || i, 'Movie', FALSE, '["Documentary"]'::jsonb, '[]'::jsonb, 'filler unrelated ' || i
+               FROM filler
+           ),
+           ins_p AS (
+               INSERT INTO media_presentations (id, entity_id, library_id)
+               SELECT pid, eid, $1 FROM filler
+           )
+           INSERT INTO media_versions (id, entity_id, presentation_id, library_id, path, entity_type)
+           SELECT vid, eid, pid, $1, '/tmp/filler_' || $2 || '_' || i || '.mkv', 'Movie'
+           FROM filler"#,
+    )
+    .bind(lib_id)
+    .bind(&suffix)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO people (identity_key, name, search_text)
+           SELECT 'filler:' || $1 || ':' || i, 'Filler Person ' || i, 'filler person ' || i
+           FROM generate_series(1, 300) AS g(i)"#,
+    )
+    .bind(&suffix)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE media_entities, media_versions, people")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    // Catalog search (both chinese=true and chinese=false shapes use catalog partial GIN)
+    let p_cat_on = explain_plan(
+        &mut tx,
+        "SELECT id FROM media_entities search_entity \
+         WHERE search_entity.type IN ('Movie', 'Series') \
+           AND search_entity.primary_version_id IS NOT NULL \
+           AND search_entity.search_text <> '' \
+           AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams('planner')",
+    )
+    .await;
+    assert!(
+        p_cat_on.contains("media_entities_catalog_chinese_search_bigram_idx"),
+        "expected catalog partial GIN, got:\n{p_cat_on}"
+    );
+
+    // Global search uses full search_text GIN
+    let p_global = explain_plan(
+        &mut tx,
+        "SELECT id FROM media_entities search_entity \
+         WHERE search_entity.search_text <> '' \
+           AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams('planner')",
+    )
+    .await;
+    assert!(
+        p_global.contains("media_entities_chinese_search_bigram_idx"),
+        "expected global search_text GIN, got:\n{p_global}"
+    );
+
+    // People search uses people_chinese_search_bigram_idx
+    let p_people = explain_plan(
+        &mut tx,
+        "SELECT id FROM people person \
+         WHERE person.search_text <> '' \
+           AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams('planner')",
+    )
+    .await;
+    assert!(
+        p_people.contains("people_chinese_search_bigram_idx"),
+        "expected people_chinese_search_bigram_idx, got:\n{p_people}"
+    );
+
+    // get_similar_items partial genres GIN
+    let p_genres = explain_plan(
+        &mut tx,
+        "SELECT id FROM media_entities media_items \
+         WHERE media_items.type = 'Movie' \
+           AND media_items.type = ANY(ARRAY['Movie'::text, 'Series'::text]) \
+           AND jsonb_typeof(media_items.genres) = 'array' \
+           AND jsonb_array_length(media_items.genres) > 0 \
+           AND media_items.genres ?| ARRAY['Sci-Fi']::text[]",
+    )
+    .await;
+    assert!(
+        p_genres.contains("media_entities_genres_idx"),
+        "expected partial media_entities_genres_idx, got:\n{p_genres}"
+    );
+
+    // Positive tags filter uses partial media_entities_normalized_tags_idx
+    let p_tags = explain_plan(
+        &mut tx,
+        "SELECT id FROM media_entities media_items \
+         WHERE jsonb_typeof(media_items.tags) = 'array' \
+           AND jsonb_array_length(media_items.tags) > 0 \
+           AND linlang_normalized_text_array(media_items.tags) ? 'classic'",
+    )
+    .await;
+    assert!(
+        p_tags.contains("media_entities_normalized_tags_idx"),
+        "expected partial media_entities_normalized_tags_idx, got:\n{p_tags}"
+    );
+
+    // HasSubtitles = true uses partial media_versions_has_subtitles_idx
+    let p_subs = explain_plan(
+        &mut tx,
+        &format!(
+            "SELECT entity_id, id FROM media_versions version \
+             WHERE version.library_id = {lib_id} AND version.has_subtitles = TRUE"
+        ),
+    )
+    .await;
+    assert!(
+        p_subs.contains("media_versions_has_subtitles_idx"),
+        "expected partial media_versions_has_subtitles_idx, got:\n{p_subs}"
+    );
+
+    tx.rollback().await.unwrap();
+}

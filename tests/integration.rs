@@ -48,3 +48,5 @@ mod playback_reporting_test;
 mod emby_migration_test;
 // Content-identity UserDataKey decoupling & multi-version scrape deduplication
 mod user_data_decoupling_test;
+// PG18 index pruning, unified search_text superset, and has_subtitles trigger regressions
+mod search_and_index_regression_test;
