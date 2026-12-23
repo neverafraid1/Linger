@@ -53,7 +53,7 @@ pub(crate) fn tag_policy_filter_sql(
 ) -> String {
     format!(
         "({tags_param}::TEXT[] IS NULL OR cardinality({tags_param}) = 0 OR \
-          CASE WHEN {inclusive_param} THEN linlang_normalized_text_array({alias}.tags) ?| {tags_param} \
+          CASE WHEN {inclusive_param} THEN (jsonb_typeof({alias}.tags) = 'array' AND jsonb_array_length({alias}.tags) > 0 AND linlang_normalized_text_array({alias}.tags) ?| {tags_param}) \
                ELSE NOT (linlang_normalized_text_array({alias}.tags) ?| {tags_param}) END)"
     )
 }

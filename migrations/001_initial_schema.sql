@@ -24,6 +24,59 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION public.default_media_entity_search_text() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.search_text = '' THEN
+        NEW.search_text := LOWER(CONCAT_WS(
+            E'\n',
+            NULLIF(BTRIM(NEW.name), ''),
+            NULLIF(BTRIM(NEW.original_title), ''),
+            NULLIF(BTRIM(NEW.sort_name), ''),
+            NULLIF(BTRIM(NEW.extra_data ->> 'SeriesName'), ''),
+            NULLIF(BTRIM(NEW.extra_data ->> 'SeasonName'), ''),
+            NULLIF(BTRIM(NEW.extra_data ->> 'ParsedName'), '')
+        ));
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION public.default_person_search_text() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.search_text = '' THEN
+        NEW.search_text := LOWER(BTRIM(NEW.name));
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION public.default_collection_search_text() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.search_text = '' THEN
+        NEW.search_text := LOWER(BTRIM(NEW.name));
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION public.sync_media_version_has_subtitles() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    NEW.has_subtitles := (
+        jsonb_typeof(NEW.media_streams) = 'array'
+        AND NEW.media_streams @> '[{"Type":"Subtitle"}]'::jsonb
+    );
+    RETURN NEW;
+END;
+$$;
+
 CREATE FUNCTION public.linlang_normalized_text_array(value jsonb) RETURNS jsonb
     LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
     AS $$
@@ -455,6 +508,7 @@ CREATE TABLE public.media_versions (
     intro_start_ticks bigint,
     intro_end_ticks bigint,
     credits_start_ticks bigint,
+    has_subtitles boolean DEFAULT false NOT NULL,
     CONSTRAINT media_versions_pkey PRIMARY KEY (id),
     CONSTRAINT media_versions_path_or_synthetic_check CHECK ((is_synthetic OR (path IS NOT NULL)))
 )
@@ -833,38 +887,23 @@ CREATE INDEX user_images_path_idx ON public.user_images USING btree (path);
 
 CREATE INDEX media_entities_catalog_chinese_search_bigram_idx ON public.media_entities USING gin (public.linlang_search_bigrams(search_text)) WHERE ((type = ANY (ARRAY['Movie'::text, 'Series'::text])) AND (primary_version_id IS NOT NULL) AND (search_text <> ''::text));
 CREATE INDEX media_entities_catalog_created_idx ON public.media_entities USING btree (date_created DESC NULLS LAST, id DESC) INCLUDE (primary_version_id, library_id) WHERE ((type = ANY (ARRAY['Movie'::text, 'Series'::text])) AND (primary_version_id IS NOT NULL));
-CREATE INDEX media_entities_catalog_search_bigram_idx ON public.media_entities USING gin (public.linlang_search_bigrams(((((((((((COALESCE(name, ''::text) || '
-'::text) || COALESCE(original_title, ''::text)) || '
-'::text) || COALESCE(sort_name, ''::text)) || '
-'::text) || COALESCE((extra_data ->> 'SeriesName'::text), ''::text)) || '
-'::text) || COALESCE((extra_data ->> 'SeasonName'::text), ''::text)) || '
-'::text) || COALESCE((extra_data ->> 'ParsedName'::text), ''::text)))) WHERE ((type = ANY (ARRAY['Movie'::text, 'Series'::text])) AND (primary_version_id IS NOT NULL));
 CREATE INDEX media_entities_catalog_type_created_idx ON public.media_entities USING btree (type, date_created DESC NULLS LAST, id DESC) INCLUDE (primary_version_id, library_id) WHERE ((type = ANY (ARRAY['Movie'::text, 'Series'::text])) AND (primary_version_id IS NOT NULL));
 CREATE INDEX media_entities_catalog_type_sort_name_idx ON public.media_entities USING btree (type, sort_name, id) INCLUDE (primary_version_id, library_id) WHERE ((type = ANY (ARRAY['Movie'::text, 'Series'::text])) AND (primary_version_id IS NOT NULL));
 CREATE INDEX media_entities_chinese_search_bigram_idx ON public.media_entities USING gin (public.linlang_search_bigrams(search_text)) WHERE (search_text <> ''::text);
 CREATE INDEX media_entities_emby_import_idx ON public.media_entities USING btree (((extra_data -> 'LinlangEmbyImport'::text) ->> 'ServerId'::text), ((extra_data -> 'LinlangEmbyImport'::text) ->> 'ItemId'::text)) WHERE ((primary_version_id IS NOT NULL) AND (((extra_data -> 'LinlangEmbyImport'::text) ->> 'ServerId'::text) IS NOT NULL));
 CREATE INDEX media_entities_episode_season_created_idx ON public.media_entities USING btree (season_id, date_created DESC) WHERE ((type = 'Episode'::text) AND (season_id IS NOT NULL));
 CREATE INDEX media_entities_episode_series_created_idx ON public.media_entities USING btree (series_id, date_created DESC) WHERE ((type = 'Episode'::text) AND (series_id IS NOT NULL));
-CREATE INDEX media_entities_genres_idx ON public.media_entities USING gin (genres);
+CREATE INDEX media_entities_genres_idx ON public.media_entities USING gin (genres) WHERE ((type = ANY (ARRAY['Movie'::text, 'Series'::text])) AND (jsonb_typeof(genres) = 'array'::text) AND (jsonb_array_length(genres) > 0));
 CREATE INDEX media_entities_library_episode_order_idx ON public.media_entities USING btree (library_id, parent_index_number, index_number, sort_name, id) WHERE (type = 'Episode'::text);
 CREATE INDEX media_entities_library_type_created_idx ON public.media_entities USING btree (library_id, type, date_created DESC, id DESC);
 CREATE INDEX media_entities_library_type_premiere_idx ON public.media_entities USING btree (library_id, type, premiere_date DESC NULLS LAST, id DESC) WHERE (primary_version_id IS NOT NULL);
 CREATE INDEX media_entities_library_type_sort_name_idx ON public.media_entities USING btree (library_id, type, sort_name, id);
-CREATE INDEX media_entities_normalized_tags_idx ON public.media_entities USING gin (public.linlang_normalized_text_array(tags));
-CREATE INDEX media_entities_parent_idx ON public.media_entities USING btree (parent_id);
-CREATE INDEX media_entities_parent_sort_name_idx ON public.media_entities USING btree (parent_id, sort_name, id) WHERE (parent_id IS NOT NULL);
+CREATE INDEX media_entities_normalized_tags_idx ON public.media_entities USING gin (public.linlang_normalized_text_array(tags)) WHERE ((jsonb_typeof(tags) = 'array'::text) AND (jsonb_array_length(tags) > 0));
+CREATE INDEX media_entities_parent_idx ON public.media_entities USING btree (parent_id) WHERE (parent_id IS NOT NULL);
 CREATE INDEX media_entities_pinyin_sort_idx ON public.media_entities USING btree (library_id, type, COALESCE(NULLIF(pinyin_sort_name, ''::text), lower(COALESCE(NULLIF(btrim(sort_name), ''::text), name)))) WHERE (primary_version_id IS NOT NULL);
 CREATE INDEX media_entities_recent_episodes_idx ON public.media_entities USING btree (library_id, date_created DESC, primary_version_id DESC) WHERE ((type = 'Episode'::text) AND (primary_version_id IS NOT NULL));
-CREATE INDEX media_entities_search_bigram_idx ON public.media_entities USING gin (public.linlang_search_bigrams(((((((((((COALESCE(name, ''::text) || '
-'::text) || COALESCE(original_title, ''::text)) || '
-'::text) || COALESCE(sort_name, ''::text)) || '
-'::text) || COALESCE((extra_data ->> 'SeriesName'::text), ''::text)) || '
-'::text) || COALESCE((extra_data ->> 'SeasonName'::text), ''::text)) || '
-'::text) || COALESCE((extra_data ->> 'ParsedName'::text), ''::text))));
-CREATE INDEX media_entities_season_idx ON public.media_entities USING btree (season_id);
+CREATE INDEX media_entities_season_idx ON public.media_entities USING btree (season_id) WHERE (season_id IS NOT NULL);
 CREATE INDEX media_entities_series_idx ON public.media_entities USING btree (series_id, type) WHERE (series_id IS NOT NULL);
-CREATE INDEX media_entities_series_presentation_idx ON public.media_entities USING btree (series_id, parent_index_number, index_number, sort_name, id) WHERE (series_id IS NOT NULL);
-CREATE INDEX media_entities_studios_idx ON public.media_entities USING gin (studios);
 CREATE INDEX media_entities_tmdb_collection_idx ON public.media_entities USING btree (library_id, tmdb_collection_id) WHERE ((type = 'Movie'::text) AND (tmdb_collection_id IS NOT NULL));
 
 CREATE INDEX media_entity_provider_ids_lookup_idx ON public.media_entity_provider_ids USING btree (lower(provider), lower(external_id), entity_id);
@@ -874,26 +913,21 @@ CREATE INDEX media_presentations_library_source_group_idx ON public.media_presen
 
 CREATE INDEX media_versions_entity_idx ON public.media_versions USING btree (entity_id);
 CREATE INDEX media_versions_episode_intro_idx ON public.media_versions USING btree (entity_id, id) WHERE ((entity_type = 'Episode'::text) AND (intro_end_ticks IS NOT NULL));
+CREATE INDEX media_versions_has_subtitles_idx ON public.media_versions USING btree (library_id, entity_id, id) WHERE (has_subtitles = true);
 CREATE INDEX media_versions_library_id_idx ON public.media_versions USING btree (library_id, id);
 CREATE UNIQUE INDEX media_versions_library_path_unique ON public.media_versions USING btree (library_id, path) WHERE (path IS NOT NULL);
 CREATE INDEX media_versions_library_source_group_idx ON public.media_versions USING btree (library_id, source_group) WHERE (source_group IS NOT NULL);
-CREATE INDEX media_versions_non_episode_path_bigram_idx ON public.media_versions USING gin (public.linlang_search_bigrams(path)) WHERE ((path IS NOT NULL) AND (entity_type IS DISTINCT FROM 'Episode'::text));
-CREATE INDEX media_versions_path_bigram_idx ON public.media_versions USING gin (public.linlang_search_bigrams(path)) WHERE (path IS NOT NULL);
-CREATE INDEX media_versions_path_idx ON public.media_versions USING btree (path);
+CREATE INDEX media_versions_path_idx ON public.media_versions USING btree (path) WHERE (path IS NOT NULL);
 CREATE INDEX media_versions_presentation_idx ON public.media_versions USING btree (presentation_id);
 CREATE UNIQUE INDEX media_versions_singleton_presentation_unique ON public.media_versions USING btree (presentation_id) WHERE (source_group IS NULL);
-CREATE INDEX media_versions_streams_idx ON public.media_versions USING gin (media_streams);
 CREATE UNIQUE INDEX media_versions_synthetic_entity_unique ON public.media_versions USING btree (entity_id) WHERE is_synthetic;
 
 CREATE INDEX people_ascii_sort_name_idx ON public.people USING btree (translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'::text, 'abcdefghijklmnopqrstuvwxyz'::text) COLLATE "C", identity_key);
 CREATE INDEX people_chinese_search_bigram_idx ON public.people USING gin (public.linlang_search_bigrams(search_text)) WHERE (search_text <> ''::text);
 CREATE INDEX people_image_path_idx ON public.people USING btree (image_path) WHERE ((image_path IS NOT NULL) AND (image_path <> ''::text));
-CREATE INDEX people_name_bigram_idx ON public.people USING gin (public.linlang_search_bigrams(name));
 CREATE INDEX people_name_ci_idx ON public.people USING btree (lower(name));
 
 CREATE INDEX person_credits_identity_library_idx ON public.person_credits USING btree (identity_key, library_id, entity_id);
-CREATE INDEX person_credits_library_identity_idx ON public.person_credits USING btree (library_id, identity_key, entity_id);
-CREATE INDEX person_credits_library_name_idx ON public.person_credits USING btree (library_id, lower(name), entity_id);
 CREATE INDEX person_credits_name_ci_idx ON public.person_credits USING btree (lower(name), library_id, entity_id);
 
 CREATE INDEX remote_episode_catalog_series_premiere_idx ON public.remote_episode_catalog USING btree (series_id, premiere_date, season_number, episode_number);
@@ -920,6 +954,18 @@ CREATE TRIGGER media_entities_default_user_data_key_trigger
     BEFORE INSERT OR UPDATE OF user_data_key ON public.media_entities
     FOR EACH ROW EXECUTE FUNCTION public.default_media_entity_user_data_key();
 
+CREATE TRIGGER media_entities_default_search_text_trigger
+    BEFORE INSERT ON public.media_entities
+    FOR EACH ROW EXECUTE FUNCTION public.default_media_entity_search_text();
+
+CREATE TRIGGER people_default_search_text_trigger
+    BEFORE INSERT ON public.people
+    FOR EACH ROW EXECUTE FUNCTION public.default_person_search_text();
+
+CREATE TRIGGER collections_default_search_text_trigger
+    BEFORE INSERT ON public.collections
+    FOR EACH ROW EXECUTE FUNCTION public.default_collection_search_text();
+
 CREATE TRIGGER media_entities_person_credits_sync_insert
     AFTER INSERT ON public.media_entities
     FOR EACH ROW EXECUTE FUNCTION public.sync_media_entity_person_credits();
@@ -937,6 +983,10 @@ CREATE TRIGGER media_entities_propagate_type_trigger
 CREATE TRIGGER media_versions_sync_entity_type_trigger
     BEFORE INSERT OR UPDATE OF entity_id ON public.media_versions
     FOR EACH ROW EXECUTE FUNCTION public.sync_media_version_entity_type();
+
+CREATE TRIGGER media_versions_sync_has_subtitles_trigger
+    BEFORE INSERT OR UPDATE OF media_streams ON public.media_versions
+    FOR EACH ROW EXECUTE FUNCTION public.sync_media_version_has_subtitles();
 
 CREATE TRIGGER media_versions_sync_primary_version_trigger
     AFTER INSERT OR DELETE OR UPDATE OF entity_id, run_time_ticks, id ON public.media_versions

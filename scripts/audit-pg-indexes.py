@@ -470,6 +470,9 @@ CORPUS: list[CorpusEntry] = [
             JOIN media_entities media_items ON media_items.id = version.entity_id
             WHERE version.id != {movie_ver}
               AND media_items.type = 'Movie'
+              AND media_items.type = ANY(ARRAY['Movie'::text, 'Series'::text])
+              AND jsonb_typeof(media_items.genres) = 'array'
+              AND jsonb_array_length(media_items.genres) > 0
               AND media_items.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
               AND media_items.is_folder = FALSE
               AND media_items.genres ?| ARRAY['Sci-Fi', 'Drama']::text[]
@@ -480,14 +483,30 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="tags_filter_normalized",
         source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="linlang_normalized_text_array(media_items.tags)",
+        sql_anchor="jsonb_typeof(media_items.tags) = 'array' AND jsonb_array_length(media_items.tags) > 0 AND linlang_normalized_text_array(media_items.tags)",
         sql="""
             SELECT version.id, media_items.name
             FROM media_entities media_items
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.library_id = {movie_lib}
+              AND jsonb_typeof(media_items.tags) = 'array'
+              AND jsonb_array_length(media_items.tags) > 0
               AND linlang_normalized_text_array(media_items.tags) ? 'classic'
             ORDER BY media_items.date_created DESC, media_items.id DESC
+            LIMIT 50
+        """,
+    ),
+    CorpusEntry(
+        name="has_subtitles_true",
+        source_file="crates/emby-db/src/repo/items/query.rs",
+        sql_anchor="AND version.has_subtitles = ",
+        sql="""
+            SELECT version.id, media_items.name
+            FROM media_versions version
+            JOIN media_entities media_items ON media_items.id = version.entity_id
+            WHERE version.library_id = {movie_lib}
+              AND version.has_subtitles = TRUE
+            ORDER BY version.id DESC
             LIMIT 50
         """,
     ),

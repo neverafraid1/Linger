@@ -768,6 +768,13 @@ pub async fn get_similar_items(
     }
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
     let policy_filter = crate::repo::policy_filter_sql("media_items", "$5", "$6", "$7");
+    let partial_genres_guard = if matches!(item_type, "Movie" | "Series") {
+        "AND media_items.type = ANY(ARRAY['Movie'::text, 'Series'::text]) \
+         AND jsonb_typeof(media_items.genres) = 'array' \
+         AND jsonb_array_length(media_items.genres) > 0"
+    } else {
+        ""
+    };
     let similar_sql = format!(
         r#"SELECT * FROM (
                SELECT DISTINCT ON (CASE WHEN media_items.type = 'Movie' THEN media_items.id ELSE version.id END)
@@ -779,6 +786,7 @@ pub async fn get_similar_items(
                       SELECT entity_id FROM media_versions WHERE id = $1
                   ))
                   AND media_items.type = $2
+                  {partial_genres_guard}
                   AND media_items.library_id = ANY($4)
                   AND (media_items.type = 'Series' OR media_items.is_folder = FALSE)
                   AND media_items.genres ?| (SELECT array_agg(g) FROM jsonb_array_elements_text(
