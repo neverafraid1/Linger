@@ -108,6 +108,16 @@ RUN --mount=type=secret,id=linlang_trakt_client_id \
     elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --bin linlang-server && cp target/release/linlang-server /out/linlang-server; \
     else echo "Unsupported BUILD_MODE: $BUILD_MODE" >&2; exit 1; fi
 
+# Local builds compile `web-builder` and `builder` automatically.
+# CI release builds override `server-bin` and `web-assets` via BuildKit
+# `--build-context` to inject host-cached artifacts while keeping Stage 4
+# (runtime) as a single source of truth.
+FROM scratch AS server-bin
+COPY --from=builder /out/linlang-server /linlang-server
+
+FROM scratch AS web-assets
+COPY --from=web-builder /app/web /web
+
 # The release workflow overrides this named context with a small, versioned
 # FFmpeg payload. Local builds reuse the FFmpeg bundled in the latest image.
 # FFmpeg compilation lives exclusively in docker/Dockerfile.ffmpeg, so an
@@ -188,10 +198,10 @@ RUN useradd -m -u 1000 -s /bin/bash linlang
 WORKDIR /app
 
 # Copy compiled binary
-COPY --from=builder --chown=linlang:linlang /out/linlang-server /app/linlang-server
+COPY --from=server-bin --chown=linlang:linlang /linlang-server /app/linlang-server
 
 # Copy migrations
-COPY --from=builder --chown=linlang:linlang /app/migrations /app/migrations
+COPY --chown=linlang:linlang migrations /app/migrations
 
 # Copy the upstream FFmpeg executables and runtime libraries through stable
 # command paths. Headers, examples, and pkg-config files stay in the builder.
@@ -210,7 +220,7 @@ RUN printf '%s\n' \
     && chmod 755 /usr/local/bin/ffmpeg /usr/local/bin/ffprobe
 
 # Copy the bundled Web UI. The server exposes it at /web/.
-COPY --from=web-builder --chown=linlang:linlang /app/web /app/web
+COPY --from=web-assets --chown=linlang:linlang /web /app/web
 
 # License text is part of the distribution. Documentation and source files are
 # intentionally omitted from the runtime image.
