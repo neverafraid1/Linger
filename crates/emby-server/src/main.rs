@@ -26,7 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use emby_api::router::build_service;
-use emby_api::state::{ApiState, LibraryScanRequest, ServerControl};
+use emby_api::state::{ApiState, LibraryScanRequest};
+use emby_app::types::ServerControl;
 use emby_core::{
     cache::RedisCache,
     config::{
@@ -410,7 +411,7 @@ async fn main() {
 
     // 9. Build ApiState & single shared ScrobbleState (shared across API,
     // real-time dispatcher, and scheduled sync tasks).
-    let scrobble_state = Arc::new(emby_api::scrobble::ScrobbleState::new());
+    let scrobble_state = Arc::new(emby_app::scrobble::ScrobbleState::new());
     if let Err(error) = scrobble_state.reload(&app_state).await {
         warn!(%error, "Failed to load initial scrobble account cache");
     }
@@ -419,7 +420,7 @@ async fn main() {
         .map(|raw| emby_core::playback_reporting::PlaybackReportingConfig::from_json_str(raw))
         .unwrap_or_default();
     let playback_reporting_state = Arc::new(
-        emby_api::playback_reporting::PlaybackReportingState::new(playback_reporting_config),
+        emby_app::playback_reporting::PlaybackReportingState::new(playback_reporting_config),
     );
     let (server_control_tx, server_control_rx) = watch::channel(ServerControl::None);
     let api_state = ApiState::new(app_state.clone(), Arc::clone(&transcode_manager))
@@ -554,13 +555,13 @@ async fn main() {
         webhook_rx,
         worker_shutdown_rx.clone(),
     );
-    let scrobble_handle = emby_api::scrobble::start_scrobble_dispatcher(
+    let scrobble_handle = emby_app::scrobble::start_scrobble_dispatcher(
         app_state.clone(),
         Arc::clone(&scrobble_state),
         scrobble_rx,
         worker_shutdown_rx.clone(),
     );
-    let playback_reporting_handle = emby_api::playback_reporting::start_playback_reporting_worker(
+    let playback_reporting_handle = emby_app::playback_reporting::start_playback_reporting_worker(
         pool.clone(),
         Arc::clone(&playback_reporting_state),
         playback_reporting_queue,

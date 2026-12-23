@@ -24,8 +24,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::routes::items::row_to_dto_with_server_id;
-use crate::routes::library::emby_date;
+use crate::http_client::ProxyHttpClientCache;
+use crate::item_dto::row_to_dto_with_server_id;
+use crate::types::emby_date;
 use crate::webhooks::catalog::{DEFAULT_SERVER_NAME, NOTIFIER_KEY};
 use crate::webhooks::payload::{
     NotificationPlaybackInfo, NotificationSessionInfo, NotificationUserDto, WebhookPayload,
@@ -225,7 +226,7 @@ struct ConfigSnapshot {
 pub struct WebhookService {
     configs: Arc<RwLock<ConfigSnapshot>>,
     deliveries: Arc<StdMutex<VecDeque<WebhookDeliveryRecord>>>,
-    http_client: Arc<crate::state::ProxyHttpClientCache>,
+    http_client: Arc<ProxyHttpClientCache>,
     auth_fail_seen: Arc<StdMutex<HashMap<String, Instant>>>,
 }
 
@@ -242,7 +243,7 @@ impl WebhookService {
             deliveries: Arc::new(StdMutex::new(VecDeque::with_capacity(
                 DELIVERY_LOG_CAPACITY,
             ))),
-            http_client: Arc::new(crate::state::ProxyHttpClientCache::new()),
+            http_client: Arc::new(ProxyHttpClientCache::new()),
             auth_fail_seen: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -566,10 +567,6 @@ impl WebhookService {
         }
     }
 
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "subproject-3: decompose into emby-app"
-    )]
     async fn handle_event(
         &self,
         state: &AppState,
@@ -589,64 +586,16 @@ impl WebhookService {
                 library_id,
                 item_ids,
             } => {
-                let matching: Vec<WebhookConfig> = configs
-                    .into_iter()
-                    .filter(|c| c.matches_event("library.new", None, Some(library_id), None))
-                    .collect();
-                if matching.is_empty() || item_ids.is_empty() {
-                    return;
-                }
-                let rows = match emby_db::repo::items::get_by_ids(&state.db, &item_ids).await {
-                    Ok(rows) => rows,
-                    Err(error) => {
-                        warn!(%error, "Failed to load items for library.new webhook");
-                        return;
-                    }
-                };
-                let mut per_endpoint_direct: HashMap<Uuid, VecDeque<WebhookPayload>> =
-                    HashMap::new();
-                for row in rows {
-                    if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
-                        continue;
-                    }
-                    let direct_payload =
-                        build_library_new_item_payload(&row, &server_name, server_id);
-                    for cfg in &matching {
-                        if cfg.group_items
-                            && row.r#type == "Episode"
-                            && let Some(series_id) = row.series_id
-                        {
-                            let key = (cfg.id, library_id, series_id);
-                            let flush_at = tokio::time::Instant::now() + GROUP_ITEMS_DEBOUNCE;
-                            let entry =
-                                pending_groups
-                                    .entry(key)
-                                    .or_insert_with(|| PendingSeriesGroup {
-                                        endpoint_id: cfg.id,
-                                        config_gen,
-                                        series_id,
-                                        item_ids: Vec::new(),
-                                        seen: HashSet::new(),
-                                        flush_at,
-                                    });
-                            if entry.config_gen != config_gen {
-                                entry.config_gen = config_gen;
-                            }
-                            if entry.seen.insert(row.id) {
-                                entry.item_ids.push(row.id);
-                            }
-                            entry.flush_at = flush_at;
-                        } else {
-                            per_endpoint_direct
-                                .entry(cfg.id)
-                                .or_default()
-                                .push_back(direct_payload.clone());
-                        }
-                    }
-                }
-                for (endpoint_id, payloads) in per_endpoint_direct {
-                    enqueue_batch(per_endpoint_queues, endpoint_id, config_gen, payloads);
-                }
+                enqueue_new_items(
+                    state,
+                    library_id,
+                    item_ids,
+                    (config_gen, configs),
+                    &server_name,
+                    pending_groups,
+                    per_endpoint_queues,
+                )
+                .await;
             }
             WebhookEvent::LibraryDeleted { library_id, items } => {
                 let matching: Vec<WebhookConfig> = configs
@@ -676,47 +625,24 @@ impl WebhookService {
                 play_session_id,
                 media_source_id,
             } => {
-                let event_id = kind.event_id();
-                let row = match emby_db::repo::items::get_by_id(&state.db, item_id).await {
-                    Ok(Some(row)) => row,
-                    Ok(None) => return,
-                    Err(error) => {
-                        warn!(%error, %item_id, "Failed to load item for playback webhook");
-                        return;
-                    }
-                };
-                let effective_library_id = library_id.unwrap_or(row.library_id);
-                let matching: Vec<WebhookConfig> = configs
-                    .into_iter()
-                    .filter(|c| {
-                        c.matches_event(
-                            event_id,
-                            user_id,
-                            Some(effective_library_id),
-                            Some(&device_id),
-                        )
-                    })
-                    .collect();
-                if matching.is_empty() {
-                    return;
-                }
-                let user_dto = load_user_dto(&state.db, user_id).await;
-                let session_dto = load_session_dto(&state.db, &session_id).await;
-                let payload = build_playback_payload(
+                enqueue_playback_event(
+                    state,
+                    (config_gen, configs),
+                    &server_name,
+                    server_id,
                     kind,
-                    &row,
-                    user_dto,
-                    session_dto,
+                    user_id,
+                    item_id,
+                    library_id,
+                    &session_id,
+                    &device_id,
                     position_ticks,
                     played_to_completion,
                     play_session_id,
                     media_source_id.as_deref(),
-                    &server_name,
-                    server_id,
-                );
-                for cfg in matching {
-                    enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
-                }
+                    per_endpoint_queues,
+                )
+                .await;
             }
             WebhookEvent::ItemUserData {
                 kind,
@@ -726,42 +652,20 @@ impl WebhookService {
                 device_id,
                 is_favorite,
             } => {
-                let event_id = kind.event_id();
-                let row = match emby_db::repo::items::get_by_id(&state.db, item_id).await {
-                    Ok(Some(row)) => row,
-                    Ok(None) => return,
-                    Err(error) => {
-                        warn!(%error, %item_id, "Failed to load item for user-data webhook");
-                        return;
-                    }
-                };
-                let effective_library_id = library_id.unwrap_or(row.library_id);
-                let matching: Vec<WebhookConfig> = configs
-                    .into_iter()
-                    .filter(|c| {
-                        c.matches_event(
-                            event_id,
-                            Some(user_id),
-                            Some(effective_library_id),
-                            Some(&device_id),
-                        )
-                    })
-                    .collect();
-                if matching.is_empty() {
-                    return;
-                }
-                let user_dto = load_user_dto(&state.db, Some(user_id)).await;
-                let payload = build_user_data_payload(
-                    kind,
-                    &row,
-                    user_dto,
-                    is_favorite,
+                enqueue_user_data_event(
+                    state,
+                    (config_gen, configs),
                     &server_name,
                     server_id,
-                );
-                for cfg in matching {
-                    enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
-                }
+                    kind,
+                    user_id,
+                    item_id,
+                    library_id,
+                    &device_id,
+                    is_favorite,
+                    per_endpoint_queues,
+                )
+                .await;
             }
             WebhookEvent::User {
                 kind,
@@ -984,6 +888,178 @@ impl WebhookService {
                 payload,
             );
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_playback_event(
+    state: &AppState,
+    (config_gen, configs): (u64, Vec<WebhookConfig>),
+    server_name: &str,
+    server_id: &str,
+    kind: PlaybackWebhookKind,
+    user_id: Option<Uuid>,
+    item_id: i64,
+    library_id: Option<i64>,
+    session_id: &str,
+    device_id: &str,
+    position_ticks: Option<i64>,
+    played_to_completion: bool,
+    play_session_id: Option<String>,
+    media_source_id: Option<&str>,
+    per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
+) {
+    let event_id = kind.event_id();
+    let row = match emby_db::repo::items::get_by_id(&state.db, item_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(error) => {
+            warn!(%error, %item_id, "Failed to load item for playback webhook");
+            return;
+        }
+    };
+    let effective_library_id = library_id.unwrap_or(row.library_id);
+    let matching: Vec<WebhookConfig> = configs
+        .into_iter()
+        .filter(|c| {
+            c.matches_event(
+                event_id,
+                user_id,
+                Some(effective_library_id),
+                Some(device_id),
+            )
+        })
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    let user_dto = load_user_dto(&state.db, user_id).await;
+    let session_dto = load_session_dto(&state.db, session_id).await;
+    let payload = build_playback_payload(
+        kind,
+        &row,
+        user_dto,
+        session_dto,
+        position_ticks,
+        played_to_completion,
+        play_session_id,
+        media_source_id,
+        server_name,
+        server_id,
+    );
+    for cfg in matching {
+        enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_user_data_event(
+    state: &AppState,
+    (config_gen, configs): (u64, Vec<WebhookConfig>),
+    server_name: &str,
+    server_id: &str,
+    kind: ItemUserDataWebhookKind,
+    user_id: Uuid,
+    item_id: i64,
+    library_id: Option<i64>,
+    device_id: &str,
+    is_favorite: Option<bool>,
+    per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
+) {
+    let event_id = kind.event_id();
+    let row = match emby_db::repo::items::get_by_id(&state.db, item_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(error) => {
+            warn!(%error, %item_id, "Failed to load item for user-data webhook");
+            return;
+        }
+    };
+    let effective_library_id = library_id.unwrap_or(row.library_id);
+    let matching: Vec<WebhookConfig> = configs
+        .into_iter()
+        .filter(|c| {
+            c.matches_event(
+                event_id,
+                Some(user_id),
+                Some(effective_library_id),
+                Some(device_id),
+            )
+        })
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    let user_dto = load_user_dto(&state.db, Some(user_id)).await;
+    let payload =
+        build_user_data_payload(kind, &row, user_dto, is_favorite, server_name, server_id);
+    for cfg in matching {
+        enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
+    }
+}
+
+async fn enqueue_new_items(
+    state: &AppState,
+    library_id: i64,
+    item_ids: Vec<i64>,
+    (config_gen, configs): (u64, Vec<WebhookConfig>),
+    server_name: &str,
+    pending_groups: &mut HashMap<(Uuid, i64, i64), PendingSeriesGroup>,
+    per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
+) {
+    let server_id = &state.config.server_id;
+    let matching: Vec<WebhookConfig> = configs
+        .into_iter()
+        .filter(|c| c.matches_event("library.new", None, Some(library_id), None))
+        .collect();
+    if matching.is_empty() || item_ids.is_empty() {
+        return;
+    }
+    let rows = match emby_db::repo::items::get_by_ids(&state.db, &item_ids).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!(%error, "Failed to load items for library.new webhook");
+            return;
+        }
+    };
+    let mut per_endpoint_direct: HashMap<Uuid, VecDeque<WebhookPayload>> = HashMap::new();
+    for row in rows {
+        if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
+            continue;
+        }
+        let direct_payload = build_library_new_item_payload(&row, server_name, server_id);
+        for cfg in &matching {
+            if cfg.group_items
+                && row.r#type == "Episode"
+                && let Some(series_id) = row.series_id
+            {
+                let key = (cfg.id, library_id, series_id);
+                let flush_at = tokio::time::Instant::now() + GROUP_ITEMS_DEBOUNCE;
+                let entry = pending_groups
+                    .entry(key)
+                    .or_insert_with(|| PendingSeriesGroup {
+                        endpoint_id: cfg.id,
+                        config_gen,
+                        series_id,
+                        item_ids: Vec::new(),
+                        seen: HashSet::new(),
+                        flush_at,
+                    });
+                entry.config_gen = config_gen;
+                if entry.seen.insert(row.id) {
+                    entry.item_ids.push(row.id);
+                }
+                entry.flush_at = flush_at;
+            } else {
+                per_endpoint_direct
+                    .entry(cfg.id)
+                    .or_default()
+                    .push_back(direct_payload.clone());
+            }
+        }
+    }
+    for (endpoint_id, payloads) in per_endpoint_direct {
+        enqueue_batch(per_endpoint_queues, endpoint_id, config_gen, payloads);
     }
 }
 

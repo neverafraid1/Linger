@@ -12,6 +12,7 @@ name = "linlang-server"
 path = "src/main.rs"
 
 [dependencies]
+emby-app = { path = "../emby-app" }
 emby-core = { path = "../emby-core" }
 emby-db = { path = "../emby-db" }
 emby-media = { path = "../emby-media" }

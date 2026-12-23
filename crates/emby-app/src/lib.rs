@@ -1,0 +1,17 @@
+//! Application services shared by the server and protocol adapters.
+#![recursion_limit = "256"]
+
+pub mod access;
+pub mod bif;
+pub mod http_client;
+pub mod image_store;
+pub mod item_dto;
+pub mod library_helpers;
+pub mod opensubtitles;
+pub mod playback_reporting;
+pub mod resource_ids;
+pub mod scrobble;
+pub mod temp_file;
+pub mod types;
+pub mod user_helpers;
+pub mod webhooks;

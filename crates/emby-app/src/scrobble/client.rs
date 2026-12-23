@@ -486,7 +486,7 @@ pub struct LastActivitiesSnapshot {
 
 pub struct ScrobbleClient {
     overrides: ScrobbleRuntimeOverrides,
-    http_client: crate::state::ProxyHttpClientCache,
+    http_client: crate::http_client::ProxyHttpClientCache,
     http_semaphore: Arc<Semaphore>,
     pub rate_limiter: KeyedRateLimiter,
     pub account_locks: KeyedAsyncLocks<(Uuid, ScrobbleProvider)>,
@@ -501,7 +501,7 @@ impl ScrobbleClient {
             .unwrap_or(DEFAULT_DEVICE_CODE_SPACING);
         Self {
             overrides,
-            http_client: crate::state::ProxyHttpClientCache::new(),
+            http_client: crate::http_client::ProxyHttpClientCache::new(),
             http_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP)),
             rate_limiter: KeyedRateLimiter::new(write_spacing, device_code_spacing),
             account_locks: KeyedAsyncLocks::default(),
@@ -550,8 +550,8 @@ impl ScrobbleClient {
             .await
             .map_err(|error| {
                 let message = match error {
-                    crate::state::ProxyClientBuildError::InvalidProxy(msg)
-                    | crate::state::ProxyClientBuildError::Build(msg) => msg,
+                    crate::http_client::ProxyClientBuildError::InvalidProxy(msg)
+                    | crate::http_client::ProxyClientBuildError::Build(msg) => msg,
                 };
                 ScrobbleClientError::Upstream {
                     status: None,
@@ -2202,7 +2202,12 @@ mod tests {
     #[test]
     fn upstream_auth_error_never_maps_to_http_401() {
         let api_err = ScrobbleClientError::ReauthRequired("expired".into()).into_api_error();
-        let response = axum::response::IntoResponse::into_response(api_err);
-        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(matches!(
+            api_err,
+            AppError::PlainText {
+                status: StatusCode::CONFLICT,
+                ..
+            }
+        ));
     }
 }

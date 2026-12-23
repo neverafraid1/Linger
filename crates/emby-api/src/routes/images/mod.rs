@@ -12,10 +12,9 @@ use base64::{Engine as _, engine::general_purpose};
 use emby_core::error::{AppError, AppResult};
 use emby_metadata::images::{
     MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES, decode_image_with_limits,
-    read_image_dimensions_with_limits,
 };
 use futures_util::StreamExt;
-use image::{GenericImageView, imageops::FilterType};
+use image::imageops::FilterType;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
@@ -62,6 +61,13 @@ use render::*;
 use serve::*;
 use store::*;
 
+pub(crate) use emby_app::image_store::{
+    canonical_image_type, remove_unreferenced_image_paths, save_image_bytes,
+    save_imported_image_bytes, save_user_image_bytes,
+};
+use emby_app::image_store::{
+    cleanup_missing_image_record, delete_image_rows, format_from_content_type, infer_image_format,
+};
 pub(crate) use person::serve_person_image;
 pub(crate) use remote::{
     proxy_remote_image_response, read_remote_image_bytes, save_remote_image,
@@ -72,33 +78,6 @@ pub(crate) use render::{
     format_to_mime, not_modified_image_response, quoted_etag, read_image_source_for_render,
     render_cached_stored_image,
 };
-pub(crate) use store::{
-    remove_unreferenced_image_paths, save_image_bytes, save_imported_image_bytes,
-    save_user_image_bytes,
-};
-
-/// Normalize standard Emby image type names to canonical PascalCase so
-/// case-insensitive URL/query parameters (e.g. `primary`, `LOGO`) never
-/// create duplicate DB rows or miss exact-case lookups.
-pub(crate) fn canonical_image_type(image_type: &str) -> String {
-    let trimmed = image_type.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "primary" => "Primary".into(),
-        "art" => "Art".into(),
-        "backdrop" => "Backdrop".into(),
-        "banner" => "Banner".into(),
-        "logo" => "Logo".into(),
-        "thumb" => "Thumb".into(),
-        "disc" => "Disc".into(),
-        "box" => "Box".into(),
-        "boxrear" => "BoxRear".into(),
-        "menu" => "Menu".into(),
-        "chapter" => "Chapter".into(),
-        "screenshot" => "Screenshot".into(),
-        "profile" => "Profile".into(),
-        _ => trimmed.to_string(),
-    }
-}
 
 /// Base64-encoded 64 MiB uploads expand by ~33% over the wire, so allow up to
 /// 90 MiB on the image upload routes while `save_image_bytes` enforces the

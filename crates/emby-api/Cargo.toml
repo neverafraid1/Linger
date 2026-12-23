@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+emby-app = { path = "../emby-app" }
 emby-core = { path = "../emby-core" }
 emby-dto = { path = "../emby-dto" }
 emby-db = { path = "../emby-db" }
@@ -36,7 +37,6 @@ base64 = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
 regex = { workspace = true }
-quick-xml = { workspace = true }
 argon2 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }

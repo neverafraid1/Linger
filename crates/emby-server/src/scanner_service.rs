@@ -377,7 +377,7 @@ pub(crate) async fn start_fs_watcher(
     fs_event_rx: mpsc::Receiver<FsEvent>,
     mut library_scan_rx: mpsc::Receiver<LibraryScanRequest>,
     app_state: AppState,
-    scrobble_state: Arc<emby_api::scrobble::ScrobbleState>,
+    scrobble_state: Arc<emby_app::scrobble::ScrobbleState>,
     mount_protection: SharedMountProtection,
     shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -498,16 +498,16 @@ pub(crate) async fn start_fs_watcher(
                     });
                 } else if let Some((provider, is_import)) = match key.as_str() {
                     emby_db::repo::tasks::DUCKLOG_IMPORT_TASK_KEY => {
-                        Some((emby_api::scrobble::ScrobbleProvider::DuckLog, true))
+                        Some((emby_app::scrobble::ScrobbleProvider::DuckLog, true))
                     }
                     emby_db::repo::tasks::TRAKT_IMPORT_TASK_KEY => {
-                        Some((emby_api::scrobble::ScrobbleProvider::Trakt, true))
+                        Some((emby_app::scrobble::ScrobbleProvider::Trakt, true))
                     }
                     emby_db::repo::tasks::DUCKLOG_EXPORT_TASK_KEY => {
-                        Some((emby_api::scrobble::ScrobbleProvider::DuckLog, false))
+                        Some((emby_app::scrobble::ScrobbleProvider::DuckLog, false))
                     }
                     emby_db::repo::tasks::TRAKT_EXPORT_TASK_KEY => {
-                        Some((emby_api::scrobble::ScrobbleProvider::Trakt, false))
+                        Some((emby_app::scrobble::ScrobbleProvider::Trakt, false))
                     }
                     _ => None,
                 } {
@@ -525,7 +525,7 @@ pub(crate) async fn start_fs_watcher(
                             return Ok(());
                         }
                         if is_import {
-                            emby_api::scrobble::run_scheduled_import_provider(
+                            emby_app::scrobble::run_scheduled_import_provider(
                                 &task_state,
                                 &task_scrobble,
                                 provider,
@@ -534,7 +534,7 @@ pub(crate) async fn start_fs_watcher(
                             )
                             .await
                         } else {
-                            emby_api::scrobble::run_scheduled_export_provider(
+                            emby_app::scrobble::run_scheduled_export_provider(
                                 &task_state,
                                 &task_scrobble,
                                 provider,

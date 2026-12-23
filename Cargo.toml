@@ -8,6 +8,7 @@ members = [
     "crates/emby-scanner",
     "crates/emby-metadata",
     "crates/emby-clouddrive",
+    "crates/emby-app",
     "crates/emby-api",
     "crates/emby-server",
     "tests",

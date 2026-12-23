@@ -1646,14 +1646,19 @@ async fn video_index_bif(
         Ok(width) => width,
         Err(error) => return error.into_response(),
     };
-    match crate::bif::accessible_bif_item(&state, auth.user_id, &id).await {
-        Ok(Some(row)) => match crate::bif::cached_bif_asset(&state.inner, &row, width).await {
-            Some(asset) => {
-                let path = asset.bif_path.to_string_lossy().to_string();
-                serve_file_with_range(&path, "application/octet-stream", headers).await
-            }
-            None => serve_bif_bytes(crate::bif::empty_bif_bytes(), headers),
-        },
+    let asset = crate::bif::accessible_bif_asset(
+        &state,
+        &state.transcode_manager,
+        auth.user_id,
+        &id,
+        width,
+    )
+    .await;
+    match asset {
+        Ok(Some(asset)) => {
+            let path = asset.bif_path.to_string_lossy().to_string();
+            serve_file_with_range(&path, "application/octet-stream", headers).await
+        }
         Ok(None) => serve_bif_bytes(crate::bif::empty_bif_bytes(), headers),
         Err(error) => error.into_response(),
     }

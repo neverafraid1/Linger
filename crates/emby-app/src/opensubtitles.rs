@@ -56,7 +56,7 @@ fn opensubtitles_error(message: impl Into<String>) -> AppError {
     AppError::BadGateway(message.into())
 }
 
-pub(crate) fn classify_opensubtitles_http_status(
+pub fn classify_opensubtitles_http_status(
     operation: &str,
     status: reqwest::StatusCode,
 ) -> AppError {
@@ -916,7 +916,7 @@ mod tests {
 
     #[test]
     fn opensubtitles_upstream_errors_never_return_500_or_401() {
-        use axum::response::IntoResponse;
+        use emby_core::error::AppError;
 
         let bad_proxy = super::OpenSubtitlesClient::new(super::OpenSubtitlesConfig {
             api_key: String::new(),
@@ -926,34 +926,22 @@ mod tests {
         })
         .err()
         .expect("invalid proxy must fail");
-        assert_eq!(
-            bad_proxy.into_response().status(),
-            axum::http::StatusCode::BAD_REQUEST
-        );
+        assert!(matches!(bad_proxy, AppError::ValidationError(_)));
 
         let unauth =
             super::classify_opensubtitles_http_status("login", reqwest::StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            unauth.into_response().status(),
-            axum::http::StatusCode::BAD_REQUEST
-        );
+        assert!(matches!(unauth, AppError::ValidationError(_)));
 
         let limited = super::classify_opensubtitles_http_status(
             "search",
             reqwest::StatusCode::TOO_MANY_REQUESTS,
         );
-        assert_eq!(
-            limited.into_response().status(),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert!(matches!(limited, AppError::ServiceUnavailable(_)));
 
         let bad_gw = super::classify_opensubtitles_http_status(
             "download",
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
         );
-        assert_eq!(
-            bad_gw.into_response().status(),
-            axum::http::StatusCode::BAD_GATEWAY
-        );
+        assert!(matches!(bad_gw, AppError::BadGateway(_)));
     }
 }

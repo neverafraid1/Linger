@@ -6,7 +6,7 @@ use emby_db::repo::items::ItemQuery;
 use emby_dto::{
     base_item::{BaseItemDto, BaseItemPerson},
     enums::MediaStreamType,
-    media_source::{ExternalUrl, NameLongIdPair},
+    media_source::ExternalUrl,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -18,150 +18,10 @@ use super::query::{ItemsQuery, csv_values};
 use super::update::parse_emby_datetime;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
-
-pub(super) fn normalize_people(people: Vec<BaseItemPerson>) -> Vec<BaseItemPerson> {
-    people
-        .into_iter()
-        .map(|mut person| {
-            normalize_person_identity(&mut person);
-            person
-        })
-        .collect()
-}
-
-pub(super) fn normalize_people_for_item(
-    item_type: &str,
-    people: Vec<BaseItemPerson>,
-) -> Vec<BaseItemPerson> {
-    normalize_people(people)
-        .into_iter()
-        .filter_map(|mut person| {
-            if item_type == "Episode" {
-                if person.person_type.as_deref() == Some("Actor") {
-                    person.person_type = Some("GuestStar".into());
-                }
-                if !person_has_primary_image(&person) {
-                    return None;
-                }
-            }
-            rewrite_person_public_id(&mut person);
-            person
-                .id
-                .as_deref()
-                .is_some_and(|id| !id.is_empty())
-                .then_some(person)
-        })
-        .collect()
-}
-
-pub(super) fn normalize_person_identity(person: &mut BaseItemPerson) {
-    if person.id.as_deref().map(str::trim).unwrap_or("").is_empty()
-        && let Some(name) = person
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        person.id = Some(format!("person-{}", stable_tag(name)));
-    }
-}
-
-pub(super) fn person_has_primary_image(person: &BaseItemPerson) -> bool {
-    person
-        .primary_image_tag
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|tag| !tag.is_empty())
-}
-
-pub(super) fn rewrite_person_public_id(person: &mut BaseItemPerson) {
-    // Prefer the materialized decimal public ID. When a credit has not been
-    // projected yet, never omit `Id` (strict-typed clients such as Flutter/Dart
-    // cast `Id` as non-null `String`) and never emit either a synthetic number
-    // that could collide with an unrelated media item or a raw provider key.
-    if let Some(public_id) = public_person_id(person) {
-        person.id = Some(public_id);
-        return;
-    }
-
-    let fallback_seed = person
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .or_else(|| {
-            person
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-        });
-
-    person.id = fallback_seed.map(|seed| {
-        if seed.starts_with("person-") {
-            seed.to_string()
-        } else {
-            format!("person-{}", stable_tag(seed))
-        }
-    });
-}
-
-pub fn public_person_id(person: &BaseItemPerson) -> Option<String> {
-    person
-        .public_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-pub(super) fn stable_numeric_id(value: &str) -> i64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in value.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    (hash % 2_147_483_647) as i64
-}
-
-pub(super) fn name_long_id_pairs_from_json(value: &Value, namespace: &str) -> Vec<NameLongIdPair> {
-    let Some(entries) = value.as_array() else {
-        return Vec::new();
-    };
-
-    entries
-        .iter()
-        .filter_map(|entry| {
-            if let Some(name) = entry
-                .as_str()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                return Some(NameLongIdPair {
-                    name: Some(name.to_string()),
-                    id: Some(stable_numeric_id(&format!("{namespace}:{name}"))),
-                });
-            }
-
-            let object = entry.as_object()?;
-            let name = object
-                .get("Name")
-                .or_else(|| object.get("name"))
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|name| !name.is_empty())?
-                .to_string();
-            // Always derive Linlang's own deterministic numeric ID from the
-            // canonical name rather than echoing a foreign source server's
-            // imported `Id` (which `GenreIds`/`StudioIds` cannot resolve).
-            let id = stable_numeric_id(&format!("{namespace}:{name}"));
-            Some(NameLongIdPair {
-                name: Some(name),
-                id: Some(id),
-            })
-        })
-        .collect()
-}
+pub use emby_app::item_dto::public_person_id;
+#[cfg(test)]
+pub(super) use emby_app::item_dto::rewrite_person_public_id;
+pub(super) use emby_app::item_dto::{normalize_people_for_item, stable_numeric_id};
 
 #[derive(Clone)]
 pub struct PersonRecord {

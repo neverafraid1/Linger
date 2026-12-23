@@ -1,4 +1,5 @@
 use super::*;
+use image::GenericImageView;
 
 #[test]
 fn only_backdrops_expose_an_image_index_in_image_info() {

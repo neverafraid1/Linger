@@ -11,6 +11,10 @@
 //!   warning, NEVER delete database references, and return `503 Service
 //!   Unavailable`.
 
+pub(crate) use emby_app::item_dto::container_to_mime;
+#[cfg(test)]
+use emby_app::item_dto::media_mime_type;
+pub use emby_app::temp_file::TempFileGuard;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -24,52 +28,6 @@ use axum::{
 /// 4 KiB default cuts Tokio blocking-pool dispatches and `read()` syscalls by
 /// 64× under 100+ concurrent video streams.
 pub(crate) const MEDIA_STREAM_BUFFER_BYTES: usize = 256 * 1024;
-
-/// Removes an unpublished temporary file on error, timeout or cancellation.
-pub(crate) struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.path = None;
-    }
-
-    pub(crate) async fn remove_now(mut self) {
-        if let Some(path) = self.path.take() {
-            Self::log_removal_error(&path, tokio::fs::remove_file(&path).await);
-        }
-    }
-
-    fn log_removal_error(path: &Path, result: std::io::Result<()>) {
-        if let Err(error) = result
-            && error.kind() != ErrorKind::NotFound
-        {
-            tracing::warn!(path = %path.display(), %error, "Cannot remove temporary file");
-        }
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let Some(path) = self.path.take() else {
-            return;
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || {
-                // runtime-guard: allow-blocking(spawn_blocking)
-                Self::log_removal_error(&path, std::fs::remove_file(&path));
-            });
-        } else {
-            // runtime-guard: allow-blocking(drop-fallback-without-tokio-runtime)
-            Self::log_removal_error(&path, std::fs::remove_file(&path));
-        }
-    }
-}
 
 /// Result of inspecting a local file path before serving or pruning DB state.
 #[derive(Debug)]
@@ -171,67 +129,6 @@ pub(crate) fn image_render_error_response(path: &str, error: image::ImageError) 
     }
 }
 
-/// Canonical media container -> MIME mapping shared across streaming,
-/// `MediaSourceInfo`, and `BaseItemDto`.
-pub(crate) fn known_container_mime(container: &str) -> Option<&'static str> {
-    for candidate in container.split(',') {
-        let mime = match candidate
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "mp4" | "m4v" => Some("video/mp4"),
-            "mkv" | "matroska" => Some("video/x-matroska"),
-            "ts" | "m2ts" | "mts" | "mpegts" => Some("video/mp2t"),
-            "webm" => Some("video/webm"),
-            "mov" | "qt" => Some("video/quicktime"),
-            "avi" => Some("video/x-msvideo"),
-            "wmv" | "asf" => Some("video/x-ms-wmv"),
-            "flv" => Some("video/x-flv"),
-            "mpg" | "mpeg" => Some("video/mpeg"),
-            "m4s" => Some("video/iso.segment"),
-            "vtt" | "webvtt" => Some("text/vtt"),
-            "mp3" => Some("audio/mpeg"),
-            "aac" => Some("audio/aac"),
-            "m4a" => Some("audio/mp4"),
-            "ogg" | "oga" => Some("audio/ogg"),
-            "flac" => Some("audio/flac"),
-            "wav" => Some("audio/wav"),
-            "m3u8" => Some("application/x-mpegURL"),
-            _ => None,
-        };
-        if mime.is_some() {
-            return mime;
-        }
-    }
-    None
-}
-
-/// Container -> HTTP `Content-Type`, falling back to `application/octet-stream`.
-pub(crate) fn container_to_mime(container: &str) -> &'static str {
-    known_container_mime(container).unwrap_or("application/octet-stream")
-}
-
-/// Infer a concrete MIME type for a media source from its container or path
-/// extension (ignoring `.strm` wrappers and unknown extensions).
-pub(crate) fn media_mime_type(container: Option<&str>, path: Option<&str>) -> Option<&'static str> {
-    if let Some(container) = container
-        && !container.eq_ignore_ascii_case("strm")
-        && let Some(mime) = known_container_mime(container)
-    {
-        return Some(mime);
-    }
-    let ext = path
-        .and_then(|value| value.split('?').next())
-        .and_then(|value| Path::new(value).extension())
-        .and_then(|value| value.to_str())?;
-    if ext.eq_ignore_ascii_case("strm") {
-        return None;
-    }
-    known_container_mime(ext)
-}
-
 pub(crate) async fn media_source_for_probe(
     row: &emby_db::models::MediaItemRow,
 ) -> emby_core::error::AppResult<Option<emby_media::strm::MediaSource>> {
@@ -283,42 +180,10 @@ pub(crate) fn is_remote_media_target(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        LocalFileProbe, TempFileGuard, file_io_error_response, image_render_error_response,
-        probe_local_file,
+        LocalFileProbe, file_io_error_response, image_render_error_response, probe_local_file,
     };
     use axum::{http::StatusCode, response::IntoResponse};
     use std::io::ErrorKind;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn temp_file_guard_remove_now_deletes_file_asynchronously() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pending.tmp");
-        tokio::fs::write(&path, b"data").await.unwrap();
-        let guard = TempFileGuard::new(path.clone());
-
-        guard.remove_now().await;
-
-        assert!(!tokio::fs::try_exists(&path).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn temp_file_guard_drop_inside_tokio_removes_file_off_worker_thread() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pending.tmp");
-        tokio::fs::write(&path, b"data").await.unwrap();
-        let guard = TempFileGuard::new(path.clone());
-
-        drop(guard);
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while tokio::fs::try_exists(&path).await.unwrap() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("temporary file still exists two seconds after dropping the guard");
-    }
 
     #[tokio::test]
     async fn probe_local_file_distinguishes_file_missing_and_directory() {

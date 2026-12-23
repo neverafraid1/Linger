@@ -816,6 +816,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dashmap",
+ "emby-app",
  "emby-clouddrive",
  "emby-core",
  "emby-db",
@@ -829,7 +830,6 @@ dependencies = [
  "image",
  "libc",
  "notify",
- "quick-xml",
  "regex",
  "reqwest",
  "serde",
@@ -844,6 +844,34 @@ dependencies = [
  "tower-http 0.7.0",
  "tracing",
  "tracing-subscriber",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "emby-app"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "emby-core",
+ "emby-db",
+ "emby-dto",
+ "emby-media",
+ "emby-metadata",
+ "flate2",
+ "futures-util",
+ "image",
+ "quick-xml",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
  "urlencoding",
  "uuid",
 ]
@@ -1921,6 +1949,7 @@ dependencies = [
  "butu-markers",
  "chrono",
  "emby-api",
+ "emby-app",
  "emby-clouddrive",
  "emby-core",
  "emby-db",

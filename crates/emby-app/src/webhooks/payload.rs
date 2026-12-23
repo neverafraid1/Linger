@@ -6,8 +6,7 @@ use emby_dto::{base_item::BaseItemDto, enums::MediaProtocol, media_source::Media
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::routes::library::emby_date;
-use crate::routes::sessions::EMBY_COMPAT_VERSION;
+use crate::types::{EMBY_COMPAT_VERSION, emby_date};
 use crate::webhooks::catalog::{NotificationSampleInfo, NotificationSamplePart};
 
 #[derive(Debug, Clone, Serialize)]

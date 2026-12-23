@@ -758,10 +758,68 @@ async fn flush_tracker_if_due(pool: &PgPool, ws: &mut WorkerState, key: &Tracker
     }
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
+async fn flush_snapshots(pool: &PgPool, ws: &mut WorkerState) -> AppResult<()> {
+    flush_pending_settlements(pool, ws).await?;
+    // Persist current snapshots of all active trackers WITHOUT closing
+    // them (so ongoing plays continue cleanly after a flush).
+    let mut updates = Vec::new();
+    for tracker in ws.active.values() {
+        let (play, pause) = tracker.snapshot_at(tracker.last_seen_at);
+        updates.push(ActivityDurationUpdate {
+            id: tracker.row_id,
+            play_duration_secs: play,
+            pause_duration_secs: pause,
+            playback_method: Some(tracker.playback_method.clone()),
+            updated_at: tracker.last_seen_at,
+        });
+    }
+    let res = emby_db::repo::playback_reporting::update_activity_batch(pool, &updates).await;
+    if res.is_ok() {
+        for tracker in ws.active.values_mut() {
+            tracker.last_flushed_at = tracker.last_seen_at;
+            tracker.dirty = false;
+        }
+    }
+    res
+}
+
+async fn handle_ping(
+    pool: &PgPool,
+    pr_state: &PlaybackReportingState,
+    ws: &mut WorkerState,
+    session_id: &str,
+    play_session_id: &str,
+    occurred_at: DateTime<Utc>,
+) {
+    let ps = play_session_id.trim();
+    if ps.is_empty() || !ws.enabled {
+        return;
+    }
+    let matching_key = ws
+        .active
+        .iter()
+        .find(|(_, t)| t.session_id == session_id && t.play_session_id.as_deref() == Some(ps))
+        .map(|(k, _)| k.clone());
+    if let Some(key) = matching_key {
+        let stale = ws
+            .active
+            .get(&key)
+            .is_some_and(|t| t.is_stale_at(occurred_at));
+        if stale {
+            let end = ws
+                .active
+                .get(&key)
+                .map(|t| t.last_seen_at)
+                .unwrap_or(occurred_at);
+            let min_secs = pr_state.get_config().await.effective_min_duration_secs();
+            settle_and_remove_one(pool, ws, &key, end, min_secs).await;
+        } else if let Some(tracker) = ws.active.get_mut(&key) {
+            let _ = tracker.apply_heartbeat(occurred_at, None, None);
+            flush_tracker_if_due(pool, ws, &key, false).await;
+        }
+    }
+}
+
 async fn handle_event(
     pool: &PgPool,
     pr_state: &PlaybackReportingState,
@@ -776,67 +834,22 @@ async fn handle_event(
             }
         }
         PlaybackReportingEvent::Flush(reply) => {
-            if let Err(err) = flush_pending_settlements(pool, ws).await {
-                let _ = reply.send(Err(err));
-                return;
-            }
-            // Persist current snapshots of all active trackers WITHOUT closing
-            // them (so ongoing plays continue cleanly after a flush).
-            let mut updates = Vec::new();
-            for tracker in ws.active.values() {
-                let (play, pause) = tracker.snapshot_at(tracker.last_seen_at);
-                updates.push(ActivityDurationUpdate {
-                    id: tracker.row_id,
-                    play_duration_secs: play,
-                    pause_duration_secs: pause,
-                    playback_method: Some(tracker.playback_method.clone()),
-                    updated_at: tracker.last_seen_at,
-                });
-            }
-            let res =
-                emby_db::repo::playback_reporting::update_activity_batch(pool, &updates).await;
-            if res.is_ok() {
-                for tracker in ws.active.values_mut() {
-                    tracker.last_flushed_at = tracker.last_seen_at;
-                    tracker.dirty = false;
-                }
-            }
-            let _ = reply.send(res);
+            let _ = reply.send(flush_snapshots(pool, ws).await);
         }
         PlaybackReportingEvent::Ping {
             session_id,
             play_session_id,
             occurred_at,
         } => {
-            let ps = play_session_id.trim();
-            if ps.is_empty() || !ws.enabled {
-                return;
-            }
-            let matching_key = ws
-                .active
-                .iter()
-                .find(|(_, t)| {
-                    t.session_id == session_id && t.play_session_id.as_deref() == Some(ps)
-                })
-                .map(|(k, _)| k.clone());
-            if let Some(key) = matching_key {
-                let stale = ws
-                    .active
-                    .get(&key)
-                    .is_some_and(|t| t.is_stale_at(occurred_at));
-                if stale {
-                    let end = ws
-                        .active
-                        .get(&key)
-                        .map(|t| t.last_seen_at)
-                        .unwrap_or(occurred_at);
-                    let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-                    settle_and_remove_one(pool, ws, &key, end, min_secs).await;
-                } else if let Some(tracker) = ws.active.get_mut(&key) {
-                    let _ = tracker.apply_heartbeat(occurred_at, None, None);
-                    flush_tracker_if_due(pool, ws, &key, false).await;
-                }
-            }
+            handle_ping(
+                pool,
+                pr_state,
+                ws,
+                &session_id,
+                &play_session_id,
+                occurred_at,
+            )
+            .await;
         }
         PlaybackReportingEvent::Start {
             session_id,

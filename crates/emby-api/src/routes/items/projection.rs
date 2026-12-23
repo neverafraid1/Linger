@@ -1,5 +1,6 @@
 //! Emby response field projection and image-limit shaping.
 
+use emby_app::item_dto::is_video_like;
 use emby_dto::base_item::BaseItemDto;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -867,10 +868,6 @@ pub(super) fn normalize_projection_keys(keys: &mut HashSet<&'static str>, item_t
     if item_type == "Season" && keys.contains("RecursiveItemCount") {
         keys.insert("ChildCount");
     }
-}
-
-pub(super) fn is_video_like(item_type: &str) -> bool {
-    matches!(item_type, "Movie" | "Episode" | "Video" | "Trailer")
 }
 
 pub(super) fn is_image_key(key: &str) -> bool {

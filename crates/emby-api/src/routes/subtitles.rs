@@ -1382,6 +1382,34 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn opensubtitles_errors_map_to_local_http_statuses() {
+        use crate::opensubtitles::classify_opensubtitles_http_status;
+
+        let bad_proxy = OpenSubtitlesClient::new(OpenSubtitlesConfig {
+            api_key: String::new(),
+            username: None,
+            password: None,
+            http_proxy: Some("://not-a-valid-proxy".into()),
+        })
+        .err()
+        .expect("invalid proxy must fail");
+        assert_eq!(bad_proxy.into_response().status(), StatusCode::BAD_REQUEST);
+
+        for (upstream, expected) in [
+            (StatusCode::UNAUTHORIZED, StatusCode::BAD_REQUEST),
+            (StatusCode::FORBIDDEN, StatusCode::BAD_REQUEST),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY),
+        ] {
+            let error = classify_opensubtitles_http_status("search", upstream);
+            assert_eq!(error.into_response().status(), expected);
+        }
+    }
+
+    #[test]
     fn srt_to_webvtt_rewrites_timestamp_separator() {
         let vtt = emby_media::subtitle::convert(
             "1\r\n00:00:01,250 --> 00:00:02,500\r\nhello\r\n",

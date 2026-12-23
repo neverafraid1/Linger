@@ -1,4 +1,5 @@
 use super::*;
+use emby_app::image_store::ImageStoreContext;
 
 pub(super) async fn list_person_images(
     state: &ApiState,
@@ -129,7 +130,7 @@ pub(crate) async fn serve_person_image(
                         // Validate decoded image payload BEFORE persisting to
                         // disk or PostgreSQL so HTTP 200 HTML/error pages never
                         // poison `people.image_path` permanently.
-                        if let Err(error) = validate_and_measure_image(state, &bytes).await {
+                        if let Err(error) = state.validate_image(&bytes).await {
                             tracing::warn!(
                                 url = %image_url,
                                 %error,

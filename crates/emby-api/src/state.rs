@@ -1,6 +1,8 @@
 //! Extended application state for emby-api, wrapping AppState with TranscodeManager.
 
 use dashmap::DashMap;
+pub use emby_app::http_client::{ProxyClientBuildError, ProxyHttpClientCache};
+pub use emby_app::types::{BackupStatus, EMBY_COMPAT_VERSION, ServerControl, emby_date};
 use emby_clouddrive::{CloudDriveConfig, CloudDriveService};
 use emby_core::{
     concurrency::{
@@ -21,7 +23,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex as StdMutex},
 };
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tracing_subscriber::{EnvFilter, Registry, reload};
 use uuid::Uuid;
 
@@ -320,76 +322,6 @@ impl PlaybackRuntimeCacheEntry {
     }
 }
 
-struct CachedHttpClient {
-    proxy: Option<String>,
-    client: reqwest::Client,
-}
-
-#[derive(Debug)]
-pub(crate) enum ProxyClientBuildError {
-    InvalidProxy(String),
-    Build(String),
-}
-
-impl From<ProxyClientBuildError> for AppError {
-    fn from(error: ProxyClientBuildError) -> Self {
-        match error {
-            ProxyClientBuildError::InvalidProxy(msg) => AppError::ValidationError(msg),
-            ProxyClientBuildError::Build(msg) => AppError::InternalError(msg),
-        }
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct ProxyHttpClientCache {
-    cached: RwLock<Option<CachedHttpClient>>,
-}
-
-impl ProxyHttpClientCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) async fn get_or_build(
-        &self,
-        state: &AppState,
-        configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
-    ) -> Result<reqwest::Client, ProxyClientBuildError> {
-        let proxy = state
-            .runtime_config
-            .read()
-            .await
-            .http_proxy
-            .clone()
-            .filter(|p| !p.trim().is_empty());
-        {
-            let cached = self.cached.read().await;
-            if let Some(entry) = cached.as_ref().filter(|entry| entry.proxy == proxy) {
-                return Ok(entry.client.clone());
-            }
-        }
-        let mut cached = self.cached.write().await;
-        if let Some(entry) = cached.as_ref().filter(|entry| entry.proxy == proxy) {
-            return Ok(entry.client.clone());
-        }
-        let mut builder = configure(reqwest::Client::builder());
-        if let Some(proxy_url) = proxy.as_deref() {
-            let proxy_cfg = reqwest::Proxy::all(proxy_url).map_err(|error| {
-                ProxyClientBuildError::InvalidProxy(format!("Invalid proxy URL: {error}"))
-            })?;
-            builder = builder.proxy(proxy_cfg);
-        }
-        let client = builder.build().map_err(|error| {
-            ProxyClientBuildError::Build(format!("Failed to build HTTP client: {error}"))
-        })?;
-        *cached = Some(CachedHttpClient {
-            proxy,
-            client: client.clone(),
-        });
-        Ok(client)
-    }
-}
-
 /// Atomically unregisters a WebSocket connection only if it is still the active
 /// connection for `session_id`, even when the connection task is aborted.
 /// Deliberately does NOT hold a `broadcast::Sender` clone so external eviction
@@ -432,18 +364,6 @@ pub(crate) fn hash_sorted_id_list(ids: &[i64]) -> String {
     hash_id_list(&sorted)
 }
 
-/// Process action requested by an authenticated system-management endpoint.
-///
-/// The API layer only asks for an action. The server binary owns the actual
-/// signal handling and, on Unix, process replacement for a restart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ServerControl {
-    #[default]
-    None,
-    Shutdown,
-    Restart,
-}
-
 /// A full library scan requested by an API operation that must not detach
 /// from its HTTP lifecycle. The server binary owns the scanner, while the API
 /// awaits this completion channel before importing source metadata.
@@ -452,21 +372,6 @@ pub struct LibraryScanRequest {
     pub library_id: i64,
     pub skip_enrichment: bool,
     pub completion: oneshot::Sender<Result<(), String>>,
-}
-
-/// Progress for the administrator-triggered full backup or restore operation.
-/// Both operations are deliberately serialized: a database dump must describe
-/// one coherent server state, and a restore must not race a new backup.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "PascalCase")]
-#[derive(Default)]
-pub struct BackupStatus {
-    pub running: bool,
-    pub operation: Option<String>,
-    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub backup_name: Option<String>,
-    pub message: Option<String>,
 }
 
 /// Extended state used by all emby-api route handlers.
