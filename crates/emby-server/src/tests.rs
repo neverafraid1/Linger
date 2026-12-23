@@ -1217,6 +1217,101 @@ async fn mount_health_check_validates_roots_and_optional_sentinel() {
     assert!(check_library_mount_health(&[missing], None).await.is_err());
 }
 
+#[tokio::test]
+async fn probe_symlink_metadata_times_out_fail_closed() {
+    let result = run_mount_probe_with_timeout(
+        Duration::from_millis(20),
+        "test",
+        std::future::pending::<std::io::Result<()>>(),
+    )
+    .await;
+    assert!(matches!(result, Err(e) if e.kind() == std::io::ErrorKind::TimedOut));
+}
+
+#[test]
+fn mount_probe_backoff_blocks_during_cooldown_and_cannot_be_bypassed() {
+    let mut backoff = MountProbeBackoff::new();
+    let root = Path::new("/mnt/cd2/movies");
+    let child = root.join("Drama/Film/movie.mkv");
+    let sibling = Path::new("/mnt/cd2/movies-archive/Film/movie.mkv");
+    let t0 = std::time::Instant::now();
+    let during = t0 + Duration::from_secs(10);
+    let after = t0 + Duration::from_secs(31);
+
+    backoff.record_failure(root, t0);
+    // The mass-delete override only permits the ratio check to pass.
+    assert!(evaluate_reconcile_delete_protection(100, 0, 100, 50, 20, true).is_ok());
+    assert!(backoff.is_backed_off(root, during));
+    assert!(backoff.is_path_backed_off(&child, during));
+    assert!(!backoff.is_path_backed_off(sibling, during));
+    assert!(!backoff.is_backed_off(root, after));
+    assert!(!backoff.is_path_backed_off(&child, after));
+
+    backoff.record_failure(root, after);
+    assert!(backoff.is_backed_off(root, after));
+    backoff.reset_root(root);
+    assert!(!backoff.is_backed_off(root, after));
+    assert!(!backoff.is_path_backed_off(&child, after));
+}
+
+#[test]
+fn realtime_delete_breaker_trips_at_ceiling_and_resets_after_window() {
+    let mut breaker = RealtimeDeleteCircuitBreaker::new();
+    let library_id = 1;
+    let t0 = std::time::Instant::now();
+
+    for existing in (81..=100).rev() {
+        assert_eq!(
+            breaker.check_next_delete(library_id, existing, 1, 50, 20, false, t0),
+            Ok(())
+        );
+        breaker.record_deleted(library_id, t0);
+    }
+    assert!(!breaker.is_tripped(library_id, t0));
+    assert!(
+        breaker
+            .check_next_delete(library_id, 80, 1, 50, 20, false, t0)
+            .is_err()
+    );
+
+    let during = t0 + Duration::from_secs(60);
+    assert!(breaker.is_tripped(library_id, during));
+    assert_eq!(
+        breaker.check_next_delete(library_id, 80, 1, 50, 20, true, during),
+        Ok(())
+    );
+
+    let after = t0 + Duration::from_secs(601);
+    assert!(!breaker.is_tripped(library_id, after));
+    assert_eq!(
+        breaker.check_next_delete(library_id, 80, 1, 50, 20, false, after),
+        Ok(())
+    );
+}
+
+#[test]
+fn delete_breaker_catches_consecutive_directory_deletes() {
+    let mut breaker = RealtimeDeleteCircuitBreaker::new();
+    let library_id = 1;
+    let t0 = std::time::Instant::now();
+
+    assert_eq!(
+        breaker.check_next_delete(library_id, 100, 15, 50, 20, false, t0),
+        Ok(())
+    );
+    for _ in 0..15 {
+        breaker.record_deleted(library_id, t0);
+    }
+
+    let next = t0 + Duration::from_secs(60);
+    assert!(
+        breaker
+            .check_next_delete(library_id, 85, 10, 50, 20, false, next)
+            .is_err()
+    );
+    assert!(breaker.is_tripped(library_id, next));
+}
+
 #[test]
 fn log_retention_resolution_fails_closed_on_db_or_parse_error() {
     use crate::workers::{DEFAULT_LOG_RETENTION_DAYS, resolve_log_retention_days};
@@ -1324,7 +1419,7 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     .unwrap();
 
     // 1. Initial scan indexes all 55 movies.
-    run_library_scan(&state, Some(library_id), None, true, false, None)
+    run_library_scan(&state, Some(library_id), None, true, false, None, None)
         .await
         .unwrap();
     let initial_count = emby_db::repo::items::query_items(
@@ -1347,7 +1442,7 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     }
 
     // 3. Re-run full scan: mount-loss delete protection must preserve all 55 items.
-    run_library_scan(&state, Some(library_id), None, true, false, None)
+    run_library_scan(&state, Some(library_id), None, true, false, None, None)
         .await
         .unwrap();
     let after_loss_count = emby_db::repo::items::query_items(
@@ -1620,6 +1715,7 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
         &del_tx,
         &mut retries,
         0,
+        &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
     )
     .await;
     let remaining_after_blocked =
@@ -1632,7 +1728,7 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
     );
     assert!(del_rx.try_recv().is_err());
 
-    // 2. 2/100 (2% <= 20%) is allowed -> those 2 missing items ARE removed!
+    // Use a fresh breaker for the independent 2/100 case. The 80/100 case tripped cooldown.
     handle_deleted_directory_event(
         &state,
         library_id,
@@ -1640,6 +1736,7 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
         &del_tx,
         &mut retries,
         0,
+        &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
     )
     .await;
     let remaining_after_small =
@@ -1700,7 +1797,7 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
     let (state, _act_rx, _prog_rx) = AppState::new(pool.clone(), config, fs_tx, None);
 
     // 1. Real scan with two same-name, no-year Series carrying distinct [tmdbid-...] tags
-    run_library_scan(&state, Some(library_id), None, true, true, None)
+    run_library_scan(&state, Some(library_id), None, true, true, None, None)
         .await
         .unwrap();
 
@@ -1759,7 +1856,7 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
     let show_a_renamed = tv_root.join("The Office (2001) [tmdbid-100]");
     std::fs::rename(&show_a_dir, &show_a_renamed).unwrap();
 
-    run_library_scan(&state, Some(library_id), None, true, true, None)
+    run_library_scan(&state, Some(library_id), None, true, true, None, None)
         .await
         .unwrap();
 
@@ -1888,7 +1985,7 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     .unwrap();
 
     // 1. Scan 2 sibling versions in one movie folder -> only 1 library.new event (for the newly created entity).
-    run_library_scan(&state, Some(library_id), None, false, false, None)
+    run_library_scan(&state, Some(library_id), None, false, false, None, None)
         .await
         .unwrap();
 
@@ -1906,7 +2003,7 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
 
     // 2. Remove one file and re-scan -> emits library.deleted with summary.
     std::fs::remove_file(&v2).unwrap();
-    run_library_scan(&state, Some(library_id), None, true, false, None)
+    run_library_scan(&state, Some(library_id), None, true, false, None, None)
         .await
         .unwrap();
 
@@ -1924,7 +2021,7 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     let imported_movie = media_root.join("Interstellar (2014).mkv");
     std::fs::write(&imported_movie, b"fake-video").unwrap();
     std::fs::remove_file(&v1).unwrap();
-    run_library_scan(&state, Some(library_id), None, true, true, None)
+    run_library_scan(&state, Some(library_id), None, true, true, None, None)
         .await
         .unwrap();
     assert!(

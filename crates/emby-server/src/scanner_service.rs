@@ -1,14 +1,16 @@
 //! Library watcher, scan queue coalescing, reconciliation, and ingestion.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use emby_api::state::LibraryScanRequest;
-use emby_core::state::{AppState, FsEvent};
+use emby_core::state::{AppState, FsEvent, FsEventKind};
+use emby_db::models::LibraryRow;
 use emby_media::artifacts::{remove_deleted_media_artifacts, remove_version_caches};
 use emby_metadata::scraper::ProviderBundle;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -24,6 +26,19 @@ use crate::workers::{
     flush_deleted_media_events, start_deleted_media_refresher, wait_for_shutdown,
 };
 use crate::{intro_detection, video_previews};
+
+type SharedMountProtection = Arc<std::sync::Mutex<MountProtectionState>>;
+
+// Keep the guard local to a synchronous operation, including on poisoned locks.
+fn with_mount_protection<T>(
+    mount_protection: &SharedMountProtection,
+    update: impl FnOnce(&mut MountProtectionState) -> T,
+) -> T {
+    let mut protection = mount_protection
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    update(&mut protection)
+}
 
 fn emit_task_completion_webhook(
     state: &AppState,
@@ -305,6 +320,8 @@ pub(crate) async fn start_fs_watcher(
     // which bounds event storms and prevents concurrent scans racing in DB.
     let pending_scans = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
     let scan_notify = Arc::new(tokio::sync::Notify::new());
+    let mount_protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+    let protection_for_events = Arc::clone(&mount_protection);
     let pending_for_events = Arc::clone(&pending_scans);
     let notify_for_events = Arc::clone(&scan_notify);
     let state_for_events = app_state.clone();
@@ -314,6 +331,7 @@ pub(crate) async fn start_fs_watcher(
         delete_retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         delete_retry_interval.tick().await;
         let mut delete_retries = std::collections::VecDeque::<PendingDeleteRetry>::new();
+        let mut next_backoff_warning = Instant::now();
 
         loop {
             let maybe_event = tokio::select! {
@@ -324,6 +342,7 @@ pub(crate) async fn start_fs_watcher(
                         &notify_for_events,
                         &deleted_media_tx,
                         &mut delete_retries,
+                        &protection_for_events,
                     )
                     .await;
                     continue;
@@ -335,7 +354,7 @@ pub(crate) async fn start_fs_watcher(
             };
             debug!("FS event: {:?} at {}", event.kind, event.path.display());
 
-            if let emby_core::state::FsEventKind::RunScheduledTask { key } = event.kind {
+            if let FsEventKind::RunScheduledTask { key } = event.kind {
                 if key == emby_db::repo::tasks::INTRO_MARKERS_TASK_KEY {
                     let state = state_for_events.clone();
                     let task_state = state.clone();
@@ -508,7 +527,7 @@ pub(crate) async fn start_fs_watcher(
                 continue;
             }
 
-            if let emby_core::state::FsEventKind::Renamed { from } = &event.kind
+            if let FsEventKind::Renamed { from } = &event.kind
                 && let Some(library_id) = event.library_id
             {
                 handle_renamed_fs_event(
@@ -520,6 +539,7 @@ pub(crate) async fn start_fs_watcher(
                     &notify_for_events,
                     &deleted_media_tx,
                     &mut delete_retries,
+                    &protection_for_events,
                 )
                 .await;
                 continue;
@@ -527,12 +547,33 @@ pub(crate) async fn start_fs_watcher(
 
             // 文件删除事件（或平台在重命名源路径上发出的已不存在路径 Modified 事件）：
             // 统一经过防误删比例保护与失败重试处理，不盲目触发全量扫描
-            let treat_as_deleted = matches!(&event.kind, emby_core::state::FsEventKind::Deleted)
-                || (matches!(&event.kind, emby_core::state::FsEventKind::Modified)
-                    && matches!(
-                        tokio::fs::symlink_metadata(&event.path).await,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                    ));
+            let treat_as_deleted = match &event.kind {
+                FsEventKind::Deleted => true,
+                FsEventKind::Modified => {
+                    if skip_backed_off_path(
+                        &protection_for_events,
+                        &event.path,
+                        &mut next_backoff_warning,
+                    ) {
+                        continue;
+                    }
+                    match probe_symlink_metadata(&event.path).await {
+                        Err(error) if error.kind() == ErrorKind::TimedOut => {
+                            warn!(
+                                path = %event.path.display(),
+                                %error,
+                                "Skipping timed-out Modified event"
+                            );
+                            back_off_event_root(&state_for_events, &protection_for_events, &event)
+                                .await;
+                            continue;
+                        }
+                        Err(error) => error.kind() == ErrorKind::NotFound,
+                        Ok(_) => false,
+                    }
+                }
+                _ => false,
+            };
             if treat_as_deleted {
                 handle_deleted_fs_event(
                     &state_for_events,
@@ -543,6 +584,7 @@ pub(crate) async fn start_fs_watcher(
                     &deleted_media_tx,
                     &mut delete_retries,
                     0,
+                    &protection_for_events,
                 )
                 .await;
                 continue;
@@ -552,8 +594,7 @@ pub(crate) async fn start_fs_watcher(
                 // Native watcher and third-party "media updated" events should
                 // only rescan the changed directory. Manual and scheduled
                 // refreshes remain complete-library operations.
-                emby_core::state::FsEventKind::Created
-                | emby_core::state::FsEventKind::Modified => {
+                FsEventKind::Created | FsEventKind::Modified => {
                     if let Some(library_id) = event.library_id {
                         state_for_events.unmark_recently_deleted_path(library_id, &event.path);
                         queue_incremental_scan_request(&pending_for_events, library_id, event.path)
@@ -622,6 +663,7 @@ pub(crate) async fn start_fs_watcher(
                         request.skip_enrichment,
                         include_active_imports,
                         cancel_rx,
+                        Some(&mount_protection),
                     )
                     .await
                 };
@@ -990,6 +1032,53 @@ pub(crate) async fn take_scan_request(
     })
 }
 
+fn containing_library_root(library: &LibraryRow, path: &Path) -> Option<PathBuf> {
+    configured_library_root_paths(&library.paths)
+        .into_iter()
+        .find(|root| path.starts_with(root))
+}
+
+fn skip_backed_off_path(
+    mount_protection: &SharedMountProtection,
+    path: &Path,
+    next_warning: &mut Instant,
+) -> bool {
+    let now = Instant::now();
+    let backed_off = with_mount_protection(mount_protection, |guard| {
+        guard.probe_backoff.is_path_backed_off(path, now)
+    });
+    if backed_off && now >= *next_warning {
+        warn!(path = %path.display(), "Skipping Modified events during mount probe backoff");
+        *next_warning = now + MOUNT_PROBE_FAILURE_BACKOFF;
+    }
+    backed_off
+}
+
+fn record_mount_failure(mount_protection: &SharedMountProtection, root: &Path) {
+    with_mount_protection(mount_protection, |guard| {
+        guard.probe_backoff.record_failure(root, Instant::now());
+    });
+}
+
+async fn back_off_event_root(
+    state: &AppState,
+    mount_protection: &SharedMountProtection,
+    event: &FsEvent,
+) {
+    let Some(library_id) = event.library_id else {
+        return;
+    };
+    match emby_db::repo::libraries::get_by_id(&state.db, library_id).await {
+        Ok(Some(library)) => {
+            if let Some(root) = containing_library_root(&library, &event.path) {
+                record_mount_failure(mount_protection, &root);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => warn!(library_id, %error, "Cannot resolve root for mount probe backoff"),
+    }
+}
+
 const DELETE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_FAILED_DELETE_RETRIES: usize = 128;
 const MAX_DELETE_RETRY_ATTEMPTS: u8 = 3;
@@ -1032,6 +1121,7 @@ async fn drain_due_delete_retries(
     scan_notify: &tokio::sync::Notify,
     deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
     retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
+    mount_protection: &SharedMountProtection,
 ) {
     let now = std::time::Instant::now();
     let mut deferred = std::collections::VecDeque::new();
@@ -1049,6 +1139,7 @@ async fn drain_due_delete_retries(
             deleted_media_tx,
             &mut deferred,
             item.attempts,
+            mount_protection,
         )
         .await;
     }
@@ -1094,6 +1185,7 @@ async fn handle_renamed_fs_event(
     scan_notify: &tokio::sync::Notify,
     deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
     delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
+    mount_protection: &SharedMountProtection,
 ) {
     state.unmark_recently_deleted_path(library_id, to);
     let to_meta = match tokio::fs::metadata(to).await {
@@ -1109,6 +1201,7 @@ async fn handle_renamed_fs_event(
                 deleted_media_tx,
                 delete_retries,
                 0,
+                mount_protection,
             )
             .await;
             return;
@@ -1165,6 +1258,7 @@ async fn handle_renamed_fs_event(
                 deleted_media_tx,
                 delete_retries,
                 0,
+                mount_protection,
             )
             .await;
             queue_incremental_scan_request(pending_scans, library_id, to.to_path_buf()).await;
@@ -1220,7 +1314,7 @@ async fn handle_renamed_fs_event(
 /// native filesystem watchers, enforcing mount health, delete-ratio safety
 /// ceilings, library-scoped echo suppression, and bounded retries on DB errors.
 #[allow(clippy::too_many_arguments)]
-async fn handle_deleted_fs_event(
+pub(crate) async fn handle_deleted_fs_event(
     state: &AppState,
     library_id: Option<i64>,
     path: &Path,
@@ -1229,6 +1323,7 @@ async fn handle_deleted_fs_event(
     deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
     delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
     attempt: u8,
+    mount_protection: &SharedMountProtection,
 ) {
     if let Some(lib_id) = library_id
         && state.was_recently_deleted_by_app(lib_id, path)
@@ -1241,7 +1336,16 @@ async fn handle_deleted_fs_event(
         return;
     }
 
-    match remove_deleted_media_item(state, library_id, path).await {
+    // This also covers unindexed sidecars, whose parent would otherwise be
+    // probed without going through the indexed item's mount checks.
+    if with_mount_protection(mount_protection, |guard| {
+        guard.probe_backoff.is_path_backed_off(path, Instant::now())
+    }) {
+        debug!(path = %path.display(), "Skipping delete during mount probe backoff");
+        return;
+    }
+
+    match remove_deleted_media_item(state, library_id, path, mount_protection, false).await {
         DeletedMediaRemovalOutcome::Removed(removed) => {
             emit_deleted_media_event(state, deleted_media_tx, removed).await;
         }
@@ -1286,6 +1390,7 @@ async fn handle_deleted_fs_event(
                     deleted_media_tx,
                     delete_retries,
                     attempt,
+                    mount_protection,
                 )
                 .await;
             }
@@ -1293,9 +1398,179 @@ async fn handle_deleted_fs_event(
     }
 }
 
-/// Protected bulk directory deletion shared by CloudDrive2 and native watchers.
-/// Enforces exact `evaluate_reconcile_delete_protection` BEFORE deleting ANY
-/// descendant so a missing sub-mount can never bypass the library's safety ceiling.
+struct RealtimeDeleteProtection<'a> {
+    mount_protection: &'a SharedMountProtection,
+    library_id: i64,
+    root: PathBuf,
+    allow_mass_delete: bool,
+}
+
+impl<'a> RealtimeDeleteProtection<'a> {
+    async fn for_path(
+        mount_protection: &'a SharedMountProtection,
+        library: &LibraryRow,
+        path: &Path,
+    ) -> Option<Self> {
+        let Some(root) = containing_library_root(library, path) else {
+            warn!(
+                library = %library.name,
+                path = %path.display(),
+                "Blocking realtime deletion outside configured library roots"
+            );
+            return None;
+        };
+        let allow_mass_delete =
+            library_option_bool(&library.options, "LinlangAllowMassDelete", false);
+        let blocked = with_mount_protection(mount_protection, |guard| {
+            let now = Instant::now();
+            if guard.probe_backoff.is_backed_off(&root, now) {
+                Some("mount probe backoff")
+            } else if !allow_mass_delete && guard.delete_breaker.is_tripped(library.id, now) {
+                Some("delete circuit breaker cooldown")
+            } else {
+                None
+            }
+        });
+        if let Some(reason) = blocked {
+            warn!(
+                library = %library.name,
+                path = %path.display(),
+                reason,
+                "Blocking realtime deletion"
+            );
+            return None;
+        }
+
+        let sentinel = library_mount_sentinel_file(&library.options);
+        if let Err(reason) =
+            check_library_mount_health(std::slice::from_ref(&root), sentinel.as_deref()).await
+        {
+            record_mount_failure(mount_protection, &root);
+            warn!(
+                library = %library.name,
+                path = %path.display(),
+                reason,
+                "Blocking realtime deletion because library mount health check failed"
+            );
+            return None;
+        }
+        Some(Self {
+            mount_protection,
+            library_id: library.id,
+            root,
+            allow_mass_delete,
+        })
+    }
+
+    // Only NotFound confirms a deletion. A stale handle or a replacement file
+    // must leave the indexed item intact.
+    async fn path_is_missing(&self, path: &Path) -> bool {
+        match probe_symlink_metadata(path).await {
+            Err(error) if error.kind() == ErrorKind::NotFound => true,
+            Err(error) => {
+                if error.kind() == ErrorKind::TimedOut {
+                    record_mount_failure(self.mount_protection, &self.root);
+                }
+                warn!(path = %path.display(), %error, "Cannot confirm realtime deletion");
+                false
+            }
+            Ok(_) => {
+                debug!(path = %path.display(), "Skipping deletion of a path still on disk");
+                false
+            }
+        }
+    }
+
+    async fn check_delete_limit(
+        &self,
+        state: &AppState,
+        existing_count: usize,
+        missing_count: usize,
+    ) -> Result<(), String> {
+        let rt = state.runtime_config.read().await;
+        with_mount_protection(self.mount_protection, |guard| {
+            guard.delete_breaker.check_next_delete(
+                self.library_id,
+                existing_count,
+                missing_count,
+                rt.scan_delete_protect_min_items,
+                rt.scan_delete_protect_max_ratio_percent,
+                self.allow_mass_delete,
+                Instant::now(),
+            )
+        })
+    }
+
+    async fn allows_file_removal(
+        &self,
+        state: &AppState,
+        path: &Path,
+        pre_approved_in_directory_batch: bool,
+    ) -> bool {
+        let empty = match root_directory_is_empty(&self.root).await {
+            Ok(empty) => empty,
+            Err(error) => {
+                record_mount_failure(self.mount_protection, &self.root);
+                warn!(
+                    root = %self.root.display(),
+                    %error,
+                    "Blocking realtime deletion because library root could not be read"
+                );
+                return false;
+            }
+        };
+        if !self.path_is_missing(path).await {
+            return false;
+        }
+        let check_empty_root = empty && !self.allow_mass_delete;
+        if pre_approved_in_directory_batch && !check_empty_root {
+            return true;
+        }
+
+        let count = count_library_physical_versions(&state.db, self.library_id).await;
+        let existing_count = match count {
+            Ok(count) => count,
+            Err(error) => {
+                warn!(
+                    library_id = self.library_id,
+                    %error,
+                    "Blocking realtime deletion because existing item count could not be verified"
+                );
+                return false;
+            }
+        };
+        if check_empty_root
+            && existing_count
+                >= state
+                    .runtime_config
+                    .read()
+                    .await
+                    .scan_delete_protect_min_items
+        {
+            warn!(
+                root = %self.root.display(),
+                existing_count,
+                "Blocking realtime deletion because library root is empty"
+            );
+            return false;
+        }
+        if !pre_approved_in_directory_batch
+            && let Err(reason) = self.check_delete_limit(state, existing_count, 1).await
+        {
+            error!(
+                library_id = self.library_id,
+                path = %path.display(),
+                reason,
+                "Blocking realtime deletion to protect library catalog against mass data loss"
+            );
+            return false;
+        }
+        true
+    }
+}
+
+/// Check the entire directory against the library's rolling ceiling before
+/// deleting any descendants, including when the candidate list spans pages.
 pub(crate) async fn handle_deleted_directory_event(
     state: &AppState,
     library_id: i64,
@@ -1303,6 +1578,7 @@ pub(crate) async fn handle_deleted_directory_event(
     deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
     delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
     attempt: u8,
+    mount_protection: &SharedMountProtection,
 ) {
     let prefix = dir_path.to_string_lossy();
     let direct_limit = crate::clouddrive_bridge::DIRECTORY_DELETE_DIRECT_LIMIT;
@@ -1347,26 +1623,6 @@ pub(crate) async fn handle_deleted_directory_event(
         return;
     }
 
-    // Confirm the directory itself is truly NotFound (not an I/O error or still present).
-    match tokio::fs::symlink_metadata(dir_path).await {
-        Ok(_) => {
-            debug!(
-                path = %prefix,
-                "Skipping realtime directory deletion because directory still exists on disk"
-            );
-            return;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            warn!(
-                path = %prefix,
-                %error,
-                "Blocking realtime directory deletion because path check returned a non-NotFound I/O error"
-            );
-            return;
-        }
-    }
-
     let library = match emby_db::repo::libraries::get_by_id(&state.db, library_id).await {
         Ok(Some(lib)) => lib,
         Ok(None) => return,
@@ -1387,21 +1643,12 @@ pub(crate) async fn handle_deleted_directory_event(
         }
     };
 
-    let roots = configured_library_root_paths(&library.paths);
-    let sentinel = library_mount_sentinel_file(&library.options);
-    if let Some(root) = roots
-        .iter()
-        .filter(|r| dir_path.starts_with(r))
-        .max_by_key(|r| r.components().count())
-        && let Err(reason) =
-            check_library_mount_health(std::slice::from_ref(root), sentinel.as_deref()).await
-    {
-        warn!(
-            library = %library.name,
-            path = %prefix,
-            reason,
-            "Blocking realtime directory deletion because library mount health check failed"
-        );
+    let Some(protection) =
+        RealtimeDeleteProtection::for_path(mount_protection, &library, dir_path).await
+    else {
+        return;
+    };
+    if !protection.path_is_missing(dir_path).await {
         return;
     }
 
@@ -1449,22 +1696,10 @@ pub(crate) async fn handle_deleted_directory_event(
             return;
         }
     };
-    let (delete_protect_min_items, delete_protect_max_ratio_percent) = {
-        let rt = state.runtime_config.read().await;
-        (
-            rt.scan_delete_protect_min_items,
-            rt.scan_delete_protect_max_ratio_percent,
-        )
-    };
-    let allow_mass_delete = library_option_bool(&library.options, "LinlangAllowMassDelete", false);
-    if let Err(reason) = evaluate_reconcile_delete_protection(
-        existing_count,
-        existing_count.saturating_sub(missing_count),
-        missing_count,
-        delete_protect_min_items,
-        delete_protect_max_ratio_percent,
-        allow_mass_delete,
-    ) {
+    if let Err(reason) = protection
+        .check_delete_limit(state, existing_count, missing_count)
+        .await
+    {
         warn!(
             library = %library.name,
             path = %prefix,
@@ -1479,6 +1714,7 @@ pub(crate) async fn handle_deleted_directory_event(
     // Safety checks passed: remove descendants in bounded pages without triggering
     // a full recursive cloud-drive scan.
     let mut batch = non_suppressed;
+    let mut remaining_approved = missing_count;
     let max_pages = (missing_count / direct_limit.max(1)).saturating_add(4);
     for _ in 0..max_pages {
         if batch.is_empty() {
@@ -1486,13 +1722,27 @@ pub(crate) async fn handle_deleted_directory_event(
         }
         let mut made_progress = false;
         for child in batch {
+            // New rows can appear between page reads. Never exceed the count
+            // checked before the first page was deleted.
+            if remaining_approved == 0 {
+                return;
+            }
             let child_path = Path::new(&child);
             if state.was_recently_deleted_by_app(library_id, child_path) {
                 continue;
             }
-            match remove_deleted_media_item(state, Some(library_id), child_path).await {
+            match remove_deleted_media_item(
+                state,
+                Some(library_id),
+                child_path,
+                mount_protection,
+                true,
+            )
+            .await
+            {
                 DeletedMediaRemovalOutcome::Removed(removed) => {
                     made_progress = true;
+                    remaining_approved -= 1;
                     emit_deleted_media_event(state, deleted_media_tx, removed).await;
                 }
                 DeletedMediaRemovalOutcome::Failed(error) => {
@@ -1555,7 +1805,9 @@ pub(crate) enum DeletedMediaRemovalOutcome {
 pub(crate) async fn remove_deleted_media_item(
     state: &AppState,
     library_id: Option<i64>,
-    path: &std::path::Path,
+    path: &Path,
+    mount_protection: &SharedMountProtection,
+    pre_approved_in_directory_batch: bool,
 ) -> DeletedMediaRemovalOutcome {
     let path_str = path.to_string_lossy().to_string();
     let row = match library_id {
@@ -1576,7 +1828,8 @@ pub(crate) async fn remove_deleted_media_item(
     };
 
     let library = match emby_db::repo::libraries::get_by_id(&state.db, row.library_id).await {
-        Ok(library) => library,
+        Ok(Some(library)) => library,
+        Ok(None) => return DeletedMediaRemovalOutcome::BlockedByMountProtection,
         Err(error) => {
             warn!(
                 library_id = %row.library_id,
@@ -1587,97 +1840,16 @@ pub(crate) async fn remove_deleted_media_item(
             return DeletedMediaRemovalOutcome::BlockedByMountProtection;
         }
     };
-    if let Some(library) = library {
-        let roots = configured_library_root_paths(&library.paths);
-        let sentinel = library_mount_sentinel_file(&library.options);
-        let containing_root = roots
-            .iter()
-            .filter(|root| path.starts_with(root))
-            .max_by_key(|root| root.components().count());
-        if let Some(root) = containing_root {
-            if let Err(reason) =
-                check_library_mount_health(std::slice::from_ref(root), sentinel.as_deref()).await
-            {
-                warn!(
-                    library = %library.name,
-                    path = %path_str,
-                    reason,
-                    "Blocking realtime media deletion because library mount health check failed"
-                );
-                return DeletedMediaRemovalOutcome::BlockedByMountProtection;
-            }
-            if !library_option_bool(&library.options, "LinlangAllowMassDelete", false) {
-                match root_directory_is_empty(root).await {
-                    Ok(true) => {
-                        let existing_count = match count_library_physical_versions(
-                            &state.db, library.id,
-                        )
-                        .await
-                        {
-                            Ok(count) => count,
-                            Err(error) => {
-                                warn!(
-                                    library = %library.name,
-                                    root = %root.display(),
-                                    path = %path_str,
-                                    %error,
-                                    "Blocking realtime media deletion because existing item count could not be verified"
-                                );
-                                return DeletedMediaRemovalOutcome::BlockedByMountProtection;
-                            }
-                        };
-                        let delete_protect_min_items = state
-                            .runtime_config
-                            .read()
-                            .await
-                            .scan_delete_protect_min_items;
-                        if existing_count >= delete_protect_min_items {
-                            warn!(
-                                library = %library.name,
-                                root = %root.display(),
-                                existing_count,
-                                path = %path_str,
-                                "Blocking realtime media deletion because library root is empty"
-                            );
-                            return DeletedMediaRemovalOutcome::BlockedByMountProtection;
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        warn!(
-                            library = %library.name,
-                            root = %root.display(),
-                            path = %path_str,
-                            %error,
-                            "Blocking realtime media deletion because library root directory could not be read"
-                        );
-                        return DeletedMediaRemovalOutcome::BlockedByMountProtection;
-                    }
-                }
-            }
-        }
-    }
-
-    // Verify the file is actually absent (ErrorKind::NotFound) rather than
-    // inaccessible due to a transient FUSE/SMB/CloudDrive2 I/O or stale-handle
-    // error, or a spurious rename/overwrite event where the path still exists.
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(_) => {
-            debug!(
-                path = %path_str,
-                "Skipping realtime media deletion because path still exists on disk"
-            );
-            return DeletedMediaRemovalOutcome::BlockedByMountProtection;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            warn!(
-                path = %path_str,
-                %error,
-                "Blocking realtime media deletion because path check returned a non-NotFound I/O error"
-            );
-            return DeletedMediaRemovalOutcome::BlockedByMountProtection;
-        }
+    let Some(protection) =
+        RealtimeDeleteProtection::for_path(mount_protection, &library, path).await
+    else {
+        return DeletedMediaRemovalOutcome::BlockedByMountProtection;
+    };
+    if !protection
+        .allows_file_removal(state, path, pre_approved_in_directory_batch)
+        .await
+    {
+        return DeletedMediaRemovalOutcome::BlockedByMountProtection;
     }
 
     let cleanup = match emby_db::repo::items::delete(&state.db, row.id).await {
@@ -1687,6 +1859,16 @@ pub(crate) async fn remove_deleted_media_item(
             return DeletedMediaRemovalOutcome::Failed(error.to_string());
         }
     };
+
+    // Another worker can win the race and leave delete() with no affected rows.
+    if cleanup.version_ids.is_empty() {
+        return DeletedMediaRemovalOutcome::NotIndexed;
+    }
+    with_mount_protection(mount_protection, |guard| {
+        guard
+            .delete_breaker
+            .record_deleted(library.id, Instant::now());
+    });
 
     debug!("Auto-removed deleted file: {path_str}");
     remove_deleted_media_cache(state, &cleanup).await;
@@ -2086,6 +2268,29 @@ fn collapse_incremental_target_dir(path: &Path) -> PathBuf {
     }
 }
 
+async fn check_full_scan_mounts(
+    roots: &[PathBuf],
+    sentinel: Option<&str>,
+    mount_protection: Option<&SharedMountProtection>,
+) -> Result<(), String> {
+    // A full scan can confirm recovery during backoff. Track each root separately
+    // so a failed probe never puts a healthy sibling into backoff.
+    for root in roots {
+        let result = check_library_mount_health(std::slice::from_ref(root), sentinel).await;
+        if let Some(protection) = mount_protection {
+            with_mount_protection(protection, |guard| {
+                if result.is_ok() {
+                    guard.probe_backoff.reset_root(root);
+                } else {
+                    guard.probe_backoff.record_failure(root, Instant::now());
+                }
+            });
+        }
+        result?;
+    }
+    Ok(())
+}
+
 /// 扫描媒体库，把发现的文件写入数据库，并触发后续自动处理。
 pub(crate) async fn run_library_scan(
     state: &emby_core::state::AppState,
@@ -2094,6 +2299,7 @@ pub(crate) async fn run_library_scan(
     skip_enrichment: bool,
     include_active_imports: bool,
     cancel_rx: Option<watch::Receiver<bool>>,
+    mount_protection: Option<&SharedMountProtection>,
 ) -> anyhow::Result<()> {
     use emby_db::repo::items::MediaItemInsert;
     use emby_db::repo::{items, libraries};
@@ -2178,8 +2384,12 @@ pub(crate) async fn run_library_scan(
         };
 
         if !is_incremental_scan
-            && let Err(reason) =
-                check_library_mount_health(&library_paths, mount_sentinel_file.as_deref()).await
+            && let Err(reason) = check_full_scan_mounts(
+                &library_paths,
+                mount_sentinel_file.as_deref(),
+                mount_protection,
+            )
+            .await
         {
             error!(
                 library = %lib.name,
@@ -3014,6 +3224,14 @@ pub(crate) async fn run_library_scan(
         emby_db::repo::libraries::touch_scan(&state.db, lib.id).await?;
         emby_db::repo::items::refresh_library_item_counts(&state.db, lib.id).await?;
         state.invalidate_media_read_cache().await;
+        if !is_incremental_scan
+            && !reconciliation_blocked
+            && let Some(protection) = mount_protection
+        {
+            with_mount_protection(protection, |guard| {
+                guard.delete_breaker.reset_library(lib.id);
+            });
+        }
 
         // ── LibraryChanged 广播（防抖：只在有实际变化时广播一次）────────
         // 不在每个 item 插入时广播，而是整个库扫描完成后统一广播一次
