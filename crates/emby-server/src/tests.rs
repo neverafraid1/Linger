@@ -1,3 +1,5 @@
+use emby_db::repo::{items, libraries};
+use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -1462,6 +1464,183 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     emby_db::repo::libraries::delete(&pool, library_id)
         .await
         .unwrap();
+}
+
+async fn mount_test_state() -> anyhow::Result<(tempfile::TempDir, AppState)> {
+    let database_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let pool = create_pool(&database_url, 4).await?;
+    run_migrations(&pool).await?;
+
+    let temp = tempfile::tempdir()?;
+    let config = server_test_config(database_url, temp.path().join("data"));
+    let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
+    let (state, _activity_rx, _progress_rx) = AppState::new(pool, config, fs_event_tx, None);
+    Ok((temp, state))
+}
+
+fn mount_movie_paths(dir: &Path, count: usize) -> Vec<PathBuf> {
+    (0..count)
+        .map(|i| dir.join(format!("Mount Guard Movie {i:03} (2024).mkv")))
+        .collect()
+}
+
+async fn seed_mount_test_library_and_movies(
+    pool: &emby_db::PgPool,
+    lib_root: &Path,
+    options: &serde_json::Value,
+    paths: &[PathBuf],
+) -> anyhow::Result<i64> {
+    let library_id = libraries::insert(
+        pool,
+        &format!("mount-test-{}", uuid::Uuid::new_v4().simple()),
+        "movies",
+        &json!([lib_root.to_string_lossy()]),
+        options,
+    )
+    .await?;
+
+    for path in paths {
+        tokio::fs::create_dir_all(path.parent().unwrap()).await?;
+        tokio::fs::write(path, b"fake-video").await?;
+        items::insert(
+            pool,
+            &items::MediaItemInsert {
+                name: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                item_type: "Movie".into(),
+                library_id,
+                path: Some(path.to_string_lossy().into_owned()),
+                provider_ids: json!({}),
+                image_tags: json!({}),
+                backdrop_image_tags: json!([]),
+                genres: json!([]),
+                studios: json!([]),
+                tags: json!([]),
+                people: json!([]),
+                media_streams: json!([]),
+                media_sources: json!([]),
+                chapters: json!([]),
+                extra_data: json!({}),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    let seeded = count_library_physical_versions(pool, library_id).await?;
+    assert_eq!(seeded, paths.len());
+    Ok(library_id)
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn full_scan_blocks_reconcile_when_mount_becomes_empty() -> anyhow::Result<()> {
+    let (temp, state) = mount_test_state().await?;
+    let lib_root = temp.path().join("Movies");
+    let paths = mount_movie_paths(&lib_root, 60);
+    let library_id =
+        seed_mount_test_library_and_movies(&state.db, &lib_root, &json!({}), &paths).await?;
+    for path in paths {
+        tokio::fs::remove_file(path).await?;
+    }
+
+    run_library_scan(&state, Some(library_id), None, true, false, None, None).await?;
+    let remaining = count_library_physical_versions(&state.db, library_id).await?;
+    libraries::delete(&state.db, library_id).await?;
+    assert_eq!(remaining, 60);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn full_scan_aborts_when_mount_sentinel_file_missing() -> anyhow::Result<()> {
+    let (temp, state) = mount_test_state().await?;
+    let lib_root = temp.path().join("Movies");
+    let paths = mount_movie_paths(&lib_root, 60);
+    let sentinel = ".linlang-mount-ok";
+    let options = json!({ "LinlangMountSentinelFile": sentinel });
+    let library_id =
+        seed_mount_test_library_and_movies(&state.db, &lib_root, &options, &paths).await?;
+    let sentinel_path = lib_root.join(sentinel);
+    tokio::fs::write(&sentinel_path, b"ok").await?;
+    tokio::fs::remove_file(sentinel_path).await?;
+    // Five missing movies alone would be below the 20% deletion threshold.
+    for path in &paths[..5] {
+        tokio::fs::remove_file(path).await?;
+    }
+
+    run_library_scan(&state, Some(library_id), None, true, false, None, None).await?;
+    let library = libraries::get_by_id(&state.db, library_id).await?.unwrap();
+    let remaining = count_library_physical_versions(&state.db, library_id).await?;
+    libraries::delete(&state.db, library_id).await?;
+    assert!(library.last_scan_at.is_none());
+    assert_eq!(remaining, 60);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn full_scan_blocks_reconcile_on_partial_submount_loss() -> anyhow::Result<()> {
+    let (temp, state) = mount_test_state().await?;
+    let lib_root = temp.path().join("Movies");
+    let submount = lib_root.join("SubMount");
+    let mut paths = mount_movie_paths(&lib_root.join("Surviving"), 20);
+    paths.extend(mount_movie_paths(&submount, 80));
+    let library_id =
+        seed_mount_test_library_and_movies(&state.db, &lib_root, &json!({}), &paths).await?;
+    tokio::fs::remove_dir_all(submount).await?;
+
+    run_library_scan(&state, Some(library_id), None, true, false, None, None).await?;
+    let remaining = count_library_physical_versions(&state.db, library_id).await?;
+    libraries::delete(&state.db, library_id).await?;
+    assert_eq!(remaining, 100);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn realtime_single_file_delete_burst_trips_circuit_breaker() -> anyhow::Result<()> {
+    let (temp, state) = mount_test_state().await?;
+    let lib_root = temp.path().join("Movies");
+    let burst = lib_root.join("Burst");
+    let mut paths = mount_movie_paths(&burst, 80);
+    paths.extend(mount_movie_paths(&lib_root.join("Surviving"), 20));
+    let library_id =
+        seed_mount_test_library_and_movies(&state.db, &lib_root, &json!({}), &paths).await?;
+    tokio::fs::remove_dir_all(burst).await?;
+
+    let mount_protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+    let pending_scans = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let scan_notify = tokio::sync::Notify::new();
+    let (del_tx, _del_rx) = mpsc::channel(256);
+    let mut retries = std::collections::VecDeque::new();
+    for path in &paths[..40] {
+        handle_deleted_fs_event(
+            &state,
+            Some(library_id),
+            path,
+            &pending_scans,
+            &scan_notify,
+            &del_tx,
+            &mut retries,
+            0,
+            &mount_protection,
+        )
+        .await;
+    }
+
+    let remaining = count_library_physical_versions(&state.db, library_id).await?;
+    libraries::delete(&state.db, library_id).await?;
+    assert!(retries.is_empty());
+    assert_eq!(remaining, 80, "only the first 20 deletes should succeed");
+    assert!(
+        mount_protection
+            .lock()
+            .unwrap()
+            .delete_breaker
+            .is_tripped(library_id, std::time::Instant::now())
+    );
+    Ok(())
 }
 
 /// Fault-injection test: queue session activity and playback progress updates
