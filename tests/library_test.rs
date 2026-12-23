@@ -479,11 +479,12 @@ async fn enhancements_endpoint_persists_global_and_library_toggles() {
         true
     );
 
+    let lib_id_str = lib_id.to_string();
     let lib_entry = body["Libraries"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["Id"] == lib_id)
+        .find(|entry| entry["Id"].as_str() == Some(lib_id_str.as_str()))
         .expect("newly created library should appear in /Linlang/Enhancements");
     assert_eq!(lib_entry["ExtractMediaInfo"], false);
     assert_eq!(lib_entry["RefreshMetadata"], true);
@@ -599,7 +600,7 @@ async fn enhancements_endpoint_persists_global_and_library_toggles() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["Id"] == lib_id)
+        .find(|entry| entry["Id"].as_str() == Some(lib_id_str.as_str()))
         .unwrap();
     assert_eq!(saved_lib["ExtractMediaInfo"], true);
     assert_eq!(saved_lib["RefreshMetadata"], false);
@@ -1154,6 +1155,9 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
     );
 
     // 4. User-configured 12h library scan trigger survives GET /ScheduledTasks
+    emby_db::repo::tasks::ensure_builtin_tasks(&pool)
+        .await
+        .unwrap();
     let refresh_task =
         emby_db::repo::tasks::get_by_key(&pool, emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY)
             .await
@@ -2364,12 +2368,13 @@ async fn test_stage4_consolidation_regressions() {
         .json()
         .await
         .unwrap();
+    let movie_pub_str = movie_pub.to_string();
     assert!(
         resume_admin["Items"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v["Id"] == movie_pub),
+            .any(|v| v["Id"].as_str() == Some(movie_pub_str.as_str())),
         "Replayed movie must reappear in /Items/Resume"
     );
 
@@ -2443,7 +2448,7 @@ async fn test_stage4_consolidation_regressions() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v["Id"] == movie_pub),
+            .any(|v| v["Id"].as_str() == Some(movie_pub_str.as_str())),
         "Blocked tag item must be hidden from /Items/Resume"
     );
     // Re-tag genre on movie_id via HTTP so only blocked items hold `unique_genre`, then verify /Genres hides it
