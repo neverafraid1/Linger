@@ -123,7 +123,7 @@ impl Predicate for ApiCompressionPredicate {
     }
 }
 
-async fn normalize_json_content_type(mut response: Response) -> Response {
+pub(crate) async fn normalize_json_content_type(mut response: Response) -> Response {
     if response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -252,11 +252,17 @@ pub fn build_router(state: ApiState) -> Router {
             crate::middleware::catch_panic::handle_panic,
         ))
         .layer(middleware::map_response(normalize_json_content_type))
+        .layer(middleware::from_fn(
+            crate::middleware::etag::json_etag_middleware,
+        ))
         .layer(
             CompressionLayer::new()
                 .gzip(true)
                 .compress_when(ApiCompressionPredicate),
         )
+        .layer(tower::util::MapResponseLayer::new(
+            crate::middleware::etag::finish_json_response,
+        ))
         .with_state(state.clone());
 
     // ── Web UI 静态文件（作为 fallback service）──────────────────────
