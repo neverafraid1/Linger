@@ -7,30 +7,35 @@ use serde_json::json;
 use tracing::{debug, info, warn};
 
 use super::{
-    LibraryScan, MAX_LIBRARY_CHANGED_ITEM_IDS, ScanChanges, TvScanHierarchyCache,
-    build_external_subtitle_streams, existing_external_subtitles_differ,
+    LibraryScan, MAX_LIBRARY_CHANGED_ITEM_IDS, ResolvedTvHierarchy, ScanChanges,
+    TvScanHierarchyCache, build_external_subtitle_streams, existing_external_subtitles_differ,
     existing_item_needs_metadata_refresh, invalidate_version_media_info, probe_metadata,
     remove_deleted_media_cache, resolve_tv_episode_hierarchy,
 };
 use crate::media_parser::*;
 use crate::metadata_queue::*;
+use crate::mount_guard::ScanReadError;
 
 pub(super) struct ScanIngestion {
     // A sorted vector avoids retaining an additional hash table for full scans.
     pub(super) scanned_paths: Vec<String>,
     pub(super) changes: ScanChanges,
     pub(super) new_items: MetadataWorkQueue,
+    pub(super) errors: Vec<String>,
+    skipped_roots: std::collections::HashSet<std::path::PathBuf>,
     tv_cache: TvScanHierarchyCache,
 }
 
 impl ScanIngestion {
-    pub(super) fn new(capture_previews: bool) -> anyhow::Result<Self> {
-        Ok(Self {
+    pub(super) fn new(capture_previews: bool) -> Self {
+        Self {
             scanned_paths: Vec::new(),
             changes: ScanChanges::default(),
-            new_items: MetadataWorkQueue::new(capture_previews)?,
+            new_items: MetadataWorkQueue::new(capture_previews),
+            errors: Vec::new(),
+            skipped_roots: std::collections::HashSet::new(),
             tv_cache: TvScanHierarchyCache::default(),
-        })
+        }
     }
 
     pub(super) async fn ingest_batch(
@@ -54,10 +59,41 @@ impl ScanIngestion {
             if !batch_seen.insert(path_str.clone()) {
                 continue;
             }
+            let path = &discovered.media_path;
+            if self.skipped_roots.iter().any(|root| path.starts_with(root)) {
+                continue;
+            }
+            if super::path_backed_off(&scan.protection, path) {
+                let root = super::scan_root_for_path(&scan.library_paths, path);
+                self.skipped_roots.insert(root.to_path_buf());
+                self.errors
+                    .push(format!("Mount backoff during scan of {}", path.display()));
+                continue;
+            }
             self.scanned_paths.push(path_str.clone());
             let existing = existing_by_path.remove(&path_str);
-            self.ingest_item(scan, discovered, path_str, existing)
-                .await?;
+            if existing
+                .as_ref()
+                .is_some_and(|row| super::is_directory_container(&row.r#type))
+            {
+                self.errors
+                    .push(format!("Media path conflicts with a container: {path_str}"));
+                continue;
+            }
+            if let Err(error) = self
+                .ingest_item(scan, discovered, &path_str, existing)
+                .await
+            {
+                let Some(failure) = error.downcast_ref::<ScanReadError>() else {
+                    return Err(error);
+                };
+                if failure.error.kind() == std::io::ErrorKind::TimedOut {
+                    let root = super::scan_root_for_path(&scan.library_paths, &failure.path);
+                    super::record_mount_failure(&scan.protection, root);
+                    self.skipped_roots.insert(root.to_path_buf());
+                }
+                self.errors.push(failure.to_string());
+            }
         }
         Ok(())
     }
@@ -66,7 +102,7 @@ impl ScanIngestion {
         &mut self,
         scan: &LibraryScan,
         discovered: DiscoveredItem,
-        path_str: String,
+        path_str: &str,
         existing: Option<ScannerMediaItemRow>,
     ) -> anyhow::Result<()> {
         let raw_file_stem = discovered
@@ -74,48 +110,78 @@ impl ScanIngestion {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("Unknown");
-        let is_strm = is_strm_path(&path_str);
+        let is_strm = is_strm_path(path_str);
         // A number of importers write URL-escaped remote filenames as the
         // `.strm` filename. Decode that *display* value before parsing it,
         // but keep the filesystem path and target URL entirely verbatim.
         let file_stem = strm_display_file_stem(raw_file_stem, is_strm);
-        let resolved_strm_source = if is_strm {
-            read_resolved_strm_source(&discovered.media_path).await
+        let resolved_strm_target = if is_strm {
+            let Some(source) = read_resolved_strm_source(&discovered.media_path).await? else {
+                return Ok(());
+            };
+            Some(source.as_ffmpeg_input())
         } else {
             None
         };
-        let resolved_strm_target = resolved_strm_source
-            .as_ref()
-            .map(emby_media::strm::MediaSource::as_ffmpeg_input);
-
-        if let Some(mut existing) = existing {
-            let content_changed = Self::refresh_source(
-                scan,
-                &discovered,
-                &mut existing,
-                is_strm,
-                resolved_strm_target.as_deref(),
+        // Finish filesystem-dependent identity checks before changing streams,
+        // invalidating a source or replacing a row with the wrong type.
+        let tv = if scan.lib.r#type == "tvshows" {
+            let indexed = existing.as_ref().is_some_and(|row| row.r#type == "Episode");
+            let enqueue = if indexed {
+                scan.refresh_metadata
+            } else {
+                !scan.skip_enrichment
+            };
+            Some(
+                resolve_tv_episode_hierarchy(
+                    &scan.state,
+                    scan.lib.id,
+                    &scan.opts,
+                    &file_stem,
+                    &discovered.media_path,
+                    &scan.library_paths,
+                    scan.read_series_local_metadata,
+                    scan.is_incremental_scan,
+                    enqueue,
+                    indexed,
+                    &mut self.tv_cache,
+                    &mut self.new_items,
+                )
+                .await?,
             )
-            .await?;
-            if scan.lib.r#type != "tvshows" || existing.r#type == "Episode" {
+        } else {
+            None
+        };
+
+        let replace_id = if let Some(mut existing) = existing {
+            if tv.is_none() || existing.r#type == "Episode" {
+                let content_changed = Self::refresh_source(
+                    scan,
+                    &discovered,
+                    &mut existing,
+                    is_strm,
+                    resolved_strm_target.as_deref(),
+                )
+                .await?;
                 return self
-                    .update_existing(scan, &discovered, existing, &file_stem, content_changed)
+                    .update_existing(scan, &discovered, existing, &file_stem, content_changed, tv)
                     .await;
             }
             warn!(
                 "Rebuilding TV library item with wrong type: {} was {}",
                 existing.name, existing.r#type
             );
-            let cleanup = items::delete(&scan.state.db, existing.id).await?;
-            remove_deleted_media_cache(&scan.state, &cleanup).await;
-        }
+            Some(existing.id)
+        } else {
+            None
+        };
         self.insert_new(
             scan,
             discovered,
-            path_str,
             file_stem,
-            is_strm,
+            tv,
             resolved_strm_target,
+            replace_id,
         )
         .await
     }
@@ -178,9 +244,9 @@ impl ScanIngestion {
         let Some(stored_size) = existing.size.filter(|s| *s > 0) else {
             return Ok(false);
         };
-        let Ok(meta) = probe_metadata(&discovered.media_path).await else {
-            return Ok(false);
-        };
+        let meta = probe_metadata(&discovered.media_path)
+            .await
+            .map_err(|error| ScanReadError::new(&discovered.media_path, error))?;
         if !meta.is_file()
             || !i64::try_from(meta.len()).is_ok_and(|size| size > 0 && size != stored_size)
         {
@@ -205,9 +271,9 @@ impl ScanIngestion {
         existing: ScannerMediaItemRow,
         file_stem: &str,
         content_changed: bool,
+        tv: Option<ResolvedTvHierarchy>,
     ) -> anyhow::Result<()> {
         let state = &scan.state;
-        let lib = &scan.lib;
         let opts = &scan.opts;
         // Synchronize sibling external subtitle additions/removals for
         // already-indexed media without disturbing embedded streams.
@@ -228,26 +294,7 @@ impl ScanIngestion {
             );
         }
         let (episode_identity_reset, touched_tv_series, requeue_name, requeue_year, requeue_type) =
-            if lib.r#type == "tvshows" {
-                // Resolve by the freshly parsed directory identity
-                // on every rescan. Reusing `existing.series_id`
-                // blindly preserves historical parser mistakes and
-                // leaves one physical show split across Series rows.
-                let tv = resolve_tv_episode_hierarchy(
-                    state,
-                    lib.id,
-                    opts,
-                    file_stem,
-                    &discovered.media_path,
-                    &scan.library_paths,
-                    scan.read_series_local_metadata,
-                    scan.is_incremental_scan,
-                    scan.refresh_metadata,
-                    true,
-                    &mut self.tv_cache,
-                    &mut self.new_items,
-                )
-                .await?;
+            if let Some(tv) = tv {
                 let parsed_episode_name = tv
                     .episode
                     .episode_title
@@ -371,24 +418,19 @@ impl ScanIngestion {
         &mut self,
         scan: &LibraryScan,
         discovered: DiscoveredItem,
-        path_str: String,
         file_stem: String,
-        is_strm: bool,
+        tv: Option<ResolvedTvHierarchy>,
         resolved_strm_target: Option<String>,
+        replace_id: Option<i64>,
     ) -> anyhow::Result<()> {
         let state = &scan.state;
         let lib = &scan.lib;
-        let opts = &scan.opts;
         let parsed_file_name = parse_media_name(&file_stem);
         let movie_folder = (lib.r#type == "movies")
             .then(|| movie_folder_context(&discovered.media_path, &scan.library_paths, &file_stem))
             .flatten();
         // Keep the STRM file path for reconciliation and the resolved target for playback.
-        let (strm_target, container, size) = if is_strm {
-            let Some(real_path) = resolved_strm_target else {
-                return Ok(());
-            };
-
+        let (strm_target, container, size) = if let Some(real_path) = resolved_strm_target {
             debug!(
                 "STRM: {} → {}",
                 discovered.media_path.display(),
@@ -406,9 +448,9 @@ impl ScanIngestion {
                 .map(|e| e.to_lowercase());
             let size = probe_metadata(&discovered.media_path)
                 .await
-                .map(|m| m.len() as i64)
-                .ok();
-            (None, container, size)
+                .map_err(|error| ScanReadError::new(&discovered.media_path, error))?
+                .len() as i64;
+            (None, container, Some(size))
         };
 
         let mut parent_id = None;
@@ -418,22 +460,7 @@ impl ScanIngestion {
         let mut parent_index_number = None;
         let mut series_name_for_dto = None;
         let mut season_name_for_dto = None;
-        let (name, year, item_type) = if lib.r#type == "tvshows" {
-            let tv = resolve_tv_episode_hierarchy(
-                state,
-                lib.id,
-                opts,
-                &file_stem,
-                &discovered.media_path,
-                &scan.library_paths,
-                scan.read_series_local_metadata,
-                scan.is_incremental_scan,
-                !scan.skip_enrichment,
-                false,
-                &mut self.tv_cache,
-                &mut self.new_items,
-            )
-            .await?;
+        let (name, year, item_type) = if let Some(tv) = tv {
             parent_id = Some(tv.season.id);
             series_id = Some(tv.series.id);
             season_id = Some(tv.season.id);
@@ -484,7 +511,7 @@ impl ScanIngestion {
             parent_index_number,
             // path 始终存文件系统路径（strm 文件路径 / 普通媒体文件路径）
             // 用于去重检测和删除检测，保证与 scanned_paths 一致
-            path: Some(path_str),
+            path: Some(discovered.media_path.to_string_lossy().into_owned()),
             production_year: year,
             date_created: chrono::Utc::now(),
             container,
@@ -514,6 +541,10 @@ impl ScanIngestion {
             ..Default::default()
         };
 
+        if let Some(id) = replace_id {
+            let cleanup = items::delete(&state.db, id).await?;
+            remove_deleted_media_cache(state, &cleanup).await;
+        }
         let (id, entity_id, created_new_entity) =
             items::insert_with_status(&state.db, &row).await?;
         self.changes.inserted += 1;

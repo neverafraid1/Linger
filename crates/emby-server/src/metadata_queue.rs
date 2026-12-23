@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
+use crate::mount_guard::{ScanReadError, probe_path_exists};
+
 #[derive(Debug, Clone)]
 pub(crate) struct HierarchyItem {
     pub(crate) id: i64,
@@ -59,7 +61,7 @@ pub(crate) struct MetadataWorkQueue {
     pub(crate) hierarchy_indices: std::collections::HashMap<i64, usize>,
     pub(crate) media_items: Vec<QueuedMetadataItem>,
     pub(crate) media_indices: std::collections::HashMap<i64, usize>,
-    pub(crate) spool: tokio::fs::File,
+    pub(crate) spool: Option<tokio::fs::File>,
     pub(crate) spooled_items: usize,
     pub(crate) captured_ids: Option<Vec<i64>>,
 }
@@ -72,16 +74,16 @@ pub(crate) struct MetadataWork {
 }
 
 impl MetadataWorkQueue {
-    pub(crate) fn new(capture_ids: bool) -> std::io::Result<Self> {
-        Ok(Self {
+    pub(crate) fn new(capture_ids: bool) -> Self {
+        Self {
             hierarchy_items: Vec::new(),
             hierarchy_indices: std::collections::HashMap::new(),
             media_items: Vec::with_capacity(MAX_IN_MEMORY_METADATA_ITEMS),
             media_indices: std::collections::HashMap::new(),
-            spool: tokio::fs::File::from_std(tempfile::tempfile()?),
+            spool: None,
             spooled_items: 0,
             captured_ids: capture_ids.then(Vec::new),
-        })
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -106,43 +108,49 @@ impl MetadataWorkQueue {
             merge_queued_metadata_item(&mut self.media_items[index], item);
             return Ok(());
         }
+        // A full batch may still absorb duplicates. Spill only when the next
+        // distinct media item would exceed the in-memory limit.
+        if self.media_items.len() >= MAX_IN_MEMORY_METADATA_ITEMS {
+            self.spill_media_items().await?;
+        }
         self.media_indices.insert(item.id, self.media_items.len());
         if let Some(ids) = self.captured_ids.as_mut() {
             ids.push(item.id);
         }
         self.media_items.push(item);
-        if self.media_items.len() >= MAX_IN_MEMORY_METADATA_ITEMS {
-            self.spill_media_items().await?;
-        }
         Ok(())
     }
 
     async fn spill_media_items(&mut self) -> anyhow::Result<()> {
+        let spool = match &mut self.spool {
+            Some(file) => file,
+            None => {
+                // runtime-guard: allow-blocking(spawn_blocking-metadata-spool)
+                let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
+                self.spool.insert(tokio::fs::File::from_std(file))
+            }
+        };
         let mut buffer = Vec::with_capacity(self.media_items.len().saturating_mul(256));
-        for item in self.media_items.drain(..) {
-            serde_json::to_writer(&mut buffer, &item)?;
+        for item in &self.media_items {
+            serde_json::to_writer(&mut buffer, item)?;
             buffer.push(b'\n');
-            self.spooled_items += 1;
         }
-        if !buffer.is_empty() {
-            self.spool.write_all(&buffer).await?;
-        }
+        spool.write_all(&buffer).await?;
+        self.spooled_items += self.media_items.len();
+        self.media_items.clear();
         self.media_indices.clear();
         Ok(())
     }
 
     pub(crate) async fn finish(mut self) -> anyhow::Result<MetadataWork> {
-        let spool = if self.spooled_items == 0 {
-            None
-        } else {
-            self.spool.flush().await?;
-            self.spool.rewind().await?;
-            Some(self.spool)
-        };
+        if let Some(spool) = &mut self.spool {
+            spool.flush().await?;
+            spool.rewind().await?;
+        }
         Ok(MetadataWork {
             hierarchy_items: self.hierarchy_items,
             media_items: self.media_items,
-            spool,
+            spool: self.spool,
             captured_ids: self.captured_ids,
         })
     }
@@ -268,37 +276,28 @@ async fn local_series_provider_ids(
     folder_path: Option<&Path>,
     series_nfo_path: Option<&Path>,
     read_local_metadata: bool,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, ScanReadError> {
     let mut raw = std::collections::HashMap::new();
-    if read_local_metadata && let Some(nfo_path) = series_nfo_path {
-        let exists = match tokio::fs::try_exists(nfo_path).await {
-            Ok(exists) => exists,
-            Err(error) => {
-                tracing::warn!(
-                    path = %nfo_path.display(),
-                    %error,
-                    "Failed to check whether series NFO exists"
-                );
-                false
-            }
-        };
-        if exists {
-            match emby_scanner::nfo::parse_file(nfo_path).await {
-                Ok(nfo) => {
-                    for (provider, value) in nfo.provider_ids {
-                        let trimmed = value.trim();
-                        if !trimmed.is_empty() {
-                            raw.insert(provider, trimmed.to_string());
-                        }
+    if read_local_metadata
+        && let Some(path) = series_nfo_path
+        && probe_path_exists(path)
+            .await
+            .map_err(|e| ScanReadError::new(path, e))?
+    {
+        match emby_scanner::nfo::parse_file(path).await {
+            Ok(nfo) => {
+                for (provider, value) in nfo.provider_ids {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        raw.insert(provider, trimmed.to_string());
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        path = %nfo_path.display(),
-                        %error,
-                        "Failed to parse series NFO during hierarchy resolution"
-                    );
-                }
+            }
+            Err(emby_core::error::AppError::IoError(error)) => {
+                return Err(ScanReadError::new(path, error));
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "Failed to parse series NFO");
             }
         }
     }
@@ -325,7 +324,7 @@ async fn local_series_provider_ids(
             }
         }
     }
-    ordered
+    Ok(ordered)
 }
 
 fn path_provider_ids_conflict(
@@ -353,34 +352,28 @@ fn path_provider_ids_conflict(
     false
 }
 
-/// Return `true` ONLY when the OS explicitly confirms `path` does not exist
-/// (`Ok(false)`). Transient NAS / mount IO or permission errors log a warning
-/// and conservatively return `false` so existing hierarchy paths and coexisting
-/// folders are never misclassified as vanished.
-async fn path_confirmed_missing(path: &str) -> bool {
-    match tokio::fs::try_exists(path).await {
-        Ok(exists) => !exists,
-        Err(error) => {
-            tracing::warn!(
-                path = %path,
-                %error,
-                "Failed to check whether existing hierarchy path still exists; preserving current mapping"
-            );
-            false
-        }
-    }
+/// Only an explicit negative existence check confirms a vanished path.
+async fn path_confirmed_missing(path: &str) -> Result<bool, ScanReadError> {
+    let path = Path::new(path);
+    probe_path_exists(path)
+        .await
+        .map(|exists| !exists)
+        .map_err(|error| ScanReadError::new(path, error))
 }
 
 /// Only update a synthetic container's stored folder path when its previous
 /// path was unset or explicitly confirmed gone on disk (online/offline rename).
 /// When two folders for the same show coexist simultaneously (or mount IO is
 /// transiently unavailable), keep the established primary path stable.
-async fn should_update_hierarchy_path(existing_path: Option<&str>, new_path: &str) -> bool {
+async fn should_update_hierarchy_path(
+    existing_path: Option<&str>,
+    new_path: &str,
+) -> Result<bool, ScanReadError> {
     let Some(old_path) = existing_path.map(str::trim).filter(|p| !p.is_empty()) else {
-        return true;
+        return Ok(true);
     };
     if old_path == new_path {
-        return false;
+        return Ok(false);
     }
     path_confirmed_missing(old_path).await
 }
@@ -407,7 +400,7 @@ pub(crate) async fn ensure_series_item(
         None
     };
     let local_ids = if existing.is_none() {
-        local_series_provider_ids(folder_path, series_nfo_path, read_local_metadata).await
+        local_series_provider_ids(folder_path, series_nfo_path, read_local_metadata).await?
     } else {
         Vec::new()
     };
@@ -430,7 +423,7 @@ pub(crate) async fn ensure_series_item(
                 && row.provider_ids == serde_json::json!({})
                 && match (row.path.as_deref(), folder_path_str.as_deref()) {
                     (Some(old_path), Some(new_path)) if old_path != new_path => {
-                        !path_confirmed_missing(old_path).await
+                        !path_confirmed_missing(old_path).await?
                     }
                     _ => false,
                 };
@@ -442,7 +435,7 @@ pub(crate) async fn ensure_series_item(
 
     if let Some(row) = existing {
         if let Some(path_str) = folder_path_str.as_deref()
-            && should_update_hierarchy_path(row.path.as_deref(), path_str).await
+            && should_update_hierarchy_path(row.path.as_deref(), path_str).await?
         {
             emby_db::repo::items::update_version_path(pool, row.id, path_str).await?;
         }
@@ -572,7 +565,7 @@ pub(crate) async fn ensure_season_item(
     .await?
     {
         if let Some(path_str) = folder_path_str.as_deref()
-            && should_update_hierarchy_path(row.path.as_deref(), path_str).await
+            && should_update_hierarchy_path(row.path.as_deref(), path_str).await?
         {
             emby_db::repo::items::update_version_path(pool, row.id, path_str).await?;
         }

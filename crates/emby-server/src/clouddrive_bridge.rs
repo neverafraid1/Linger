@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::mount_guard::configured_library_root_paths;
+use crate::scanner_service::{SharedMountProtection, probe_with_backoff};
 use crate::workers::wait_for_shutdown;
 
 pub(crate) const DIRECTORY_DELETE_DIRECT_LIMIT: usize = 200;
@@ -254,6 +255,7 @@ pub(crate) fn plan_rename_events(
 pub(crate) fn start_clouddrive_bridge(
     app_state: AppState,
     service: Arc<CloudDriveService>,
+    protection: SharedMountProtection,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let (change_tx, mut change_rx) = mpsc::channel::<CloudFsChange>(512);
@@ -278,12 +280,12 @@ pub(crate) fn start_clouddrive_bridge(
                     service_for_sweep.sweep_stale_prefetch_sessions().await;
                 }
                 _ = retry_interval.tick(), if !retries.is_empty() => {
-                    drain_due_retries(&app_state, &mut retries).await;
+                    drain_due_retries(&app_state, &mut retries, &protection).await;
                 }
                 maybe_change = change_rx.recv() => {
                     match maybe_change {
                         Some(change) => {
-                            if let Err(error) = dispatch_cloud_change(&app_state, &change).await {
+                            if let Err(error) = dispatch_cloud_change(&app_state, &change, &protection).await {
                                 warn!(%error, "Failed dispatching CloudDrive2 change; queuing bounded retry");
                                 enqueue_retry(&mut retries, change, 1);
                             }
@@ -313,7 +315,11 @@ fn enqueue_retry(retries: &mut VecDeque<RetryChange>, change: CloudFsChange, att
     });
 }
 
-async fn drain_due_retries(state: &AppState, retries: &mut VecDeque<RetryChange>) {
+async fn drain_due_retries(
+    state: &AppState,
+    retries: &mut VecDeque<RetryChange>,
+    protection: &SharedMountProtection,
+) {
     let now = Instant::now();
     let mut deferred = VecDeque::new();
     while let Some(item) = retries.pop_front() {
@@ -321,7 +327,7 @@ async fn drain_due_retries(state: &AppState, retries: &mut VecDeque<RetryChange>
             deferred.push_back(item);
             continue;
         }
-        if let Err(error) = dispatch_cloud_change(state, &item.change).await {
+        if let Err(error) = dispatch_cloud_change(state, &item.change, protection).await {
             warn!(
                 attempt = item.attempts,
                 %error,
@@ -336,6 +342,7 @@ async fn drain_due_retries(state: &AppState, retries: &mut VecDeque<RetryChange>
 async fn dispatch_cloud_change(
     state: &AppState,
     change: &CloudFsChange,
+    protection: &SharedMountProtection,
 ) -> Result<(), emby_core::error::AppError> {
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
 
@@ -354,7 +361,14 @@ async fn dispatch_cloud_change(
         }
         CloudFsChangeKind::Delete => {
             for raw_path in &change.server_paths {
-                handle_delete(state, &libraries, Path::new(raw_path), change.is_directory).await;
+                handle_delete(
+                    state,
+                    &libraries,
+                    Path::new(raw_path),
+                    change.is_directory,
+                    protection,
+                )
+                .await;
             }
         }
         CloudFsChangeKind::Rename => {
@@ -383,9 +397,7 @@ async fn dispatch_cloud_change(
                         continue;
                     }
                     if matches!(event.kind, FsEventKind::Modified)
-                        && !crate::mount_guard::probe_path_exists(&event.path)
-                            .await
-                            .unwrap_or(false)
+                        && !cloud_path_exists(&libraries, &event.path, protection).await
                     {
                         continue;
                     }
@@ -394,8 +406,14 @@ async fn dispatch_cloud_change(
             }
             for raw_path in &change.server_paths {
                 if !paired_old.contains(raw_path.as_str()) {
-                    handle_delete(state, &libraries, Path::new(raw_path), change.is_directory)
-                        .await;
+                    handle_delete(
+                        state,
+                        &libraries,
+                        Path::new(raw_path),
+                        change.is_directory,
+                        protection,
+                    )
+                    .await;
                 }
             }
             for raw_path in &change.new_server_paths {
@@ -443,11 +461,35 @@ async fn handle_create(
     }
 }
 
+async fn cloud_path_exists(
+    libraries: &[LibraryRow],
+    path: &Path,
+    protection: &SharedMountProtection,
+) -> bool {
+    let Some(root) = libraries
+        .iter()
+        .flat_map(|library| configured_library_root_paths(&library.paths))
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+    else {
+        return false;
+    };
+    probe_with_backoff(
+        protection,
+        &root,
+        path,
+        crate::mount_guard::probe_path_exists(path),
+    )
+    .await
+    .unwrap_or(false)
+}
+
 async fn handle_delete(
     state: &AppState,
     libraries: &[LibraryRow],
     path: &Path,
     is_directory: bool,
+    protection: &SharedMountProtection,
 ) {
     let matched = matching_libraries(libraries, path);
     if matched.is_empty() {
@@ -495,10 +537,7 @@ async fn handle_delete(
             }
         }
         FileDeleteAction::RefreshParent(parent_dir) => {
-            if crate::mount_guard::probe_path_exists(&parent_dir)
-                .await
-                .unwrap_or(false)
-            {
+            if cloud_path_exists(libraries, &parent_dir, protection).await {
                 for lib in matched {
                     let roots = configured_library_root_paths(&lib.paths);
                     let target = if roots.iter().any(|root| root == &parent_dir) {

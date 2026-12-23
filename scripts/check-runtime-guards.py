@@ -13,9 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SKIP_FILES = {"tests.rs", "test_mock.rs", "build.rs"}
 MARKER = re.compile(r"//\s*runtime-guard:\s*allow-blocking\(\s*[^()\s][^()]*\)\s*")
 PATH_METHODS = {
-    "exists", "is_file", "is_dir", "metadata", "symlink_metadata", "canonicalize", "read_dir",
+    "exists", "try_exists", "is_file", "is_dir", "metadata", "symlink_metadata",
+    "canonicalize", "read_dir",
 }
 BLOCKING = re.compile(
+    r"tempfile::(?:tempfile|NamedTempFile::new)\b|"
     r"std::(?:fs|thread::sleep|process::Command|net::(?:Tcp\w*|Udp\w*))\b|reqwest::blocking\b"
 )
 FS_TYPES = {"std::fs::Metadata", "std::fs::FileType", "std::fs::Permissions"}
@@ -151,7 +153,7 @@ def forbidden_lints(attr: list[str], module: bool) -> Iterator[str]:
     elif attr[:2] in (["allow", "("], ["expect", "("]):
         reason = ["reason", "=", '""'] in arguments(attr)
         for lint in LINT.findall(" ".join(attr)):
-            if module or lint == "unwrap_used" or (lint == "expect_used" and not reason):
+            if module or lint == "unwrap_used" or not reason:
                 yield lint
 
 
@@ -245,7 +247,7 @@ def timed_metadata(words: list[str], pairs: dict[int, int], scope: int, i: int) 
         return False
     for start in range(i - 2, scope, -1):
         if pairs.get(start) == end:
-            return words[start - 1] == "timeout" and words[i - 3] == ","
+            return words[start - 1] in {"timeout", "traversal_io"} and words[i - 3] == ","
     return False
 
 
@@ -254,8 +256,7 @@ def is_path_method(words: list[str], pairs: dict[int, int], i: int, scope: int) 
     if words[i + 1:i + 3] != ["(", ")"]:
         return False
     after = words[i + 3:i + 5]
-    # These predicates also exist on in-memory Metadata, FileType and tar
-    # EntryType. Account for common bindings and chained file_type() calls.
+    # Metadata and FileType predicates inspect already-loaded values.
     receiver = words[i - 2]
     context = " ".join(words[scope:i - 1])
     name = re.escape(receiver)
@@ -277,31 +278,52 @@ def is_path_method(words: list[str], pairs: dict[int, int], i: int, scope: int) 
             return not re.search(async_file, context)
     if method not in ("is_file", "is_dir"):
         return True
+    source = r"\b(?:file_type|(?:probe_)?(?:symlink_)?metadata) \( "
     if receiver in (")", "?", "await"):
-        return not re.search(r"\b(file_type|metadata|symlink_metadata) \( [^;{}]*$", context)
-    return not (
-        re.search(typed + r"(?:Metadata|FileType)\b", context)
-        or re.search(r"(?:^|_)(?:meta|metadata|file_type|entry_type|ft|kind|m)$", receiver)
-        or re.search(rf"\blet {name} = [^;{{}}]*\b(?:file_type|(?:symlink_)?metadata) \(", context)
-        or re.search(rf"\bmetadata \( [^;]*\bOk \( {name} \) if (?:! )?{name}$", context)
-    )
+        return not re.search(source + r"[^;{}]*$", context)
+
+    # Only the most recent binding can establish the receiver's type. Check
+    # let (including let-else), and Ok bindings in metadata match arms.
+    bindings = list(re.finditer(
+        rf"\blet (?:mut )?(?:Ok \( )?{name}\b(?: \))? (?:=|:)", context
+    ))
+    last = bindings[-1].start() if bindings else 0
+    if re.search(
+        r"\bmatch [^;{}]*" + source + r"[^;{}]*\{ "
+        + rf"(?:Ok \( )+{name} (?:\) )+(?:if\b|= >)[^;]*$",
+        context[last:],
+    ):
+        return False
+    if bindings:
+        binding = context[last:].split(";", 1)[0]
+        return not (
+            re.search(typed + r"(?:Metadata|FileType)\b", binding)
+            or (
+                re.search(r"= [^;{}]*?" + source, binding)
+                and not re.search(r"\. (?:map|and_then) \(", binding)
+            )
+        )
+    return not re.search(typed + r"(?:Metadata|FileType)\b", context)
 
 
 def blocking_calls(
     words: list[str], pairs: dict[int, int], i: int, scope: int, aliases: dict[str, str]
 ) -> Iterator[str]:
     word = words[i]
-    if words[i + 1:i + 2] == ["::"] and word in ("std", "reqwest"):
+    if words[i + 1:i + 2] == ["::"] and word in ("std", "reqwest", "tempfile"):
         for path, _ in paths(words, pairs, i):
             if path not in FS_TYPES and BLOCKING.match(path):
                 yield path
     elif (
         words[i + 1:i + 2] == ["::"]
-        and aliases.get(word) in {"std::thread", "std::process", "std::net"}
+        and aliases.get(word) in {
+            "std", "std::thread", "std::process", "std::net",
+            "tempfile", "tempfile::NamedTempFile",
+        }
         and (not i or words[i - 1] != "::")
     ):
         for path, _ in paths(words, pairs, i + 2, aliases[word] + "::"):
-            if BLOCKING.match(path):
+            if path not in FS_TYPES and BLOCKING.match(path):
                 yield path
     elif word in ("Path", "PathBuf") and words[i + 1:i + 2] == ["::"]:
         if i + 2 < len(words) and words[i + 2] in PATH_METHODS:

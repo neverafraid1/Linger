@@ -35,6 +35,8 @@ pub struct ScanResult {
     pub items: Vec<DiscoveredItem>,
     pub total_files_scanned: usize,
     pub errors: Vec<String>,
+    /// Directory timeouts that stopped traversal of the current target.
+    pub timed_out_directories: Vec<PathBuf>,
 }
 
 /// Scan options derived from LibraryOptions.
@@ -125,7 +127,27 @@ pub async fn scan_targets_stream_with_options_cancelable(
     Ok(combined)
 }
 
-const TRAVERSAL_TIMEOUT: Duration = Duration::from_secs(30);
+const TRAVERSAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) async fn traversal_io<T>(
+    timeout: Duration,
+    operation: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::time::timeout(timeout, operation)
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "Filesystem probe timed out")
+        })?
+}
+
+fn directory_error(result: &mut ScanResult, dir: &Path, error: std::io::Error) {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        result.timed_out_directories.push(dir.to_path_buf());
+    }
+    result
+        .errors
+        .push(format!("Cannot enumerate {}: {error}", dir.display()));
+}
 
 #[derive(Default)]
 struct DirectoryFiles {
@@ -140,8 +162,8 @@ async fn classify_file(
     path: PathBuf,
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
-    errors: &mut Vec<String>,
-) {
+    timeout: Duration,
+) -> std::io::Result<()> {
     // IgnoreFileExtensions
     if !ignored_extensions.is_empty() {
         let ext = path
@@ -151,7 +173,7 @@ async fn classify_file(
             .unwrap_or_default();
         if ignored_extensions.contains(&ext) {
             debug!("Skipping ignored extension: {}", path.display());
-            return;
+            return Ok(());
         }
     }
     if is_media_file(&path) {
@@ -162,17 +184,14 @@ async fn classify_file(
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
             && is_sample_media_path(&path)
         {
-            match tokio::time::timeout(TRAVERSAL_TIMEOUT, entry.metadata()).await {
-                Ok(Ok(meta)) if meta.len() < options.sample_ignore_size => {
-                    debug!(
-                        size = meta.len(),
-                        "Skipping sample video file: {}",
-                        path.display()
-                    );
-                    return;
-                }
-                Err(_) => errors.push(format!("Timed out reading metadata for {}", path.display())),
-                _ => {}
+            let meta = traversal_io(timeout, entry.metadata()).await?;
+            if meta.len() < options.sample_ignore_size {
+                debug!(
+                    size = meta.len(),
+                    "Skipping sample video file: {}",
+                    path.display()
+                );
+                return Ok(());
             }
         }
         files.media.push(path);
@@ -183,6 +202,36 @@ async fn classify_file(
     {
         files.companions.push(path);
     }
+    Ok(())
+}
+
+async fn process_directory_entry(
+    dir: &Path,
+    entry: tokio::fs::DirEntry,
+    files: &mut DirectoryFiles,
+    result: &mut ScanResult,
+    options: &ScanOptions,
+    ignored_extensions: &HashSet<String>,
+    timeout: Duration,
+) -> Option<()> {
+    result.total_files_scanned += 1;
+    let path = entry.path();
+    if options.ignore_hidden && is_hidden(&path) {
+        return Some(());
+    }
+    let ft = traversal_io(timeout, entry.file_type())
+        .await
+        .map_err(|error| directory_error(result, dir, error))
+        .ok()?;
+    if ft.is_dir() {
+        files.subdirs.push(path);
+    } else if ft.is_file() || ft.is_symlink() {
+        classify_file(files, &entry, path, options, ignored_extensions, timeout)
+            .await
+            .map_err(|error| directory_error(result, dir, error))
+            .ok()?;
+    }
+    Some(())
 }
 
 async fn read_directory_files(
@@ -191,67 +240,57 @@ async fn read_directory_files(
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
 ) -> Option<DirectoryFiles> {
-    let open = tokio::time::timeout(TRAVERSAL_TIMEOUT, tokio::fs::read_dir(dir)).await;
-    let mut read_dir = match open {
-        Ok(Ok(entries)) => entries,
-        Ok(Err(error)) => {
-            result
-                .errors
-                .push(format!("Cannot read {}: {error}", dir.display()));
-            return None;
-        }
-        Err(_) => {
-            result
-                .errors
-                .push(format!("Timed out opening directory {}", dir.display()));
-            return None;
-        }
-    };
+    let mut entries = traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::read_dir(dir))
+        .await
+        .map_err(|error| directory_error(result, dir, error))
+        .ok()?;
+    // Only EOF confirms a complete companion set. A partial listing could
+    // otherwise make existing external subtitles look deleted.
     let mut files = DirectoryFiles::default();
-    loop {
-        let entry = match tokio::time::timeout(TRAVERSAL_TIMEOUT, read_dir.next_entry()).await {
-            Ok(Ok(Some(entry))) => entry,
-            Ok(Ok(None)) => break,
-            Ok(Err(error)) => {
-                result.errors.push(format!(
-                    "Cannot continue reading {}: {error}",
-                    dir.display()
-                ));
-                break;
-            }
-            Err(_) => {
-                result
-                    .errors
-                    .push(format!("Timed out reading next entry in {}", dir.display()));
-                break;
-            }
-        };
-        result.total_files_scanned += 1;
-        let path = entry.path();
-        if options.ignore_hidden && is_hidden(&path) {
-            continue;
-        }
-        match tokio::time::timeout(TRAVERSAL_TIMEOUT, entry.file_type()).await {
-            Ok(Ok(ft)) if ft.is_dir() => files.subdirs.push(path),
-            Ok(Ok(ft)) if ft.is_file() || ft.is_symlink() => {
-                classify_file(
-                    &mut files,
-                    &entry,
-                    path,
-                    options,
-                    ignored_extensions,
-                    &mut result.errors,
-                )
-                .await;
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => result
-                .errors
-                .push(format!("Cannot stat {}: {error}", path.display())),
-            Err(_) => result
-                .errors
-                .push(format!("Timed out inspecting {}", path.display())),
-        }
+    while let Some(entry) = traversal_io(TRAVERSAL_TIMEOUT, entries.next_entry())
+        .await
+        .map_err(|error| directory_error(result, dir, error))
+        .ok()?
+    {
+        process_directory_entry(
+            dir,
+            entry,
+            &mut files,
+            result,
+            options,
+            ignored_extensions,
+            TRAVERSAL_TIMEOUT,
+        )
+        .await?;
+    }
+    Some(files)
+}
+
+#[cfg(test)]
+async fn read_directory_files_with(
+    dir: &Path,
+    result: &mut ScanResult,
+    options: &ScanOptions,
+    ignored_extensions: &HashSet<String>,
+    timeout: Duration,
+    mut next_entry: impl AsyncFnMut() -> std::io::Result<Option<tokio::fs::DirEntry>>,
+) -> Option<DirectoryFiles> {
+    let mut files = DirectoryFiles::default();
+    while let Some(entry) = traversal_io(timeout, next_entry())
+        .await
+        .map_err(|error| directory_error(result, dir, error))
+        .ok()?
+    {
+        process_directory_entry(
+            dir,
+            entry,
+            &mut files,
+            result,
+            options,
+            ignored_extensions,
+            timeout,
+        )
+        .await?;
     }
     Some(files)
 }
@@ -292,12 +331,17 @@ async fn scan_tree(
             }
         };
 
+        let timeouts_before = result.timed_out_directories.len();
         let Some(DirectoryFiles {
             media: mut media_files,
             companions: mut companion_files,
             mut subdirs,
         }) = read_directory_files(&dir, result, options, ignored_extensions).await
         else {
+            if result.timed_out_directories.len() != timeouts_before {
+                // Stop this target's stack, but let the caller scan sibling roots.
+                break;
+            }
             continue;
         };
         drop(_permit);
@@ -669,6 +713,49 @@ mod tests {
         assert!(is_named_companion("电影.zh-CN", "电影"));
         assert!(!is_named_companion("Movie 2.en", "Movie"));
         assert!(!is_named_companion("MovieExtra", "Movie"));
+    }
+
+    #[tokio::test]
+    async fn incomplete_directory_listing_discards_partial_entries() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        tokio::fs::write(root.join("Movie.mkv"), b"video").await?;
+
+        for timeout in [false, true] {
+            let mut entries = tokio::fs::read_dir(root).await?;
+            let mut movie = entries.next_entry().await?;
+            let mut result = ScanResult::default();
+            // The listing fails before a matching subtitle could be discovered.
+            let next_entry = async || {
+                if let Some(entry) = movie.take() {
+                    return Ok(Some(entry));
+                }
+                if timeout {
+                    std::future::pending().await
+                } else {
+                    Err(std::io::Error::other("interrupted directory listing"))
+                }
+            };
+            let batch = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_directory_files_with(
+                    root,
+                    &mut result,
+                    &ScanOptions::default(),
+                    &HashSet::new(),
+                    Duration::from_millis(10),
+                    next_entry,
+                ),
+            )
+            .await
+            .expect("directory enumeration did not stop after the failed entry");
+
+            assert_eq!(result.total_files_scanned, 1);
+            assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+            assert!(batch.is_none(), "partial batch escaped (timeout={timeout})");
+            assert_eq!(!result.timed_out_directories.is_empty(), timeout);
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -756,20 +756,44 @@ pub async fn probe_mediainfo_sidecar(
         .await
 }
 
-/// Hint-aware variant of [`probe_mediainfo_sidecar`] used by directory scanners
-/// to avoid redundant `stat` syscalls on FUSE / cloud-drive mounts when the
-/// directory walk already determined which sibling sidecar (if any) exists.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: split sidecar discovery and parsing"
-)]
-pub async fn probe_mediainfo_sidecar_with_hints(
+async fn sidecar_io<T>(operation: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(15), operation)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "MediaInfo I/O timed out"))?
+}
+
+async fn read_mediainfo_sidecar(candidate: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt;
+
+    let meta = tokio::fs::metadata(candidate).await?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MEDIAINFO_SIDECAR_BYTES {
+        tracing::warn!(
+            path = %candidate.display(),
+            bytes = meta.len(),
+            "Ignoring invalid mediainfo sidecar file"
+        );
+        return Ok(None);
+    }
+    let file = tokio::fs::File::open(candidate).await?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_MEDIAINFO_SIDECAR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    Ok((bytes.len() as u64 <= MAX_MEDIAINFO_SIDECAR_BYTES).then_some(bytes))
+}
+
+async fn local_media_size(path: &Path) -> std::io::Result<Option<i64>> {
+    let meta = tokio::fs::metadata(path).await?;
+    Ok(i64::try_from(meta.len())
+        .ok()
+        .filter(|size| meta.is_file() && *size > 0))
+}
+
+fn collect_mediainfo_candidates(
     media_path: &Path,
-    resolved_target: &str,
     central_data_dir: Option<&Path>,
     known_sibling_sidecar: Option<Option<&Path>>,
-    known_local_file_size: Option<i64>,
-) -> Option<ProbeResult> {
+) -> Vec<std::path::PathBuf> {
     let mut candidates = match known_sibling_sidecar {
         Some(Some(path)) => vec![path.to_path_buf()],
         Some(None) => Vec::new(),
@@ -781,6 +805,47 @@ pub async fn probe_mediainfo_sidecar_with_hints(
     {
         candidates.push(central);
     }
+    candidates
+}
+
+enum SidecarReadOutcome {
+    Bytes(Vec<u8>),
+    Skip,
+    TimedOut,
+}
+
+async fn read_mediainfo_candidate(candidate: &Path) -> SidecarReadOutcome {
+    match sidecar_io(read_mediainfo_sidecar(candidate)).await {
+        Ok(Some(bytes)) => SidecarReadOutcome::Bytes(bytes),
+        Ok(None) => SidecarReadOutcome::Skip,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            tracing::warn!(path = %candidate.display(), %error, "Sidecar read timed out");
+            SidecarReadOutcome::TimedOut
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => SidecarReadOutcome::Skip,
+        Err(error) => {
+            tracing::warn!(
+                path = %candidate.display(),
+                %error,
+                "Failed to read mediainfo sidecar"
+            );
+            SidecarReadOutcome::Skip
+        }
+    }
+}
+
+/// Hint-aware variant of [`probe_mediainfo_sidecar`] used by directory scanners
+/// to avoid redundant `stat` syscalls on FUSE / cloud-drive mounts when the
+/// directory walk already determined which sibling sidecar (if any) exists.
+pub async fn probe_mediainfo_sidecar_with_hints(
+    media_path: &Path,
+    resolved_target: &str,
+    central_data_dir: Option<&Path>,
+    known_sibling_sidecar: Option<Option<&Path>>,
+    known_local_file_size: Option<i64>,
+) -> Option<ProbeResult> {
+    let candidates =
+        collect_mediainfo_candidates(media_path, central_data_dir, known_sibling_sidecar);
     if candidates.is_empty() {
         return None;
     }
@@ -790,73 +855,44 @@ pub async fn probe_mediainfo_sidecar_with_hints(
     let mut local_size_checked = is_strm || local_disk_size.is_some();
 
     for candidate in candidates {
-        let meta = match tokio::fs::metadata(&candidate).await {
-            Ok(meta) if meta.is_file() => meta,
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                tracing::warn!(
-                    path = %candidate.display(),
-                    %error,
-                    "Failed to inspect mediainfo sidecar"
-                );
-                continue;
-            }
+        let raw = match read_mediainfo_candidate(&candidate).await {
+            SidecarReadOutcome::Bytes(bytes) => bytes,
+            SidecarReadOutcome::Skip => continue,
+            SidecarReadOutcome::TimedOut => return None,
         };
-        if meta.len() == 0 || meta.len() > MAX_MEDIAINFO_SIDECAR_BYTES {
-            tracing::warn!(
-                path = %candidate.display(),
-                bytes = meta.len(),
-                "Ignoring mediainfo sidecar with unexpected file size"
-            );
-            continue;
-        }
-        let raw = match tokio::fs::read(&candidate).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                tracing::warn!(
-                    path = %candidate.display(),
-                    %error,
-                    "Failed to read mediainfo sidecar"
-                );
-                continue;
-            }
-        };
-        match parse_mediainfo_sidecar(&raw, resolved_target) {
-            Ok(result) => {
-                if !local_size_checked {
-                    local_size_checked = true;
-                    local_disk_size = tokio::fs::metadata(media_path)
-                        .await
-                        .ok()
-                        .filter(|meta| meta.is_file())
-                        .and_then(|meta| i64::try_from(meta.len()).ok())
-                        .filter(|size| *size > 0);
-                }
-                if let (Some(disk_size), Some(cached_size)) = (
-                    local_disk_size,
-                    result.source_info.size.filter(|size| *size > 0),
-                ) && disk_size != cached_size
-                {
-                    tracing::debug!(
-                        path = %candidate.display(),
-                        disk_size,
-                        cached_size,
-                        "Ignoring stale mediainfo sidecar after local file size change"
-                    );
-                    continue;
-                }
-                return Some(result);
-            }
+        let result = match parse_mediainfo_sidecar(&raw, resolved_target) {
+            Ok(result) => result,
             Err(reason) => {
                 tracing::warn!(
                     path = %candidate.display(),
                     %reason,
                     "Ignoring invalid mediainfo sidecar; falling back to probe"
                 );
+                continue;
             }
+        };
+        if !local_size_checked {
+            local_size_checked = true;
+            local_disk_size = match sidecar_io(local_media_size(media_path)).await {
+                Ok(size) => size,
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return None,
+                Err(_) => None,
+            };
         }
+        if let (Some(disk_size), Some(cached_size)) = (
+            local_disk_size,
+            result.source_info.size.filter(|size| *size > 0),
+        ) && disk_size != cached_size
+        {
+            tracing::debug!(
+                path = %candidate.display(),
+                disk_size,
+                cached_size,
+                "Ignoring stale mediainfo sidecar after local file size change"
+            );
+            continue;
+        }
+        return Some(result);
     }
     None
 }
@@ -867,7 +903,7 @@ pub async fn delete_central_mediainfo_sidecar(data_dir: &Path, media_path: &Path
     let Some(path) = central_mediainfo_sidecar_path(data_dir, media_path) else {
         return;
     };
-    if let Err(error) = tokio::fs::remove_file(&path).await
+    if let Err(error) = sidecar_io(tokio::fs::remove_file(&path)).await
         && error.kind() != std::io::ErrorKind::NotFound
     {
         tracing::warn!(
@@ -910,7 +946,7 @@ pub async fn persist_mediainfo_sidecar(
                 return Ok(None);
             };
             if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
+                sidecar_io(tokio::fs::create_dir_all(parent)).await?;
             }
             path
         }
@@ -953,7 +989,7 @@ pub async fn persist_mediainfo_sidecar(
         uuid::Uuid::new_v4().simple()
     ));
 
-    let write_result = async {
+    let write_result = sidecar_io(async {
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -963,11 +999,11 @@ pub async fn persist_mediainfo_sidecar(
         file.flush().await?;
         drop(file);
         tokio::fs::rename(&temporary_path, &target).await
-    }
+    })
     .await;
 
     if let Err(error) = write_result {
-        let _ = tokio::fs::remove_file(&temporary_path).await;
+        let _ = sidecar_io(tokio::fs::remove_file(&temporary_path)).await;
         return Err(error);
     }
 

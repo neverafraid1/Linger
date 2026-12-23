@@ -8,7 +8,7 @@ use axum::{
     middleware,
     response::{IntoResponse, Redirect, Response},
 };
-use emby_core::redaction::is_sensitive_query_key;
+use emby_core::redaction::{is_embedded_sensitive_key, is_sensitive_query_key};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::classify::ServerErrorsFailureClass;
 use tower_http::compression::{CompressionLayer, Predicate};
@@ -56,12 +56,12 @@ fn redact_query(query: &str) -> String {
 fn contains_sensitive_assignment(value: &str) -> bool {
     value.match_indices(['=', ':']).any(|(index, _)| {
         let prefix = value[..index]
-            .trim_end_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '\'' | '"'));
+            .trim_end_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '\'' | '"' | '\\'));
         let key = prefix
             .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
             .next()
             .unwrap_or_default();
-        is_sensitive_query_key(key)
+        is_embedded_sensitive_key(key)
     })
 }
 
@@ -416,6 +416,20 @@ mod tests {
             ),
             "UserId=***&SearchTerm=TokenRing&Limit=50"
         );
+    }
+
+    #[test]
+    fn query_redaction_masks_embedded_tmdb_and_webhook_secrets_in_encoded_json() {
+        for payload in [
+            r#"{"TmdbApiKey":"tmdbSample"}"#,
+            r#"{"WebhookSecret":"webhookSample"}"#,
+            r#"{"nested":{"external_api_key":"example","limit":3}}"#,
+            r#"{"nested":{"custom_password":"example"}}"#,
+            r#"{"TmdbApiKey":"tmdbSample","WebhookSecret":"webhookSample"}"#,
+        ] {
+            let query = format!("options={}&limit=5", urlencoding::encode(payload));
+            assert_eq!(redact_query(&query), "options=***&limit=5");
+        }
     }
 
     #[test]

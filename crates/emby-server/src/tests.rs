@@ -274,10 +274,12 @@ async fn root_level_file_resolves_to_shallow_target_and_vanished_subdir_does_not
     let root_file = root.join("LooseMovie.mkv");
     std::fs::write(&root_file, b"video").unwrap();
 
+    let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
     // 1. File directly under library root -> ShallowDir (never recursive full-library scan!)
     let targets = incremental_scan_targets_async(
         std::slice::from_ref(&root),
         &std::collections::HashSet::from([root_file]),
+        &protection,
     )
     .await;
     assert_eq!(targets, vec![ScanTarget::ShallowDir(root.clone())]);
@@ -287,12 +289,46 @@ async fn root_level_file_resolves_to_shallow_target_and_vanished_subdir_does_not
     let targets = incremental_scan_targets_async(
         std::slice::from_ref(&root),
         &std::collections::HashSet::from([vanished_dir]),
+        &protection,
     )
     .await;
     assert!(
         targets.is_empty(),
         "vanished subdirectory must not climb up to library root: {targets:?}"
     );
+}
+
+#[tokio::test]
+async fn incremental_targets_keep_healthy_siblings_during_backoff() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let blocked = temp.path().join("blocked");
+    let healthy = temp.path().join("healthy");
+    let roots = [blocked.clone(), healthy.clone()];
+    let mut changes = HashSet::new();
+    for root in &roots {
+        tokio::fs::create_dir(root).await?;
+        let file = root.join("video.mkv");
+        tokio::fs::write(&file, b"video").await?;
+        changes.insert(file);
+    }
+    let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+    let timeout = async { Err::<(), _>(std::io::Error::from(std::io::ErrorKind::TimedOut)) };
+    assert!(
+        probe_with_backoff(&protection, &blocked, &blocked, timeout)
+            .await
+            .is_err()
+    );
+    let skipped = probe_with_backoff::<()>(&protection, &blocked, &blocked, async {
+        panic!("backed-off probe polled")
+    })
+    .await;
+    assert_eq!(skipped.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    let targets = incremental_scan_targets_async(&roots, &changes, &protection).await;
+    assert_eq!(
+        targets,
+        vec![emby_scanner::scanner::ScanTarget::ShallowDir(healthy)]
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1046,7 +1082,7 @@ fn hierarchy_metadata_items_are_identified_before_episode_work() {
 #[tokio::test]
 async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() {
     let id = 100_i64;
-    let mut queue = MetadataWorkQueue::new(false).unwrap();
+    let mut queue = MetadataWorkQueue::new(false);
 
     queue
         .push(QueuedMetadataItem {
@@ -1080,8 +1116,33 @@ async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() 
 }
 
 #[tokio::test]
+async fn metadata_work_queue_creates_spool_lazily_only_on_spill() -> anyhow::Result<()> {
+    let mut queue = MetadataWorkQueue::new(false);
+    assert!(queue.spool.is_none());
+
+    let movie = |index: usize| QueuedMetadataItem {
+        id: index as i64 + 1,
+        name: format!("Movie {index}"),
+        item_type: "Movie".into(),
+        ..Default::default()
+    };
+    for index in 0..MAX_IN_MEMORY_METADATA_ITEMS {
+        queue.push(movie(index)).await?;
+    }
+    queue.push(movie(0)).await?;
+    assert!(queue.spool.is_none());
+    assert_eq!(queue.spooled_items, 0);
+
+    queue.push(movie(MAX_IN_MEMORY_METADATA_ITEMS)).await?;
+    assert!(queue.spool.is_some());
+    assert_eq!(queue.spooled_items, MAX_IN_MEMORY_METADATA_ITEMS);
+    assert_eq!(queue.media_items.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn metadata_queue_spills_large_media_batches_to_anonymous_storage() {
-    let mut queue = MetadataWorkQueue::new(true).unwrap();
+    let mut queue = MetadataWorkQueue::new(true);
     for index in 0..=MAX_IN_MEMORY_METADATA_ITEMS {
         queue
             .push(QueuedMetadataItem {
@@ -1394,6 +1455,111 @@ fn full_scan_can_trip_on_combined_losses_before_realtime_cooldown() {
 }
 
 #[test]
+fn delete_breaker_records_full_scan_deletions_and_resets_only_on_clean_recovery() {
+    let mut breaker = RealtimeDeleteCircuitBreaker::new();
+    let library_id = 1;
+    let t0 = std::time::Instant::now();
+    let next = t0 + Duration::from_secs(60);
+
+    // The first full scan commits exactly 20% of the original catalog.
+    breaker
+        .evaluate_full_scan_reconcile(library_id, 60, 48, 12, 50, 20, false, t0)
+        .unwrap();
+    for _ in 0..12 {
+        breaker.record_deleted(library_id, t0);
+    }
+    assert!(!breaker.is_tripped(library_id, next));
+
+    // A clean scan that started before a new trip cannot clear that trip.
+    let before_trip = breaker.generation(library_id);
+    breaker
+        .evaluate_full_scan_reconcile(library_id, 48, 48, 0, 50, 20, false, next)
+        .unwrap();
+    assert!(
+        breaker
+            .evaluate_full_scan_reconcile(library_id, 48, 1, 47, 50, 20, false, next)
+            .is_err()
+    );
+    assert!(breaker.is_tripped(library_id, next));
+    breaker.reset_library_if_generation(library_id, before_trip);
+    assert!(breaker.is_tripped(library_id, next));
+
+    // A previously approved delete can still finish during recovery.
+    let before_delete = breaker.generation(library_id);
+    breaker
+        .evaluate_full_scan_reconcile(library_id, 48, 48, 0, 50, 20, false, next)
+        .unwrap();
+    breaker.record_deleted(library_id, next);
+    breaker.reset_library_if_generation(library_id, before_delete);
+    assert!(breaker.is_tripped(library_id, next));
+
+    let recovery = breaker.generation(library_id);
+    breaker
+        .evaluate_full_scan_reconcile(library_id, 47, 47, 0, 50, 20, false, next)
+        .unwrap();
+    breaker.reset_library_if_generation(library_id, recovery);
+    assert!(!breaker.is_tripped(library_id, next));
+    assert_eq!(
+        breaker.check_next_delete(library_id, 47, 1, 50, 20, false, next),
+        Ok(())
+    );
+}
+
+#[test]
+fn delete_breaker_atomic_reservations_prevent_concurrent_over_deletion() {
+    let breaker = std::sync::Mutex::new(RealtimeDeleteCircuitBreaker::new());
+    let library_id = 1;
+    let t0 = std::time::Instant::now();
+    let reserve = || {
+        breaker
+            .lock()
+            .unwrap()
+            .reserve_delete_budget(library_id, 100, 15, 50, 20, false, t0)
+    };
+
+    let first = reserve().expect("15 of 100 fits the 20% ceiling");
+    // The second worker still sees 100 rows while the first write is in flight.
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| reserve().is_err());
+        assert!(second.join().unwrap(), "30 of 100 exceeds the ceiling");
+    });
+    breaker
+        .lock()
+        .unwrap()
+        .release_delete_budget(library_id, first);
+    assert!(reserve().is_ok(), "released capacity must be reusable");
+}
+
+#[test]
+fn clean_recovery_preserves_active_reservations_and_cannot_erase_a_later_commit() {
+    let mut breaker = RealtimeDeleteCircuitBreaker::new();
+    let now = std::time::Instant::now();
+    let before = breaker.generation(1);
+    assert_eq!(
+        breaker.reserve_delete_budget(1, 100, 15, 50, 20, false, now),
+        Ok(15)
+    );
+    assert!(breaker.reset_library_if_generation(1, before));
+    assert!(
+        breaker
+            .reserve_delete_budget(1, 100, 15, 50, 20, false, now)
+            .is_err()
+    );
+    assert!(breaker.is_tripped(1, now));
+    let trip = breaker.generation(1);
+    assert_ne!(trip, before);
+    breaker.commit_delete_budget(1, 15, 15, now);
+    assert!(!breaker.reset_library_if_generation(1, trip));
+    assert!(breaker.is_tripped(1, now));
+    assert_eq!(
+        breaker.reserve_delete_budget(1, 85, 10, 50, 20, true, now),
+        Ok(10)
+    );
+    breaker.release_delete_budget(1, 10);
+    assert!(breaker.is_tripped(1, now));
+}
+
+#[test]
 fn delete_breaker_catches_consecutive_directory_deletes() {
     let mut breaker = RealtimeDeleteCircuitBreaker::new();
     let library_id = 1;
@@ -1489,11 +1655,7 @@ async fn deleted_version_removes_artifacts_but_preserves_sibling_sidecar() {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn mount_loss_during_full_scan_preserves_existing_library_items() {
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = create_pool(&database_url, 4).await.unwrap();
-    run_migrations(&pool).await.unwrap();
+    let (database_url, pool) = disposable_test_pool().await.unwrap();
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let temp_dir = tempfile::tempdir().unwrap();
@@ -1581,11 +1743,11 @@ fn validate_disposable_test_db_url(url: &str) -> Result<(), String> {
         name.as_str(),
         "linlang" | "linger" | "postgres" | "linlang_ci_test" | "linger_live_test"
     );
-    let disposable = ["test", "bench", "tmp", "guard"]
-        .iter()
-        .any(|tag| name.contains(*tag));
+    let disposable = name
+        .split(['_', '-'])
+        .any(|tag| matches!(tag, "test" | "tmp" | "guard" | "bench"));
     if shared || !disposable {
-        return Err("Refusing to migrate a non-disposable database in a mount test".into());
+        return Err("Refusing to migrate a non-disposable database in a server test".into());
     }
     Ok(())
 }
@@ -1598,24 +1760,32 @@ fn mount_test_database_url_rejects_non_disposable_databases() {
         "postgres://u:p@host/postgres",
         "postgres://u:p@host/linlang_ci_test",
         "postgres://u:p@host/linger_live_test",
+        "postgres://u:p@host/media_latest",
         "postgres://test:guard@host/media?application_name=tmp",
     ] {
         assert!(validate_disposable_test_db_url(url).is_err(), "{url}");
     }
-    assert!(validate_disposable_test_db_url("postgres://u:p@host/linlang_test").is_ok());
+    for db in ["linlang_test", "guard-01", "tmp_catalog", "ci-bench-movies"] {
+        assert!(validate_disposable_test_db_url(&format!("postgres://u:p@host/{db}")).is_ok());
+    }
     assert_eq!(
         validate_disposable_test_db_url("postgres://u:p@host/linlang_guard_test"),
         Ok(())
     );
 }
 
-async fn mount_test_state() -> anyhow::Result<(tempfile::TempDir, AppState)> {
-    let database_url = std::env::var("TEST_DATABASE_URL")
+async fn disposable_test_pool() -> anyhow::Result<(String, emby_db::PgPool)> {
+    let url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    validate_disposable_test_db_url(&database_url).map_err(anyhow::Error::msg)?;
-    let pool = create_pool(&database_url, 4).await?;
+    validate_disposable_test_db_url(&url).map_err(anyhow::Error::msg)?;
+    let pool = create_pool(&url, 4).await?;
     run_migrations(&pool).await?;
+    Ok((url, pool))
+}
+
+pub(super) async fn mount_test_state() -> anyhow::Result<(tempfile::TempDir, AppState)> {
+    let (database_url, pool) = disposable_test_pool().await?;
 
     let temp = tempfile::tempdir()?;
     let config = server_test_config(&temp.path().join("data"), database_url);
@@ -1624,13 +1794,13 @@ async fn mount_test_state() -> anyhow::Result<(tempfile::TempDir, AppState)> {
     Ok((temp, state))
 }
 
-fn mount_movie_paths(dir: &Path, count: usize) -> Vec<PathBuf> {
+pub(super) fn mount_movie_paths(dir: &Path, count: usize) -> Vec<PathBuf> {
     (0..count)
         .map(|i| dir.join(format!("Mount Guard Movie {i:03} (2024).mkv")))
         .collect()
 }
 
-async fn seed_mount_test_library_and_movies(
+pub(super) async fn seed_mount_test_library_and_movies(
     pool: &emby_db::PgPool,
     lib_root: &Path,
     options: &serde_json::Value,
@@ -1738,6 +1908,147 @@ async fn full_scan_blocks_reconcile_on_partial_submount_loss() -> anyhow::Result
     let remaining = count_library_physical_versions(&state.db, library_id).await?;
     libraries::delete(&state.db, library_id).await?;
     assert_eq!(remaining, 100);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn full_scan_deletions_count_toward_rolling_ceiling_for_subsequent_scan() -> anyhow::Result<()>
+{
+    let (temp, state) = mount_test_state().await?;
+    let lib_root = temp.path().join("Movies");
+    let wave1 = lib_root.join("Wave1");
+    let wave2 = lib_root.join("Wave2");
+    let mut paths = mount_movie_paths(&lib_root.join("Keep"), 1);
+    paths.extend(mount_movie_paths(&wave1, 12));
+    paths.extend(mount_movie_paths(&wave2, 47));
+    let library_id =
+        seed_mount_test_library_and_movies(&state.db, &lib_root, &json!({}), &paths).await?;
+    let mount_protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+
+    let mut outcomes = Vec::new();
+    for wave in [wave1, wave2] {
+        tokio::fs::remove_dir_all(wave).await?;
+        run_library_scan(
+            &state,
+            Some(library_id),
+            None,
+            true,
+            false,
+            None,
+            Some(&mount_protection),
+        )
+        .await?;
+        let remaining = count_library_physical_versions(&state.db, library_id).await?;
+        let tripped = mount_protection
+            .lock()
+            .unwrap()
+            .delete_breaker
+            .is_tripped(library_id, std::time::Instant::now());
+        outcomes.push((remaining, tripped));
+    }
+    libraries::delete(&state.db, library_id).await?;
+
+    assert_eq!(outcomes, [(48, false), (48, true)]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn realtime_tv_series_and_season_directory_delete_enforces_descendant_protection()
+-> anyhow::Result<()> {
+    let (temp, state) = mount_test_state().await?;
+    let root = temp.path().join("TV");
+    let series = root.join("ShowA");
+    let season = series.join("Season 1");
+    let mut paths = vec![
+        series.to_string_lossy().into_owned(),
+        season.to_string_lossy().into_owned(),
+    ];
+    for (show, episodes) in [("ShowA", 60), ("ShowB", 10)] {
+        let dir = root.join(show).join("Season 1");
+        tokio::fs::create_dir_all(&dir).await?;
+        for number in 1..=episodes {
+            let file = dir.join(format!("{show}.S01E{number:02}.mkv"));
+            tokio::fs::write(&file, b"fake-video").await?;
+            if show == "ShowA" {
+                paths.push(file.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let library_id = libraries::insert(
+        &state.db,
+        &format!("mount-tv-{}", uuid::Uuid::new_v4().simple()),
+        "tvshows",
+        &json!([root]),
+        &json!({}),
+    )
+    .await?;
+    run_library_scan(&state, Some(library_id), None, true, false, None, None).await?;
+    assert_eq!(
+        count_library_physical_versions(&state.db, library_id).await?,
+        70
+    );
+    let before = items::get_scanner_items_by_paths(&state.db, library_id, &paths).await?;
+    assert_eq!(before.len(), 62);
+    let series_row = before.iter().find(|row| row.path == paths[0]).unwrap();
+    let season_row = before.iter().find(|row| row.path == paths[1]).unwrap();
+    assert_eq!(series_row.r#type, "Series");
+    assert_eq!(season_row.r#type, "Season");
+    assert_eq!(season_row.series_id, Some(series_row.id));
+    assert_eq!(
+        before
+            .iter()
+            .filter(|row| {
+                row.r#type == "Episode"
+                    && row.series_id == Some(series_row.id)
+                    && row.season_id == Some(season_row.id)
+            })
+            .count(),
+        60
+    );
+
+    tokio::fs::remove_dir_all(&series).await?;
+    let pending_scans = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let scan_notify = tokio::sync::Notify::new();
+    let (del_tx, _del_rx) = mpsc::channel(128);
+    let mut retries = std::collections::VecDeque::new();
+    for path in [&series, &season] {
+        // A trip on the series event must not mask a broken season check.
+        let mount_protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        handle_deleted_fs_event(
+            &state,
+            Some(library_id),
+            path,
+            &pending_scans,
+            &scan_notify,
+            &del_tx,
+            &mut retries,
+            0,
+            &mount_protection,
+        )
+        .await;
+    }
+    let after = items::get_scanner_items_by_paths(&state.db, library_id, &paths).await?;
+    let saved_series =
+        items::find_synthetic_series_by_path(&state.db, library_id, &paths[0]).await?;
+    let saved_season =
+        items::find_synthetic_season_by_number(&state.db, library_id, series_row.id, Some(1))
+            .await?;
+    libraries::delete(&state.db, library_id).await?;
+    assert!(retries.is_empty());
+    assert_eq!(saved_series.map(|row| row.id), Some(series_row.id));
+    assert_eq!(saved_season.map(|row| row.id), Some(season_row.id));
+    assert_eq!(after.len(), 62);
+    for original in before {
+        let row = after.iter().find(|row| row.id == original.id).unwrap();
+        assert_eq!(row.entity_id, original.entity_id);
+        assert_eq!(row.path, original.path);
+        assert_eq!(row.r#type, original.r#type);
+        assert_eq!(row.parent_id, original.parent_id);
+        assert_eq!(row.series_id, original.series_id);
+        assert_eq!(row.season_id, original.season_id);
+    }
     Ok(())
 }
 
@@ -1855,11 +2166,7 @@ async fn full_scan_respects_tripped_realtime_delete_breaker_below_min_items() ->
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = create_pool(&database_url, 4).await.unwrap();
-    run_migrations(&pool).await.unwrap();
+    let (database_url, pool) = disposable_test_pool().await.unwrap();
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let temp_dir = tempfile::tempdir().unwrap();
@@ -2011,12 +2318,7 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index()
 -> anyhow::Result<()> {
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    validate_disposable_test_db_url(&db_url).map_err(anyhow::Error::msg)?;
-    let pool = emby_db::pool::create_pool(&db_url, 4).await?;
-    emby_db::pool::run_migrations(&pool).await?;
+    let (db_url, pool) = disposable_test_pool().await?;
 
     let temp = tempfile::tempdir().unwrap();
     let lib_root = temp.path().join("Movies");
@@ -2137,11 +2439,7 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_updates_renamed_season_paths()
  {
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&db_url, 4).await.unwrap();
-    emby_db::pool::run_migrations(&pool).await.unwrap();
+    let (db_url, pool) = disposable_test_pool().await.unwrap();
 
     let temp = tempfile::tempdir().unwrap();
     let tv_root = temp.path().join("TV");
@@ -2330,11 +2628,7 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silence() {
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = create_pool(&database_url, 4).await.unwrap();
-    run_migrations(&pool).await.unwrap();
+    let (database_url, pool) = disposable_test_pool().await.unwrap();
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let temp_dir = tempfile::tempdir().unwrap();

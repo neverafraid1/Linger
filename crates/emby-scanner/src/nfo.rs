@@ -69,22 +69,18 @@ struct NfoParseState {
 
 /// Parse an NFO file from disk.
 pub async fn parse_file(path: &Path) -> AppResult<NfoMetadata> {
-    let file = tokio::fs::File::open(path).await.map_err(|e| {
+    let mut content = Vec::new();
+    crate::scanner::traversal_io(std::time::Duration::from_secs(15), async {
+        let file = tokio::fs::File::open(path).await?;
+        file.take(MAX_NFO_BYTES + 1).read_to_end(&mut content).await
+    })
+    .await
+    .map_err(|e| {
         AppError::IoError(std::io::Error::new(
             e.kind(),
             format!("Cannot read NFO {}: {e}", path.display()),
         ))
     })?;
-    let mut content = Vec::new();
-    file.take(MAX_NFO_BYTES + 1)
-        .read_to_end(&mut content)
-        .await
-        .map_err(|e| {
-            AppError::IoError(std::io::Error::new(
-                e.kind(),
-                format!("Cannot read NFO {}: {e}", path.display()),
-            ))
-        })?;
     if content.len() as u64 > MAX_NFO_BYTES {
         return Err(AppError::ValidationError(format!(
             "NFO {} exceeds the {} MiB size limit",

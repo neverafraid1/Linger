@@ -70,6 +70,212 @@ mod episode_catch_up;
 mod intro_detection;
 mod video_previews;
 
+async fn connect_database(config: &AppConfig) -> emby_db::PgPool {
+    // 3. Connect to PostgreSQL
+    info!("Connecting to PostgreSQL...");
+    match create_pool(&config.database_url, config.database_max_connections).await {
+        Ok(pool) => {
+            info!(
+                max_connections = config.database_max_connections,
+                "Database connection pool established"
+            );
+            pool
+        }
+        Err(error) => {
+            error!("FATAL: Cannot connect to database: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn migrate_database(pool: &emby_db::PgPool) {
+    // 4. Run migrations
+    info!("Running database migrations...");
+    if let Err(error) = run_migrations(pool).await {
+        error!("FATAL: Database migration failed: {error}");
+        std::process::exit(1);
+    }
+    info!("Database migrations complete");
+}
+
+async fn run_startup_backfills(pool: &emby_db::PgPool) {
+    match emby_db::repo::import_jobs::fail_interrupted(pool).await {
+        Ok(count) if count > 0 => warn!(count, "Marked interrupted Emby import jobs as failed"),
+        Ok(_) => {}
+        Err(error) => {
+            error!("FATAL: Cannot recover interrupted Emby import jobs: {error}");
+            std::process::exit(1);
+        }
+    }
+    match emby_db::repo::people::backfill_people_from_entity_credits(pool).await {
+        Ok(inserted) if inserted > 0 => info!(inserted, "Backfilled missing canonical people"),
+        Ok(_) => {}
+        Err(error) => {
+            error!("FATAL: Cannot backfill canonical people: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn maybe_resize_database_pool(
+    config: &mut AppConfig,
+    pool: &mut emby_db::PgPool,
+    settings: &std::collections::HashMap<String, String>,
+) {
+    if database_max_connections_env_override().is_some() {
+        return;
+    }
+    let Some(configured_max) = settings
+        .get("database_max_connections")
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|value| {
+            (MIN_DATABASE_MAX_CONNECTIONS..=MAX_DATABASE_MAX_CONNECTIONS).contains(value)
+        })
+        .filter(|value| *value != config.database_max_connections)
+    else {
+        return;
+    };
+    match create_pool(&config.database_url, configured_max).await {
+        Ok(resized_pool) => {
+            pool.close().await;
+            *pool = resized_pool;
+            config.database_max_connections = configured_max;
+            info!(
+                max_connections = configured_max,
+                "Applied persisted PostgreSQL pool size"
+            );
+        }
+        Err(error) => {
+            warn!(
+                requested = configured_max,
+                %error,
+                "Cannot resize PostgreSQL pool to persisted setting; keeping bootstrap pool"
+            );
+        }
+    }
+}
+
+async fn initialize_storage(
+    config: &mut AppConfig,
+) -> (
+    emby_db::PgPool,
+    std::collections::HashMap<String, String>,
+    bool,
+) {
+    let mut pool = connect_database(config).await;
+    migrate_database(&pool).await;
+    run_startup_backfills(&pool).await;
+
+    // 5. Verify FFmpeg
+    verify_ffmpeg(&config.ffmpeg_path);
+
+    // 6. Create required directories
+    if let Err(error) = create_dirs(config).await {
+        error!("FATAL: Cannot create required data directories: {error}");
+        std::process::exit(1);
+    }
+    // 7. Load persisted runtime settings from PostgreSQL once so database pool
+    // sizing and runtime concurrency gates are configured before building state.
+    let (settings, settings_loaded) = match emby_db::repo::settings::get_all(&pool).await {
+        Ok(settings) => (settings, true),
+        Err(error) => {
+            warn!("Cannot load persisted runtime settings: {error}");
+            (std::collections::HashMap::new(), false)
+        }
+    };
+    maybe_resize_database_pool(config, &mut pool, &settings).await;
+
+    (pool, settings, settings_loaded)
+}
+
+async fn load_runtime_config(
+    app_state: &AppState,
+    settings: &std::collections::HashMap<String, String>,
+    hardware_preference: &str,
+) {
+    let mut rt = app_state.runtime_config.write().await;
+    if let Some(v) = settings.get("tmdb_api_key") {
+        rt.tmdb_api_key = non_empty_config_value(Some(v.clone()));
+    }
+    if let Some(v) = settings.get("tvdb_api_key") {
+        rt.tvdb_api_key = non_empty_config_value(Some(v.clone()));
+    }
+    if let Some(v) = settings.get("fanart_api_key") {
+        rt.fanart_api_key = non_empty_config_value(Some(v.clone()));
+    }
+    if let Some(v) = settings.get("opensubtitles_api_key") {
+        rt.opensubtitles_api_key = non_empty_config_value(Some(v.clone()));
+    }
+    if let Some(v) = settings.get("opensubtitles_username") {
+        rt.opensubtitles_username = non_empty_config_value(Some(v.clone()));
+    }
+    if let Some(v) = settings.get("opensubtitles_password") {
+        rt.opensubtitles_password = non_empty_config_value(Some(v.clone()));
+    }
+    if let Some(v) = settings.get("server_name") {
+        rt.server_name = Some(v.clone());
+    }
+    if let Some(v) = settings.get("preferred_metadata_language") {
+        rt.preferred_metadata_language = Some(v.clone());
+    }
+    if let Some(v) = settings.get("metadata_country_code") {
+        rt.metadata_country_code = Some(v.clone());
+    }
+    if let Some(v) = settings.get("http_proxy")
+        && !v.is_empty()
+    {
+        rt.http_proxy = Some(v.clone());
+    }
+    rt.hardware_acceleration = hardware_preference.to_string();
+    rt.discovery_enabled = settings
+        .get("discovery_enabled")
+        .map(|v| v == "true")
+        .unwrap_or(true);
+    rt.discovery_advertise_url = settings
+        .get("discovery_advertise_url")
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty());
+    rt.scan_delete_protect_min_items = settings
+        .get("scan_delete_protect_min_items")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS);
+    rt.scan_delete_protect_max_ratio_percent = settings
+        .get("scan_delete_protect_max_ratio_percent")
+        .and_then(|v| v.parse::<u8>().ok())
+        .map(|v| v.min(100))
+        .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT);
+    if let Some(raw_enhancements) = settings.get(emby_core::state::ENHANCEMENTS_SETTING_KEY) {
+        rt.enhancements = emby_core::state::EnhancementConfig::from_json_str(raw_enhancements);
+    }
+    app_state.sync_enhancement_gates(&rt.enhancements);
+    info!(
+        "Runtime config loaded: tmdb_key={}, tvdb_key={}, fanart_key={}, opensubtitles_key={}, proxy={}, hw_accel={}, lan_discovery={}",
+        if rt.tmdb_api_key.is_some() {
+            "set"
+        } else {
+            "not set"
+        },
+        if rt.tvdb_api_key.is_some() {
+            "set"
+        } else {
+            "not set"
+        },
+        if rt.fanart_api_key.is_some() {
+            "set"
+        } else {
+            "not set"
+        },
+        if rt.opensubtitles_api_key.is_some() {
+            "set"
+        } else {
+            "not set"
+        },
+        rt.http_proxy.as_deref().unwrap_or("none"),
+        rt.hardware_acceleration,
+        rt.discovery_enabled
+    );
+}
+
 #[tokio::main]
 async fn main() {
     // 1. Load configuration
@@ -96,91 +302,7 @@ async fn main() {
         "Media probe concurrency configured"
     );
 
-    // 3. Connect to PostgreSQL
-    info!("Connecting to PostgreSQL...");
-    let mut pool = match create_pool(&config.database_url, config.database_max_connections).await {
-        Ok(p) => {
-            info!(
-                max_connections = config.database_max_connections,
-                "Database connection pool established"
-            );
-            p
-        }
-        Err(e) => {
-            error!("FATAL: Cannot connect to database: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    // 4. Run migrations
-    info!("Running database migrations...");
-    if let Err(e) = run_migrations(&pool).await {
-        error!("FATAL: Database migration failed: {e}");
-        std::process::exit(1);
-    }
-    info!("Database migrations complete");
-    match emby_db::repo::import_jobs::fail_interrupted(&pool).await {
-        Ok(count) if count > 0 => warn!(count, "Marked interrupted Emby import jobs as failed"),
-        Ok(_) => {}
-        Err(error) => {
-            error!("FATAL: Cannot recover interrupted Emby import jobs: {error}");
-            std::process::exit(1);
-        }
-    }
-    match emby_db::repo::people::backfill_people_from_entity_credits(&pool).await {
-        Ok(inserted) if inserted > 0 => info!(inserted, "Backfilled missing canonical people"),
-        Ok(_) => {}
-        Err(error) => {
-            error!("FATAL: Cannot backfill canonical people: {error}");
-            std::process::exit(1);
-        }
-    }
-
-    // 5. Verify FFmpeg
-    verify_ffmpeg(&config.ffmpeg_path);
-
-    // 6. Create required directories
-    if let Err(error) = create_dirs(&config).await {
-        error!("FATAL: Cannot create required data directories: {error}");
-        std::process::exit(1);
-    }
-    // 7. Load persisted runtime settings from PostgreSQL once so database pool
-    // sizing and runtime concurrency gates are configured before building state.
-    let (settings, settings_loaded) = match emby_db::repo::settings::get_all(&pool).await {
-        Ok(settings) => (settings, true),
-        Err(error) => {
-            warn!("Cannot load persisted runtime settings: {error}");
-            (std::collections::HashMap::new(), false)
-        }
-    };
-    if database_max_connections_env_override().is_none()
-        && let Some(configured_max) = settings
-            .get("database_max_connections")
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|value| {
-                (MIN_DATABASE_MAX_CONNECTIONS..=MAX_DATABASE_MAX_CONNECTIONS).contains(value)
-            })
-        && configured_max != config.database_max_connections
-    {
-        match create_pool(&config.database_url, configured_max).await {
-            Ok(resized_pool) => {
-                pool.close().await;
-                pool = resized_pool;
-                config.database_max_connections = configured_max;
-                info!(
-                    max_connections = configured_max,
-                    "Applied persisted PostgreSQL pool size"
-                );
-            }
-            Err(error) => {
-                warn!(
-                    requested = configured_max,
-                    %error,
-                    "Cannot resize PostgreSQL pool to persisted setting; keeping bootstrap pool"
-                );
-            }
-        }
-    }
+    let (pool, settings, settings_loaded) = initialize_storage(&mut config).await;
 
     // 8. Build AppState
     let redis_cache = match config.redis_url.as_deref().map(str::trim) {
@@ -361,88 +483,7 @@ async fn main() {
 
     // 10. Hydrate RuntimeConfig from persisted database settings
     {
-        let mut rt = app_state.runtime_config.write().await;
-        if let Some(v) = settings.get("tmdb_api_key") {
-            rt.tmdb_api_key = non_empty_config_value(Some(v.clone()));
-        }
-        if let Some(v) = settings.get("tvdb_api_key") {
-            rt.tvdb_api_key = non_empty_config_value(Some(v.clone()));
-        }
-        if let Some(v) = settings.get("fanart_api_key") {
-            rt.fanart_api_key = non_empty_config_value(Some(v.clone()));
-        }
-        if let Some(v) = settings.get("opensubtitles_api_key") {
-            rt.opensubtitles_api_key = non_empty_config_value(Some(v.clone()));
-        }
-        if let Some(v) = settings.get("opensubtitles_username") {
-            rt.opensubtitles_username = non_empty_config_value(Some(v.clone()));
-        }
-        if let Some(v) = settings.get("opensubtitles_password") {
-            rt.opensubtitles_password = non_empty_config_value(Some(v.clone()));
-        }
-        if let Some(v) = settings.get("server_name") {
-            rt.server_name = Some(v.clone());
-        }
-        if let Some(v) = settings.get("preferred_metadata_language") {
-            rt.preferred_metadata_language = Some(v.clone());
-        }
-        if let Some(v) = settings.get("metadata_country_code") {
-            rt.metadata_country_code = Some(v.clone());
-        }
-        if let Some(v) = settings.get("http_proxy")
-            && !v.is_empty()
-        {
-            rt.http_proxy = Some(v.clone());
-        }
-        rt.hardware_acceleration = hardware_preference.to_string();
-        rt.discovery_enabled = settings
-            .get("discovery_enabled")
-            .map(|v| v == "true")
-            .unwrap_or(true);
-        rt.discovery_advertise_url = settings
-            .get("discovery_advertise_url")
-            .map(|v| v.trim().trim_end_matches('/').to_string())
-            .filter(|v| !v.is_empty());
-        rt.scan_delete_protect_min_items = settings
-            .get("scan_delete_protect_min_items")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS);
-        rt.scan_delete_protect_max_ratio_percent = settings
-            .get("scan_delete_protect_max_ratio_percent")
-            .and_then(|v| v.parse::<u8>().ok())
-            .map(|v| v.min(100))
-            .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT);
-        if let Some(raw_enhancements) = settings.get(emby_core::state::ENHANCEMENTS_SETTING_KEY) {
-            rt.enhancements = emby_core::state::EnhancementConfig::from_json_str(raw_enhancements);
-        }
-        app_state.sync_enhancement_gates(&rt.enhancements);
-        info!(
-            "Runtime config loaded: tmdb_key={}, tvdb_key={}, fanart_key={}, opensubtitles_key={}, proxy={}, hw_accel={}, lan_discovery={}",
-            if rt.tmdb_api_key.is_some() {
-                "set"
-            } else {
-                "not set"
-            },
-            if rt.tvdb_api_key.is_some() {
-                "set"
-            } else {
-                "not set"
-            },
-            if rt.fanart_api_key.is_some() {
-                "set"
-            } else {
-                "not set"
-            },
-            if rt.opensubtitles_api_key.is_some() {
-                "set"
-            } else {
-                "not set"
-            },
-            rt.http_proxy.as_deref().unwrap_or("none"),
-            rt.hardware_acceleration,
-            rt.discovery_enabled
-        );
-        drop(rt);
+        load_runtime_config(&app_state, &settings, hardware_preference).await;
         if let Some(level) = configured_log_level
             && let Err(error) = api_state.set_log_level(&level)
         {
@@ -464,11 +505,15 @@ async fn main() {
     // 10. Start background workers with a shared shutdown channel so in-memory
     // batching workers can flush pending writes cleanly before process exit.
     let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
+    let mount_protection = Arc::new(std::sync::Mutex::new(
+        mount_guard::MountProtectionState::new(),
+    ));
     let deleted_media_handle = start_fs_watcher(
         fs_event_rx,
         library_scan_rx,
         app_state.clone(),
         Arc::clone(&scrobble_state),
+        Arc::clone(&mount_protection),
         worker_shutdown_rx.clone(),
     )
     .await;
@@ -488,6 +533,7 @@ async fn main() {
     let _clouddrive_bridge_handle = clouddrive_bridge::start_clouddrive_bridge(
         app_state.clone(),
         Arc::clone(&clouddrive_service),
+        mount_protection,
         worker_shutdown_rx.clone(),
     );
 

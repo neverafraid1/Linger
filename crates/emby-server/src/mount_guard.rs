@@ -11,6 +11,31 @@ pub(crate) const REALTIME_DELETE_BURST_WINDOW: Duration = Duration::from_secs(10
 pub(crate) const REALTIME_DELETE_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const MAX_RECENT_DELETES: usize = 65_536;
 
+/// Preserve the filesystem path across hierarchy lookup and ingestion, so
+/// timeouts on an old hierarchy path back off the root actually probed.
+#[derive(Debug)]
+pub(crate) struct ScanReadError {
+    pub(crate) path: PathBuf,
+    pub(crate) error: io::Error,
+}
+
+impl ScanReadError {
+    pub(crate) fn new(path: &Path, error: io::Error) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            error,
+        }
+    }
+}
+
+impl std::fmt::Display for ScanReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cannot read {}: {}", self.path.display(), self.error)
+    }
+}
+
+impl std::error::Error for ScanReadError {}
+
 pub(crate) struct MountProtectionState {
     pub(crate) probe_backoff: MountProbeBackoff,
     pub(crate) delete_breaker: RealtimeDeleteCircuitBreaker,
@@ -74,6 +99,10 @@ impl MountProbeBackoff {
 struct LibraryDeleteWindow {
     recent_deletes: VecDeque<Instant>,
     tripped_until: Option<Instant>,
+    generation: u64,
+    in_flight_reserved: usize,
+    // A conflict with uncommitted work can go away if that work is cancelled.
+    reservation_only_trip: bool,
 }
 
 impl LibraryDeleteWindow {
@@ -87,6 +116,7 @@ impl LibraryDeleteWindow {
         }
         if self.tripped_until.is_some_and(|until| now >= until) {
             self.tripped_until = None;
+            self.reservation_only_trip = false;
         }
     }
 }
@@ -132,19 +162,6 @@ impl RealtimeDeleteCircuitBreaker {
         allow_mass_delete: bool,
         now: Instant,
     ) -> Result<(), String> {
-        let history = self.libraries.entry(library_id).or_default();
-        history.prune(now, self.window);
-        if !allow_mass_delete && history.tripped_until.is_some() {
-            return Err("Realtime delete circuit breaker is in cooldown".into());
-        }
-
-        // Never approve a new batch from a potentially truncated window.
-        // Already approved descendants can still finish recording their deletes.
-        if !allow_mass_delete && history.recent_deletes.len() == MAX_RECENT_DELETES {
-            history.tripped_until = Some(now + self.cooldown);
-            return Err("Realtime deletion history is at capacity".into());
-        }
-
         self.evaluate_full_scan_reconcile(
             library_id,
             current_existing_count,
@@ -171,40 +188,136 @@ impl RealtimeDeleteCircuitBreaker {
     ) -> Result<(), String> {
         let history = self.libraries.entry(library_id).or_default();
         history.prune(now, self.window);
-        if !allow_mass_delete && missing_count > 0 && history.tripped_until.is_some() {
-            return Err("Realtime delete circuit breaker is in cooldown".into());
+        if allow_mass_delete || missing_count == 0 {
+            return Ok(());
         }
 
-        // Restore both counts to their pre-burst baseline. Otherwise realtime
-        // removals could drop the remaining catalog below the minimum size.
-        let deleted_in_window = history.recent_deletes.len();
-        let effective_existing = current_existing_count.saturating_add(deleted_in_window);
-        let effective_missing = missing_count.saturating_add(deleted_in_window);
-        let result = evaluate_reconcile_delete_protection(
-            effective_existing,
-            discovered_count,
-            effective_missing,
-            min_items,
-            max_ratio_percent,
-            allow_mass_delete,
-        );
+        // Restore both counts to their pre-burst baseline, including writes
+        // that have been approved but haven't yet returned from PostgreSQL.
+        let recent = history.recent_deletes.len();
+        let evaluate = |losses: usize| {
+            evaluate_reconcile_delete_protection(
+                current_existing_count.saturating_add(losses),
+                discovered_count,
+                missing_count.saturating_add(losses),
+                min_items,
+                max_ratio_percent,
+                false,
+            )
+        };
+        let result = if history.tripped_until.is_some() {
+            Err("Realtime delete circuit breaker is in cooldown".into())
+        } else if recent == MAX_RECENT_DELETES {
+            Err("Realtime deletion history is at capacity".into())
+        } else {
+            evaluate(recent.saturating_add(history.in_flight_reserved))
+        };
         if result.is_err() {
+            history.reservation_only_trip = history.in_flight_reserved > 0
+                && (history.tripped_until.is_none() || history.reservation_only_trip)
+                && recent < MAX_RECENT_DELETES
+                && evaluate(recent).is_ok();
             history.tripped_until = Some(now + self.cooldown);
+            history.generation = history.generation.wrapping_add(1);
         }
         result
     }
 
-    pub(crate) fn record_deleted(&mut self, library_id: i64, now: Instant) {
-        let history = self.libraries.entry(library_id).or_default();
-        history.prune(now, self.window);
-        if history.recent_deletes.len() == MAX_RECENT_DELETES {
-            history.recent_deletes.pop_front();
-        }
-        history.recent_deletes.push_back(now);
+    pub(crate) fn generation(&self, library_id: i64) -> u64 {
+        self.libraries.get(&library_id).map_or(0, |h| h.generation)
     }
 
-    pub(crate) fn reset_library(&mut self, library_id: i64) {
-        self.libraries.remove(&library_id);
+    pub(crate) fn reset_library_if_generation(
+        &mut self,
+        library_id: i64,
+        expected_generation: u64,
+    ) -> bool {
+        if self.generation(library_id) != expected_generation {
+            return false;
+        }
+        // Preserve the sequence number and any outstanding reservations.
+        if let Some(history) = self.libraries.get_mut(&library_id) {
+            history.recent_deletes.clear();
+            history.tripped_until = None;
+            history.reservation_only_trip = false;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reserve_delete_budget(
+        &mut self,
+        library_id: i64,
+        current_existing: usize,
+        requested: usize,
+        min_items: usize,
+        max_ratio_percent: u8,
+        allow_mass_delete: bool,
+        now: Instant,
+    ) -> Result<usize, String> {
+        self.check_next_delete(
+            library_id,
+            current_existing,
+            requested,
+            min_items,
+            max_ratio_percent,
+            allow_mass_delete,
+            now,
+        )?;
+        let history = self.libraries.entry(library_id).or_default();
+        history.in_flight_reserved = history.in_flight_reserved.saturating_add(requested);
+        Ok(requested)
+    }
+
+    pub(crate) fn commit_delete_budget(
+        &mut self,
+        library_id: i64,
+        reserved_to_release: usize,
+        actual_deleted: usize,
+        now: Instant,
+    ) {
+        if actual_deleted == 0 {
+            self.release_delete_budget(library_id, reserved_to_release);
+            return;
+        }
+        let history = self.libraries.entry(library_id).or_default();
+        history.in_flight_reserved = history
+            .in_flight_reserved
+            .saturating_sub(reserved_to_release);
+        if actual_deleted == 1 {
+            self.record_deleted(library_id, now);
+        } else {
+            self.record_batch(library_id, actual_deleted, now);
+        }
+    }
+
+    pub(crate) fn record_deleted(&mut self, library_id: i64, now: Instant) {
+        self.record_batch(library_id, 1, now);
+    }
+
+    fn record_batch(&mut self, library_id: i64, actual_deleted: usize, now: Instant) {
+        let history = self.libraries.entry(library_id).or_default();
+        history.prune(now, self.window);
+        history.reservation_only_trip = false;
+        history.generation = history.generation.wrapping_add(actual_deleted as u64);
+        let count = actual_deleted.min(MAX_RECENT_DELETES);
+        let excess = (history.recent_deletes.len() + count).saturating_sub(MAX_RECENT_DELETES);
+        history.recent_deletes.drain(..excess);
+        history
+            .recent_deletes
+            .extend(std::iter::repeat_n(now, count));
+    }
+
+    pub(crate) fn release_delete_budget(&mut self, library_id: i64, reserved_to_release: usize) {
+        if let Some(history) = self.libraries.get_mut(&library_id) {
+            history.in_flight_reserved = history
+                .in_flight_reserved
+                .saturating_sub(reserved_to_release);
+            if history.in_flight_reserved == 0 && history.reservation_only_trip {
+                history.tripped_until = None;
+                history.reservation_only_trip = false;
+            }
+        }
     }
 }
 

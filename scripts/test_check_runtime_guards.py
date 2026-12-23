@@ -58,6 +58,43 @@ class RuntimeGuardTests(unittest.TestCase):
             with self.subTest(call=call):
                 self.assert_violation(f"async fn handler() {{\n    let _ = {call};\n}}", 2)
 
+    def test_reports_blocking_path_alias_and_tempfile_calls(self) -> None:
+        for source in (
+            "async fn f(p: &Path) { let _ = p.try_exists(); }",
+            "async fn f(path: &Path) { let metadata = path; let _ = metadata.is_dir(); }",
+            'use std as s; fn f() { let _ = s::fs::read("/a"); }',
+            "async fn f() { let _ = tempfile::tempfile(); }",
+            "async fn f() { let _ = tempfile::NamedTempFile::new(); }",
+            "fn f(p: &Path) { let metadata = p; metadata.is_file(); }",
+            "fn f(p: &Path) { let ft = p; ft.is_dir(); }",
+        ):
+            with self.subTest(source=source):
+                self.assert_violation(source, 1)
+
+    def test_metadata_binding_requires_evidence_after_shadowing(self) -> None:
+        for binding in ("let meta = p", "let meta = tokio::fs::metadata(p).await.map(|_| p)?"):
+            source = f"""async fn f(p: &Path) {{
+    let meta = tokio::fs::metadata(p).await?;
+    {binding};
+    meta.is_file();
+}}"""
+            self.assert_violation(source, 4)
+
+    def test_reports_qualified_path_and_aliased_tempfile(self) -> None:
+        self.assert_violation("fn f(p: &Path) { Path::try_exists(p); }", 1)
+        self.assert_violation(
+            "use tempfile::NamedTempFile as Temp;\nfn f() { Temp::new(); }", 2
+        )
+        self.assert_violation("use std as s;\nfn f() { s::fs::read(p); }", 2)
+
+    def test_reports_function_complexity_suppressions_without_reason(self) -> None:
+        for source in (
+            "#[allow(clippy::cognitive_complexity)] fn f() {}",
+            "#[expect(clippy::cognitive_complexity)] fn f() {}",
+        ):
+            with self.subTest(source=source):
+                self.assert_violation(source, 1)
+
     def test_reports_blocking_calls_through_imported_std_modules(self) -> None:
         for source in (
             "use std::thread; fn f() { thread::sleep(d); }",
@@ -94,6 +131,9 @@ async fn f() { net::TcpListener::bind(addr).await; }
         status, output = self.run_guard("""
 async fn f(p: &Path) {
     tokio::fs::metadata(p).await.ok().is_some_and(|details| { details.is_file() });
+    let details = tokio::fs::metadata(p).await?;
+    let kind = details.file_type();
+    kind.is_dir();
     let handle = tokio::fs::File::open(p).await?;
     tokio::time::timeout(d, handle.metadata()).await;
 }

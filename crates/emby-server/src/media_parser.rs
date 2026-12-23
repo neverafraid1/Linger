@@ -508,19 +508,31 @@ pub(crate) fn normalize_episode_tail(raw: &str) -> String {
 
 pub(crate) async fn read_resolved_strm_source(
     strm_path: &std::path::Path,
-) -> Option<emby_media::strm::MediaSource> {
-    let strm_content = match emby_media::strm::read_strm_file(strm_path).await {
-        Ok(content) => content,
-        Err(error) => {
+) -> Result<Option<emby_media::strm::MediaSource>, crate::mount_guard::ScanReadError> {
+    use crate::mount_guard::ScanReadError;
+
+    let read = emby_media::strm::read_strm_file(strm_path);
+    let content = match tokio::time::timeout(std::time::Duration::from_secs(15), read).await {
+        Ok(Ok(content)) => content,
+        Ok(Err(emby_core::error::AppError::IoError(error))) => {
+            return Err(ScanReadError::new(strm_path, error));
+        }
+        Ok(Err(error)) => {
             warn!(path = %strm_path.display(), %error, "Cannot read STRM file");
-            return None;
+            return Ok(None);
+        }
+        Err(_) => {
+            return Err(ScanReadError::new(
+                strm_path,
+                std::io::ErrorKind::TimedOut.into(),
+            ));
         }
     };
-    let Some(source) = emby_media::strm::resolve_strm_target(strm_path, &strm_content) else {
+    let source = emby_media::strm::resolve_strm_target(strm_path, &content);
+    if source.is_none() {
         warn!("STRM file is empty: {}", strm_path.display());
-        return None;
-    };
-    Some(source)
+    }
+    Ok(source)
 }
 
 pub(crate) fn replace_media_source_paths(

@@ -39,6 +39,22 @@ pub fn is_sensitive_query_key(key: &str) -> bool {
         .is_none_or(|regex| regex.is_match(key))
 }
 
+macro_rules! embedded_sensitive_keys {
+    () => {
+        concat!(
+            r"(?:authorization|set[-_]?cookie|tmdb[-_]?api[-_]?key|webhook[-_]?secret|",
+            r"[\w-]+[-_](?:token|secret|password|api[-_]?key|key)|",
+            sensitive_query_keys!(),
+            r")"
+        )
+    };
+}
+
+pub fn is_embedded_sensitive_key(key: &str) -> bool {
+    pattern!(concat!(r"(?i)\A", embedded_sensitive_keys!(), r"\z"))
+        .is_none_or(|regex| regex.is_match(key))
+}
+
 pub fn redact_log_text(input: &str) -> Cow<'_, str> {
     if !might_contain_secret(input) {
         return Cow::Borrowed(input);
@@ -60,11 +76,21 @@ pub fn redact_log_text(input: &str) -> Cow<'_, str> {
     // Consume complete JSON strings before touching escaped credentials inside them.
     mask!(
         concat!(
-            r#"(?i)("(?:authorization|set[-_]?cookie|tmdb[-_]?api[-_]?key|webhook[-_]?secret|"#,
-            sensitive_query_keys!(),
-            r#")"\s*:\s*)"(?:\\.|[^"\\])*""#
+            r#"(?i)(""#,
+            embedded_sensitive_keys!(),
+            r#""\s*:\s*)"(?:\\.|[^"\\])*""#
         ),
         r#"${1}"[REDACTED]""#
+    );
+    // Debug formatters escape both the field delimiters and any quotes
+    // within the JSON string. Preserve the original delimiter spelling.
+    mask!(
+        concat!(
+            r#"(?i)(\\+""#,
+            embedded_sensitive_keys!(),
+            r#"\\+"\s*:\s*\\+")(?:\\{3,}"|\\+[^"\\]|[^"\\])*(\\+")"#
+        ),
+        "${1}[REDACTED]${2}"
     );
     mask!(
         r#"(?i)\b((?:https?|rtmps?|rtsps?|postgres(?:ql)?|rediss?|socks5h?|ftp)://)[^/\s@'"]*:[^/\s@'"]*@"#,
@@ -84,7 +110,7 @@ pub fn redact_log_text(input: &str) -> Cow<'_, str> {
         "${1}[REDACTED]${2}"
     );
     mask!(
-        r#"(?i)\b((?:X-(?:Emby|MediaBrowser)-Token\s*[:=]|Token\s*=)\s*)"(?:\\.|[^"\\])*""#,
+        r#"(?i)\b((?:X-(?:Emby|MediaBrowser)-Token\s*[:=]|Token\s*=)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#,
         r#"${1}"[REDACTED]""#
     );
     mask!(
@@ -95,7 +121,7 @@ pub fn redact_log_text(input: &str) -> Cow<'_, str> {
         concat!(
             r"(?i)((?:[?&]|\bquery=)",
             sensitive_query_keys!(),
-            r##"=)[^&\s'"#<>)]*"##
+            r##"=)[^&\s'"#<>]*"##
         ),
         "${1}[REDACTED]"
     );
@@ -106,8 +132,8 @@ pub fn redact_log_text(input: &str) -> Cow<'_, str> {
     // Cookie headers have already been masked, so only match cookie= here.
     mask!(
         concat!(
-            r"(?i)((?:^|[\s,({\[;])(?:(?:password|pw|api_key|access_token|refresh_token|",
-            r#"secret|x_emby_token)\s*[:=]|cookie\s*=)\s*)(?:"(?:\\.|[^"\\])*"|[^\s,;'"&})\]]+)"#
+            r"(?i)((?:^|[\s,({\[;])(?:(?:password|pw|api[-_]?key|access[-_]?token|refresh[-_]?token|",
+            r#"secret|tmdb[-_]?api[-_]?key|webhook[-_]?secret|x_emby_token)\s*[:=]|cookie\s*=)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"&})\]]+)"#
         ),
         "${1}[REDACTED]"
     );
@@ -140,10 +166,10 @@ fn safe_prefix(buf: &[u8]) -> Option<usize> {
     .peekable();
     // Track every opening assignment, including one nested in an earlier
     // malformed field. Escaped quotes never close an assignment prematurely.
-    let mut quotes = pattern!(r#"[:=]\s*\\*"|\\.|["\r\n]"#)?
+    let mut quotes = pattern!(r#"[:=]\s*\\*["']|\\.|["'\r\n]"#)?
         .find_iter(text)
         .peekable();
-    let mut in_assignment = false;
+    let mut assignment_quote = None;
     let mut split = None;
     for space in boundaries.captures_iter(text).filter_map(|c| c.get(1)) {
         let end = space.end();
@@ -152,12 +178,13 @@ fn safe_prefix(buf: &[u8]) -> Option<usize> {
         }
         while let Some(mark) = quotes.next_if(|mark| mark.start() < end) {
             match mark.as_str().as_bytes().first().copied() {
-                Some(b':' | b'=') => in_assignment = true,
+                Some(b':' | b'=') => assignment_quote = mark.as_str().bytes().last(),
                 Some(b'\\') => {}
-                _ => in_assignment = false,
+                quote if quote == assignment_quote => assignment_quote = None,
+                _ => {}
             }
         }
-        if in_assignment || inside_protected_span(&mut headers, end) {
+        if assignment_quote.is_some() || inside_protected_span(&mut headers, end) {
             continue;
         }
         if end > target {
@@ -359,6 +386,26 @@ mod tests {
     }
 
     #[test]
+    fn redacts_single_quoted_debug_escaped_json_and_paren_query_values() {
+        for input in [
+            "password='SAMPLE'",
+            "Token='SAMPLE'",
+            "webhook_secret='SAMPLE'",
+            r"api_key='alpha\' SAMPLE'",
+            r#"body="{\"auth_token\":\"alpha\\\"SAMPLE\",\"limit\":1}""#,
+            r#"body="{\"password\":\"SAMPLE\"}""#,
+            r#"body="{\\"password\\":\\"SAMPLE\\"}""#,
+        ] {
+            let redacted = redact_log_text(input);
+            assert!(!redacted.contains("SAMPLE"), "{redacted}");
+        }
+        assert_eq!(
+            redact_log_text("GET /Items?password=demo)SAMPLE&limit=5"),
+            "GET /Items?password=[REDACTED]&limit=5"
+        );
+    }
+
+    #[test]
     fn redacts_escaped_json_quoted_headers_and_set_cookie() {
         let json = r#"{"authorization":"MediaBrowser Client=\"Infuse\", Token=\"SAMPLE\""}"#;
         assert_eq!(redact_log_text(json), r#"{"authorization":"[REDACTED]"}"#);
@@ -429,6 +476,7 @@ mod tests {
     fn unsafe_whitespace_cannot_expose_the_tail_of_a_secret() -> io::Result<()> {
         for prefix in [
             "Cookie: session=alpha; beta",
+            "password='alpha beta",
             "Set-Cookie: session=alpha; beta",
             r#"Authorization: "Bearer beta"#,
             r#"authorization="Basic beta"#,

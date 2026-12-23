@@ -328,18 +328,26 @@ async fn establish_poll_baseline(
         .map(drop)
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: separate polling and change detection"
-)]
-async fn poll_directory_with_changes(
-    dir: &Path,
-    known: &mut HashMap<PathBuf, FileFingerprint>,
-    emit_changes: bool,
-) -> AppResult<Vec<(PathBuf, FsEventKind)>> {
+async fn poll_io<T>(operation: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+    crate::scanner::traversal_io(Duration::from_secs(10), operation).await
+}
+
+async fn poll_file_metadata(path: &Path, symlink: bool) -> std::io::Result<std::fs::Metadata> {
+    if !symlink {
+        return poll_io(tokio::fs::metadata(path)).await;
+    }
+    // Track a directory link itself without traversing its target. A timeout
+    // invalidates the snapshot even if statting the link itself would work.
+    match poll_io(tokio::fs::metadata(path)).await {
+        Ok(meta) if !meta.is_dir() => Ok(meta),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(error),
+        _ => poll_io(tokio::fs::symlink_metadata(path)).await,
+    }
+}
+
+async fn poll_snapshot(dir: &Path) -> AppResult<HashMap<PathBuf, FileFingerprint>> {
     use std::os::unix::fs::MetadataExt;
 
-    let mut changes = Vec::new();
     let mut current: HashMap<PathBuf, FileFingerprint> = HashMap::new();
     let mut visited_directories: HashSet<(u64, u64)> = HashSet::new();
 
@@ -347,7 +355,7 @@ async fn poll_directory_with_changes(
     // one. A transient mount/read error must not look like mass deletion.
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let directory_metadata = match tokio::fs::metadata(&d).await {
+        let directory_metadata = match poll_io(tokio::fs::metadata(&d)).await {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && d != dir => {
                 // A subdirectory disappeared mid-sweep; ignore it so one
@@ -359,7 +367,7 @@ async fn poll_directory_with_changes(
         if !visited_directories.insert((directory_metadata.dev(), directory_metadata.ino())) {
             continue;
         }
-        let mut rd = match tokio::fs::read_dir(&d).await {
+        let mut rd = match poll_io(tokio::fs::read_dir(&d)).await {
             Ok(rd) => rd,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && d != dir => {
                 continue;
@@ -367,11 +375,11 @@ async fn poll_directory_with_changes(
             Err(error) => return Err(error.into()),
         };
         loop {
-            let Some(entry) = rd.next_entry().await? else {
+            let Some(entry) = poll_io(rd.next_entry()).await? else {
                 break;
             };
             let path = entry.path();
-            let file_type = match entry.file_type().await {
+            let file_type = match poll_io(entry.file_type()).await {
                 Ok(file_type) => file_type,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
@@ -384,26 +392,25 @@ async fn poll_directory_with_changes(
             // Match the scanner's symlink semantics: a link may be a media
             // file, but it must never turn a library poll into a traversal of
             // a linked directory outside the configured root.
-            let meta = if file_type.is_symlink() {
-                match tokio::fs::metadata(&path).await {
-                    Ok(target) if !target.is_dir() => target,
-                    Ok(_) | Err(_) => match tokio::fs::symlink_metadata(&path).await {
-                        Ok(meta) => meta,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(error.into()),
-                    },
-                }
-            } else {
-                match tokio::fs::metadata(&path).await {
-                    Ok(meta) => meta,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
-                }
+            let meta = match poll_file_metadata(&path, file_type.is_symlink()).await {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
             };
             current.insert(path, FileFingerprint::from_metadata(&meta));
         }
     }
 
+    Ok(current)
+}
+
+async fn poll_directory_with_changes(
+    dir: &Path,
+    known: &mut HashMap<PathBuf, FileFingerprint>,
+    emit_changes: bool,
+) -> AppResult<Vec<(PathBuf, FsEventKind)>> {
+    let mut changes = Vec::new();
+    let current = poll_snapshot(dir).await?;
     if emit_changes {
         let missing_count = known
             .keys()
