@@ -228,8 +228,16 @@ export default function ScheduledTasksPage() {
                                   <span className="tabular-nums">{formatElapsedDuration(r.StartTimeUtc, r.EndTimeUtc)}</span>
                                 )}
                               </div>
-                              {(r?.Status === 'Failed' || r?.Status === 'Aborted') && r?.ErrorMessage && (
-                                <div className="text-xs text-danger break-all line-clamp-2">{r.ErrorMessage}</div>
+                              {r?.ErrorMessage && (r.Status === 'Failed' || r.Status === 'Aborted' || r.Status === 'Cancelled') && (
+                                <div
+                                  className={cn(
+                                    'text-xs break-words line-clamp-2',
+                                    r.Status === 'Cancelled' ? 'text-ink-muted' : 'text-danger',
+                                  )}
+                                  title={r.ErrorMessage}
+                                >
+                                  {r.ErrorMessage}
+                                </div>
                               )}
                             </div>
                           )}

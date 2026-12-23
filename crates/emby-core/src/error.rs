@@ -48,6 +48,15 @@ pub enum AppError {
     IoError(#[from] std::io::Error),
 }
 
+impl AppError {
+    pub fn plain_text_status(status_code: u16, message: impl Into<String>) -> Self {
+        Self::PlainText {
+            status: StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            message: message.into(),
+        }
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         if let AppError::PlainText { status, message } = self {
@@ -122,10 +131,10 @@ mod tests {
 
     #[tokio::test]
     async fn plain_text_errors_preserve_emby_status_and_body() {
-        let response = AppError::PlainText {
-            status: StatusCode::FORBIDDEN,
-            message: "User compat-user does not have access to ManageServer feature.".into(),
-        }
+        let response = AppError::plain_text_status(
+            403,
+            "User compat-user does not have access to ManageServer feature.",
+        )
         .into_response();
 
         assert_eq!(response.status(), StatusCode::FORBIDDEN);

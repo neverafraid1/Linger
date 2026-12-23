@@ -108,6 +108,26 @@ pub async fn mark_failed(pool: &PgPool, id: Uuid, error: &str) -> AppResult<()> 
 }
 
 pub async fn mark_cancelled(pool: &PgPool, id: Uuid, message: &str) -> AppResult<bool> {
+    Ok(cancel_jobs(pool, Some(id), None, message).await? > 0)
+}
+
+pub async fn mark_cancelled_with_reason(
+    pool: &PgPool,
+    id: Uuid,
+    error: &str,
+    message: &str,
+) -> AppResult<bool> {
+    Ok(cancel_jobs(pool, Some(id), Some(error), message).await? > 0)
+}
+
+/// Startup recovery passes no id and also reconciles orphaned pending library
+/// states. A targeted cancellation must never change a finished job.
+async fn cancel_jobs(
+    pool: &PgPool,
+    id: Option<Uuid>,
+    error: Option<&str>,
+    message: &str,
+) -> AppResult<u64> {
     let mut transaction = pool.begin().await?;
     let affected = sqlx::query(
         r#"UPDATE emby_import_jobs
@@ -116,30 +136,31 @@ pub async fn mark_cancelled(pool: &PgPool, id: Uuid, message: &str) -> AppResult
                   current_name = NULL,
                   current_type = NULL,
                   message = $2,
-                  error = NULL,
+                  error = $3,
                   completed_at = NOW()
-            WHERE id = $1
+            WHERE ($1::uuid IS NULL OR id = $1)
               AND state IN ('Queued', 'Running')"#,
     )
     .bind(id)
     .bind(message)
+    .bind(error)
     .execute(&mut *transaction)
     .await?
     .rows_affected();
-    if affected > 0 {
+    if id.is_none() || affected > 0 {
         sqlx::query(
             r#"UPDATE emby_import_job_libraries
                   SET state = 'Cancelled', error = $2
-                WHERE job_id = $1
+                WHERE ($1::uuid IS NULL OR job_id = $1)
                   AND state IN ('Pending', 'Running')"#,
         )
         .bind(id)
-        .bind(message)
+        .bind(error.unwrap_or(message))
         .execute(&mut *transaction)
         .await?;
     }
     transaction.commit().await?;
-    Ok(affected > 0)
+    Ok(affected)
 }
 
 pub async fn cancel_unfinished_libraries(
@@ -225,10 +246,14 @@ pub async fn register_libraries(
     let names: Vec<&str> = libraries.iter().map(|l| l.name).collect();
     let collection_types: Vec<&str> = libraries.iter().map(|l| l.collection_type).collect();
     sqlx::query(
-        r#"INSERT INTO emby_import_job_libraries
+        r#"WITH active_job AS (
+               SELECT id FROM emby_import_jobs
+               WHERE id = $1 AND state IN ('Queued', 'Running') FOR UPDATE
+           )
+           INSERT INTO emby_import_job_libraries
                (job_id, source_library_id, name, collection_type)
-           SELECT $1, source_library_id, name, collection_type
-           FROM UNNEST($2::text[], $3::text[], $4::text[])
+           SELECT active_job.id, source_library_id, name, collection_type
+           FROM active_job CROSS JOIN UNNEST($2::text[], $3::text[], $4::text[])
                 AS entries(source_library_id, name, collection_type)
            ON CONFLICT (job_id, source_library_id) DO NOTHING"#,
     )
@@ -274,7 +299,8 @@ async fn update_library_state(
     error: Option<&str>,
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE emby_import_job_libraries SET state = $3, error = $4 WHERE job_id = $1 AND source_library_id = $2",
+        r#"UPDATE emby_import_job_libraries SET state = $3, error = $4
+           WHERE job_id = $1 AND source_library_id = $2 AND state IN ('Pending', 'Running')"#,
     )
     .bind(job_id)
     .bind(source_library_id)
@@ -305,21 +331,14 @@ pub async fn list_libraries(
 
 /// A detached job cannot safely resume because its API key intentionally is
 /// never persisted.  Make the interruption explicit after a process restart.
-pub async fn fail_interrupted(pool: &PgPool) -> AppResult<u64> {
-    let mut transaction = pool.begin().await?;
-    let affected = sqlx::query(
-        "UPDATE emby_import_jobs SET state = 'Failed', error = 'Linlang restarted before this import finished', message = '服务重启导致导入中断', completed_at = NOW() WHERE state IN ('Queued', 'Running')",
+pub async fn cancel_interrupted(pool: &PgPool) -> AppResult<u64> {
+    cancel_jobs(
+        pool,
+        None,
+        Some("SERVER_SHUTDOWN: Linlang restarted before this import finished"),
+        "服务重启导致导入中断",
     )
-    .execute(&mut *transaction)
-    .await?
-    .rows_affected();
-    sqlx::query(
-        "UPDATE emby_import_job_libraries SET state = 'Failed', error = 'Linlang restarted before this import finished' WHERE state IN ('Pending', 'Running')",
-    )
-    .execute(&mut *transaction)
-    .await?;
-    transaction.commit().await?;
-    Ok(affected)
+    .await
 }
 
 pub async fn delete_finished(pool: &PgPool, job_id: Uuid) -> AppResult<bool> {

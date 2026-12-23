@@ -30,6 +30,7 @@ use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
 use emby_core::error::{AppError, AppResult};
+use emby_core::jobs::CancelReason;
 use emby_db::repo::{
     collections, import_jobs,
     items::{self, MediaItemUpdate},
@@ -74,6 +75,8 @@ use engine::*;
 use mapping::*;
 use resolver::*;
 use user_sync::*;
+
+type ImportCancellation = tokio::sync::watch::Receiver<Option<CancelReason>>;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -265,12 +268,17 @@ impl MigrationProgress {
         self.done = true;
     }
 
-    pub(super) fn cancel(&mut self, message: impl Into<String>) {
+    pub(super) fn cancel(&mut self, reason: CancelReason) {
         self.phase = "cancelled".into();
         self.current_name = None;
         self.current_type = None;
-        self.message = message.into();
-        self.error = None;
+        (self.message, self.error) = match reason {
+            CancelReason::UserRequested => ("已手动停止导入任务".into(), None),
+            CancelReason::ServerShutdown => (
+                "服务关闭导致导入中断".into(),
+                Some(format!("{}: Linlang shutting down", reason.code())),
+            ),
+        };
         self.cancelled = true;
         self.done = true;
     }
@@ -487,19 +495,18 @@ pub(super) async fn import(
         (false, false, _) => unreachable!("selection was validated above"),
     };
     let job_id = Uuid::new_v4();
-    let (cancel_rx, cancel_guard) = state.register_emby_migration_cancel(job_id);
+    let active_job = state.inner.track_active_job();
+    let (cancel_rx, cancel_guard) = state
+        .inner
+        .register_job_cancellation(format!("import:{job_id}"));
     import_jobs::create_with_id(&state.db, job_id, scope, source.base_url.as_str()).await?;
     let supervisor_state = state.clone();
     tokio::spawn(async move {
+        let _active_job = active_job;
+        let _cancel_guard = cancel_guard;
+        let _permit = permit;
         let handle = tokio::spawn(run_import_job(
-            state,
-            source,
-            request,
-            mappings,
-            permit,
-            job_id,
-            cancel_rx,
-            cancel_guard,
+            state, source, request, mappings, job_id, cancel_rx,
         ));
         if let Err(join_err) = handle.await {
             let reason = if join_err.is_panic() {
@@ -526,7 +533,10 @@ pub(super) async fn cancel_job(
     AxumPath(job_id): AxumPath<Uuid>,
 ) -> AppResult<(StatusCode, Json<ImportAccepted>)> {
     require_admin(&auth)?;
-    if state.cancel_emby_migration(job_id) {
+    if state
+        .inner
+        .cancel_job(&format!("import:{job_id}"), CancelReason::UserRequested)
+    {
         return Ok((
             StatusCode::ACCEPTED,
             Json(ImportAccepted {

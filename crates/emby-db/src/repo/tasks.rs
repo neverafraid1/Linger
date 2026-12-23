@@ -597,11 +597,11 @@ pub async fn recover_interrupted_tasks(pool: &PgPool) -> AppResult<()> {
         let result = json!({
             "StartTimeUtc": task.started_at.unwrap_or(end_time),
             "EndTimeUtc": end_time,
-            "Status": "Aborted",
+            "Status": "Cancelled",
             "Name": task.name,
             "Key": task.key,
             "Id": task.id,
-            "ErrorMessage": "The server restarted before this task completed.",
+            "ErrorMessage": "SERVER_SHUTDOWN: The server restarted before this task completed.",
         });
         let next_run_at = next_run_after(&task.triggers, end_time);
         sqlx::query(
@@ -694,6 +694,23 @@ pub async fn finish_by_key(
     key: &str,
     error: Option<&str>,
 ) -> AppResult<Option<TaskCompletion>> {
+    finish_task(pool, key, error, false).await
+}
+
+pub async fn finish_cancelled_by_key(
+    pool: &PgPool,
+    key: &str,
+    error_message: Option<&str>,
+) -> AppResult<Option<TaskCompletion>> {
+    finish_task(pool, key, error_message, true).await
+}
+
+async fn finish_task(
+    pool: &PgPool,
+    key: &str,
+    error: Option<&str>,
+    force_cancel: bool,
+) -> AppResult<Option<TaskCompletion>> {
     let mut tx = pool.begin().await?;
     let Some(task) = sqlx::query_as::<_, ScheduledTaskRow>(
         r#"SELECT id, key, name, description, category, state, current_progress,
@@ -715,7 +732,7 @@ pub async fn finish_by_key(
     }
 
     let end_time = Utc::now();
-    let cancelled = task.state == "Cancelling";
+    let cancelled = force_cancel || task.state == "Cancelling";
     let (status, status_enum) = if cancelled {
         ("Cancelled", TaskCompletionStatus::Cancelled)
     } else if error.is_some() {
@@ -723,7 +740,10 @@ pub async fn finish_by_key(
     } else {
         ("Completed", TaskCompletionStatus::Completed)
     };
-    let effective_error = error.filter(|_| !cancelled).map(str::to_string);
+    // A regular completion racing a user cancel discards the worker error.
+    let effective_error = error
+        .filter(|_| force_cancel || !cancelled)
+        .map(str::to_string);
     let mut result = json!({
         "StartTimeUtc": task.started_at.unwrap_or(end_time),
         "EndTimeUtc": end_time,

@@ -5,6 +5,7 @@ pub mod chinese;
 pub mod concurrency;
 pub mod config;
 pub mod error;
+pub mod jobs;
 pub mod library_options;
 pub mod media_info;
 pub mod playback_reporting;

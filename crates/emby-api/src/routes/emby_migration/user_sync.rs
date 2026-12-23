@@ -87,10 +87,6 @@ fn logical_media_group_key(
 /// Imports watched status, resume positions, play counts, and favorites
 /// (including favorite BoxSets) for one resolved user.
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
 pub(super) async fn sync_user_data_for_user(
     state: &ApiState,
     source: &SourceEmby,
@@ -99,7 +95,7 @@ pub(super) async fn sync_user_data_for_user(
     mappings: &[PathMapping],
     source_library_targets: &HashMap<String, i64>,
     import_cache: &mut MigrationImportCache,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    cancel_rx: &mut ImportCancellation,
     stats: &mut ModuleSummary,
 ) -> AppResult<()> {
     let mut by_source_id: HashMap<String, SourceUserItemState> = HashMap::new();
@@ -109,10 +105,9 @@ pub(super) async fn sync_user_data_for_user(
         UserStateQueryKind::Resumable,
         UserStateQueryKind::Favorites,
     ] {
-        let items = tokio::select! {
-            biased;
-            _ = wait_cancelled(cancel_rx) => return Ok(()),
-            res = source.user_items_by_filter(&user.source_user_id, kind) => res?,
+        let query = source.user_items_by_filter(&user.source_user_id, kind);
+        let Some(items) = until_cancelled(cancel_rx, query).await.transpose()? else {
+            return Ok(());
         };
         for item in items {
             by_source_id
@@ -139,11 +134,11 @@ pub(super) async fn sync_user_data_for_user(
             .iter()
             .map(SourceMediaDescriptor::from_user_state)
             .collect();
-        tokio::select! {
-            biased;
-            _ = wait_cancelled(cancel_rx) => return Ok(()),
-            res = ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids) => res?,
-        }
+        let providers =
+            ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids);
+        let Some(()) = until_cancelled(cancel_rx, providers).await.transpose()? else {
+            return Ok(());
+        };
         let resolved = resolve_media_batch(
             state,
             source_server_id,
@@ -229,16 +224,34 @@ pub(super) async fn sync_user_data_for_user(
         idx = end;
     }
 
+    sync_favorite_collections(
+        state,
+        source,
+        user,
+        source_server_id,
+        import_cache,
+        cancel_rx,
+        stats,
+    )
+    .await
+}
+
+async fn sync_favorite_collections(
+    state: &ApiState,
+    source: &SourceEmby,
+    user: &ResolvedMigrationUser,
+    source_server_id: &str,
+    import_cache: &MigrationImportCache,
+    cancel_rx: &mut ImportCancellation,
+    stats: &mut ModuleSummary,
+) -> AppResult<()> {
     // Separate BoxSet favorite query (safe against mixed-type Emby/Linlang query semantics).
-    let boxset_res = tokio::select! {
-        biased;
-        _ = wait_cancelled(cancel_rx) => {
-            state
-                .invalidate_user_media_read_cache(user.target_user_id)
-                .await;
-            return Ok(());
-        }
-        res = source.user_favorite_boxset_ids(&user.source_user_id) => res,
+    let favorites = source.user_favorite_boxset_ids(&user.source_user_id);
+    let Some(boxset_res) = until_cancelled(cancel_rx, favorites).await else {
+        state
+            .invalidate_user_media_read_cache(user.target_user_id)
+            .await;
+        return Ok(());
     };
     match boxset_res {
         Ok(boxset_ids) => {
@@ -281,14 +294,157 @@ pub(super) async fn sync_user_data_for_user(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn sync_single_playlist_for_user(
+    state: &ApiState,
+    source: &SourceEmby,
+    user: &ResolvedMigrationUser,
+    pl: SourcePlaylistSummary,
+    source_server_id: &str,
+    mappings: &[PathMapping],
+    source_library_targets: &HashMap<String, i64>,
+    replace_existing_playlists: bool,
+    import_cache: &mut MigrationImportCache,
+    cancel_rx: &mut ImportCancellation,
+    stats: &mut ModuleSummary,
+) -> AppResult<bool> {
+    if pl
+        .media_type
+        .as_deref()
+        .is_some_and(|mt| mt.eq_ignore_ascii_case("Audio"))
+    {
+        stats.skipped += 1;
+        return Ok(true);
+    }
+
+    let existing = playlists::find_by_source_identity(
+        &state.db,
+        user.target_user_id,
+        source_server_id,
+        &pl.id,
+    )
+    .await?;
+    if existing.is_some() && !replace_existing_playlists {
+        stats.skipped += 1;
+        return Ok(true);
+    }
+
+    let query = source.playlist_items(&user.source_user_id, &pl.id);
+    let Some(items_res) = until_cancelled(cancel_rx, query).await else {
+        return Ok(false);
+    };
+    let (members, malformed_members) = match items_res {
+        Ok(m) => m,
+        Err(error) => {
+            tracing::warn!(
+                user = %user.target_name,
+                playlist = %pl.name,
+                %error,
+                "Emby migration could not fetch playlist items; preserving existing playlist"
+            );
+            stats.failed += 1;
+            return Ok(true);
+        }
+    };
+
+    // Keep only playable video items (Movie / Episode / Video).
+    let had_members = !members.is_empty();
+    let descriptors: Vec<SourceMediaDescriptor> = members
+        .into_iter()
+        .filter(|m| matches!(m.item_type.as_str(), "Movie" | "Episode" | "Video"))
+        .collect();
+    if descriptors.is_empty() && malformed_members == 0 && had_members {
+        // Non-video (e.g., music/photo) playlist without explicit MediaType="Audio".
+        stats.skipped += 1;
+        return Ok(true);
+    }
+    let providers =
+        ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids);
+    let Some(provider_result) = until_cancelled(cancel_rx, providers).await else {
+        return Ok(false);
+    };
+    if let Err(error) = provider_result {
+        tracing::warn!(
+            user = %user.target_name,
+            playlist = %pl.name,
+            %error,
+            "Emby migration could not fetch parent series IDs for playlist; preserving existing playlist"
+        );
+        stats.failed += 1;
+        return Ok(true);
+    }
+    let resolved = resolve_media_batch(
+        state,
+        source_server_id,
+        &descriptors,
+        mappings,
+        &import_cache.source_item_targets,
+        source_library_targets,
+        &import_cache.series_provider_ids,
+    )
+    .await?;
+
+    let mut refs = Vec::with_capacity(resolved.len());
+    let mut unresolved = malformed_members;
+    for maybe_ref in resolved {
+        match maybe_ref {
+            Some(r) => refs.push(r),
+            None => unresolved += 1,
+        }
+    }
+
+    // Never overwrite an already-imported playlist if any playable member
+    // failed to resolve (or had malformed DTOs) on a re-run.
+    if existing.is_some() && unresolved > 0 {
+        tracing::warn!(
+            user = %user.target_name,
+            playlist = %pl.name,
+            unresolved,
+            "Refusing to overwrite existing playlist because some source items could not be resolved"
+        );
+        stats.skipped += 1;
+        return Ok(true);
+    }
+
+    // Avoid creating a brand-new empty playlist when every source item failed resolution.
+    if existing.is_none() && (!descriptors.is_empty() || malformed_members > 0) && refs.is_empty() {
+        stats.skipped += 1;
+        return Ok(true);
+    }
+
+    let media_type = pl.media_type.as_deref().or(Some("Video"));
+    let outcome = playlists::upsert_imported_with_refs(
+        &state.db,
+        user.target_user_id,
+        source_server_id,
+        &pl.id,
+        &pl.name,
+        media_type,
+        &refs,
+        replace_existing_playlists,
+        unresolved > 0,
+    )
+    .await?;
+    match outcome {
+        playlists::PlaylistUpsertOutcome::Created { deferred_count, .. }
+        | playlists::PlaylistUpsertOutcome::Replaced { deferred_count, .. } => {
+            stats.imported += 1;
+            if deferred_count > 0 {
+                stats.deferred += 1;
+            }
+        }
+        playlists::PlaylistUpsertOutcome::SkippedExisting { .. }
+        | playlists::PlaylistUpsertOutcome::PreservedIncomplete { .. } => {
+            stats.skipped += 1;
+        }
+    }
+    Ok(true)
+}
+
 /// Imports personal video playlists for one resolved user, preserving exact
 /// order and legitimate duplicates. Protects existing local playlists against
 /// accidental overwrite or incomplete source fetches.
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
 pub(super) async fn sync_playlists_for_user(
     state: &ApiState,
     source: &SourceEmby,
@@ -298,150 +454,32 @@ pub(super) async fn sync_playlists_for_user(
     source_library_targets: &HashMap<String, i64>,
     replace_existing_playlists: bool,
     import_cache: &mut MigrationImportCache,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    cancel_rx: &mut ImportCancellation,
     stats: &mut ModuleSummary,
 ) -> AppResult<()> {
-    let source_playlists = tokio::select! {
-        biased;
-        _ = wait_cancelled(cancel_rx) => return Ok(()),
-        res = source.user_playlists(&user.source_user_id) => res?,
+    let query = source.user_playlists(&user.source_user_id);
+    let Some(source_playlists) = until_cancelled(cancel_rx, query).await.transpose()? else {
+        return Ok(());
     };
 
     for pl in source_playlists {
-        if is_cancelled(cancel_rx) {
+        if is_cancelled(cancel_rx)
+            || !sync_single_playlist_for_user(
+                state,
+                source,
+                user,
+                pl,
+                source_server_id,
+                mappings,
+                source_library_targets,
+                replace_existing_playlists,
+                import_cache,
+                cancel_rx,
+                stats,
+            )
+            .await?
+        {
             return Ok(());
-        }
-        if pl
-            .media_type
-            .as_deref()
-            .is_some_and(|mt| mt.eq_ignore_ascii_case("Audio"))
-        {
-            stats.skipped += 1;
-            continue;
-        }
-
-        let existing = playlists::find_by_source_identity(
-            &state.db,
-            user.target_user_id,
-            source_server_id,
-            &pl.id,
-        )
-        .await?;
-        if existing.is_some() && !replace_existing_playlists {
-            stats.skipped += 1;
-            continue;
-        }
-
-        let items_res = tokio::select! {
-            biased;
-            _ = wait_cancelled(cancel_rx) => return Ok(()),
-            res = source.playlist_items(&user.source_user_id, &pl.id) => res,
-        };
-        let (members, malformed_members) = match items_res {
-            Ok(m) => m,
-            Err(error) => {
-                tracing::warn!(
-                    user = %user.target_name,
-                    playlist = %pl.name,
-                    %error,
-                    "Emby migration could not fetch playlist items; preserving existing playlist"
-                );
-                stats.failed += 1;
-                continue;
-            }
-        };
-
-        // Keep only playable video items (Movie / Episode / Video).
-        let had_members = !members.is_empty();
-        let descriptors: Vec<SourceMediaDescriptor> = members
-            .into_iter()
-            .filter(|m| matches!(m.item_type.as_str(), "Movie" | "Episode" | "Video"))
-            .collect();
-        if descriptors.is_empty() && malformed_members == 0 && had_members {
-            // Non-video (e.g., music/photo) playlist without explicit MediaType="Audio".
-            stats.skipped += 1;
-            continue;
-        }
-        if let Err(error) =
-            ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids)
-                .await
-        {
-            tracing::warn!(
-                user = %user.target_name,
-                playlist = %pl.name,
-                %error,
-                "Emby migration could not fetch parent series IDs for playlist; preserving existing playlist"
-            );
-            stats.failed += 1;
-            continue;
-        }
-        let resolved = resolve_media_batch(
-            state,
-            source_server_id,
-            &descriptors,
-            mappings,
-            &import_cache.source_item_targets,
-            source_library_targets,
-            &import_cache.series_provider_ids,
-        )
-        .await?;
-
-        let mut refs = Vec::with_capacity(resolved.len());
-        let mut unresolved = malformed_members;
-        for maybe_ref in resolved {
-            match maybe_ref {
-                Some(r) => refs.push(r),
-                None => unresolved += 1,
-            }
-        }
-
-        // Never overwrite an already-imported playlist if any playable member
-        // failed to resolve (or had malformed DTOs) on a re-run.
-        if existing.is_some() && unresolved > 0 {
-            tracing::warn!(
-                user = %user.target_name,
-                playlist = %pl.name,
-                unresolved,
-                "Refusing to overwrite existing playlist because some source items could not be resolved"
-            );
-            stats.skipped += 1;
-            continue;
-        }
-
-        // Avoid creating a brand-new empty playlist when every source item failed resolution.
-        if existing.is_none()
-            && (!descriptors.is_empty() || malformed_members > 0)
-            && refs.is_empty()
-        {
-            stats.skipped += 1;
-            continue;
-        }
-
-        let media_type = pl.media_type.as_deref().or(Some("Video"));
-        let outcome = playlists::upsert_imported_with_refs(
-            &state.db,
-            user.target_user_id,
-            source_server_id,
-            &pl.id,
-            &pl.name,
-            media_type,
-            &refs,
-            replace_existing_playlists,
-            unresolved > 0,
-        )
-        .await?;
-        match outcome {
-            playlists::PlaylistUpsertOutcome::Created { deferred_count, .. }
-            | playlists::PlaylistUpsertOutcome::Replaced { deferred_count, .. } => {
-                stats.imported += 1;
-                if deferred_count > 0 {
-                    stats.deferred += 1;
-                }
-            }
-            playlists::PlaylistUpsertOutcome::SkippedExisting { .. }
-            | playlists::PlaylistUpsertOutcome::PreservedIncomplete { .. } => {
-                stats.skipped += 1;
-            }
         }
     }
 
@@ -554,7 +592,7 @@ pub(super) async fn sync_playback_history_for_user(
     history_days: i32,
     source_tz_offset_minutes: Option<i32>,
     import_cache: &MigrationImportCache,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    cancel_rx: &mut ImportCancellation,
     stats: &mut ModuleSummary,
 ) -> AppResult<()> {
     let tz_mins = source_tz_offset_minutes
@@ -574,10 +612,9 @@ pub(super) async fn sync_playback_history_for_user(
     let target_uid_raw = uuid_to_raw(user.target_user_id);
 
     for (win_start, win_end) in windows {
-        let rows = tokio::select! {
-            biased;
-            _ = wait_cancelled(cancel_rx) => return Ok(()),
-            res = source.user_playback_history_window(&norm_source_uid, win_start, win_end) => res?,
+        let query = source.user_playback_history_window(&norm_source_uid, win_start, win_end);
+        let Some(rows) = until_cancelled(cancel_rx, query).await.transpose()? else {
+            return Ok(());
         };
         if rows.is_empty() {
             continue;

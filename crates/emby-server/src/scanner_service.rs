@@ -10,15 +10,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use emby_api::state::LibraryScanRequest;
+use emby_core::jobs::CancelReason;
 use emby_core::state::{AppState, EnhancementConfig, FsEvent, FsEventKind, RuntimeConfig};
 use emby_db::models::LibraryRow;
-use emby_db::repo::{items, libraries};
+use emby_db::repo::{items, libraries, tasks};
 use emby_media::artifacts::{remove_deleted_media_artifacts, remove_version_caches};
 use emby_metadata::scraper::ProviderBundle;
 use emby_scanner::scanner::{
     ScanOptions, ScanResult, ScanTarget, scan_targets_stream_with_options_cancelable,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
@@ -251,42 +252,117 @@ async fn resolve_tv_episode_hierarchy(
     })
 }
 
-fn spawn_supervised_scheduled_task<F>(state: AppState, key: String, task_fut: F)
+pub(crate) fn spawn_supervised_scheduled_task<F>(state: AppState, key: String, task_fut: F)
 where
     F: std::future::Future<Output = Result<(), String>> + Send + 'static,
 {
+    // Register synchronously so shutdown also covers tasks awaiting their first poll.
+    let active = state.track_active_job();
+    let (mut cancel_rx, registration) = state.register_job_cancellation(format!("task:{key}"));
     tokio::spawn(async move {
-        let handle = tokio::spawn(task_fut);
-        let outcome = match handle.await {
-            Ok(result) => result,
-            Err(join_err) => {
-                let msg = if join_err.is_panic() {
-                    "Scheduled background task panicked"
-                } else {
-                    "Scheduled background task was cancelled"
-                };
-                error!(task_key = %key, %join_err, "{msg}");
-                Err(msg.to_string())
-            }
-        };
-        if let Err(error) = &outcome {
-            warn!(task_key = %key, "Scheduled task failed: {error}");
-        }
-        match emby_db::repo::tasks::finish_by_key(
-            &state.db,
-            &key,
-            outcome.as_ref().err().map(String::as_str),
-        )
-        .await
-        {
-            Ok(Some(completion)) => emit_task_completion_webhook(&state, completion),
-            Ok(None) => {}
-            Err(error) => {
-                warn!(task_key = %key, "Cannot record scheduled task completion: {error}");
-            }
-        }
-        state.notify_scheduled_tasks();
+        let _active = active;
+        let _registration = registration;
+        let outcome = run_scheduled_worker(&key, task_fut, &mut cancel_rx).await;
+        let reason = *cancel_rx.borrow();
+        finish_scheduled_task(&state, &key, outcome, reason).await;
     });
+}
+
+async fn run_scheduled_worker<F>(
+    key: &str,
+    task_fut: F,
+    cancel_rx: &mut watch::Receiver<Option<CancelReason>>,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    if cancel_rx.borrow().is_some() {
+        return Ok(());
+    }
+    let mut handle = tokio::spawn(task_fut);
+    let result = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => {
+            // Allow cooperative cleanup, but reserve most of the shutdown window
+            // for the terminal write even when a worker is blocked on I/O.
+            if tokio::time::timeout(Duration::from_secs(1), &mut handle).await.is_err() {
+                handle.abort();
+                let _ = handle.await;
+            }
+            return Ok(());
+        }
+        result = &mut handle => result,
+    };
+    result.map_err(|join_err| {
+        let msg = if join_err.is_panic() {
+            "Scheduled background task panicked"
+        } else {
+            "Scheduled background task was cancelled"
+        };
+        error!(task_key = %key, %join_err, "{msg}");
+        msg.to_string()
+    })?
+}
+
+async fn finish_scheduled_task(
+    state: &AppState,
+    key: &str,
+    outcome: Result<(), String>,
+    reason: Option<CancelReason>,
+) {
+    let completion = match reason {
+        Some(CancelReason::ServerShutdown) => {
+            tasks::finish_cancelled_by_key(
+                &state.db,
+                key,
+                Some("SERVER_SHUTDOWN: Server shut down before this task completed."),
+            )
+            .await
+        }
+        Some(CancelReason::UserRequested) => {
+            tasks::finish_cancelled_by_key(&state.db, key, None).await
+        }
+        None => {
+            if let Err(error) = &outcome {
+                warn!(task_key = %key, "Scheduled task failed: {error}");
+            }
+            tasks::finish_by_key(&state.db, key, outcome.as_ref().err().map(String::as_str)).await
+        }
+    };
+    match completion {
+        Ok(Some(completion)) if reason != Some(CancelReason::ServerShutdown) => {
+            emit_task_completion_webhook(state, completion);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(task_key = %key, "Cannot record scheduled task completion: {error}");
+        }
+    }
+    state.notify_scheduled_tasks();
+}
+
+// A scheduled refresh can spend its entire lifetime queued behind a slow scan.
+// Supervise the wait as well as the scan so shutdown can settle either case.
+async fn run_scheduled_refresh(
+    state: AppState,
+    pending: Arc<tokio::sync::Mutex<PendingScanQueue>>,
+    notify: Arc<tokio::sync::Notify>,
+) -> Result<(), String> {
+    let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+    let (cancel_rx, _guard) = state.register_task_cancellation(key);
+    if tasks::is_cancelling(&state.db, key).await.unwrap_or(false) {
+        return Ok(());
+    }
+    let (completion, result) = oneshot::channel();
+    let refresh = ScheduledRefresh {
+        cancel_rx,
+        completion,
+    };
+    queue_scan_request(&pending, None, Some(refresh)).await;
+    notify.notify_one();
+    result
+        .await
+        .map_err(|_| "Library scan worker stopped".to_string())?
 }
 
 // Bound each delete transaction so row locks, WAL retention and rollback work
@@ -393,8 +469,15 @@ pub(crate) async fn start_fs_watcher(
                         .map_err(|error| error.to_string())
                     });
                 } else if key == emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY {
-                    queue_scan_request(&pending_for_events, None, Some(key)).await;
-                    notify_for_events.notify_one();
+                    spawn_supervised_scheduled_task(
+                        state_for_events.clone(),
+                        key,
+                        run_scheduled_refresh(
+                            state_for_events.clone(),
+                            Arc::clone(&pending_for_events),
+                            Arc::clone(&notify_for_events),
+                        ),
+                    );
                 } else if key == emby_db::repo::tasks::REFRESH_CHAPTER_IMAGES_TASK_KEY {
                     let state = state_for_events.clone();
                     let task_state = state.clone();
@@ -636,82 +719,7 @@ pub(crate) async fn start_fs_watcher(
         loop {
             scan_notify.notified().await;
             while let Some(request) = take_scan_request(&pending_scans).await {
-                let include_active_imports = !request.completions.is_empty();
-                let tracks_refresh_task = request
-                    .task_keys
-                    .iter()
-                    .any(|key| key == emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY);
-                let (cancel_rx, _cancel_guard) = if tracks_refresh_task {
-                    let (rx, guard) = state_for_scan
-                        .register_task_cancellation(emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY);
-                    (Some(rx), Some(guard))
-                } else {
-                    (None, None)
-                };
-                let already_cancelling = if tracks_refresh_task {
-                    emby_db::repo::tasks::is_cancelling(
-                        &state_for_scan.db,
-                        emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY,
-                    )
-                    .await
-                    .unwrap_or(false)
-                } else {
-                    false
-                };
-                let outcome = if already_cancelling {
-                    Ok(())
-                } else if !include_active_imports
-                    && request
-                        .library_id
-                        .is_some_and(|id| state_for_scan.is_library_import_active(id))
-                {
-                    Err(anyhow::anyhow!(
-                        "Library scan rejected because an Emby import is in progress"
-                    ))
-                } else {
-                    run_library_scan(
-                        &state_for_scan,
-                        request.library_id,
-                        request.incremental_paths.as_ref(),
-                        request.skip_enrichment,
-                        include_active_imports,
-                        cancel_rx,
-                        Some(&mount_protection),
-                    )
-                    .await
-                };
-                if let Err(error) = &outcome {
-                    warn!("Library scan failed: {error}");
-                }
-                let had_scheduled_tasks = !request.task_keys.is_empty();
-                for task_key in request.task_keys {
-                    match emby_db::repo::tasks::finish_by_key(
-                        &state_for_scan.db,
-                        &task_key,
-                        outcome
-                            .as_ref()
-                            .err()
-                            .map(|error| error.to_string())
-                            .as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(Some(completion)) => {
-                            emit_task_completion_webhook(&state_for_scan, completion);
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            warn!("Cannot record scheduled scan completion: {error}");
-                        }
-                    }
-                }
-                if had_scheduled_tasks {
-                    state_for_scan.notify_scheduled_tasks();
-                }
-                let completion_result = outcome.as_ref().map(|_| ()).map_err(ToString::to_string);
-                for completion in request.completions {
-                    let _ = completion.send(completion_result.clone());
-                }
+                process_scan_request(&state_for_scan, request, &mount_protection).await;
             }
         }
     });
@@ -862,9 +870,61 @@ pub(crate) async fn reconcile_library_watchers(
 
 pub(crate) const MAX_INCREMENTAL_SCAN_PATHS: usize = 64;
 
+pub(crate) struct ScheduledRefresh {
+    pub(crate) cancel_rx: watch::Receiver<bool>,
+    pub(crate) completion: oneshot::Sender<Result<(), String>>,
+}
+
+async fn process_scan_request(
+    state: &AppState,
+    request: ScanRequest,
+    mount_protection: &SharedMountProtection,
+) {
+    let include_active_imports = !request.completions.is_empty();
+    let scan = run_library_scan(
+        state,
+        request.library_id,
+        request.incremental_paths.as_ref(),
+        request.skip_enrichment,
+        include_active_imports,
+        request
+            .refresh
+            .as_ref()
+            .map(|refresh| refresh.cancel_rx.clone()),
+        Some(mount_protection),
+    );
+    if let Some(mut refresh) = request.refresh {
+        // The supervisor may have finished cancellation while the scan was queued.
+        let result = tokio::select! {
+            biased;
+            _ = refresh.completion.closed() => return,
+            result = scan => result,
+        };
+        let _ = refresh
+            .completion
+            .send(result.map_err(|error| error.to_string()));
+        return;
+    }
+    let outcome = if !include_active_imports
+        && request
+            .library_id
+            .is_some_and(|id| state.is_library_import_active(id))
+    {
+        Err("Library scan rejected because an Emby import is in progress".to_string())
+    } else {
+        scan.await.map_err(|error| error.to_string())
+    };
+    if let Err(error) = &outcome {
+        warn!("Library scan failed: {error}");
+    }
+    for completion in request.completions {
+        let _ = completion.send(outcome.clone());
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PendingScan {
-    pub(crate) task_keys: std::collections::HashSet<String>,
+    pub(crate) refresh: Option<ScheduledRefresh>,
     pub(crate) incremental_paths: std::collections::HashSet<PathBuf>,
     pub(crate) full_scan: bool,
     pub(crate) skip_enrichment: bool,
@@ -876,7 +936,7 @@ pub(crate) type PendingScanQueue =
 
 pub(crate) struct ScanRequest {
     pub(crate) library_id: Option<i64>,
-    pub(crate) task_keys: std::collections::HashSet<String>,
+    pub(crate) refresh: Option<ScheduledRefresh>,
     pub(crate) incremental_paths: Option<std::collections::HashSet<PathBuf>>,
     pub(crate) skip_enrichment: bool,
     pub(crate) completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
@@ -908,9 +968,9 @@ pub(crate) async fn queue_synchronous_scan_request(
 pub(crate) async fn queue_scan_request(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
     library_id: Option<i64>,
-    task_key: Option<String>,
+    refresh: Option<ScheduledRefresh>,
 ) {
-    queue_scan_request_with_path(pending, library_id, task_key, None).await;
+    queue_scan_request_with_path(pending, library_id, refresh, None).await;
 }
 
 pub(crate) async fn queue_incremental_scan_request(
@@ -924,7 +984,7 @@ pub(crate) async fn queue_incremental_scan_request(
 pub(crate) async fn queue_scan_request_with_path(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
     library_id: Option<i64>,
-    task_key: Option<String>,
+    refresh: Option<ScheduledRefresh>,
     incremental_path: Option<PathBuf>,
 ) {
     let mut pending = pending.lock().await;
@@ -934,7 +994,7 @@ pub(crate) async fn queue_scan_request_with_path(
         for (library_id, requests) in pending.drain() {
             for request in requests {
                 if request.completions.is_empty() {
-                    global.task_keys.extend(request.task_keys);
+                    global.refresh = global.refresh.or(request.refresh);
                 } else {
                     synchronous
                         .entry(library_id)
@@ -943,15 +1003,13 @@ pub(crate) async fn queue_scan_request_with_path(
                 }
             }
         }
-        if let Some(task_key) = task_key {
-            global.task_keys.insert(task_key);
-        }
+        global.refresh = refresh.or(global.refresh);
         global.full_scan = true;
         pending.insert(None, std::collections::VecDeque::from([global]));
         pending.extend(synchronous);
     } else if let Some(global) = pending.get_mut(&None).and_then(|scans| scans.front_mut()) {
-        if let Some(task_key) = task_key {
-            global.task_keys.insert(task_key);
+        if refresh.is_some() {
+            global.refresh = refresh;
         }
     } else {
         let requests = pending.entry(library_id).or_default();
@@ -963,8 +1021,8 @@ pub(crate) async fn queue_scan_request_with_path(
         }
         let regular_index = regular_index.unwrap_or(requests.len() - 1);
         let request = &mut requests[regular_index];
-        if let Some(task_key) = task_key {
-            request.task_keys.insert(task_key);
+        if refresh.is_some() {
+            request.refresh = refresh;
         }
         match incremental_path {
             Some(path) if !request.full_scan => {
@@ -1023,7 +1081,7 @@ pub(crate) async fn take_scan_request(
         }
         return Some(ScanRequest {
             library_id: None,
-            task_keys: request.task_keys,
+            refresh: request.refresh,
             incremental_paths: None,
             skip_enrichment: request.skip_enrichment,
             completions: request.completions,
@@ -1037,7 +1095,7 @@ pub(crate) async fn take_scan_request(
     }
     Some(ScanRequest {
         library_id: next,
-        task_keys: request.task_keys,
+        refresh: request.refresh,
         incremental_paths: (!request.full_scan && !request.incremental_paths.is_empty())
             .then_some(request.incremental_paths),
         skip_enrichment: request.skip_enrichment,

@@ -861,7 +861,7 @@ async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop
     );
 
     let source = spawn_mock_source(router).await;
-    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
     let mut rx = spawn_source_page_stream(
         source.clone(),
         "lib-1".into(),
@@ -962,7 +962,7 @@ fn migration_progress_cancel_marks_terminal_cancelled_state_without_error() {
         current_type: Some("Episode".into()),
         ..Default::default()
     };
-    progress.cancel("已手动停止导入任务");
+    progress.cancel(CancelReason::UserRequested);
     assert!(progress.done);
     assert!(progress.cancelled);
     assert_eq!(progress.phase, "cancelled");
@@ -973,24 +973,52 @@ fn migration_progress_cancel_marks_terminal_cancelled_state_without_error() {
 }
 
 #[tokio::test]
+async fn migration_shutdown_interrupts_stalled_upstream_work() {
+    let registry = emby_core::jobs::JobCancellationRegistry::new();
+    let (mut rx, _guard) = registry.register("import:stalled");
+    let work = until_cancelled(&mut rx, std::future::pending::<()>());
+    let (result, signalled) =
+        tokio::join!(tokio::time::timeout(Duration::from_secs(1), work), async {
+            tokio::task::yield_now().await;
+            registry.cancel_all(CancelReason::ServerShutdown)
+        });
+    assert_eq!(signalled, 1);
+    assert!(matches!(result, Ok(None)));
+    assert_eq!(*rx.borrow(), Some(CancelReason::ServerShutdown));
+}
+
+#[tokio::test]
 async fn migration_cancel_registry_signals_matching_job_and_clears_on_drop() {
-    let registry = crate::state::EmbyMigrationCancelRegistry::default();
-    let job_a = Uuid::new_v4();
-    let job_b = Uuid::new_v4();
+    let registry = emby_core::jobs::JobCancellationRegistry::new();
+    let job_a = format!("import:{}", Uuid::new_v4());
+    let job_b = format!("import:{}", Uuid::new_v4());
 
-    assert!(!registry.cancel(job_a));
+    assert!(!registry.cancel(&job_a, CancelReason::UserRequested));
 
-    let (mut rx, guard) = registry.register(job_a);
-    assert!(!*rx.borrow());
-    assert!(!registry.cancel(job_b));
-    assert!(!*rx.borrow());
+    let (mut rx, guard) = registry.register(&job_a);
+    assert!(!is_cancelled(&rx));
+    assert!(!registry.cancel(&job_b, CancelReason::UserRequested));
+    assert!(!is_cancelled(&rx));
 
-    assert!(registry.cancel(job_a));
-    rx.changed().await.unwrap();
-    assert!(*rx.borrow());
+    assert!(registry.cancel(&job_a, CancelReason::UserRequested));
+    wait_cancelled(&mut rx).await;
+    assert_eq!(*rx.borrow(), Some(CancelReason::UserRequested));
 
     drop(guard);
-    assert!(!registry.cancel(job_a));
+    assert!(!registry.cancel(&job_a, CancelReason::UserRequested));
+}
+
+#[test]
+fn migration_progress_shutdown_cancellation_preserves_reason() {
+    let mut progress = MigrationProgress::default();
+    progress.cancel(CancelReason::ServerShutdown);
+    assert!(progress.done && progress.cancelled);
+    assert_eq!(progress.phase, "cancelled");
+    assert_eq!(progress.message, "服务关闭导致导入中断");
+    assert_eq!(
+        progress.error.as_deref(),
+        Some("SERVER_SHUTDOWN: Linlang shutting down")
+    );
 }
 
 #[test]

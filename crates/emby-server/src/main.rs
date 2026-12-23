@@ -40,6 +40,7 @@ use emby_core::{
         default_image_render_concurrency, default_item_dto_concurrency,
         default_password_verification_concurrency, normalize_hardware_acceleration,
     },
+    jobs::CancelReason,
     linlang_build_revision, linlang_version,
     redaction::RedactingLineWriter,
     state::{AppState, FsEvent, non_empty_config_value},
@@ -99,8 +100,11 @@ async fn migrate_database(pool: &emby_db::PgPool) {
 }
 
 async fn run_startup_backfills(pool: &emby_db::PgPool) {
-    match emby_db::repo::import_jobs::fail_interrupted(pool).await {
-        Ok(count) if count > 0 => warn!(count, "Marked interrupted Emby import jobs as failed"),
+    match emby_db::repo::import_jobs::cancel_interrupted(pool).await {
+        Ok(count) if count > 0 => warn!(
+            count,
+            "Marked interrupted Emby import jobs as cancelled (SERVER_SHUTDOWN)"
+        ),
         Ok(_) => {}
         Err(error) => {
             error!("FATAL: Cannot recover interrupted Emby import jobs: {error}");
@@ -646,7 +650,7 @@ async fn main() {
     };
     app_state.emit_webhook(emby_core::webhook::WebhookEvent::SystemStartup);
 
-    // Stop accepting requests and cancel FFmpeg concurrently. A streaming
+    // Drain HTTP, signal persistent jobs and cancel FFmpeg concurrently. A streaming
     // response may hold an Axum connection open until its child exits.
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let control = server_control_rx.clone();
@@ -660,7 +664,10 @@ async fn main() {
     });
     let (result, ()) = tokio::join!(async { server.await }, async {
         let _ = shutdown_rx.await;
-        transcode_manager.shutdown_all().await;
+        tokio::join!(
+            async { app_state.cancel_all_jobs(CancelReason::ServerShutdown) },
+            transcode_manager.shutdown_all(),
+        );
     });
     if let Err(error) = result {
         error!("Server error: {error}");
@@ -677,13 +684,20 @@ async fn main() {
             }
         }
     };
-    if tokio::time::timeout(WORKER_SHUTDOWN_FLUSH_TIMEOUT, flush_workers)
-        .await
-        .is_err()
-    {
+    let (flushed, drained) = tokio::join!(
+        tokio::time::timeout(WORKER_SHUTDOWN_FLUSH_TIMEOUT, flush_workers),
+        app_state.wait_for_active_jobs(WORKER_SHUTDOWN_FLUSH_TIMEOUT),
+    );
+    if flushed.is_err() {
         warn!(
             timeout_secs = WORKER_SHUTDOWN_FLUSH_TIMEOUT.as_secs(),
             "Timed out waiting for background workers to flush pending state during shutdown"
+        );
+    }
+    if !drained {
+        warn!(
+            timeout_secs = WORKER_SHUTDOWN_FLUSH_TIMEOUT.as_secs(),
+            "Timed out waiting for active jobs to persist terminal state during shutdown"
         );
     }
 
@@ -877,34 +891,34 @@ async fn create_dirs(config: &AppConfig) -> std::io::Result<()> {
 
 /// Wait for shutdown signal (Ctrl+C, SIGTERM, or an authenticated API command).
 async fn shutdown_signal(mut server_control_rx: watch::Receiver<ServerControl>) {
-    #[expect(
-        clippy::expect_used,
-        reason = "Ctrl+C registration is required at startup"
-    )]
     let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            error!(%error, "Failed to install Ctrl+C handler");
+            return "Shutting down after Ctrl+C handler failure";
+        }
+        "Received Ctrl+C, shutting down..."
     };
 
     #[cfg(unix)]
-    #[expect(
-        clippy::expect_used,
-        reason = "SIGTERM registration is required at startup"
-    )]
     let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("Failed to install SIGTERM handler")
-            .recv()
-            .await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+                "Received SIGTERM, shutting down..."
+            }
+            Err(error) => {
+                error!(%error, "Failed to install SIGTERM handler");
+                "Shutting down after SIGTERM handler failure"
+            }
+        }
     };
 
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    let terminate = std::future::pending::<&str>();
 
     let message = tokio::select! {
-        _ = ctrl_c => "Received Ctrl+C, shutting down...",
-        _ = terminate => "Received SIGTERM, shutting down...",
+        message = ctrl_c => message,
+        message = terminate => message,
         changed = server_control_rx.changed() => {
             if changed.is_err() {
                 return;

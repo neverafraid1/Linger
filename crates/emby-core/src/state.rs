@@ -6,6 +6,9 @@ use crate::{
         DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT, DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,
         MAX_ITEM_DETAIL_CACHE_LIMIT, MIN_ITEM_DETAIL_CACHE_LIMIT, auto_probe_concurrency,
     },
+    jobs::{
+        ActiveJobGuard, ActiveJobTracker, CancelReason, JobCancelGuard, JobCancellationRegistry,
+    },
 };
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
@@ -289,17 +292,15 @@ impl Drop for LibraryImportGuard {
     }
 }
 
-/// Removes an in-process task cancellation channel once the running task exits.
+/// Keeps the boolean cancellation adapter alive for existing media workers.
 pub struct TaskCancellationGuard {
-    key: String,
-    tx: watch::Sender<bool>,
-    registry: Arc<DashMap<String, watch::Sender<bool>>>,
+    _registration: Option<JobCancelGuard>,
+    forwarder: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for TaskCancellationGuard {
     fn drop(&mut self) {
-        self.registry
-            .remove_if(&self.key, |_, current| current.same_channel(&self.tx));
+        self.forwarder.abort();
     }
 }
 
@@ -412,9 +413,8 @@ pub struct AppState {
     /// scheduled task finishes and computes a new `next_run_at`.
     pub scheduled_tasks_notify: Arc<Notify>,
 
-    /// In-process cancellation signals for running scheduled tasks (task key ->
-    /// watch channel) so cancellation does not require polling PostgreSQL.
-    task_cancellations: Arc<DashMap<String, watch::Sender<bool>>>,
+    job_cancellations: JobCancellationRegistry,
+    active_jobs: ActiveJobTracker,
 
     /// 活跃会话上报通道：auth 中间件每次命中缓存时尝试发送 session id，
     /// 后台任务批量更新 last_activity_date，避免每次请求都写数据库。
@@ -522,7 +522,8 @@ impl AppState {
             fs_event_tx,
             library_watchers_notify: Arc::new(Notify::new()),
             scheduled_tasks_notify: Arc::new(Notify::new()),
-            task_cancellations: Arc::new(DashMap::new()),
+            job_cancellations: JobCancellationRegistry::new(),
+            active_jobs: ActiveJobTracker::new(),
             activity_tx,
             playback_progress_tx,
             webhook_tx: None,
@@ -729,32 +730,62 @@ impl AppState {
             .set_limit(sanitized.marker_detection_concurrency);
     }
 
-    /// Registers an in-process cancellation watch channel for a running task.
-    /// Callers should perform a single database check after registering to cover
-    /// a cancel request that raced ahead of task startup.
+    pub fn register_job_cancellation(
+        &self,
+        key: impl Into<String>,
+    ) -> (watch::Receiver<Option<CancelReason>>, JobCancelGuard) {
+        self.job_cancellations.register(key)
+    }
+
+    pub fn cancel_job(&self, key: &str, reason: CancelReason) -> bool {
+        self.job_cancellations.cancel(key, reason)
+    }
+
+    pub fn cancel_all_jobs(&self, reason: CancelReason) -> usize {
+        self.job_cancellations.cancel_all(reason)
+    }
+
+    pub fn track_active_job(&self) -> ActiveJobGuard {
+        self.active_jobs.track()
+    }
+
+    pub async fn wait_for_active_jobs(&self, timeout: Duration) -> bool {
+        self.active_jobs.wait_for_drain(timeout).await
+    }
+
+    /// Subscribe to the supervisor's registration without replacing it. A worker
+    /// running independently owns its registration instead. Check the database
+    /// once after registering to cover cancellation before task startup.
     pub fn register_task_cancellation(
         &self,
         key: impl Into<String>,
     ) -> (watch::Receiver<bool>, TaskCancellationGuard) {
         let key = key.into();
-        let (tx, rx) = watch::channel(false);
-        self.task_cancellations.insert(key.clone(), tx.clone());
+        let key = format!("task:{key}");
+        let (mut reason, registration) = match self.job_cancellations.subscribe(&key) {
+            Some(rx) => (rx, None),
+            None => {
+                let (rx, guard) = self.register_job_cancellation(key);
+                (rx, Some(guard))
+            }
+        };
+        let (tx, rx) = watch::channel(reason.borrow().is_some());
+        let forwarder = tokio::spawn(async move {
+            if reason.wait_for(Option::is_some).await.is_ok() {
+                tx.send_replace(true);
+            }
+        });
         (
             rx,
             TaskCancellationGuard {
-                key,
-                tx,
-                registry: Arc::clone(&self.task_cancellations),
+                _registration: registration,
+                forwarder,
             },
         )
     }
 
     pub fn cancel_running_task(&self, key: &str) -> bool {
-        if let Some(entry) = self.task_cancellations.get(key) {
-            let _ = entry.value().send(true);
-            return true;
-        }
-        false
+        self.cancel_job(&format!("task:{key}"), CancelReason::UserRequested)
     }
 
     /// Cache a validated session locally and, when configured, in Redis for
@@ -1560,23 +1591,28 @@ mod tests {
         assert!(sessions.contains_key("fresh"));
     }
 
-    #[test]
-    fn task_cancellation_guard_signals_and_cleans_up_channel() {
-        let registry = std::sync::Arc::new(dashmap::DashMap::new());
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        registry.insert("markers".to_string(), tx.clone());
-        let guard = super::TaskCancellationGuard {
-            key: "markers".to_string(),
-            tx,
-            registry: std::sync::Arc::clone(&registry),
-        };
-
+    #[tokio::test]
+    async fn task_cancellation_guard_signals_and_cleans_up_channel() {
+        let state = test_state();
+        let (mut rx, guard) = state.register_task_cancellation("markers");
         assert!(!*rx.borrow());
-        let _ = registry.get("markers").unwrap().send(true);
-        assert!(*rx.borrow());
-
+        assert!(state.cancel_running_task("markers"));
+        assert!(rx.wait_for(|cancelled| *cancelled).await.is_ok());
         drop(guard);
-        assert!(!registry.contains_key("markers"));
+        assert!(!state.cancel_running_task("markers"));
+
+        let (reason, supervisor) = state.register_job_cancellation("task:markers");
+        let (mut rx, worker) = state.register_task_cancellation("markers");
+        assert_eq!(
+            state.cancel_all_jobs(super::CancelReason::ServerShutdown),
+            1
+        );
+        assert!(rx.wait_for(|cancelled| *cancelled).await.is_ok());
+        drop(worker);
+        assert_eq!(*reason.borrow(), Some(super::CancelReason::ServerShutdown));
+        assert!(state.cancel_running_task("markers"));
+        drop(supervisor);
+        assert!(!state.cancel_running_task("markers"));
     }
 
     #[test]
@@ -1627,8 +1663,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn item_detail_cache_limit_and_scoped_invalidation_preserve_unrelated_items() {
+    fn test_state() -> super::AppState {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
             .unwrap();
@@ -1649,8 +1684,12 @@ mod tests {
             web_dir: None,
         };
         let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(4);
-        let (state, _act_rx, _prog_rx) = super::AppState::new(pool, config, fs_tx, None);
+        super::AppState::new(pool, config, fs_tx, None).0
+    }
 
+    #[tokio::test]
+    async fn item_detail_cache_limit_and_scoped_invalidation_preserve_unrelated_items() {
+        let state = test_state();
         let user_id = Uuid::new_v4();
         let item_a = 100_i64;
         let item_b = 101_i64;

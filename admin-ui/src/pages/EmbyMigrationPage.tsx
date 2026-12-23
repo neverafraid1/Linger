@@ -1080,7 +1080,7 @@ export default function EmbyMigrationPage() {
               <div
                 className={cn(
                   'h-full rounded-full transition-all',
-                  activeJob.Error
+                  activeJob.Error && activeJob.State !== 'Cancelled'
                     ? 'bg-rose-500'
                     : activeJob.State === 'Cancelled' || activeJob.Failed > 0
                       ? 'bg-amber-500'
@@ -1104,7 +1104,11 @@ export default function EmbyMigrationPage() {
               </div>
             )}
             <ModuleSummaryGrid summary={activeJob.SummaryJson} />
-            {activeJob.Error && <AlertBanner tone="error">{activeJob.Error}</AlertBanner>}
+            {activeJob.Error && (
+              <AlertBanner tone={activeJob.State === 'Cancelled' ? 'info' : 'error'}>
+                {activeJob.Error}
+              </AlertBanner>
+            )}
             {activeJob.Libraries && activeJob.Libraries.length > 0 && (
               <div className="flex flex-wrap gap-2 pt-1">
                 {activeJob.Libraries.map(lib => (

@@ -47,6 +47,10 @@ impl<'a> ProgressReporter<'a> {
                 return;
             }
         }
+        self.broadcast(summary_json);
+    }
+
+    fn broadcast(&mut self, summary_json: Value) {
         let job_state = if self.progress.done {
             if self.progress.cancelled {
                 "Cancelled"
@@ -103,53 +107,82 @@ pub(super) async fn fail_job_and_broadcast(state: &ApiState, job_id: Uuid, reaso
     });
 }
 
-pub(super) fn is_cancelled(cancel_rx: &tokio::sync::watch::Receiver<bool>) -> bool {
-    *cancel_rx.borrow()
+pub(super) fn is_cancelled(cancel_rx: &ImportCancellation) -> bool {
+    cancel_rx.borrow().is_some()
 }
 
-pub(super) async fn wait_cancelled(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
-    if *cancel_rx.borrow() {
-        return;
+pub(super) async fn wait_cancelled(cancel_rx: &mut ImportCancellation) {
+    if cancel_rx.wait_for(Option::is_some).await.is_err() {
+        std::future::pending::<()>().await;
     }
-    while cancel_rx.changed().await.is_ok() {
-        if *cancel_rx.borrow() {
-            return;
+}
+
+/// Race an upstream operation against cancellation, including a reason sent
+/// before the operation started. Dropping the losing future stops its I/O.
+pub(super) async fn until_cancelled<T>(
+    cancel_rx: &mut ImportCancellation,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => None,
+        value = work => Some(value),
+    }
+}
+
+async fn finish_cancelled(reporter: &mut ProgressReporter<'_>, reason: CancelReason) {
+    let state = reporter.state;
+    let job_id = reporter.job_id;
+    reporter.progress.cancel(reason);
+    if let Some(error) = reporter.progress.error.as_deref() {
+        // Commit both levels before any potentially slow cache invalidation.
+        match import_jobs::mark_cancelled_with_reason(
+            &state.db,
+            job_id,
+            error,
+            &reporter.progress.message,
+        )
+        .await
+        {
+            Ok(true) => reporter.broadcast(json!(reporter.progress.summary)),
+            Ok(false) => return,
+            Err(error) => {
+                tracing::error!(%job_id, %error, "Cannot persist Emby import shutdown");
+            }
         }
-    }
-    std::future::pending::<()>().await;
-}
-
-async fn finish_cancelled(state: &ApiState, job_id: Uuid, reporter: &mut ProgressReporter<'_>) {
-    if let Err(error) =
+    } else if let Err(error) =
         import_jobs::cancel_unfinished_libraries(&state.db, job_id, "任务已手动停止").await
     {
         tracing::warn!(%job_id, %error, "Cannot mark unfinished Emby import libraries as cancelled");
     }
     state.invalidate_all_visible_library_ids().await;
     state.invalidate_media_read_cache().await;
-    reporter.progress.cancel("已手动停止导入任务");
-    reporter.emit().await;
+    if reason == CancelReason::UserRequested {
+        reporter.emit().await;
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_import_job(
     state: ApiState,
     source: SourceEmby,
     request: MigrationRequest,
     mappings: Vec<PathMapping>,
-    permit: tokio::sync::OwnedSemaphorePermit,
     job_id: Uuid,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-    cancel_guard: crate::state::EmbyMigrationCancelGuard,
+    mut cancel_rx: ImportCancellation,
 ) {
-    let _permit = permit;
-    let _cancel_guard = cancel_guard;
     let mut reporter = ProgressReporter::new(&state, job_id);
-    if is_cancelled(&cancel_rx) {
-        finish_cancelled(&state, job_id, &mut reporter).await;
+    let initial_reason = *cancel_rx.borrow();
+    if let Some(reason) = initial_reason {
+        finish_cancelled(&mut reporter, reason).await;
         return;
     }
-    match import_jobs::mark_running(&state.db, job_id).await {
+    let started = import_jobs::mark_running(&state.db, job_id).await;
+    let start_reason = *cancel_rx.borrow();
+    if let Some(reason) = start_reason {
+        finish_cancelled(&mut reporter, reason).await;
+        return;
+    }
+    match started {
         Ok(true) => {}
         Ok(false) => {
             tracing::info!(%job_id, "Emby import job is no longer queued; skipping start");
@@ -161,10 +194,6 @@ pub(super) async fn run_import_job(
             return;
         }
     }
-    if is_cancelled(&cancel_rx) {
-        finish_cancelled(&state, job_id, &mut reporter).await;
-        return;
-    }
     state.broadcast_admin_ws(emby_core::state::WsMessage {
         message_type: "EmbyMigrationProgress".into(),
         data: json!({
@@ -175,20 +204,27 @@ pub(super) async fn run_import_job(
         message_id: Uuid::new_v4().to_string(),
     });
 
-    execute_import_job(
-        &state,
-        &source,
-        &request,
-        &mappings,
-        job_id,
-        &mut cancel_rx,
-        &mut reporter,
-    )
-    .await;
+    // Manual cancellation uses the existing cooperative cleanup points. During
+    // shutdown even a stalled upstream request must yield to the terminal write.
+    let mut shutdown = cancel_rx.clone();
+    tokio::select! {
+        biased;
+        Ok(_) = shutdown.wait_for(|reason| *reason == Some(CancelReason::ServerShutdown)) => {}
+        () = execute_import_job(
+            &state,
+            &source,
+            &request,
+            &mappings,
+            job_id,
+            &mut cancel_rx,
+            &mut reporter,
+        ) => {}
+    }
 
     if !reporter.completed {
-        if is_cancelled(&cancel_rx) {
-            finish_cancelled(&state, job_id, &mut reporter).await;
+        let reason = *cancel_rx.borrow();
+        if let Some(reason) = reason {
+            finish_cancelled(&mut reporter, reason).await;
             return;
         }
         let error = "后台导入任务意外结束";
@@ -197,42 +233,25 @@ pub(super) async fn run_import_job(
     }
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
-async fn execute_import_job(
-    state: &ApiState,
+async fn import_preview(
     source: &SourceEmby,
     request: &MigrationRequest,
-    mappings: &[PathMapping],
-    job_id: Uuid,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
-) {
-    reporter.emit().await;
-
-    let preview_result = tokio::select! {
-        biased;
-        _ = wait_cancelled(cancel_rx) => {
-            finish_cancelled(state, job_id, reporter).await;
-            return;
-        }
-        result = source.preview() => result,
-    };
+) -> Option<MigrationPreview> {
+    let preview_result = until_cancelled(cancel_rx, source.preview()).await?;
     let source_preview = match preview_result {
         Ok(preview) => preview,
         Err(error) => {
             tracing::warn!(error = %error, "Emby import could not reconnect to source server");
             reporter.fail(error.to_string()).await;
-            return;
+            return None;
         }
     };
-    if let Err(error) =
-        reject_self_source_server(&source_preview.server_id, &state.inner.config.server_id)
-    {
+    let own_id = &reporter.state.inner.config.server_id;
+    if let Err(error) = reject_self_source_server(&source_preview.server_id, own_id) {
         reporter.fail(error.to_string()).await;
-        return;
+        return None;
     }
     if let Some(expected) = request
         .expected_server_id
@@ -244,19 +263,41 @@ async fn execute_import_job(
         reporter
             .fail("源 Emby 服务器身份与预览时不一致，请重新连接并核对映射后再导入")
             .await;
-        return;
+        return None;
     }
-    let selected_libraries = select_libraries(&source_preview, request);
-    let selected_users = select_users(&source_preview, request);
+    Some(source_preview)
+}
+
+struct PreparedImportJob<'a> {
+    media_libraries: Vec<&'a SourceLibrary>,
+    collection_libraries: Vec<&'a SourceLibrary>,
+    selected_users: Vec<&'a SourceUser>,
+    user_mapping_by_source: HashMap<String, Option<Uuid>>,
+    extra_user_stages: usize,
+    source_library_targets: HashMap<String, i64>,
+}
+
+async fn validate_import_job_selection<'a>(
+    state: &ApiState,
+    source_preview: &'a MigrationPreview,
+    request: &MigrationRequest,
+    reporter: &mut ProgressReporter<'_>,
+) -> Option<(
+    Vec<&'a SourceLibrary>,
+    Vec<&'a SourceUser>,
+    HashMap<String, Option<Uuid>>,
+)> {
+    let selected_libraries = select_libraries(source_preview, request);
+    let selected_users = select_users(source_preview, request);
     if let Err(error) = validate_selection(
-        &source_preview,
+        source_preview,
         request,
         &selected_libraries,
         &selected_users,
     ) {
         tracing::warn!(error = %error, "Emby import source selection is no longer valid");
         reporter.fail(error.to_string()).await;
-        return;
+        return None;
     }
     let user_mapping_by_source: HashMap<String, Option<Uuid>> = request
         .user_mappings
@@ -275,8 +316,20 @@ async fn execute_import_job(
     {
         tracing::warn!(error = %error, "Emby import effective user target collision");
         reporter.fail(error.to_string()).await;
-        return;
+        return None;
     }
+    Some((selected_libraries, selected_users, user_mapping_by_source))
+}
+
+async fn prepare_import_job<'a>(
+    state: &ApiState,
+    source_preview: &'a MigrationPreview,
+    request: &MigrationRequest,
+    job_id: Uuid,
+    reporter: &mut ProgressReporter<'_>,
+) -> Option<PreparedImportJob<'a>> {
+    let (selected_libraries, selected_users, user_mapping_by_source) =
+        validate_import_job_selection(state, source_preview, request, reporter).await?;
 
     let extra_user_stages = usize::from(request.import_user_data)
         + usize::from(request.import_playlists)
@@ -293,7 +346,7 @@ async fn execute_import_job(
     {
         tracing::error!(%job_id, %error, "Cannot register Emby import library status");
         reporter.fail("无法记录导入媒体库状态").await;
-        return;
+        return None;
     }
     reporter.progress.total =
         selected_libraries.len() + selected_users.len() * (1 + extra_user_stages);
@@ -302,107 +355,28 @@ async fn execute_import_job(
         .into_iter()
         .partition(|library| library.collection_type == "boxsets");
 
-    let mut source_library_targets = match imported_library_id_map(state, &source_preview.server_id)
+    let source_library_targets = match imported_library_id_map(state, &source_preview.server_id)
         .await
     {
         Ok(map) => map,
         Err(error) => {
             tracing::warn!(error = %error, "Emby import could not load existing library mappings");
             reporter.fail(error.to_string()).await;
-            return;
+            return None;
         }
     };
-    let mut import_cache = MigrationImportCache::default();
 
-    for source_library in media_libraries {
-        if is_cancelled(cancel_rx) {
-            finish_cancelled(state, job_id, reporter).await;
-            return;
-        }
-        import_media_library(
-            state,
-            source,
-            source_library,
-            &source_preview.server_id,
-            mappings,
-            job_id,
-            &mut source_library_targets,
-            &mut import_cache,
-            cancel_rx,
-            reporter,
-        )
-        .await;
-        if is_cancelled(cancel_rx) {
-            finish_cancelled(state, job_id, reporter).await;
-            return;
-        }
-    }
-
-    for source_library in collection_libraries {
-        if is_cancelled(cancel_rx) {
-            finish_cancelled(state, job_id, reporter).await;
-            return;
-        }
-        import_collection_library(
-            state,
-            source,
-            source_library,
-            &source_preview.server_id,
-            mappings,
-            job_id,
-            &source_library_targets,
-            &mut import_cache,
-            cancel_rx,
-            reporter,
-        )
-        .await;
-        if is_cancelled(cancel_rx) {
-            finish_cancelled(state, job_id, reporter).await;
-            return;
-        }
-    }
-
-    if is_cancelled(cancel_rx) {
-        finish_cancelled(state, job_id, reporter).await;
-        return;
-    }
-    let resolved_users = import_users_stage(
-        state,
-        source,
-        &selected_users,
-        &source_preview.server_id,
-        &source_library_targets,
-        &user_mapping_by_source,
+    Some(PreparedImportJob {
+        media_libraries,
+        collection_libraries,
+        selected_users,
+        user_mapping_by_source,
         extra_user_stages,
-        cancel_rx,
-        reporter,
-    )
-    .await;
-    if is_cancelled(cancel_rx) {
-        finish_cancelled(state, job_id, reporter).await;
-        return;
-    }
+        source_library_targets,
+    })
+}
 
-    if !resolved_users.is_empty() {
-        run_user_sync_stages(
-            state,
-            source,
-            request,
-            &resolved_users,
-            &source_preview.server_id,
-            mappings,
-            &source_library_targets,
-            &mut import_cache,
-            cancel_rx,
-            reporter,
-        )
-        .await;
-        if is_cancelled(cancel_rx) {
-            finish_cancelled(state, job_id, reporter).await;
-            return;
-        }
-    }
-
+async fn finish_import_job(state: &ApiState, reporter: &mut ProgressReporter<'_>) {
     state.invalidate_all_visible_library_ids().await;
     state.invalidate_media_read_cache().await;
     reporter.progress.phase = "complete".into();
@@ -422,6 +396,106 @@ async fn execute_import_job(
         );
     }
     reporter.emit().await;
+}
+
+async fn execute_import_job(
+    state: &ApiState,
+    source: &SourceEmby,
+    request: &MigrationRequest,
+    mappings: &[PathMapping],
+    job_id: Uuid,
+    cancel_rx: &mut ImportCancellation,
+    reporter: &mut ProgressReporter<'_>,
+) {
+    reporter.emit().await;
+
+    let Some(source_preview) = import_preview(source, request, cancel_rx, reporter).await else {
+        return;
+    };
+    let Some(mut prepared) =
+        prepare_import_job(state, &source_preview, request, job_id, reporter).await
+    else {
+        return;
+    };
+    let mut import_cache = MigrationImportCache::default();
+
+    for source_library in prepared.media_libraries {
+        if is_cancelled(cancel_rx) {
+            return;
+        }
+        import_media_library(
+            state,
+            source,
+            source_library,
+            &source_preview.server_id,
+            mappings,
+            job_id,
+            &mut prepared.source_library_targets,
+            &mut import_cache,
+            cancel_rx,
+            reporter,
+        )
+        .await;
+    }
+
+    for source_library in prepared.collection_libraries {
+        if is_cancelled(cancel_rx) {
+            return;
+        }
+        import_collection_library(
+            state,
+            source,
+            source_library,
+            &source_preview.server_id,
+            mappings,
+            job_id,
+            &prepared.source_library_targets,
+            &mut import_cache,
+            cancel_rx,
+            reporter,
+        )
+        .await;
+    }
+
+    if is_cancelled(cancel_rx) {
+        return;
+    }
+    let resolved_users = import_users_stage(
+        state,
+        source,
+        &prepared.selected_users,
+        &source_preview.server_id,
+        &prepared.source_library_targets,
+        &prepared.user_mapping_by_source,
+        prepared.extra_user_stages,
+        cancel_rx,
+        reporter,
+    )
+    .await;
+    if is_cancelled(cancel_rx) {
+        return;
+    }
+
+    if !resolved_users.is_empty() {
+        run_user_sync_stages(
+            state,
+            source,
+            request,
+            &resolved_users,
+            &source_preview.server_id,
+            mappings,
+            &prepared.source_library_targets,
+            &mut import_cache,
+            cancel_rx,
+            reporter,
+        )
+        .await;
+        if is_cancelled(cancel_rx) {
+            return;
+        }
+    }
+
+    finish_import_job(state, reporter).await;
 }
 
 /// Tracks a library's reserved `1` placeholder slot in `MigrationProgress.total`
@@ -498,7 +572,7 @@ pub(super) fn spawn_source_page_stream(
     library_item_id: String,
     library_name: String,
     include_types: &'static str,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    mut cancel_rx: ImportCancellation,
 ) -> tokio::sync::mpsc::Receiver<Result<PrefetchedSourcePage, String>> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
@@ -518,10 +592,9 @@ pub(super) fn spawn_source_page_stream(
                     break;
                 }
             };
-            let page_res = tokio::select! {
-                biased;
-                _ = wait_cancelled(&mut cancel_rx) => break,
-                res = source.item_page(&library_item_id, include_types, start) => res,
+            let query = source.item_page(&library_item_id, include_types, start);
+            let Some(page_res) = until_cancelled(&mut cancel_rx, query).await else {
+                break;
             };
             let page = match page_res {
                 Ok(page) => page,
@@ -552,16 +625,12 @@ pub(super) fn spawn_source_page_stream(
             };
             let expected_total = tracker.expected_total();
             let done = page.items.is_empty() || matches!(decision, PageDecision::Done);
-            let sent = tokio::select! {
-                biased;
-                _ = wait_cancelled(&mut cancel_rx) => break,
-                res = tx.send(Ok(PrefetchedSourcePage {
-                    start,
-                    items: page.items,
-                    expected_total,
-                })) => res.is_ok(),
-            };
-            if !sent || done {
+            let send = tx.send(Ok(PrefetchedSourcePage {
+                start,
+                items: page.items,
+                expected_total,
+            }));
+            if !matches!(until_cancelled(&mut cancel_rx, send).await, Some(Ok(()))) || done {
                 break;
             }
         }
@@ -703,34 +772,127 @@ async fn fail_library_early(
     reporter.emit().await;
 }
 
-#[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
-async fn import_media_library(
+struct MediaTarget<'a> {
+    state: &'a ApiState,
+    library_id: i64,
+    source_server_id: &'a str,
+    mappings: &'a [PathMapping],
+    allowed_roots: Vec<std::path::PathBuf>,
+    presence_cache: DirectoryPresenceCache,
+    context: LibraryImportContext,
+    _guard: emby_core::state::LibraryImportGuard,
+}
+
+impl MediaTarget<'_> {
+    async fn import_item(
+        &mut self,
+        item: &Value,
+        item_type: &str,
+        hierarchy: bool,
+        existing_by_path: &mut HashMap<String, ExistingPhysicalTarget>,
+        people: &PersonImportCache,
+    ) -> AppResult<Option<(i64, i64)>> {
+        let (target_id, entity_id) = if hierarchy {
+            let Some(id) = hierarchy_target(item, &self.context) else {
+                return Ok(None);
+            };
+            (id, None)
+        } else {
+            let Some(source_path) = string_field(item, "Path") else {
+                return Ok(None);
+            };
+            let path = remap_path(&source_path, self.mappings);
+            let Some(existing) = existing_by_path.get(&path) else {
+                return self
+                    .import_new(item, item_type, path, existing_by_path, people)
+                    .await;
+            };
+            if existing.item_type == "Episode" {
+                record_episode_hierarchy_context(
+                    item,
+                    existing.series_id,
+                    existing.season_id,
+                    &mut self.context,
+                );
+            }
+            (existing.id, Some(existing.entity_id))
+        };
+        import_source_item(
+            self.state,
+            item,
+            target_id,
+            entity_id,
+            self.mappings,
+            self.source_server_id,
+            people,
+        )
+        .await
+        .map(Some)
+    }
+
+    async fn import_new(
+        &mut self,
+        item: &Value,
+        item_type: &str,
+        path: String,
+        existing_by_path: &mut HashMap<String, ExistingPhysicalTarget>,
+        people: &PersonImportCache,
+    ) -> AppResult<Option<(i64, i64)>> {
+        if !self
+            .presence_cache
+            .file_exists(Path::new(&path), &self.allowed_roots)
+            .await
+        {
+            return Ok(None);
+        }
+        let (id, entity_id) = import_new_physical_item(
+            self.state,
+            self.library_id,
+            item,
+            &path,
+            &self.allowed_roots,
+            self.mappings,
+            self.source_server_id,
+            people,
+            &mut self.context,
+        )
+        .await?;
+        let (series_id, season_id) = if item_type == "Episode" {
+            let series = string_field(item, "SeriesId");
+            let series_id = series
+                .as_ref()
+                .and_then(|sid| self.context.source_series_targets.get(sid).copied());
+            let season_id = string_field(item, "ParentId")
+                .and_then(|pid| self.context.source_season_targets.get(&pid).copied())
+                .or_else(|| {
+                    let key = (series?, i32_field(item, "ParentIndexNumber"));
+                    self.context.source_series_season_targets.get(&key).copied()
+                });
+            (series_id, season_id)
+        } else {
+            (None, None)
+        };
+        existing_by_path.insert(
+            path,
+            ExistingPhysicalTarget {
+                id,
+                entity_id,
+                item_type: item_type.to_owned(),
+                series_id,
+                season_id,
+            },
+        );
+        Ok(Some((id, entity_id)))
+    }
+}
+
+async fn resolve_media_target_paths(
     state: &ApiState,
-    source: &SourceEmby,
     source_library: &SourceLibrary,
-    source_server_id: &str,
     mappings: &[PathMapping],
     job_id: Uuid,
-    source_library_targets: &mut HashMap<String, i64>,
-    import_cache: &mut MigrationImportCache,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     reporter: &mut ProgressReporter<'_>,
-) {
-    if let Err(error) =
-        import_jobs::mark_library_running(&state.db, job_id, &source_library.id).await
-    {
-        tracing::error!(%job_id, library = %source_library.name, %error, "Cannot mark Emby import library as running");
-    }
-    reporter.progress.phase = "library".into();
-    reporter.progress.current_name = Some(source_library.name.clone());
-    reporter.progress.current_type = Some("Library".into());
-    reporter.progress.message = format!("正在准备媒体库：{}", source_library.name);
-    reporter.emit().await;
-
+) -> Option<Vec<String>> {
     let target_paths: Vec<String> = source_library
         .locations
         .iter()
@@ -750,7 +912,7 @@ async fn import_media_library(
             reporter,
         )
         .await;
-        return;
+        return None;
     }
     if let Err(error) = library::validate_library_paths(&target_paths).await {
         tracing::warn!(
@@ -768,11 +930,36 @@ async fn import_media_library(
             reporter,
         )
         .await;
-        return;
+        return None;
     }
+    Some(target_paths)
+}
+
+async fn prepare_media_target<'a>(
+    state: &'a ApiState,
+    source_library: &SourceLibrary,
+    source_server_id: &'a str,
+    mappings: &'a [PathMapping],
+    job_id: Uuid,
+    source_library_targets: &mut HashMap<String, i64>,
+    reporter: &mut ProgressReporter<'_>,
+) -> Option<MediaTarget<'a>> {
+    if let Err(error) =
+        import_jobs::mark_library_running(&state.db, job_id, &source_library.id).await
+    {
+        tracing::error!(%job_id, library = %source_library.name, %error, "Cannot mark Emby import library as running");
+    }
+    reporter.progress.phase = "library".into();
+    reporter.progress.current_name = Some(source_library.name.clone());
+    reporter.progress.current_type = Some("Library".into());
+    reporter.progress.message = format!("正在准备媒体库：{}", source_library.name);
+    reporter.emit().await;
+
+    let target_paths =
+        resolve_media_target_paths(state, source_library, mappings, job_id, reporter).await?;
 
     let final_options = imported_library_options(source_library, &target_paths, source_server_id);
-    let (library_id, _library_import_guard) = match upsert_imported_library(
+    let (library_id, guard) = match upsert_imported_library(
         state,
         source_library,
         &target_paths,
@@ -793,7 +980,7 @@ async fn import_media_library(
                 reporter,
             )
             .await;
-            return;
+            return None;
         }
     };
     register_source_library_target(source_library_targets, &source_library.id, library_id);
@@ -802,419 +989,34 @@ async fn import_media_library(
         register_source_library_target(source_library_targets, guid, library_id);
     }
 
-    let allowed_roots: Vec<std::path::PathBuf> =
-        target_paths.iter().map(std::path::PathBuf::from).collect();
-    let mut presence_cache = DirectoryPresenceCache::default();
-    let mut context = LibraryImportContext::default();
+    Some(MediaTarget {
+        state,
+        library_id,
+        source_server_id,
+        mappings,
+        allowed_roots: target_paths
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect(),
+        presence_cache: DirectoryPresenceCache::default(),
+        context: LibraryImportContext::default(),
+        _guard: guard,
+    })
+}
+
+type ArtworkPipeline = BoundedStreamPipeline<(Value, i64, String), (String, AppResult<()>)>;
+
+async fn drain_artwork(
+    artwork_pipeline: &mut ArtworkPipeline,
+    budget: &mut LibraryProgressBudget,
+    mut last_item_progress: Instant,
+    cancel_rx: &mut ImportCancellation,
+    reporter: &mut ProgressReporter<'_>,
+) -> bool {
     let mut library_failed = false;
-    let mut library_imported_any = false;
-    let mut budget = LibraryProgressBudget::new();
-    let mut last_item_progress = Instant::now() - Duration::from_secs(1);
-
-    let artwork_state = state.clone();
-    let artwork_source = source.clone();
-    let artwork_images = Arc::clone(&import_cache.imported_images);
-    let mut artwork_pipeline = BoundedStreamPipeline::spawn(
-        IMPORT_IMAGE_CONCURRENCY,
-        ARTWORK_PIPELINE_BUFFER,
-        move |(source_item, entity_id, name): (Value, i64, String)| {
-            let state = artwork_state.clone();
-            let source = artwork_source.clone();
-            let imported_images = Arc::clone(&artwork_images);
-            async move {
-                let result = import_entity_artwork(
-                    &state,
-                    &source,
-                    &source_item,
-                    entity_id,
-                    &imported_images,
-                )
-                .await;
-                (name, result)
-            }
-        },
-    );
-
-    let passes: &[(&'static str, bool)] = if source_library.collection_type == "tvshows" {
-        &[("Movie,Episode,Video", false), ("Series,Season", true)]
-    } else {
-        &[("Movie,Episode,Video", false)]
-    };
-
-    for &(include_types, hierarchy) in passes {
-        let mut page_rx = spawn_source_page_stream(
-            source.clone(),
-            source_library.item_id.clone(),
-            source_library.name.clone(),
-            include_types,
-            cancel_rx.clone(),
-        );
-        let mut total_added = false;
-        while let Some(page_result) = tokio::select! {
-            biased;
-            _ = wait_cancelled(cancel_rx) => None,
-            page = page_rx.recv() => page,
-        } {
-            if is_cancelled(cancel_rx) {
-                if library_imported_any {
-                    let _ = items::refresh_library_item_counts(&state.db, library_id).await;
-                }
-                return;
-            }
-            let page = match page_result {
-                Ok(page) => page,
-                Err(message) => {
-                    reporter.progress.failed += 1;
-                    library_failed = true;
-                    reporter.progress.enter_phase(
-                        "library",
-                        Some(&source_library.name),
-                        Some("Library"),
-                        message,
-                    );
-                    reporter.emit().await;
-                    break;
-                }
-            };
-            let start = page.start;
-            if !total_added {
-                let est = page.expected_total.unwrap_or(page.items.len());
-                budget.add_pass_estimate(&mut reporter.progress, est);
-                total_added = true;
-            }
-            if page.items.is_empty() {
-                break;
-            }
-            let page_len = page.items.len();
-            let pass_total = page
-                .expected_total
-                .unwrap_or(start.saturating_add(page_len))
-                .max(start.saturating_add(page_len));
-            let page_started_at = Instant::now();
-
-            let mut existing_by_path: HashMap<String, ExistingPhysicalTarget> = if hierarchy {
-                HashMap::new()
-            } else {
-                let page_paths: Vec<String> = page
-                    .items
-                    .iter()
-                    .filter_map(|item| string_field(item, "Path"))
-                    .map(|path| remap_path(&path, mappings))
-                    .collect();
-                match items::get_scanner_items_by_paths(&state.db, library_id, &page_paths).await {
-                    Ok(rows) => rows
-                        .into_iter()
-                        .map(|row| {
-                            (
-                                row.path,
-                                ExistingPhysicalTarget {
-                                    id: row.id,
-                                    entity_id: row.entity_id,
-                                    item_type: row.r#type,
-                                    series_id: row.series_id,
-                                    season_id: row.season_id,
-                                },
-                            )
-                        })
-                        .collect(),
-                    Err(error) => {
-                        reporter.progress.failed += 1;
-                        library_failed = true;
-                        reporter.progress.enter_phase(
-                            "library",
-                            Some(&source_library.name),
-                            Some("Library"),
-                            format!("批量查询媒体路径失败：{error}"),
-                        );
-                        reporter.emit().await;
-                        break;
-                    }
-                }
-            };
-
-            for (batch_index, source_items) in page.items.chunks(PERSON_ITEM_BATCH_SIZE).enumerate()
-            {
-                if is_cancelled(cancel_rx) {
-                    if library_imported_any {
-                        let _ = items::refresh_library_item_counts(&state.db, library_id).await;
-                    }
-                    return;
-                }
-                while let Some((art_name, art_result)) = artwork_pipeline.try_recv() {
-                    budget.record_item_processed(&mut reporter.progress);
-                    if let Err(error) = art_result {
-                        reporter.progress.failed += 1;
-                        library_failed = true;
-                        tracing::warn!(item = %art_name, %error, "Emby import could not import item artwork");
-                    }
-                }
-                if !has_uncached_people(source_items, &import_cache.people) {
-                    continue;
-                }
-                let global_before = start.saturating_add(batch_index * PERSON_ITEM_BATCH_SIZE);
-                reporter.progress.enter_phase(
-                    "people",
-                    Some(&source_library.name),
-                    Some("Library"),
-                    format_people_progress(&source_library.name, global_before, pass_total),
-                );
-                reporter.emit().await;
-                let people_result = tokio::select! {
-                    biased;
-                    _ = wait_cancelled(cancel_rx) => {
-                        if library_imported_any {
-                            let _ = items::refresh_library_item_counts(&state.db, library_id).await;
-                        }
-                        return;
-                    }
-                    result = prepare_people(
-                        state,
-                        source,
-                        source_items,
-                        source_server_id,
-                        &mut import_cache.people,
-                    ) => result,
-                };
-                if let Err(error) = people_result {
-                    reporter.progress.failed += 1;
-                    library_failed = true;
-                    reporter.progress.message = format!(
-                        "媒体库 {} 的人物资料批量导入失败：{}",
-                        source_library.name, error
-                    );
-                    tracing::warn!(
-                        library = %source_library.name,
-                        start_index = start,
-                        %error,
-                        "Emby import could not prepare people for a source page"
-                    );
-                } else {
-                    let global_after = start
-                        .saturating_add(((batch_index + 1) * PERSON_ITEM_BATCH_SIZE).min(page_len));
-                    reporter.progress.message =
-                        format_people_progress(&source_library.name, global_after, pass_total);
-                }
-                reporter.emit().await;
-                last_item_progress = Instant::now();
-            }
-
-            for (item_offset, source_item) in page.items.into_iter().enumerate() {
-                if is_cancelled(cancel_rx) {
-                    if library_imported_any {
-                        let _ = items::refresh_library_item_counts(&state.db, library_id).await;
-                    }
-                    return;
-                }
-                while let Some((art_name, art_result)) = artwork_pipeline.try_recv() {
-                    budget.record_item_processed(&mut reporter.progress);
-                    if let Err(error) = art_result {
-                        reporter.progress.failed += 1;
-                        library_failed = true;
-                        tracing::warn!(item = %art_name, %error, "Emby import could not import item artwork");
-                    }
-                }
-                let name =
-                    string_field(&source_item, "Name").unwrap_or_else(|| "未命名媒体".into());
-                let item_type =
-                    string_field(&source_item, "Type").unwrap_or_else(|| "Video".into());
-                let global_index = start.saturating_add(item_offset + 1);
-                reporter.progress.enter_phase(
-                    "metadata",
-                    Some(&name),
-                    Some(&item_type),
-                    format!(
-                        "正在导入：{name}（{} / {pass_total}）",
-                        global_index.min(pass_total)
-                    ),
-                );
-
-                let import_outcome: AppResult<Option<(i64, i64)>> = if hierarchy {
-                    match hierarchy_target(&source_item, &context) {
-                        Some(target_id) => import_source_item(
-                            state,
-                            &source_item,
-                            target_id,
-                            None,
-                            mappings,
-                            source_server_id,
-                            &import_cache.people,
-                        )
-                        .await
-                        .map(Some),
-                        None => Ok(None),
-                    }
-                } else {
-                    match string_field(&source_item, "Path") {
-                        None => Ok(None),
-                        Some(source_path) => {
-                            let target_path = remap_path(&source_path, mappings);
-                            if let Some(existing) = existing_by_path.get(&target_path) {
-                                if existing.item_type == "Episode" {
-                                    record_episode_hierarchy_context(
-                                        &source_item,
-                                        existing.series_id,
-                                        existing.season_id,
-                                        &mut context,
-                                    );
-                                }
-                                import_source_item(
-                                    state,
-                                    &source_item,
-                                    existing.id,
-                                    Some(existing.entity_id),
-                                    mappings,
-                                    source_server_id,
-                                    &import_cache.people,
-                                )
-                                .await
-                                .map(Some)
-                            } else if !presence_cache
-                                .file_exists(Path::new(&target_path), &allowed_roots)
-                                .await
-                            {
-                                Ok(None)
-                            } else {
-                                let res = import_new_physical_item(
-                                    state,
-                                    library_id,
-                                    &source_item,
-                                    &target_path,
-                                    &allowed_roots,
-                                    mappings,
-                                    source_server_id,
-                                    &import_cache.people,
-                                    &mut context,
-                                )
-                                .await;
-                                if let Ok((version_id, entity_id)) = res {
-                                    let (series_id, season_id) = if item_type == "Episode" {
-                                        (
-                                            string_field(&source_item, "SeriesId").and_then(
-                                                |sid| {
-                                                    context.source_series_targets.get(&sid).copied()
-                                                },
-                                            ),
-                                            string_field(&source_item, "ParentId")
-                                                .and_then(|pid| {
-                                                    context.source_season_targets.get(&pid).copied()
-                                                })
-                                                .or_else(|| {
-                                                    string_field(&source_item, "SeriesId").and_then(
-                                                        |sid| {
-                                                            context
-                                                                .source_series_season_targets
-                                                                .get(&(
-                                                                    sid,
-                                                                    i32_field(
-                                                                        &source_item,
-                                                                        "ParentIndexNumber",
-                                                                    ),
-                                                                ))
-                                                                .copied()
-                                                        },
-                                                    )
-                                                }),
-                                        )
-                                    } else {
-                                        (None, None)
-                                    };
-                                    existing_by_path.insert(
-                                        target_path,
-                                        ExistingPhysicalTarget {
-                                            id: version_id,
-                                            entity_id,
-                                            item_type: item_type.clone(),
-                                            series_id,
-                                            season_id,
-                                        },
-                                    );
-                                }
-                                res.map(Some)
-                            }
-                        }
-                    }
-                };
-
-                match import_outcome {
-                    Ok(Some((surviving_target_id, entity_id))) => {
-                        library_imported_any = true;
-                        if let Some(source_id) = string_field(&source_item, "Id") {
-                            import_cache
-                                .source_item_targets
-                                .insert(source_id, surviving_target_id);
-                        }
-                        reporter.progress.imported += 1;
-                        reporter.progress.message = format!(
-                            "已导入：{name}（{} / {pass_total}）",
-                            global_index.min(pass_total)
-                        );
-                        if !image_descriptors(&source_item).is_empty() {
-                            tokio::select! {
-                                biased;
-                                _ = wait_cancelled(cancel_rx) => {
-                                    artwork_pipeline.abort();
-                                    if library_imported_any {
-                                        let _ = items::refresh_library_item_counts(&state.db, library_id).await;
-                                    }
-                                    return;
-                                }
-                                _ = artwork_pipeline.send((source_item, entity_id, name)) => {}
-                            }
-                        } else {
-                            budget.record_item_processed(&mut reporter.progress);
-                        }
-                        if last_item_progress.elapsed() >= Duration::from_millis(200) {
-                            reporter.emit().await;
-                            last_item_progress = Instant::now();
-                        }
-                    }
-                    Ok(None) => {
-                        reporter.progress.skipped += 1;
-                        budget.record_item_processed(&mut reporter.progress);
-                        reporter.progress.message =
-                            format!("未找到对应的本地媒体文件，已跳过：{name}");
-                        if reporter.progress.processed.is_multiple_of(25)
-                            || last_item_progress.elapsed() >= Duration::from_millis(200)
-                        {
-                            reporter.emit().await;
-                            last_item_progress = Instant::now();
-                        }
-                    }
-                    Err(error) => {
-                        reporter.progress.failed += 1;
-                        library_failed = true;
-                        reporter.progress.message = format!("导入失败 {name}：{error}");
-                        budget.record_item_processed(&mut reporter.progress);
-                        reporter.emit().await;
-                        last_item_progress = Instant::now();
-                    }
-                }
-            }
-
-            tracing::info!(
-                library = %source_library.name,
-                include_types,
-                start_index = start,
-                item_count = page_len,
-                elapsed_ms = page_started_at.elapsed().as_millis() as u64,
-                "Emby import source page processed"
-            );
-            last_item_progress = Instant::now();
-        }
-        if is_cancelled(cancel_rx) {
-            if library_imported_any {
-                let _ = items::refresh_library_item_counts(&state.db, library_id).await;
-            }
-            return;
-        }
-    }
-
     artwork_pipeline.close_inputs();
-    while let Some((name, result)) = tokio::select! {
-        biased;
-        _ = wait_cancelled(cancel_rx) => None,
-        next = artwork_pipeline.recv() => next,
-    } {
+    while let Some(Some((name, result))) = until_cancelled(cancel_rx, artwork_pipeline.recv()).await
+    {
         budget.record_item_processed(&mut reporter.progress);
         let done = budget.processed_items();
         let total = budget.budgeted_items();
@@ -1239,38 +1041,422 @@ async fn import_media_library(
             last_item_progress = Instant::now();
         }
     }
+    library_failed
+}
+
+struct MediaLibraryProgress<'a> {
+    library: &'a SourceLibrary,
+    server_id: &'a str,
+    failed: bool,
+    last_progress: Instant,
+    budget: LibraryProgressBudget,
+    artwork: ArtworkPipeline,
+}
+
+impl MediaLibraryProgress<'_> {
+    fn collect_artwork(&mut self, progress: &mut MigrationProgress) {
+        while let Some((name, result)) = self.artwork.try_recv() {
+            self.budget.record_item_processed(progress);
+            if let Err(error) = result {
+                progress.failed += 1;
+                self.failed = true;
+                tracing::warn!(item = %name, %error, "Emby import could not import item artwork");
+            }
+        }
+    }
+
+    async fn existing_targets(
+        &mut self,
+        target: &MediaTarget<'_>,
+        page: &PrefetchedSourcePage,
+        hierarchy: bool,
+        reporter: &mut ProgressReporter<'_>,
+    ) -> Option<HashMap<String, ExistingPhysicalTarget>> {
+        if hierarchy {
+            return Some(HashMap::new());
+        }
+        let paths: Vec<String> = page
+            .items
+            .iter()
+            .filter_map(|item| string_field(item, "Path"))
+            .map(|path| remap_path(&path, target.mappings))
+            .collect();
+        let db = &target.state.db;
+        match items::get_scanner_items_by_paths(db, target.library_id, &paths).await {
+            Ok(rows) => Some(
+                rows.into_iter()
+                    .map(|row| {
+                        let existing = ExistingPhysicalTarget {
+                            id: row.id,
+                            entity_id: row.entity_id,
+                            item_type: row.r#type,
+                            series_id: row.series_id,
+                            season_id: row.season_id,
+                        };
+                        (row.path, existing)
+                    })
+                    .collect(),
+            ),
+            Err(error) => {
+                self.failed = true;
+                reporter.progress.failed += 1;
+                reporter.progress.enter_phase(
+                    "library",
+                    Some(&self.library.name),
+                    Some("Library"),
+                    format!("批量查询媒体路径失败：{error}"),
+                );
+                reporter.emit().await;
+                None
+            }
+        }
+    }
+
+    async fn prepare_page_people(
+        &mut self,
+        source: &SourceEmby,
+        page: &PrefetchedSourcePage,
+        pass_total: usize,
+        people: &mut PersonImportCache,
+        cancel_rx: &mut ImportCancellation,
+        reporter: &mut ProgressReporter<'_>,
+    ) {
+        let start = page.start;
+        let page_len = page.items.len();
+        for (batch_index, source_items) in page.items.chunks(PERSON_ITEM_BATCH_SIZE).enumerate() {
+            if is_cancelled(cancel_rx) {
+                return;
+            }
+            self.collect_artwork(&mut reporter.progress);
+            if !has_uncached_people(source_items, people) {
+                continue;
+            }
+            let global_before = start.saturating_add(batch_index * PERSON_ITEM_BATCH_SIZE);
+            reporter.progress.enter_phase(
+                "people",
+                Some(&self.library.name),
+                Some("Library"),
+                format_people_progress(&self.library.name, global_before, pass_total),
+            );
+            reporter.emit().await;
+            let prepare =
+                prepare_people(reporter.state, source, source_items, self.server_id, people);
+            let Some(people_result) = until_cancelled(cancel_rx, prepare).await else {
+                return;
+            };
+            if let Err(error) = people_result {
+                reporter.progress.failed += 1;
+                self.failed = true;
+                reporter.progress.message = format!(
+                    "媒体库 {} 的人物资料批量导入失败：{}",
+                    self.library.name, error
+                );
+                tracing::warn!(
+                    library = %self.library.name,
+                    start_index = start,
+                    %error,
+                    "Emby import could not prepare people for a source page"
+                );
+            } else {
+                let global_after = start
+                    .saturating_add(((batch_index + 1) * PERSON_ITEM_BATCH_SIZE).min(page_len));
+                reporter.progress.message =
+                    format_people_progress(&self.library.name, global_after, pass_total);
+            }
+            reporter.emit().await;
+            self.last_progress = Instant::now();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_media_page_item(
+    target: &mut MediaTarget<'_>,
+    progress: &mut MediaLibraryProgress<'_>,
+    import_cache: &mut MigrationImportCache,
+    existing_by_path: &mut HashMap<String, ExistingPhysicalTarget>,
+    source_item: Value,
+    hierarchy: bool,
+    global_index: usize,
+    pass_total: usize,
+    library_imported_any: &mut bool,
+    cancel_rx: &mut ImportCancellation,
+    reporter: &mut ProgressReporter<'_>,
+) -> bool {
+    progress.collect_artwork(&mut reporter.progress);
+    let name = string_field(&source_item, "Name").unwrap_or_else(|| "未命名媒体".into());
+    let item_type = string_field(&source_item, "Type").unwrap_or_else(|| "Video".into());
+    reporter.progress.enter_phase(
+        "metadata",
+        Some(&name),
+        Some(&item_type),
+        format!(
+            "正在导入：{name}（{} / {pass_total}）",
+            global_index.min(pass_total)
+        ),
+    );
+
+    let import_outcome = target
+        .import_item(
+            &source_item,
+            &item_type,
+            hierarchy,
+            existing_by_path,
+            &import_cache.people,
+        )
+        .await;
+    match import_outcome {
+        Ok(Some((surviving_target_id, entity_id))) => {
+            *library_imported_any = true;
+            if let Some(source_id) = string_field(&source_item, "Id") {
+                import_cache
+                    .source_item_targets
+                    .insert(source_id, surviving_target_id);
+            }
+            reporter.progress.imported += 1;
+            reporter.progress.message = format!(
+                "已导入：{name}（{} / {pass_total}）",
+                global_index.min(pass_total)
+            );
+            if image_descriptors(&source_item).is_empty() {
+                progress
+                    .budget
+                    .record_item_processed(&mut reporter.progress);
+            } else {
+                let send = progress.artwork.send((source_item, entity_id, name));
+                if until_cancelled(cancel_rx, send).await.is_none() {
+                    return false;
+                }
+            }
+            if progress.last_progress.elapsed() >= Duration::from_millis(200) {
+                reporter.emit().await;
+                progress.last_progress = Instant::now();
+            }
+        }
+        Ok(None) => {
+            reporter.progress.skipped += 1;
+            progress
+                .budget
+                .record_item_processed(&mut reporter.progress);
+            reporter.progress.message = format!("未找到对应的本地媒体文件，已跳过：{name}");
+            if reporter.progress.processed.is_multiple_of(25)
+                || progress.last_progress.elapsed() >= Duration::from_millis(200)
+            {
+                reporter.emit().await;
+                progress.last_progress = Instant::now();
+            }
+        }
+        Err(error) => {
+            reporter.progress.failed += 1;
+            progress.failed = true;
+            reporter.progress.message = format!("导入失败 {name}：{error}");
+            progress
+                .budget
+                .record_item_processed(&mut reporter.progress);
+            reporter.emit().await;
+            progress.last_progress = Instant::now();
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_media_library(
+    state: &ApiState,
+    source: &SourceEmby,
+    source_library: &SourceLibrary,
+    source_server_id: &str,
+    mappings: &[PathMapping],
+    job_id: Uuid,
+    source_library_targets: &mut HashMap<String, i64>,
+    import_cache: &mut MigrationImportCache,
+    cancel_rx: &mut ImportCancellation,
+    reporter: &mut ProgressReporter<'_>,
+) {
+    let Some(mut target) = prepare_media_target(
+        state,
+        source_library,
+        source_server_id,
+        mappings,
+        job_id,
+        source_library_targets,
+        reporter,
+    )
+    .await
+    else {
+        return;
+    };
+    let library_id = target.library_id;
+    let mut library_imported_any = false;
+    let artwork_state = state.clone();
+    let artwork_source = source.clone();
+    let artwork_images = Arc::clone(&import_cache.imported_images);
+    let artwork = BoundedStreamPipeline::spawn(
+        IMPORT_IMAGE_CONCURRENCY,
+        ARTWORK_PIPELINE_BUFFER,
+        move |(source_item, entity_id, name): (Value, i64, String)| {
+            let state = artwork_state.clone();
+            let source = artwork_source.clone();
+            let imported_images = Arc::clone(&artwork_images);
+            async move {
+                let result = import_entity_artwork(
+                    &state,
+                    &source,
+                    &source_item,
+                    entity_id,
+                    &imported_images,
+                )
+                .await;
+                (name, result)
+            }
+        },
+    );
+
+    let mut progress = MediaLibraryProgress {
+        library: source_library,
+        server_id: source_server_id,
+        failed: false,
+        last_progress: Instant::now() - Duration::from_secs(1),
+        budget: LibraryProgressBudget::new(),
+        artwork,
+    };
+    let passes: &[(&'static str, bool)] = if source_library.collection_type == "tvshows" {
+        &[("Movie,Episode,Video", false), ("Series,Season", true)]
+    } else {
+        &[("Movie,Episode,Video", false)]
+    };
+
+    'passes: for &(include_types, hierarchy) in passes {
+        let mut page_rx = spawn_source_page_stream(
+            source.clone(),
+            source_library.item_id.clone(),
+            source_library.name.clone(),
+            include_types,
+            cancel_rx.clone(),
+        );
+        let mut total_added = false;
+        while let Some(Some(page_result)) = until_cancelled(cancel_rx, page_rx.recv()).await {
+            let page = match page_result {
+                Ok(page) => page,
+                Err(message) => {
+                    reporter.progress.failed += 1;
+                    progress.failed = true;
+                    reporter.progress.enter_phase(
+                        "library",
+                        Some(&source_library.name),
+                        Some("Library"),
+                        message,
+                    );
+                    reporter.emit().await;
+                    break;
+                }
+            };
+            let start = page.start;
+            if !total_added {
+                let est = page.expected_total.unwrap_or(page.items.len());
+                progress
+                    .budget
+                    .add_pass_estimate(&mut reporter.progress, est);
+                total_added = true;
+            }
+            if page.items.is_empty() {
+                break;
+            }
+            let page_len = page.items.len();
+            let pass_total = page
+                .expected_total
+                .unwrap_or(start.saturating_add(page_len))
+                .max(start.saturating_add(page_len));
+            let page_started_at = Instant::now();
+
+            let Some(mut existing_by_path) = progress
+                .existing_targets(&target, &page, hierarchy, reporter)
+                .await
+            else {
+                break;
+            };
+            progress
+                .prepare_page_people(
+                    source,
+                    &page,
+                    pass_total,
+                    &mut import_cache.people,
+                    cancel_rx,
+                    reporter,
+                )
+                .await;
+            for (item_offset, source_item) in page.items.into_iter().enumerate() {
+                if is_cancelled(cancel_rx)
+                    || !import_media_page_item(
+                        &mut target,
+                        &mut progress,
+                        import_cache,
+                        &mut existing_by_path,
+                        source_item,
+                        hierarchy,
+                        start.saturating_add(item_offset + 1),
+                        pass_total,
+                        &mut library_imported_any,
+                        cancel_rx,
+                        reporter,
+                    )
+                    .await
+                {
+                    break 'passes;
+                }
+            }
+
+            tracing::info!(
+                library = %source_library.name,
+                include_types,
+                start_index = start,
+                item_count = page_len,
+                elapsed_ms = page_started_at.elapsed().as_millis() as u64,
+                "Emby import source page processed"
+            );
+            progress.last_progress = Instant::now();
+        }
+        if is_cancelled(cancel_rx) {
+            break;
+        }
+    }
+
+    progress.failed |= drain_artwork(
+        &mut progress.artwork,
+        &mut progress.budget,
+        progress.last_progress,
+        cancel_rx,
+        reporter,
+    )
+    .await;
     if is_cancelled(cancel_rx) {
-        artwork_pipeline.abort();
+        progress.artwork.abort();
         if library_imported_any {
             let _ = items::refresh_library_item_counts(&state.db, library_id).await;
         }
         return;
     }
-    artwork_pipeline.join().await;
+    progress.artwork.join().await;
 
-    if let Err(error) = items::refresh_library_item_counts(&state.db, library_id).await {
-        tracing::warn!(
-            library = %source_library.name,
-            library_id,
-            %error,
-            "Emby import could not refresh library item counts"
-        );
-    }
+    progress.budget.finish(&mut reporter.progress);
+    finish_media_library(
+        source,
+        source_library,
+        library_id,
+        progress.failed,
+        cancel_rx,
+        reporter,
+    )
+    .await;
+}
 
-    if let Err(error) = import_library_artwork(state, source, source_library, library_id).await {
-        reporter.progress.failed += 1;
-        library_failed = true;
-        reporter.progress.enter_phase(
-            "artwork",
-            Some(&source_library.name),
-            Some("Library"),
-            format!("媒体库 {} 的封面导入失败：{}", source_library.name, error),
-        );
-        tracing::warn!(library = %source_library.name, %error, "Emby import could not import library artwork");
-        reporter.emit().await;
-    }
-
-    budget.finish(&mut reporter.progress);
+async fn record_media_library_outcome(
+    source_library: &SourceLibrary,
+    library_failed: bool,
+    reporter: &mut ProgressReporter<'_>,
+) {
+    let state = reporter.state;
+    let job_id = reporter.job_id;
     if library_failed {
         reporter.progress.summary.libraries.failed += 1;
         if let Err(record_error) = import_jobs::mark_library_failed(
@@ -1306,11 +1492,286 @@ async fn import_media_library(
     reporter.emit().await;
 }
 
+async fn finish_media_library(
+    source: &SourceEmby,
+    source_library: &SourceLibrary,
+    library_id: i64,
+    mut library_failed: bool,
+    cancel_rx: &mut ImportCancellation,
+    reporter: &mut ProgressReporter<'_>,
+) {
+    let state = reporter.state;
+    if let Err(error) = items::refresh_library_item_counts(&state.db, library_id).await {
+        tracing::warn!(
+            library = %source_library.name,
+            library_id,
+            %error,
+            "Emby import could not refresh library item counts"
+        );
+    }
+
+    let artwork = import_library_artwork(state, source, source_library, library_id);
+    let Some(result) = until_cancelled(cancel_rx, artwork).await else {
+        return;
+    };
+    if let Err(error) = result {
+        reporter.progress.failed += 1;
+        library_failed = true;
+        reporter.progress.enter_phase(
+            "artwork",
+            Some(&source_library.name),
+            Some("Library"),
+            format!("媒体库 {} 的封面导入失败：{}", source_library.name, error),
+        );
+        tracing::warn!(library = %source_library.name, %error, "Emby import could not import library artwork");
+        reporter.emit().await;
+    }
+
+    record_media_library_outcome(source_library, library_failed, reporter).await;
+}
+
+async fn next_collection_page(
+    source: &SourceEmby,
+    library: &SourceLibrary,
+    tracker: &mut PageTracker,
+) -> Result<(usize, SourcePage, PageDecision), String> {
+    let start = tracker
+        .next_start()
+        .map_err(|error| format!("合集列表分页失败：{error}"))?;
+    let page = source
+        .collection_page(&library.item_id, start)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                library = %library.name,
+                start_index = start,
+                %error,
+                "Emby import could not read a collection page"
+            );
+            format!("合集列表读取失败：{error}")
+        })?;
+    let decision = tracker
+        .record_page(&page.items, page.total)
+        .map_err(|error| format!("合集列表分页异常：{error}"))?;
+    Ok((start, page, decision))
+}
+
+async fn collection_members_for_import(
+    source: &SourceEmby,
+    source_id: &str,
+    cache: &mut MigrationImportCache,
+) -> AppResult<(Vec<SourceMediaDescriptor>, usize)> {
+    let members = source.collection_members(source_id).await?;
+    let descriptors: Vec<_> = members
+        .iter()
+        .filter_map(SourceMediaDescriptor::from_value)
+        .collect();
+    let unmatched = members.len() - descriptors.len();
+    ensure_series_providers(source, &descriptors, &mut cache.series_provider_ids).await?;
+    Ok((descriptors, unmatched))
+}
+
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
+async fn import_single_collection(
+    state: &ApiState,
+    source: &SourceEmby,
+    source_collection: Value,
+    source_server_id: &str,
+    mappings: &[PathMapping],
+    source_library_targets: &HashMap<String, i64>,
+    import_cache: &mut MigrationImportCache,
+    budget: &mut LibraryProgressBudget,
+    library_failed: &mut bool,
+    page_artwork: &mut Vec<(Value, i64)>,
+    cancel_rx: &mut ImportCancellation,
+    reporter: &mut ProgressReporter<'_>,
+) -> bool {
+    let name = string_field(&source_collection, "Name").unwrap_or_else(|| "未命名合集".into());
+    let Some(source_id) = string_field(&source_collection, "Id") else {
+        reporter.progress.failed += 1;
+        reporter.progress.summary.collections.failed += 1;
+        *library_failed = true;
+        budget.record_item_processed(&mut reporter.progress);
+        reporter.progress.enter_phase(
+            "collection",
+            Some(&name),
+            Some("BoxSet"),
+            format!("合集 {name} 缺少源 ID，已跳过"),
+        );
+        reporter.emit().await;
+        return true;
+    };
+    reporter.progress.enter_phase(
+        "collection",
+        Some(&name),
+        Some("BoxSet"),
+        format!("正在导入合集：{name}"),
+    );
+    reporter.emit().await;
+
+    let result = async {
+        let members = collection_members_for_import(source, &source_id, import_cache);
+        let Some((descriptors, mut unmatched)) =
+            until_cancelled(cancel_rx, members).await.transpose()?
+        else {
+            return Ok(None);
+        };
+        let resolved = resolve_media_batch(
+            state,
+            source_server_id,
+            &descriptors,
+            mappings,
+            &import_cache.source_item_targets,
+            source_library_targets,
+            &import_cache.series_provider_ids,
+        )
+        .await?;
+        let mut member_refs = Vec::with_capacity(resolved.len());
+        for maybe_ref in resolved {
+            match maybe_ref {
+                Some(r) => member_refs.push(r),
+                None => unmatched += 1,
+            }
+        }
+        let provider_ids = source_collection
+            .get("ProviderIds")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let is_locked = source_collection
+            .get("LockData")
+            .or_else(|| source_collection.get("IsLocked"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let replace_existing_members = unmatched == 0;
+        let outcome = collections::upsert_imported_with_refs(
+            &state.db,
+            source_server_id,
+            &source_id,
+            &name,
+            string_field(&source_collection, "Overview").as_deref(),
+            &provider_ids,
+            is_locked,
+            &member_refs,
+            replace_existing_members,
+        )
+        .await?;
+        Ok::<_, AppError>(Some((outcome, unmatched)))
+    }
+    .await;
+
+    match result {
+        Ok(None) => return false,
+        Ok(Some((outcome, unmatched))) => {
+            let collection_id = outcome.id();
+            import_cache
+                .source_collection_targets
+                .insert(source_id, collection_id);
+            match outcome {
+                collections::CollectionUpsertOutcome::Created {
+                    member_count,
+                    deferred_count,
+                    ..
+                }
+                | collections::CollectionUpsertOutcome::Replaced {
+                    member_count,
+                    deferred_count,
+                    ..
+                } => {
+                    reporter.progress.imported += 1;
+                    reporter.progress.summary.collections.imported += 1;
+                    if deferred_count > 0 {
+                        reporter.progress.summary.collections.deferred += 1;
+                    }
+                    reporter.progress.message = if unmatched == 0 {
+                        format!("已导入合集：{name}（{member_count} 部）")
+                    } else {
+                        format!("已导入合集：{name}（{member_count} 部，{unmatched} 部未匹配）")
+                    };
+                }
+                collections::CollectionUpsertOutcome::PreservedIncomplete { .. } => {
+                    reporter.progress.skipped += 1;
+                    reporter.progress.summary.collections.skipped += 1;
+                    reporter.progress.message =
+                        format!("合集 {name} 存在未解析成员，已保留现有成员");
+                }
+            }
+            page_artwork.push((source_collection, collection_id));
+        }
+        Err(error) => {
+            reporter.progress.failed += 1;
+            reporter.progress.summary.collections.failed += 1;
+            *library_failed = true;
+            budget.record_item_processed(&mut reporter.progress);
+            reporter.progress.message = format!("合集 {name} 导入失败：{error}");
+            tracing::warn!(collection = %name, %error, "Emby collection import failed");
+        }
+    }
+    reporter.emit().await;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_collection_page_artwork(
+    state: &ApiState,
+    source: &SourceEmby,
+    page_artwork: Vec<(Value, i64)>,
+    imported_images: &Arc<ImportedImageCache>,
+    pass_total: usize,
+    collection_artwork_done: &mut usize,
+    budget: &mut LibraryProgressBudget,
+    library_failed: &mut bool,
+    cancel_rx: &mut ImportCancellation,
+    reporter: &mut ProgressReporter<'_>,
+) {
+    let artwork_results = futures_util::stream::iter(page_artwork.into_iter().map(
+        |(source_collection, collection_id)| {
+            let state = state.clone();
+            let source = source.clone();
+            let imported_images = Arc::clone(imported_images);
+            let name =
+                string_field(&source_collection, "Name").unwrap_or_else(|| "未命名合集".into());
+            async move {
+                let result = import_artwork(
+                    &state,
+                    &source,
+                    &source_collection,
+                    "Collection",
+                    collection_id,
+                    "Collection",
+                    collection_id,
+                    &imported_images,
+                )
+                .await;
+                (name, result)
+            }
+        },
+    ))
+    .buffer_unordered(IMPORT_IMAGE_CONCURRENCY);
+    tokio::pin!(artwork_results);
+    while let Some(Some((name, result))) = until_cancelled(cancel_rx, artwork_results.next()).await
+    {
+        *collection_artwork_done += 1;
+        budget.record_item_processed(&mut reporter.progress);
+        let msg = if let Err(error) = result {
+            reporter.progress.failed += 1;
+            reporter.progress.summary.collections.failed += 1;
+            *library_failed = true;
+            tracing::warn!(collection = %name, %error, "Emby import could not import collection artwork");
+            format!(
+                "合集图片导入失败 {name}（{} / {pass_total}）：{error}",
+                (*collection_artwork_done).min(pass_total)
+            )
+        } else {
+            format_collection_artwork_progress(&name, *collection_artwork_done, pass_total)
+        };
+        reporter
+            .progress
+            .enter_phase("artwork", Some(&name), Some("CollectionImage"), msg);
+        reporter.emit().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn import_collection_library(
     state: &ApiState,
     source: &SourceEmby,
@@ -1320,7 +1781,7 @@ async fn import_collection_library(
     job_id: Uuid,
     source_library_targets: &HashMap<String, i64>,
     import_cache: &mut MigrationImportCache,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) {
     if let Err(error) =
@@ -1344,46 +1805,17 @@ async fn import_collection_library(
         if is_cancelled(cancel_rx) {
             return;
         }
-        let start = match tracker.next_start() {
-            Ok(start) => start,
-            Err(error) => {
-                reporter.progress.failed += 1;
-                reporter.progress.summary.collections.failed += 1;
-                library_failed = true;
-                reporter.progress.message = format!("合集列表分页失败：{error}");
-                reporter.emit().await;
-                break;
-            }
+        let fetch = next_collection_page(source, source_library, &mut tracker);
+        let Some(result) = until_cancelled(cancel_rx, fetch).await else {
+            return;
         };
-        let page_res = tokio::select! {
-            biased;
-            _ = wait_cancelled(cancel_rx) => return,
-            res = source.collection_page(&source_library.item_id, start) => res,
-        };
-        let page = match page_res {
+        let (start, page, decision) = match result {
             Ok(page) => page,
-            Err(error) => {
+            Err(message) => {
                 reporter.progress.failed += 1;
                 reporter.progress.summary.collections.failed += 1;
                 library_failed = true;
-                reporter.progress.message = format!("合集列表读取失败：{error}");
-                tracing::warn!(
-                    library = %source_library.name,
-                    start_index = start,
-                    %error,
-                    "Emby import could not read a collection page"
-                );
-                reporter.emit().await;
-                break;
-            }
-        };
-        let decision = match tracker.record_page(&page.items, page.total) {
-            Ok(decision) => decision,
-            Err(error) => {
-                reporter.progress.failed += 1;
-                reporter.progress.summary.collections.failed += 1;
-                library_failed = true;
-                reporter.progress.message = format!("合集列表分页异常：{error}");
+                reporter.progress.message = message;
                 reporter.emit().await;
                 break;
             }
@@ -1403,200 +1835,40 @@ async fn import_collection_library(
             .max(start.saturating_add(page_len));
         let mut page_artwork = Vec::with_capacity(page_len);
         for source_collection in page.items {
-            if is_cancelled(cancel_rx) {
+            if is_cancelled(cancel_rx)
+                || !import_single_collection(
+                    state,
+                    source,
+                    source_collection,
+                    source_server_id,
+                    mappings,
+                    source_library_targets,
+                    import_cache,
+                    &mut budget,
+                    &mut library_failed,
+                    &mut page_artwork,
+                    cancel_rx,
+                    reporter,
+                )
+                .await
+            {
                 return;
             }
-            let name =
-                string_field(&source_collection, "Name").unwrap_or_else(|| "未命名合集".into());
-            let Some(source_id) = string_field(&source_collection, "Id") else {
-                reporter.progress.failed += 1;
-                reporter.progress.summary.collections.failed += 1;
-                library_failed = true;
-                budget.record_item_processed(&mut reporter.progress);
-                reporter.progress.enter_phase(
-                    "collection",
-                    Some(&name),
-                    Some("BoxSet"),
-                    format!("合集 {name} 缺少源 ID，已跳过"),
-                );
-                reporter.emit().await;
-                continue;
-            };
-            reporter.progress.enter_phase(
-                "collection",
-                Some(&name),
-                Some("BoxSet"),
-                format!("正在导入合集：{name}"),
-            );
-            reporter.emit().await;
-
-            let result = async {
-                let source_members = tokio::select! {
-                    biased;
-                    _ = wait_cancelled(cancel_rx) => return Ok(None),
-                    res = source.collection_members(&source_id) => res?,
-                };
-                let mut descriptors = Vec::with_capacity(source_members.len());
-                let mut unmatched = 0usize;
-                for member in &source_members {
-                    match SourceMediaDescriptor::from_value(member) {
-                        Some(desc) => descriptors.push(desc),
-                        None => unmatched += 1,
-                    }
-                }
-                tokio::select! {
-                    biased;
-                    _ = wait_cancelled(cancel_rx) => return Ok(None),
-                    res = ensure_series_providers(
-                        source,
-                        &descriptors,
-                        &mut import_cache.series_provider_ids,
-                    ) => res?,
-                }
-                let resolved = resolve_media_batch(
-                    state,
-                    source_server_id,
-                    &descriptors,
-                    mappings,
-                    &import_cache.source_item_targets,
-                    source_library_targets,
-                    &import_cache.series_provider_ids,
-                )
-                .await?;
-                let mut member_refs = Vec::with_capacity(resolved.len());
-                for maybe_ref in resolved {
-                    match maybe_ref {
-                        Some(r) => member_refs.push(r),
-                        None => unmatched += 1,
-                    }
-                }
-                let provider_ids = source_collection
-                    .get("ProviderIds")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let is_locked = source_collection
-                    .get("LockData")
-                    .or_else(|| source_collection.get("IsLocked"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let replace_existing_members = unmatched == 0;
-                let outcome = collections::upsert_imported_with_refs(
-                    &state.db,
-                    source_server_id,
-                    &source_id,
-                    &name,
-                    string_field(&source_collection, "Overview").as_deref(),
-                    &provider_ids,
-                    is_locked,
-                    &member_refs,
-                    replace_existing_members,
-                )
-                .await?;
-                Ok::<_, AppError>(Some((outcome, unmatched)))
-            }
-            .await;
-
-            match result {
-                Ok(None) => return,
-                Ok(Some((outcome, unmatched))) => {
-                    let collection_id = outcome.id();
-                    import_cache
-                        .source_collection_targets
-                        .insert(source_id.clone(), collection_id);
-                    match outcome {
-                        collections::CollectionUpsertOutcome::Created {
-                            member_count,
-                            deferred_count,
-                            ..
-                        }
-                        | collections::CollectionUpsertOutcome::Replaced {
-                            member_count,
-                            deferred_count,
-                            ..
-                        } => {
-                            reporter.progress.imported += 1;
-                            reporter.progress.summary.collections.imported += 1;
-                            if deferred_count > 0 {
-                                reporter.progress.summary.collections.deferred += 1;
-                            }
-                            reporter.progress.message = if unmatched == 0 {
-                                format!("已导入合集：{name}（{member_count} 部）")
-                            } else {
-                                format!(
-                                    "已导入合集：{name}（{member_count} 部，{unmatched} 部未匹配）"
-                                )
-                            };
-                        }
-                        collections::CollectionUpsertOutcome::PreservedIncomplete { .. } => {
-                            reporter.progress.skipped += 1;
-                            reporter.progress.summary.collections.skipped += 1;
-                            reporter.progress.message =
-                                format!("合集 {name} 存在未解析成员，已保留现有成员");
-                        }
-                    }
-                    page_artwork.push((source_collection, collection_id));
-                }
-                Err(error) => {
-                    reporter.progress.failed += 1;
-                    reporter.progress.summary.collections.failed += 1;
-                    library_failed = true;
-                    budget.record_item_processed(&mut reporter.progress);
-                    reporter.progress.message = format!("合集 {name} 导入失败：{error}");
-                    tracing::warn!(collection = %name, %error, "Emby collection import failed");
-                }
-            }
-            reporter.emit().await;
         }
 
-        let artwork_results = futures_util::stream::iter(page_artwork.into_iter().map(
-            |(source_collection, collection_id)| {
-                let state = state.clone();
-                let source = source.clone();
-                let imported_images = Arc::clone(&import_cache.imported_images);
-                let name =
-                    string_field(&source_collection, "Name").unwrap_or_else(|| "未命名合集".into());
-                async move {
-                    let result = import_artwork(
-                        &state,
-                        &source,
-                        &source_collection,
-                        "Collection",
-                        collection_id,
-                        "Collection",
-                        collection_id,
-                        &imported_images,
-                    )
-                    .await;
-                    (name, result)
-                }
-            },
-        ))
-        .buffer_unordered(IMPORT_IMAGE_CONCURRENCY);
-        tokio::pin!(artwork_results);
-        while let Some((name, result)) = tokio::select! {
-            biased;
-            _ = wait_cancelled(cancel_rx) => None,
-            next = artwork_results.next() => next,
-        } {
-            collection_artwork_done += 1;
-            budget.record_item_processed(&mut reporter.progress);
-            let msg = if let Err(error) = result {
-                reporter.progress.failed += 1;
-                reporter.progress.summary.collections.failed += 1;
-                library_failed = true;
-                tracing::warn!(collection = %name, %error, "Emby import could not import collection artwork");
-                format!(
-                    "合集图片导入失败 {name}（{} / {pass_total}）：{error}",
-                    collection_artwork_done.min(pass_total)
-                )
-            } else {
-                format_collection_artwork_progress(&name, collection_artwork_done, pass_total)
-            };
-            reporter
-                .progress
-                .enter_phase("artwork", Some(&name), Some("CollectionImage"), msg);
-            reporter.emit().await;
-        }
+        import_collection_page_artwork(
+            state,
+            source,
+            page_artwork,
+            &import_cache.imported_images,
+            pass_total,
+            &mut collection_artwork_done,
+            &mut budget,
+            &mut library_failed,
+            cancel_rx,
+            reporter,
+        )
+        .await;
 
         if is_cancelled(cancel_rx) {
             return;
@@ -1607,6 +1879,16 @@ async fn import_collection_library(
     }
 
     budget.finish(&mut reporter.progress);
+    finish_collection_library(reporter, source_library, library_failed).await;
+}
+
+async fn finish_collection_library(
+    reporter: &mut ProgressReporter<'_>,
+    source_library: &SourceLibrary,
+    library_failed: bool,
+) {
+    let state = reporter.state;
+    let job_id = reporter.job_id;
     if !library_failed {
         reporter.progress.summary.libraries.imported += 1;
         reporter.progress.enter_phase(
@@ -1651,7 +1933,7 @@ async fn import_users_stage(
     source_library_targets: &HashMap<String, i64>,
     user_mapping_by_source: &HashMap<String, Option<Uuid>>,
     extra_user_stages: usize,
-    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    cancel_rx: &ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) -> Vec<ResolvedMigrationUser> {
     let mut resolved_users = Vec::new();
@@ -1780,7 +2062,7 @@ async fn run_user_sync_stages(
     mappings: &[PathMapping],
     source_library_targets: &HashMap<String, i64>,
     import_cache: &mut MigrationImportCache,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) {
     if request.import_user_data {
