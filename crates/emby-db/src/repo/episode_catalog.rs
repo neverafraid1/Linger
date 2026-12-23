@@ -3,7 +3,6 @@
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
 use sqlx::{PgPool, Postgres, QueryBuilder};
-use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct RemoteEpisodeCatalogEntry {
@@ -17,7 +16,7 @@ pub struct RemoteEpisodeCatalogEntry {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct RemoteEpisodeCatalogRow {
-    pub series_id: Uuid,
+    pub series_id: i64,
     pub provider: String,
     pub season_number: i32,
     pub episode_number: i32,
@@ -29,7 +28,7 @@ pub struct RemoteEpisodeCatalogRow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::FromRow)]
 pub struct LocalEpisodeKey {
-    pub series_id: Uuid,
+    pub series_id: i64,
     pub season_number: i32,
     pub episode_number: i32,
 }
@@ -39,7 +38,7 @@ pub struct LocalEpisodeKey {
 /// failed lookup, preserving the last usable remote catalogue.
 pub async fn replace_series_catalog(
     pool: &PgPool,
-    series_id: Uuid,
+    series_id: i64,
     provider: &str,
     entries: &[RemoteEpisodeCatalogEntry],
 ) -> AppResult<()> {
@@ -48,7 +47,7 @@ pub async fn replace_series_catalog(
     // deleting/inserting `remote_episode_catalog` so PostgreSQL's implicit FK
     // `KEY SHARE` check never inverts lock order against Series hierarchy merge.
     let series_exists =
-        sqlx::query_scalar::<_, Uuid>("SELECT id FROM media_versions WHERE id = $1 FOR SHARE")
+        sqlx::query_scalar::<_, i64>("SELECT id FROM media_versions WHERE id = $1 FOR SHARE")
             .bind(series_id)
             .fetch_optional(&mut *transaction)
             .await?;
@@ -89,7 +88,7 @@ pub async fn replace_series_catalog(
 
 pub async fn get_for_series_ids(
     pool: &PgPool,
-    series_ids: &[Uuid],
+    series_ids: &[i64],
 ) -> AppResult<Vec<RemoteEpisodeCatalogRow>> {
     if series_ids.is_empty() {
         return Ok(Vec::new());
@@ -109,7 +108,7 @@ pub async fn get_for_series_ids(
 
 pub async fn local_episode_keys(
     pool: &PgPool,
-    series_ids: &[Uuid],
+    series_ids: &[i64],
 ) -> AppResult<Vec<LocalEpisodeKey>> {
     if series_ids.is_empty() {
         return Ok(Vec::new());

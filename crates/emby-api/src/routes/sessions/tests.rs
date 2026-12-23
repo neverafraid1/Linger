@@ -64,25 +64,22 @@ fn legacy_user_report_merges_query_and_body_fields() {
 #[test]
 fn playback_body_parser_is_tolerant_of_client_extra_fields() {
     let body = serde_json::json!({
-        "ItemId": "cab2e4f6-e1ef-4d35-b951-a294f47389fd",
+        "ItemId": 42,
         "PositionTicks": "12345",
         "IsPaused": "true",
         "EventName": "time_update",
         "PlayMethod": "ClientCustomMode",
         "RepeatMode": "RepeatNone",
         "NowPlayingQueue": [
-            { "Id": "cab2e4f6-e1ef-4d35-b951-a294f47389fd", "PlaylistItemId": 7 },
-            42
+            { "Id": 42, "PlaylistItemId": 7 },
+            "43"
         ],
         "UnknownYambyField": { "Nested": true }
     });
 
     let report = parse_playback_body(Bytes::from(body.to_string())).unwrap();
 
-    assert_eq!(
-        report.item_id.as_deref(),
-        Some("cab2e4f6-e1ef-4d35-b951-a294f47389fd")
-    );
+    assert_eq!(report.item_id.as_deref(), Some("42"));
     assert_eq!(report.position_ticks, Some(12345));
     assert_eq!(report.is_paused, Some(true));
     assert_eq!(

@@ -190,15 +190,14 @@ async fn load_user_lookup(
 ) -> AppResult<(HashMap<String, String>, HashMap<String, String>)> {
     let users = emby_db::repo::users::get_all(&state.db).await?;
     let user_ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
-    let images =
-        emby_db::repo::images::list_owner_primary_images(&state.db, "User", &user_ids).await?;
+    let images = emby_db::repo::images::list_user_primary_images(&state.db, &user_ids).await?;
     let mut name_map = HashMap::with_capacity(users.len());
     for u in users {
         name_map.insert(uuid_to_raw(u.id), u.name);
     }
     let mut image_tag_map = HashMap::with_capacity(images.len());
     for img in images {
-        image_tag_map.insert(uuid_to_raw(img.owner_id), img.tag);
+        image_tag_map.insert(uuid_to_raw(img.user_id), img.tag);
     }
     Ok((name_map, image_tag_map))
 }
@@ -484,7 +483,7 @@ async fn emby_user_activity(
             let ago_secs = (now - r.latest_date).num_seconds().max(0);
             let last_seen = format_emby_duration_summary(ago_secs, "just now");
             let total_play_time = format_emby_duration_summary(r.total_time_secs, "< 1m");
-            let item_id_num = r.latest_item_public_id.parse::<i64>().unwrap_or(0);
+            let item_id_num = r.latest_item_id.unwrap_or(0);
             json!({
                 "latest_date": r.latest_date.to_rfc3339(),
                 "user_id": r.user_id_raw,
@@ -554,7 +553,7 @@ async fn emby_user_playlist(
                 .cloned()
                 .unwrap_or_else(|| "unknown".into());
             let has_image = image_tags.contains_key(&r.user_id_raw);
-            let item_id_num = r.item_public_id.parse::<i64>().unwrap_or(0);
+            let item_id_num = r.item_id.unwrap_or(0);
             json!({
                 "date": r.play_date,
                 "time": r.play_time,
@@ -618,7 +617,7 @@ async fn emby_user_day_items(
             let local_started = r.started_at + tz_delta;
             json!({
                 "Time": local_started.format("%H:%M").to_string(),
-                "Id": r.item_public_id,
+                "Id": r.item_id.map(|id| id.to_string()).unwrap_or_default(),
                 "Name": r.item_name,
                 "Type": r.item_type,
                 "Client": r.client_name,
@@ -706,13 +705,13 @@ async fn emby_session_list(
     require_admin(&auth)?;
     let rows = state.active_sessions_snapshot().await?;
     let (user_names, image_tags) = load_user_lookup(&state).await?;
-    let item_ids: Vec<Uuid> = rows
+    let item_ids: Vec<i64> = rows
         .iter()
         .filter_map(|r| r.now_playing_item_id)
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let items_map: HashMap<Uuid, emby_db::models::MediaItemRow> = if item_ids.is_empty() {
+    let items_map: HashMap<i64, emby_db::models::MediaItemRow> = if item_ids.is_empty() {
         HashMap::new()
     } else {
         emby_db::repo::items::get_by_ids(&state.db, &item_ids)
@@ -741,7 +740,7 @@ async fn emby_session_list(
                 .and_then(|id| items_map.get(&id))
                 .map(|item| {
                     json!({
-                        "Id": item.public_id.to_string(),
+                        "Id": item.id.to_string(),
                         "Name": item.name,
                         "Type": item.r#type,
                         "RunTimeTicks": item.run_time_ticks,
@@ -990,7 +989,7 @@ async fn admin_summary(
                 .map(|r| {
                     json!({
                         "Label": r.label,
-                        "ItemId": r.item_public_id,
+                        "ItemId": r.item_id.map(|id| id.to_string()).unwrap_or_default(),
                         "Count": r.count,
                         "DurationSecs": r.time_secs,
                     })
@@ -1104,7 +1103,7 @@ async fn admin_history(
                 "StartedAt": r.started_at,
                 "UserId": r.user_id_raw,
                 "UserName": r.user_name,
-                "ItemId": r.item_public_id,
+                "ItemId": r.item_id.map(|id| id.to_string()).unwrap_or_default(),
                 "ItemType": r.item_type,
                 "ItemName": r.item_name,
                 "SeriesName": r.series_name,

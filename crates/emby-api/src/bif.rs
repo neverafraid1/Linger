@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 pub use emby_media::bif::{BifAsset, BifFrame, BifManifest, empty_bif_bytes};
 
-use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::access::can_access_library;
 use crate::state::ApiState;
 
@@ -25,20 +25,20 @@ pub async fn cached_bif_asset(
 }
 
 /// Resolves an item for BIF reads. Emby accepts well-formed but unknown item
-/// IDs and returns an empty BIF/thumbnail set; only a non-numeric, non-GUID
-/// identifier is a GUID parsing error.
+/// IDs and returns an empty BIF/thumbnail set; only a non-numeric identifier
+/// is a parsing error.
 pub async fn accessible_bif_item(
     state: &ApiState,
     user_id: Uuid,
     id: &str,
 ) -> AppResult<Option<emby_db::models::MediaItemRow>> {
-    if Uuid::parse_str(id).is_err() && id.parse::<i64>().is_err() {
+    if !is_well_formed_media_id(id) {
         return Err(AppError::PlainText {
             status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
         });
     }
-    let Some(item_id) = resolve_media_resource_id_cached(&state.inner, id).await? else {
+    let Some(item_id) = parse_media_id(id) else {
         return Ok(None);
     };
     let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {

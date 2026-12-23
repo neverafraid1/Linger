@@ -20,7 +20,7 @@ use crate::middleware::auth::{
     AuthenticatedUser, DEVICE_ACCESS_DENIED_MESSAGE, parse_emby_auth_headers,
     user_policy_allows_device,
 };
-use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::activity;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;

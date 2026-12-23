@@ -54,7 +54,7 @@ pub struct CachedAccountPolicy {
     pub scrobble_enabled: bool,
     pub sync_manual_playstate: bool,
     pub sync_favorites: bool,
-    pub excluded_library_ids: HashSet<Uuid>,
+    pub excluded_library_ids: HashSet<i64>,
 }
 
 impl CachedAccountPolicy {
@@ -274,7 +274,7 @@ impl QueuedWork {
         )
     }
 
-    fn playback_session_key(&self) -> Option<(Uuid, &str, Option<&str>)> {
+    fn playback_session_key(&self) -> Option<(i64, &str, Option<&str>)> {
         match &self.event {
             ScrobbleEvent::Playback {
                 item_id,
@@ -573,13 +573,13 @@ enum WorkBatch {
         generation: u64,
         policy: CachedAccountPolicy,
         played: bool,
-        items: Vec<(Uuid, DateTime<Utc>)>,
+        items: Vec<(i64, DateTime<Utc>)>,
     },
     FavoritesMerged {
         generation: u64,
         policy: CachedAccountPolicy,
         is_favorite: bool,
-        item_ids: Vec<Uuid>,
+        item_ids: Vec<i64>,
     },
 }
 
@@ -608,7 +608,7 @@ fn pop_next_batch(
             ..
         } => {
             let target_played = *played;
-            let mut merged: Vec<(Uuid, DateTime<Utc>)> =
+            let mut merged: Vec<(i64, DateTime<Utc>)> =
                 item_ids.iter().map(|id| (*id, *occurred_at)).collect();
             let generation = first.generation;
             let policy = first.policy;
@@ -768,7 +768,7 @@ async fn deliver_playback(
     scrobble_state: &ScrobbleState,
     policy: &CachedAccountPolicy,
     kind: ScrobblePlaybackKind,
-    item_id: Uuid,
+    item_id: i64,
     position_ticks: Option<i64>,
     run_time_ticks: Option<i64>,
     played_to_completion: bool,
@@ -869,10 +869,10 @@ async fn deliver_playstate_batch(
     scrobble_state: &ScrobbleState,
     policy: &CachedAccountPolicy,
     played: bool,
-    items: Vec<(Uuid, DateTime<Utc>)>,
+    items: Vec<(i64, DateTime<Utc>)>,
     rate_budget: Duration,
 ) {
-    let mut timestamp_by_id: HashMap<Uuid, DateTime<Utc>> = HashMap::new();
+    let mut timestamp_by_id: HashMap<i64, DateTime<Utc>> = HashMap::new();
     let mut unique_ids = Vec::new();
     for (id, at) in items {
         if timestamp_by_id.insert(id, at).is_none() {
@@ -998,7 +998,7 @@ async fn deliver_favorites_batch(
     scrobble_state: &ScrobbleState,
     policy: &CachedAccountPolicy,
     is_favorite: bool,
-    item_ids: Vec<Uuid>,
+    item_ids: Vec<i64>,
     rate_budget: Duration,
 ) {
     let targets =
@@ -1331,7 +1331,7 @@ mod tests {
 
     fn playback_work(
         user_id: Uuid,
-        item_id: Uuid,
+        item_id: i64,
         session_id: &str,
         kind: ScrobblePlaybackKind,
         pos: i64,
@@ -1356,7 +1356,7 @@ mod tests {
     #[test]
     fn coalesces_pause_unpause_only_within_same_session() {
         let user = Uuid::new_v4();
-        let item = Uuid::new_v4();
+        let item = 10_i64;
         let mut q = VecDeque::new();
 
         enqueue_with_coalescing(
@@ -1411,8 +1411,8 @@ mod tests {
     #[test]
     fn stop_supersedes_same_item_pause_but_preserves_other_episode_events() {
         let user = Uuid::new_v4();
-        let ep1 = Uuid::new_v4();
-        let ep2 = Uuid::new_v4();
+        let ep1 = 20_i64;
+        let ep2 = 21_i64;
         let mut q = VecDeque::new();
 
         enqueue_with_coalescing(
@@ -1447,17 +1447,17 @@ mod tests {
 
         enqueue_with_coalescing(
             &mut q,
-            playback_work(user, Uuid::new_v4(), "s1", ScrobblePlaybackKind::Pause, 10),
+            playback_work(user, 30, "s1", ScrobblePlaybackKind::Pause, 10),
             2,
         );
         enqueue_with_coalescing(
             &mut q,
-            playback_work(user, Uuid::new_v4(), "s2", ScrobblePlaybackKind::Start, 0),
+            playback_work(user, 31, "s2", ScrobblePlaybackKind::Start, 0),
             2,
         );
         let dropped = enqueue_with_coalescing(
             &mut q,
-            playback_work(user, Uuid::new_v4(), "s3", ScrobblePlaybackKind::Stop, 900),
+            playback_work(user, 32, "s3", ScrobblePlaybackKind::Stop, 900),
             2,
         );
 
@@ -1472,8 +1472,8 @@ mod tests {
     #[test]
     fn full_queue_start_does_not_evict_critical_stop() {
         let user = Uuid::new_v4();
-        let stop1 = Uuid::new_v4();
-        let stop2 = Uuid::new_v4();
+        let stop1 = 40_i64;
+        let stop2 = 41_i64;
         let mut q = VecDeque::new();
 
         enqueue_with_coalescing(
@@ -1488,7 +1488,7 @@ mod tests {
         );
         let dropped = enqueue_with_coalescing(
             &mut q,
-            playback_work(user, Uuid::new_v4(), "s3", ScrobblePlaybackKind::Start, 0),
+            playback_work(user, 42, "s3", ScrobblePlaybackKind::Start, 0),
             2,
         );
 

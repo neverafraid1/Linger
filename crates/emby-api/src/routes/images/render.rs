@@ -379,7 +379,7 @@ async fn write_rendered_cache_file(cache_path: &FsPath, data: &[u8]) {
 }
 
 pub(super) enum PlaceholderImage {
-    Library(Uuid),
+    Library(i64),
     Person(String),
 }
 
@@ -470,15 +470,15 @@ pub(super) fn decode_uploaded_image_body(body: &[u8]) -> AppResult<Vec<u8>> {
 /// deterministic fallback tag is valid when no explicit image row exists.
 pub async fn library_primary_image_tags(
     state: &ApiState,
-    library_ids: &[Uuid],
-) -> AppResult<std::collections::HashMap<Uuid, String>> {
+    library_ids: &[i64],
+) -> AppResult<std::collections::HashMap<i64, String>> {
     if library_ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
     let rows =
         emby_db::repo::images::list_owner_primary_tags(&state.db, "Library", library_ids, false)
             .await?;
-    let mut tags: std::collections::HashMap<Uuid, String> = rows.into_iter().collect();
+    let mut tags: std::collections::HashMap<i64, String> = rows.into_iter().collect();
     for library_id in library_ids {
         tags.entry(*library_id)
             .or_insert_with(|| library_fallback_primary_image_tag(*library_id));
@@ -488,7 +488,7 @@ pub async fn library_primary_image_tags(
 
 pub(super) async fn fallback_library_image_response(
     state: &ApiState,
-    library_id: Uuid,
+    library_id: i64,
     image_type: &str,
     index: i32,
     include_body: bool,
@@ -521,23 +521,25 @@ pub(super) async fn fallback_library_image_response(
     Some(image_bytes_response(data, &mime, &tag, include_body))
 }
 
-pub(super) fn library_fallback_primary_image_tag(library_id: Uuid) -> String {
+pub(super) fn library_fallback_primary_image_tag(library_id: i64) -> String {
     stable_tag(&format!("library-primary:{library_id}"))
 }
 
-pub(super) fn build_library_placeholder_png(library_id: Uuid) -> Vec<u8> {
-    let bytes = library_id.as_bytes();
+pub(super) fn build_library_placeholder_png(library_id: i64) -> Vec<u8> {
+    let tag = library_fallback_primary_image_tag(library_id);
+    let bytes = tag.as_bytes();
     let width = 512;
     let height = 288;
+    let byte = |idx: usize| bytes.get(idx).copied().unwrap_or(b'0');
     let base = [
-        36 + (bytes[0] % 80),
-        48 + (bytes[5] % 80),
-        60 + (bytes[10] % 80),
+        36 + (byte(0) % 80),
+        48 + (byte(5) % 80),
+        60 + (byte(10) % 80),
     ];
     let accent = [
-        96 + (bytes[3] % 120),
-        96 + (bytes[8] % 120),
-        96 + (bytes[13] % 120),
+        96 + (byte(3) % 120),
+        96 + (byte(8) % 120),
+        96 + (byte(13) % 120),
     ];
     let img = image::ImageBuffer::from_fn(width, height, |x, y| {
         let mix = (((x * 255) / width + (y * 255) / height) / 2) as u8;

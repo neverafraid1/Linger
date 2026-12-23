@@ -11,7 +11,7 @@ use crate::models::MediaItemRow;
 
 #[derive(Debug, Clone, Copy, sqlx::FromRow)]
 pub struct TvFolderCountRow {
-    pub item_id: Uuid,
+    pub item_id: i64,
     pub child_count: i64,
     pub recursive_item_count: i64,
     pub series_season_count: i64,
@@ -23,13 +23,13 @@ pub struct TvFolderCountRow {
 /// so TV folders can derive their folder path when not persisted directly.
 pub async fn get_tv_folder_child_paths(
     pool: &PgPool,
-    series_ids: &[Uuid],
-    season_ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, Option<String>>> {
+    series_ids: &[i64],
+    season_ids: &[i64],
+) -> AppResult<HashMap<i64, Option<String>>> {
     if series_ids.is_empty() && season_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = sqlx::query_as::<_, (Uuid, Option<String>)>(
+    let rows = sqlx::query_as::<_, (i64, Option<String>)>(
         r#"SELECT target.id AS item_id,
                   (
                       SELECT version.path FROM media_versions version
@@ -39,7 +39,7 @@ pub async fn get_tv_folder_child_paths(
                       ORDER BY entity.parent_index_number NULLS LAST, entity.index_number NULLS LAST, entity.sort_name ASC
                       LIMIT 1
                   ) AS child_path
-           FROM unnest($1::uuid[]) AS target(id)
+           FROM unnest($1::bigint[]) AS target(id)
            UNION ALL
            SELECT target.id AS item_id,
                   (
@@ -50,7 +50,7 @@ pub async fn get_tv_folder_child_paths(
                       ORDER BY entity.index_number NULLS LAST, entity.sort_name ASC
                       LIMIT 1
                   ) AS child_path
-           FROM unnest($2::uuid[]) AS target(id)"#,
+           FROM unnest($2::bigint[]) AS target(id)"#,
     )
     .bind(series_ids)
     .bind(season_ids)
@@ -63,12 +63,12 @@ pub async fn get_tv_folder_child_paths(
 /// denormalized `backdrop_image_tags` array is empty.
 pub async fn get_series_backdrop_tags(
     pool: &PgPool,
-    series_ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, Vec<String>>> {
+    series_ids: &[i64],
+) -> AppResult<HashMap<i64, Vec<String>>> {
     if series_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = sqlx::query_as::<_, (Uuid, Vec<String>)>(
+    let rows = sqlx::query_as::<_, (i64, Vec<String>)>(
         r#"SELECT version.id AS item_id,
                   ARRAY_AGG(image.tag ORDER BY image.image_index ASC) AS backdrop_tags
            FROM media_versions version
@@ -89,12 +89,12 @@ pub async fn get_series_backdrop_tags(
 /// `people` array is empty.
 pub async fn get_series_child_people(
     pool: &PgPool,
-    series_ids: &[Uuid],
-) -> AppResult<Vec<(Uuid, JsonValue)>> {
+    series_ids: &[i64],
+) -> AppResult<Vec<(i64, JsonValue)>> {
     if series_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, (Uuid, JsonValue)>(
+    let rows = sqlx::query_as::<_, (i64, JsonValue)>(
         r#"WITH ranked AS (
                SELECT entity.series_id AS item_id, entity.people,
                       row_number() OVER (
@@ -118,27 +118,27 @@ pub async fn get_series_child_people(
 /// `run_time_ticks` value.
 pub async fn get_tv_folder_avg_runtimes(
     pool: &PgPool,
-    series_ids: &[Uuid],
-    season_ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, Option<i64>>> {
+    series_ids: &[i64],
+    season_ids: &[i64],
+) -> AppResult<HashMap<i64, Option<i64>>> {
     if series_ids.is_empty() && season_ids.is_empty() {
         return Ok(HashMap::new());
     }
     #[derive(sqlx::FromRow)]
     struct RuntimeRow {
-        item_id: Uuid,
+        item_id: i64,
         run_time_ticks: Option<i64>,
     }
     let rows = sqlx::query_as::<_, RuntimeRow>(
         r#"SELECT target.id AS item_id, AVG(version.run_time_ticks)::BIGINT AS run_time_ticks
-           FROM unnest($1::uuid[]) AS target(id)
+           FROM unnest($1::bigint[]) AS target(id)
            LEFT JOIN media_entities entity
              ON entity.type = 'Episode' AND entity.series_id = target.id
            LEFT JOIN media_versions version ON version.entity_id = entity.id
            GROUP BY target.id
            UNION ALL
            SELECT target.id AS item_id, AVG(version.run_time_ticks)::BIGINT AS run_time_ticks
-           FROM unnest($2::uuid[]) AS target(id)
+           FROM unnest($2::bigint[]) AS target(id)
            LEFT JOIN media_entities entity
              ON entity.type = 'Episode' AND entity.season_id = target.id
            LEFT JOIN media_versions version ON version.entity_id = entity.id
@@ -161,11 +161,11 @@ pub async fn get_tv_folder_avg_runtimes(
 /// episodes never leak into folder counts or derived `Played` status.
 pub async fn get_tv_folder_counts(
     pool: &PgPool,
-    series_ids: &[Uuid],
-    season_ids: &[Uuid],
+    series_ids: &[i64],
+    season_ids: &[i64],
     user_id: Uuid,
     policy: crate::repo::VisibilityPolicy<'_>,
-) -> AppResult<HashMap<Uuid, TvFolderCountRow>> {
+) -> AppResult<HashMap<i64, TvFolderCountRow>> {
     let mut results = HashMap::with_capacity(series_ids.len() + season_ids.len());
     let normalized_tags = crate::repo::normalize_policy_tags(policy.blocked_tags);
     let policy_filter = crate::repo::policy_filter_sql("entity", "$3", "$4", "$5");
@@ -187,7 +187,7 @@ pub async fn get_tv_folder_counts(
                                   AND u.played = TRUE
                             )
                       )::BIGINT AS unplayed_item_count
-               FROM unnest($1::uuid[]) AS target(id)
+               FROM unnest($1::bigint[]) AS target(id)
                LEFT JOIN media_entities entity
                  ON entity.series_id = target.id
                 AND {policy_filter}
@@ -221,7 +221,7 @@ pub async fn get_tv_folder_counts(
                                 AND u.played = TRUE
                           )
                       )::BIGINT AS unplayed_item_count
-               FROM unnest($1::uuid[]) AS target(id)
+               FROM unnest($1::bigint[]) AS target(id)
                LEFT JOIN media_entities entity
                  ON entity.type = 'Episode'
                 AND (entity.parent_id = target.id OR entity.season_id = target.id)
@@ -247,15 +247,15 @@ pub async fn get_tv_folder_counts(
 /// populating root library folder `ChildCount`, filtered by viewer policy.
 pub async fn get_library_root_entity_counts(
     pool: &PgPool,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: crate::repo::VisibilityPolicy<'_>,
-) -> AppResult<HashMap<Uuid, (i64, i64, i64)>> {
+) -> AppResult<HashMap<i64, (i64, i64, i64)>> {
     if library_ids.is_empty() {
         return Ok(HashMap::new());
     }
     let normalized_tags = crate::repo::normalize_policy_tags(policy.blocked_tags);
     let policy_filter = crate::repo::policy_filter_sql("entity", "$2", "$3", "$4");
-    let rows: Vec<(Uuid, i64, i64, i64)> = sqlx::query_as(trusted_sql!(
+    let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(trusted_sql!(
         r#"SELECT entity.library_id,
                   COUNT(*) FILTER (WHERE entity.type = 'Movie') AS movie_count,
                   COUNT(*) FILTER (WHERE entity.type = 'Series') AS series_count,
@@ -283,8 +283,8 @@ pub async fn get_library_root_entity_counts(
 pub async fn get_next_up_for_series(
     pool: &PgPool,
     user_id: Uuid,
-    series_id: Uuid,
-    visible_library_ids: &[Uuid],
+    series_id: i64,
+    visible_library_ids: &[i64],
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     rating_limit: Option<i32>,
@@ -385,7 +385,7 @@ pub async fn get_next_up_for_series(
 pub async fn get_next_up_global(
     pool: &PgPool,
     user_id: Uuid,
-    visible_library_ids: &[Uuid],
+    visible_library_ids: &[i64],
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     rating_limit: Option<i32>,

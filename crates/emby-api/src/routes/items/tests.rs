@@ -107,21 +107,18 @@ fn root_and_in_memory_pages_preserve_embys_distinct_total_rules() {
 #[test]
 fn movie_versions_share_a_presentation_key_by_canonical_entity() {
     let server_id = "20b52ebe-8276-49b5-b1ce-e76f4f2f31a0";
-    let entity_id = Uuid::parse_str("6fc7ca7d-1f7a-48f2-8db9-e40b07e02724").unwrap();
+    let entity_id = 42_i64;
 
     let first = movie_entity_unique_key("80505", entity_id, "Movie", Some(server_id));
     let second = movie_entity_unique_key("80506", entity_id, "Movie", Some(server_id));
 
-    assert_eq!(
-        first,
-        "p-linlang-Movie-6fc7ca7d-1f7a-48f2-8db9-e40b07e02724-20b52ebe827649b5b1cee76f4f2f31a0"
-    );
+    assert_eq!(first, "p-linlang-Movie-42-20b52ebe827649b5b1cee76f4f2f31a0");
     assert_eq!(first, second);
 }
 
 #[test]
 fn movie_presentation_key_uses_canonical_entity_identity() {
-    let entity_id = Uuid::parse_str("6fc7ca7d-1f7a-48f2-8db9-e40b07e02724").unwrap();
+    let entity_id = 42_i64;
 
     assert_eq!(
         movie_entity_unique_key("episode-1", entity_id, "Episode", Some("server"),),
@@ -129,20 +126,15 @@ fn movie_presentation_key_uses_canonical_entity_identity() {
     );
     assert_eq!(
         movie_entity_unique_key("movie-1", entity_id, "Movie", Some("server")),
-        "p-linlang-Movie-6fc7ca7d-1f7a-48f2-8db9-e40b07e02724-server"
+        "p-linlang-Movie-42-server"
     );
     assert_eq!(
         movie_entity_unique_key("movie-1", entity_id, "Movie", None),
-        "p-linlang-Movie-6fc7ca7d-1f7a-48f2-8db9-e40b07e02724"
+        "p-linlang-Movie-42"
     );
     assert_eq!(
-        movie_entity_unique_key(
-            "movie-1",
-            Uuid::parse_str("6987ca7d-1f7a-48f2-8db9-e40b07e02724").unwrap(),
-            "Movie",
-            Some("server"),
-        ),
-        "p-linlang-Movie-6987ca7d-1f7a-48f2-8db9-e40b07e02724-server"
+        movie_entity_unique_key("movie-1", 99, "Movie", Some("server")),
+        "p-linlang-Movie-99-server"
     );
 }
 
@@ -184,14 +176,11 @@ fn local_media_source_name_keeps_literal_percent_sequences() {
 }
 
 #[test]
-fn intro_queue_accepts_emby_guid_or_numeric_item_ids() {
-    use crate::middleware::public_ids::is_well_formed_media_resource_id;
-    assert!(is_well_formed_media_resource_id("13"));
-    assert!(is_well_formed_media_resource_id("-1"));
-    assert!(is_well_formed_media_resource_id(
-        "00000000-0000-0000-0000-000000000000"
-    ));
-    assert!(!is_well_formed_media_resource_id("not-an-item"));
+fn intro_queue_accepts_emby_numeric_item_ids() {
+    use crate::resource_ids::is_well_formed_media_id;
+    assert!(is_well_formed_media_id("13"));
+    assert!(is_well_formed_media_id("-1"));
+    assert!(!is_well_formed_media_id("not-an-item"));
 }
 
 #[test]
@@ -541,8 +530,7 @@ fn user_non_recursive_items_requests_keep_emby_root_browse_mode() {
 fn global_items_ids_reserve_emby_system_roots() {
     let requested = parse_requested_item_ids(Some("2,1,1,999999999")).unwrap();
     assert!(requested.has_system_roots());
-    assert!(requested.has_virtual_people());
-    assert_eq!(requested.resources.len(), 0);
+    assert_eq!(requested.resources, vec![999_999_999]);
 
     let aggregate_only: ItemsQuery =
         serde_urlencoded::from_str("IncludeItemTypes=AggregateFolder").unwrap();
@@ -833,8 +821,8 @@ fn disabled_download_policy_overrides_item_download_capability() {
 
 #[test]
 fn requested_resource_positions_keep_the_first_duplicate() {
-    let first = Uuid::from_u128(1);
-    let second = Uuid::from_u128(2);
+    let first = 10_i64;
+    let second = 11_i64;
     let positions = requested_resource_positions(&[first, second, first]);
     assert_eq!(positions.get(&first), Some(&0));
     assert_eq!(positions.get(&second), Some(&1));
@@ -908,7 +896,7 @@ fn can_page_virtual_people_in_database_rejects_non_sql_sorts_and_exclude_ids() {
     );
 
     query.sort_by = Some("SortName".into());
-    query.exclude_ids = Some(vec![Uuid::new_v4()]);
+    query.exclude_ids = Some(vec![10]);
     assert!(
         !can_page_virtual_people_in_database(&query),
         "ExcludeItemIds must disable unfiltered SQL person paging"

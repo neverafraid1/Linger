@@ -295,7 +295,7 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
             "FriendlyName": "MoviePilot",
             "Enabled": true,
             "GroupItems": false,
-            "LibraryIds": [lib.public_id.to_string()],
+            "LibraryIds": [lib.id.to_string()],
             "EventIds": ["library.new", "playback.start"],
             "Options": {
                 "Url": hook_url,
@@ -311,7 +311,7 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
     assert_eq!(save_resp.status(), 200);
     let saved: Value = save_resp.json().await.unwrap();
     let saved_id = saved["Id"].as_str().unwrap().to_string();
-    assert_eq!(saved["LibraryIds"], json!([lib.public_id.to_string()]));
+    assert_eq!(saved["LibraryIds"], json!([lib.id.to_string()]));
     assert_eq!(saved["HasCustomHeaders"], true);
     assert_eq!(saved["CustomHeaderNames"], json!(["X-Webhook-Secret"]));
     assert!(
@@ -506,7 +506,7 @@ async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
 
     // 1. Playback sequence: start -> progress(false) -> pause(true) -> duplicate pause(true) -> unpause(EventName) -> stop(95%)
     let auth_hdr = emby_auth_header(&admin_token);
-    let ep_pub = ep_row.public_id.to_string();
+    let ep_pub = ep_row.id.to_string();
 
     assert_eq!(
         app.post("/Sessions/Playing")
@@ -622,11 +622,8 @@ async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
     // Verify MoviePilot fields, zero nulls, and STRM direct URL sanitization.
     let stop_payload = &playback_events[3].payload;
     assert_no_null_values(stop_payload, "stop");
-    assert_eq!(stop_payload["Item"]["Id"], ep_row.public_id.to_string());
-    assert_eq!(
-        stop_payload["Item"]["SeriesId"],
-        series_row.public_id.to_string()
-    );
+    assert_eq!(stop_payload["Item"]["Id"], ep_row.id.to_string());
+    assert_eq!(stop_payload["Item"]["SeriesId"], series_row.id.to_string());
     assert_eq!(stop_payload["Item"]["SeriesName"], "Breaking Bad");
     assert_eq!(stop_payload["Item"]["ParentIndexNumber"], 1);
     assert_eq!(stop_payload["Item"]["IndexNumber"], 1);
@@ -787,7 +784,7 @@ async fn test_webhooks_multiversion_playback_and_omitted_itemid_pause_stop() {
             "NotifierKey": "webhooks",
             "FriendlyName": "MV Scoped",
             "Enabled": true,
-            "LibraryIds": [lib.public_id.to_string()],
+            "LibraryIds": [lib.id.to_string()],
             "EventIds": ["playback.start", "playback.pause", "playback.stop"],
             "Options": {
                 "Url": hook_url,
@@ -804,12 +801,12 @@ async fn test_webhooks_multiversion_playback_and_omitted_itemid_pause_stop() {
         .to_string();
 
     // Start via 1080p canonical item ID, explicitly selecting the 4K MediaSourceId.
-    let ms_4k = format!("mediasource_{}", v4k.public_id);
+    let ms_4k = format!("mediasource_{}", v4k.id);
     assert_eq!(
         app.post("/Sessions/Playing")
             .header("X-Emby-Authorization", &auth_hdr)
             .json(&json!({
-                "ItemId": v1080.public_id.to_string(),
+                "ItemId": v1080.id.to_string(),
                 "MediaSourceId": ms_4k,
                 "PositionTicks": 0,
                 "PlaySessionId": "ps-mv-1",
@@ -919,7 +916,7 @@ async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no
     .unwrap();
     let movie = items::get_by_id(&pool, movie_id).await.unwrap().unwrap();
 
-    // 1. Passing a Movie public_id or a random nonexistent UUID in LibraryIds MUST return 400.
+    // 1. Passing a Movie ID or a random nonexistent UUID in LibraryIds MUST return 400.
     let bad_movie_lib = app
         .post("/Notifications/Services/Configured")
         .header("X-Emby-Authorization", &auth_hdr)
@@ -927,7 +924,7 @@ async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no
             "NotifierKey": "webhooks",
             "FriendlyName": "BadLibMovie",
             "Enabled": true,
-            "LibraryIds": [movie.public_id.to_string()],
+            "LibraryIds": [movie.id.to_string()],
             "EventIds": ["library.new"],
             "Options": { "Url": hook_url }
         }))
@@ -937,7 +934,7 @@ async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no
     assert_eq!(
         bad_movie_lib.status(),
         StatusCode::BAD_REQUEST,
-        "Movie public_id must be rejected in LibraryIds"
+        "Movie ID must be rejected in LibraryIds"
     );
 
     let bad_uuid_lib = app

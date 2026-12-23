@@ -130,20 +130,16 @@ pub(super) async fn get_user_item_access(
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Object reference not set to an instance of an object.".into(),
     })?;
-    let well_formed_resource_id =
-        Uuid::parse_str(&item_id).is_ok() || item_id.parse::<i64>().is_ok();
-    if !well_formed_resource_id {
+    if !is_well_formed_media_id(&item_id) {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
         });
     }
-    let resolved_item_id = resolve_media_resource_id_cached(&state, &item_id)
-        .await?
-        .ok_or_else(|| AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Object reference not set to an instance of an object.".into(),
-        })?;
+    let resolved_item_id = parse_media_id(&item_id).ok_or_else(|| AppError::PlainText {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "Object reference not set to an instance of an object.".into(),
+    })?;
     if emby_db::repo::items::get_by_id(&state.db, resolved_item_id)
         .await?
         .is_none()

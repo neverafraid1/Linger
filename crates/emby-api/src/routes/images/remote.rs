@@ -102,7 +102,7 @@ pub(super) async fn update_image_index(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let request_id = parse_image_owner_id(&state, &id).await?;
+    let request_id = parse_image_owner_id(&id)?;
     let owner = resolve_image_owner_result(&state, request_id).await?;
     let image_type = canonical_image_type(&image_type);
     let swapped = emby_db::repo::images::swap_owner_image_index(
@@ -147,7 +147,7 @@ pub(super) async fn update_image_from_url(
 pub(crate) async fn save_remote_image(
     state: &ApiState,
     owner_type: &'static str,
-    owner_id: Uuid,
+    owner_id: i64,
     image_type: &str,
     index: Option<i32>,
     url: &str,
@@ -387,7 +387,7 @@ pub(super) fn is_public_ipv6(address: Ipv6Addr) -> bool {
 pub(super) async fn clear_taxonomy_auto_image(
     state: &ApiState,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
     image_type: &str,
 ) -> AppResult<()> {
     if owner_type == "Genre" && image_type.eq_ignore_ascii_case("Primary") {

@@ -10,10 +10,9 @@ use axum::{
 use emby_core::error::{AppError, AppResult};
 use serde::Deserialize;
 use std::collections::HashSet;
-use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_item_id_cached;
+use crate::resource_ids::{is_well_formed_media_id, resolve_media_item_id_cached};
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -102,48 +101,21 @@ async fn remove_alternate_sources(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn parse_media_item_id_list(state: &ApiState, ids: Option<&str>) -> AppResult<Vec<Uuid>> {
-    enum ParsedId {
-        Uuid(Uuid),
-        Public(i64),
-    }
-
+async fn parse_media_item_id_list(state: &ApiState, ids: Option<&str>) -> AppResult<Vec<i64>> {
     let parsed = ids
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(|id| {
-            if let Ok(id) = Uuid::parse_str(id) {
-                Ok(ParsedId::Uuid(id))
-            } else if let Ok(id) = id.parse::<i64>() {
-                Ok(ParsedId::Public(id))
-            } else {
-                Err(AppError::PlainText {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    message: "Unrecognized Guid format.".into(),
-                })
-            }
+            id.parse::<i64>().map_err(|_| AppError::PlainText {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: "Unrecognized Guid format.".into(),
+            })
         })
         .collect::<AppResult<Vec<_>>>()?;
 
-    let public_ids = parsed
-        .iter()
-        .filter_map(|id| match id {
-            ParsedId::Public(id) => Some(*id),
-            ParsedId::Uuid(_) => None,
-        })
-        .collect::<Vec<_>>();
-    let resolved_public_ids =
-        emby_db::repo::public_ids::resolve_media_versions(&state.db, &public_ids).await?;
-    let direct_ids = parsed
-        .iter()
-        .filter_map(|id| match id {
-            ParsedId::Uuid(id) => Some(*id),
-            ParsedId::Public(_) => None,
-        })
-        .collect::<Vec<_>>();
-    let existing_direct_ids = emby_db::repo::items::existing_version_ids(&state.db, &direct_ids)
+    let existing_ids = emby_db::repo::items::existing_version_ids(&state.db, &parsed)
         .await?
         .into_iter()
         .collect::<HashSet<_>>();
@@ -151,14 +123,7 @@ async fn parse_media_item_id_list(state: &ApiState, ids: Option<&str>) -> AppRes
     let mut result = Vec::with_capacity(parsed.len());
     let mut seen = HashSet::new();
     for id in parsed {
-        let resolved = match id {
-            ParsedId::Uuid(id) if existing_direct_ids.contains(&id) => Some(id),
-            ParsedId::Uuid(_) => None,
-            ParsedId::Public(id) => resolved_public_ids.get(&id).copied(),
-        };
-        if let Some(id) = resolved
-            && seen.insert(id)
-        {
+        if existing_ids.contains(&id) && seen.insert(id) {
             result.push(id);
         }
     }
@@ -168,8 +133,8 @@ async fn parse_media_item_id_list(state: &ApiState, ids: Option<&str>) -> AppRes
 async fn resolve_media_item_id_or_compat_noop(
     state: &ApiState,
     id: &str,
-) -> AppResult<Option<Uuid>> {
-    if !is_media_id_syntactically_valid(id) {
+) -> AppResult<Option<i64>> {
+    if !is_well_formed_media_id(id) {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
@@ -178,20 +143,16 @@ async fn resolve_media_item_id_or_compat_noop(
     resolve_media_item_id_cached(&state.inner, id).await
 }
 
-fn is_media_id_syntactically_valid(id: &str) -> bool {
-    Uuid::parse_str(id).is_ok() || id.parse::<i64>().is_ok()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::is_media_id_syntactically_valid;
+    use crate::resource_ids::is_well_formed_media_id;
 
     #[test]
-    fn accepts_emby_numeric_and_guid_media_id_syntax() {
-        assert!(is_media_id_syntactically_valid("42"));
-        assert!(is_media_id_syntactically_valid(
+    fn accepts_emby_numeric_media_id_syntax() {
+        assert!(is_well_formed_media_id("42"));
+        assert!(!is_well_formed_media_id(
             "00000000-0000-0000-0000-000000000001"
         ));
-        assert!(!is_media_id_syntactically_valid("not-a-media-id"));
+        assert!(!is_well_formed_media_id("not-a-media-id"));
     }
 }

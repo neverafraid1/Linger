@@ -29,16 +29,16 @@ pub enum KeySyncMode {
 pub struct KeySyncExtra {
     /// `(old_key, target_entity_id)` pairs from non-conflicting source entities
     /// deleted during safe entity absorption.
-    pub absorbed_source_keys: Vec<(String, Uuid)>,
+    pub absorbed_source_keys: Vec<(String, i64)>,
     /// Season/Episode entities repointed from an absorbed Series into a
     /// surviving Series during safe `Enrich` absorption; their prior trusted
     /// coordinate keys migrate cleanly even if the surviving Series didn't copy
     /// the absorbed Series's weaker provider bindings.
-    pub repointed_descendant_ids: Vec<Uuid>,
+    pub repointed_descendant_ids: Vec<i64>,
     /// Specific entities inside `entity_ids` (e.g. repointed children of a
     /// re-identified or conflicted source Series) that MUST sync in
     /// [`KeySyncMode::Reidentify`] mode with zero state migration.
-    pub reidentify_entity_ids: Vec<Uuid>,
+    pub reidentify_entity_ids: Vec<i64>,
     /// Pre-mutation keys owned by a re-identified or conflicted source
     /// entity/descendant that MUST NEVER be migrated as aliases into the target.
     pub forbidden_source_keys: Vec<String>,
@@ -58,7 +58,7 @@ pub struct EntityUserDataKeys {
     pub alias_keys: Vec<String>,
 }
 
-pub fn entity_fallback_key(entity_id: Uuid) -> String {
+pub fn entity_fallback_key(entity_id: i64) -> String {
     format!("entity:{entity_id}")
 }
 
@@ -91,7 +91,7 @@ fn push_unique(candidates: &mut Vec<String>, seen: &mut HashSet<String>, key: St
 /// intentionally NOT added as an alias so re-identifying a Series never treats
 /// a stale `TmdbSeries` from the old show as a mergeable alias of the new show.
 pub fn derive_entity_user_data_keys(
-    entity_id: Uuid,
+    entity_id: i64,
     item_type: &str,
     provider_ids: &JsonValue,
     series_provider_ids: Option<&JsonValue>,
@@ -233,6 +233,32 @@ pub fn derive_entity_user_data_keys(
     }
 }
 
+/// Derives the initial `user_data_key` for an uninserted `media_entities` row.
+/// Returns `""` when no provider-backed key exists so PostgreSQL's `BEFORE INSERT`
+/// trigger automatically assigns `'entity:' || NEW.id::text` after allocating
+/// the identity primary key.
+pub fn derive_entity_user_data_key_for_insert(
+    item_type: &str,
+    provider_ids: &JsonValue,
+    series_provider_ids: Option<&JsonValue>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+) -> String {
+    let derived = derive_entity_user_data_keys(
+        0,
+        item_type,
+        provider_ids,
+        series_provider_ids,
+        parent_index_number,
+        index_number,
+    );
+    if is_entity_fallback_key(&derived.canonical_key) {
+        String::new()
+    } else {
+        derived.canonical_key
+    }
+}
+
 /// Determine which source keys may be safely merged into `new_keys.canonical_key`
 /// when an entity transitions from `old_key` to `new_keys`.
 ///
@@ -246,7 +272,7 @@ pub fn derive_entity_user_data_keys(
 ///   `KeySyncMode::Enrich`: returns candidate source keys (which `merge_content_keys_in_tx`
 ///   further restricts to keys with zero live `media_entities` references).
 pub fn collect_safe_merge_source_keys(
-    entity_id: Uuid,
+    entity_id: i64,
     old_key: &str,
     new_keys: &EntityUserDataKeys,
     mode: KeySyncMode,
@@ -311,8 +337,7 @@ pub fn cross_library_scopes_for_provider_ids(
     item_type: &str,
     provider_ids: &JsonValue,
 ) -> Vec<String> {
-    let derived =
-        derive_entity_user_data_keys(Uuid::nil(), item_type, provider_ids, None, Some(1), Some(1));
+    let derived = derive_entity_user_data_keys(0, item_type, provider_ids, None, Some(1), Some(1));
     let mut scopes = Vec::new();
     for key in std::iter::once(derived.canonical_key).chain(derived.alias_keys) {
         if let Some(scope) = cross_library_key_lock_scope(&key) {
@@ -353,8 +378,8 @@ struct LockedVersionEntity {
 
 async fn resolve_locked_version_entities(
     tx: &mut Transaction<'_, Postgres>,
-    version_ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, LockedVersionEntity>> {
+    version_ids: &[i64],
+) -> AppResult<HashMap<i64, LockedVersionEntity>> {
     if version_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -363,8 +388,8 @@ async fn resolve_locked_version_entities(
     unique_versions.sort_unstable();
     unique_versions.dedup();
 
-    // Tier 2a: lock versions in ascending UUID order and read live `entity_id`.
-    let version_entities: Vec<(Uuid, Uuid)> = sqlx::query_as(
+    // Tier 2a: lock versions in ascending ID order and read live `entity_id`.
+    let version_entities: Vec<(i64, i64)> = sqlx::query_as(
         r#"SELECT id, entity_id
              FROM media_versions
             WHERE id = ANY($1)
@@ -379,13 +404,13 @@ async fn resolve_locked_version_entities(
         return Ok(HashMap::new());
     }
 
-    let mut entity_ids: Vec<Uuid> = version_entities.iter().map(|(_, e)| *e).collect();
+    let mut entity_ids: Vec<i64> = version_entities.iter().map(|(_, e)| *e).collect();
     entity_ids.sort_unstable();
     entity_ids.dedup();
 
-    // Tier 2c: lock live entities in ascending UUID order.
-    let entity_rows: HashMap<Uuid, LockedVersionEntity> =
-        sqlx::query_as::<_, (Uuid, String, String, serde_json::Value)>(
+    // Tier 2c: lock live entities in ascending ID order.
+    let entity_rows: HashMap<i64, LockedVersionEntity> =
+        sqlx::query_as::<_, (i64, String, String, serde_json::Value)>(
             r#"SELECT id, user_data_key, type, provider_ids
                  FROM media_entities
                 WHERE id = ANY($1)
@@ -429,8 +454,8 @@ async fn resolve_locked_version_entities(
 /// provisional entity and silently drop user writes.
 pub async fn resolve_version_data_keys_locked(
     tx: &mut Transaction<'_, Postgres>,
-    version_ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, String>> {
+    version_ids: &[i64],
+) -> AppResult<HashMap<i64, String>> {
     let locked = resolve_locked_version_entities(tx, version_ids).await?;
     Ok(locked
         .into_iter()
@@ -441,7 +466,7 @@ pub async fn resolve_version_data_keys_locked(
 /// Convenience helper for single-version writes obeying Tier 2a -> Tier 2c.
 pub async fn resolve_single_version_data_key_locked(
     tx: &mut Transaction<'_, Postgres>,
-    version_id: Uuid,
+    version_id: i64,
 ) -> AppResult<Option<String>> {
     let mut map = resolve_version_data_keys_locked(tx, &[version_id]).await?;
     Ok(map.remove(&version_id))
@@ -512,7 +537,7 @@ pub enum ResolvedMediaRef {
     /// Local `media_versions.id` resolved under `resolve_version_data_keys_locked`,
     /// optionally verifying `media_type` & trusted `provider_ids` under Tier 2c lock.
     LocalVersion {
-        version_id: Uuid,
+        version_id: i64,
         expected: Option<ExpectedMediaIdentity>,
     },
     /// No local match was found before entering the transaction, but the source
@@ -534,7 +559,7 @@ pub enum ResolvedMediaRef {
 }
 
 impl ResolvedMediaRef {
-    pub fn local(version_id: Uuid) -> Self {
+    pub fn local(version_id: i64) -> Self {
         Self::LocalVersion {
             version_id,
             expected: None,
@@ -542,7 +567,7 @@ impl ResolvedMediaRef {
     }
 
     pub fn local_checked(
-        version_id: Uuid,
+        version_id: i64,
         media_type: impl Into<String>,
         trusted_providers: Vec<(String, String)>,
     ) -> Self {
@@ -571,11 +596,11 @@ impl ResolvedMediaRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateSelection {
     Empty,
-    Unique(Uuid),
+    Unique(i64),
     Ambiguous,
 }
 
-/// Selects a single version UUID from already conflict-filtered candidates
+/// Selects a single version ID from already conflict-filtered candidates
 /// `(version_id, library_id, user_data_key)`:
 /// - Returns `Empty` when no candidate survived filtering.
 /// - Returns `Ambiguous` when candidates span >1 distinct `user_data_key`.
@@ -583,14 +608,14 @@ pub enum CandidateSelection {
 ///   strictly as a tie-breaker among candidates sharing the SAME canonical key.
 pub fn select_unambiguous_candidate<'a, I>(
     candidates: I,
-    preferred_libraries: Option<&HashSet<Uuid>>,
+    preferred_libraries: Option<&HashSet<i64>>,
 ) -> CandidateSelection
 where
-    I: IntoIterator<Item = (Uuid, Option<Uuid>, &'a str)>,
+    I: IntoIterator<Item = (i64, Option<i64>, &'a str)>,
 {
     let mut distinct_udks: HashSet<&'a str> = HashSet::new();
-    let mut first_ver: Option<Uuid> = None;
-    let mut preferred_ver: Option<Uuid> = None;
+    let mut first_ver: Option<i64> = None;
+    let mut preferred_ver: Option<i64> = None;
     for (ver_id, lib_id, udk) in candidates {
         if first_ver.is_none() {
             first_ver = Some(ver_id);
@@ -612,9 +637,9 @@ where
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RefSlotState {
-    Local(Uuid),
+    Local(i64),
     DeferredPending,
-    DeferredPromoted(Uuid),
+    DeferredPromoted(i64),
     DeferredAmbiguous,
 }
 
@@ -700,7 +725,7 @@ async fn recheck_deferred_direct_providers(
     let providers: Vec<String> = queries.iter().map(|(_, p, _)| p.clone()).collect();
     let ext_ids: Vec<String> = queries.iter().map(|(_, _, e)| e.clone()).collect();
 
-    let landed: Vec<(String, String, String, Uuid, String, serde_json::Value)> = sqlx::query_as(
+    let landed: Vec<(String, String, String, i64, String, serde_json::Value)> = sqlx::query_as(
         r#"SELECT p.media_type, LOWER(p.provider), LOWER(p.external_id),
                   e.primary_version_id, e.user_data_key, e.provider_ids
              FROM UNNEST($1::text[], $2::text[], $3::text[]) AS q(media_type, provider, external_id)
@@ -718,7 +743,7 @@ async fn recheck_deferred_direct_providers(
     .fetch_all(&mut **tx)
     .await?;
 
-    type LandedEntity = (Uuid, String, serde_json::Value);
+    type LandedEntity = (i64, String, serde_json::Value);
     let mut by_key: HashMap<(String, String, String), Vec<LandedEntity>> = HashMap::new();
     for (mt, prov, ext, ver_id, udk, pids) in landed {
         by_key
@@ -828,7 +853,7 @@ async fn recheck_deferred_tv_children(
         String,
         Option<i32>,
         Option<i32>,
-        Uuid,
+        i64,
         String,
         serde_json::Value,
         serde_json::Value,
@@ -865,7 +890,7 @@ async fn recheck_deferred_tv_children(
     .fetch_all(&mut **tx)
     .await?;
 
-    type LandedChild = (Uuid, String, serde_json::Value, serde_json::Value);
+    type LandedChild = (i64, String, serde_json::Value, serde_json::Value);
     let mut by_child: HashMap<TvChildLookup, Vec<LandedChild>> = HashMap::new();
     for (prov, ext, ctype, p_idx, idx_num, ver_id, udk, series_pids, child_pids) in landed_children
     {
@@ -961,7 +986,7 @@ pub async fn resolve_media_refs_locked(
     recheck_deferred_tv_children(tx, refs, &mut slot_states).await?;
 
     // Tier 2a -> Tier 2c: lock all local and promoted versions under `FOR SHARE`.
-    let version_ids: Vec<Uuid> = slot_states
+    let version_ids: Vec<i64> = slot_states
         .iter()
         .filter_map(|s| match s {
             RefSlotState::Local(id) | RefSlotState::DeferredPromoted(id) => Some(*id),
@@ -1214,7 +1239,7 @@ pub async fn merge_content_keys_in_tx(
     // (aligning with `collections::add_items` and `collections::upsert_imported`,
     // which lock the parent collection before touching `collection_items`), then
     // re-read and migrate `collection_items` in ascending `(collection_id, data_key)` order.
-    let touched_collections: Vec<Uuid> = sqlx::query_scalar(
+    let touched_collections: Vec<i64> = sqlx::query_scalar(
         r#"SELECT id
              FROM collections
             WHERE id IN (
@@ -1269,7 +1294,7 @@ pub async fn merge_content_keys_in_tx(
 
     // 3. Repoint playlist_items obeying Tier 3a -> Tier 3b: lock affected parent
     // `playlists` rows in ascending `id` order before updating `playlist_items`.
-    let touched_playlists: Vec<Uuid> = sqlx::query_scalar(
+    let touched_playlists: Vec<i64> = sqlx::query_scalar(
         r#"SELECT id
              FROM playlists
             WHERE id IN (
@@ -1314,7 +1339,7 @@ pub async fn merge_content_keys_in_tx(
 /// (Tier 2c) before invoking this function.
 pub async fn sync_locked_entities_user_data_keys(
     tx: &mut Transaction<'_, Postgres>,
-    entity_ids: &[Uuid],
+    entity_ids: &[i64],
     extra: &KeySyncExtra,
     mode: KeySyncMode,
 ) -> AppResult<()> {
@@ -1324,7 +1349,7 @@ pub async fn sync_locked_entities_user_data_keys(
 
     #[derive(sqlx::FromRow)]
     struct EntityIdentityRow {
-        id: Uuid,
+        id: i64,
         r#type: String,
         provider_ids: JsonValue,
         user_data_key: String,
@@ -1342,8 +1367,8 @@ pub async fn sync_locked_entities_user_data_keys(
     all_query_ids.sort_unstable();
     all_query_ids.dedup();
 
-    let repointed_set: HashSet<Uuid> = extra.repointed_descendant_ids.iter().copied().collect();
-    let reidentify_set: HashSet<Uuid> = extra.reidentify_entity_ids.iter().copied().collect();
+    let repointed_set: HashSet<i64> = extra.repointed_descendant_ids.iter().copied().collect();
+    let reidentify_set: HashSet<i64> = extra.reidentify_entity_ids.iter().copied().collect();
     let forbidden_set: HashSet<&str> = extra
         .forbidden_source_keys
         .iter()
@@ -1372,7 +1397,7 @@ pub async fn sync_locked_entities_user_data_keys(
     let mut update_keys = Vec::new();
     let mut merge_old_keys = Vec::new();
     let mut merge_new_keys = Vec::new();
-    let mut final_key_by_entity: HashMap<Uuid, String> = HashMap::with_capacity(rows.len());
+    let mut final_key_by_entity: HashMap<i64, String> = HashMap::with_capacity(rows.len());
 
     for row in rows {
         let derived = derive_entity_user_data_keys(
@@ -1433,7 +1458,7 @@ pub async fn sync_locked_entities_user_data_keys(
         sqlx::query(
             r#"UPDATE media_entities entity
                   SET user_data_key = updated.new_key
-                 FROM UNNEST($1::uuid[], $2::text[]) AS updated(id, new_key)
+                 FROM UNNEST($1::bigint[], $2::text[]) AS updated(id, new_key)
                 WHERE entity.id = updated.id
                   AND entity.user_data_key IS DISTINCT FROM updated.new_key"#,
         )
@@ -1456,7 +1481,7 @@ pub async fn sync_locked_entities_user_data_keys(
 pub async fn merge_absorbed_entity_keys_into_target(
     tx: &mut Transaction<'_, Postgres>,
     source_keys: &[String],
-    target_entity_id: Uuid,
+    target_entity_id: i64,
 ) -> AppResult<()> {
     if source_keys.is_empty() {
         return Ok(());
@@ -1488,7 +1513,7 @@ mod tests {
 
     #[test]
     fn movie_derives_tmdb_over_imdb_over_tvdb_with_aliases() {
-        let id = Uuid::new_v4();
+        let id = 42_i64;
         let keys = derive_entity_user_data_keys(
             id,
             "Movie",
@@ -1533,7 +1558,7 @@ mod tests {
 
     #[test]
     fn movie_without_tmdb_falls_back_to_imdb_then_tvdb_then_entity() {
-        let id = Uuid::new_v4();
+        let id = 42_i64;
         let imdb = derive_entity_user_data_keys(
             id,
             "Movie",
@@ -1552,7 +1577,7 @@ mod tests {
 
     #[test]
     fn series_derives_tmdb_over_tvdb_over_imdb() {
-        let id = Uuid::new_v4();
+        let id = 42_i64;
         let keys = derive_entity_user_data_keys(
             id,
             "Series",
@@ -1570,7 +1595,7 @@ mod tests {
 
     #[test]
     fn season_prefers_parent_series_provider_and_ignores_stale_tmdb_series() {
-        let id = Uuid::new_v4();
+        let id = 42_i64;
         let new_series_ids = json!({ "Tmdb": "222" });
         let stale_season_ids = json!({ "Tmdb": "3572", "TmdbSeries": "111" });
         let keys = derive_entity_user_data_keys(
@@ -1591,7 +1616,7 @@ mod tests {
 
     #[test]
     fn episode_prefers_parent_series_provider_and_ignores_stale_tmdb_series() {
-        let id = Uuid::new_v4();
+        let id = 42_i64;
         let new_series_ids = json!({ "Tmdb": "222", "Tvdb": "888" });
         let stale_ep_ids = json!({
             "Tmdb": "62085",
@@ -1627,7 +1652,7 @@ mod tests {
 
     #[test]
     fn episode_uses_tmdb_series_fallback_only_when_parent_series_ids_absent() {
-        let id = Uuid::new_v4();
+        let id = 42_i64;
         let ep_ids = json!({ "Tmdb": "62085", "TmdbSeries": "1396" });
         let keys = derive_entity_user_data_keys(id, "Episode", &ep_ids, None, Some(1), Some(2));
         assert_eq!(keys.canonical_key, "episode:tmdb:1396:s1:e2");
@@ -1636,7 +1661,7 @@ mod tests {
 
     #[test]
     fn safe_merge_respects_mode_unchanged_key_and_reidentify_isolation() {
-        let id = Uuid::new_v4();
+        let id = 42_i64;
         let fallback = entity_fallback_key(id);
         let movie_b = EntityUserDataKeys {
             canonical_key: "movie:tmdb:222".into(),

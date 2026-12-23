@@ -85,7 +85,7 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
     let last_progress_sync = Arc::new(StdMutex::new((Instant::now(), 0.0_f32)));
 
     'libraries: for (library_id, mode, _count) in plans {
-        let mut cursor: Option<(chrono::DateTime<chrono::Utc>, Uuid)> = None;
+        let mut cursor: Option<(chrono::DateTime<chrono::Utc>, i64)> = None;
         loop {
             if *cancel_rx.borrow() {
                 break 'libraries;
@@ -176,8 +176,8 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
 /// metadata-provider side effect.
 pub async fn extract_new_video_previews(
     state: &AppState,
-    library_id: Uuid,
-    item_ids: &[Uuid],
+    library_id: i64,
+    item_ids: &[i64],
     cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
     let _run_permit = state
@@ -400,7 +400,7 @@ async fn extract_chapter_marker_images(
             data: json!({
                 "ItemsAdded": [],
                 "ItemsRemoved": [],
-                "ItemsUpdated": [row.public_id.to_string()],
+                "ItemsUpdated": [row.id.to_string()],
                 "FoldersAddedTo": [],
                 "FoldersRemovedFrom": [],
                 "IsEmpty": false,

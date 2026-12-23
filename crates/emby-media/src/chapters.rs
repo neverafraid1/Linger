@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use emby_core::error::{AppError, AppResult};
 use tracing::{debug, info, warn};
-use uuid::Uuid;
 
 use crate::process::force_direct_media_network;
 
@@ -117,7 +116,7 @@ pub async fn extract_chapter_images(
     media_path: &Path,
     ffprobe_path: &Path,
     cache_dir: &Path,
-    item_id: Uuid,
+    item_id: i64,
     cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<Vec<ChapterInfo>> {
     let mut chapters = probe_chapters(ffprobe_path, media_path).await?;

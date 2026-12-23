@@ -73,7 +73,7 @@ async fn tags_playlist_delete_and_root_parent_id_contracts() {
 
     // 1. Tags/Add and Tags/Delete with Emby NameIdPair objects
     let add_resp = app
-        .post(&format!("/Items/{}/Tags/Add", movie.public_id))
+        .post(&format!("/Items/{}/Tags/Add", movie.id))
         .header("X-Emby-Token", &token)
         .json(&json!({ "Tags": [{ "Name": "SciFi", "Id": "10" }] }))
         .send()
@@ -94,7 +94,7 @@ async fn tags_playlist_delete_and_root_parent_id_contracts() {
     );
 
     let del_resp = app
-        .post(&format!("/Items/{}/Tags/Delete", movie.public_id))
+        .post(&format!("/Items/{}/Tags/Delete", movie.id))
         .header("X-Emby-Token", &token)
         .json(&json!({ "Tags": [{ "Name": "SciFi" }] }))
         .send()
@@ -121,7 +121,7 @@ async fn tags_playlist_delete_and_root_parent_id_contracts() {
         .json(&json!({
             "Name": format!("M5 Playlist {suffix}"),
             "UserId": admin_id.simple().to_string(),
-            "Ids": movie.public_id.to_string(),
+            "Ids": movie.id.to_string(),
             "MediaType": "Video"
         }))
         .send()
@@ -261,7 +261,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         "Type": "Actor"
     }]);
 
-    let insert_movie = |lib: Uuid, title: String, path: String| {
+    let insert_movie = |lib: i64, title: String, path: String| {
         let people = people_json.clone();
         emby_db::repo::items::MediaItemInsert {
             name: title.clone(),
@@ -337,7 +337,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .post(&format!(
             "/Users/{}/PlayedItems/{}",
             admin_id.simple(),
-            movie_a1_row.public_id
+            movie_a1_row.id
         ))
         .header("X-Emby-Token", &token)
         .send()
@@ -350,7 +350,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .get(&format!(
             "/Movies/Recommendations?UserId={}&ParentId={}",
             admin_id.simple(),
-            lib_a_row.public_id
+            lib_a_row.id
         ))
         .header("X-Emby-Token", &token)
         .send()
@@ -366,11 +366,11 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .filter_map(|item| item["Id"].as_str().map(String::from))
         .collect();
     assert!(
-        all_rec_ids.contains(&movie_a2_row.public_id.to_string()),
+        all_rec_ids.contains(&movie_a2_row.id.to_string()),
         "Expected Lib A movie A2 in recommendations, got {all_rec_ids:?}"
     );
     assert!(
-        !all_rec_ids.contains(&movie_b1_row.public_id.to_string()),
+        !all_rec_ids.contains(&movie_b1_row.id.to_string()),
         "ParentId={lib_a} must not leak Lib B movie B1 into recommendations, got {all_rec_ids:?}"
     );
 
@@ -432,7 +432,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
 
     // 4. Local file Download Content-Disposition must expose filename only
     let dl_resp = app
-        .get(&format!("/Items/{}/Download", movie_a1_row.public_id))
+        .get(&format!("/Items/{}/Download", movie_a1_row.id))
         .header("X-Emby-Token", &token)
         .send()
         .await
@@ -499,7 +499,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .get(&format!(
             "/Users/{}/Items?ParentId={}&EnableUserData=false",
             admin_id.simple(),
-            col_row.public_id
+            col_row.id
         ))
         .header("X-Emby-Token", &token)
         .send()
@@ -517,7 +517,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .get(&format!(
             "/Users/{}/Items?ParentId={}&IncludeItemTypes=Series",
             admin_id.simple(),
-            col_row.public_id
+            col_row.id
         ))
         .header("X-Emby-Token", &token)
         .send()
@@ -538,19 +538,19 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
     emby_db::repo::playstate::set_favorite(&pool, admin_id, movie_a2, true)
         .await
         .unwrap();
-    let children = format!("/Users/{admin_id}/Items?ParentId={}", col_row.public_id);
+    let children = format!("/Users/{admin_id}/Items?ParentId={}", col_row.id);
     for (params, expected_count, expected_first) in [
-        ("Limit=1", 2, movie_a1_row.public_id),
-        ("Filters=IsFavorite", 1, movie_a2_row.public_id),
+        ("Limit=1", 2, movie_a1_row.id),
+        ("Filters=IsFavorite", 1, movie_a2_row.id),
         (
             "SortBy=IsFavorite&SortOrder=Descending&Limit=1",
             2,
-            movie_a2_row.public_id,
+            movie_a2_row.id,
         ),
         (
             "SortBy=IsFavorite&SortOrder=Descending&StartIndex=1",
             2,
-            movie_a1_row.public_id,
+            movie_a1_row.id,
         ),
         ("ExcludeItemTypes=Movie", 0, 0),
     ] {

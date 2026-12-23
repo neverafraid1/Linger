@@ -234,7 +234,7 @@ pub async fn access_token_for_session(
 pub async fn update_now_playing(
     pool: &PgPool,
     token: &str,
-    item_id: Option<Uuid>,
+    item_id: Option<i64>,
     position_ticks: Option<i64>,
 ) -> AppResult<()> {
     sqlx::query(
@@ -258,7 +258,7 @@ pub async fn update_now_playing(
 pub async fn clear_now_playing_if_matches(
     pool: &PgPool,
     token: &str,
-    expected_item_id: Option<Uuid>,
+    expected_item_id: Option<i64>,
 ) -> AppResult<bool> {
     let result = match expected_item_id {
         Some(expected) => {
@@ -297,7 +297,7 @@ pub async fn clear_now_playing_if_matches(
 /// resurrecting playback after the client stopped or switched to another item.
 pub async fn update_now_playing_positions_batch(
     pool: &PgPool,
-    updates: &[(String, Uuid, i64)],
+    updates: &[(String, i64, i64)],
 ) -> AppResult<u64> {
     if updates.is_empty() {
         return Ok(0);
@@ -307,7 +307,7 @@ pub async fn update_now_playing_positions_batch(
         .iter()
         .map(|(session_id, _, _)| session_id.clone())
         .collect();
-    let item_ids: Vec<Uuid> = updates.iter().map(|(_, item_id, _)| *item_id).collect();
+    let item_ids: Vec<i64> = updates.iter().map(|(_, item_id, _)| *item_id).collect();
     let positions: Vec<i64> = updates
         .iter()
         .map(|(_, _, position_ticks)| *position_ticks)
@@ -316,7 +316,7 @@ pub async fn update_now_playing_positions_batch(
     let result = sqlx::query(
         r#"WITH updates AS (
                 SELECT *
-                FROM UNNEST($1::text[], $2::uuid[], $3::bigint[])
+                FROM UNNEST($1::text[], $2::bigint[], $3::bigint[])
                     AS incoming(session_id, item_id, position_ticks)
             )
             UPDATE sessions AS session

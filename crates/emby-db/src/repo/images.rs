@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 #[derive(Debug, sqlx::FromRow)]
 struct StoredImagePath {
-    id: Uuid,
+    id: i64,
     path: String,
 }
 
@@ -34,7 +34,7 @@ const IMAGE_PRUNE_METADATA_CONCURRENCY: usize = 8;
 /// issuing millions of filesystem metadata calls during server startup.
 pub async fn prune_missing_files_for_entity(
     pool: &PgPool,
-    entity_id: Uuid,
+    entity_id: i64,
 ) -> Result<u64, sqlx::Error> {
     let rows: Vec<StoredImagePath> = sqlx::query_as(
         r#"SELECT i.id, i.path
@@ -76,7 +76,7 @@ pub async fn prune_missing_files_for_entity(
     let mut tx = pool.begin().await?;
     lock_image_owner(&mut tx, "Entity", entity_id).await?;
     let types: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM images i USING UNNEST($1::uuid[], $2::text[]) AS missing(id, path)
+        "DELETE FROM images i USING UNNEST($1::bigint[], $2::text[]) AS missing(id, path)
          WHERE i.id = missing.id AND i.path = missing.path AND i.owner_type = 'Entity'
            AND i.owner_id = $3 RETURNING i.image_type",
     )
@@ -94,10 +94,10 @@ pub async fn prune_missing_files_for_entity(
 /// Delete one image record after its file was observed missing at request time.
 pub async fn delete_missing_file_record(
     pool: &PgPool,
-    image_id: Uuid,
+    image_id: i64,
     observed_path: &str,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     lock_image_owner(&mut tx, owner_type, owner_id).await?;
@@ -120,10 +120,10 @@ pub async fn delete_missing_file_record(
 /// current `(image_tags, backdrop_image_tags)` JSONB columns.
 pub async fn get_entity_image_tags(
     pool: &PgPool,
-    version_id: Uuid,
+    version_id: i64,
 ) -> emby_core::error::AppResult<Option<(serde_json::Value, serde_json::Value)>> {
     let Some(entity_id) =
-        sqlx::query_scalar::<_, Uuid>("SELECT entity_id FROM media_versions WHERE id = $1")
+        sqlx::query_scalar::<_, i64>("SELECT entity_id FROM media_versions WHERE id = $1")
             .bind(version_id)
             .fetch_optional(pool)
             .await?
@@ -145,7 +145,7 @@ pub async fn get_entity_image_tags(
 /// cannot lose tags or race on `media_entities.image_tags`.
 async fn lock_entity_images_advisory(
     transaction: &mut Transaction<'_, Postgres>,
-    entity_id: Uuid,
+    entity_id: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("entity-images:{entity_id}"))
@@ -158,7 +158,7 @@ async fn lock_entity_images_advisory(
 async fn lock_image_owner(
     tx: &mut Transaction<'_, Postgres>,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
 ) -> Result<(), sqlx::Error> {
     let sql = match owner_type {
         "Entity" => {
@@ -168,7 +168,6 @@ async fn lock_image_owner(
         "Collection" => "SELECT id FROM collections WHERE id = $1 FOR NO KEY UPDATE",
         "Library" => "SELECT id FROM libraries WHERE id = $1 FOR NO KEY UPDATE",
         "Genre" => "SELECT id FROM taxonomy_items WHERE id = $1 FOR NO KEY UPDATE",
-        "User" => "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE",
         _ => {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(format!("owner-images:{owner_type}:{owner_id}"))
@@ -184,7 +183,7 @@ async fn lock_image_owner(
 async fn finish_image_deletion(
     tx: &mut Transaction<'_, Postgres>,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
     types: Vec<String>,
 ) -> Result<(), sqlx::Error> {
     if types.is_empty() {
@@ -221,7 +220,7 @@ async fn finish_image_deletion(
 
 async fn sync_entity_image_tags_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
-    entity_id: Uuid,
+    entity_id: i64,
 ) -> Result<(), sqlx::Error> {
     let rows: Vec<ImageTagRow> = sqlx::query_as(
         r#"SELECT image_type, tag
@@ -259,12 +258,12 @@ async fn sync_entity_image_tags_in_transaction(
 pub async fn list_owner_image_tags(
     pool: &PgPool,
     owner_type: &str,
-    owner_ids: &[Uuid],
-) -> emby_core::error::AppResult<Vec<(Uuid, String, String)>> {
+    owner_ids: &[i64],
+) -> emby_core::error::AppResult<Vec<(i64, String, String)>> {
     if owner_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(
         r#"SELECT owner_id, image_type, tag
            FROM images
            WHERE owner_type = $1 AND owner_id = ANY($2)
@@ -279,7 +278,7 @@ pub async fn list_owner_image_tags(
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct OwnerPrimaryImageRow {
-    pub owner_id: Uuid,
+    pub owner_id: i64,
     pub tag: String,
     pub width: Option<i32>,
     pub height: Option<i32>,
@@ -288,7 +287,7 @@ pub struct OwnerPrimaryImageRow {
 pub async fn list_owner_primary_images(
     pool: &PgPool,
     owner_type: &str,
-    owner_ids: &[Uuid],
+    owner_ids: &[i64],
 ) -> emby_core::error::AppResult<Vec<OwnerPrimaryImageRow>> {
     if owner_ids.is_empty() {
         return Ok(Vec::new());
@@ -311,7 +310,7 @@ pub async fn list_owner_primary_images(
 pub async fn get_owner_image(
     pool: &PgPool,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
     image_type: &str,
     image_index: i32,
 ) -> emby_core::error::AppResult<Option<crate::models::ImageRow>> {
@@ -332,7 +331,7 @@ pub async fn get_owner_image(
 pub async fn delete_owner_images(
     pool: &PgPool,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
     image_type: &str,
     image_index: Option<i32>,
 ) -> emby_core::error::AppResult<Vec<String>> {
@@ -360,7 +359,7 @@ pub async fn delete_owner_images(
 pub async fn list_owner_images_ordered(
     pool: &PgPool,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
 ) -> emby_core::error::AppResult<Vec<crate::models::ImageRow>> {
     let rows = sqlx::query_as::<_, crate::models::ImageRow>(
         r#"SELECT id, owner_id, owner_type, image_type, image_index, path, tag, width, height, size, format
@@ -387,7 +386,7 @@ pub async fn list_owner_images_ordered(
 pub async fn swap_owner_image_index(
     pool: &PgPool,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
     image_type: &str,
     index: i32,
     new_index: i32,
@@ -398,7 +397,7 @@ pub async fn swap_owner_image_index(
         return Ok(false);
     }
     lock_image_owner(&mut tx, owner_type, owner_id).await?;
-    let _: Vec<Uuid> = sqlx::query_scalar(
+    let _: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM images WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 ORDER BY image_index FOR UPDATE",
     )
     .bind(owner_type)
@@ -454,9 +453,9 @@ pub async fn swap_owner_image_index(
 pub async fn list_owner_primary_tags(
     pool: &PgPool,
     owner_type: &str,
-    owner_ids: &[Uuid],
+    owner_ids: &[i64],
     case_insensitive: bool,
-) -> emby_core::error::AppResult<Vec<(Uuid, String)>> {
+) -> emby_core::error::AppResult<Vec<(i64, String)>> {
     if owner_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -475,7 +474,7 @@ pub async fn list_owner_primary_tags(
              AND image_index = 0
              AND owner_id = ANY($2)"#
     };
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(sql)
+    let rows: Vec<(i64, String)> = sqlx::query_as(sql)
         .bind(owner_type)
         .bind(owner_ids)
         .fetch_all(pool)
@@ -486,7 +485,7 @@ pub async fn list_owner_primary_tags(
 pub async fn get_owner_image_path_and_tag(
     pool: &PgPool,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
     image_type: &str,
     image_index: i32,
 ) -> emby_core::error::AppResult<Option<(String, String)>> {
@@ -508,7 +507,7 @@ pub async fn get_owner_image_path_and_tag(
 pub async fn upsert_owner_image(
     pool: &PgPool,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
     image_type: &str,
     image_index: impl Into<Option<i32>>,
     path: &str,
@@ -560,7 +559,7 @@ pub async fn upsert_owner_image(
 async fn write_image(
     tx: &mut Transaction<'_, Postgres>,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
     image: &StagedImage,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -598,7 +597,7 @@ pub struct StagedImage {
 /// Replace only types with successful downloads and publish their tags atomically.
 pub async fn replace_entity_images(
     pool: &PgPool,
-    entity_id: Uuid,
+    entity_id: i64,
     images: &[StagedImage],
 ) -> Result<Vec<String>, sqlx::Error> {
     let types: Vec<_> = images
@@ -622,11 +621,242 @@ pub async fn replace_entity_images(
     Ok(paths)
 }
 
-/// List every cached artwork path currently referenced by either `images` or `people`
-/// for periodic orphaned-cache pruning.
+// ============================================================
+// Dedicated `user_images` table (UUID FK -> users(id))
+// ============================================================
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct UserPrimaryImageRow {
+    pub user_id: Uuid,
+    pub tag: String,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+}
+
+async fn lock_user_owner(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn compact_user_image_indices(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    image_type: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"WITH ranked AS (
+               SELECT id, row_number() OVER (ORDER BY image_index) AS n
+               FROM user_images WHERE user_id = $1 AND image_type = $2
+           )
+           UPDATE user_images i SET image_index = -ranked.n
+           FROM ranked WHERE i.id = ranked.id AND i.image_index <> ranked.n - 1"#,
+    )
+    .bind(user_id)
+    .bind(image_type)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE user_images SET image_index = -image_index - 1
+         WHERE user_id = $1 AND image_type = $2 AND image_index < 0",
+    )
+    .bind(user_id)
+    .bind(image_type)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_user_image(
+    pool: &PgPool,
+    user_id: Uuid,
+    image_type: &str,
+    image_index: i32,
+) -> emby_core::error::AppResult<Option<crate::models::UserImageRow>> {
+    let row = sqlx::query_as::<_, crate::models::UserImageRow>(
+        r#"SELECT id, user_id, image_type, image_index, path, tag, width, height, size, format
+           FROM user_images
+           WHERE user_id = $1 AND image_type = $2 AND image_index = $3"#,
+    )
+    .bind(user_id)
+    .bind(image_type)
+    .bind(image_index)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn get_user_image_path_and_tag(
+    pool: &PgPool,
+    user_id: Uuid,
+    image_type: &str,
+    image_index: i32,
+) -> emby_core::error::AppResult<Option<(String, String)>> {
+    let row = sqlx::query_as::<_, (String, String)>(
+        r#"SELECT path, tag FROM user_images
+           WHERE user_id = $1 AND image_type = $2 AND image_index = $3"#,
+    )
+    .bind(user_id)
+    .bind(image_type)
+    .bind(image_index)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn list_user_primary_images(
+    pool: &PgPool,
+    user_ids: &[Uuid],
+) -> emby_core::error::AppResult<Vec<UserPrimaryImageRow>> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<UserPrimaryImageRow> = sqlx::query_as(
+        r#"SELECT user_id, tag, width, height
+           FROM user_images
+           WHERE user_id = ANY($1)
+             AND lower(image_type) = 'primary'
+             AND image_index = 0"#,
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn list_user_images_ordered(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> emby_core::error::AppResult<Vec<crate::models::UserImageRow>> {
+    let rows = sqlx::query_as::<_, crate::models::UserImageRow>(
+        r#"SELECT id, user_id, image_type, image_index, path, tag, width, height, size, format
+           FROM user_images
+           WHERE user_id = $1
+           ORDER BY CASE lower(image_type)
+               WHEN 'primary' THEN 0
+               ELSE 100
+           END, image_index"#,
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_user_image(
+    pool: &PgPool,
+    user_id: Uuid,
+    image_type: &str,
+    image_index: impl Into<Option<i32>>,
+    path: &str,
+    tag: &str,
+    width: Option<i32>,
+    height: Option<i32>,
+    size: impl Into<Option<i64>>,
+    format: &str,
+) -> emby_core::error::AppResult<i32> {
+    let mut tx = pool.begin().await?;
+    lock_user_owner(&mut tx, user_id).await?;
+    let index = match image_index.into() {
+        Some(index) if index < 0 => {
+            return Err(emby_core::error::AppError::ValidationError(
+                "Invalid image index".into(),
+            ));
+        }
+        Some(index) => index,
+        None => {
+            sqlx::query_scalar(
+                "SELECT COALESCE(MAX(image_index) + 1, 0) FROM user_images
+                 WHERE user_id = $1 AND image_type = $2",
+            )
+            .bind(user_id)
+            .bind(image_type)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+    };
+    sqlx::query(
+        r#"INSERT INTO user_images (user_id, image_type, image_index, path, tag, width, height, size, format)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (user_id, image_type, image_index)
+           DO UPDATE SET path=$4, tag=$5, width=$6, height=$7, size=$8, format=$9"#,
+    )
+    .bind(user_id)
+    .bind(image_type)
+    .bind(index)
+    .bind(path)
+    .bind(tag)
+    .bind(width)
+    .bind(height)
+    .bind(size.into())
+    .bind(format)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(index)
+}
+
+pub async fn delete_user_images(
+    pool: &PgPool,
+    user_id: Uuid,
+    image_type: &str,
+    image_index: Option<i32>,
+) -> emby_core::error::AppResult<Vec<String>> {
+    let mut tx = pool.begin().await?;
+    lock_user_owner(&mut tx, user_id).await?;
+    let paths: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM user_images WHERE user_id = $1 AND image_type = $2
+         AND ($3::int IS NULL OR image_index = $3) RETURNING path",
+    )
+    .bind(user_id)
+    .bind(image_type)
+    .bind(image_index)
+    .fetch_all(&mut *tx)
+    .await?;
+    if image_index.is_some() && !paths.is_empty() {
+        compact_user_image_indices(&mut tx, user_id, image_type).await?;
+    }
+    tx.commit().await?;
+    Ok(paths)
+}
+
+pub async fn delete_missing_user_image_record(
+    pool: &PgPool,
+    image_id: i64,
+    observed_path: &str,
+    user_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_user_owner(&mut tx, user_id).await?;
+    let types: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM user_images WHERE id = $1 AND user_id = $2 AND path = $3 RETURNING image_type",
+    )
+    .bind(image_id)
+    .bind(user_id)
+    .bind(observed_path)
+    .fetch_all(&mut *tx)
+    .await?;
+    let removed = !types.is_empty();
+    for image_type in types {
+        compact_user_image_indices(&mut tx, user_id, &image_type).await?;
+    }
+    tx.commit().await?;
+    Ok(removed)
+}
+
+/// List every cached artwork path currently referenced by `images`, `user_images`,
+/// or `people` for periodic orphaned-cache pruning.
 pub async fn list_all_referenced_paths(pool: &PgPool) -> emby_core::error::AppResult<Vec<String>> {
     let paths: Vec<String> = sqlx::query_scalar(
         r#"SELECT path FROM images
+           UNION ALL
+           SELECT path FROM user_images
            UNION ALL
            SELECT image_path FROM people
             WHERE image_path IS NOT NULL AND image_path <> ''"#,

@@ -4,7 +4,7 @@ pub(super) async fn import_item_artwork(
     state: &ApiState,
     source: &SourceEmby,
     source_item: &Value,
-    target_id: Uuid,
+    target_id: i64,
     imported_images: &Arc<ImportedImageCache>,
 ) -> AppResult<()> {
     let Some(entity_id) = items::entity_id_for_version(&state.db, target_id).await? else {
@@ -33,9 +33,9 @@ pub(super) async fn import_artwork(
     source: &SourceEmby,
     source_item: &Value,
     owner_type: &'static str,
-    owner_id: Uuid,
+    owner_id: i64,
     identity_type: &'static str,
-    identity_id: Uuid,
+    identity_id: i64,
     imported_images: &Arc<ImportedImageCache>,
 ) -> AppResult<()> {
     let source_id = string_field(source_item, "Id")
@@ -128,7 +128,7 @@ pub(super) async fn import_library_artwork(
     state: &ApiState,
     source: &SourceEmby,
     source_library: &SourceLibrary,
-    library_id: Uuid,
+    library_id: i64,
 ) -> AppResult<()> {
     if let Some(image) = source
         .image(
@@ -231,7 +231,7 @@ pub(super) async fn prepare_people(
         for (source_id, _, _, identity, _) in &staged {
             cache.identities.insert(source_id.clone(), identity.clone());
             if let Some(row) = rows.get(identity) {
-                cache.public_ids.insert(source_id.clone(), row.public_id);
+                cache.person_ids.insert(source_id.clone(), row.id);
             }
         }
         let completed = futures_util::stream::iter(staged.into_iter().map(
@@ -412,8 +412,8 @@ pub(super) fn normalized_people(
                 "Type": string_field(person, "Type").unwrap_or_default(),
                 "SortOrder": i32_field(person, "SortOrder").unwrap_or(index as i32),
             });
-            if let Some(public_id) = source_id.as_deref().and_then(|id| cache.public_ids.get(id)) {
-                credit["PublicId"] = json!(public_id.to_string());
+            if let Some(person_id) = source_id.as_deref().and_then(|id| cache.person_ids.get(id)) {
+                credit["PublicId"] = json!(person_id.to_string());
             }
             Some(credit)
         })
@@ -488,7 +488,7 @@ pub(super) async fn import_user(
     source: &SourceEmby,
     source_user: &SourceUser,
     source_server_id: &str,
-    source_library_targets: &HashMap<String, Uuid>,
+    source_library_targets: &HashMap<String, i64>,
     explicit_target_user_id: Option<Uuid>,
 ) -> AppResult<UserImportOutcome> {
     // 1. Explicit mapping to an existing Linlang user: NEVER mutate credentials,
@@ -580,9 +580,8 @@ pub(super) async fn import_user_image(
     let Some(image) = source.image("Users", &source_user.id, "Primary", 0).await? else {
         return Ok(());
     };
-    images::save_image_bytes(
+    images::save_user_image_bytes(
         state,
-        "User",
         user_id,
         "Primary",
         0,
@@ -592,20 +591,20 @@ pub(super) async fn import_user_image(
     .await
 }
 
-fn map_library_id_list(entries: &[Value], mappings: &HashMap<String, Uuid>) -> Vec<Value> {
+fn map_library_id_list(entries: &[Value], mappings: &HashMap<String, i64>) -> Vec<Value> {
     let mut out = Vec::with_capacity(entries.len());
     let mut seen = HashSet::new();
     for source_id in entries.iter().filter_map(Value::as_str) {
         if let Some(library_id) = lookup_source_library_target(mappings, source_id)
             && seen.insert(library_id)
         {
-            out.push(Value::String(library_id.simple().to_string()));
+            out.push(Value::String(library_id.to_string()));
         }
     }
     out
 }
 
-pub(super) fn rewrite_user_library_policy(policy: &mut Value, mappings: &HashMap<String, Uuid>) {
+pub(super) fn rewrite_user_library_policy(policy: &mut Value, mappings: &HashMap<String, i64>) {
     let Some(policy) = policy.as_object_mut() else {
         return;
     };
@@ -632,7 +631,7 @@ pub(super) fn rewrite_user_library_policy(policy: &mut Value, mappings: &HashMap
     }
     // `BlockedMediaFolders` is an Emby compatibility field that may hold either
     // library IDs/GUIDs or library names (used by external bots/plugins).
-    // Rewrite recognized IDs to Linlang GUIDs while preserving unmapped names.
+    // Rewrite recognized IDs to Linlang library IDs while preserving unmapped names.
     if let Some(blocked) = policy
         .get("BlockedMediaFolders")
         .and_then(Value::as_array)
@@ -642,7 +641,7 @@ pub(super) fn rewrite_user_library_policy(policy: &mut Value, mappings: &HashMap
         for entry in blocked {
             if let Some(raw) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 let value = lookup_source_library_target(mappings, raw)
-                    .map(|id| id.simple().to_string())
+                    .map(|id| id.to_string())
                     .unwrap_or_else(|| raw.to_string());
                 if !rewritten
                     .iter()
@@ -658,7 +657,7 @@ pub(super) fn rewrite_user_library_policy(policy: &mut Value, mappings: &HashMap
 
 pub(super) fn rewrite_user_library_configuration(
     configuration: &mut Value,
-    mappings: &HashMap<String, Uuid>,
+    mappings: &HashMap<String, i64>,
 ) {
     let Some(configuration) = configuration.as_object_mut() else {
         return;

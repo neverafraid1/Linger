@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_cached;
+use crate::resource_ids::{parse_media_id, resolve_media_resource_kind_cached};
 use crate::state::ApiState;
 use crate::webhooks::{
     NOTIFIER_KEY, SERVICE_NAME, SETUP_MODULE_URL, UserNotificationInfo, WEBHOOK_PLUGIN_ID,
@@ -104,11 +104,7 @@ async fn list_configured_notifications(
         emby_db::repo::notifications::list_all(&state.db).await?
     };
 
-    let library_public_ids = load_library_public_id_map(&state).await?;
-    let infos: Vec<UserNotificationInfo> = rows
-        .iter()
-        .map(|row| row_to_notification_info(row, &library_public_ids))
-        .collect();
+    let infos: Vec<UserNotificationInfo> = rows.iter().map(row_to_notification_info).collect();
     Ok(Json(infos))
 }
 
@@ -131,8 +127,7 @@ async fn save_configured_notification(
     let saved = emby_db::repo::notifications::upsert(&state.db, &entry).await?;
     state.webhooks.reload(&state.inner).await?;
 
-    let library_public_ids = load_library_public_id_map(&state).await?;
-    Ok(Json(row_to_notification_info(&saved, &library_public_ids)))
+    Ok(Json(row_to_notification_info(&saved)))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -299,18 +294,7 @@ async fn clear_webhook_deliveries(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn load_library_public_id_map(state: &ApiState) -> AppResult<HashMap<Uuid, String>> {
-    let libs = emby_db::repo::libraries::get_all(&state.db).await?;
-    Ok(libs
-        .into_iter()
-        .map(|lib| (lib.id, lib.public_id.to_string()))
-        .collect())
-}
-
-fn row_to_notification_info(
-    row: &UserNotificationRow,
-    library_public_ids: &HashMap<Uuid, String>,
-) -> UserNotificationInfo {
+fn row_to_notification_info(row: &UserNotificationRow) -> UserNotificationInfo {
     let options: HashMap<String, String> = row
         .options
         .as_object()
@@ -333,16 +317,7 @@ fn row_to_notification_info(
     custom_header_names.sort();
     let has_custom_headers = (!custom_header_names.is_empty()).then_some(true);
 
-    let library_ids = row
-        .library_ids
-        .iter()
-        .map(|lib_id| {
-            library_public_ids
-                .get(lib_id)
-                .cloned()
-                .unwrap_or_else(|| lib_id.to_string())
-        })
-        .collect();
+    let library_ids = row.library_ids.iter().map(ToString::to_string).collect();
 
     UserNotificationInfo {
         notifier_key: row.notifier_key.clone(),
@@ -554,25 +529,28 @@ fn parse_uuid_list(values: &[String], field: &str) -> AppResult<Vec<Uuid>> {
     Ok(parsed)
 }
 
-async fn resolve_library_ids(state: &ApiState, values: &[String]) -> AppResult<Vec<Uuid>> {
+async fn resolve_library_ids(state: &ApiState, values: &[String]) -> AppResult<Vec<i64>> {
     let mut resolved = Vec::with_capacity(values.len());
     for raw in values {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let resource = resolve_media_resource_cached(&state.inner, trimmed)
+        let id = parse_media_id(trimmed).ok_or_else(|| {
+            AppError::ValidationError(format!("Unknown library ID '{trimmed}' in LibraryIds"))
+        })?;
+        let kind = resolve_media_resource_kind_cached(&state.inner, id)
             .await?
             .ok_or_else(|| {
                 AppError::ValidationError(format!("Unknown library ID '{trimmed}' in LibraryIds"))
             })?;
-        if resource.kind != MediaResourceKind::Library {
+        if kind != MediaResourceKind::Library {
             return Err(AppError::ValidationError(format!(
                 "Resource '{trimmed}' in LibraryIds is not a library"
             )));
         }
-        if !resolved.contains(&resource.id) {
-            resolved.push(resource.id);
+        if !resolved.contains(&id) {
+            resolved.push(id);
         }
     }
     Ok(resolved)

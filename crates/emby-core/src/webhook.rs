@@ -84,7 +84,7 @@ impl TaskWebhookKind {
 /// payloads retain full Emby/MoviePilot item identity after removal.
 #[derive(Debug, Clone)]
 pub struct DeletedItemSummary {
-    pub public_id: i64,
+    pub id: i64,
     pub name: String,
     pub item_type: String,
     pub path: Option<String>,
@@ -101,18 +101,18 @@ pub struct DeletedItemSummary {
 #[derive(Debug, Clone)]
 pub enum WebhookEvent {
     LibraryNew {
-        library_id: Uuid,
-        item_ids: Vec<Uuid>,
+        library_id: i64,
+        item_ids: Vec<i64>,
     },
     LibraryDeleted {
-        library_id: Uuid,
+        library_id: i64,
         items: Vec<DeletedItemSummary>,
     },
     Playback {
         kind: PlaybackWebhookKind,
         user_id: Option<Uuid>,
-        item_id: Uuid,
-        library_id: Option<Uuid>,
+        item_id: i64,
+        library_id: Option<i64>,
         session_id: String,
         device_id: String,
         position_ticks: Option<i64>,
@@ -123,8 +123,8 @@ pub enum WebhookEvent {
     ItemUserData {
         kind: ItemUserDataWebhookKind,
         user_id: Uuid,
-        item_id: Uuid,
-        library_id: Option<Uuid>,
+        item_id: i64,
+        library_id: Option<i64>,
         device_id: String,
         is_favorite: Option<bool>,
     },

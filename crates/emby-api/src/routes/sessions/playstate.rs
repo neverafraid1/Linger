@@ -24,7 +24,7 @@ fn resolve_reporting_play_method(
     reported: Option<&emby_dto::enums::PlayMethod>,
     play_session_id: Option<&str>,
     device_id: &str,
-    item_id: Option<Uuid>,
+    item_id: Option<i64>,
 ) -> Option<String> {
     if let Some(method) = reported {
         let label = match method {
@@ -64,7 +64,7 @@ pub(super) fn playback_user_id(
 async fn resolve_playback_media_item(
     state: &ApiState,
     playback_user: Option<Uuid>,
-    item_id: Uuid,
+    item_id: i64,
     media_source_id: Option<&str>,
 ) -> AppResult<Option<emby_db::models::MediaItemRow>> {
     let item = if let Some(user_id) = playback_user {
@@ -82,10 +82,10 @@ async fn resolve_playback_media_item(
         return Ok(Some(item));
     };
     // Resolve the exact physical version when MediaSourceId matches a sibling
-    // version of this entity in the same library (both `mediasource_<public_id>`
-    // / `media_sources[*].Id` and legacy version UUID/public_id forms). Fall
-    // back to the authorized item rather than rejecting playback reports from
-    // clients that send opaque or stale MediaSourceId values.
+    // version of this entity in the same library (either `mediasource_<id>` /
+    // `media_sources[*].Id` or a direct decimal version ID). Fall back to the
+    // authorized item rather than rejecting playback reports from clients that
+    // send opaque or stale MediaSourceId values.
     if let Some(source_item) =
         emby_db::repo::items::get_by_entity_media_source_id(&state.db, item.entity_id, ms_id)
             .await?
@@ -93,10 +93,8 @@ async fn resolve_playback_media_item(
     {
         return Ok(Some(source_item));
     }
-    let alt_version = if let Ok(uuid) = Uuid::parse_str(ms_id) {
-        emby_db::repo::items::get_by_id(&state.db, uuid).await?
-    } else if let Ok(public_id) = ms_id.parse::<i64>() {
-        emby_db::repo::items::get_by_public_id(&state.db, public_id).await?
+    let alt_version = if let Some(alt_id) = parse_media_id(ms_id) {
+        emby_db::repo::items::get_by_id(&state.db, alt_id).await?
     } else {
         None
     };
@@ -111,14 +109,14 @@ async fn resolve_playback_media_item(
 
 struct ResolvedStoppedSnapshot {
     stopped_item_path: Option<String>,
-    resolved_item_id: Uuid,
-    library_id: Option<Uuid>,
+    resolved_item_id: i64,
+    library_id: Option<i64>,
     run_time_ticks: Option<i64>,
     scrobble_already_completed: bool,
 }
 
 fn resolve_stopped_snapshot(
-    item_id: Uuid,
+    item_id: i64,
     item: Option<&emby_db::models::MediaItemRow>,
     cached_stopped: Option<crate::state::PlaybackRuntimeSnapshot>,
     media_source_id: Option<&str>,
@@ -171,7 +169,7 @@ async fn apply_playback_started(
     state: &ApiState,
     auth: &AuthenticatedUser,
     playback_user: Option<Uuid>,
-    item_id: Uuid,
+    item_id: i64,
     item: Option<emby_db::models::MediaItemRow>,
     report: &emby_dto::session::PlaybackProgressInfo,
     position_ticks: Option<i64>,
@@ -272,9 +270,9 @@ async fn emit_progress_runtime_and_events(
     state: &ApiState,
     auth: &AuthenticatedUser,
     playback_user: Option<Uuid>,
-    logical_item_id: Option<Uuid>,
-    resolved_item_id: Option<Uuid>,
-    resolved_library_id: Option<Uuid>,
+    logical_item_id: Option<i64>,
+    resolved_item_id: Option<i64>,
+    resolved_library_id: Option<i64>,
     resolved_runtime_ticks: Option<i64>,
     report: &emby_dto::session::PlaybackProgressInfo,
     remote_ip: Option<String>,
@@ -363,7 +361,7 @@ async fn apply_playback_stopped(
     state: &ApiState,
     auth: &AuthenticatedUser,
     playback_user: Option<Uuid>,
-    stopped_logical_item_id: Option<Uuid>,
+    stopped_logical_item_id: Option<i64>,
     stopped_snapshot: Option<ResolvedStoppedSnapshot>,
     clear_session_now_playing: bool,
     report: &emby_dto::session::PlaybackProgressInfo,
@@ -485,7 +483,7 @@ pub(super) async fn report_playback_started(
         "playback started report"
     );
     if let Some(item_id_str) = &body.item_id
-        && let Some(item_id) = resolve_playback_report_item_id(&state, item_id_str).await?
+        && let Some(item_id) = resolve_playback_report_item_id(item_id_str)
     {
         let item = resolve_playback_media_item(
             &state,
@@ -536,13 +534,13 @@ pub(super) async fn report_playback_progress(
         event = ?body.event_name,
         "playback progress report"
     );
-    let mut logical_item_id: Option<Uuid> = None;
-    let mut resolved_item_id: Option<Uuid> = None;
-    let mut resolved_library_id: Option<Uuid> = None;
+    let mut logical_item_id: Option<i64> = None;
+    let mut resolved_item_id: Option<i64> = None;
+    let mut resolved_library_id: Option<i64> = None;
     let mut resolved_runtime_ticks: Option<i64> = None;
     let mut resolved_item_path: Option<String> = None;
     if let Some(item_id_str) = &body.item_id
-        && let Some(item_id) = resolve_playback_report_item_id(&state, item_id_str).await?
+        && let Some(item_id) = resolve_playback_report_item_id(item_id_str)
     {
         logical_item_id = Some(item_id);
         // Playback start already authorizes the item and caches its runtime
@@ -731,11 +729,11 @@ pub(super) async fn report_playback_stopped(
         position_ticks = ?body.position_ticks,
         "playback stopped report"
     );
-    let mut stopped_logical_item_id: Option<Uuid> = None;
+    let mut stopped_logical_item_id: Option<i64> = None;
     let mut stopped_snapshot: Option<ResolvedStoppedSnapshot> = None;
     let mut clear_session_now_playing = false;
     if let Some(item_id_str) = &body.item_id {
-        if let Some(item_id) = resolve_playback_report_item_id(&state, item_id_str).await? {
+        if let Some(item_id) = resolve_playback_report_item_id(item_id_str) {
             stopped_logical_item_id = Some(item_id);
             let (matched_active, cached_stopped) = state.clear_playback_runtime_if_matches(
                 &auth.session_id,
@@ -888,7 +886,7 @@ pub(super) async fn report_user_playing(
     let _lifecycle_guard = lifecycle_lock.lock().await;
     let item_id = parse_session_media_id(&state, &id_str).await?;
     let initial_item = require_item_access(&state, user_id, item_id).await?;
-    let report = legacy_user_playback_report(body.as_deref(), &q, initial_item.public_id);
+    let report = legacy_user_playback_report(body.as_deref(), &q, initial_item.id);
     let item = resolve_playback_media_item(
         &state,
         Some(user_id),
@@ -934,7 +932,7 @@ pub(super) async fn report_user_stopped(
     let _lifecycle_guard = lifecycle_lock.lock().await;
     let item_id = parse_session_media_id(&state, &id_str).await?;
     let initial_item = require_item_access(&state, user_id, item_id).await?;
-    let report = legacy_user_playback_report(body.as_deref(), &q, initial_item.public_id);
+    let report = legacy_user_playback_report(body.as_deref(), &q, initial_item.id);
     let item = resolve_playback_media_item(
         &state,
         Some(user_id),
@@ -1001,7 +999,7 @@ pub(super) async fn report_user_progress(
     let _lifecycle_guard = lifecycle_lock.lock().await;
     let item_id = parse_session_media_id(&state, &id_str).await?;
     let initial_item = require_item_access(&state, user_id, item_id).await?;
-    let report = legacy_user_playback_report(body.as_deref(), &q, initial_item.public_id);
+    let report = legacy_user_playback_report(body.as_deref(), &q, initial_item.id);
     if report
         .play_session_id
         .as_deref()
@@ -1181,7 +1179,7 @@ pub(super) async fn update_user_data(
 pub(crate) async fn build_user_item_data_json(
     state: &ApiState,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
 ) -> AppResult<Value> {
     let Some(row) = emby_db::repo::playstate::get(&state.db, user_id, item_id).await? else {
         return Ok(crate::routes::items::default_user_data_json());

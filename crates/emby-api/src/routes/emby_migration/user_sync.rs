@@ -71,7 +71,7 @@ fn merge_source_user_item_states(
 
 fn logical_media_group_key(
     media_ref: &ResolvedMediaRef,
-    local_udks: &HashMap<Uuid, String>,
+    local_udks: &HashMap<i64, String>,
 ) -> String {
     match media_ref {
         ResolvedMediaRef::LocalVersion { version_id, .. } => local_udks
@@ -93,7 +93,7 @@ pub(super) async fn sync_user_data_for_user(
     user: &ResolvedMigrationUser,
     source_server_id: &str,
     mappings: &[PathMapping],
-    source_library_targets: &HashMap<String, Uuid>,
+    source_library_targets: &HashMap<String, i64>,
     import_cache: &mut MigrationImportCache,
     stats: &mut ModuleSummary,
 ) -> AppResult<()> {
@@ -142,7 +142,7 @@ pub(super) async fn sync_user_data_for_user(
         )
         .await?;
 
-        let local_version_ids: Vec<Uuid> = resolved
+        let local_version_ids: Vec<i64> = resolved
             .iter()
             .filter_map(|maybe_ref| match maybe_ref {
                 Some(ResolvedMediaRef::LocalVersion { version_id, .. }) => Some(*version_id),
@@ -262,7 +262,7 @@ pub(super) async fn sync_playlists_for_user(
     user: &ResolvedMigrationUser,
     source_server_id: &str,
     mappings: &[PathMapping],
-    source_library_targets: &HashMap<String, Uuid>,
+    source_library_targets: &HashMap<String, i64>,
     replace_existing_playlists: bool,
     import_cache: &mut MigrationImportCache,
     stats: &mut ModuleSummary,
@@ -586,8 +586,8 @@ pub(super) async fn sync_playback_history_for_user(
         )
         .await?;
 
-        let mut version_ids_to_load: Vec<Uuid> = Vec::new();
-        let mut source_to_version: HashMap<String, Uuid> = HashMap::new();
+        let mut version_ids_to_load: Vec<i64> = Vec::new();
+        let mut source_to_version: HashMap<String, i64> = HashMap::new();
         for (r, _) in &valid_rows {
             if r.item_id.is_empty() || source_to_version.contains_key(&r.item_id) {
                 continue;
@@ -641,10 +641,6 @@ pub(super) async fn sync_playback_history_for_user(
                 user_id_raw: target_uid_raw.clone(),
                 user_name_snapshot: user.target_name.clone(),
                 item_id: local_meta.map(|m| m.item_id),
-                // Never copy foreign Emby numeric IDs into Linlang's `item_public_id`.
-                item_public_id: local_meta
-                    .map(|m| m.item_public_id.clone())
-                    .unwrap_or_default(),
                 entity_id: local_meta.map(|m| m.entity_id),
                 series_id: local_meta.and_then(|m| m.series_id),
                 series_name,

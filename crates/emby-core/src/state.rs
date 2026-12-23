@@ -25,7 +25,7 @@ const MEDIA_READ_INDEX_TTL: Duration = Duration::from_secs(300);
 const LOCAL_SHARED_SESSION_TTL: Duration = Duration::from_secs(5);
 const LOCAL_SESSION_CACHE_LIMIT: usize = 16_384;
 const LOCAL_DEVICE_DISABLED_CACHE_LIMIT: usize = 16_384;
-const LOCAL_PUBLIC_RESOURCE_ID_CACHE_LIMIT: usize = 262_144;
+const LOCAL_MEDIA_RESOURCE_KIND_CACHE_LIMIT: usize = 262_144;
 const RECENTLY_DELETED_PATH_TTL: Duration = Duration::from_secs(60);
 const RECENTLY_DELETED_PATH_LIMIT: usize = 4096;
 const LOG_BROADCAST_CAPACITY: usize = 512;
@@ -55,19 +55,15 @@ pub struct WsSessionConnection {
 }
 
 /// Identifies which backing table owns an externally addressable Emby resource
-/// ID allocated from the shared `public_media_id_seq` sequence.
+/// ID allocated from the shared `emby_public_media_id_seq` sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaResourceKind {
     MediaVersion,
     Library,
     Playlist,
     Collection,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MediaResourceRef {
-    pub kind: MediaResourceKind,
-    pub id: Uuid,
+    Person,
+    Genre,
 }
 
 pub const ENHANCEMENTS_SETTING_KEY: &str = "linlang_enhancements_v1";
@@ -237,7 +233,7 @@ pub struct SessionCache {
 pub struct PlaybackProgressUpdate {
     pub session_id: String,
     pub user_id: Uuid,
-    pub item_id: Uuid,
+    pub item_id: i64,
     pub position_ticks: i64,
     pub run_time_ticks: Option<i64>,
     pub played_to_completion: Option<bool>,
@@ -247,7 +243,7 @@ pub struct PlaybackProgressUpdate {
 /// 文件系统事件（用于触发扫描）
 #[derive(Debug, Clone)]
 pub struct FsEvent {
-    pub library_id: Option<Uuid>,
+    pub library_id: Option<i64>,
     pub path: std::path::PathBuf,
     pub kind: FsEventKind,
 }
@@ -283,8 +279,8 @@ pub struct WsMessage {
 /// migration. Dropping the HTTP response drops this guard as well, so normal
 /// scans are never suppressed permanently after a client disconnect.
 pub struct LibraryImportGuard {
-    library_id: Uuid,
-    active: Arc<DashMap<Uuid, ()>>,
+    library_id: i64,
+    active: Arc<DashMap<i64, ()>>,
 }
 
 impl Drop for LibraryImportGuard {
@@ -331,22 +327,18 @@ pub struct AppState {
     pub device_disabled: Arc<DashMap<String, bool>>,
 
     /// 用户可见媒体库缓存: user_id -> library ids
-    pub visible_library_ids: Arc<DashMap<Uuid, Vec<Uuid>>>,
+    pub visible_library_ids: Arc<DashMap<Uuid, Vec<i64>>>,
 
     /// UserPolicy changes far less often than media browse requests. Keeping
     /// its JSON available avoids separately loading the same user for library
     /// visibility, rating, tag and download-policy checks in one request.
     pub user_policies: Arc<DashMap<Uuid, serde_json::Value>>,
 
-    /// Public media IDs are allocated from a monotonic sequence and never
-    /// remap to another resource. Cache positive resolutions (with their
-    /// owning resource kind) so item detail, image, and HLS segment requests
-    /// dispatch directly without repeating multi-table lookups.
-    pub public_resource_ids: Arc<DashMap<i64, MediaResourceRef>>,
-
-    /// Reverse kind cache for internal resource UUIDs (populated alongside
-    /// `public_resource_ids` and on bare-UUID lookups).
-    pub media_resource_kinds: Arc<DashMap<Uuid, MediaResourceKind>>,
+    /// Resource IDs are allocated from `emby_public_media_id_seq` and never
+    /// remap to another table. Cache positive kind lookups so polymorphic item
+    /// and image endpoints dispatch directly without repeating multi-table
+    /// probes.
+    pub media_resource_kinds: Arc<DashMap<i64, MediaResourceKind>>,
 
     /// A bounded first-level cache for hot item detail payloads owned by
     /// AppState so every caller (API routes, scanner, background workers)
@@ -356,21 +348,21 @@ pub struct AppState {
 
     /// A migration invokes its own index-only scan and then writes source
     /// metadata. Normal enrichment must not race those writes.
-    active_library_imports: Arc<DashMap<Uuid, ()>>,
+    active_library_imports: Arc<DashMap<i64, ()>>,
 
     /// Paths recently removed by Linlang's own delete endpoints (scoped per
     /// `(library_id, canonical_path)`) so the resulting CD2 / inotify `Deleted`
     /// echo is ignored only for the library that already removed the catalog row.
-    recently_deleted_paths: Arc<DashMap<(Uuid, String), Instant>>,
+    recently_deleted_paths: Arc<DashMap<(i64, String), Instant>>,
 
     /// Per-library mutex serializing library scans with realtime TV orphan
     /// hierarchy pruning so newly created Series/Season rows are never deleted
     /// before their episodes are inserted.
-    library_scan_locks: Arc<DashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    library_scan_locks: Arc<DashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
 
     /// Flags libraries that deferred realtime TV orphan pruning because a scan
     /// was already running; the active scan drains this flag before finishing.
-    pending_tv_orphan_prunes: Arc<DashMap<Uuid, ()>>,
+    pending_tv_orphan_prunes: Arc<DashMap<i64, ()>>,
 
     /// 文件 I/O 并发信号量（扫描时限流）
     pub io_semaphore: Arc<Semaphore>,
@@ -520,7 +512,6 @@ impl AppState {
             device_disabled: Arc::new(DashMap::new()),
             visible_library_ids: Arc::new(DashMap::new()),
             user_policies: Arc::new(DashMap::new()),
-            public_resource_ids: Arc::new(DashMap::new()),
             media_resource_kinds: Arc::new(DashMap::new()),
             item_detail_local_cache: Arc::new(DashMap::new()),
             item_detail_cache_limit: Arc::new(AtomicUsize::new(DEFAULT_ITEM_DETAIL_CACHE_LIMIT)),
@@ -654,7 +645,7 @@ impl AppState {
         }
     }
 
-    pub fn begin_library_import(&self, library_id: Uuid) -> LibraryImportGuard {
+    pub fn begin_library_import(&self, library_id: i64) -> LibraryImportGuard {
         self.active_library_imports.insert(library_id, ());
         LibraryImportGuard {
             library_id,
@@ -662,14 +653,14 @@ impl AppState {
         }
     }
 
-    pub fn is_library_import_active(&self, library_id: Uuid) -> bool {
+    pub fn is_library_import_active(&self, library_id: i64) -> bool {
         self.active_library_imports.contains_key(&library_id)
     }
 
     /// Record a `(library_id, path)` right before Linlang deletes it on disk so
     /// echoed `Deleted` events from CloudDrive2 or local FS watchers are ignored
     /// only for the library whose catalog row is being removed.
-    pub fn mark_recently_deleted_path(&self, library_id: Uuid, path: &std::path::Path) {
+    pub fn mark_recently_deleted_path(&self, library_id: i64, path: &std::path::Path) {
         record_recently_deleted_path_at(
             &self.recently_deleted_paths,
             library_id,
@@ -681,7 +672,7 @@ impl AppState {
 
     /// Clear a previously recorded delete suppression (used when deletion fails
     /// or when a new file is created at the same path within the TTL window).
-    pub fn unmark_recently_deleted_path(&self, library_id: Uuid, path: &std::path::Path) {
+    pub fn unmark_recently_deleted_path(&self, library_id: i64, path: &std::path::Path) {
         let key = canonical_delete_suppression_key(path);
         if !key.is_empty() {
             self.recently_deleted_paths.remove(&(library_id, key));
@@ -690,7 +681,7 @@ impl AppState {
 
     /// Returns `true` if `(library_id, path)` was deleted by Linlang within the
     /// suppression TTL window.
-    pub fn was_recently_deleted_by_app(&self, library_id: Uuid, path: &std::path::Path) -> bool {
+    pub fn was_recently_deleted_by_app(&self, library_id: i64, path: &std::path::Path) -> bool {
         check_recently_deleted_path_at(
             &self.recently_deleted_paths,
             library_id,
@@ -701,7 +692,7 @@ impl AppState {
     }
 
     /// Per-library mutex coordinating library scans with realtime TV orphan pruning.
-    pub fn library_scan_lock(&self, library_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn library_scan_lock(&self, library_id: i64) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(
             &*self
                 .library_scan_locks
@@ -710,11 +701,11 @@ impl AppState {
         )
     }
 
-    pub fn mark_tv_orphan_prune_needed(&self, library_id: Uuid) {
+    pub fn mark_tv_orphan_prune_needed(&self, library_id: i64) {
         self.pending_tv_orphan_prunes.insert(library_id, ());
     }
 
-    pub fn take_tv_orphan_prune_needed(&self, library_id: Uuid) -> bool {
+    pub fn take_tv_orphan_prune_needed(&self, library_id: i64) -> bool {
         self.pending_tv_orphan_prunes.remove(&library_id).is_some()
     }
 
@@ -928,7 +919,6 @@ impl AppState {
         self.ws_connections.clear();
         self.device_disabled.clear();
         self.user_policies.clear();
-        self.public_resource_ids.clear();
         self.media_resource_kinds.clear();
         self.visible_library_ids.clear();
         self.item_detail_local_cache.clear();
@@ -976,10 +966,10 @@ impl AppState {
         }
     }
 
-    pub async fn cached_visible_library_ids(&self, user_id: Uuid) -> Option<Vec<Uuid>> {
+    pub async fn cached_visible_library_ids(&self, user_id: Uuid) -> Option<Vec<i64>> {
         if let Some(redis) = &self.redis {
             return redis
-                .get_json::<Vec<Uuid>>(&format!("visible-libraries:{user_id}"))
+                .get_json::<Vec<i64>>(&format!("visible-libraries:{user_id}"))
                 .await
                 .ok()
                 .flatten();
@@ -989,7 +979,7 @@ impl AppState {
             .map(|library_ids| library_ids.clone())
     }
 
-    pub async fn cache_visible_library_ids(&self, user_id: Uuid, library_ids: Vec<Uuid>) {
+    pub async fn cache_visible_library_ids(&self, user_id: Uuid, library_ids: Vec<i64>) {
         if let Some(redis) = &self.redis {
             let key = format!("visible-libraries:{user_id}");
             redis
@@ -1220,7 +1210,7 @@ impl AppState {
     /// browse cache for all users.
     pub async fn cache_item_detail_json(
         &self,
-        item_id: Uuid,
+        item_id: i64,
         key: &str,
         value: &serde_json::Value,
         ttl: Duration,
@@ -1245,7 +1235,7 @@ impl AppState {
     pub async fn cache_user_item_detail_json(
         &self,
         user_id: Uuid,
-        item_id: Uuid,
+        item_id: i64,
         key: &str,
         value: &serde_json::Value,
         ttl: Duration,
@@ -1270,7 +1260,7 @@ impl AppState {
 
     /// Invalidate cached detail payloads for a specific set of item IDs
     /// without clearing unrelated items or global browse/home read caches.
-    pub async fn invalidate_item_detail_caches(&self, item_ids: &[Uuid]) {
+    pub async fn invalidate_item_detail_caches(&self, item_ids: &[i64]) {
         if item_ids.is_empty() {
             return;
         }
@@ -1321,23 +1311,17 @@ impl AppState {
         }
     }
 
-    pub fn cache_public_resource(&self, public_id: i64, resource: MediaResourceRef) {
-        if !self.public_resource_ids.contains_key(&public_id)
-            && self.public_resource_ids.len() >= LOCAL_PUBLIC_RESOURCE_ID_CACHE_LIMIT
-        {
-            self.public_resource_ids.clear();
-        }
-        self.public_resource_ids.insert(public_id, resource);
-        self.cache_media_resource_kind(resource.id, resource.kind);
-    }
-
-    pub fn cache_media_resource_kind(&self, id: Uuid, kind: MediaResourceKind) {
+    pub fn cache_media_resource_kind(&self, id: i64, kind: MediaResourceKind) {
         if !self.media_resource_kinds.contains_key(&id)
-            && self.media_resource_kinds.len() >= LOCAL_PUBLIC_RESOURCE_ID_CACHE_LIMIT
+            && self.media_resource_kinds.len() >= LOCAL_MEDIA_RESOURCE_KIND_CACHE_LIMIT
         {
             self.media_resource_kinds.clear();
         }
         self.media_resource_kinds.insert(id, kind);
+    }
+
+    pub fn invalidate_media_resource_kind(&self, id: i64) {
+        self.media_resource_kinds.remove(&id);
     }
 
     pub async fn cached_device_disabled(&self, device_id: &str) -> Option<bool> {
@@ -1440,7 +1424,7 @@ fn user_media_read_cache_key(user_id: Uuid, key: &str) -> String {
     format!("user-media:{user_id}:{key}")
 }
 
-fn item_detail_index_key(item_id: Uuid) -> String {
+fn item_detail_index_key(item_id: i64) -> String {
     format!("item-detail-keys:{item_id}")
 }
 
@@ -1466,8 +1450,8 @@ fn canonical_delete_suppression_key(path: &std::path::Path) -> String {
 }
 
 fn record_recently_deleted_path_at(
-    map: &DashMap<(Uuid, String), Instant>,
-    library_id: Uuid,
+    map: &DashMap<(i64, String), Instant>,
+    library_id: i64,
     path: &std::path::Path,
     now: Instant,
     ttl: Duration,
@@ -1486,8 +1470,8 @@ fn record_recently_deleted_path_at(
 }
 
 fn check_recently_deleted_path_at(
-    map: &DashMap<(Uuid, String), Instant>,
-    library_id: Uuid,
+    map: &DashMap<(i64, String), Instant>,
+    library_id: i64,
     path: &std::path::Path,
     now: Instant,
     ttl: Duration,
@@ -1600,8 +1584,8 @@ mod tests {
         let map = dashmap::DashMap::new();
         let now = std::time::Instant::now();
         let ttl = std::time::Duration::from_secs(60);
-        let lib_a = Uuid::from_u128(1);
-        let lib_b = Uuid::from_u128(2);
+        let lib_a = 10_i64;
+        let lib_b = 11_i64;
 
         super::record_recently_deleted_path_at(
             &map,
@@ -1668,8 +1652,8 @@ mod tests {
         let (state, _act_rx, _prog_rx) = super::AppState::new(pool, config, fs_tx, None);
 
         let user_id = Uuid::new_v4();
-        let item_a = Uuid::new_v4();
-        let item_b = Uuid::new_v4();
+        let item_a = 100_i64;
+        let item_b = 101_i64;
         let ttl = std::time::Duration::from_secs(60);
 
         state.cache_item_detail_locally(
@@ -1710,9 +1694,9 @@ mod tests {
         // Dynamic cache limit shrinks cleanly to minimum bound (256)
         state.set_item_detail_cache_limit(512);
         assert_eq!(state.item_detail_cache_limit(), 512);
-        for i in 0..300 {
+        for i in 0..300_i64 {
             state.cache_item_detail_locally(
-                format!("item-detail:shared:{}", Uuid::from_u128(i + 1)),
+                format!("item-detail:shared:{}", 1000 + i),
                 serde_json::json!({"i": i}),
                 ttl,
             );

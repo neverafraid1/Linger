@@ -121,11 +121,7 @@ async fn non_admin_with_partial_policy_cannot_delete_items() {
     )
     .await
     .unwrap();
-    let movie_pub = emby_db::repo::items::get_by_id(&pool, movie_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let movie_pub = movie_id;
 
     // Non-admin attempts to delete the item -> MUST be denied with Emby's 400
     // "Item cannot be deleted" response, and item + file MUST survive.
@@ -391,11 +387,7 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
     )
     .await
     .unwrap();
-    let series_pub = emby_db::repo::items::get_by_id(&pool, series_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let series_pub = series_id;
 
     let season_id = emby_db::repo::items::insert(
         &pool,
@@ -472,16 +464,8 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
         .await
         .unwrap();
 
-    let ep1_pub = emby_db::repo::items::get_by_id(&pool, ep1_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
-    let ep3_pub = emby_db::repo::items::get_by_id(&pool, ep3_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let ep1_pub = ep1_id;
+    let ep3_pub = ep3_id;
 
     // Both users finished Ep 1
     assert_eq!(
@@ -608,7 +592,7 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
     )
     .await
     .unwrap();
-    let lib_guid = lib_id.simple().to_string();
+    let lib_guid = lib_id.to_string();
 
     let restricted_id = emby_db::repo::users::insert(
         &pool,
@@ -665,11 +649,7 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
     )
     .await
     .unwrap();
-    let safe_movie_pub = emby_db::repo::items::get_by_id(&pool, safe_movie_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let safe_movie_pub = safe_movie_id;
 
     // Blocked movie #1: blocked by tag
     let tag_blocked_id = emby_db::repo::items::insert(
@@ -806,11 +786,7 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
     )
     .await
     .unwrap();
-    let playlist_pub = emby_db::repo::playlists::get_by_id(&pool, playlist_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let playlist_pub = playlist_id;
 
     // 1. /Items/Counts must count only the 1 visible movie (not 3)
     let counts: Value = app
@@ -1032,21 +1008,9 @@ async fn private_collection_owner_can_delete_own_collection_but_not_shared_or_ot
     .await
     .unwrap();
 
-    let owned_pub = emby_db::repo::collections::get_by_id(&pool, owned_col_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
-    let shared_pub = emby_db::repo::collections::get_by_id(&pool, shared_col_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
-    let other_pub = emby_db::repo::collections::get_by_id(&pool, other_col_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let owned_pub = owned_col_id;
+    let shared_pub = shared_col_id;
+    let other_pub = other_col_id;
 
     // 1. Owner cannot delete shared server collection -> 403
     let shared_del = app
@@ -1146,7 +1110,7 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
         &json!({
             "IsAdministrator": false,
             "EnableAllFolders": false,
-            "EnabledFolders": [lib_id.simple().to_string(), tv_lib_id.simple().to_string()],
+            "EnabledFolders": [lib_id.to_string(), tv_lib_id.to_string()],
             "MaxParentalRating": 5,
             "BlockedTags": ["restricted-tag"]
         }),
@@ -1412,7 +1376,7 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
     );
 
     let by_id: Value = app
-        .get(&format!("/Items?Ids={}", blocked_person.public_id))
+        .get(&format!("/Items?Ids={}", blocked_person.id))
         .header("X-Emby-Token", &restricted_token)
         .send()
         .await
@@ -1423,7 +1387,7 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
     assert_eq!(
         by_id["Items"].as_array().unwrap().len(),
         0,
-        "Blocked-only actor leaked via /Items?Ids={{public_id}}"
+        "Blocked-only actor leaked via /Items?Ids={{id}}"
     );
 
     let by_name_resp = app
@@ -1444,7 +1408,7 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
     let item_detail_resp = app
         .get(&format!(
             "/Users/{restricted_id}/Items/{}",
-            blocked_person.public_id
+            blocked_person.id
         ))
         .header("X-Emby-Token", &restricted_token)
         .send()

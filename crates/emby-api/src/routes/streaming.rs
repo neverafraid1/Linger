@@ -18,7 +18,8 @@ use serde_json::Value;
 use tokio_util::io::ReaderStream;
 
 use crate::media_io::container_to_mime;
-use crate::middleware::{auth::AuthenticatedUser, public_ids::resolve_media_resource_id_cached};
+use crate::middleware::auth::AuthenticatedUser;
+use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::access::require_item_media_source_access;
 use crate::routes::range::{OUT_OF_RANGE_MESSAGE, RangeRequest, parse_range_request};
 use crate::state::ApiState;
@@ -623,16 +624,15 @@ const DYNAMIC_HLS_MISSING_SEGMENT_ERROR: &str = "Value cannot be null. (Paramete
 const UNRECOGNIZED_GUID_FORMAT: &str = "Unrecognized Guid format.";
 const NON_MEDIA_SOURCE_CAST: &str = "Unable to cast object of type 'MediaBrowser.Controller.Entities.AggregateFolder' to type 'MediaBrowser.Controller.Entities.IHasMediaSources'.";
 
+#[allow(clippy::result_large_err)]
 async fn resolve_streaming_item(
     state: &ApiState,
     auth: &AuthenticatedUser,
     id: &str,
     media_source_id: Option<&str>,
-) -> Result<(uuid::Uuid, emby_db::models::MediaItemRow), Response> {
-    let item_id = match resolve_media_resource_id_cached(state, id).await {
-        Ok(Some(item_id)) => item_id,
-        Ok(None) => return Err(streaming_id_error(id)),
-        Err(error) => return Err(error.into_response()),
+) -> Result<(i64, emby_db::models::MediaItemRow), Response> {
+    let Some(item_id) = parse_media_id(id) else {
+        return Err(streaming_id_error(id));
     };
 
     let row = require_item_media_source_access(state, auth.user_id, item_id, media_source_id)
@@ -645,8 +645,7 @@ async fn resolve_streaming_item(
 }
 
 fn streaming_id_error(id: &str) -> Response {
-    let well_formed = uuid::Uuid::parse_str(id).is_ok() || id.parse::<i64>().is_ok();
-    plain_streaming_error(if well_formed {
+    plain_streaming_error(if is_well_formed_media_id(id) {
         OBJECT_REFERENCE_NOT_SET
     } else {
         UNRECOGNIZED_GUID_FORMAT
@@ -1508,7 +1507,7 @@ async fn hls_subtitles_playlist(
         };
     if !crate::routes::subtitles::media_source_id_matches(
         &row.media_sources,
-        row.public_id,
+        row.id,
         &media_source_id,
     ) {
         return plain_streaming_error(OBJECT_REFERENCE_NOT_SET);
@@ -1602,7 +1601,7 @@ fn hls_subtitle_runtime_ticks(
     row: &emby_db::models::MediaItemRow,
     media_source_id: &str,
 ) -> Option<i64> {
-    let canonical_primary_id = format!("mediasource_{}", row.public_id);
+    let canonical_primary_id = format!("mediasource_{}", row.id);
     selected_media_source_runtime_ticks(&row.media_sources, &canonical_primary_id, media_source_id)
         .or(row.run_time_ticks)
 }
@@ -1657,12 +1656,13 @@ async fn video_index_bif(
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn resolve_segment_item_id(
     state: &ApiState,
     auth: &AuthenticatedUser,
     id: &str,
     query: &StreamQuery,
-) -> Result<Option<uuid::Uuid>, Response> {
+) -> Result<Option<i64>, Response> {
     if let Some(source) = query
         .media_source_id
         .as_deref()
@@ -1673,9 +1673,7 @@ async fn resolve_segment_item_id(
             .map(|(version_id, _)| Some(version_id));
     }
     // Without a source override the URL already identifies the physical version.
-    resolve_media_resource_id_cached(state, id)
-        .await
-        .map_err(IntoResponse::into_response)
+    Ok(parse_media_id(id))
 }
 
 async fn hls_segment_ts(

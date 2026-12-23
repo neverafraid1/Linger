@@ -17,11 +17,10 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
-use uuid::Uuid;
 
 use crate::media_io::media_source_for_probe;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::resource_ids::parse_media_id;
 use crate::routes::access::{parse_emby_query_user_id, require_item_access};
 use crate::routes::items::{
     display_media_source_name, normalize_media_sources, normalize_media_streams,
@@ -325,9 +324,8 @@ async fn get_playback_info(
     Path(id): Path<String>,
     Query(q): Query<PlaybackInfoGetQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let item_id = resolve_media_resource_id_cached(&state, &id)
-        .await?
-        .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
+    let item_id =
+        parse_media_id(&id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
     build_playback_info_inner(&state, &auth, &id, item_id, q.into()).await
 }
 
@@ -349,9 +347,8 @@ async fn get_playback_info_post(
         playback_request = %redacted_json_for_log(&request_body),
         "PlaybackInfo POST request body"
     );
-    let item_id = resolve_media_resource_id_cached(&state, &id)
-        .await?
-        .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
+    let item_id =
+        parse_media_id(&id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
     build_playback_info_inner(&state, &auth, &id, item_id, q).await
 }
 
@@ -403,7 +400,7 @@ async fn build_playback_info_inner(
     state: &ApiState,
     auth: &AuthenticatedUser,
     id: &str,
-    item_id: Uuid,
+    item_id: i64,
     q: PlaybackInfoQuery,
 ) -> AppResult<Json<Value>> {
     let user_id = parse_emby_query_user_id(q.user_id.as_deref())?.unwrap_or(auth.user_id);
@@ -787,7 +784,7 @@ pub(crate) async fn queue_missing_playback_media_info(
     state: &ApiState,
     rows: &[emby_db::models::MediaItemRow],
 ) {
-    let affected_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let affected_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     for row in rows {
         if !media_info_is_missing(row) {
             continue;
@@ -809,7 +806,7 @@ pub(crate) async fn queue_missing_playback_media_info(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::warn!(item_id = %row.public_id, error = %error, "Background media probe failed")
+                    tracing::warn!(item_id = %row.id, error = %error, "Background media probe failed")
                 }
             }
         });
@@ -929,7 +926,7 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
         };
         if !probe_result.is_complete_for_playback() {
             tracing::debug!(
-                item_id = %row.public_id,
+                item_id = %row.id,
                 path = media_path,
                 "Skipping incomplete mediainfo sidecar during inline PlaybackInfo hydration"
             );
@@ -945,7 +942,7 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(
-                    item_id = %row.public_id,
+                    item_id = %row.id,
                     %error,
                     "Failed to persist mediainfo sidecar during PlaybackInfo"
                 );
@@ -953,7 +950,7 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
         }
     }
     if hydrated_any {
-        let affected_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+        let affected_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         state.invalidate_item_detail_caches(&affected_ids).await;
     }
 }
@@ -971,7 +968,7 @@ async fn persist_probe_result(
         has_audio_or_video,
     ) {
         tracing::warn!(
-            item_id = %current.public_id,
+            item_id = %current.id,
             name = %current.name,
             "On-demand media probe returned incomplete information"
         );
@@ -979,7 +976,7 @@ async fn persist_probe_result(
     }
     emby_db::repo::items::persist_probed_media(&state.db, current.id, &probe_result.to_db_fields())
         .await?;
-    tracing::info!(item_id = %current.public_id, name = %current.name, "Probed missing media info on demand");
+    tracing::info!(item_id = %current.id, name = %current.name, "Probed missing media info on demand");
 
     Ok((
         emby_db::repo::items::get_by_id(&state.db, current.id).await?,
@@ -1135,8 +1132,8 @@ fn normalize_strm_playback_media_sources(
     let container = strm_playback_container(&sources, row);
 
     for source in &mut sources {
-        source.id = Some(format!("mediasource_{}", row.public_id));
-        source.item_id = Some(row.public_id.to_string());
+        source.id = Some(format!("mediasource_{}", row.id));
+        source.item_id = Some(row.id.to_string());
         source.path = target.clone();
         source.protocol = Some(protocol.clone());
         source.source_type.get_or_insert(MediaSourceType::Default);

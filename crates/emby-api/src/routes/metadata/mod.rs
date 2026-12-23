@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::access::require_item_access;
 use crate::routes::images::save_remote_image;
 use crate::state::ApiState;
@@ -284,7 +284,7 @@ pub(super) async fn find_metadata_read_resource(
     auth: &AuthenticatedUser,
     id: &str,
 ) -> AppResult<Option<MetadataReadResource>> {
-    let Some(item_id) = parse_metadata_read_resource_id(state, id).await? else {
+    let Some(item_id) = parse_metadata_read_resource_id(id)? else {
         return Ok(None);
     };
     if let Some(collection) = collection_for_metadata_access(state, auth, item_id).await? {
@@ -310,13 +310,12 @@ pub(super) async fn require_metadata_read_resource(
         .ok_or_else(metadata_object_reference_error)
 }
 
-pub(super) async fn parse_metadata_read_resource_id(
-    state: &ApiState,
-    id: &str,
-) -> AppResult<Option<Uuid>> {
-    let resolved = resolve_media_resource_id_cached(&state.inner, id).await?;
-    if resolved.is_some() || id.parse::<i64>().is_ok() {
-        return Ok(resolved);
+pub(super) fn parse_metadata_read_resource_id(id: &str) -> AppResult<Option<i64>> {
+    if let Some(parsed) = parse_media_id(id) {
+        return Ok(Some(parsed));
+    }
+    if is_well_formed_media_id(id) {
+        return Ok(None);
     }
     Err(metadata_guid_error())
 }
@@ -342,26 +341,22 @@ pub(super) fn metadata_requested_item_not_found_error() -> AppError {
     }
 }
 
-pub(super) async fn parse_metadata_download_resource_id(
-    state: &ApiState,
-    id: &str,
-) -> AppResult<Uuid> {
-    let resolved = resolve_media_resource_id_cached(&state.inner, id).await?;
-    match resolved {
-        Some(item_id) => Ok(item_id),
-        None if id.parse::<i64>().is_ok() => Err(metadata_requested_item_not_found_error()),
-        None => Err(metadata_guid_error()),
+pub(super) fn parse_metadata_download_resource_id(id: &str) -> AppResult<i64> {
+    if let Some(item_id) = parse_media_id(id) {
+        return Ok(item_id);
     }
+    if is_well_formed_media_id(id) {
+        return Err(metadata_requested_item_not_found_error());
+    }
+    Err(metadata_guid_error())
 }
 
-pub(super) async fn parse_metadata_apply_resource_id(
-    state: &ApiState,
-    id: &str,
-) -> AppResult<Uuid> {
-    let resolved = resolve_media_resource_id_cached(&state.inner, id).await?;
-    match resolved {
-        Some(item_id) => Ok(item_id),
-        None if id.parse::<i64>().is_ok() => Err(metadata_object_reference_error()),
-        None => Err(metadata_guid_error()),
+pub(super) fn parse_metadata_apply_resource_id(id: &str) -> AppResult<i64> {
+    if let Some(item_id) = parse_media_id(id) {
+        return Ok(item_id);
     }
+    if is_well_formed_media_id(id) {
+        return Err(metadata_object_reference_error());
+    }
+    Err(metadata_guid_error())
 }

@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_optional_parent_id;
+use crate::resource_ids::parse_optional_parent_id;
 use crate::routes::access::parse_emby_query_user_id;
 use crate::routes::images::{
     ImageQuery, format_to_mime, not_modified_image_response, quoted_etag,
@@ -158,7 +158,7 @@ async fn taxonomy_values_for_query(
         TaxonomyValueKind::People => "people",
     };
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
-    let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
+    let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let policy_user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let access = crate::routes::access::UserAccessContext::load(state, policy_user_id).await?;
     let visible = access.visible_library_ids;
@@ -181,7 +181,7 @@ async fn taxonomy_values_for_query(
     // applied. This mirrors the existing cached People taxonomy path.
     let cache_key = format!(
         "taxonomy-values:{cache_kind}:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}",
-        crate::state::hash_sorted_uuid_list(&visible),
+        crate::state::hash_sorted_id_list(&visible),
         parent_id.map(|id| id.to_string()).unwrap_or_default(),
         q.recursive.unwrap_or(true),
         cache_types.join(","),
@@ -305,30 +305,12 @@ async fn genre_taxonomy_result(
 }
 
 async fn ensure_genre_rows(state: &ApiState, names: &[String]) -> AppResult<Vec<GenreRow>> {
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // A genre page commonly contains dozens of names.  Do not turn that
-    // read-heavy browse request into one upsert per name (and a pointless
-    // update for every existing row).  The UUID is deterministic per
-    // case-insensitive genre name, so inserts can be safely coalesced and
-    // the follow-up read preserves the requested presentation order.
-    let ids: Vec<Uuid> = names.iter().map(|name| genre_owner_id(name)).collect();
-    emby_db::repo::taxonomy::ensure_genre_rows(&state.db, &ids, names).await
+    emby_db::repo::taxonomy::ensure_genre_rows(&state.db, names).await
 }
 
-fn genre_owner_id(name: &str) -> Uuid {
-    const NAMESPACE: Uuid = Uuid::from_bytes([
-        0x47, 0x65, 0x6e, 0x72, 0x65, 0x49, 0x6d, 0x61, 0x67, 0x65, 0x4f, 0x77, 0x6e, 0x65, 0x72,
-        0x31,
-    ]);
-    Uuid::new_v5(&NAMESPACE, name.to_ascii_lowercase().as_bytes())
-}
-
-async fn genre_primary_tags<I>(state: &ApiState, ids: I) -> AppResult<HashMap<Uuid, String>>
+async fn genre_primary_tags<I>(state: &ApiState, ids: I) -> AppResult<HashMap<i64, String>>
 where
-    I: IntoIterator<Item = Uuid>,
+    I: IntoIterator<Item = i64>,
 {
     let ids = ids.into_iter().collect::<Vec<_>>();
     let rows =
@@ -365,7 +347,7 @@ async fn visible_taxonomy_value(
     q: &TaxonomyQuery,
 ) -> AppResult<(String, chrono::DateTime<chrono::Utc>)> {
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
-    let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
+    let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let access = crate::routes::access::UserAccessContext::load(
         state,
         taxonomy_user_id(auth, q.user_id.as_deref())?,
@@ -519,11 +501,39 @@ fn taxonomy_detail_item(
     item
 }
 
-pub(crate) async fn genre_owner_by_id(state: &ApiState, id: Uuid) -> AppResult<Option<String>> {
-    emby_db::repo::taxonomy::get_genre_name_by_id(&state.db, id).await
+pub(crate) async fn genre_detail_item_by_id(
+    state: &ApiState,
+    id: i64,
+    include_user_data: bool,
+) -> AppResult<Option<Value>> {
+    let Some(row) = emby_db::repo::taxonomy::get_genre_by_id(&state.db, id).await? else {
+        return Ok(None);
+    };
+    let primary_tags = genre_primary_tags(state, [row.id]).await?;
+    let mut image_tags = serde_json::Map::new();
+    if let Some(tag) = primary_tags.get(&row.id) {
+        image_tags.insert("Primary".into(), Value::String(tag.clone()));
+    }
+    let item = json!({
+        "Name": row.name,
+        "Id": row.id.to_string(),
+        "ServerId": state.config.server_id,
+        "Type": "Genre",
+        "ImageTags": image_tags,
+        "BackdropImageTags": [],
+    });
+    Ok(Some(taxonomy_detail_item(
+        item,
+        "Genre",
+        &row.name,
+        &state.config.server_id,
+        row.created_at,
+        row.date_modified,
+        include_user_data,
+    )))
 }
 
-pub(crate) async fn clear_genre_auto_primary(state: &ApiState, id: Uuid) -> AppResult<()> {
+pub(crate) async fn clear_genre_auto_primary(state: &ApiState, id: i64) -> AppResult<()> {
     emby_db::repo::taxonomy::clear_genre_auto_primary(&state.db, id).await
 }
 
@@ -582,7 +592,7 @@ async fn person_taxonomy_page_for_query(
     auth: &AuthenticatedUser,
 ) -> AppResult<PagedTaxonomyValues> {
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
-    let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
+    let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
     let visible = access.visible_library_ids;
@@ -616,7 +626,7 @@ async fn person_taxonomy_page_for_query(
     cache_tags.sort();
     let cache_key = format!(
         "person-taxonomy:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}:search={}:zh={enable_chinese_search}:desc={descending}:start={start}:limit={limit}",
-        crate::state::hash_sorted_uuid_list(&visible),
+        crate::state::hash_sorted_id_list(&visible),
         parent_id.map(|id| id.to_string()).unwrap_or_default(),
         q.recursive.unwrap_or(true),
         cache_types.join(","),
@@ -788,7 +798,7 @@ async fn list_persons(
         let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
         let policy = access.visibility_policy();
         let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
-        let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
+        let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
         let recursive = q.recursive.unwrap_or(true);
         let search_term = q
             .search_term
@@ -879,11 +889,11 @@ async fn list_persons(
     .collect::<HashMap<_, _>>();
 
     let favorite_person_ids = if has_explicit_query_user_id(&q) {
-        let public_ids = stored_people
+        let person_ids = stored_people
             .values()
             .filter_map(|person| person.id.as_deref()?.parse::<i64>().ok())
             .collect::<Vec<_>>();
-        emby_db::repo::people::favorite_public_ids(&state.db, user_id, &public_ids).await?
+        emby_db::repo::people::favorite_ids(&state.db, user_id, &person_ids).await?
     } else {
         Default::default()
     };
@@ -1066,7 +1076,7 @@ async fn list_official_ratings(
     }
     let access = crate::routes::access::UserAccessContext::load(&state, policy_user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
-    let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
+    let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let rows = emby_db::repo::taxonomy::list_official_ratings(
         &state.db,
         &access.visible_library_ids,
@@ -1252,17 +1262,10 @@ fn missing_genre_image_response(name: &str, image_type: &str, include_body: bool
 #[cfg(test)]
 mod tests {
     use super::{
-        TaxonomyQuery, default_user_data_json, genre_owner_id, taxonomy_detail_item,
-        taxonomy_requested_is_favorite,
+        TaxonomyQuery, default_user_data_json, taxonomy_detail_item, taxonomy_requested_is_favorite,
     };
     use chrono::TimeZone;
     use serde_json::json;
-
-    #[test]
-    fn genre_owner_id_is_stable_and_case_insensitive() {
-        assert_eq!(genre_owner_id("Action"), genre_owner_id("action"));
-        assert_ne!(genre_owner_id("Action"), genre_owner_id("Adventure"));
-    }
 
     #[test]
     fn persons_favorite_filter_matches_emby_spelling() {

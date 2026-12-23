@@ -39,11 +39,7 @@ async fn multi_version_user_state_filters_and_counts_use_entity_level() {
     )
     .await
     .unwrap();
-    let lib_pub = emby_db::repo::libraries::get_by_id(&pool, lib_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let lib_pub = lib_id;
     // Restrict user to ONLY this isolated library so /Items/Counts reflects exact counts
     emby_db::repo::users::update_policy(
         &pool,
@@ -51,7 +47,7 @@ async fn multi_version_user_state_filters_and_counts_use_entity_level() {
         &json!({
             "IsAdministrator": false,
             "EnableAllFolders": false,
-            "EnabledFolders": [lib_id.simple().to_string()]
+            "EnabledFolders": [lib_id.to_string()]
         }),
     )
     .await
@@ -94,30 +90,10 @@ async fn multi_version_user_state_filters_and_counts_use_entity_level() {
         .await
         .unwrap();
 
-    let m1_v1_pub = emby_db::repo::items::get_by_id(&pool, m1_v1)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
-    let m1_v2_pub = emby_db::repo::items::get_by_id(&pool, m1_v2)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
-    let m2_v1_pub = emby_db::repo::items::get_by_id(&pool, m2_v1)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
-    let m2_v2_pub = emby_db::repo::items::get_by_id(&pool, m2_v2)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
+    let m1_v1_pub = m1_v1.to_string();
+    let m1_v2_pub = m1_v2.to_string();
+    let m2_v1_pub = m2_v1.to_string();
+    let m2_v2_pub = m2_v2.to_string();
 
     // Only the secondary version carries the flags.
     assert_eq!(
@@ -532,7 +508,7 @@ async fn next_up_global_and_tmdb_collection_always_select_primary_version_id() {
     )
     .await
     .unwrap();
-    let next_up_ids: Vec<Uuid> = next_up_rows.iter().map(|r| r.id).collect();
+    let next_up_ids: Vec<i64> = next_up_rows.iter().map(|r| r.id).collect();
     assert_eq!(
         next_up_ids,
         vec![ep2_primary],
@@ -634,7 +610,7 @@ async fn people_upsert_stubs_deduplicates_and_unicode_person_lookup_works() {
         Some("https://example.invalid/dup.jpg")
     );
     let edith_row = rows.iter().find(|r| r.identity_key == edith_key).unwrap();
-    let edith_pub = edith_row.public_id.to_string();
+    let edith_pub = edith_row.id.to_string();
 
     // Attach Édith Piaf to a movie in a library and query /Persons?SearchTerm=Édith
     let user_id = emby_db::repo::users::insert(
@@ -740,7 +716,7 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
         &json!({
             "IsAdministrator": false,
             "EnableAllFolders": false,
-            "EnabledFolders": [lib_id.simple().to_string()]
+            "EnabledFolders": [lib_id.to_string()]
         }),
         &json!({}),
     )
@@ -781,11 +757,7 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
     let mut ep_in = empty_media_insert(format!("Intro Ep {suffix}"), "Episode", lib_id);
     ep_in.path = Some(format!("/tmp/m5-lib/ep-{suffix}.mkv"));
     let ep = emby_db::repo::items::insert(&pool, &ep_in).await.unwrap();
-    let ep_pub = emby_db::repo::items::get_by_id(&pool, ep)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let ep_pub = ep;
     emby_db::repo::items::update_chapters(
         &pool,
         ep,
@@ -872,7 +844,7 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
     );
 
     // Delete m1 via API -> MovieCount must drop from 2 to 1 immediately
-    let m1_pub = m1_after.public_id;
+    let m1_pub = m1_after.id;
     let del_resp = app
         .delete(&format!("/Items/{m1_pub}"))
         .header("X-Emby-Token", &admin_token)

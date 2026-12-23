@@ -3,11 +3,10 @@
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
 use sqlx::PgPool;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct GenreRow {
-    pub id: Uuid,
+    pub id: i64,
     pub name: String,
     pub created_at: DateTime<Utc>,
     pub date_modified: DateTime<Utc>,
@@ -27,9 +26,9 @@ pub async fn list_values(
     pool: &PgPool,
     kind: TaxonomyKind,
     video_item_types: &[&str],
-    visible_library_ids: &[Uuid],
+    visible_library_ids: &[i64],
     include_item_types: Option<&[String]>,
-    parent_id: Option<Uuid>,
+    parent_id: Option<i64>,
     recursive: bool,
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
@@ -103,10 +102,10 @@ pub async fn list_values(
 pub async fn find_visible_value(
     pool: &PgPool,
     kind: TaxonomyKind,
-    visible_library_ids: &[Uuid],
+    visible_library_ids: &[i64],
     video_item_types: &[&str],
     include_item_types: Option<&[String]>,
-    parent_id: Option<Uuid>,
+    parent_id: Option<i64>,
     recursive: bool,
     requested_name: &str,
     parental_rating_limit: Option<i32>,
@@ -166,48 +165,49 @@ pub async fn find_visible_value(
     Ok(found)
 }
 
-pub async fn ensure_genre_rows(
-    pool: &PgPool,
-    ids: &[Uuid],
-    names: &[String],
-) -> AppResult<Vec<GenreRow>> {
+pub async fn ensure_genre_rows(pool: &PgPool, names: &[String]) -> AppResult<Vec<GenreRow>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
     sqlx::query(
-        r#"INSERT INTO taxonomy_items (id, item_type, name)
-           SELECT source.id, 'Genre', source.name
-           FROM unnest($1::uuid[], $2::text[]) AS source(id, name)
-           ON CONFLICT DO NOTHING"#,
+        r#"INSERT INTO taxonomy_items (item_type, name)
+           SELECT 'Genre', source.name
+           FROM (
+               SELECT DISTINCT ON (lower(n)) n AS name
+               FROM unnest($1::text[]) WITH ORDINALITY AS t(n, ord)
+               ORDER BY lower(n), ord
+           ) AS source
+           ON CONFLICT (item_type, lower(name)) DO NOTHING"#,
     )
-    .bind(ids)
     .bind(names)
     .execute(pool)
     .await?;
 
     let rows = sqlx::query_as::<_, GenreRow>(
         r#"SELECT item.id, item.name, item.created_at, item.date_modified
-           FROM unnest($1::uuid[], $2::text[]) WITH ORDINALITY AS source(id, name, ordinality)
-           JOIN taxonomy_items item ON item.id = source.id
+           FROM unnest($1::text[]) WITH ORDINALITY AS source(name, ordinality)
+           JOIN taxonomy_items item
+             ON item.item_type = 'Genre'
+            AND lower(item.name) = lower(source.name)
            ORDER BY source.ordinality"#,
     )
-    .bind(ids)
     .bind(names)
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
-pub async fn get_genre_name_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<String>> {
-    let name =
-        sqlx::query_scalar("SELECT name FROM taxonomy_items WHERE item_type = 'Genre' AND id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(name)
+pub async fn get_genre_by_id(pool: &PgPool, id: i64) -> AppResult<Option<GenreRow>> {
+    let row = sqlx::query_as::<_, GenreRow>(
+        "SELECT id, name, created_at, date_modified FROM taxonomy_items WHERE item_type = 'Genre' AND id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
 }
 
-pub async fn get_genre_names_by_ids(pool: &PgPool, ids: &[Uuid]) -> AppResult<Vec<String>> {
+pub async fn get_genre_names_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -220,7 +220,7 @@ pub async fn get_genre_names_by_ids(pool: &PgPool, ids: &[Uuid]) -> AppResult<Ve
     Ok(names)
 }
 
-pub async fn clear_genre_auto_primary(pool: &PgPool, id: Uuid) -> AppResult<()> {
+pub async fn clear_genre_auto_primary(pool: &PgPool, id: i64) -> AppResult<()> {
     sqlx::query(
         "UPDATE taxonomy_items SET date_modified = NOW() WHERE item_type = 'Genre' AND id = $1",
     )
@@ -236,9 +236,9 @@ use crate::repo::escape_like_substring;
 pub async fn list_person_page(
     pool: &PgPool,
     video_item_types: &[&str],
-    visible_library_ids: &[Uuid],
+    visible_library_ids: &[i64],
     include_item_types: Option<&[String]>,
-    parent_id: Option<Uuid>,
+    parent_id: Option<i64>,
     recursive: bool,
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
@@ -416,9 +416,9 @@ pub async fn list_person_page(
 #[allow(clippy::too_many_arguments)]
 pub async fn list_official_ratings(
     pool: &PgPool,
-    visible_library_ids: &[Uuid],
+    visible_library_ids: &[i64],
     include_item_types: Option<&[String]>,
-    parent_id: Option<Uuid>,
+    parent_id: Option<i64>,
     recursive: bool,
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
@@ -456,9 +456,9 @@ pub async fn list_official_ratings(
 #[allow(clippy::too_many_arguments)]
 pub async fn list_name_prefixes(
     pool: &PgPool,
-    visible_library_ids: &[Uuid],
+    visible_library_ids: &[i64],
     include_item_types: Option<&[String]>,
-    parent_id: Option<Uuid>,
+    parent_id: Option<i64>,
     recursive: bool,
     use_pinyin_sort: bool,
     parental_rating_limit: Option<i32>,
@@ -530,9 +530,9 @@ pub async fn list_dictionary_values(
     pool: &PgPool,
     kind: DictionaryKind,
     video_item_types: &[&str],
-    visible_library_ids: &[Uuid],
+    visible_library_ids: &[i64],
     include_item_types: Option<&[String]>,
-    parent_id: Option<Uuid>,
+    parent_id: Option<i64>,
     recursive: bool,
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,

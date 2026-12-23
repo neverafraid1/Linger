@@ -273,8 +273,7 @@ pub(super) async fn user_primary_images(
     state: &ApiState,
     user_ids: &[Uuid],
 ) -> AppResult<HashMap<Uuid, UserPrimaryImage>> {
-    let rows =
-        emby_db::repo::images::list_owner_primary_images(&state.db, "User", user_ids).await?;
+    let rows = emby_db::repo::images::list_user_primary_images(&state.db, user_ids).await?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -285,7 +284,7 @@ pub(super) async fn user_primary_images(
                 _ => None,
             };
             (
-                row.owner_id,
+                row.user_id,
                 UserPrimaryImage {
                     tag: row.tag,
                     aspect_ratio,

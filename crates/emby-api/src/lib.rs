@@ -7,6 +7,7 @@ pub mod middleware;
 pub mod opensubtitles;
 pub mod playback_reporting;
 pub mod query;
+pub mod resource_ids;
 pub mod router;
 pub mod routes;
 pub mod scrobble;

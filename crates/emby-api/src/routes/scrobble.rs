@@ -19,10 +19,11 @@ use emby_core::{
 };
 use emby_db::repo::scrobble::ScrobbleAccountOptionsUpdate;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
+use crate::resource_ids::{parse_media_id, resolve_media_resource_kind_cached};
 use crate::routes::access::UserAccessContext;
 use crate::scrobble::{ScrobbleProvider, export_user, import_user};
 use crate::state::ApiState;
@@ -113,7 +114,10 @@ struct UpdateOptionsBody {
     import_playback_progress: bool,
     #[serde(default = "default_true")]
     skip_unwatched_import: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::resource_ids::deserialize_media_id_vec"
+    )]
     excluded_library_ids: Vec<String>,
 }
 
@@ -145,16 +149,13 @@ async fn get_status(
     let user_id = require_interactive_user(&auth)?;
 
     let access = UserAccessContext::load(&state, user_id).await?;
-    let visible_set: HashSet<Uuid> = access.visible_library_ids.iter().copied().collect();
+    let visible_set: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let all_libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    let mut public_id_by_uuid: HashMap<Uuid, String> = HashMap::new();
     let mut available_libraries = Vec::new();
     for lib in all_libraries {
         if visible_set.contains(&lib.id) {
-            let pid = lib.public_id.to_string();
-            public_id_by_uuid.insert(lib.id, pid.clone());
             available_libraries.push(AvailableLibraryDto {
-                id: pid,
+                id: lib.id.to_string(),
                 name: lib.name,
             });
         }
@@ -167,7 +168,8 @@ async fn get_status(
             let excluded_ids: Vec<String> = acc
                 .excluded_library_ids
                 .iter()
-                .filter_map(|id| public_id_by_uuid.get(id).cloned())
+                .filter(|id| visible_set.contains(id))
+                .map(ToString::to_string)
                 .collect();
             ScrobbleStatusDto {
                 provider: provider.as_str().into(),
@@ -311,31 +313,30 @@ async fn update_options(
         .ok_or_else(|| AppError::NotFound("Scrobble account is not connected".into()))?;
 
     let access = UserAccessContext::load(&state, user_id).await?;
-    let visible_set: HashSet<Uuid> = access.visible_library_ids.iter().copied().collect();
-    let mut resolved_excluded: Vec<Uuid> = Vec::new();
+    let visible_set: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
+    let mut resolved_excluded: Vec<i64> = Vec::new();
     for raw_id in &body.excluded_library_ids {
         let trimmed = raw_id.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let resolved =
-            crate::middleware::public_ids::resolve_media_resource_cached(&state.inner, trimmed)
-                .await?
-                .ok_or_else(|| {
-                    AppError::ValidationError(format!("Unknown library ID '{trimmed}'"))
-                })?;
-        if resolved.kind != MediaResourceKind::Library {
+        let id = parse_media_id(trimmed)
+            .ok_or_else(|| AppError::ValidationError(format!("Unknown library ID '{trimmed}'")))?;
+        let kind = resolve_media_resource_kind_cached(&state.inner, id)
+            .await?
+            .ok_or_else(|| AppError::ValidationError(format!("Unknown library ID '{trimmed}'")))?;
+        if kind != MediaResourceKind::Library {
             return Err(AppError::ValidationError(format!(
                 "Resource '{trimmed}' is not a library"
             )));
         }
-        if !visible_set.contains(&resolved.id) {
+        if !visible_set.contains(&id) {
             return Err(AppError::Forbidden(format!(
                 "User does not have access to library '{trimmed}'"
             )));
         }
-        if !resolved_excluded.contains(&resolved.id) {
-            resolved_excluded.push(resolved.id);
+        if !resolved_excluded.contains(&id) {
+            resolved_excluded.push(id);
         }
     }
     resolved_excluded.sort();

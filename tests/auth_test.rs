@@ -277,10 +277,9 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
             .is_none()
     );
 
-    // Attach a user image and verify user deletion cleans the polymorphic image row.
-    emby_db::repo::images::upsert_owner_image(
+    // Attach a user image and verify user deletion cleans the user_images row.
+    emby_db::repo::images::upsert_user_image(
         &pool,
-        "User",
         user_id,
         "Primary",
         0,

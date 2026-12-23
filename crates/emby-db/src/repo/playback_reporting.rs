@@ -55,10 +55,9 @@ pub fn format_emby_item_name(
 
 #[derive(Debug, Clone)]
 pub struct PlaybackItemContext {
-    pub item_id: Uuid,
-    pub item_public_id: String,
-    pub entity_id: Uuid,
-    pub series_id: Option<Uuid>,
+    pub item_id: i64,
+    pub entity_id: i64,
+    pub series_id: Option<i64>,
     pub series_name: Option<String>,
     pub item_type: String,
     pub item_name: String,
@@ -78,10 +77,9 @@ pub struct NewPlaybackActivity {
     pub user_id: Option<Uuid>,
     pub user_id_raw: String,
     pub user_name_snapshot: String,
-    pub item_id: Option<Uuid>,
-    pub item_public_id: String,
-    pub entity_id: Option<Uuid>,
-    pub series_id: Option<Uuid>,
+    pub item_id: Option<i64>,
+    pub entity_id: Option<i64>,
+    pub series_id: Option<i64>,
     pub series_name: Option<String>,
     pub item_type: String,
     pub item_name: String,
@@ -103,10 +101,9 @@ pub struct PlaybackActivityRow {
     pub user_id: Option<Uuid>,
     pub user_id_raw: String,
     pub user_name: String,
-    pub item_id: Option<Uuid>,
-    pub item_public_id: String,
-    pub entity_id: Option<Uuid>,
-    pub series_id: Option<Uuid>,
+    pub item_id: Option<i64>,
+    pub entity_id: Option<i64>,
+    pub series_id: Option<i64>,
     pub series_name: Option<String>,
     pub item_type: String,
     pub item_name: String,
@@ -210,7 +207,7 @@ pub struct BreakdownRow {
 #[derive(Debug, Clone, FromRow)]
 pub struct MediaRankingRow {
     pub label: String,
-    pub item_public_id: String,
+    pub item_id: Option<i64>,
     pub count: i64,
     pub time_secs: i64,
 }
@@ -224,7 +221,7 @@ pub struct UserActivitySummaryRow {
     pub total_time_secs: i64,
     pub latest_item_name: String,
     pub latest_device_name: String,
-    pub latest_item_public_id: String,
+    pub latest_item_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -233,7 +230,7 @@ pub struct UserPlaylistRow {
     pub play_time: String,
     pub user_id_raw: String,
     pub item_name: String,
-    pub item_public_id: String,
+    pub item_id: Option<i64>,
     pub item_type: String,
     pub duration_secs: i64,
     pub remote_address: String,
@@ -260,10 +257,9 @@ pub struct LibraryAssetStats {
 
 #[derive(FromRow)]
 struct MediaContextRow {
-    item_id: Uuid,
-    item_public_id: i64,
-    entity_id: Uuid,
-    series_id: Option<Uuid>,
+    item_id: i64,
+    entity_id: i64,
+    series_id: Option<i64>,
     series_name: Option<String>,
     item_type: String,
     item_name: String,
@@ -283,13 +279,12 @@ struct SessionContextRow {
 /// row is absent (e.g. API key playback or concurrent user deletion).
 pub async fn get_playback_context(
     pool: &PgPool,
-    item_id: Uuid,
+    item_id: i64,
     user_id: Uuid,
     session_id: &str,
 ) -> AppResult<Option<PlaybackItemContext>> {
     let media = sqlx::query_as::<_, MediaContextRow>(
         r#"SELECT mv.id AS item_id,
-                  mv.public_id AS item_public_id,
                   mv.entity_id,
                   me.series_id,
                   COALESCE(NULLIF(se.name, ''), NULLIF(me.extra_data->>'SeriesName', '')) AS series_name,
@@ -333,7 +328,6 @@ pub async fn get_playback_context(
 
     Ok(Some(PlaybackItemContext {
         item_id: media.item_id,
-        item_public_id: media.item_public_id.to_string(),
         entity_id: media.entity_id,
         series_id: media.series_id,
         series_name: media.series_name,
@@ -378,17 +372,17 @@ async fn insert_activity_inner(
     sqlx::query_scalar(
         r#"INSERT INTO playback_activity (
                started_at, updated_at, user_id, user_id_raw, user_name_snapshot,
-               item_id, item_public_id, entity_id, series_id, series_name,
+               item_id, entity_id, series_id, series_name,
                item_type, item_name, playback_method, transcode_reasons,
                client_name, device_id, device_name, remote_address,
                play_duration_secs, pause_duration_secs
            )
            VALUES (
                $1, $2, $3, $4, $5,
-               $6, $7, $8, $9, $10,
-               $11, $12, $13, $14,
-               $15, $16, $17, $18,
-               $19, $20
+               $6, $7, $8, $9,
+               $10, $11, $12, $13,
+               $14, $15, $16, $17,
+               $18, $19
            )
            RETURNING id"#,
     )
@@ -398,7 +392,6 @@ async fn insert_activity_inner(
     .bind(&entry.user_id_raw)
     .bind(&entry.user_name_snapshot)
     .bind(entry.item_id)
-    .bind(&entry.item_public_id)
     .bind(entry.entity_id)
     .bind(entry.series_id)
     .bind(&entry.series_name)
@@ -424,10 +417,9 @@ pub struct ImportedPlaybackActivity {
     pub user_id: Uuid,
     pub user_id_raw: String,
     pub user_name_snapshot: String,
-    pub item_id: Option<Uuid>,
-    pub item_public_id: String,
-    pub entity_id: Option<Uuid>,
-    pub series_id: Option<Uuid>,
+    pub item_id: Option<i64>,
+    pub entity_id: Option<i64>,
+    pub series_id: Option<i64>,
     pub series_name: Option<String>,
     pub item_type: String,
     pub item_name: String,
@@ -449,7 +441,7 @@ pub struct ImportPlaybackHistoryResult {
 /// Re-runs safely:
 /// - Update `play_duration_secs` monotonically (`GREATEST`) when an in-progress
 ///   source play finished longer on a subsequent import;
-/// - Backfill `item_id` / `item_public_id` / `entity_id` / `series_id` / `series_name`
+/// - Backfill `item_id` / `entity_id` / `series_id` / `series_name`
 ///   once media libraries are imported;
 /// - Refuse to overwrite a row owned by a different target `user_id` (counting it
 ///   as `conflict_skipped`).
@@ -475,7 +467,6 @@ pub async fn insert_imported_activities_batch(
                 }
                 if existing.item_id.is_none() && entry.item_id.is_some() {
                     existing.item_id = entry.item_id;
-                    existing.item_public_id = entry.item_public_id.clone();
                     existing.entity_id = entry.entity_id;
                     existing.series_id = entry.series_id;
                     existing.series_name = entry.series_name.clone();
@@ -495,7 +486,6 @@ pub async fn insert_imported_activities_batch(
     let mut user_id_raws = Vec::with_capacity(total);
     let mut user_names = Vec::with_capacity(total);
     let mut item_ids = Vec::with_capacity(total);
-    let mut item_public_ids = Vec::with_capacity(total);
     let mut entity_ids = Vec::with_capacity(total);
     let mut series_ids = Vec::with_capacity(total);
     let mut series_names = Vec::with_capacity(total);
@@ -513,7 +503,6 @@ pub async fn insert_imported_activities_batch(
         user_id_raws.push(e.user_id_raw);
         user_names.push(e.user_name_snapshot);
         item_ids.push(e.item_id);
-        item_public_ids.push(e.item_public_id);
         entity_ids.push(e.entity_id);
         series_ids.push(e.series_id);
         series_names.push(e.series_name);
@@ -528,7 +517,7 @@ pub async fn insert_imported_activities_batch(
         r#"INSERT INTO playback_activity (
                source_import_key, started_at, updated_at,
                user_id, user_id_raw, user_name_snapshot,
-               item_id, item_public_id, entity_id, series_id, series_name,
+               item_id, entity_id, series_id, series_name,
                item_type, item_name, playback_method, transcode_reasons,
                client_name, device_id, device_name, remote_address,
                play_duration_secs, pause_duration_secs
@@ -540,7 +529,6 @@ pub async fn insert_imported_activities_batch(
                   inc.user_id_raw,
                   inc.user_name_snapshot,
                   inc.item_id,
-                  inc.item_public_id,
                   inc.entity_id,
                   inc.series_id,
                   inc.series_name,
@@ -561,20 +549,19 @@ pub async fn insert_imported_activities_batch(
                  $4::uuid[],
                  $5::text[],
                  $6::text[],
-                 $7::uuid[],
-                 $8::text[],
-                 $9::uuid[],
-                 $10::uuid[],
+                 $7::bigint[],
+                 $8::bigint[],
+                 $9::bigint[],
+                 $10::text[],
                  $11::text[],
                  $12::text[],
                  $13::text[],
                  $14::text[],
-                 $15::text[],
-                 $16::integer[]
+                 $15::integer[]
              ) AS inc(
                  source_import_key, started_at, updated_at,
                  user_id, user_id_raw, user_name_snapshot,
-                 item_id, item_public_id, entity_id, series_id, series_name,
+                 item_id, entity_id, series_id, series_name,
                  item_type, item_name, playback_method, remote_address,
                  play_duration_secs
              )
@@ -583,10 +570,6 @@ pub async fn insert_imported_activities_batch(
                play_duration_secs = GREATEST(playback_activity.play_duration_secs, EXCLUDED.play_duration_secs),
                updated_at = GREATEST(playback_activity.updated_at, EXCLUDED.updated_at),
                item_id = COALESCE(playback_activity.item_id, EXCLUDED.item_id),
-               item_public_id = CASE
-                   WHEN playback_activity.item_public_id = '' THEN EXCLUDED.item_public_id
-                   ELSE playback_activity.item_public_id
-               END,
                entity_id = COALESCE(playback_activity.entity_id, EXCLUDED.entity_id),
                series_id = COALESCE(playback_activity.series_id, EXCLUDED.series_id),
                series_name = COALESCE(playback_activity.series_name, EXCLUDED.series_name)
@@ -600,7 +583,6 @@ pub async fn insert_imported_activities_batch(
     .bind(&user_id_raws)
     .bind(&user_names)
     .bind(&item_ids)
-    .bind(&item_public_ids)
     .bind(&entity_ids)
     .bind(&series_ids)
     .bind(&series_names)
@@ -1003,7 +985,6 @@ const PLAYBACK_ACTIVITY_SELECT: &str = r#"SELECT pa.id,
                   pa.user_id_raw,
                   COALESCE(NULLIF(u.name, ''), NULLIF(pa.user_name_snapshot, ''), 'Not Known') AS user_name,
                   pa.item_id,
-                  pa.item_public_id,
                   pa.entity_id,
                   pa.series_id,
                   pa.series_name,
@@ -1033,7 +1014,7 @@ async fn query_top_media_ranking(
         r#"WITH filtered AS (
                SELECT {group_key_expr} AS group_key,
                       {label_expr} AS media_label,
-                      pa.item_public_id,
+                      pa.item_id,
                       pa.started_at,
                       pa.id,
                       GREATEST(pa.play_duration_secs - pa.pause_duration_secs, 0)::BIGINT AS net_secs
@@ -1054,12 +1035,12 @@ async fn query_top_media_ranking(
                SELECT DISTINCT ON (group_key)
                       group_key,
                       media_label,
-                      item_public_id
+                      item_id
                FROM filtered
                ORDER BY group_key, started_at DESC, id DESC
            )
            SELECT m.media_label AS label,
-                  m.item_public_id,
+                  m.item_id,
                   g.count,
                   g.time_secs
            FROM grouped g
@@ -1140,7 +1121,7 @@ pub async fn query_user_activity_summary(
                       pa.user_name_snapshot,
                       pa.item_name,
                       pa.device_name,
-                      pa.item_public_id,
+                      pa.item_id,
                       GREATEST(pa.play_duration_secs - pa.pause_duration_secs, 0)::BIGINT AS net_secs
                FROM playback_activity pa"#,
     );
@@ -1162,7 +1143,7 @@ pub async fn query_user_activity_summary(
                       user_name_snapshot,
                       item_name,
                       device_name,
-                      item_public_id
+                      item_id
                FROM filtered
                ORDER BY user_id_raw, started_at DESC, id DESC
            )
@@ -1173,7 +1154,7 @@ pub async fn query_user_activity_summary(
                   a.total_time_secs,
                   l.item_name AS latest_item_name,
                   l.device_name AS latest_device_name,
-                  l.item_public_id AS latest_item_public_id
+                  l.item_id AS latest_item_id
            FROM agg a
            JOIN latest l ON l.user_id_raw = a.user_id_raw
            LEFT JOIN users u ON u.id = l.user_id
@@ -1221,7 +1202,7 @@ pub async fn query_user_playlist(
             "), 'HH24:MI:SS')) AS play_time, \
              pa.user_id_raw, \
              pa.item_name, \
-             pa.item_public_id, \
+             pa.item_id, \
              pa.item_type, \
              COALESCE(SUM(GREATEST(pa.play_duration_secs - pa.pause_duration_secs, 0)), 0)::BIGINT AS duration_secs, \
              COALESCE(MAX(pa.remote_address), '') AS remote_address \
@@ -1234,7 +1215,7 @@ pub async fn query_user_playlist(
             "), 'HH24:MI:SS') AS play_time, \
              pa.user_id_raw, \
              pa.item_name, \
-             pa.item_public_id, \
+             pa.item_id, \
              pa.item_type, \
              GREATEST(pa.play_duration_secs - pa.pause_duration_secs, 0)::BIGINT AS duration_secs, \
              pa.remote_address \
@@ -1249,7 +1230,7 @@ pub async fn query_user_playlist(
     }
     if aggregate {
         qb.push(
-            " GROUP BY play_date, pa.user_id_raw, pa.item_name, pa.item_public_id, pa.item_type \
+            " GROUP BY play_date, pa.user_id_raw, pa.item_name, pa.item_id, pa.item_type \
               ORDER BY play_date DESC, play_time DESC",
         );
     } else {

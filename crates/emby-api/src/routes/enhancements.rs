@@ -18,10 +18,9 @@ use emby_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::resource_ids::parse_media_id;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -72,6 +71,7 @@ struct UpdateEnhancementsRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct LibraryEnhancementPatch {
+    #[serde(deserialize_with = "deserialize_id_string")]
     id: String,
     extract_media_info: Option<bool>,
     refresh_metadata: Option<bool>,
@@ -80,6 +80,19 @@ struct LibraryEnhancementPatch {
     chapter_image_extraction: Option<bool>,
     chapter_image_extraction_on_scan: Option<bool>,
     thumbnail_interval_seconds: Option<i64>,
+}
+
+fn deserialize_id_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::String(s) => Ok(s),
+        Value::Number(n) => Ok(n.to_string()),
+        other => Err(serde::de::Error::custom(format!(
+            "expected string or numeric library ID, got {other}"
+        ))),
+    }
 }
 
 fn build_library_entry(lib: &emby_db::models::LibraryRow) -> LibraryEnhancementEntry {
@@ -132,11 +145,10 @@ async fn update_enhancements(
 
     // Resolve library IDs up front before opening the transaction so missing
     // target libraries fail cleanly and no cache lookup sits inside a DB tx.
-    let mut resolved_patches: Vec<(Uuid, LibraryEnhancementPatch)> = Vec::new();
+    let mut resolved_patches: Vec<(i64, LibraryEnhancementPatch)> = Vec::new();
     if let Some(patches) = body.libraries {
         for patch in patches {
-            let Some(lib_id) = resolve_media_resource_id_cached(&state.inner, &patch.id).await?
-            else {
+            let Some(lib_id) = parse_media_id(&patch.id) else {
                 return Err(AppError::NotFound(format!(
                     "Library {} not found",
                     patch.id

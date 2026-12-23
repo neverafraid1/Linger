@@ -6,22 +6,21 @@ use uuid::Uuid;
 async fn person_credit_trigger_skips_noop_updates_and_tolerates_imported_values() {
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    let entity_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
-        .bind(library_id)
-        .bind(format!("Person credit trigger {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
-    sqlx::query(
-        r#"INSERT INTO media_entities (id, library_id, name, type, people)
-           VALUES ($1, $2, 'Trigger test', 'Movie',
-                   '[{"Id":"tmdb-person-1","Name":"Actor","Type":"Actor","SortOrder":"bad"}]')"#,
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 =
+        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+            .bind(format!("Person credit trigger {suffix}"))
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot create test library");
+    let entity_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO media_entities (library_id, name, type, people)
+           VALUES ($1, 'Trigger test', 'Movie',
+                   '[{"Id":"tmdb-person-1","Name":"Actor","Type":"Actor","SortOrder":"bad"}]')
+           RETURNING id"#,
     )
-    .bind(entity_id)
     .bind(library_id)
-    .execute(&pool)
+    .fetch_one(&pool)
     .await
     .expect("Malformed imported sort order should fall back to array order");
 

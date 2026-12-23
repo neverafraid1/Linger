@@ -17,7 +17,6 @@ use emby_db::repo::{
     },
 };
 use serde_json::Value;
-use uuid::Uuid;
 
 use super::*;
 
@@ -88,14 +87,14 @@ pub(super) async fn ensure_series_providers(
     Ok(())
 }
 
-/// Selects a single unambiguous local version UUID from candidate matches
+/// Selects a single unambiguous local version ID from candidate matches
 /// using the shared [`select_unambiguous_candidate`] rule.
 fn pick_unambiguous_candidate(
     candidates: &[MigrationMediaCandidate],
     expected_type: &str,
     source_providers: &Value,
-    preferred_libraries: &HashSet<Uuid>,
-) -> Option<Uuid> {
+    preferred_libraries: &HashSet<i64>,
+) -> Option<i64> {
     let expected_pairs = trusted_provider_pairs_from_json(source_providers);
     let filtered = candidates
         .iter()
@@ -114,8 +113,8 @@ fn pick_unambiguous_tv_child(
     candidates: &[&TvChildMigrationCandidate],
     source_series_pairs: &[(String, String)],
     source_child_providers: &Value,
-    preferred_libraries: &HashSet<Uuid>,
-) -> Option<Uuid> {
+    preferred_libraries: &HashSet<i64>,
+) -> Option<i64> {
     let child_pairs = trusted_provider_pairs_from_json(source_child_providers);
     let filtered = candidates
         .iter()
@@ -165,8 +164,8 @@ fn lookup_direct_provider_candidates(
     d: &SourceMediaDescriptor,
     item_trusted: &[(String, String)],
     provider_map: &HashMap<(String, String, String), Vec<MigrationMediaCandidate>>,
-    preferred_libraries: &HashSet<Uuid>,
-) -> (bool, Option<Uuid>) {
+    preferred_libraries: &HashSet<i64>,
+) -> (bool, Option<i64>) {
     let mut combined = Vec::new();
     for (prov, ext) in item_trusted {
         if let Some(cands) = provider_map.get(&(d.item_type.clone(), prov.clone(), ext.clone())) {
@@ -200,15 +199,15 @@ pub(super) async fn resolve_media_batch(
     source_server_id: &str,
     descriptors: &[SourceMediaDescriptor],
     mappings: &[PathMapping],
-    source_item_targets: &HashMap<String, Uuid>,
-    source_library_targets: &HashMap<String, Uuid>,
+    source_item_targets: &HashMap<String, i64>,
+    source_library_targets: &HashMap<String, i64>,
     series_provider_cache: &HashMap<String, Value>,
 ) -> AppResult<Vec<Option<ResolvedMediaRef>>> {
     if descriptors.is_empty() {
         return Ok(Vec::new());
     }
 
-    let preferred_libraries: HashSet<Uuid> = source_library_targets.values().copied().collect();
+    let preferred_libraries: HashSet<i64> = source_library_targets.values().copied().collect();
 
     // Collect batch lookup keys only for descriptors not already in `source_item_targets`.
     let mut marker_ids = Vec::new();
@@ -433,7 +432,7 @@ pub(super) fn build_deferred_provider_ref(
     // For Season/Episode, require valid coordinates (note: Season 0 Specials is valid!)
     // and trusted parent series provider IDs (or direct episode/season external IDs).
     let derived = derive_entity_user_data_keys(
-        Uuid::nil(),
+        0,
         &d.item_type,
         &d.provider_ids,
         series_pids,
@@ -497,14 +496,14 @@ mod tests {
 
     #[test]
     fn candidate_selection_detects_provider_conflicts_and_cross_library_ambiguity() {
-        let lib_a = Uuid::new_v4();
-        let lib_b = Uuid::new_v4();
-        let v1 = Uuid::new_v4();
-        let v2 = Uuid::new_v4();
+        let lib_a = 10_i64;
+        let lib_b = 11_i64;
+        let v1 = 101_i64;
+        let v2 = 102_i64;
         let cands = vec![
             MigrationMediaCandidate {
                 version_id: v1,
-                entity_id: Uuid::new_v4(),
+                entity_id: 201,
                 library_id: lib_a,
                 media_type: "Movie".into(),
                 user_data_key: "movie:tmdb:100".into(),
@@ -512,7 +511,7 @@ mod tests {
             },
             MigrationMediaCandidate {
                 version_id: v2,
-                entity_id: Uuid::new_v4(),
+                entity_id: 202,
                 library_id: lib_b,
                 media_type: "Movie".into(),
                 user_data_key: "movie:tmdb:200".into(),
@@ -530,7 +529,7 @@ mod tests {
         let same_udk = vec![
             MigrationMediaCandidate {
                 version_id: v1,
-                entity_id: Uuid::new_v4(),
+                entity_id: 203,
                 library_id: lib_a,
                 media_type: "Movie".into(),
                 user_data_key: "movie:tmdb:100".into(),
@@ -538,7 +537,7 @@ mod tests {
             },
             MigrationMediaCandidate {
                 version_id: v2,
-                entity_id: Uuid::new_v4(),
+                entity_id: 204,
                 library_id: lib_b,
                 media_type: "Movie".into(),
                 user_data_key: "movie:tmdb:100".into(),
@@ -558,17 +557,17 @@ mod tests {
 
     #[test]
     fn cross_library_different_udk_is_not_disambiguated_by_broad_preferred_libraries() {
-        let lib_a = Uuid::new_v4();
-        let lib_b = Uuid::new_v4();
-        let v1 = Uuid::new_v4();
-        let v2 = Uuid::new_v4();
+        let lib_a = 10_i64;
+        let lib_b = 11_i64;
+        let v1 = 101_i64;
+        let v2 = 102_i64;
         // Two libraries share the same IMDb ID but carry different TMDB IDs (distinct UDKs).
         // Even though `lib_a` was previously migrated (`preferred_libraries`), an item carrying
         // only IMDb ID has no evidence pointing to `lib_a` vs `lib_b` and MUST be skipped.
         let cands = vec![
             MigrationMediaCandidate {
                 version_id: v1,
-                entity_id: Uuid::new_v4(),
+                entity_id: 205,
                 library_id: lib_a,
                 media_type: "Movie".into(),
                 user_data_key: "movie:tmdb:100".into(),
@@ -576,7 +575,7 @@ mod tests {
             },
             MigrationMediaCandidate {
                 version_id: v2,
-                entity_id: Uuid::new_v4(),
+                entity_id: 206,
                 library_id: lib_b,
                 media_type: "Movie".into(),
                 user_data_key: "movie:tmdb:200".into(),

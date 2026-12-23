@@ -60,7 +60,10 @@ pub struct UserNotificationInfo {
     pub user_ids: Vec<String>,
     #[serde(default)]
     pub device_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::resource_ids::deserialize_media_id_vec"
+    )]
     pub library_ids: Vec<String>,
     #[serde(default)]
     pub event_ids: Vec<String>,

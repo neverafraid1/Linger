@@ -6,7 +6,7 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
-fn movie_version(library_id: Uuid, name: &str, path: &str, source_group: &str) -> MediaItemInsert {
+fn movie_version(library_id: i64, name: &str, path: &str, source_group: &str) -> MediaItemInsert {
     MediaItemInsert {
         name: name.into(),
         sort_name: Some(name.to_lowercase()),
@@ -33,9 +33,9 @@ fn movie_version(library_id: Uuid, name: &str, path: &str, source_group: &str) -
 }
 
 fn episode_version(
-    library_id: Uuid,
-    series_id: Uuid,
-    season_id: Uuid,
+    library_id: i64,
+    series_id: i64,
+    season_id: i64,
     name: &str,
     path: &str,
 ) -> MediaItemInsert {
@@ -87,11 +87,11 @@ fn tmdb_update(name: &str, tmdb_id: &str) -> MediaItemUpdate {
 }
 
 fn synthetic_hierarchy_version(
-    library_id: Uuid,
+    library_id: i64,
     name: &str,
     item_type: &str,
-    parent_id: Option<Uuid>,
-    series_id: Option<Uuid>,
+    parent_id: Option<i64>,
+    series_id: Option<i64>,
 ) -> MediaItemInsert {
     MediaItemInsert {
         name: name.into(),
@@ -125,13 +125,14 @@ fn synthetic_hierarchy_version(
 async fn duplicate_synthetic_series_collapses_into_the_canonical_hierarchy() {
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'tvshows')")
-        .bind(library_id)
-        .bind(format!("Synthetic hierarchy merge {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 = sqlx::query_scalar(
+        "INSERT INTO libraries (name, type) VALUES ($1, 'tvshows') RETURNING id",
+    )
+    .bind(format!("Synthetic hierarchy merge {suffix}"))
+    .fetch_one(&pool)
+    .await
+    .expect("Cannot create test library");
 
     let target_series = items::insert(
         &pool,
@@ -202,13 +203,13 @@ async fn duplicate_synthetic_series_collapses_into_the_canonical_hierarchy() {
 async fn source_group_versions_share_metadata_but_keep_presentations_separate() {
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
-        .bind(library_id)
-        .bind(format!("Canonical versions {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 =
+        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+            .bind(format!("Canonical versions {suffix}"))
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot create test library");
 
     let make_version = |name: &str, path: &str, source_group: &str| MediaItemInsert {
         name: name.into(),
@@ -398,12 +399,7 @@ async fn source_group_versions_share_metadata_but_keep_presentations_separate() 
         .execute(&pool)
         .await
         .expect("Cannot create integration-test API key");
-    let library_public_id: i64 =
-        sqlx::query_scalar("SELECT public_id FROM libraries WHERE id = $1")
-            .bind(library_id)
-            .fetch_one(&pool)
-            .await
-            .expect("Cannot load library public id");
+    let library_public_id = library_id;
     let app = TestApp::spawn().await;
     let nil_user = Uuid::nil();
 
@@ -488,13 +484,14 @@ async fn source_group_versions_share_metadata_but_keep_presentations_separate() 
 async fn episode_versions_are_one_item_with_all_playable_sources() {
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'tvshows')")
-        .bind(library_id)
-        .bind(format!("Versioned episode {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 = sqlx::query_scalar(
+        "INSERT INTO libraries (name, type) VALUES ($1, 'tvshows') RETURNING id",
+    )
+    .bind(format!("Versioned episode {suffix}"))
+    .fetch_one(&pool)
+    .await
+    .expect("Cannot create test library");
     let series_id = items::insert(
         &pool,
         &synthetic_hierarchy_version(library_id, "Versioned Series", "Series", None, None),
@@ -585,12 +582,7 @@ async fn episode_versions_are_one_item_with_all_playable_sources() {
         .execute(&pool)
         .await
         .expect("Cannot create integration-test API key");
-    let series_public_id: i64 =
-        sqlx::query_scalar("SELECT public_id FROM media_versions WHERE id = $1")
-            .bind(series_id)
-            .fetch_one(&pool)
-            .await
-            .expect("Cannot load series public id");
+    let series_public_id = series_id;
     let app = TestApp::spawn().await;
     let nil_user = Uuid::nil();
     let episodes: serde_json::Value = app
@@ -652,13 +644,13 @@ async fn episode_versions_are_one_item_with_all_playable_sources() {
 async fn conflicting_source_group_identity_splits_the_current_version() {
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
-        .bind(library_id)
-        .bind(format!("Split conflicting source group {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 =
+        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+            .bind(format!("Split conflicting source group {suffix}"))
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot create test library");
 
     let source_group = "/media/Conflict Package (2020)";
     let first_id = items::insert(
@@ -741,13 +733,13 @@ async fn conflicting_source_group_identity_splits_the_current_version() {
 async fn single_version_conflicting_identity_replaces_only_its_presentation() {
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
-        .bind(library_id)
-        .bind(format!("Single-version conflict {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 =
+        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+            .bind(format!("Single-version conflict {suffix}"))
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot create test library");
 
     let item_id = items::insert(
         &pool,
@@ -802,13 +794,13 @@ async fn single_version_conflicting_identity_replaces_only_its_presentation() {
 async fn lower_priority_shared_imdb_does_not_merge_distinct_tmdb_items() {
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
-        .bind(library_id)
-        .bind(format!("Mixed provider conflict {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 =
+        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+            .bind(format!("Mixed provider conflict {suffix}"))
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot create test library");
 
     let source_group = "/media/Mixed Provider Package (2022)";
     let first_id = items::insert(
@@ -909,13 +901,13 @@ async fn lower_priority_shared_imdb_does_not_merge_distinct_tmdb_items() {
 async fn lower_priority_imdb_conflict_does_not_detach_matching_tmdb_version() {
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
-        .bind(library_id)
-        .bind(format!("Lower-priority conflict {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 =
+        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+            .bind(format!("Lower-priority conflict {suffix}"))
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot create test library");
 
     let item_id = items::insert(
         &pool,
@@ -968,13 +960,13 @@ async fn lower_priority_imdb_conflict_does_not_detach_matching_tmdb_version() {
 async fn different_source_group_identities_serialize_without_deadlock() {
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
-        .bind(library_id)
-        .bind(format!("Concurrent source group {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 =
+        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+            .bind(format!("Concurrent source group {suffix}"))
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot create test library");
 
     let target_id = items::insert(
         &pool,
@@ -1089,13 +1081,13 @@ async fn different_source_group_identities_serialize_without_deadlock() {
 async fn concurrent_insert_metadata_delete_reset_and_count_refresh_do_not_deadlock() {
     let pool = test_pool_with_size(12).await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
-        .bind(library_id)
-        .bind(format!("Deadlock stress {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 =
+        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+            .bind(format!("Deadlock stress {suffix}"))
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot create test library");
 
     for round in 0..8usize {
         let group_a = format!("movie:stress-a-{round}");
@@ -1254,13 +1246,13 @@ async fn concurrent_insert_metadata_delete_reset_and_count_refresh_do_not_deadlo
 async fn manual_version_merge_validates_inside_transaction_and_reclaims_orphan_entity() {
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
-        .bind(library_id)
-        .bind(format!("Merge test {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 =
+        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+            .bind(format!("Merge test {suffix}"))
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot create test library");
 
     let first_id = items::insert(
         &pool,
@@ -1294,7 +1286,7 @@ async fn manual_version_merge_validates_inside_transaction_and_reclaims_orphan_e
             .unwrap();
     assert!(!old_entity_exists);
 
-    let missing_outcome = items::merge_versions_into_primary(&pool, first_id, &[Uuid::new_v4()])
+    let missing_outcome = items::merge_versions_into_primary(&pool, first_id, &[999_999_999])
         .await
         .expect("Missing merge should return structured outcome");
     assert!(matches!(

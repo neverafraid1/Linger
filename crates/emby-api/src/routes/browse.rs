@@ -19,8 +19,9 @@ use std::{
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::{
-    is_well_formed_media_resource_id, resolve_media_resource_id_cached,
+use crate::resource_ids::{
+    NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id, parse_optional_parent_id,
+    resolve_media_resource_kind_cached,
 };
 use crate::routes::access::{
     UserAccessContext, parse_emby_query_user_id, require_item_access, require_item_row_access,
@@ -31,6 +32,7 @@ use crate::routes::items::{
     rows_to_list_dtos_with_server_id,
 };
 use crate::state::ApiState;
+use emby_core::state::MediaResourceKind;
 use emby_db::{
     models::MediaItemRow,
     repo::{
@@ -152,10 +154,7 @@ async fn get_movie_recommendations(
 
     if let Some(parent_id) = q.parent_id.as_deref() {
         validate_recommendation_parent_id(parent_id)?;
-        if let Some(resolved_parent) =
-            crate::middleware::public_ids::resolve_optional_parent_id(&state.inner, Some(parent_id))
-                .await?
-        {
+        if let Some(resolved_parent) = parse_optional_parent_id(Some(parent_id))? {
             if access.visible_library_ids.contains(&resolved_parent) {
                 access.visible_library_ids = vec![resolved_parent];
             } else {
@@ -177,7 +176,7 @@ async fn get_movie_recommendations(
     let cache_key = format!(
         "movie-recommendations:{user_id}:rating={rating_limit:?}:query={}:libraries={}",
         hex::encode(sha2::Sha256::digest(query_bytes)),
-        crate::state::hash_sorted_uuid_list(&access.visible_library_ids),
+        crate::state::hash_sorted_id_list(&access.visible_library_ids),
     );
     let value = state
         .get_or_compute_user_media_read_json(
@@ -191,7 +190,7 @@ async fn get_movie_recommendations(
                 }
 
                 const MAX_CANDIDATE_PEOPLE: usize = 60;
-                let mut candidate_people: Vec<(RecommendationPerson, Uuid)> = Vec::new();
+                let mut candidate_people: Vec<(RecommendationPerson, i64)> = Vec::new();
                 let mut seen_people = std::collections::HashSet::new();
                 'collect_people: for source in &source_rows {
                     for person in recommendation_people(source) {
@@ -323,7 +322,7 @@ fn parse_recommendation_limit(value: Option<&str>) -> AppResult<Option<i32>> {
 }
 
 fn validate_recommendation_parent_id(value: &str) -> AppResult<()> {
-    if is_well_formed_media_resource_id(value) {
+    if is_well_formed_media_id(value) {
         return Ok(());
     }
     Err(AppError::PlainText {
@@ -366,7 +365,7 @@ async fn recommendation_source_rows(
     let rows = emby_db::repo::items::query_items(&state.db, &query)
         .await?
         .items;
-    let by_id: std::collections::HashMap<Uuid, emby_db::models::MediaItemRow> =
+    let by_id: std::collections::HashMap<i64, emby_db::models::MediaItemRow> =
         rows.into_iter().map(|row| (row.id, row)).collect();
     Ok(ids
         .into_iter()
@@ -456,7 +455,7 @@ async fn get_video_additional_parts(
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = parse_browse_resource_id(&state, &id, "Invalid item ID").await?;
+    let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
     let item = require_item_access(&state, auth.user_id, uid).await?;
     let Some(item_path) = item.path.as_deref() else {
         return Ok(Json(json!({
@@ -502,7 +501,7 @@ async fn get_video_additional_parts(
             "TotalRecordCount": 0
         })));
     }
-    let matching_ids: Vec<Uuid> = emby_db::repo::items::get_scanner_items_by_paths(
+    let matching_ids: Vec<i64> = emby_db::repo::items::get_scanner_items_by_paths(
         &state.db,
         item.library_id,
         &matching_paths,
@@ -660,7 +659,7 @@ async fn get_next_up(
         .map(str::trim)
         .filter(|id| !id.is_empty());
     if let Some(series_id) = series_id
-        && !is_well_formed_media_resource_id(series_id)
+        && !is_well_formed_media_id(series_id)
     {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -673,13 +672,10 @@ async fn get_next_up(
     // A resolved Series narrows Next Up to that show's remaining episodes;
     // omitting SeriesId (or supplying another well-formed ID) returns the
     // global one-per-series Next Up feed.
-    let selected_series_id = match series_id {
-        Some(series_id) => match resolve_media_resource_id_cached(&state.inner, series_id).await? {
-            Some(item_id) => match emby_db::repo::items::get_by_id(&state.db, item_id).await? {
-                Some(item) if item.r#type == "Series" => Some(item_id),
-                _ => None,
-            },
-            None => None,
+    let selected_series_id = match series_id.and_then(parse_media_id) {
+        Some(item_id) => match emby_db::repo::items::get_by_id(&state.db, item_id).await? {
+            Some(item) if item.r#type == "Series" => Some(item_id),
+            _ => None,
         },
         None => None,
     };
@@ -693,7 +689,7 @@ async fn get_next_up(
         .filter(|value| !value.is_empty())
     {
         validate_recommendation_parent_id(parent_id)?;
-        match resolve_media_resource_id_cached(&state.inner, parent_id).await? {
+        match parse_media_id(parent_id) {
             Some(resolved) if visible_library_ids.contains(&resolved) => vec![resolved],
             Some(resolved)
                 if emby_db::repo::libraries::get_by_id(&state.db, resolved)
@@ -716,7 +712,7 @@ async fn get_next_up(
     let cache_key_data = serde_json::to_vec(&json!({
         "Query": &q,
         "SelectedSeriesId": selected_series_id,
-        "Libraries": crate::state::hash_sorted_uuid_list(&effective_library_ids),
+        "Libraries": crate::state::hash_sorted_id_list(&effective_library_ids),
         "RatingLimit": rating_limit,
         "TagPolicy": tag_policy.as_ref().map(|policy| (policy.inclusive, &policy.tags)),
     }))
@@ -874,7 +870,7 @@ async fn virtual_episode_response(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if !is_well_formed_media_resource_id(parent_id) {
+        if !is_well_formed_media_id(parent_id) {
             return Err(AppError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: "Unrecognized Guid format.".into(),
@@ -964,11 +960,11 @@ fn virtual_episode_dto(
         provider_ids: Some(HashMap::new()),
         item_type: Some("Episode".into()),
         series_name: Some(series.name.clone()),
-        series_id: Some(series.public_id.to_string()),
+        series_id: Some(series.id.to_string()),
         series_primary_image_tag,
         parent_thumb_item_id: series_thumb_image_tag
             .as_ref()
-            .map(|_| series.public_id.to_string()),
+            .map(|_| series.id.to_string()),
         parent_thumb_image_tag: series_thumb_image_tag,
         location_type: Some(LocationType::Virtual),
         ..Default::default()
@@ -1021,7 +1017,7 @@ async fn get_seasons(
     let series_id = series_row.id;
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
     require_item_row_access(&state, user_id, &series_row).await?;
-    let id_filter = show_id_filter(&state, &q).await?;
+    let id_filter = show_id_filter(&q)?;
     let (sort_by, sort_order) = show_sort_options(&q);
     let (enable_chinese_search, enable_pinyin_sort) = {
         let rt = state.runtime_config.read().await;
@@ -1091,26 +1087,19 @@ async fn get_episodes(
     } else {
         require_item_access(&state, user_id, show_target.access_item_id).await?;
     }
-    let id_filter = show_id_filter(&state, &q).await?;
-    let start_item_id = match q
+    let id_filter = show_id_filter(&q)?;
+    let start_item_id = q
         .start_item_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    {
-        Some(raw) => resolve_media_resource_id_cached(&state.inner, raw).await?,
-        None => None,
-    };
+        .and_then(parse_media_id);
     let adjacent_to_id = if start_item_id.is_none() {
-        match q
-            .adjacent_to
+        q.adjacent_to
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-        {
-            Some(raw) => resolve_media_resource_id_cached(&state.inner, raw).await?,
-            None => None,
-        }
+            .and_then(parse_media_id)
     } else {
         None
     };
@@ -1259,14 +1248,14 @@ async fn get_episodes(
 }
 
 struct ShowEpisodesTarget {
-    series_id: Uuid,
-    season_id: Option<Uuid>,
-    access_item_id: Uuid,
+    series_id: i64,
+    season_id: Option<i64>,
+    access_item_id: i64,
     access_item_row: Option<MediaItemRow>,
 }
 
 async fn require_show_episodes_target(state: &ApiState, id: &str) -> AppResult<ShowEpisodesTarget> {
-    let Some(item_id) = resolve_media_resource_id_cached(&state.inner, id).await? else {
+    let Some(item_id) = parse_media_id(id) else {
         return Err(requested_show_item_not_found());
     };
     let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
@@ -1296,9 +1285,9 @@ async fn require_show_episodes_target(state: &ApiState, id: &str) -> AppResult<S
 
 fn episode_query_scope(
     target: &ShowEpisodesTarget,
-    requested_season_id: Option<Uuid>,
+    requested_season_id: Option<i64>,
     requested_season_number: Option<i32>,
-) -> (Option<Uuid>, Option<Uuid>, Option<i32>) {
+) -> (Option<i64>, Option<i64>, Option<i32>) {
     if let Some(season_id) = requested_season_id {
         (None, Some(season_id), None)
     } else if let Some(season_id) = target.season_id {
@@ -1309,7 +1298,7 @@ fn episode_query_scope(
 }
 
 async fn require_show_series(state: &ApiState, id: &str) -> AppResult<MediaItemRow> {
-    let Some(item_id) = resolve_media_resource_id_cached(&state.inner, id).await? else {
+    let Some(item_id) = parse_media_id(id) else {
         return Err(requested_show_item_not_found());
     };
     match emby_db::repo::items::get_by_id(&state.db, item_id).await? {
@@ -1318,14 +1307,14 @@ async fn require_show_series(state: &ApiState, id: &str) -> AppResult<MediaItemR
     }
 }
 
-async fn require_show_season_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    if !is_well_formed_media_resource_id(id) {
+async fn require_show_season_id(state: &ApiState, id: &str) -> AppResult<i64> {
+    if !is_well_formed_media_id(id) {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
         });
     }
-    let Some(item_id) = resolve_media_resource_id_cached(&state.inner, id).await? else {
+    let Some(item_id) = parse_media_id(id) else {
         return Err(requested_show_item_not_found());
     };
     match emby_db::repo::items::get_by_id(&state.db, item_id).await? {
@@ -1454,9 +1443,9 @@ fn show_sort_options(query: &BrowseQuery) -> (String, String) {
 
 #[derive(Default)]
 struct ShowIdFilter {
-    ids: Option<Vec<Uuid>>,
-    exclude_ids: Option<Vec<Uuid>>,
-    requested_order: Vec<Uuid>,
+    ids: Option<Vec<i64>>,
+    exclude_ids: Option<Vec<i64>>,
+    requested_order: Vec<i64>,
 }
 
 impl ShowIdFilter {
@@ -1465,9 +1454,9 @@ impl ShowIdFilter {
     }
 }
 
-async fn show_id_filter(state: &ApiState, query: &BrowseQuery) -> AppResult<ShowIdFilter> {
-    let requested_order = parse_show_item_ids(state, query.ids.as_deref()).await?;
-    let excluded = parse_show_item_ids(state, query.exclude_item_ids.as_deref()).await?;
+fn show_id_filter(query: &BrowseQuery) -> AppResult<ShowIdFilter> {
+    let requested_order = parse_show_item_ids(query.ids.as_deref())?;
+    let excluded = parse_show_item_ids(query.exclude_item_ids.as_deref())?;
     let ids_supplied = has_nonempty_csv_value(query.ids.as_deref());
     let excluded_supplied = has_nonempty_csv_value(query.exclude_item_ids.as_deref());
     Ok(ShowIdFilter {
@@ -1475,7 +1464,7 @@ async fn show_id_filter(state: &ApiState, query: &BrowseQuery) -> AppResult<Show
         // silently falling back to the unfiltered show scope.
         ids: ids_supplied.then(|| {
             if requested_order.is_empty() {
-                vec![Uuid::nil()]
+                vec![NONEXISTENT_MEDIA_ID]
             } else {
                 requested_order.clone()
             }
@@ -1485,7 +1474,7 @@ async fn show_id_filter(state: &ApiState, query: &BrowseQuery) -> AppResult<Show
     })
 }
 
-async fn parse_show_item_ids(state: &ApiState, value: Option<&str>) -> AppResult<Vec<Uuid>> {
+fn parse_show_item_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
     let mut ids = Vec::new();
     for value in value
         .unwrap_or_default()
@@ -1493,16 +1482,16 @@ async fn parse_show_item_ids(state: &ApiState, value: Option<&str>) -> AppResult
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if !is_well_formed_media_resource_id(value) {
+        if !is_well_formed_media_id(value) {
             return Err(AppError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: "Unrecognized Guid format.".into(),
             });
         }
-        if let Some(id) = resolve_media_resource_id_cached(&state.inner, value).await? {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
+        if let Some(id) = parse_media_id(value)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
         }
     }
     Ok(ids)
@@ -1559,10 +1548,8 @@ fn user_id_from_query(auth: &AuthenticatedUser, requested: Option<&str>) -> AppR
     Ok(user_id)
 }
 
-async fn parse_browse_resource_id(state: &ApiState, id: &str, message: &str) -> AppResult<Uuid> {
-    resolve_media_resource_id_cached(&state.inner, id)
-        .await?
-        .ok_or_else(|| AppError::ValidationError(message.into()))
+fn parse_browse_resource_id(id: &str, message: &str) -> AppResult<i64> {
+    parse_media_id(id).ok_or_else(|| AppError::ValidationError(message.into()))
 }
 
 /// GET /Items/{id}/Ancestors — 返回面包屑导航路径
@@ -1572,7 +1559,7 @@ async fn get_item_ancestors(
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = parse_browse_resource_id(&state, &id, "Invalid item ID").await?;
+    let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
     require_item_access(&state, auth.user_id, uid).await?;
     let rows = emby_db::repo::items::get_ancestors(&state.db, uid).await?;
 
@@ -1601,8 +1588,18 @@ async fn get_similar_items(
     Query(q): Query<BrowseQuery>,
 ) -> AppResult<impl IntoResponse> {
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
-    let uid = match resolve_media_resource_id_cached(&state.inner, &id).await? {
-        Some(uid) => uid,
+    let uid = match parse_media_id(&id) {
+        Some(uid) => {
+            if resolve_media_resource_kind_cached(&state.inner, uid).await?
+                == Some(MediaResourceKind::Person)
+            {
+                return Ok(Json(json!({
+                    "Items": [],
+                    "TotalRecordCount": 0,
+                })));
+            }
+            uid
+        }
         None if id.contains("person-") => {
             return Ok(Json(json!({
                 "Items": [],
@@ -1611,7 +1608,7 @@ async fn get_similar_items(
         }
         // Emby exposes people with stable numeric IDs. Its generic Similar
         // endpoint accepts those IDs and returns an empty result set rather
-        // than treating them as malformed media-item UUIDs.
+        // than treating them as malformed media-item IDs.
         None if find_person_record_for_user(&state, auth.user_id, &id)
             .await?
             .is_some() =>
@@ -1707,7 +1704,7 @@ async fn add_item_tags(
             "Admin access required".into(),
         ));
     }
-    let uid = parse_browse_resource_id(&state, &id, "Invalid item ID").await?;
+    let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
 
     if let Some(new_tags) = extract_tag_names(&body) {
         // Merge with existing tags
@@ -1729,7 +1726,7 @@ async fn delete_item_tags(
             "Admin access required".into(),
         ));
     }
-    let uid = parse_browse_resource_id(&state, &id, "Invalid item ID").await?;
+    let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
 
     if let Some(del_tags) = extract_tag_names(&body) {
         emby_db::repo::items::remove_entity_tags_for_version(&state.db, uid, &del_tags).await?;
@@ -1787,7 +1784,7 @@ fn empty_theme_media_result(owner_id: i64) -> Value {
 }
 
 async fn theme_owner_id(state: &ApiState, id: &str, inherit_from_parent: bool) -> AppResult<i64> {
-    if !crate::middleware::public_ids::is_well_formed_media_resource_id(id) {
+    if !is_well_formed_media_id(id) {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
@@ -1799,13 +1796,13 @@ async fn theme_owner_id(state: &ApiState, id: &str, inherit_from_parent: bool) -
         // Season or Series parent ID.
         return Ok(1);
     }
-    if let Some(item_id) = resolve_media_resource_id_cached(&state.inner, id).await? {
-        if let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? {
-            return Ok(item.public_id);
-        }
+    if let Some(item_id) = parse_media_id(id)
+        && let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await?
+    {
+        return Ok(item.id);
     }
-    // Emby uses its default theme owner for unknown numeric and legacy UUID
-    // values rather than reporting the missing resource.
+    // Emby uses its default theme owner for unknown numeric values rather
+    // than reporting the missing resource.
     Ok(1)
 }
 
@@ -1902,7 +1899,7 @@ mod tests {
     #[test]
     fn recommendation_parent_validation_accepts_emby_resource_id_forms() {
         assert!(validate_recommendation_parent_id("42").is_ok());
-        assert!(validate_recommendation_parent_id("00000000-0000-0000-0000-000000000000").is_ok());
+        assert!(validate_recommendation_parent_id("0").is_ok());
         let error = validate_recommendation_parent_id("not-an-item").unwrap_err();
         assert_eq!(error.to_string(), "Unrecognized Guid format.");
     }
@@ -1928,11 +1925,9 @@ mod tests {
 
     #[test]
     fn show_resource_errors_preserve_emby_literals() {
-        assert!(is_well_formed_media_resource_id("42"));
-        assert!(is_well_formed_media_resource_id(
-            "00000000-0000-0000-0000-000000000000"
-        ));
-        assert!(!is_well_formed_media_resource_id("not-an-item"));
+        assert!(is_well_formed_media_id("42"));
+        assert!(is_well_formed_media_id("0"));
+        assert!(!is_well_formed_media_id("not-an-item"));
 
         match requested_show_item_not_found() {
             AppError::PlainText { status, message } => {
@@ -1945,8 +1940,8 @@ mod tests {
 
     #[test]
     fn episode_query_scope_accepts_yamby_season_path() {
-        let series = Uuid::new_v4();
-        let season = Uuid::new_v4();
+        let series = 100_i64;
+        let season = 101_i64;
         let season_target = ShowEpisodesTarget {
             series_id: series,
             season_id: Some(season),

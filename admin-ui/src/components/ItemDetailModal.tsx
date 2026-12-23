@@ -23,10 +23,13 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
 import { cn } from '../lib/utils'
 
 export function matchesMetadataRefreshEvent(data: Record<string, unknown> | undefined, targetId: string): boolean {
-  if (!data) return false
-  const publicId = typeof data.PublicId === 'string' ? data.PublicId : ''
-  const itemId = typeof data.ItemId === 'string' ? data.ItemId : ''
-  return targetId === publicId || targetId === itemId || targetId === itemId.replace(/-/g, '')
+  if (!data || !targetId) return false
+  const itemId = typeof data.ItemId === 'string'
+    ? data.ItemId
+    : typeof data.ItemId === 'number'
+      ? String(data.ItemId)
+      : ''
+  return targetId === itemId
 }
 
 export type DetailTab = 'info' | 'media' | 'people' | 'subtitles' | 'scrape'

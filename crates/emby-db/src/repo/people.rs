@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use emby_core::error::AppResult;
 
-const PERSON_SELECT: &str = r#"id, public_id, identity_key, name, overview, provider_ids, external_urls,
+const PERSON_SELECT: &str = r#"id, identity_key, name, overview, provider_ids, external_urls,
     image_url, image_path, primary_image_tag,
     premiere_date, production_locations,
     metadata_refreshed_at, metadata_refresh_attempted_at,
@@ -16,8 +16,7 @@ const PERSON_SELECT: &str = r#"id, public_id, identity_key, name, overview, prov
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PersonRow {
-    pub id: Uuid,
-    pub public_id: i64,
+    pub id: i64,
     pub identity_key: String,
     pub name: String,
     pub overview: Option<String>,
@@ -72,13 +71,13 @@ struct PeopleFavoriteFilter<'a> {
     user_id: Uuid,
     is_favorite: bool,
     include_item_types: Option<&'a [String]>,
-    parent_id: Option<Uuid>,
+    parent_id: Option<i64>,
     recursive: bool,
 }
 
 fn push_people_where(
     qb: &mut QueryBuilder<Postgres>,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     favorite: Option<&PeopleFavoriteFilter<'_>>,
     search_term: Option<&str>,
@@ -191,7 +190,7 @@ fn push_people_where(
 #[allow(clippy::too_many_arguments)]
 async fn query_people_page(
     pool: &PgPool,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     favorite: Option<&PeopleFavoriteFilter<'_>>,
     search_term: Option<&str>,
@@ -221,7 +220,7 @@ async fn query_people_page(
 
 async fn query_people_count(
     pool: &PgPool,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     favorite: Option<&PeopleFavoriteFilter<'_>>,
     search_term: Option<&str>,
@@ -256,10 +255,10 @@ pub async fn list_page_by_favorite_in_libraries(
     pool: &PgPool,
     user_id: Uuid,
     is_favorite: bool,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     include_item_types: Option<&[String]>,
-    parent_id: Option<Uuid>,
+    parent_id: Option<i64>,
     recursive: bool,
     search_term: Option<&str>,
     enable_chinese_search: bool,
@@ -294,10 +293,10 @@ pub async fn count_by_favorite_in_libraries(
     pool: &PgPool,
     user_id: Uuid,
     is_favorite: bool,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     include_item_types: Option<&[String]>,
-    parent_id: Option<Uuid>,
+    parent_id: Option<i64>,
     recursive: bool,
     search_term: Option<&str>,
     enable_chinese_search: bool,
@@ -323,7 +322,7 @@ pub async fn count_by_favorite_in_libraries(
 pub async fn set_favorite(
     pool: &PgPool,
     user_id: Uuid,
-    person_id: Uuid,
+    person_id: i64,
     is_favorite: bool,
 ) -> AppResult<()> {
     sqlx::query(
@@ -339,7 +338,7 @@ pub async fn set_favorite(
     Ok(())
 }
 
-pub async fn is_favorite(pool: &PgPool, user_id: Uuid, person_id: Uuid) -> AppResult<bool> {
+pub async fn is_favorite(pool: &PgPool, user_id: Uuid, person_id: i64) -> AppResult<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM user_person_data WHERE user_id = $1 AND person_id = $2 AND is_favorite = TRUE)",
     )
@@ -349,26 +348,25 @@ pub async fn is_favorite(pool: &PgPool, user_id: Uuid, person_id: Uuid) -> AppRe
     .await?)
 }
 
-/// Load favourite state for a displayed page of person public IDs in one
-/// indexed query. The API must not issue one favourite lookup per actor card.
-pub async fn favorite_public_ids(
+/// Load favourite state for a displayed page of person IDs in one indexed query.
+/// The API must not issue one favourite lookup per actor card.
+pub async fn favorite_ids(
     pool: &PgPool,
     user_id: Uuid,
-    public_ids: &[i64],
+    person_ids: &[i64],
 ) -> AppResult<HashSet<i64>> {
-    if public_ids.is_empty() {
+    if person_ids.is_empty() {
         return Ok(HashSet::new());
     }
     Ok(sqlx::query_scalar(
-        r#"SELECT person.public_id
-           FROM user_person_data data
-           JOIN people person ON person.id = data.person_id
-          WHERE data.user_id = $1
-            AND data.is_favorite = TRUE
-            AND person.public_id = ANY($2)"#,
+        r#"SELECT person_id
+           FROM user_person_data
+          WHERE user_id = $1
+            AND is_favorite = TRUE
+            AND person_id = ANY($2)"#,
     )
     .bind(user_id)
-    .bind(public_ids)
+    .bind(person_ids)
     .fetch_all(pool)
     .await?
     .into_iter()
@@ -469,7 +467,7 @@ pub async fn get_by_identity(pool: &PgPool, identity_key: &str) -> AppResult<Opt
 pub async fn get_by_identity_in_libraries(
     pool: &PgPool,
     identity_key: &str,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
@@ -509,7 +507,7 @@ pub async fn get_by_name(pool: &PgPool, name: &str) -> AppResult<Option<PersonRo
 pub async fn get_by_name_in_libraries(
     pool: &PgPool,
     name: &str,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
@@ -544,7 +542,7 @@ pub async fn get_by_name_in_libraries(
 pub async fn get_by_names_in_libraries(
     pool: &PgPool,
     names: &[String],
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Vec<PersonRow>> {
     if names.is_empty() || library_ids.is_empty() {
@@ -581,7 +579,7 @@ pub async fn get_by_names_in_libraries(
 
 pub async fn list_in_libraries(
     pool: &PgPool,
-    library_ids: Option<&[Uuid]>,
+    library_ids: Option<&[i64]>,
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Vec<PersonRow>> {
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
@@ -594,7 +592,7 @@ pub async fn list_in_libraries(
                  FROM person_credits AS credit
                  JOIN media_entities AS entity ON entity.id = credit.entity_id
                 WHERE credit.identity_key = person.identity_key
-                  AND ($1::uuid[] IS NULL OR credit.library_id = ANY($1))
+                  AND ($1::bigint[] IS NULL OR credit.library_id = ANY($1))
                   AND {policy_filter}
            )
            ORDER BY lower(person.name), person.identity_key"#,
@@ -612,7 +610,7 @@ pub async fn list_in_libraries(
 #[allow(clippy::too_many_arguments)]
 pub async fn list_page_in_libraries(
     pool: &PgPool,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     search_term: Option<&str>,
     enable_chinese_search: bool,
@@ -639,7 +637,7 @@ pub async fn list_page_in_libraries(
 #[allow(clippy::too_many_arguments)]
 pub async fn list_mixed_items_page_in_libraries(
     pool: &PgPool,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     search_term: Option<&str>,
     enable_chinese_search: bool,
@@ -673,7 +671,7 @@ pub async fn list_mixed_items_page_in_libraries(
 
 pub async fn count_in_libraries(
     pool: &PgPool,
-    library_ids: &[Uuid],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     search_term: Option<&str>,
     enable_chinese_search: bool,
@@ -689,25 +687,12 @@ pub async fn count_in_libraries(
     .await
 }
 
-/// Resolves a person for a client-facing numeric ID without expanding every
-/// `media_entities.people` JSON array.
-pub async fn get_by_public_id(pool: &PgPool, public_id: i64) -> AppResult<Option<PersonRow>> {
-    Ok(sqlx::query_as(trusted_sql!(
-        r#"SELECT {PERSON_SELECT} FROM people WHERE public_id = $1
-           ORDER BY date_created, identity_key
-           LIMIT 1"#,
-    ))
-    .bind(public_id)
-    .fetch_optional(pool)
-    .await?)
-}
-
 /// Resolves a person only when at least one visible library contains a
 /// policy-visible relational credit for it.
-pub async fn get_by_public_id_in_libraries(
+pub async fn get_by_id_in_libraries(
     pool: &PgPool,
-    public_id: i64,
-    library_ids: &[Uuid],
+    id: i64,
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
@@ -715,7 +700,7 @@ pub async fn get_by_public_id_in_libraries(
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
-           WHERE person.public_id = $1
+           WHERE person.id = $1
              AND EXISTS (
                  SELECT 1
                    FROM person_credits AS credit
@@ -724,10 +709,9 @@ pub async fn get_by_public_id_in_libraries(
                     AND credit.library_id = ANY($2)
                     AND {policy_filter}
              )
-           ORDER BY person.date_created, person.identity_key
            LIMIT 1"#,
     ))
-    .bind(public_id)
+    .bind(id)
     .bind(library_ids)
     .bind(policy.parental_rating_limit)
     .bind(normalized_tags.as_deref())
@@ -738,22 +722,22 @@ pub async fn get_by_public_id_in_libraries(
 
 /// Resolves a set of client-facing person IDs within the caller's visible
 /// libraries and visibility policy. This is the batched counterpart of
-/// [`get_by_public_id_in_libraries`] for `/Items?Ids=` virtual-person entries.
-pub async fn get_by_public_ids_in_libraries(
+/// [`get_by_id_in_libraries`] for `/Items?Ids=` virtual-person entries.
+pub async fn get_by_ids_in_libraries(
     pool: &PgPool,
-    public_ids: &[i64],
-    library_ids: &[Uuid],
+    ids: &[i64],
+    library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Vec<PersonRow>> {
-    if public_ids.is_empty() || library_ids.is_empty() {
+    if ids.is_empty() || library_ids.is_empty() {
         return Ok(Vec::new());
     }
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
     let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
     Ok(sqlx::query_as(trusted_sql!(
-        r#"SELECT DISTINCT ON (person.public_id) {PERSON_SELECT}
+        r#"SELECT {PERSON_SELECT}
            FROM people AS person
-           WHERE person.public_id = ANY($1)
+           WHERE person.id = ANY($1)
              AND EXISTS (
                  SELECT 1
                    FROM person_credits AS credit
@@ -762,9 +746,9 @@ pub async fn get_by_public_ids_in_libraries(
                     AND credit.library_id = ANY($2)
                     AND {policy_filter}
              )
-           ORDER BY person.public_id, person.date_created, person.identity_key"#,
+           ORDER BY person.id"#,
     ))
-    .bind(public_ids)
+    .bind(ids)
     .bind(library_ids)
     .bind(policy.parental_rating_limit)
     .bind(normalized_tags.as_deref())
@@ -776,7 +760,7 @@ pub async fn get_by_public_ids_in_libraries(
 const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
     jsonb_agg(
         CASE
-            WHEN person.public_id IS NULL THEN
+            WHEN person.id IS NULL THEN
                 credit.value - 'PublicId' - 'PrimaryImageTag'
             ELSE
                 CASE
@@ -784,7 +768,7 @@ const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
                         jsonb_set(
                             credit.value - 'PrimaryImageTag',
                             '{PublicId}',
-                            to_jsonb(person.public_id::text),
+                            to_jsonb(person.id::text),
                             true
                         )
                     ELSE
@@ -792,7 +776,7 @@ const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
                             jsonb_set(
                                 credit.value,
                                 '{PublicId}',
-                                to_jsonb(person.public_id::text),
+                                to_jsonb(person.id::text),
                                 true
                             ),
                             '{PrimaryImageTag}',
@@ -810,7 +794,7 @@ const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
 /// remains the canonical identity key used by `person_credits`; `PublicId`
 /// and `PrimaryImageTag` are read caches that can be regenerated from
 /// `people`.
-pub async fn cache_item_person_projection(pool: &PgPool, item_id: Uuid) -> AppResult<()> {
+pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> AppResult<()> {
     sqlx::query(trusted_sql!(
         r#"WITH target AS (
                SELECT entity.id,
@@ -848,8 +832,8 @@ pub async fn cache_item_person_projection(pool: &PgPool, item_id: Uuid) -> AppRe
 /// Materializes any missing canonical person rows for one item's credits and
 /// refreshes its projection cache. This is used by the administrator metadata
 /// editor, whose People payload may introduce identities outside a scrape.
-pub async fn materialize_item_credits(pool: &PgPool, item_id: Uuid) -> AppResult<()> {
-    let inserted: Vec<(Uuid, String)> = sqlx::query_as(
+pub async fn materialize_item_credits(pool: &PgPool, item_id: i64) -> AppResult<()> {
+    let inserted: Vec<(i64, String)> = sqlx::query_as(
         r#"INSERT INTO people (identity_key, name, provider_ids, image_url)
            SELECT DISTINCT ON (BTRIM(credit.value->>'Id'))
                   BTRIM(credit.value->>'Id'),
@@ -877,7 +861,7 @@ pub async fn materialize_item_credits(pool: &PgPool, item_id: Uuid) -> AppResult
     .fetch_all(pool)
     .await?;
     if !inserted.is_empty() {
-        let ids: Vec<Uuid> = inserted.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<i64> = inserted.iter().map(|(id, _)| *id).collect();
         let search_texts: Vec<String> = inserted
             .iter()
             .map(|(_, name)| crate::repo::search_index::person_search_text(name))
@@ -885,7 +869,7 @@ pub async fn materialize_item_credits(pool: &PgPool, item_id: Uuid) -> AppResult
         sqlx::query(
             r#"UPDATE people AS target
                SET search_text = updates.search_text
-               FROM UNNEST($1::uuid[], $2::text[]) AS updates(id, search_text)
+               FROM UNNEST($1::bigint[], $2::text[]) AS updates(id, search_text)
                WHERE target.id = updates.id"#,
         )
         .bind(&ids)
@@ -1073,7 +1057,7 @@ pub async fn clear_missing_local_image(
     Ok(())
 }
 
-pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<PersonRow>> {
+pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<PersonRow>> {
     Ok(sqlx::query_as(trusted_sql!(
         "SELECT {PERSON_SELECT} FROM people WHERE id = $1"
     ))
@@ -1134,19 +1118,19 @@ pub async fn set_local_image(
 }
 
 /// Persist a locally cached or uploaded primary portrait for a canonical person
-/// by primary UUID, returning any previously stored path.
+/// by primary ID, returning any previously stored path.
 pub async fn set_local_image_by_id(
     pool: &PgPool,
-    person_id: Uuid,
+    person_id: i64,
     image_path: &str,
     primary_image_tag: &str,
 ) -> AppResult<Option<String>> {
     set_local_image_by_column(pool, "id", person_id, image_path, primary_image_tag).await
 }
 
-/// Clear a canonical person's local and remote primary image by primary UUID,
+/// Clear a canonical person's local and remote primary image by primary ID,
 /// returning any previously stored local file path for post-commit cleanup.
-pub async fn clear_local_image_by_id(pool: &PgPool, person_id: Uuid) -> AppResult<Option<String>> {
+pub async fn clear_local_image_by_id(pool: &PgPool, person_id: i64) -> AppResult<Option<String>> {
     let previous = sqlx::query_scalar::<_, Option<String>>(
         r#"WITH old AS (
                SELECT image_path FROM people WHERE id = $1

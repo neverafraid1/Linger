@@ -702,7 +702,7 @@ async fn get_activity_log(
             item.insert("Id".into(), json!(r.id));
             item.insert("Name".into(), json!(r.name));
             item.insert("Type".into(), json!(r.r#type));
-            if let Some(item_id) = r.item_public_id {
+            if let Some(item_id) = r.item_id {
                 item.insert("ItemId".into(), json!(item_id.to_string()));
             }
             item.insert("Date".into(), json!(emby_date(r.date)));

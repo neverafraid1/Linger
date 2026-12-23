@@ -36,7 +36,7 @@ fn item_query_omits_limit_when_the_client_did_not_page() {
 #[test]
 fn compact_library_total_is_only_used_for_unfiltered_grouped_browses() {
     let mut query = ItemQuery {
-        library_id: Some(Uuid::nil()),
+        library_id: Some(10),
         item_type: Some("Movie".into()),
         is_folder: Some(false),
         collapse_media_versions: true,
@@ -49,7 +49,7 @@ fn compact_library_total_is_only_used_for_unfiltered_grouped_browses() {
     query.user_id = Some(Uuid::new_v4());
     assert_eq!(compact_library_total_type(&query), Some("Movie"));
 
-    query.collection_id = Some(Uuid::new_v4());
+    query.collection_id = Some(20);
     assert_eq!(compact_library_total_type(&query), None);
     assert!(!super::query::can_use_entity_primary_version_fast_path(
         &query, true

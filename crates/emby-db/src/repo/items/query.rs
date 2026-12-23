@@ -35,14 +35,14 @@ pub struct ItemQuery {
     /// than inferring them from an item's DTO type, so any comparison must
     /// return no rows instead of silently ignoring the query parameter.
     pub force_empty: bool,
-    pub library_id: Option<Uuid>,
+    pub library_id: Option<i64>,
     /// Restrict results to a user-visible set of media libraries. `Some([])`
     /// deliberately means no results rather than no restriction.
-    pub library_ids: Option<Vec<Uuid>>,
-    pub parent_id: Option<Uuid>,
-    pub collection_id: Option<Uuid>,
-    pub series_id: Option<Uuid>,
-    pub season_id: Option<Uuid>,
+    pub library_ids: Option<Vec<i64>>,
+    pub parent_id: Option<i64>,
+    pub collection_id: Option<i64>,
+    pub series_id: Option<i64>,
+    pub season_id: Option<i64>,
     pub parent_index_number: Option<i32>,
     pub item_type: Option<String>,
     /// 多类型过滤（优先于 item_type）
@@ -120,10 +120,10 @@ pub struct ItemQuery {
     pub min_premiere_date: Option<chrono::DateTime<chrono::Utc>>,
     /// Restrict items to those premiering on or before this instant.
     pub max_premiere_date: Option<chrono::DateTime<chrono::Utc>>,
-    pub ids: Option<Vec<Uuid>>,
+    pub ids: Option<Vec<i64>>,
     /// Explicit item IDs to omit after every other media scope has been
     /// applied. `None` and `Some(vec![])` both mean no exclusions.
-    pub exclude_ids: Option<Vec<Uuid>>,
+    pub exclude_ids: Option<Vec<i64>>,
     /// Collapse physical playback versions into one client-visible row. Movies
     /// and episodes group by their canonical metadata entity.
     pub collapse_media_versions: bool,
@@ -301,7 +301,6 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                      SELECT DISTINCT ON (_version_group) * \
                      FROM (\
                          SELECT version.id AS _selected_version_id, \
-                                version.public_id, \
                                 version.run_time_ticks, \
                                 {version_group} AS _version_group\
                                 {projected_sort_cols} \
@@ -1034,7 +1033,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
             ") AS version_candidates \
              ORDER BY _version_group, \
                       CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END, \
-                      public_id ASC\
+                      _selected_version_id ASC\
              ) AS version_groups",
         );
     }
@@ -1385,8 +1384,8 @@ pub(super) fn compact_library_total_type(q: &ItemQuery) -> Option<&str> {
 
 async fn count_compact_library_items(
     pool: &PgPool,
-    library_id: Option<Uuid>,
-    library_ids: Option<&[Uuid]>,
+    library_id: Option<i64>,
+    library_ids: Option<&[i64]>,
     item_type: &str,
     min_expected: i64,
 ) -> AppResult<Option<i64>> {
@@ -1396,8 +1395,8 @@ async fn count_compact_library_items(
     let count: Option<i64> = sqlx::query_scalar(
         r#"SELECT SUM(item_count)::BIGINT
              FROM library_item_counts
-            WHERE ($1::uuid IS NULL OR library_id = $1)
-              AND ($2::uuid[] IS NULL OR library_id = ANY($2))
+            WHERE ($1::bigint IS NULL OR library_id = $1)
+              AND ($2::bigint[] IS NULL OR library_id = ANY($2))
               AND item_type = $3"#,
     )
     .bind(library_id)

@@ -190,7 +190,7 @@ pub fn build_deleted_item_value(summary: &DeletedItemSummary, server_id: &str) -
     let mut map = Map::new();
     map.insert("Name".into(), Value::String(summary.name.clone()));
     map.insert("ServerId".into(), Value::String(server_id.to_string()));
-    map.insert("Id".into(), Value::String(summary.public_id.to_string()));
+    map.insert("Id".into(), Value::String(summary.id.to_string()));
     map.insert("Type".into(), Value::String(summary.item_type.clone()));
     if matches!(
         summary.item_type.as_str(),

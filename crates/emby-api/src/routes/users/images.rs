@@ -49,14 +49,11 @@ pub(super) async fn serve_user_image(
         Err(error) => return error.into_response(),
     };
 
-    // 从 images 表查找用户头像
-    let row =
-        match emby_db::repo::images::get_owner_image(&state.db, "User", uid, image_type, index)
-            .await
-        {
-            Ok(row) => row,
-            Err(error) => return error.into_response(),
-        };
+    // 从 user_images 表查找用户头像
+    let row = match emby_db::repo::images::get_user_image(&state.db, uid, image_type, index).await {
+        Ok(row) => row,
+        Err(error) => return error.into_response(),
+    };
 
     match row {
         Some(img) => {
@@ -194,8 +191,7 @@ pub(super) async fn delete_user_image_inner(
         ));
     }
     let paths =
-        emby_db::repo::images::delete_owner_images(&state.db, "User", uid, image_type, index)
-            .await?;
+        emby_db::repo::images::delete_user_images(&state.db, uid, image_type, index).await?;
     crate::routes::images::remove_unreferenced_image_paths(state, &paths).await;
     Ok(StatusCode::NO_CONTENT)
 }

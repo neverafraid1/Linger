@@ -2140,7 +2140,7 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     let attach_missing = emby_db::repo::items::attach_version_to_existing_entity(
         &pool,
         orphan_id,
-        Uuid::new_v4(),
+        999_999_999,
         &json!({ "Tmdb": tmdb_111 }),
         None,
     )

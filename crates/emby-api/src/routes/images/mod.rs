@@ -28,7 +28,9 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::resource_ids::{
+    is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,
+};
 use crate::routes::access::can_access_library;
 use crate::routes::items::find_person_record_for_user;
 use crate::state::ApiState;
@@ -69,7 +71,7 @@ pub(crate) use render::{
     format_to_mime, not_modified_image_response, quoted_etag, read_image_source_for_render,
     render_cached_stored_image,
 };
-pub(crate) use store::{remove_unreferenced_image_paths, save_image_bytes};
+pub(crate) use store::{remove_unreferenced_image_paths, save_image_bytes, save_user_image_bytes};
 
 /// Normalize standard Emby image type names to canonical PascalCase so
 /// case-insensitive URL/query parameters (e.g. `primary`, `LOGO`) never
@@ -280,8 +282,8 @@ pub(super) struct ImageUrlQuery {
 #[derive(Clone, Copy)]
 pub(super) struct ImageOwner {
     pub(super) storage_type: &'static str,
-    pub(super) storage_id: Uuid,
-    pub(super) item_id: Option<Uuid>,
+    pub(super) storage_id: i64,
+    pub(super) item_id: Option<i64>,
 }
 
 impl ImageOwner {

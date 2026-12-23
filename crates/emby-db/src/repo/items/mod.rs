@@ -30,8 +30,8 @@ pub use lookup::{
     find_synthetic_season_by_number, find_synthetic_series_by_name_and_year,
     find_synthetic_series_by_path, find_synthetic_series_by_provider_ids, get_ancestors,
     get_by_entity_ids, get_by_entity_media_source_id, get_by_id, get_by_ids, get_by_path,
-    get_by_path_in_library, get_by_presentation_ids, get_by_public_id, get_by_public_ids,
-    get_episode_ids_by_seasons, get_episode_ids_by_series, get_item_tree_ids, get_item_tree_paths,
+    get_by_path_in_library, get_by_presentation_ids, get_episode_ids_by_seasons,
+    get_episode_ids_by_series, get_item_tree_ids, get_item_tree_paths,
     get_provider_ids_for_version, get_recursive_refresh_version_ids, get_scanner_items_by_paths,
     get_similar_items, is_version_locked, list_episode_intros, list_library_paths_under_prefix,
     list_library_physical_paths_after, list_library_video_items_after, list_marker_episodes,
@@ -73,30 +73,18 @@ COALESCE(search_entity.extra_data->>'ParsedName', '')
 "#;
 
 pub(super) const SELECT_COLS: &str = r#"
-    version.id, version.public_id, version.entity_id, version.presentation_id,
+    version.id, version.entity_id, version.presentation_id,
     media_items.guid, media_items.etag,
     media_items.name, media_items.original_title, media_items.sort_name,
     media_items.type as "type",
     media_items.parent_id,
-    CASE WHEN media_items.parent_id IS NOT NULL THEN
-        (SELECT parent.public_id FROM media_versions parent WHERE parent.id = media_items.parent_id)
-    END AS parent_public_id,
     media_items.series_id,
-    CASE WHEN media_items.series_id IS NOT NULL THEN
-        (SELECT series.public_id FROM media_versions series WHERE series.id = media_items.series_id)
-    END AS series_public_id,
     media_items.season_id,
-    CASE WHEN media_items.season_id IS NOT NULL THEN
-        (SELECT season.public_id FROM media_versions season WHERE season.id = media_items.season_id)
-    END AS season_public_id,
     media_items.index_number, media_items.parent_index_number,
     media_items.production_year, media_items.community_rating, media_items.official_rating,
     media_items.date_created, GREATEST(media_items.date_modified, version.date_modified) AS date_modified,
     media_items.premiere_date, media_items.end_date,
     version.run_time_ticks, media_items.is_folder, version.path, media_items.library_id,
-    CASE WHEN media_items.library_id IS NOT NULL THEN
-        (SELECT public_id FROM libraries library WHERE library.id = media_items.library_id)
-    END AS library_public_id,
     media_items.overview, media_items.tagline,
     version.video_codec, version.audio_codec, version.width, version.height, version.average_frame_rate,
     version.container, version.size,

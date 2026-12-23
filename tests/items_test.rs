@@ -732,26 +732,14 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
         emby_db::repo::collections::insert_with_items(&pool, "Zulu Empty Box", None, &[], false)
             .await
             .unwrap();
-    let box_alpha_pub = emby_db::repo::collections::get_by_id(&pool, box_alpha)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
-    let box_empty_pub = emby_db::repo::collections::get_by_id(&pool, box_empty)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let box_alpha_pub = box_alpha;
+    let box_empty_pub = box_empty;
 
     // Playlist with Chinese name for Chinese search + ExcludeItemIds
     let pl_id = emby_db::repo::playlists::insert(&pool, "龙珠改收藏", admin_id, Some("Video"))
         .await
         .unwrap();
-    let pl_pub = emby_db::repo::playlists::get_by_id(&pool, pl_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let pl_pub = pl_id;
 
     // Bug #1: Unscoped GET /Items?Recursive=true without UserId must return 200 (not 500),
     // and EnableUserData=false must omit UserData on Person items.
@@ -884,11 +872,7 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
     );
 
     // Bug #8: ExcludeItemIds on secondary multi-version ID, BoxSet, Playlist, Person-only
-    let mv_v2_pub = emby_db::repo::items::get_by_id(&pool, mv_v2)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let mv_v2_pub = mv_v2;
     let excluded_mv: Value = app
         .get(&format!(
             "/Users/{admin_id}/Items?Recursive=true&ParentId={lib_a}&IncludeItemTypes=Movie&ExcludeItemIds={mv_v2_pub}"
@@ -934,7 +918,7 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
     let excluded_person: Value = app
         .get(&format!(
             "/Users/{admin_id}/Items?Recursive=true&IncludeItemTypes=Person&ExcludeItemIds={}",
-            person_a.public_id
+            person_a.id
         ))
         .header("X-Emby-Token", &token)
         .send()
@@ -1134,11 +1118,7 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
     );
 
     // Bug #13: Secondary multi-version episode StartItemId & AdjacentTo + separator-tolerant AdditionalParts
-    let ep2_v2_pub = emby_db::repo::items::get_by_id(&pool, ep2_v2)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let ep2_v2_pub = ep2_v2;
     let eps_from_v2: Value = app
         .get(&format!(
             "/Shows/{series_id}/Episodes?StartItemId={ep2_v2_pub}"
@@ -1260,5 +1240,234 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
     let _ = emby_db::repo::libraries::delete(&pool, lib_a).await;
     let _ = emby_db::repo::libraries::delete(&pool, lib_b).await;
     let _ = emby_db::repo::libraries::delete(&pool, tv_lib).await;
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+}
+
+/// Regression contract for single-track BIGINT media IDs & dedicated `user_images`:
+/// 1. Non-numeric item ID (including raw UUID) returns Emby-compatible 500 `"Unrecognized Guid format."`,
+///    while unknown numeric IDs return 404 on detail and empty array on `/Items?Ids=`.
+/// 2. Polymorphic `/Users/{u}/Items/{id}` dispatches cleanly across Movie, Library, Collection,
+///    Playlist, Person, and Genre using distinct numeric IDs (`>= 10`).
+/// 3. User avatars live in `user_images`, expose `PrimaryImageTag`, serve 200, and clean up on user deletion.
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+
+    let (admin_id, token, _) = app
+        .create_and_login_user(&pool, &format!("bigint-adm-{suffix}"), true)
+        .await;
+    let (avatar_user_id, _, _) = app
+        .create_and_login_user(&pool, &format!("bigint-avatar-{suffix}"), false)
+        .await;
+
+    let lib_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("BigInt Lib {suffix}"),
+        "movies",
+        &serde_json::json!([format!("/tmp/bigint-{suffix}")]),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let genre_name = format!("BigIntGenre{suffix}");
+    let actor_key = format!("tmdb-bigint-actor-{suffix}");
+    let actor_name = format!("BigInt Actor {suffix}");
+    let movie_id = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: format!("BigInt Movie {suffix}"),
+            sort_name: Some(format!("bigint movie {suffix}")),
+            item_type: "Movie".into(),
+            library_id: lib_id,
+            date_created: chrono::Utc::now(),
+            path: Some(format!("/tmp/bigint-{suffix}/film.mkv")),
+            genres: serde_json::json!([genre_name]),
+            people: serde_json::json!([{ "Id": actor_key, "Name": actor_name, "Type": "Actor" }]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let person_rows = emby_db::repo::people::upsert_stubs(
+        &pool,
+        &[emby_db::repo::people::PersonStub {
+            identity_key: actor_key.clone(),
+            name: actor_name.clone(),
+            provider_ids: serde_json::json!({}),
+            image_url: None,
+        }],
+    )
+    .await
+    .unwrap();
+    let person_id = person_rows[0].id;
+    let col_id = emby_db::repo::collections::insert_with_items(
+        &pool,
+        &format!("BigInt Col {suffix}"),
+        None,
+        &[movie_id],
+        false,
+    )
+    .await
+    .unwrap();
+    let pl_id = emby_db::repo::playlists::insert(
+        &pool,
+        &format!("BigInt Pl {suffix}"),
+        admin_id,
+        Some("Video"),
+    )
+    .await
+    .unwrap();
+    let genre_id =
+        emby_db::repo::taxonomy::ensure_genre_rows(&pool, std::slice::from_ref(&genre_name))
+            .await
+            .unwrap()[0]
+            .id;
+
+    // All 6 media-domain resources share `emby_public_media_id_seq` (`>= 10`) and never collide.
+    let all_ids = [lib_id, movie_id, person_id, col_id, pl_id, genre_id];
+    assert!(all_ids.iter().all(|&id| id >= 10));
+    let unique_ids: std::collections::HashSet<i64> = all_ids.iter().copied().collect();
+    assert_eq!(unique_ids.len(), all_ids.len());
+
+    // 1. Non-numeric ID (raw UUID) -> 500 "Unrecognized Guid format."; unknown numeric -> 404 / empty.
+    let raw_uuid = uuid::Uuid::new_v4();
+    let invalid_resp = app
+        .get(&format!("/Users/{admin_id}/Items/{raw_uuid}"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_resp.status(), 500);
+    assert_eq!(
+        invalid_resp.text().await.unwrap(),
+        "Unrecognized Guid format."
+    );
+
+    let unknown_detail = app
+        .get(&format!("/Users/{admin_id}/Items/999999999"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_detail.status(), 404);
+
+    let unknown_list: serde_json::Value = app
+        .get("/Items?Ids=999999999")
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unknown_list["Items"].as_array().unwrap().len(), 0);
+
+    // 2. Polymorphic `/Users/{u}/Items/{id}` works for all 6 resource types.
+    for (id, expected_type) in [
+        (lib_id, "CollectionFolder"),
+        (movie_id, "Movie"),
+        (col_id, "BoxSet"),
+        (pl_id, "Playlist"),
+        (person_id, "Person"),
+        (genre_id, "Genre"),
+    ] {
+        let resp = app
+            .get(&format!("/Users/{admin_id}/Items/{id}"))
+            .header("X-Emby-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "polymorphic detail lookup failed for {expected_type} ({id})"
+        );
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["Type"], expected_type);
+        assert_eq!(body["Id"], id.to_string());
+    }
+
+    // 3. Dedicated `user_images` lifecycle: store -> PrimaryImageTag -> serve 200 -> delete user cleanup.
+    // Standard 1x1 RGBA PNG (67 bytes)
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let avatar_path = std::env::temp_dir().join(format!("linlang-avatar-{suffix}.png"));
+    tokio::fs::write(&avatar_path, PNG_1X1).await.unwrap();
+    emby_db::repo::images::upsert_user_image(
+        &pool,
+        avatar_user_id,
+        "Primary",
+        0,
+        avatar_path.to_str().unwrap(),
+        "avatar-tag-1",
+        Some(1),
+        Some(1),
+        PNG_1X1.len() as i64,
+        "png",
+    )
+    .await
+    .unwrap();
+
+    let avatar_count_in_user_images: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_images WHERE user_id = $1")
+            .bind(avatar_user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(avatar_count_in_user_images, 1);
+
+    let user_dto: serde_json::Value = app
+        .get(&format!("/Users/{avatar_user_id}"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        user_dto["PrimaryImageTag"].as_str(),
+        Some("avatar-tag-1"),
+        "user DTO must expose PrimaryImageTag from user_images: {user_dto}"
+    );
+
+    let serve_avatar = app
+        .get(&format!("/Users/{avatar_user_id}/Images/Primary"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(serve_avatar.status(), 200);
+    assert_eq!(serve_avatar.bytes().await.unwrap().as_ref(), PNG_1X1);
+
+    let del_user = app
+        .delete(&format!("/Users/{avatar_user_id}"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_user.status(), 204);
+    let _ = tokio::fs::remove_file(&avatar_path).await;
+    let remaining_user_images: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_images WHERE user_id = $1")
+            .bind(avatar_user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining_user_images, 0);
+
+    // Cleanup
+    let _ = emby_db::repo::collections::delete(&pool, col_id).await;
+    let _ = emby_db::repo::playlists::delete(&pool, pl_id).await;
+    let _ = emby_db::repo::items::delete(&pool, movie_id).await;
+    let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
 }

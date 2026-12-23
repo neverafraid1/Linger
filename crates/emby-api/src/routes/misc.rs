@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_optional_parent_id;
+use crate::resource_ids::parse_optional_parent_id;
 use crate::routes::access::UserAccessContext;
 use crate::state::ApiState;
 
@@ -182,7 +182,7 @@ async fn list_tag_dictionary(
     let user_id = requested_user_id(&auth, q.user_id.as_deref())?;
     let access = UserAccessContext::load(&state, user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
-    let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
+    let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let recursive = q.recursive.unwrap_or(true);
     let values = emby_db::repo::taxonomy::list_dictionary_values(
         &state.db,

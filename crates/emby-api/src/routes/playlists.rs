@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::access::visible_library_ids;
 use crate::routes::items::{
     ItemProjection, attach_tv_folder_metadata_for_projection, attach_user_data_to_items,
@@ -48,7 +48,7 @@ pub fn router() -> Router<ApiState> {
 }
 
 async fn get_playlist_instant_mix(Path(id): Path<String>) -> AppResult<impl IntoResponse> {
-    if !crate::middleware::public_ids::is_well_formed_media_resource_id(&id) {
+    if !is_well_formed_media_id(&id) {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
@@ -59,19 +59,23 @@ async fn get_playlist_instant_mix(Path(id): Path<String>) -> AppResult<impl Into
     Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })))
 }
 
-async fn parse_playlist_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    resolve_media_resource_id_cached(&state.inner, id)
-        .await?
-        .ok_or_else(|| AppError::PlainText {
+fn parse_playlist_id(id: &str) -> AppResult<i64> {
+    if !is_well_formed_media_id(id) {
+        return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
-        })
+        });
+    }
+    parse_media_id(id).ok_or_else(|| AppError::PlainText {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "Object reference not set to an instance of an object.".into(),
+    })
 }
 
 async fn require_playlist_access(
     state: &ApiState,
     auth: &AuthenticatedUser,
-    id: Uuid,
+    id: i64,
 ) -> AppResult<emby_db::models::PlaylistRow> {
     let row = emby_db::repo::playlists::get_by_id(&state.db, id)
         .await?
@@ -89,9 +93,22 @@ async fn require_playlist_access(
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
-struct CreatePlaylistBody {
+struct CreatePlaylistQuery {
     name: Option<String>,
     ids: Option<String>,
+    user_id: Option<String>,
+    media_type: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct CreatePlaylistBody {
+    name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::resource_ids::deserialize_opt_media_id_vec"
+    )]
+    ids: Option<Vec<String>>,
     user_id: Option<String>,
     media_type: Option<String>,
 }
@@ -99,7 +116,7 @@ struct CreatePlaylistBody {
 async fn create_playlist(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(query): Query<CreatePlaylistBody>,
+    Query(query): Query<CreatePlaylistQuery>,
     body: Option<Json<CreatePlaylistBody>>,
 ) -> AppResult<impl IntoResponse> {
     let body = body.map(|Json(value)| value).unwrap_or_default();
@@ -119,7 +136,7 @@ async fn create_playlist(
         ));
     }
 
-    let ids = query.ids.or(body.ids);
+    let ids = query.ids.or_else(|| body.ids.map(|vals| vals.join(",")));
     let item_ids = expand_playlist_item_ids(
         &state,
         auth.user_id,
@@ -136,13 +153,9 @@ async fn create_playlist(
     )
     .await?;
     state.invalidate_media_read_cache().await;
-    let public_id = emby_db::repo::playlists::get_by_id(&state.db, id)
-        .await?
-        .ok_or_else(|| AppError::InternalError("Playlist disappeared after creation".into()))?
-        .public_id;
 
     Ok(Json(PlaylistCreationResult {
-        id: public_id.to_string(),
+        id: id.to_string(),
         name,
         item_added_count,
     }))
@@ -170,7 +183,7 @@ async fn get_playlist_items(
     Path(id): Path<String>,
     Query(q): Query<PlaylistItemsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = parse_playlist_id(&state, &id).await?;
+    let uid = parse_playlist_id(&id)?;
     require_playlist_access(&state, &auth, uid).await?;
     let requested_user_id = if let Some(user_id) = q.user_id.as_deref() {
         let user_id = Uuid::parse_str(user_id)
@@ -220,8 +233,8 @@ async fn get_playlist_items(
             total.try_into().unwrap_or(i32::MAX)
         }
     };
-    let item_ids: Vec<Uuid> = entries.iter().map(|entry| entry.item_id).collect();
-    let rows_by_id: HashMap<Uuid, _> = emby_db::repo::items::get_by_ids(&state.db, &item_ids)
+    let item_ids: Vec<i64> = entries.iter().map(|entry| entry.item_id).collect();
+    let rows_by_id: HashMap<i64, _> = emby_db::repo::items::get_by_ids(&state.db, &item_ids)
         .await?
         .into_iter()
         .map(|row| (row.id, row))
@@ -297,7 +310,7 @@ async fn add_playlist_items(
     Path(id): Path<String>,
     Query(q): Query<AddItemsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = parse_playlist_id(&state, &id).await?;
+    let uid = parse_playlist_id(&id)?;
     let playlist = require_playlist_access(&state, &auth, uid).await?;
     let item_added_count = if let Some(ids_str) = q.ids.as_deref() {
         let item_ids = expand_playlist_item_ids(
@@ -313,7 +326,7 @@ async fn add_playlist_items(
         0
     };
     Ok(Json(AddToPlaylistResult {
-        id: playlist.public_id.to_string(),
+        id: playlist.id.to_string(),
         item_added_count,
     }))
 }
@@ -324,8 +337,8 @@ async fn add_playlist_items(
 async fn expand_playlist_item_ids(
     state: &ApiState,
     user_id: Uuid,
-    item_ids: &[Uuid],
-) -> AppResult<Vec<Uuid>> {
+    item_ids: &[i64],
+) -> AppResult<Vec<i64>> {
     if item_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -335,8 +348,8 @@ async fn expand_playlist_item_ids(
     // the same two reads for every requested ID.  Keep input order and the
     // single-item NotFound wording exactly as before.
     let rows = emby_db::repo::items::get_by_ids(&state.db, item_ids).await?;
-    let rows_by_id: HashMap<Uuid, _> = rows.into_iter().map(|row| (row.id, row)).collect();
-    let visible_libraries: HashSet<Uuid> = visible_library_ids(state, user_id)
+    let rows_by_id: HashMap<i64, _> = rows.into_iter().map(|row| (row.id, row)).collect();
+    let visible_libraries: HashSet<i64> = visible_library_ids(state, user_id)
         .await?
         .into_iter()
         .collect();
@@ -350,12 +363,12 @@ async fn expand_playlist_item_ids(
         requested_items.push(item);
     }
 
-    let series_ids: Vec<Uuid> = requested_items
+    let series_ids: Vec<i64> = requested_items
         .iter()
         .filter(|item| item.r#type == "Series")
         .map(|item| item.id)
         .collect();
-    let season_ids: Vec<Uuid> = requested_items
+    let season_ids: Vec<i64> = requested_items
         .iter()
         .filter(|item| item.r#type == "Season")
         .map(|item| item.id)
@@ -392,7 +405,7 @@ async fn remove_playlist_items(
     Path(id): Path<String>,
     Query(q): Query<RemoveItemsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = parse_playlist_id(&state, &id).await?;
+    let uid = parse_playlist_id(&id)?;
     require_playlist_access(&state, &auth, uid).await?;
     if let Some(ids_str) = q.entry_ids.as_deref() {
         let entry_ids = parse_entry_id_list(Some(ids_str))?;
@@ -416,26 +429,29 @@ async fn remove_playlist_items_post(
             AppError::ValidationError(format!("Invalid playlist delete payload: {error}"))
         })?)
     };
-    let body_entry_ids = body_json.as_ref().and_then(|body| {
-        body.get("EntryIds")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
+    let extract_id_csv = |val: &Value| -> Option<String> {
+        if let Some(arr) = val.as_array() {
+            Some(
                 arr.iter()
                     .filter_map(|value| {
                         value
                             .as_str()
                             .map(str::to_string)
-                            .or_else(|| value.as_i64().map(|value| value.to_string()))
+                            .or_else(|| value.as_i64().map(|v| v.to_string()))
                     })
                     .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .or_else(|| {
-                body.get("EntryIds")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-            })
-            .or_else(|| body.get("Ids").and_then(|v| v.as_str()).map(String::from))
+                    .join(","),
+            )
+        } else {
+            val.as_str()
+                .map(String::from)
+                .or_else(|| val.as_i64().map(|v| v.to_string()))
+        }
+    };
+    let body_entry_ids = body_json.as_ref().and_then(|body| {
+        body.get("EntryIds")
+            .and_then(extract_id_csv)
+            .or_else(|| body.get("Ids").and_then(extract_id_csv))
     });
     let entry_ids = q
         .entry_ids
@@ -498,7 +514,7 @@ async fn move_playlist_item(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, item_id, new_index)): Path<(String, String, i32)>,
 ) -> AppResult<impl IntoResponse> {
-    let playlist_id = parse_playlist_id(&state, &id).await?;
+    let playlist_id = parse_playlist_id(&id)?;
     let entry_id = item_id
         .parse::<i64>()
         .map_err(|_| AppError::ValidationError("Invalid playlist item ID".into()))?;
@@ -532,65 +548,43 @@ async fn move_playlist_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn parse_playlist_item_ids(state: &ApiState, value: Option<&str>) -> AppResult<Vec<Uuid>> {
-    enum Token {
-        Uuid(Uuid),
-        Public(i64),
-        Ignore,
-    }
-
-    let mut tokens = Vec::new();
-    let mut public_ids = Vec::new();
-    let mut uuid_ids = Vec::new();
+async fn parse_playlist_item_ids(state: &ApiState, value: Option<&str>) -> AppResult<Vec<i64>> {
+    let mut requested = Vec::new();
     for raw in value
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|raw| !raw.is_empty())
     {
-        if !crate::middleware::public_ids::is_well_formed_media_resource_id(raw) {
+        if !is_well_formed_media_id(raw) {
             return Err(AppError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: "Unrecognized Guid format.".into(),
             });
         }
-        if let Ok(id) = Uuid::parse_str(raw) {
-            uuid_ids.push(id);
-            tokens.push(Token::Uuid(id));
-        } else if let Ok(public_id) = raw.parse::<i64>() {
-            if public_id > 0 && !crate::middleware::public_ids::is_emby_system_item_id(raw) {
-                public_ids.push(public_id);
-                tokens.push(Token::Public(public_id));
-            } else {
-                tokens.push(Token::Ignore);
-            }
+        if let Some(id) = parse_media_id(raw) {
+            requested.push(id);
         }
     }
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    // Playlist items must be playable media.  Resolving direct media-version
-    // IDs avoids probing the library/playlist/collection namespaces and
-    // preserves Emby's unknown-ID no-op behavior.
-    public_ids.sort_unstable();
-    public_ids.dedup();
-    let public_items =
-        emby_db::repo::public_ids::resolve_media_versions(&state.db, &public_ids).await?;
-    uuid_ids.sort_unstable();
-    uuid_ids.dedup();
-    let existing_uuids: HashSet<Uuid> = emby_db::repo::items::get_by_ids(&state.db, &uuid_ids)
+    // Playlist items must be playable media. Filtering against existing
+    // `media_versions` avoids probing unrelated namespaces and preserves
+    // Emby's unknown-ID no-op behavior.
+    let mut unique = requested.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    let existing: HashSet<i64> = emby_db::repo::items::get_by_ids(&state.db, &unique)
         .await?
         .into_iter()
         .map(|item| item.id)
         .collect();
-
-    let mut item_ids = Vec::new();
-    for token in tokens {
-        match token {
-            Token::Uuid(id) if existing_uuids.contains(&id) => item_ids.push(id),
-            Token::Public(id) if public_items.contains_key(&id) => item_ids.push(public_items[&id]),
-            Token::Uuid(_) | Token::Public(_) | Token::Ignore => {}
-        }
-    }
-    Ok(item_ids)
+    Ok(requested
+        .into_iter()
+        .filter(|id| existing.contains(id))
+        .collect())
 }
 
 fn parse_entry_id_list(value: Option<&str>) -> AppResult<Vec<i64>> {
@@ -613,7 +607,7 @@ async fn get_add_to_playlist_info(
     Path(id): Path<String>,
     Query(query): Query<AddToPlaylistInfoQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let playlist_id = parse_playlist_id(&state, &id).await?;
+    let playlist_id = parse_playlist_id(&id)?;
     require_playlist_access(&state, &auth, playlist_id).await?;
 
     let entries = emby_db::repo::playlists::get_items(&state.db, playlist_id).await?;

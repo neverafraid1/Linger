@@ -14,7 +14,6 @@ const SELECT_COLS: &str = r#"
     entry.user_id,
     entry.activity_user_id,
     entry.item_id,
-    item.public_id AS item_public_id,
     entry.date,
     entry.severity,
     entry.short_overview,
@@ -46,12 +45,13 @@ async fn resolve_activity_user_id(pool: &PgPool, uid: Uuid) -> AppResult<Option<
     Ok(resolved)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn insert(
     pool: &PgPool,
     name: &str,
     log_type: &str,
     user_id: Option<Uuid>,
-    item_id: Option<Uuid>,
+    item_id: Option<i64>,
     severity: &str,
     short_overview: Option<&str>,
     overview: Option<&str>,
@@ -108,7 +108,7 @@ async fn insert_row(
     log_type: &str,
     user_id: Option<Uuid>,
     activity_user_id: Option<i64>,
-    item_id: Option<Uuid>,
+    item_id: Option<i64>,
     severity: &str,
     short_overview: Option<&str>,
     overview: Option<&str>,
@@ -162,7 +162,6 @@ pub async fn get_entries(
             sqlx::query_as::<_, ActivityLogRow>(trusted_sql!(
                 "SELECT {SELECT_COLS}
                  FROM activity_log entry
-                 LEFT JOIN media_versions item ON item.id = entry.item_id
                  WHERE entry.date >= $1
                  ORDER BY entry.date DESC, entry.id DESC LIMIT $2 OFFSET $3"
             ))
@@ -176,7 +175,6 @@ pub async fn get_entries(
             sqlx::query_as::<_, ActivityLogRow>(trusted_sql!(
                 "SELECT {SELECT_COLS}
                  FROM activity_log entry
-                 LEFT JOIN media_versions item ON item.id = entry.item_id
                  WHERE entry.date >= $1
                  ORDER BY entry.date DESC, entry.id DESC OFFSET $2"
             ))
@@ -189,7 +187,6 @@ pub async fn get_entries(
             sqlx::query_as::<_, ActivityLogRow>(trusted_sql!(
                 "SELECT {SELECT_COLS}
                  FROM activity_log entry
-                 LEFT JOIN media_versions item ON item.id = entry.item_id
                  ORDER BY entry.date DESC, entry.id DESC LIMIT $1 OFFSET $2"
             ))
             .bind(limit)
@@ -201,7 +198,6 @@ pub async fn get_entries(
             sqlx::query_as::<_, ActivityLogRow>(trusted_sql!(
                 "SELECT {SELECT_COLS}
                  FROM activity_log entry
-                 LEFT JOIN media_versions item ON item.id = entry.item_id
                  ORDER BY entry.date DESC, entry.id DESC OFFSET $1"
             ))
             .bind(start_index)

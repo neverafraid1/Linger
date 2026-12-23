@@ -15,9 +15,13 @@ use uuid::Uuid;
 use super::hierarchy::visible_collection_count;
 use super::query::parse_item_resource_id;
 use crate::middleware::auth::AuthenticatedUser;
+use crate::resource_ids::{
+    is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,
+};
 use crate::routes::access::require_item_access;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
+use emby_core::state::MediaResourceKind;
 
 pub fn default_user_data_json() -> serde_json::Value {
     default_user_data_with_favorite(false)
@@ -78,35 +82,26 @@ pub(super) async fn attach_user_data_with_capabilities(
     user_id: Uuid,
     downloads_allowed: bool,
 ) -> AppResult<()> {
-    let Some(public_id) = dto.id.as_deref() else {
+    let Some(id_str) = dto.id.as_deref() else {
         return Ok(());
     };
-    let item_id =
-        crate::middleware::public_ids::resolve_media_resource_id_cached(&state.inner, public_id)
-            .await?;
-    if item_id.is_none() {
-        if let Ok(person_public_id) = public_id.parse::<i64>()
-            && let Some(person) =
-                emby_db::repo::people::get_by_public_id(&state.db, person_public_id).await?
-        {
-            let is_favorite =
-                emby_db::repo::people::is_favorite(&state.db, user_id, person.id).await?;
-            dto.user_data = Some(default_user_data_with_favorite(is_favorite));
-        }
+    let Some(item_id) = parse_media_id(id_str) else {
+        return Ok(());
+    };
+    if dto.item_type.as_deref() == Some("Person") {
+        let is_favorite = emby_db::repo::people::is_favorite(&state.db, user_id, item_id).await?;
+        dto.user_data = Some(default_user_data_with_favorite(is_favorite));
         return Ok(());
     }
-    let item_id = item_id.expect("checked above");
     attach_user_data_for_item_id(state, dto, user_id, item_id, downloads_allowed).await
 }
 
-/// Attach user-scoped state when the caller already resolved the internal
-/// media-version ID.  Detail routes have this ID after their access check, so
-/// resolving the public DTO ID again would add an otherwise redundant query.
+/// Attach user-scoped state when the caller already resolved the media-version ID.
 pub(super) async fn attach_user_data_for_item_id(
     state: &ApiState,
     dto: &mut BaseItemDto,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     downloads_allowed: bool,
 ) -> AppResult<()> {
     dto.user_data = Some(
@@ -129,20 +124,19 @@ pub async fn attach_user_data_to_items(
             .await?
             .is_none();
 
-    let mut public_ids: Vec<i64> = items
+    let mut ids: Vec<i64> = items
         .iter()
-        .filter_map(|item| item.id.as_deref()?.parse().ok())
+        .filter_map(|item| item.id.as_deref().and_then(parse_media_id))
         .collect();
-    public_ids.sort_unstable();
-    public_ids.dedup();
+    ids.sort_unstable();
+    ids.dedup();
     let user_data =
-        emby_db::repo::playstate::get_for_user_and_public_ids(&state.db, user_id, &public_ids)
-            .await?;
+        emby_db::repo::playstate::get_for_user_and_ids(&state.db, user_id, &ids).await?;
     let has_people = items
         .iter()
         .any(|item| item.item_type.as_deref() == Some("Person"));
     let person_favorites = if has_people {
-        emby_db::repo::people::favorite_public_ids(&state.db, user_id, &public_ids).await?
+        emby_db::repo::people::favorite_ids(&state.db, user_id, &ids).await?
     } else {
         std::collections::HashSet::new()
     };
@@ -151,7 +145,7 @@ pub async fn attach_user_data_to_items(
         let item_user_data = item
             .id
             .as_deref()
-            .and_then(|id| id.parse::<i64>().ok())
+            .and_then(parse_media_id)
             .and_then(|id| user_data.get(&id));
         let is_person = item.item_type.as_deref() == Some("Person");
         item.user_data = Some(
@@ -162,7 +156,7 @@ pub async fn attach_user_data_to_items(
                         && item
                             .id
                             .as_deref()
-                            .and_then(|id| id.parse::<i64>().ok())
+                            .and_then(parse_media_id)
                             .is_some_and(|id| person_favorites.contains(&id));
                     default_user_data_with_favorite(is_favorite)
                 }),
@@ -207,7 +201,7 @@ pub(super) async fn favorite_get_not_found(
 }
 
 pub(super) enum FavoriteResource {
-    Media(Uuid),
+    Media(i64),
     Person(emby_db::repo::people::PersonRow),
     Collection(emby_db::models::CollectionRow),
 }
@@ -218,37 +212,41 @@ pub(super) async fn resolve_favorite_resource(
     is_admin: bool,
     id: &str,
 ) -> AppResult<FavoriteResource> {
-    // Public media and person IDs share a sequence. Resolve a Person first:
-    // it avoids treating a person UUID as a media UUID and keeps the route
-    // usable for databases created before that global sequence migration.
-    if let Ok(public_id) = id.parse::<i64>() {
-        let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
-        if let Some(person) = emby_db::repo::people::get_by_public_id_in_libraries(
-            &state.db,
-            public_id,
-            &access.visible_library_ids,
-            access.visibility_policy(),
-        )
-        .await?
-        {
-            return Ok(FavoriteResource::Person(person));
+    let item_id = parse_item_resource_id(id)?;
+    match resolve_media_resource_kind_cached(&state.inner, item_id).await? {
+        Some(MediaResourceKind::Person) => {
+            let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+            let person = emby_db::repo::people::get_by_id_in_libraries(
+                &state.db,
+                item_id,
+                &access.visible_library_ids,
+                access.visibility_policy(),
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+            Ok(FavoriteResource::Person(person))
         }
-    }
-    let item_id = parse_item_resource_id(state, id).await?;
-    if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
-        // Reuse the normal BoxSet visibility rules so a direct favourite
-        // request cannot disclose or pin a collection the user cannot browse,
-        // while still allowing administrators to favourite empty BoxSets they
-        // can browse.
-        let count =
-            visible_collection_count(state, user_id, is_admin, None, &[collection.id]).await?;
-        if count == 0 {
-            return Err(AppError::NotFound(format!("Item {id} not found")));
+        Some(MediaResourceKind::Collection) => {
+            let collection = emby_db::repo::collections::get_by_id(&state.db, item_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+            // Reuse the normal BoxSet visibility rules so a direct favourite
+            // request cannot disclose or pin a collection the user cannot browse,
+            // while still allowing administrators to favourite empty BoxSets they
+            // can browse.
+            let count =
+                visible_collection_count(state, user_id, is_admin, None, &[collection.id]).await?;
+            if count == 0 {
+                return Err(AppError::NotFound(format!("Item {id} not found")));
+            }
+            Ok(FavoriteResource::Collection(collection))
         }
-        return Ok(FavoriteResource::Collection(collection));
+        Some(MediaResourceKind::MediaVersion) => {
+            require_item_access(state, user_id, item_id).await?;
+            Ok(FavoriteResource::Media(item_id))
+        }
+        _ => Err(AppError::NotFound(format!("Item {id} not found"))),
     }
-    require_item_access(state, user_id, item_id).await?;
-    Ok(FavoriteResource::Media(item_id))
 }
 
 async fn set_favorite_item(
@@ -372,13 +370,16 @@ pub(super) async fn hide_from_resume(
     } else {
         auth.user_id
     };
-    let item_id =
-        crate::middleware::public_ids::resolve_media_resource_id_cached(&state.inner, &id_str)
-            .await?
-            .ok_or_else(|| AppError::PlainText {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: "Unrecognized Guid format.".into(),
-            })?;
+    if !is_well_formed_media_id(&id_str) {
+        return Err(AppError::PlainText {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "Unrecognized Guid format.".into(),
+        });
+    }
+    let item_id = parse_media_id(&id_str).ok_or_else(|| AppError::PlainText {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "Object reference not set to an instance of an object.".into(),
+    })?;
     let item = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
         .ok_or_else(|| AppError::PlainText {
@@ -406,7 +407,7 @@ pub(super) async fn item_rating(
 ) -> AppResult<impl IntoResponse> {
     let user_id = Uuid::parse_str(&user_id_str)
         .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
-    let item_id = parse_item_resource_id(&state, &id_str).await?;
+    let item_id = parse_item_resource_id(&id_str)?;
     if !auth.is_admin && auth.user_id != user_id {
         return Err(AppError::Forbidden(
             "Cannot update another user's data".into(),

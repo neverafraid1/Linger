@@ -241,7 +241,7 @@ async fn fetch_provider_images<P: emby_metadata::provider::MetadataProvider>(
     media_type: emby_metadata::provider::MediaType,
     provider_name: &str,
     missing_id_msg: &str,
-    item_id: Uuid,
+    item_id: i64,
     images: &mut Vec<emby_metadata::provider::RemoteImageResult>,
     provider_errors: &mut Vec<String>,
 ) {
@@ -481,7 +481,7 @@ pub(super) async fn download_remote_image(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let item_id = parse_metadata_download_resource_id(&state, &id).await?;
+    let item_id = parse_metadata_download_resource_id(&id)?;
 
     let (owner_type, storage_type, storage_id) =
         if let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? {
@@ -569,7 +569,7 @@ pub(super) struct DownloadRemoteImageQuery {
 pub(super) async fn collection_for_metadata_access(
     state: &ApiState,
     auth: &AuthenticatedUser,
-    collection_id: Uuid,
+    collection_id: i64,
 ) -> AppResult<Option<emby_db::models::CollectionRow>> {
     let collection = emby_db::repo::collections::get_by_id(&state.db, collection_id).await?;
     if let Some(collection) = collection {

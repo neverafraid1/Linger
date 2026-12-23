@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use emby_core::config::AppConfig;
-use uuid::Uuid;
 
 use crate::probe::delete_central_mediainfo_sidecar;
 
@@ -16,7 +15,7 @@ async fn remove_directory(path: &Path) {
 }
 
 /// In-place media changes invalidate derived data but keep managed subtitles.
-pub async fn remove_version_caches(cache_dir: &Path, version_id: Uuid) {
+pub async fn remove_version_caches(cache_dir: &Path, version_id: i64) {
     let id = version_id.to_string();
     for subdir in ["bif", "chapters", "subtitles", "attachments"] {
         remove_directory(&cache_dir.join(subdir).join(&id)).await;
@@ -26,7 +25,7 @@ pub async fn remove_version_caches(cache_dir: &Path, version_id: Uuid) {
 /// Called only after the version deletion has committed.
 pub async fn remove_deleted_media_artifacts(
     config: &AppConfig,
-    version_ids: &[Uuid],
+    version_ids: &[i64],
     media_paths: &[String],
 ) {
     for id in version_ids {

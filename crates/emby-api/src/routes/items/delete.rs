@@ -20,8 +20,9 @@ use std::{
 };
 use uuid::Uuid;
 
-use super::query::{csv_uuids, parse_item_resource_id};
+use super::query::{csv_media_ids, parse_item_resource_id};
 use crate::middleware::auth::AuthenticatedUser;
+use crate::resource_ids::parse_media_id;
 use crate::routes::access::{policy_denied_user_name, require_item_access};
 use crate::state::ApiState;
 
@@ -46,7 +47,7 @@ pub(super) async fn require_content_deletion(
 
 pub(super) async fn item_tree_paths(
     state: &ApiState,
-    item_id: Uuid,
+    item_id: i64,
     is_folder: bool,
     item_path: Option<&str>,
 ) -> AppResult<Vec<String>> {
@@ -58,9 +59,9 @@ pub(super) async fn item_tree_paths(
 
 pub(super) async fn item_tree_ids(
     state: &ApiState,
-    item_id: Uuid,
+    item_id: i64,
     is_folder: bool,
-) -> AppResult<Vec<Uuid>> {
+) -> AppResult<Vec<i64>> {
     if !is_folder {
         return Ok(vec![item_id]);
     }
@@ -73,7 +74,7 @@ pub(super) fn is_remote_item_path(path: &str) -> bool {
 
 pub(super) async fn path_is_within_library(
     state: &ApiState,
-    library_id: Uuid,
+    library_id: i64,
     path: &FsPath,
 ) -> AppResult<bool> {
     let Some(parent) = path.parent() else {
@@ -101,7 +102,7 @@ pub(super) async fn path_is_within_library(
 
 pub(super) async fn prepare_library_item_file_removal(
     state: &ApiState,
-    library_id: Uuid,
+    library_id: i64,
     path: &str,
 ) -> AppResult<Option<PathBuf>> {
     if is_remote_item_path(path) {
@@ -215,7 +216,7 @@ pub(super) async fn remove_deep_strm_target_file(strm_path: &str) -> AppResult<(
 
 pub(super) async fn prepare_deep_library_strm_target_file(
     state: &ApiState,
-    library_id: Uuid,
+    library_id: i64,
     strm_path: &str,
 ) -> AppResult<Option<PathBuf>> {
     let path = PathBuf::from(strm_path);
@@ -238,7 +239,7 @@ pub(super) async fn prepare_deep_library_strm_target_file(
 
 pub(super) async fn library_deep_delete_enabled(
     state: &ApiState,
-    library_id: Uuid,
+    library_id: i64,
 ) -> AppResult<bool> {
     Ok(emby_db::repo::libraries::get_by_id(&state.db, library_id)
         .await?
@@ -262,8 +263,8 @@ pub(super) async fn delete_media_item_tree(
 
 pub(super) async fn delete_media_versions_and_files(
     state: &ApiState,
-    library_id: Uuid,
-    mut item_ids: Vec<Uuid>,
+    library_id: i64,
+    mut item_ids: Vec<i64>,
     mut paths: Vec<String>,
 ) -> AppResult<()> {
     item_ids.sort_unstable();
@@ -357,6 +358,9 @@ pub(super) async fn delete_media_versions_and_files(
             return Err(error);
         }
     };
+    for id in &cleanup.version_ids {
+        state.invalidate_media_resource_kind(*id);
+    }
     emby_media::artifacts::remove_deleted_media_artifacts(
         &state.config,
         &cleanup.version_ids,
@@ -380,7 +384,7 @@ pub(super) async fn delete_media_versions_and_files(
             message_type: "LibraryChanged".into(),
             data: json!({
                 "ItemsAdded": [],
-                "ItemsRemoved": cleanup.public_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "ItemsRemoved": cleanup.version_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "ItemsUpdated": [],
                 "FoldersAddedTo": [],
                 "FoldersRemovedFrom": [],
@@ -395,7 +399,7 @@ pub(super) async fn delete_media_versions_and_files(
 pub(super) async fn delete_media_item_by_id(
     state: &ApiState,
     auth: &AuthenticatedUser,
-    item_id: Uuid,
+    item_id: i64,
 ) -> AppResult<()> {
     require_content_deletion(state, auth).await?;
     let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
@@ -408,7 +412,7 @@ pub(super) async fn delete_media_item_by_id(
 pub(super) async fn delete_item_by_id(
     state: &ApiState,
     auth: &AuthenticatedUser,
-    item_id: Uuid,
+    item_id: i64,
 ) -> AppResult<()> {
     if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
         if !auth.is_admin && collection.user_id != Some(auth.user_id) {
@@ -417,6 +421,7 @@ pub(super) async fn delete_item_by_id(
             ));
         }
         let removed_images = emby_db::repo::collections::delete(&state.db, item_id).await?;
+        state.invalidate_media_resource_kind(item_id);
         crate::routes::images::remove_unreferenced_image_paths(state, &removed_images).await;
         state.invalidate_media_read_cache().await;
         return Ok(());
@@ -428,6 +433,7 @@ pub(super) async fn delete_item_by_id(
             ));
         }
         emby_db::repo::playlists::delete(&state.db, item_id).await?;
+        state.invalidate_media_resource_kind(item_id);
         state.invalidate_media_read_cache().await;
         return Ok(());
     }
@@ -439,7 +445,7 @@ pub(super) async fn delete_item(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = parse_item_resource_id(&state, &id).await?;
+    let uid = parse_item_resource_id(&id)?;
     delete_item_by_id(&state, &auth, uid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -461,9 +467,7 @@ pub(super) async fn delete_item_version(
     Query(q): Query<DeleteVersionQuery>,
 ) -> AppResult<impl IntoResponse> {
     require_content_deletion(&state, &auth).await?;
-    let Some(item_id) =
-        crate::middleware::public_ids::resolve_media_resource_id_cached(&state.inner, &id).await?
-    else {
+    let Some(item_id) = parse_media_id(&id) else {
         // Emby treats a well-formed, already-removed version as an idempotent
         // delete. This also makes retries safe after a client reconnects.
         return Ok(StatusCode::NO_CONTENT);
@@ -499,7 +503,7 @@ pub(super) async fn get_delete_info(
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
     require_content_deletion(&state, &auth).await?;
-    let uid = parse_item_resource_id(&state, &id).await?;
+    let uid = parse_item_resource_id(&id)?;
     let row = emby_db::repo::items::get_by_id(&state.db, uid)
         .await?
         .ok_or_else(|| AppError::PlainText {
@@ -524,7 +528,7 @@ pub(super) async fn bulk_delete_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<BulkDeleteQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let ids = csv_uuids(q.ids.as_deref())?;
+    let ids = csv_media_ids(q.ids.as_deref())?;
     for id in ids {
         delete_item_by_id(&state, &auth, id).await?;
     }
@@ -538,7 +542,7 @@ pub(super) async fn bulk_delete_items_post(
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
     let ids = if body.is_empty() {
-        csv_uuids(query.ids.as_deref())?
+        csv_media_ids(query.ids.as_deref())?
     } else {
         let body: Value = serde_json::from_slice(&body)
             .map_err(|_| AppError::ValidationError("Invalid delete request body".into()))?;
@@ -546,12 +550,16 @@ pub(super) async fn bulk_delete_items_post(
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .map(|value| {
-                let id = value
-                    .as_str()
-                    .ok_or_else(|| AppError::ValidationError("Item ID must be a string".into()))?;
-                Uuid::parse_str(id)
-                    .map_err(|_| AppError::ValidationError(format!("Invalid item ID: {id}")))
+            .map(|value| match value {
+                Value::String(id) => parse_media_id(id)
+                    .ok_or_else(|| AppError::ValidationError(format!("Invalid item ID: {id}"))),
+                Value::Number(n) => n
+                    .as_i64()
+                    .filter(|id| *id > 3)
+                    .ok_or_else(|| AppError::ValidationError(format!("Invalid item ID: {n}"))),
+                _ => Err(AppError::ValidationError(
+                    "Item ID must be a string or integer".into(),
+                )),
             })
             .collect::<AppResult<Vec<_>>>()?
     };

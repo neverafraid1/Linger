@@ -8,10 +8,12 @@ use uuid::Uuid;
 use crate::models::CollectionRow;
 use crate::repo::escape_like_substring;
 
-pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<CollectionRow>> {
-    let row = sqlx::query_as::<_, CollectionRow>(
-        "SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, pinyin_sort_name FROM collections WHERE id = $1",
-    )
+const COLLECTION_SELECT: &str = "id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, pinyin_sort_name";
+
+pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<CollectionRow>> {
+    let row = sqlx::query_as::<_, CollectionRow>(trusted_sql!(
+        "SELECT {COLLECTION_SELECT} FROM collections WHERE id = $1"
+    ))
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -19,9 +21,9 @@ pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<CollectionRo
 }
 
 pub async fn get_all(pool: &PgPool) -> AppResult<Vec<CollectionRow>> {
-    let rows = sqlx::query_as::<_, CollectionRow>(
-        "SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, pinyin_sort_name FROM collections ORDER BY name",
-    )
+    let rows = sqlx::query_as::<_, CollectionRow>(trusted_sql!(
+        "SELECT {COLLECTION_SELECT} FROM collections ORDER BY name"
+    ))
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -43,8 +45,8 @@ pub async fn list_filtered(
         None
     };
     let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
-    let rows = sqlx::query_as::<_, CollectionRow>(
-        r#"SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, pinyin_sort_name
+    let rows = sqlx::query_as::<_, CollectionRow>(trusted_sql!(
+        r#"SELECT {COLLECTION_SELECT}
            FROM collections
            WHERE (
                (linlang_search_bigrams(name) @> linlang_search_bigrams($1)
@@ -54,8 +56,8 @@ pub async fn list_filtered(
                    AND linlang_search_bigrams(search_text) @> linlang_search_bigrams($3)
                    AND search_text LIKE $4 ESCAPE '\')
            )
-           ORDER BY name"#,
-    )
+           ORDER BY name"#
+    ))
     .bind(term)
     .bind(&search_pattern)
     .bind(normalized_search.as_deref())
@@ -68,8 +70,8 @@ pub async fn list_filtered(
 pub async fn favorite_ids(
     pool: &PgPool,
     user_id: Uuid,
-    collection_ids: &[Uuid],
-) -> AppResult<std::collections::HashSet<Uuid>> {
+    collection_ids: &[i64],
+) -> AppResult<std::collections::HashSet<i64>> {
     if collection_ids.is_empty() {
         return Ok(std::collections::HashSet::new());
     }
@@ -86,7 +88,7 @@ pub async fn favorite_ids(
 pub async fn set_favorite(
     pool: &PgPool,
     user_id: Uuid,
-    collection_id: Uuid,
+    collection_id: i64,
     is_favorite: bool,
 ) -> AppResult<()> {
     sqlx::query(
@@ -106,13 +108,13 @@ pub async fn set_favorite(
 /// Fetch only the requested collections.  Callers that merge BoxSets with an
 /// explicit media-ID list preserve client order themselves, so the database
 /// need not scan and return every collection first.
-pub async fn get_by_ids(pool: &PgPool, ids: &[Uuid]) -> AppResult<Vec<CollectionRow>> {
+pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<Vec<CollectionRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, CollectionRow>(
-        "SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, pinyin_sort_name FROM collections WHERE id = ANY($1)",
-    )
+    let rows = sqlx::query_as::<_, CollectionRow>(trusted_sql!(
+        "SELECT {COLLECTION_SELECT} FROM collections WHERE id = ANY($1)"
+    ))
     .bind(ids)
     .fetch_all(pool)
     .await?;
@@ -124,10 +126,10 @@ pub async fn insert(
     name: &str,
     user_id: Option<Uuid>,
     is_locked: bool,
-) -> AppResult<Uuid> {
+) -> AppResult<i64> {
     let (search_text, pinyin_sort_name) =
         crate::repo::search_index::collection_search_and_sort_keys(name);
-    let id: Uuid = sqlx::query_scalar(
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO collections (name, user_id, is_locked, search_text, pinyin_sort_name) VALUES ($1,$2,$3,$4,$5) RETURNING id",
     )
     .bind(name)
@@ -141,8 +143,8 @@ pub async fn insert(
 }
 
 fn ordered_unique_keys_for_items(
-    item_ids: &[Uuid],
-    key_map: &std::collections::HashMap<Uuid, String>,
+    item_ids: &[i64],
+    key_map: &std::collections::HashMap<i64, String>,
 ) -> Vec<String> {
     let mut keys = Vec::with_capacity(item_ids.len());
     let mut seen = std::collections::HashSet::with_capacity(item_ids.len());
@@ -160,9 +162,9 @@ pub async fn insert_with_items(
     pool: &PgPool,
     name: &str,
     user_id: Option<Uuid>,
-    item_ids: &[Uuid],
+    item_ids: &[i64],
     is_locked: bool,
-) -> AppResult<Uuid> {
+) -> AppResult<i64> {
     if item_ids.is_empty() {
         return insert(pool, name, user_id, is_locked).await;
     }
@@ -175,7 +177,7 @@ pub async fn insert_with_items(
             .await?;
     let data_keys = ordered_unique_keys_for_items(item_ids, &key_map);
 
-    let id: Uuid = sqlx::query_scalar(
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO collections (name, user_id, is_locked, search_text, pinyin_sort_name) VALUES ($1,$2,$3,$4,$5) RETURNING id",
     )
     .bind(name)
@@ -214,7 +216,7 @@ pub async fn id_by_source_identity(
     pool: &PgPool,
     source_server_id: &str,
     source_item_id: &str,
-) -> AppResult<Option<Uuid>> {
+) -> AppResult<Option<i64>> {
     let id = sqlx::query_scalar(
         "SELECT id FROM collections WHERE source_server_id = $1 AND source_item_id = $2",
     )
@@ -228,22 +230,22 @@ pub async fn id_by_source_identity(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectionUpsertOutcome {
     Created {
-        id: Uuid,
+        id: i64,
         member_count: usize,
         deferred_count: usize,
     },
     Replaced {
-        id: Uuid,
+        id: i64,
         member_count: usize,
         deferred_count: usize,
     },
     PreservedIncomplete {
-        id: Uuid,
+        id: i64,
     },
 }
 
 impl CollectionUpsertOutcome {
-    pub fn id(self) -> Uuid {
+    pub fn id(self) -> i64 {
         match self {
             Self::Created { id, .. }
             | Self::Replaced { id, .. }
@@ -278,7 +280,7 @@ pub async fn upsert_imported_with_refs(
             .await?;
     let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
 
-    let existing_id: Option<Uuid> = sqlx::query_scalar(
+    let existing_id: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM collections WHERE source_server_id = $1 AND source_item_id = $2 FOR UPDATE",
     )
     .bind(source_server_id)
@@ -287,7 +289,7 @@ pub async fn upsert_imported_with_refs(
     .await?;
     let existed = existing_id.is_some();
 
-    let id: Uuid = sqlx::query_scalar(
+    let id: i64 = sqlx::query_scalar(
         r#"INSERT INTO collections (
                name, user_id, overview, provider_ids, is_locked,
                source_server_id, source_item_id,
@@ -374,7 +376,7 @@ pub async fn upsert_imported_with_refs(
 /// discard results for a locked collection or an outdated TMDB binding.
 pub async fn refresh_tmdb_metadata(
     pool: &PgPool,
-    id: Uuid,
+    id: i64,
     tmdb_id: &str,
     name: Option<&str>,
     overview: Option<&str>,
@@ -401,7 +403,7 @@ pub async fn refresh_tmdb_metadata(
 
 pub async fn update_manual_metadata(
     pool: &PgPool,
-    id: Uuid,
+    id: i64,
     name: Option<&str>,
     overview: Option<&str>,
     update_overview: bool,
@@ -437,7 +439,7 @@ pub async fn update_manual_metadata(
 
 /// Atomically delete a collection and its polymorphic `images` rows, returning
 /// removed paths for post-commit file cleanup.
-pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
+pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
     let mut tx = pool.begin().await?;
     let removed_images: Vec<String> = sqlx::query_scalar(
         "DELETE FROM images WHERE owner_type = 'Collection' AND owner_id = $1 RETURNING path",
@@ -453,8 +455,8 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
     Ok(removed_images)
 }
 
-pub async fn get_item_ids(pool: &PgPool, collection_id: Uuid) -> AppResult<Vec<Uuid>> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
+pub async fn get_item_ids(pool: &PgPool, collection_id: i64) -> AppResult<Vec<i64>> {
+    let ids: Vec<i64> = sqlx::query_scalar(
         r#"SELECT resolved.primary_version_id
            FROM collection_items member
            JOIN LATERAL (
@@ -474,7 +476,7 @@ pub async fn get_item_ids(pool: &PgPool, collection_id: Uuid) -> AppResult<Vec<U
     Ok(ids)
 }
 
-pub async fn add_items(pool: &PgPool, collection_id: Uuid, item_ids: &[Uuid]) -> AppResult<()> {
+pub async fn add_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> AppResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
@@ -524,7 +526,7 @@ pub async fn add_items(pool: &PgPool, collection_id: Uuid, item_ids: &[Uuid]) ->
     Ok(())
 }
 
-pub async fn remove_items(pool: &PgPool, collection_id: Uuid, item_ids: &[Uuid]) -> AppResult<()> {
+pub async fn remove_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> AppResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
@@ -553,7 +555,7 @@ pub async fn remove_items(pool: &PgPool, collection_id: Uuid, item_ids: &[Uuid])
 
 #[derive(Debug, Clone, Copy, Default, sqlx::FromRow)]
 pub struct CollectionBrowseSummary {
-    pub collection_id: Uuid,
+    pub collection_id: i64,
     pub visible_child_count: i64,
     pub contains_requested_item: bool,
 }
@@ -561,9 +563,9 @@ pub struct CollectionBrowseSummary {
 #[allow(clippy::too_many_arguments)]
 pub async fn get_browse_summaries(
     pool: &PgPool,
-    collection_ids: &[Uuid],
-    visible_library_ids: &[Uuid],
-    requested_item_ids: &[Uuid],
+    collection_ids: &[i64],
+    visible_library_ids: &[i64],
+    requested_item_ids: &[i64],
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
@@ -588,7 +590,7 @@ pub async fn get_browse_summaries(
                           SELECT 1 FROM requested_keys req WHERE req.data_key = member.data_key
                       )
                   ), FALSE) AS contains_requested_item
-           FROM unnest($1::uuid[]) AS collection(id)
+           FROM unnest($1::bigint[]) AS collection(id)
            LEFT JOIN collection_items member ON member.collection_id = collection.id
            LEFT JOIN LATERAL (
                SELECT entity.id AS entity_id
@@ -618,13 +620,13 @@ pub async fn find_by_tmdb_collection_id(
     pool: &PgPool,
     tmdb_collection_id: &str,
 ) -> AppResult<Option<CollectionRow>> {
-    let row = sqlx::query_as::<_, CollectionRow>(
-        r#"SELECT id, public_id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, pinyin_sort_name
+    let row = sqlx::query_as::<_, CollectionRow>(trusted_sql!(
+        r#"SELECT {COLLECTION_SELECT}
            FROM collections
            WHERE provider_ids->>'Tmdb' = $1
            ORDER BY created_at ASC
-           LIMIT 1"#,
-    )
+           LIMIT 1"#
+    ))
     .bind(tmdb_collection_id)
     .fetch_optional(pool)
     .await?;
@@ -635,10 +637,10 @@ pub async fn find_by_tmdb_collection_id(
 /// in `library_id` that belongs to `tmdb_collection_id`, ordered by premiere/year/name.
 pub async fn list_library_movie_version_ids_by_tmdb_collection(
     pool: &PgPool,
-    library_id: Uuid,
+    library_id: i64,
     tmdb_collection_id: &str,
-) -> AppResult<Vec<Uuid>> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
+) -> AppResult<Vec<i64>> {
+    let ids: Vec<i64> = sqlx::query_scalar(
         r#"SELECT entity.primary_version_id
            FROM media_entities entity
            WHERE entity.library_id = $1
@@ -666,8 +668,8 @@ pub async fn upsert_tmdb_collection(
     tmdb_collection_id: &str,
     name: &str,
     overview: Option<&str>,
-    item_ids: &[Uuid],
-) -> AppResult<(Uuid, bool)> {
+    item_ids: &[i64],
+) -> AppResult<(i64, bool)> {
     let mut tx = pool.begin().await?;
     // Tier 1 advisory lock -> Tier 2a/2c version/entity locks -> Tier 3 collection writes.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('linlang:tmdb_collection:' || $1))")
@@ -686,7 +688,7 @@ pub async fn upsert_tmdb_collection(
     // Tier 3b: lock existing parent collection row FOR UPDATE before reading
     // MAX(sort_order) and inserting `collection_items` so concurrent `add_items`
     // cannot invert container -> member lock order (`40P01` deadlock).
-    let existing_id: Option<Uuid> = sqlx::query_scalar(
+    let existing_id: Option<i64> = sqlx::query_scalar(
         r#"SELECT id FROM collections
            WHERE provider_ids->>'Tmdb' = $1
            ORDER BY created_at ASC
@@ -703,7 +705,7 @@ pub async fn upsert_tmdb_collection(
         let provider_ids = serde_json::json!({ "Tmdb": tmdb_collection_id });
         let (search_text, pinyin_sort_name) =
             crate::repo::search_index::collection_search_and_sort_keys(name);
-        let id: Uuid = sqlx::query_scalar(
+        let id: i64 = sqlx::query_scalar(
             r#"INSERT INTO collections (name, user_id, overview, provider_ids, is_locked, search_text, pinyin_sort_name)
                VALUES ($1, NULL, $2, $3, FALSE, $4, $5)
                RETURNING id"#,

@@ -16,8 +16,8 @@ pub enum ScrobbleEvent {
     Playback {
         kind: ScrobblePlaybackKind,
         user_id: Uuid,
-        item_id: Uuid,
-        library_id: Option<Uuid>,
+        item_id: i64,
+        library_id: Option<i64>,
         session_id: String,
         play_session_id: Option<String>,
         position_ticks: Option<i64>,
@@ -26,15 +26,15 @@ pub enum ScrobbleEvent {
     },
     PlaystateChanged {
         user_id: Uuid,
-        item_ids: Vec<Uuid>,
-        library_id: Option<Uuid>,
+        item_ids: Vec<i64>,
+        library_id: Option<i64>,
         played: bool,
         occurred_at: DateTime<Utc>,
     },
     FavoriteChanged {
         user_id: Uuid,
-        item_id: Uuid,
-        library_id: Option<Uuid>,
+        item_id: i64,
+        library_id: Option<i64>,
         is_favorite: bool,
     },
 }

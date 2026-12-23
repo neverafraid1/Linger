@@ -23,7 +23,7 @@ pub struct UpsertUserNotification {
     pub user_id: Option<Uuid>,
     pub user_ids: Vec<Uuid>,
     pub device_ids: Vec<String>,
-    pub library_ids: Vec<Uuid>,
+    pub library_ids: Vec<i64>,
     pub event_ids: Vec<String>,
     pub is_self_notification: bool,
     pub group_items: bool,

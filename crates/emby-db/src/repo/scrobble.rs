@@ -20,15 +20,15 @@ pub struct ScrobbleAccountOptionsUpdate {
     pub import_watched_enabled: bool,
     pub import_playback_progress: bool,
     pub skip_unwatched_import: bool,
-    pub excluded_library_ids: Vec<Uuid>,
+    pub excluded_library_ids: Vec<i64>,
 }
 
 /// Resolved media target for real-time scrobble / manual playstate / favorite delivery.
 #[derive(Debug, Clone, FromRow)]
 pub struct ScrobbleMediaTarget {
-    pub version_id: Uuid,
+    pub version_id: i64,
     pub entity_type: String,
-    pub library_id: Uuid,
+    pub library_id: i64,
     pub data_key: String,
     pub name: String,
     pub production_year: Option<i32>,
@@ -44,8 +44,8 @@ pub struct ScrobbleMediaTarget {
 /// Deduplicated local movie candidate for Pull/Push synchronization.
 #[derive(Debug, Clone, FromRow)]
 pub struct SyncableMovieRow {
-    pub version_id: Uuid,
-    pub library_id: Uuid,
+    pub version_id: i64,
+    pub library_id: i64,
     pub data_key: String,
     pub name: String,
     pub production_year: Option<i32>,
@@ -61,8 +61,8 @@ pub struct SyncableMovieRow {
 /// Deduplicated local episode candidate for Pull/Push synchronization.
 #[derive(Debug, Clone, FromRow)]
 pub struct SyncableEpisodeRow {
-    pub version_id: Uuid,
-    pub library_id: Uuid,
+    pub version_id: i64,
+    pub library_id: i64,
     pub data_key: String,
     pub name: String,
     pub season_number: Option<i32>,
@@ -82,8 +82,8 @@ pub struct SyncableEpisodeRow {
 /// Deduplicated local series candidate (e.g. Trakt Collection diff).
 #[derive(Debug, Clone, FromRow)]
 pub struct SyncableSeriesRow {
-    pub version_id: Uuid,
-    pub library_id: Uuid,
+    pub version_id: i64,
+    pub library_id: i64,
     pub data_key: String,
     pub name: String,
     pub production_year: Option<i32>,
@@ -92,14 +92,14 @@ pub struct SyncableSeriesRow {
 
 #[derive(Debug, Clone)]
 pub struct RemoteWatchedUpdate {
-    pub version_id: Uuid,
+    pub version_id: i64,
     pub watched_at: DateTime<Utc>,
     pub plays: i32,
 }
 
 #[derive(Debug, Clone)]
 pub struct RemoteResumeUpdate {
-    pub version_id: Uuid,
+    pub version_id: i64,
     pub position_ticks: i64,
     pub paused_at: DateTime<Utc>,
 }
@@ -407,7 +407,7 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, provider: &str) -> AppResult<b
 /// `ep_ent.series_id -> series_ver.id -> series_ent.id`.
 pub async fn resolve_media_targets(
     pool: &PgPool,
-    version_ids: &[Uuid],
+    version_ids: &[i64],
 ) -> AppResult<Vec<ScrobbleMediaTarget>> {
     if version_ids.is_empty() {
         return Ok(Vec::new());
@@ -447,7 +447,7 @@ pub async fn resolve_media_targets(
 pub async fn list_syncable_movies(
     pool: &PgPool,
     user_id: Uuid,
-    effective_library_ids: &[Uuid],
+    effective_library_ids: &[i64],
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
@@ -498,7 +498,7 @@ pub async fn list_syncable_movies(
 pub async fn list_syncable_episodes(
     pool: &PgPool,
     user_id: Uuid,
-    effective_library_ids: &[Uuid],
+    effective_library_ids: &[i64],
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
@@ -552,7 +552,7 @@ pub async fn list_syncable_episodes(
 /// Lists deduplicated local series accessible to `user_id` (used for Trakt Collection export).
 pub async fn list_syncable_series(
     pool: &PgPool,
-    effective_library_ids: &[Uuid],
+    effective_library_ids: &[i64],
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
@@ -600,7 +600,7 @@ pub async fn apply_remote_watched_batch(
     if updates.is_empty() {
         return Ok(0);
     }
-    let version_ids: Vec<Uuid> = updates.iter().map(|u| u.version_id).collect();
+    let version_ids: Vec<i64> = updates.iter().map(|u| u.version_id).collect();
     let mut tx = pool.begin().await?;
     let key_map = resolve_version_data_keys_locked(&mut tx, &version_ids).await?;
 
@@ -712,7 +712,7 @@ pub async fn apply_remote_watched_batch(
 pub async fn apply_remote_unwatched_batch(
     pool: &PgPool,
     user_id: Uuid,
-    version_ids: &[Uuid],
+    version_ids: &[i64],
 ) -> AppResult<usize> {
     if version_ids.is_empty() {
         return Ok(0);
@@ -767,7 +767,7 @@ pub async fn apply_remote_resume_batch(
     if updates.is_empty() {
         return Ok(0);
     }
-    let version_ids: Vec<Uuid> = updates.iter().map(|u| u.version_id).collect();
+    let version_ids: Vec<i64> = updates.iter().map(|u| u.version_id).collect();
     let mut tx = pool.begin().await?;
     let key_map = resolve_version_data_keys_locked(&mut tx, &version_ids).await?;
 

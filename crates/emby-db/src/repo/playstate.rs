@@ -290,11 +290,7 @@ pub async fn merge_imported_user_data_batch(
 
 const SELECT_COLS: &str = "u.user_id, u.data_key, u.playback_position_ticks, u.play_count, u.is_favorite, u.played, u.last_played_date, u.rating, u.hide_from_resume";
 
-pub async fn get(
-    pool: &PgPool,
-    user_id: Uuid,
-    item_id: Uuid,
-) -> AppResult<Option<UserItemDataRow>> {
+pub async fn get(pool: &PgPool, user_id: Uuid, item_id: i64) -> AppResult<Option<UserItemDataRow>> {
     let row = sqlx::query_as::<_, UserItemDataRow>(trusted_sql!(
         r#"SELECT {SELECT_COLS}
            FROM media_versions version
@@ -322,18 +318,18 @@ pub async fn get_recently_played_item_ids_for_user(
     pool: &PgPool,
     user_id: Uuid,
     item_type: Option<&str>,
-    visible_library_ids: &[Uuid],
+    visible_library_ids: &[i64],
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     limit: i64,
-) -> AppResult<Vec<Uuid>> {
+) -> AppResult<Vec<i64>> {
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
     let policy_filter = crate::repo::policy_filter_sql("e", "$4", "$5", "$6");
-    let ids = sqlx::query_scalar::<_, Uuid>(trusted_sql!(
+    let ids = sqlx::query_scalar::<_, i64>(trusted_sql!(
         r#"SELECT resolved.primary_version_id
            FROM user_item_data u
            JOIN LATERAL (
@@ -364,23 +360,23 @@ pub async fn get_recently_played_item_ids_for_user(
     Ok(ids)
 }
 
-/// Loads playback state for a page of Emby public media IDs in one query.
+/// Loads playback state for a page of media version IDs in one query.
 ///
 /// Every physical version of an entity shares its canonical `entity.user_data_key`,
 /// so multi-version items automatically present unified playback, watched, and
 /// favorite state without lateral sibling aggregation.
-pub async fn get_for_user_and_public_ids(
+pub async fn get_for_user_and_ids(
     pool: &PgPool,
     user_id: Uuid,
-    public_ids: &[i64],
+    item_ids: &[i64],
 ) -> AppResult<HashMap<i64, UserItemDataRow>> {
-    if public_ids.is_empty() {
+    if item_ids.is_empty() {
         return Ok(HashMap::new());
     }
 
     #[derive(sqlx::FromRow)]
     struct Row {
-        public_id: i64,
+        id: i64,
         user_id: Uuid,
         data_key: String,
         playback_position_ticks: i64,
@@ -393,7 +389,7 @@ pub async fn get_for_user_and_public_ids(
     }
 
     let rows = sqlx::query_as::<_, Row>(
-        r#"SELECT version.public_id,
+        r#"SELECT version.id,
                   data.user_id,
                   data.data_key,
                   data.playback_position_ticks,
@@ -408,10 +404,10 @@ pub async fn get_for_user_and_public_ids(
            JOIN user_item_data data
              ON data.user_id = $1
             AND data.data_key = entity.user_data_key
-           WHERE version.public_id = ANY($2)"#,
+           WHERE version.id = ANY($2)"#,
     )
     .bind(user_id)
-    .bind(public_ids)
+    .bind(item_ids)
     .fetch_all(pool)
     .await?;
 
@@ -419,7 +415,7 @@ pub async fn get_for_user_and_public_ids(
         .into_iter()
         .map(|row| {
             (
-                row.public_id,
+                row.id,
                 UserItemDataRow {
                     user_id: row.user_id,
                     data_key: row.data_key,
@@ -441,7 +437,7 @@ pub async fn get_for_user_and_public_ids(
 pub async fn update_from_user_data(
     pool: &PgPool,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     position_ticks: i64,
     played: bool,
     play_count: Option<i32>,
@@ -491,7 +487,7 @@ pub async fn update_from_user_data(
 pub async fn record_playback_progress(
     pool: &PgPool,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     position_ticks: i64,
     run_time_ticks: Option<i64>,
     played_to_completion: Option<bool>,
@@ -541,7 +537,7 @@ pub async fn record_playback_progress_batch(
     updates: &[(
         String,
         Uuid,
-        Uuid,
+        i64,
         i64,
         Option<i64>,
         Option<bool>,
@@ -576,7 +572,7 @@ pub async fn record_playback_progress_batch(
     }
 
     let mut tx = pool.begin().await?;
-    let all_item_ids: Vec<Uuid> = normalized
+    let all_item_ids: Vec<i64> = normalized
         .iter()
         .map(|(_, _, item_id, ..)| *item_id)
         .collect();
@@ -614,7 +610,7 @@ pub async fn record_playback_progress_batch(
     let affected_users = sqlx::query_scalar::<_, Uuid>(
         r#"WITH incoming AS (
                 SELECT *
-                FROM UNNEST($1::text[], $2::uuid[], $3::uuid[], $4::text[], $5::bigint[], $6::boolean[], $7::timestamptz[])
+                FROM UNNEST($1::text[], $2::uuid[], $3::bigint[], $4::text[], $5::bigint[], $6::boolean[], $7::timestamptz[])
                     AS update(session_id, user_id, item_id, data_key, position_ticks, played, reported_at)
             ), valid AS (
                 SELECT DISTINCT ON (update.user_id, update.data_key)
@@ -726,7 +722,7 @@ pub fn is_played_to_completion(
 pub async fn record_playback_started(
     pool: &PgPool,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     started_at: DateTime<Utc>,
 ) -> AppResult<()> {
     let mut tx = pool.begin().await?;
@@ -757,7 +753,7 @@ pub async fn record_playback_started(
 pub async fn mark_played(
     pool: &PgPool,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     played_date: DateTime<Utc>,
 ) -> AppResult<()> {
     mark_played_many(pool, user_id, &[item_id], played_date).await
@@ -766,7 +762,7 @@ pub async fn mark_played(
 pub async fn mark_played_many(
     pool: &PgPool,
     user_id: Uuid,
-    item_ids: &[Uuid],
+    item_ids: &[i64],
     played_date: DateTime<Utc>,
 ) -> AppResult<()> {
     if item_ids.is_empty() {
@@ -808,11 +804,11 @@ pub async fn mark_played_many(
     Ok(())
 }
 
-pub async fn mark_unplayed(pool: &PgPool, user_id: Uuid, item_id: Uuid) -> AppResult<()> {
+pub async fn mark_unplayed(pool: &PgPool, user_id: Uuid, item_id: i64) -> AppResult<()> {
     mark_unplayed_many(pool, user_id, &[item_id]).await
 }
 
-pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[Uuid]) -> AppResult<()> {
+pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[i64]) -> AppResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
@@ -852,7 +848,7 @@ pub async fn mark_unplayed_many(pool: &PgPool, user_id: Uuid, item_ids: &[Uuid])
 pub async fn set_favorite(
     pool: &PgPool,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     is_favorite: bool,
 ) -> AppResult<()> {
     let mut tx = pool.begin().await?;
@@ -939,7 +935,7 @@ mod tests {
 pub async fn set_hide_from_resume(
     pool: &PgPool,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     hide: bool,
 ) -> AppResult<()> {
     let mut tx = pool.begin().await?;
@@ -971,8 +967,8 @@ pub async fn set_hide_from_resume(
 pub async fn get_resume_item_page(
     pool: &PgPool,
     user_id: Uuid,
-    library_ids: &[Uuid],
-    parent_id: Option<Uuid>,
+    library_ids: &[i64],
+    parent_id: Option<i64>,
     include_item_types: Option<&[String]>,
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
@@ -996,7 +992,7 @@ pub async fn get_resume_item_page(
                 WHERE candidate.user_data_key = data.data_key
                   AND candidate.primary_version_id IS NOT NULL
                   AND candidate.library_id = ANY($2)
-                  AND ($3::UUID IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3 OR candidate.series_id = $3 OR candidate.season_id = $3)
+                  AND ($3::BIGINT IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3 OR candidate.series_id = $3 OR candidate.season_id = $3)
                   AND ($4::TEXT[] IS NULL OR LOWER(candidate.type) = ANY($4))
                   AND {policy_filter}
                 ORDER BY candidate.date_created ASC, candidate.id ASC
@@ -1033,8 +1029,8 @@ pub async fn get_resume_item_page(
 pub async fn count_resume_items(
     pool: &PgPool,
     user_id: Uuid,
-    library_ids: &[Uuid],
-    parent_id: Option<Uuid>,
+    library_ids: &[i64],
+    parent_id: Option<i64>,
     include_item_types: Option<&[String]>,
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
@@ -1060,7 +1056,7 @@ pub async fn count_resume_items(
                   WHERE candidate.user_data_key = data.data_key
                     AND candidate.primary_version_id IS NOT NULL
                     AND candidate.library_id = ANY($2)
-                    AND ($3::UUID IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3 OR candidate.series_id = $3 OR candidate.season_id = $3)
+                    AND ($3::BIGINT IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3 OR candidate.series_id = $3 OR candidate.season_id = $3)
                     AND ($4::TEXT[] IS NULL OR LOWER(candidate.type) = ANY($4))
                     AND {policy_filter}
              )"#,

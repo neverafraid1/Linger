@@ -292,7 +292,7 @@ pub(super) async fn upsert_imported_library(
     paths: &[String],
     options: &Value,
     server_id: &str,
-) -> AppResult<(Uuid, emby_core::state::LibraryImportGuard)> {
+) -> AppResult<(i64, emby_core::state::LibraryImportGuard)> {
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     let path_value = json!(paths);
     let existing = libraries.iter().find(|library| {
@@ -345,9 +345,9 @@ pub(super) fn normalize_source_library_key(raw: &str) -> String {
 }
 
 pub(super) fn register_source_library_target(
-    mappings: &mut HashMap<String, Uuid>,
+    mappings: &mut HashMap<String, i64>,
     source_id: &str,
-    library_id: Uuid,
+    library_id: i64,
 ) {
     let trimmed = source_id.trim();
     if trimmed.is_empty() {
@@ -361,9 +361,9 @@ pub(super) fn register_source_library_target(
 }
 
 pub(super) fn lookup_source_library_target(
-    mappings: &HashMap<String, Uuid>,
+    mappings: &HashMap<String, i64>,
     source_id: &str,
-) -> Option<Uuid> {
+) -> Option<i64> {
     let trimmed = source_id.trim();
     if trimmed.is_empty() {
         return None;
@@ -388,7 +388,7 @@ pub(super) fn lookup_source_library_target(
 pub(super) async fn imported_library_id_map(
     state: &ApiState,
     server_id: &str,
-) -> AppResult<HashMap<String, Uuid>> {
+) -> AppResult<HashMap<String, i64>> {
     let mut result = HashMap::new();
     for library in emby_db::repo::libraries::get_all(&state.db).await? {
         let Some(marker) = library.options.get("LinlangEmbyImport") else {
@@ -408,11 +408,11 @@ pub(super) async fn imported_library_id_map(
 
 pub(super) async fn physical_target(
     state: &ApiState,
-    library_id: Uuid,
+    library_id: i64,
     source_item: &Value,
     mappings: &[PathMapping],
     context: &mut LibraryImportContext,
-) -> AppResult<Option<Uuid>> {
+) -> AppResult<Option<i64>> {
     let Some(source_path) = string_field(source_item, "Path") else {
         return Ok(None);
     };
@@ -450,10 +450,7 @@ pub(super) async fn physical_target(
     Ok(Some(target.id))
 }
 
-pub(super) fn hierarchy_target(
-    source_item: &Value,
-    context: &LibraryImportContext,
-) -> Option<Uuid> {
+pub(super) fn hierarchy_target(source_item: &Value, context: &LibraryImportContext) -> Option<i64> {
     let id = string_field(source_item, "Id")?;
     match string_field(source_item, "Type").as_deref() {
         Some("Series") => context.source_series_targets.get(&id).copied(),
@@ -471,11 +468,11 @@ pub(super) fn hierarchy_target(
 pub(super) async fn import_source_item(
     state: &ApiState,
     source_item: &Value,
-    target_id: Uuid,
+    target_id: i64,
     mappings: &[PathMapping],
     source_server_id: &str,
     people_cache: &PersonImportCache,
-) -> AppResult<Uuid> {
+) -> AppResult<i64> {
     let people = normalized_people(source_item, source_server_id, people_cache);
     let mut extra_data = Map::new();
     if let Some(series_name) = string_field(source_item, "SeriesName") {
@@ -575,7 +572,7 @@ pub(super) async fn import_source_item(
 pub(super) async fn import_media_info(
     state: &ApiState,
     source_item: &Value,
-    target_id: Uuid,
+    target_id: i64,
     mappings: &[PathMapping],
 ) -> AppResult<()> {
     let target = items::get_by_id(&state.db, target_id)
@@ -588,7 +585,7 @@ pub(super) async fn import_media_info(
         .unwrap_or_default();
     if imported_media_info_is_incomplete(source_item, &media_sources) {
         tracing::debug!(
-            item_id = %target.public_id,
+            item_id = %target.id,
             item_name = %target.name,
             "Skipping incomplete Emby media info"
         );
@@ -604,12 +601,12 @@ pub(super) async fn import_media_info(
         object.insert(
             "Id".into(),
             json!(if index == 0 {
-                format!("mediasource_{}", target.public_id)
+                format!("mediasource_{}", target.id)
             } else {
-                format!("mediasource_{}_{}", target.public_id, index)
+                format!("mediasource_{}_{}", target.id, index)
             }),
         );
-        object.insert("ItemId".into(), json!(target.public_id.to_string()));
+        object.insert("ItemId".into(), json!(target.id.to_string()));
         object.remove("DirectStreamUrl");
         object.remove("TranscodingUrl");
         if let Some(streams) = object.get_mut("MediaStreams") {

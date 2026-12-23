@@ -16,7 +16,7 @@ use emby_dto::{base_item::BaseItemDto, query::ItemCounts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest;
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use uuid::Uuid;
 
 use super::dto::{
@@ -53,9 +53,9 @@ use super::user_data::{
     attach_user_data_to_items,
 };
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::{
-    is_well_formed_media_resource_id, resolve_media_resource_id_cached,
-    resolve_media_resource_ids_cached, resolve_optional_parent_id,
+use crate::resource_ids::{
+    NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id, parse_optional_parent_id,
+    resolve_media_resource_kind_cached,
 };
 use crate::routes::access::{
     UserAccessContext, item_if_accessible, parse_emby_path_user_id, parse_emby_query_user_id,
@@ -559,7 +559,7 @@ async fn apply_shared_items_query_filters(
     state: &ApiState,
     q: &ItemsQuery,
     query: &mut ItemQuery,
-    visible_libraries: &[Uuid],
+    visible_libraries: &[i64],
 ) -> AppResult<()> {
     let mut include_types: Vec<String> = q
         .include_item_types
@@ -598,11 +598,9 @@ async fn apply_shared_items_query_filters(
 
     let exclude_tokens = csv_values(q.exclude_item_ids.as_deref());
     if !exclude_tokens.is_empty() {
-        let refs: Vec<&str> = exclude_tokens.iter().map(String::as_str).collect();
-        let resolved: Vec<Uuid> = resolve_media_resource_ids_cached(&state.inner, &refs)
-            .await?
-            .into_iter()
-            .flatten()
+        let resolved: Vec<i64> = exclude_tokens
+            .iter()
+            .filter_map(|token| parse_media_id(token))
             .collect();
         if !resolved.is_empty() {
             query.exclude_ids = Some(resolved);
@@ -621,17 +619,13 @@ async fn apply_shared_items_query_filters(
     let mut genres = csv_or_pipe_values(q.genres.as_deref());
     let genre_id_tokens = csv_or_pipe_values(q.genre_ids.as_deref());
     if !genre_id_tokens.is_empty() {
-        let parsed_uuids: Vec<Uuid> = genre_id_tokens
+        let parsed_ids: Vec<i64> = genre_id_tokens
             .iter()
-            .filter_map(|token| Uuid::parse_str(token).ok())
+            .filter_map(|token| parse_media_id(token))
             .collect();
         let mut resolved_names =
-            emby_db::repo::taxonomy::get_genre_names_by_ids(&state.db, &parsed_uuids).await?;
-        let numeric_ids: Vec<i64> = genre_id_tokens
-            .iter()
-            .filter_map(|token| token.parse::<i64>().ok())
-            .collect();
-        if !numeric_ids.is_empty() {
+            emby_db::repo::taxonomy::get_genre_names_by_ids(&state.db, &parsed_ids).await?;
+        if resolved_names.len() < parsed_ids.len() {
             let all_genres = emby_db::repo::taxonomy::list_values(
                 &state.db,
                 emby_db::repo::taxonomy::TaxonomyKind::Genres,
@@ -647,7 +641,7 @@ async fn apply_shared_items_query_filters(
             .await?;
             for name in all_genres {
                 let numeric = stable_numeric_id(&format!("genre:{name}"));
-                if numeric_ids.contains(&numeric) && !resolved_names.contains(&name) {
+                if parsed_ids.contains(&numeric) && !resolved_names.contains(&name) {
                     resolved_names.push(name);
                 }
             }
@@ -733,20 +727,19 @@ pub(super) fn requested_is_folder(q: &ItemsQuery) -> Option<bool> {
     })
 }
 
-pub(super) fn csv_uuids(value: Option<&str>) -> AppResult<Vec<Uuid>> {
+pub(super) fn csv_media_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
     csv_values(value)
         .into_iter()
         .map(|id| {
-            Uuid::parse_str(&id)
-                .map_err(|_| AppError::ValidationError(format!("Invalid item ID: {id}")))
+            parse_media_id(&id)
+                .ok_or_else(|| AppError::ValidationError(format!("Invalid item ID: {id}")))
         })
         .collect()
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum RequestedItemId {
-    Resource(Uuid),
-    VirtualPerson(String),
+    Resource(i64),
     SystemRoot(SystemRootItem),
 }
 
@@ -793,48 +786,27 @@ impl SystemRootItem {
 #[derive(Default)]
 pub(super) struct RequestedItemIds {
     pub(super) entries: Vec<RequestedItemId>,
-    pub(super) resources: Vec<Uuid>,
+    pub(super) resources: Vec<i64>,
 }
 
 impl RequestedItemIds {
-    pub(super) fn has_virtual_people(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| matches!(entry, RequestedItemId::VirtualPerson(_)))
-    }
-
     pub(super) fn has_system_roots(&self) -> bool {
         self.entries
             .iter()
             .any(|entry| matches!(entry, RequestedItemId::SystemRoot(_)))
     }
-
-    pub(super) fn virtual_person_ids(&self) -> Vec<&str> {
-        self.entries
-            .iter()
-            .filter_map(|entry| match entry {
-                RequestedItemId::VirtualPerson(id) => Some(id.as_str()),
-                RequestedItemId::Resource(_) | RequestedItemId::SystemRoot(_) => None,
-            })
-            .collect()
-    }
 }
 
-/// The public-ID middleware translates persisted media resources to UUIDs.
-/// Virtual Person IDs intentionally remain decimal because they are derived
-/// from people in metadata rather than backed by a media_items row.
 pub(super) fn parse_requested_item_ids(value: Option<&str>) -> AppResult<RequestedItemIds> {
     let mut requested = RequestedItemIds::default();
     for id in csv_values(value) {
-        if let Ok(resource_id) = Uuid::parse_str(&id) {
+        if let Some(root) = SystemRootItem::from_id(&id) {
+            requested.entries.push(RequestedItemId::SystemRoot(root));
+        } else if let Ok(resource_id) = id.parse::<i64>() {
             requested
                 .entries
                 .push(RequestedItemId::Resource(resource_id));
             requested.resources.push(resource_id);
-        } else if let Some(root) = SystemRootItem::from_id(&id) {
-            requested.entries.push(RequestedItemId::SystemRoot(root));
-        } else if id.parse::<i64>().is_ok() {
-            requested.entries.push(RequestedItemId::VirtualPerson(id));
         } else {
             return Err(AppError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -878,11 +850,12 @@ async fn execute_items_query(
         .await?
         .0);
     }
-    let parent_collection =
-        match resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await? {
-            Some(id) => emby_db::repo::collections::get_by_id(&state.db, id).await?,
-            None => None,
-        };
+    let parent_collection = match parse_optional_parent_id(q.parent_id.as_deref())? {
+        Some(id) if id != NONEXISTENT_MEDIA_ID => {
+            emby_db::repo::collections::get_by_id(&state.db, id).await?
+        }
+        _ => None,
+    };
     if parent_collection.is_none()
         && ctx.is_user_scoped
         && is_recursive_person_only_items_request(q, recursive)
@@ -940,7 +913,7 @@ async fn execute_items_query(
             requested_is_favorite(q),
             q.start_index.unwrap_or(0),
             q.limit,
-            &csv_uuids(q.list_item_ids.as_deref())?,
+            &csv_media_ids(q.list_item_ids.as_deref())?,
             &requested_ids,
             &box_set_filters,
             q.search_term.as_deref(),
@@ -964,20 +937,20 @@ async fn execute_items_query(
     let limit = q.limit;
     let search_term = q.search_term.clone();
     let requested_collections = collections_requested_by_id(state, &requested_ids).await?;
-    let requested_collection_ids: Vec<Uuid> = requested_collections
+    let requested_collection_ids: Vec<i64> = requested_collections
         .iter()
         .map(|collection| collection.id)
         .collect();
     let include_requested_collections =
         !requested_collection_ids.is_empty() && collection_type_is_allowed(q);
-    let requested_media_ids: Vec<Uuid> = requested_ids
+    let requested_media_ids: Vec<i64> = requested_ids
         .iter()
         .copied()
         .filter(|id| !requested_collection_ids.contains(id))
         .collect();
     let query_requested_ids = (!requested_item_ids.entries.is_empty()).then(|| {
         if requested_media_ids.is_empty() {
-            vec![Uuid::nil()]
+            vec![NONEXISTENT_MEDIA_ID]
         } else {
             requested_media_ids.clone()
         }
@@ -1055,7 +1028,7 @@ async fn execute_items_query(
         recursive,
     );
 
-    let include_requested_virtual_people = requested_item_ids.has_virtual_people()
+    let include_requested_virtual_people = !requested_media_ids.is_empty()
         && should_include_requested_virtual_people(q, ctx.is_user_scoped);
     let include_requested_system_roots =
         !ctx.is_user_scoped && requested_item_ids.has_system_roots();
@@ -1077,10 +1050,6 @@ async fn execute_items_query(
     let server_id = state.config.server_id.as_str();
     let mut rows = result.items;
     sort_media_rows_by_requested_ids(&mut rows, &requested_ids);
-    let requested_media_public_ids: HashMap<Uuid, String> = rows
-        .iter()
-        .map(|row| (row.id, row.public_id.to_string()))
-        .collect();
     let has_search_term = search_term_for_root
         .as_deref()
         .is_some_and(|term| !term.trim().is_empty());
@@ -1220,12 +1189,11 @@ async fn execute_items_query(
         || include_requested_system_roots
         || include_requested_collections
     {
-        let requested_person_ids = requested_item_ids.virtual_person_ids();
         let mut virtual_items = if include_requested_virtual_people {
             projected_requested_virtual_people(
                 state,
                 ctx.visibility_user_id,
-                &requested_person_ids,
+                &requested_media_ids,
                 &query,
                 q.fields.as_deref(),
                 q.enable_images,
@@ -1252,7 +1220,7 @@ async fn execute_items_query(
                 requested_is_favorite(q),
                 0,
                 None,
-                &csv_uuids(q.list_item_ids.as_deref())?,
+                &csv_media_ids(q.list_item_ids.as_deref())?,
                 &requested_collection_ids,
                 &box_set_filters,
                 q.search_term.as_deref(),
@@ -1269,8 +1237,6 @@ async fn execute_items_query(
         };
         let positions = requested_item_positions_with_virtual_entries(
             &requested_item_ids.entries,
-            &requested_collections,
-            &requested_media_public_ids,
             &virtual_items,
         );
         let (items, total) = merge_requested_items_with_virtual_entries(
@@ -1374,7 +1340,7 @@ pub(super) async fn get_item_counts(
     cache_tags.dedup();
     let cache_key = format!(
         "item-counts:{visibility_user_id}:admin={admin_bypass}:favorite={favorite_scope}:libraries={}:rating={:?}:tags={}:inc={policy_inclusive}",
-        crate::state::hash_sorted_uuid_list(&visible_libraries),
+        crate::state::hash_sorted_id_list(&visible_libraries),
         rating_limit,
         cache_tags.join(","),
     );
@@ -1443,7 +1409,7 @@ pub(super) async fn get_item_prefixes(
     let rating_limit = access.parental_rating_limit;
     let policy_tags = access.policy_tags();
     let policy_inclusive = access.policy_inclusive();
-    let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
+    let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let recursive = q.recursive.unwrap_or(true);
     let include_types = q.include_item_types.as_deref().map(|raw| {
         raw.split(',')
@@ -1465,7 +1431,7 @@ pub(super) async fn get_item_prefixes(
     // Prefixes depend on visible libraries, policy filters, optional parent/type scope, and pinyin sort flag.
     let cache_key = format!(
         "item-prefixes:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}:pinyin={use_pinyin_sort}",
-        crate::state::hash_sorted_uuid_list(&visible_libraries),
+        crate::state::hash_sorted_id_list(&visible_libraries),
         parent_id.map(|id| id.to_string()).unwrap_or_default(),
         recursive,
         cache_types.join(","),
@@ -1577,20 +1543,17 @@ pub(super) async fn leave_shared_item(
     StatusCode::NO_CONTENT
 }
 
-pub(super) async fn require_existing_item_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    let uid = resolve_media_resource_id_cached(&state.inner, id)
-        .await?
-        .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
-    emby_db::repo::items::get_by_id(&state.db, uid)
+pub(super) async fn require_existing_item_id(state: &ApiState, id: &str) -> AppResult<i64> {
+    let item_id =
+        parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
+    emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
-    Ok(uid)
+    Ok(item_id)
 }
 
-pub(super) async fn parse_item_resource_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    resolve_media_resource_id_cached(&state.inner, id)
-        .await?
-        .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
+pub(super) fn parse_item_resource_id(id: &str) -> AppResult<i64> {
+    parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
 }
 
 pub(super) async fn get_item_without_user(
@@ -1619,7 +1582,7 @@ pub(super) async fn get_critic_reviews(Path(_id): Path<String>) -> AppResult<imp
 }
 
 pub(super) async fn get_instant_mix(Path(id): Path<String>) -> AppResult<impl IntoResponse> {
-    if !crate::middleware::public_ids::is_well_formed_media_resource_id(&id) {
+    if !is_well_formed_media_id(&id) {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
@@ -1982,54 +1945,58 @@ pub(super) async fn get_user_item(
         "2" => return Ok(Json(user_root_item_value(&state, user_id).await?).into_response()),
         _ => {}
     }
-    let is_well_formed_resource_id = is_well_formed_media_resource_id(&id_str);
-    let resource =
-        match crate::middleware::public_ids::resolve_media_resource_cached(&state.inner, &id_str)
-            .await?
-        {
-            Some(resource) => resource,
-            None => {
-                let mut dto = match find_person_item_dto_for_user(&state, user_id, &id_str).await? {
-                    Some(dto) => dto,
-                    None if !is_well_formed_resource_id => {
-                        return Err(AppError::PlainText {
-                            status: StatusCode::INTERNAL_SERVER_ERROR,
-                            message: "Unrecognized Guid format.".into(),
-                        });
-                    }
-                    None => return Err(AppError::NotFound(format!("Item {id_str} not found"))),
-                };
-                attach_user_data(&state, &mut dto, user_id).await?;
-                return Ok(Json(project_item_dto_with_image_options(
-                    dto,
-                    ItemProjection::Detail,
-                    requested_fields,
-                    None,
-                    None,
-                    None,
-                ))
-                .into_response());
-            }
-        };
-    let item_id = match resource.kind {
-        MediaResourceKind::MediaVersion => resource.id,
+    let Some(resource_id) = parse_media_id(&id_str) else {
+        if !is_well_formed_media_id(&id_str) {
+            return Err(AppError::PlainText {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: "Unrecognized Guid format.".into(),
+            });
+        }
+        return Err(AppError::NotFound(format!("Item {id_str} not found")));
+    };
+    let Some(kind) = resolve_media_resource_kind_cached(&state.inner, resource_id).await? else {
+        return Err(AppError::NotFound(format!("Item {id_str} not found")));
+    };
+    let item_id = match kind {
+        MediaResourceKind::MediaVersion => resource_id,
         MediaResourceKind::Collection => {
-            let collection = collection_detail_item(&state, user_id, auth.is_admin, resource.id)
+            let collection = collection_detail_item(&state, user_id, auth.is_admin, resource_id)
                 .await?
                 .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
             return Ok(Json(collection).into_response());
         }
         MediaResourceKind::Playlist => {
-            let playlist = playlist_detail_item(&state, user_id, auth.is_admin, resource.id)
+            let playlist = playlist_detail_item(&state, user_id, auth.is_admin, resource_id)
                 .await?
                 .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
             return Ok(Json(playlist).into_response());
         }
         MediaResourceKind::Library => {
-            let library = library_detail_item(&state, user_id, resource.id)
+            let library = library_detail_item(&state, user_id, resource_id)
                 .await?
                 .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
             return Ok(Json(library).into_response());
+        }
+        MediaResourceKind::Person => {
+            let mut dto = find_person_item_dto_for_user(&state, user_id, &id_str)
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+            attach_user_data(&state, &mut dto, user_id).await?;
+            return Ok(Json(project_item_dto_with_image_options(
+                dto,
+                ItemProjection::Detail,
+                requested_fields,
+                None,
+                None,
+                None,
+            ))
+            .into_response());
+        }
+        MediaResourceKind::Genre => {
+            let genre = crate::routes::taxonomy::genre_detail_item_by_id(&state, resource_id, true)
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+            return Ok(Json(genre).into_response());
         }
     };
     let row = item_if_accessible(&state, user_id, item_id)
@@ -2194,9 +2161,7 @@ pub(super) async fn get_latest_items(
     let mut parent_media_type = None;
     let mut parent_media_series_id = None;
     let mut parent_media_id = None;
-    if let Some(parent_id) =
-        resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?
-    {
+    if let Some(parent_id) = parse_optional_parent_id(q.parent_id.as_deref())? {
         if let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, parent_id).await? {
             library_type = Some(library.r#type);
             query.library_id = Some(parent_id);
@@ -2262,7 +2227,7 @@ pub(super) async fn get_latest_items(
         let mut digest = sha2::Sha256::new();
         digest.update(query_bytes);
         for id in library_ids {
-            digest.update(id.as_bytes());
+            digest.update(id.to_le_bytes());
         }
         Some(format!(
             "latest-items:{user_id}:{}",
@@ -2388,7 +2353,7 @@ pub(super) async fn get_resume_items(
     }
     let start = q.start_index.unwrap_or(0).max(0);
     let take = q.limit.unwrap_or(i64::MAX).max(0);
-    let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
+    let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let mut include_types: Vec<String> = csv_values(q.include_item_types.as_deref())
         .into_iter()
         .map(|value| value.to_ascii_lowercase())
@@ -2474,7 +2439,7 @@ async fn get_child_items_by_type(
             "Cannot access another user's items".into(),
         ));
     }
-    let item_id = parse_item_resource_id(state, id_str).await?;
+    let item_id = parse_item_resource_id(id_str)?;
     require_item_access(state, user_id, item_id).await?;
     let access = UserAccessContext::load(state, user_id).await?;
     let mut query = ItemQuery {
@@ -2515,7 +2480,7 @@ pub(super) async fn get_intros(
     Extension(_auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
-    if Uuid::parse_str(&user_id_str).is_err() || !is_well_formed_media_resource_id(&id_str) {
+    if Uuid::parse_str(&user_id_str).is_err() || !is_well_formed_media_id(&id_str) {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),

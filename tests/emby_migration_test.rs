@@ -530,7 +530,7 @@ async fn spawn_mock_emby(state: MockEmbyState) -> String {
 /// `scan_library_and_wait` fires during `emby_migration`.
 async fn seed_scanned_media_for_library(
     pool: &emby_db::PgPool,
-    library_id: Uuid,
+    library_id: i64,
     movie_dir: &str,
     tv_dir: &str,
 ) {
@@ -912,7 +912,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     //    - Admin locally appends an extra entry to Weekend Watchlist.
     //    - Mock Emby increases Playback Reporting duration from 600s -> 1800s.
     //    - Re-run migration WITHOUT explicit UserMapping for guest -> guest auto-resumes via source identity!
-    let movie_ver_id: Uuid = sqlx::query_scalar(
+    let movie_ver_id: i64 = sqlx::query_scalar(
         "SELECT primary_version_id FROM media_entities WHERE user_data_key = $1 LIMIT 1",
     )
     .bind(format!("movie:tmdb:{movie_tmdb}"))
@@ -1471,7 +1471,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
     // must NOT wipe M2 from existing collection or playlist!
     let refs_with_vanished = vec![
         emby_db::repo::user_data_key::ResolvedMediaRef::local(m1),
-        emby_db::repo::user_data_key::ResolvedMediaRef::local(Uuid::new_v4()),
+        emby_db::repo::user_data_key::ResolvedMediaRef::local(999_999_999),
     ];
     let col_retry = emby_db::repo::collections::upsert_imported_with_refs(
         &pool,
@@ -2338,8 +2338,8 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
     )
     .await
     .unwrap();
-    let (local_pub_id, local_entity_id): (i64, Uuid) =
-        sqlx::query_as("SELECT public_id, entity_id FROM media_versions WHERE id = $1")
+    let local_entity_id: i64 =
+        sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
             .bind(local_movie_ver)
             .fetch_one(&pool)
             .await
@@ -2504,8 +2504,8 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
     .await;
 
     // P2-2 + P2-8: Total duration MUST remain 120 (not inflated to 180) AND real media IDs MUST be backfilled!
-    let rows: Vec<(i32, Option<Uuid>, String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT play_duration_secs, item_id, item_public_id, entity_id
+    let rows: Vec<(i32, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT play_duration_secs, item_id, entity_id
            FROM playback_activity
           WHERE user_id = $1 AND source_import_key LIKE 'emby-pr:%' AND item_name = 'Backfilled Movie'
           ORDER BY play_duration_secs ASC",
@@ -2520,9 +2520,8 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
         total_dur, 120,
         "reversed-order same-second events must remain idempotent (30+90=120, not 90+90=180)"
     );
-    for (_, item_id, item_public_id, entity_id) in &rows {
+    for (_, item_id, entity_id) in &rows {
         assert_eq!(*item_id, Some(local_movie_ver));
-        assert_eq!(*item_public_id, local_pub_id.to_string());
         assert_eq!(*entity_id, Some(local_entity_id));
     }
 
@@ -3093,8 +3092,8 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     );
 
     // Verify history row initially has item_id IS NULL
-    let before_backfill: (Option<Uuid>, String, Option<Uuid>) = sqlx::query_as(
-        "SELECT item_id, item_public_id, entity_id FROM playback_activity
+    let before_backfill: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT item_id, entity_id FROM playback_activity
           WHERE user_id = $1 AND item_name = 'Late Backfill Film'",
     )
     .bind(admin_id)
@@ -3102,8 +3101,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     .await
     .unwrap();
     assert_eq!(before_backfill.0, None);
-    assert_eq!(before_backfill.1, "");
-    assert_eq!(before_backfill.2, None);
+    assert_eq!(before_backfill.1, None);
 
     // Now seed local movie matching `src-late-m1` and re-run history import -> verifies DO UPDATE backfill!
     let late_ver = emby_db::repo::items::insert(
@@ -3119,8 +3117,8 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     )
     .await
     .unwrap();
-    let (late_pub_id, late_entity_id): (i64, Uuid) =
-        sqlx::query_as("SELECT public_id, entity_id FROM media_versions WHERE id = $1")
+    let late_entity_id: i64 =
+        sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
             .bind(late_ver)
             .fetch_one(&pool)
             .await
@@ -3156,8 +3154,8 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     )
     .await;
 
-    let after_backfill: (Option<Uuid>, String, Option<Uuid>) = sqlx::query_as(
-        "SELECT item_id, item_public_id, entity_id FROM playback_activity
+    let after_backfill: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT item_id, entity_id FROM playback_activity
           WHERE user_id = $1 AND item_name = 'Late Backfill Film'",
     )
     .bind(admin_id)
@@ -3165,8 +3163,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     .await
     .unwrap();
     assert_eq!(after_backfill.0, Some(late_ver));
-    assert_eq!(after_backfill.1, late_pub_id.to_string());
-    assert_eq!(after_backfill.2, Some(late_entity_id));
+    assert_eq!(after_backfill.1, Some(late_entity_id));
 
     // Run 3: map the SAME source user to `other_user_id` -> cross-user conflict MUST skip without stealing admin_id's row!
     let r3 = app

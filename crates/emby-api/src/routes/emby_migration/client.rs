@@ -918,7 +918,7 @@ pub(super) struct DownloadedImage {
 #[derive(Default)]
 pub(super) struct PersonImportCache {
     pub(super) identities: HashMap<String, String>,
-    pub(super) public_ids: HashMap<String, i64>,
+    pub(super) person_ids: HashMap<String, i64>,
     pub(super) completed: HashSet<String>,
 }
 
@@ -926,8 +926,8 @@ pub(super) struct PersonImportCache {
 pub(super) struct MigrationImportCache {
     pub(super) imported_images: Arc<ImportedImageCache>,
     pub(super) people: PersonImportCache,
-    pub(super) source_item_targets: HashMap<String, Uuid>,
-    pub(super) source_collection_targets: HashMap<String, Uuid>,
+    pub(super) source_item_targets: HashMap<String, i64>,
+    pub(super) source_collection_targets: HashMap<String, i64>,
     pub(super) series_provider_ids: HashMap<String, Value>,
 }
 
@@ -1011,7 +1011,7 @@ fn parse_source_playback_history_row(row: &Value) -> Option<SourcePlaybackHistor
     })
 }
 
-pub(super) type ImportedImageKey = (String, Uuid, String, i32);
+pub(super) type ImportedImageKey = (String, i64, String, i32);
 
 #[derive(Default)]
 pub(super) struct ImportedImageCache {
@@ -1036,7 +1036,7 @@ impl ImportedImageCache {
 
 #[derive(Default)]
 pub(super) struct LibraryImportContext {
-    pub(super) source_series_targets: HashMap<String, Uuid>,
-    pub(super) source_season_targets: HashMap<String, Uuid>,
-    pub(super) source_series_season_targets: HashMap<(String, Option<i32>), Uuid>,
+    pub(super) source_series_targets: HashMap<String, i64>,
+    pub(super) source_season_targets: HashMap<String, i64>,
+    pub(super) source_series_season_targets: HashMap<(String, Option<i32>), i64>,
 }

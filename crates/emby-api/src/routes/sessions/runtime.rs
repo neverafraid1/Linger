@@ -158,78 +158,24 @@ pub(super) async fn update_playback_runtime_state(
     Ok(transition)
 }
 
-pub(super) async fn publicize_control_command(
-    state: &ApiState,
-    command: &mut Value,
-) -> AppResult<()> {
+pub(super) fn normalize_control_command_ids(command: &mut Value) {
     let Some(root) = command.as_object_mut() else {
-        return Ok(());
+        return;
     };
-
-    let mut item_ids: Vec<Uuid> = Vec::new();
-    for key in ["ItemId", "ItemIds"] {
-        let Some(value) = root.get(key) else {
-            continue;
-        };
-        match value {
-            Value::String(value) => item_ids.extend(Uuid::parse_str(value).ok()),
-            Value::Array(values) => item_ids.extend(
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter_map(|value| Uuid::parse_str(value).ok()),
-            ),
-            _ => {}
-        }
-    }
-    item_ids.sort_unstable();
-    item_ids.dedup();
-    let public_ids: HashMap<Uuid, String> = if item_ids.is_empty() {
-        HashMap::new()
-    } else {
-        emby_db::repo::items::get_by_ids(&state.db, &item_ids)
-            .await?
+    if let Some(Value::Array(values)) = root.remove("ItemIds") {
+        let normalized = values
             .into_iter()
-            .map(|item| (item.id, item.public_id.to_string()))
-            .collect()
-    };
-
-    let public_item_id = |item_id: String| {
-        Uuid::parse_str(&item_id)
-            .ok()
-            .and_then(|item_id| public_ids.get(&item_id).cloned())
-            .unwrap_or(item_id)
-    };
-    for key in ["ItemId", "ItemIds"] {
-        let Some(value) = root.remove(key) else {
-            continue;
-        };
-        let rewritten = match value {
-            Value::String(value) => Value::String(public_item_id(value)),
-            Value::Array(values) => {
-                let mut public_ids = Vec::with_capacity(values.len());
-                for value in values {
-                    match value {
-                        Value::String(value) => {
-                            let public_id = public_item_id(value);
-                            public_ids.push(
-                                public_id
-                                    .parse::<i64>()
-                                    .map(serde_json::Number::from)
-                                    .map(Value::Number)
-                                    .unwrap_or(Value::String(public_id)),
-                            );
-                        }
-                        other => public_ids.push(other),
-                    }
-                }
-                Value::Array(public_ids)
-            }
-            other => other,
-        };
-        root.insert(key.to_string(), rewritten);
+            .map(|value| match value {
+                Value::String(text) => text
+                    .parse::<i64>()
+                    .map(serde_json::Number::from)
+                    .map(Value::Number)
+                    .unwrap_or(Value::String(text)),
+                other => other,
+            })
+            .collect();
+        root.insert("ItemIds".to_string(), Value::Array(normalized));
     }
-    Ok(())
 }
 
 pub(super) fn comma_list(value: Option<&str>) -> Option<Vec<String>> {
@@ -686,7 +632,7 @@ pub(super) fn session_row_to_emby_json(
     state: &ApiState,
     row: &emby_db::models::SessionRow,
     user_names: &HashMap<Uuid, String>,
-    now_playing_items: &HashMap<Uuid, emby_db::models::MediaItemRow>,
+    now_playing_items: &HashMap<i64, emby_db::models::MediaItemRow>,
     device_internal_ids: &HashMap<String, i64>,
 ) -> Value {
     let user_name = row
@@ -770,7 +716,7 @@ pub(super) async fn session_rows_to_emby_json(
         .into_iter()
         .collect::<HashMap<_, _>>();
 
-    let item_ids: Vec<Uuid> = rows
+    let item_ids: Vec<i64> = rows
         .iter()
         .filter_map(|row| row.now_playing_item_id)
         .collect::<HashSet<_>>()

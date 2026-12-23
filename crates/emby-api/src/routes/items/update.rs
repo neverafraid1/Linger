@@ -8,9 +8,9 @@ use axum::{
 };
 use emby_core::error::{AppError, AppResult};
 use serde_json::{Map, Value};
-use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
+use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::state::ApiState;
 
 // ── POST /Items/{id} — update item metadata ──────────────────
@@ -29,9 +29,7 @@ pub(super) async fn update_item_handler(
     // validation, yielding its GUID-format error instead of HTTP 415.
     let Some(Json(body)) = body else {
         if id == "SyncMediaInfo" {
-            return parse_update_item_resource_id(&state, &id)
-                .await
-                .map(|_| StatusCode::NO_CONTENT);
+            return parse_update_item_resource_id(&id).map(|_| StatusCode::NO_CONTENT);
         }
         return Err(AppError::PlainText {
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -41,7 +39,7 @@ pub(super) async fn update_item_handler(
     if !body.is_object() {
         return Err(update_item_type_error(&body));
     }
-    let uid = parse_update_item_resource_id(&state, &id).await?;
+    let uid = parse_update_item_resource_id(&id)?;
     let provider_ids = body.get("ProviderIds").filter(|value| value.is_object());
     if emby_db::repo::collections::get_by_id(&state.db, uid)
         .await?
@@ -155,17 +153,17 @@ pub(super) fn update_item_type_error(body: &Value) -> AppError {
     }
 }
 
-pub(super) async fn parse_update_item_resource_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    let resolved =
-        crate::middleware::public_ids::resolve_media_resource_id_cached(&state.inner, id).await?;
-    match resolved {
-        Some(uid) => Ok(uid),
-        None if id.parse::<i64>().is_ok() => Err(update_item_object_reference_error()),
-        None => Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        }),
+pub(super) fn parse_update_item_resource_id(id: &str) -> AppResult<i64> {
+    if let Some(uid) = parse_media_id(id) {
+        return Ok(uid);
     }
+    if is_well_formed_media_id(id) {
+        return Err(update_item_object_reference_error());
+    }
+    Err(AppError::PlainText {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "Unrecognized Guid format.".into(),
+    })
 }
 
 pub(super) fn update_item_object_reference_error() -> AppError {

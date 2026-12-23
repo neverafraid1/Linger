@@ -92,8 +92,8 @@ pub async fn import_user(
     }
 
     let access = UserAccessContext::load_for_app_state(app_state, user_id).await?;
-    let excluded: HashSet<Uuid> = account.excluded_library_ids.iter().copied().collect();
-    let effective_libraries: Vec<Uuid> = access
+    let excluded: HashSet<i64> = account.excluded_library_ids.iter().copied().collect();
+    let effective_libraries: Vec<i64> = access
         .visible_library_ids
         .iter()
         .copied()
@@ -225,8 +225,8 @@ pub async fn import_user(
     let mut any_db_write = false;
     let mut any_category_fetched_data = false;
     let mut watched_at_by_data_key: HashMap<String, DateTime<Utc>> = HashMap::new();
-    let mut pending_unmark_movies: Vec<Uuid> = Vec::new();
-    let mut pending_unmark_episodes: Vec<Uuid> = Vec::new();
+    let mut pending_unmark_movies: Vec<i64> = Vec::new();
+    let mut pending_unmark_episodes: Vec<i64> = Vec::new();
     let mut first_error: Option<ScrobbleClientError> = None;
 
     // 1. Movies watched
@@ -559,8 +559,8 @@ pub async fn export_user(
     let binding_version = account.binding_version;
 
     let access = UserAccessContext::load_for_app_state(app_state, user_id).await?;
-    let excluded: HashSet<Uuid> = account.excluded_library_ids.iter().copied().collect();
-    let effective_libraries: Vec<Uuid> = access
+    let excluded: HashSet<i64> = account.excluded_library_ids.iter().copied().collect();
+    let effective_libraries: Vec<i64> = access
         .visible_library_ids
         .iter()
         .copied()
@@ -1271,8 +1271,8 @@ mod tests {
     #[test]
     fn episode_matching_preserves_season_zero_specials_and_ignores_missing_season() {
         let ep_special = SyncableEpisodeRow {
-            version_id: Uuid::new_v4(),
-            library_id: Uuid::new_v4(),
+            version_id: 100,
+            library_id: 10,
             data_key: "ep:special".into(),
             name: "Special".into(),
             season_number: Some(0),
@@ -1289,7 +1289,7 @@ mod tests {
             playback_position_updated_at: None,
         };
         let ep_missing_season = SyncableEpisodeRow {
-            version_id: Uuid::new_v4(),
+            version_id: 101,
             data_key: "ep:missing".into(),
             season_number: None,
             ..ep_special.clone()
@@ -1321,8 +1321,8 @@ mod tests {
     fn resume_matching_rejects_nan_negative_and_at_or_above_100_percent_progress() {
         let runtime = 100_000_000_000_i64;
         let mk_movie = |tmdb: i64| SyncableMovieRow {
-            version_id: Uuid::new_v4(),
-            library_id: Uuid::new_v4(),
+            version_id: tmdb,
+            library_id: 10,
             data_key: format!("movie:tmdb:{tmdb}"),
             name: format!("Movie {tmdb}"),
             production_year: Some(2024),

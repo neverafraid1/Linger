@@ -75,8 +75,8 @@ pub enum PlaybackReportingEvent {
     Start {
         session_id: String,
         user_id: Uuid,
-        logical_item_id: Uuid,
-        item_id: Uuid,
+        logical_item_id: i64,
+        item_id: i64,
         play_session_id: Option<String>,
         play_method: Option<String>,
         is_paused: bool,
@@ -89,8 +89,8 @@ pub enum PlaybackReportingEvent {
     Progress {
         session_id: String,
         user_id: Uuid,
-        logical_item_id: Option<Uuid>,
-        item_id: Option<Uuid>,
+        logical_item_id: Option<i64>,
+        item_id: Option<i64>,
         play_session_id: Option<String>,
         play_method: Option<String>,
         is_paused: Option<bool>,
@@ -108,8 +108,8 @@ pub enum PlaybackReportingEvent {
     Stop {
         session_id: String,
         user_id: Uuid,
-        logical_item_id: Option<Uuid>,
-        item_id: Option<Uuid>,
+        logical_item_id: Option<i64>,
+        item_id: Option<i64>,
         play_session_id: Option<String>,
         occurred_at: DateTime<Utc>,
     },
@@ -386,7 +386,7 @@ mod tests {
     fn progress_event(
         session_id: &str,
         user_id: Uuid,
-        item_id: Uuid,
+        item_id: i64,
         is_paused: Option<bool>,
         occurred_at: DateTime<Utc>,
     ) -> PlaybackReportingEvent {
@@ -435,7 +435,7 @@ mod tests {
     fn queue_coalesces_plain_heartbeats_without_reordering_past_pause_or_stop() {
         let q = PlaybackReportingQueue::with_capacity(8);
         let uid = Uuid::new_v4();
-        let item = Uuid::new_v4();
+        let item = 42_i64;
         let t0 = Utc::now();
         let t1 = t0 + ChronoDuration::seconds(10);
         let t2 = t0 + ChronoDuration::seconds(20);
@@ -479,7 +479,7 @@ mod tests {
         let q = PlaybackReportingQueue::with_capacity(2);
         let uid1 = Uuid::new_v4();
         let uid2 = Uuid::new_v4();
-        let item = Uuid::new_v4();
+        let item = 42_i64;
         let now = Utc::now();
 
         assert!(q.enqueue(progress_event("s1", uid1, item, None, now)));

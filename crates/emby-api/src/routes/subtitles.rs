@@ -21,8 +21,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::media_io::TempFileGuard;
-use crate::middleware::{auth::AuthenticatedUser, public_ids::resolve_media_resource_id_cached};
+use crate::middleware::auth::AuthenticatedUser;
 use crate::opensubtitles::{OpenSubtitlesClient, OpenSubtitlesConfig, OpenSubtitlesSearch};
+use crate::resource_ids::parse_media_id;
 use crate::routes::access::require_item_media_source_access;
 use crate::state::ApiState;
 
@@ -168,10 +169,8 @@ async fn serve_subtitle(
     window: SubtitleWindow,
     include_body: bool,
 ) -> Response {
-    let item_id = match resolve_media_resource_id_cached(state, id).await {
-        Ok(Some(item_id)) => item_id,
-        Ok(None) => return (StatusCode::BAD_REQUEST, "Invalid item ID").into_response(),
-        Err(error) => return error.into_response(),
+    let Some(item_id) = parse_media_id(id) else {
+        return (StatusCode::BAD_REQUEST, "Invalid item ID").into_response();
     };
 
     // Look up subtitle stream from media_streams JSONB
@@ -181,7 +180,7 @@ async fn serve_subtitle(
         Ok(row) => row,
         Err(e) => return e.into_response(),
     };
-    if !media_source_id_matches(&row.media_sources, row.public_id, media_source_id) {
+    if !media_source_id_matches(&row.media_sources, row.id, media_source_id) {
         return empty_subtitle_response(format);
     }
 
@@ -210,10 +209,10 @@ async fn serve_subtitle(
 
 pub(crate) fn media_source_id_matches(
     media_sources: &Value,
-    public_id: i64,
+    item_id: i64,
     requested_id: &str,
 ) -> bool {
-    if requested_id == format!("mediasource_{public_id}") {
+    if requested_id == format!("mediasource_{item_id}") {
         return true;
     }
     media_sources
@@ -237,10 +236,8 @@ async fn get_attachment_stream(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, media_source_id, index)): Path<(String, String, i32)>,
 ) -> Response {
-    let item_id = match resolve_media_resource_id_cached(&state, &id).await {
-        Ok(Some(item_id)) => item_id,
-        Ok(None) => return (StatusCode::BAD_REQUEST, "Invalid item ID").into_response(),
-        Err(error) => return error.into_response(),
+    let Some(item_id) = parse_media_id(&id) else {
+        return (StatusCode::BAD_REQUEST, "Invalid item ID").into_response();
     };
     let row = match require_item_media_source_access(
         &state,
@@ -925,9 +922,8 @@ async fn upload_subtitle(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let item_id = resolve_media_resource_id_cached(&state, &id)
-        .await?
-        .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
+    let item_id =
+        parse_media_id(&id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
     let row = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
@@ -966,7 +962,7 @@ async fn upload_subtitle(
     };
     Ok(Json(json!({
         "Result": "Success",
-        "ItemId": row.public_id.to_string(),
+        "ItemId": row.id.to_string(),
         "SubtitleStreamIndex": next_index,
         "Path": path.to_string_lossy(),
     })))
@@ -1032,12 +1028,10 @@ async fn download_remote_subtitle(
     Query(q): Query<RemoteSubtitleQuery>,
 ) -> AppResult<impl IntoResponse> {
     require_subtitle_downloading(&state, auth.user_id).await?;
-    let item_id = resolve_media_resource_id_cached(&state, &id)
-        .await?
-        .ok_or_else(|| AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        })?;
+    let item_id = parse_media_id(&id).ok_or_else(|| AppError::PlainText {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "Unrecognized Guid format.".into(),
+    })?;
     // Emby validates the provider identifier before resolving a requested
     // media source. Clients rely on this precedence: an invalid provider id
     // returns the provider's legacy plain-text error even when MediaSourceId
@@ -1087,8 +1081,8 @@ async fn download_remote_subtitle(
 
     Ok(Json(json!({
         "Result": "Success",
-        "ItemId": row.public_id.to_string(),
-        "MediaSourceId": q.media_source_id.unwrap_or_else(|| row.public_id.to_string()),
+        "ItemId": row.id.to_string(),
+        "MediaSourceId": q.media_source_id.unwrap_or_else(|| row.id.to_string()),
         "SubtitleStreamIndex": next_index,
         "Path": path.to_string_lossy(),
     })))
@@ -1122,7 +1116,7 @@ async fn download_provider_subtitle(
 #[allow(clippy::too_many_arguments)]
 async fn append_subtitle_stream(
     state: &ApiState,
-    item_id: Uuid,
+    item_id: i64,
     path: &std::path::Path,
     file_name: &str,
     format: &str,
@@ -1163,9 +1157,8 @@ async fn delete_subtitle_stream(
     media_source_id: Option<&str>,
     index: i32,
 ) -> AppResult<()> {
-    let item_id = resolve_media_resource_id_cached(state, id)
-        .await?
-        .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
+    let item_id =
+        parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
     let selected =
         require_item_media_source_access(state, user_id, item_id, media_source_id).await?;
     let delete_path = emby_db::repo::items::edit_media_streams(&state.db, selected.id, |streams| {
@@ -1211,9 +1204,8 @@ async fn search_remote_subtitles(
     Path((id, language)): Path<(String, String)>,
     Query(q): Query<RemoteSubtitleQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let item_id = resolve_media_resource_id_cached(&state, &id)
-        .await?
-        .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
+    let item_id =
+        parse_media_id(&id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
     let row = require_item_media_source_access(
         &state,
         auth.user_id,

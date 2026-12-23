@@ -103,7 +103,7 @@ pub(crate) async fn root_directory_is_empty(root: &Path) -> std::io::Result<bool
 
 pub(crate) async fn count_library_physical_versions(
     pool: &emby_db::PgPool,
-    library_id: uuid::Uuid,
+    library_id: i64,
 ) -> anyhow::Result<usize> {
     Ok(emby_db::repo::items::count_library_physical_versions(pool, library_id).await?)
 }

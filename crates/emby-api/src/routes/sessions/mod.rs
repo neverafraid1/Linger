@@ -19,9 +19,7 @@ use std::net::SocketAddr;
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::{
-    resolve_media_item_id_cached, resolve_media_resource_id_cached,
-};
+use crate::resource_ids::{parse_media_id, resolve_media_item_id_cached};
 use crate::routes::access::require_item_access;
 use crate::routes::activity;
 use crate::routes::items::row_to_dto_with_server_id;
@@ -127,15 +125,12 @@ pub(super) fn canonical_session_id(value: &str) -> String {
         .unwrap_or_else(|_| value.to_string())
 }
 
-pub(super) async fn parse_session_media_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
+pub(super) async fn parse_session_media_id(state: &ApiState, id: &str) -> AppResult<i64> {
     resolve_media_item_id_cached(&state.inner, id)
         .await?
         .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
 }
 
-pub(super) async fn resolve_playback_report_item_id(
-    state: &ApiState,
-    id: &str,
-) -> AppResult<Option<Uuid>> {
-    resolve_media_resource_id_cached(&state.inner, id).await
+pub(super) fn resolve_playback_report_item_id(id: &str) -> Option<i64> {
+    parse_media_id(id)
 }

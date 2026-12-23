@@ -44,7 +44,7 @@ impl Drop for CancellationMonitor {
 /// the fingerprints, so no external marker service receives library paths.
 pub async fn detect_intro_markers_for_task(
     state: &AppState,
-    library_scope: Option<Uuid>,
+    library_scope: Option<i64>,
     task_key: Option<&str>,
 ) -> Result<()> {
     detect_intro_markers_scoped(state, library_scope, None, None, task_key).await
@@ -52,8 +52,8 @@ pub async fn detect_intro_markers_for_task(
 
 pub async fn detect_intro_markers_scoped(
     state: &AppState,
-    library_scope: Option<Uuid>,
-    series_scope: Option<&HashSet<Uuid>>,
+    library_scope: Option<i64>,
+    series_scope: Option<&HashSet<i64>>,
     external_cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     task_key: Option<&str>,
 ) -> Result<()> {
@@ -92,7 +92,7 @@ pub async fn detect_intro_markers_scoped(
             rt.enhancements.remote_strm_probe_interval_ms,
         )
     };
-    let enabled_library_ids: Vec<Uuid> =
+    let enabled_library_ids: Vec<i64> =
         enabled_libraries.iter().map(|library| library.id).collect();
     let mut series = items::list_marker_series(&state.db, &enabled_library_ids).await?;
     if let Some(scope) = series_scope {
@@ -164,9 +164,7 @@ pub async fn detect_intro_markers_scoped(
         }
         let episodes = items::list_marker_episodes(&state.db, series.id).await?;
         let mut seasons = BTreeMap::<i32, Vec<(EpisodeInput, bool)>>::new();
-        let mut episode_public_ids = std::collections::HashMap::new();
         for episode in episodes {
-            episode_public_ids.insert(episode.id, episode.public_id);
             let Some(stream_url) = episode
                 .strm_target
                 .as_deref()
@@ -236,13 +234,11 @@ pub async fn detect_intro_markers_scoped(
 
             let mut updated = Vec::new();
             for result in results {
-                let Ok(item_id) = Uuid::parse_str(&result.episode_id) else {
+                let Ok(item_id) = result.episode_id.parse::<i64>() else {
                     continue;
                 };
-                if persist_markers(&state.db, item_id, &result.markers).await?
-                    && let Some(public_id) = episode_public_ids.get(&item_id)
-                {
-                    updated.push(public_id.to_string());
+                if persist_markers(&state.db, item_id, &result.markers).await? {
+                    updated.push(item_id.to_string());
                 }
             }
             if !updated.is_empty() {
@@ -293,7 +289,7 @@ async fn tasks_is_cancelling(pool: &emby_db::PgPool, task_key: &str) -> bool {
     }
 }
 
-fn external_ids(provider_ids: &Value, series_id: Uuid) -> Vec<String> {
+fn external_ids(provider_ids: &Value, series_id: i64) -> Vec<String> {
     let mut ids: Vec<String> = provider_ids
         .as_object()
         .into_iter()
@@ -321,7 +317,7 @@ fn external_ids(provider_ids: &Value, series_id: Uuid) -> Vec<String> {
 
 async fn persist_markers(
     pool: &emby_db::PgPool,
-    item_id: Uuid,
+    item_id: i64,
     markers: &[butu_markers::DetectedMarker],
 ) -> Result<bool> {
     let intro = markers

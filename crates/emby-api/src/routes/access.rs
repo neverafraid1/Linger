@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+use crate::resource_ids::parse_media_id;
 use crate::state::ApiState;
 
 async fn user_policy_app(state: &AppState, user_id: Uuid) -> AppResult<Value> {
@@ -40,7 +41,7 @@ pub struct TagVisibilityPolicy {
 /// fetch `UserPolicy` and visible libraries at most once per request.
 #[derive(Clone, Debug)]
 pub struct UserAccessContext {
-    pub visible_library_ids: Vec<Uuid>,
+    pub visible_library_ids: Vec<i64>,
     pub parental_rating_limit: Option<i32>,
     pub tag_visibility_policy: Option<TagVisibilityPolicy>,
 }
@@ -153,29 +154,23 @@ fn extract_tag_visibility_policy(policy: &Value) -> Option<TagVisibilityPolicy> 
     })
 }
 
-fn policy_ids(policy: &Value, key: &str) -> Vec<Uuid> {
+fn policy_ids(policy: &Value, key: &str) -> Vec<i64> {
     policy
         .get(key)
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
-        // Emby writes library grants as the 32-character compact `Guid`
-        // returned by VirtualFolders, not as the public decimal Id or a
-        // hyphenated UUID. The latter values are persisted by Emby but do
-        // not grant access when the policy is evaluated.
-        .filter(|value| is_emby_compact_guid(value))
-        .filter_map(|value| Uuid::parse_str(value).ok())
+        .filter_map(|value| match value {
+            Value::String(s) => parse_media_id(s),
+            Value::Number(n) => n.as_i64().filter(|id| *id > 3),
+            _ => None,
+        })
         .collect()
-}
-
-fn is_emby_compact_guid(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Returns every library the user may browse. Administrators always retain
 /// access to all libraries, matching the server-side policy behavior.
-pub async fn visible_library_ids(state: &ApiState, user_id: Uuid) -> AppResult<Vec<Uuid>> {
+pub async fn visible_library_ids(state: &ApiState, user_id: Uuid) -> AppResult<Vec<i64>> {
     if !user_id.is_nil()
         && let Some(library_ids) = state.cached_visible_library_ids(user_id).await
     {
@@ -195,7 +190,7 @@ async fn visible_library_ids_with_policy(
     state: &ApiState,
     user_id: Uuid,
     policy: &Value,
-) -> AppResult<Vec<Uuid>> {
+) -> AppResult<Vec<i64>> {
     visible_library_ids_with_policy_app(&state.inner, user_id, policy).await
 }
 
@@ -203,13 +198,13 @@ async fn visible_library_ids_with_policy_app(
     state: &AppState,
     user_id: Uuid,
     policy: &Value,
-) -> AppResult<Vec<Uuid>> {
+) -> AppResult<Vec<i64>> {
     if let Some(library_ids) = state.cached_visible_library_ids(user_id).await {
         return Ok(library_ids);
     }
 
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    let all_ids: Vec<Uuid> = libraries.iter().map(|library| library.id).collect();
+    let all_ids: Vec<i64> = libraries.iter().map(|library| library.id).collect();
 
     if policy
         .get("IsAdministrator")
@@ -226,10 +221,10 @@ async fn visible_library_ids_with_policy_app(
         .get("EnableAllFolders")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let enabled: std::collections::HashSet<Uuid> =
+    let enabled: std::collections::HashSet<i64> =
         policy_ids(policy, "EnabledFolders").into_iter().collect();
 
-    let library_ids: Vec<Uuid> = all_ids
+    let library_ids: Vec<i64> = all_ids
         .into_iter()
         .filter(|id| enable_all || enabled.contains(id))
         .collect();
@@ -242,7 +237,7 @@ async fn visible_library_ids_with_policy_app(
 pub async fn can_access_library(
     state: &ApiState,
     user_id: Uuid,
-    library_id: Uuid,
+    library_id: i64,
 ) -> AppResult<bool> {
     Ok(visible_library_ids(state, user_id)
         .await?
@@ -310,7 +305,7 @@ pub async fn require_item_row_access(
 pub async fn require_item_access(
     state: &ApiState,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
 ) -> AppResult<emby_db::models::MediaItemRow> {
     item_if_accessible(state, user_id, item_id)
         .await?
@@ -324,7 +319,7 @@ pub async fn require_item_access(
 pub async fn item_if_accessible(
     state: &ApiState,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
 ) -> AppResult<Option<emby_db::models::MediaItemRow>> {
     let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
         return Ok(None);
@@ -343,14 +338,14 @@ pub async fn item_if_accessible(
 pub async fn require_items_access(
     state: &ApiState,
     user_id: Uuid,
-    item_ids: &[Uuid],
+    item_ids: &[i64],
 ) -> AppResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
     let items = emby_db::repo::items::get_by_ids(&state.db, item_ids).await?;
-    let items_by_id: HashMap<Uuid, _> = items.into_iter().map(|item| (item.id, item)).collect();
-    let visible_libraries: HashSet<Uuid> = visible_library_ids(state, user_id)
+    let items_by_id: HashMap<i64, _> = items.into_iter().map(|item| (item.id, item)).collect();
+    let visible_libraries: HashSet<i64> = visible_library_ids(state, user_id)
         .await?
         .into_iter()
         .collect();
@@ -372,7 +367,7 @@ pub async fn require_items_access(
 pub async fn require_item_media_source_access(
     state: &ApiState,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     media_source_id: Option<&str>,
 ) -> AppResult<emby_db::models::MediaItemRow> {
     let item = require_item_access(state, user_id, item_id).await?;
@@ -454,35 +449,28 @@ mod tests {
     }
 
     #[test]
-    fn enabled_folder_policy_accepts_emby_compact_guids() {
-        let ids = policy_ids(
-            &json!({ "EnabledFolders": ["0e2a5770617b4ba2ae981f2462c14076"] }),
-            "EnabledFolders",
-        );
-        assert_eq!(ids.len(), 1);
-        assert_eq!(
-            ids[0],
-            Uuid::parse_str("0e2a5770-617b-4ba2-ae98-1f2462c14076").unwrap()
-        );
+    fn enabled_folder_policy_accepts_decimal_library_ids() {
+        let ids = policy_ids(&json!({ "EnabledFolders": ["10", "42"] }), "EnabledFolders");
+        assert_eq!(ids, vec![10, 42]);
     }
 
     #[test]
-    fn enabled_folder_policy_rejects_non_emby_identifier_formats() {
+    fn enabled_folder_policy_rejects_system_and_non_numeric_formats() {
         let ids = policy_ids(
             &json!({
                 "EnabledFolders": [
                     "1",
+                    "2",
+                    "0",
+                    "-5",
                     "0e2a5770-617b-4ba2-ae98-1f2462c14076",
-                    "0E2A5770617B4BA2AE981F2462C14076"
+                    "0E2A5770617B4BA2AE981F2462C14076",
+                    "25"
                 ]
             }),
             "EnabledFolders",
         );
-        assert_eq!(ids.len(), 1);
-        assert_eq!(
-            ids[0],
-            Uuid::parse_str("0e2a5770-617b-4ba2-ae98-1f2462c14076").unwrap()
-        );
+        assert_eq!(ids, vec![25]);
     }
 
     #[test]

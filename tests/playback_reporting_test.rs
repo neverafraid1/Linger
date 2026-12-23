@@ -22,56 +22,52 @@ static GLOBAL_PLAYBACK_STATS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mu
 
 async fn insert_movie_with_versions(
     pool: &PgPool,
-    library_id: Uuid,
+    library_id: i64,
     name: &str,
     tmdb: u64,
     versions: &[(i32, i32, &str, i64, Option<&str>)],
-) -> (Uuid, Vec<(Uuid, i64)>) {
-    let entity_id = Uuid::new_v4();
+) -> (i64, Vec<i64>) {
     let data_key = format!("movie:tmdb:{tmdb}");
-    sqlx::query(
+    let entity_id: i64 = sqlx::query_scalar(
         r#"INSERT INTO media_entities
-             (id, library_id, name, type, production_year, provider_ids, user_data_key)
-           VALUES ($1, $2, $3, 'Movie', 2024, $4, $5)"#,
+             (library_id, name, type, production_year, provider_ids, user_data_key)
+           VALUES ($1, $2, 'Movie', 2024, $3, $4)
+           RETURNING id"#,
     )
-    .bind(entity_id)
     .bind(library_id)
     .bind(name)
     .bind(json!({ "Tmdb": tmdb.to_string() }))
     .bind(&data_key)
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .unwrap();
 
-    let presentation_id = Uuid::new_v4();
     let source_group = (versions.len() > 1).then(|| format!("grp-{entity_id}"));
-    sqlx::query(
-        r#"INSERT INTO media_presentations (id, entity_id, library_id, source_group)
-           VALUES ($1, $2, $3, $4)"#,
+    let presentation_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO media_presentations (entity_id, library_id, source_group)
+           VALUES ($1, $2, $3)
+           RETURNING id"#,
     )
-    .bind(presentation_id)
     .bind(entity_id)
     .bind(library_id)
     .bind(&source_group)
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .unwrap();
 
     let mut out = Vec::new();
     for (idx, &(width, height, codec, size, strm_target)) in versions.iter().enumerate() {
-        let ver_id = Uuid::new_v4();
-        let pub_id: i64 = sqlx::query_scalar(
+        let ver_id: i64 = sqlx::query_scalar(
             r#"INSERT INTO media_versions
-                 (id, entity_id, presentation_id, library_id, path, run_time_ticks,
+                 (entity_id, presentation_id, library_id, path, run_time_ticks,
                   width, height, video_codec, size, entity_type, strm_target, source_group)
-               VALUES ($1, $2, $3, $4, $5, 72000000000, $6, $7, $8, $9, 'Movie', $10, $11)
-               RETURNING public_id"#,
+               VALUES ($1, $2, $3, $4, 72000000000, $5, $6, $7, $8, 'Movie', $9, $10)
+               RETURNING id"#,
         )
-        .bind(ver_id)
         .bind(entity_id)
         .bind(presentation_id)
         .bind(library_id)
-        .bind(format!("/media/{name}-v{idx}-{ver_id}.mkv"))
+        .bind(format!("/media/{name}-v{idx}-ent-{entity_id}.mkv"))
         .bind(width)
         .bind(height)
         .bind(codec)
@@ -89,7 +85,7 @@ async fn insert_movie_with_versions(
                 .await
                 .unwrap();
         }
-        out.push((ver_id, pub_id));
+        out.push(ver_id);
     }
     (entity_id, out)
 }
@@ -145,7 +141,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .unwrap();
     assert_eq!(set_resp.status(), StatusCode::OK);
 
-    let (lib_id, _) = insert_test_library(&pool, &format!("StatsLib-{suffix}"), "movies").await;
+    let lib_id = insert_test_library(&pool, &format!("StatsLib-{suffix}"), "movies").await;
     let (movie_entity_id, movie_versions) = insert_movie_with_versions(
         &pool,
         lib_id,
@@ -181,7 +177,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
             .post_auth("/Sessions/Playing", &user_token)
             .header("X-Forwarded-For", "203.0.113.10")
             .json(&json!({
-                "ItemId": movie_versions[0].1.to_string(),
+                "ItemId": movie_versions[0].to_string(),
                 "PlaySessionId": "ps-live-1",
                 "PlayMethod": "DirectPlay",
                 "PositionTicks": 0
@@ -196,7 +192,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .post("/Sessions/Playing/Progress")
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
         .json(&json!({
-            "ItemId": movie_versions[0].1.to_string(),
+            "ItemId": movie_versions[0].to_string(),
             "PlaySessionId": "ps-live-1",
             "PositionTicks": 10_000_000
         }))
@@ -218,7 +214,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .post("/Sessions/Playing")
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
         .json(&json!({
-            "ItemId": eps[0].1.to_string(),
+            "ItemId": eps[0].to_string(),
             "PlaySessionId": "ps-live-ep1",
             "PlayMethod": "Transcode",
             "PositionTicks": 0
@@ -234,7 +230,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .post("/Sessions/Playing/Stopped")
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
         .json(&json!({
-            "ItemId": movie_versions[0].1.to_string(),
+            "ItemId": movie_versions[0].to_string(),
             "PlaySessionId": "ps-live-1",
             "PositionTicks": 20_000_000
         }))
@@ -260,7 +256,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .post("/Sessions/Playing/Progress")
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
         .json(&json!({
-            "ItemId": eps[0].1.to_string(),
+            "ItemId": eps[0].to_string(),
             "PlaySessionId": "ps-live-ep1",
             "IsPaused": true,
             "PositionTicks": 25_000_000
@@ -285,10 +281,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .find(|s| s["user_id"] == user_raw_live)
         .expect("active user session must remain visible in session_list after delayed Stop");
     assert_eq!(active_ep1_sess["PlayState"]["IsPaused"], true);
-    assert_eq!(
-        active_ep1_sess["NowPlayingItem"]["Id"],
-        eps[0].1.to_string()
-    );
+    assert_eq!(active_ep1_sess["NowPlayingItem"]["Id"], eps[0].to_string());
     tokio::time::sleep(Duration::from_millis(1100)).await;
 
     // Stop Episode 1 cleanly, then send a delayed Progress for Episode 1 (tombstone blocks recreate).
@@ -296,7 +289,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .post("/Sessions/Playing/Stopped")
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
         .json(&json!({
-            "ItemId": eps[0].1.to_string(),
+            "ItemId": eps[0].to_string(),
             "PlaySessionId": "ps-live-ep1",
             "PositionTicks": 30_000_000
         }))
@@ -308,7 +301,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .post("/Sessions/Playing/Progress")
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
         .json(&json!({
-            "ItemId": eps[0].1.to_string(),
+            "ItemId": eps[0].to_string(),
             "PlaySessionId": "ps-live-ep1",
             "PositionTicks": 35_000_000
         }))
@@ -321,7 +314,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
     let r = app
         .post(&format!(
             "/Users/{user_id}/PlayingItems/{}?PlaySessionId=ps-legacy-ep2",
-            eps[1].1
+            eps[1]
         ))
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
         .send()
@@ -332,7 +325,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
     let r = app
         .post(&format!(
             "/Users/{user_id}/PlayingItems/{}/Progress?PlaySessionId=ps-legacy-ep2&PositionTicks=15000000",
-            eps[1].1
+            eps[1]
         ))
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
         .send()
@@ -343,7 +336,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
     let r = app
         .delete(&format!(
             "/Users/{user_id}/PlayingItems/{}?PlaySessionId=ps-legacy-ep2",
-            eps[1].1
+            eps[1]
         ))
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
         .send()
@@ -375,8 +368,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
             user_id: Some(user_id),
             user_id_raw: user_raw.clone(),
             user_name_snapshot: format!("pr_user_{suffix}"),
-            item_id: Some(movie_versions[1].0),
-            item_public_id: movie_versions[1].1.to_string(),
+            item_id: Some(movie_versions[1]),
             entity_id: Some(movie_entity_id),
             series_id: None,
             series_name: None,
@@ -404,7 +396,6 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
             user_id_raw: unknown_raw.clone(),
             user_name_snapshot: "DeletedGhost".into(),
             item_id: None,
-            item_public_id: "999999".into(),
             entity_id: None,
             series_id: Some(series_ver_id),
             series_name: Some(show_title.clone()),
@@ -679,7 +670,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .post("/Sessions/Playing")
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
         .json(&json!({
-            "ItemId": movie_versions[0].1.to_string(),
+            "ItemId": movie_versions[0].to_string(),
             "PlaySessionId": "ps-shutdown",
             "PlayMethod": "DirectPlay",
             "PositionTicks": 0
@@ -726,7 +717,7 @@ async fn test_playback_stats_admin_api_settings_assets_and_cleanup() {
         .create_and_login_user(&pool, &format!("ps_admin_{suffix}"), true)
         .await;
     let admin_raw = uuid_to_raw(admin_id);
-    let (lib_id, _) = insert_test_library(&pool, &format!("AssetLib-{suffix}"), "movies").await;
+    let lib_id = insert_test_library(&pool, &format!("AssetLib-{suffix}"), "movies").await;
     let (movie_ent, movie_vers) = insert_movie_with_versions(
         &pool,
         lib_id,
@@ -755,8 +746,7 @@ async fn test_playback_stats_admin_api_settings_assets_and_cleanup() {
             user_id: Some(admin_id),
             user_id_raw: admin_raw.clone(),
             user_name_snapshot: format!("ps_admin_{suffix}"),
-            item_id: Some(movie_vers[0].0),
-            item_public_id: movie_vers[0].1.to_string(),
+            item_id: Some(movie_vers[0]),
             entity_id: Some(movie_ent),
             series_id: None,
             series_name: None,
@@ -782,8 +772,7 @@ async fn test_playback_stats_admin_api_settings_assets_and_cleanup() {
             user_id: Some(admin_id),
             user_id_raw: admin_raw.clone(),
             user_name_snapshot: format!("ps_admin_{suffix}"),
-            item_id: Some(movie_vers[0].0),
-            item_public_id: movie_vers[0].1.to_string(),
+            item_id: Some(movie_vers[0]),
             entity_id: Some(movie_ent),
             series_id: None,
             series_name: None,
@@ -809,8 +798,7 @@ async fn test_playback_stats_admin_api_settings_assets_and_cleanup() {
             user_id: Some(admin_id),
             user_id_raw: admin_raw.clone(),
             user_name_snapshot: format!("ps_admin_{suffix}"),
-            item_id: Some(movie_vers[0].0),
-            item_public_id: movie_vers[0].1.to_string(),
+            item_id: Some(movie_vers[0]),
             entity_id: Some(movie_ent),
             series_id: None,
             series_name: None,
@@ -980,10 +968,8 @@ async fn test_embyboss_standard_api_compat_and_user_activity_sync() {
         .await
         .unwrap();
 
-    let (lib1_id, _lib1_pub) =
-        insert_test_library(&pool, &format!("Movies-{suffix}"), "movies").await;
-    let (lib2_id, _lib2_pub) =
-        insert_test_library(&pool, &format!("Hidden-{suffix}"), "movies").await;
+    let lib1_id = insert_test_library(&pool, &format!("Movies-{suffix}"), "movies").await;
+    let lib2_id = insert_test_library(&pool, &format!("Hidden-{suffix}"), "movies").await;
     let (_, m1) = insert_movie_with_versions(
         &pool,
         lib1_id,
@@ -1188,7 +1174,7 @@ async fn test_embyboss_standard_api_compat_and_user_activity_sync() {
     );
 
     let fav = app
-        .post(&format!("/emby/Users/{uid_hex}/FavoriteItems/{}", m1[0].1))
+        .post(&format!("/emby/Users/{uid_hex}/FavoriteItems/{}", m1[0]))
         .header("X-Emby-Token", &api_key)
         .send()
         .await
@@ -1281,7 +1267,6 @@ async fn test_playback_reporting_percent_filter_hyphenated_tv_fallback_and_inval
                 user_id_raw: uid_raw.to_string(),
                 user_name_snapshot: uname.to_string(),
                 item_id: None,
-                item_public_id: "0".into(),
                 entity_id: None,
                 series_id: None,
                 series_name: None,

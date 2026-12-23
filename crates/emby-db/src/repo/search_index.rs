@@ -6,7 +6,6 @@ use emby_core::{
 };
 use serde_json::Value;
 use sqlx::PgPool;
-use uuid::Uuid;
 
 const BACKFILL_BATCH_SIZE: i64 = 500;
 const SEARCH_INDEX_BACKFILL_MARKER_KEY: &str = "search_index_backfill_v1";
@@ -74,11 +73,11 @@ pub async fn backfill_search_indexes(
     }
 
     // 1. media_entities
-    let mut last_entity_id: Option<Uuid> = None;
+    let mut last_entity_id: Option<i64> = None;
     loop {
         #[derive(sqlx::FromRow)]
         struct EntityRow {
-            id: Uuid,
+            id: i64,
             name: String,
             original_title: Option<String>,
             sort_name: Option<String>,
@@ -89,7 +88,7 @@ pub async fn backfill_search_indexes(
             sqlx::query_as(
                 r#"SELECT id, name, original_title, sort_name, extra_data
                    FROM media_entities
-                   WHERE ($1::uuid IS NULL OR id > $1)
+                   WHERE ($1::bigint IS NULL OR id > $1)
                    ORDER BY id
                    LIMIT $2"#,
             )
@@ -101,7 +100,7 @@ pub async fn backfill_search_indexes(
             sqlx::query_as(
                 r#"SELECT id, name, original_title, sort_name, extra_data
                    FROM media_entities
-                   WHERE ($1::uuid IS NULL OR id > $1)
+                   WHERE ($1::bigint IS NULL OR id > $1)
                      AND BTRIM(name) <> ''
                      AND (pinyin_sort_name = '' OR search_text = '')
                    ORDER BY id
@@ -160,7 +159,7 @@ pub async fn backfill_search_indexes(
                SET search_text = updates.search_text,
                    pinyin_sort_name = updates.pinyin_sort_name
                FROM UNNEST(
-                   $1::uuid[],
+                   $1::bigint[],
                    $2::text[],
                    $3::text[],
                    $4::text[],
@@ -206,11 +205,11 @@ pub async fn backfill_search_indexes(
     }
 
     // 2. people
-    let mut last_person_id: Option<Uuid> = None;
+    let mut last_person_id: Option<i64> = None;
     loop {
         #[derive(sqlx::FromRow)]
         struct PersonLite {
-            id: Uuid,
+            id: i64,
             name: String,
         }
 
@@ -218,7 +217,7 @@ pub async fn backfill_search_indexes(
             sqlx::query_as(
                 r#"SELECT id, name
                    FROM people
-                   WHERE ($1::uuid IS NULL OR id > $1)
+                   WHERE ($1::bigint IS NULL OR id > $1)
                    ORDER BY id
                    LIMIT $2"#,
             )
@@ -230,7 +229,7 @@ pub async fn backfill_search_indexes(
             sqlx::query_as(
                 r#"SELECT id, name
                    FROM people
-                   WHERE ($1::uuid IS NULL OR id > $1)
+                   WHERE ($1::bigint IS NULL OR id > $1)
                      AND BTRIM(name) <> ''
                      AND search_text = ''
                    ORDER BY id
@@ -259,7 +258,7 @@ pub async fn backfill_search_indexes(
         let affected = sqlx::query(
             r#"UPDATE people AS target
                SET search_text = updates.search_text
-               FROM UNNEST($1::uuid[], $2::text[], $3::text[])
+               FROM UNNEST($1::bigint[], $2::text[], $3::text[])
                     AS updates(id, search_text, src_name)
                WHERE target.id = updates.id
                  AND target.name = updates.src_name
@@ -277,11 +276,11 @@ pub async fn backfill_search_indexes(
     }
 
     // 3. collections
-    let mut last_collection_id: Option<Uuid> = None;
+    let mut last_collection_id: Option<i64> = None;
     loop {
         #[derive(sqlx::FromRow)]
         struct CollectionLite {
-            id: Uuid,
+            id: i64,
             name: String,
         }
 
@@ -289,7 +288,7 @@ pub async fn backfill_search_indexes(
             sqlx::query_as(
                 r#"SELECT id, name
                    FROM collections
-                   WHERE ($1::uuid IS NULL OR id > $1)
+                   WHERE ($1::bigint IS NULL OR id > $1)
                    ORDER BY id
                    LIMIT $2"#,
             )
@@ -301,7 +300,7 @@ pub async fn backfill_search_indexes(
             sqlx::query_as(
                 r#"SELECT id, name
                    FROM collections
-                   WHERE ($1::uuid IS NULL OR id > $1)
+                   WHERE ($1::bigint IS NULL OR id > $1)
                      AND BTRIM(name) <> ''
                      AND (pinyin_sort_name = '' OR search_text = '')
                    ORDER BY id
@@ -333,7 +332,7 @@ pub async fn backfill_search_indexes(
             r#"UPDATE collections AS target
                SET search_text = updates.search_text,
                    pinyin_sort_name = updates.pinyin_sort_name
-               FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[])
+               FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::text[])
                     AS updates(id, search_text, pinyin_sort_name, src_name)
                WHERE target.id = updates.id
                  AND target.name = updates.src_name

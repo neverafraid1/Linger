@@ -187,7 +187,7 @@ fn artwork_descriptors_deduplicate_primary_and_index_backdrops() {
 
 #[test]
 fn hierarchy_target_falls_back_to_series_and_season_number() {
-    let target = Uuid::new_v4();
+    let target = 42_i64;
     let context = LibraryImportContext {
         source_series_season_targets: HashMap::from([(("source-series".into(), Some(1)), target)]),
         ..Default::default()
@@ -203,8 +203,8 @@ fn hierarchy_target_falls_back_to_series_and_season_number() {
 }
 
 #[test]
-fn user_folder_permissions_are_rewritten_to_linlang_guids() {
-    let target = Uuid::new_v4();
+fn user_folder_permissions_are_rewritten_to_linlang_library_ids() {
+    let target = 10_i64;
     let mut policy = json!({
         "EnableAllFolders": false,
         "EnabledFolders": ["source-guid", "missing"],
@@ -215,17 +215,11 @@ fn user_folder_permissions_are_rewritten_to_linlang_guids() {
         &mut policy,
         &HashMap::from([("source-guid".into(), target)]),
     );
-    assert_eq!(
-        policy["EnabledFolders"],
-        json!([target.simple().to_string()])
-    );
-    assert_eq!(
-        policy["EnableContentDeletionFromFolders"],
-        json!([target.simple().to_string()])
-    );
+    assert_eq!(policy["EnabledFolders"], json!(["10"]));
+    assert_eq!(policy["EnableContentDeletionFromFolders"], json!(["10"]));
     assert_eq!(
         policy["BlockedMediaFolders"],
-        json!([target.simple().to_string(), "PrivateFolderName"])
+        json!(["10", "PrivateFolderName"])
     );
 }
 
@@ -247,7 +241,7 @@ fn conflicting_path_mappings_are_rejected() {
 
 #[test]
 fn user_library_preferences_are_rewritten_and_unknown_views_are_dropped() {
-    let target = Uuid::new_v4();
+    let target = 12_i64;
     let mut configuration = json!({
         "OrderedViews": ["source-guid", "missing"],
         "LatestItemsExcludes": ["missing", "source-guid"],
@@ -257,7 +251,7 @@ fn user_library_preferences_are_rewritten_and_unknown_views_are_dropped() {
         &mut configuration,
         &HashMap::from([("source-guid".into(), target)]),
     );
-    let mapped = json!([target.simple().to_string()]);
+    let mapped = json!(["12"]);
     assert_eq!(configuration["OrderedViews"], mapped);
     assert_eq!(configuration["LatestItemsExcludes"], mapped);
     assert_eq!(configuration["MyMediaExcludes"], json!([]));
@@ -496,8 +490,8 @@ async fn playback_history_bisection_clips_each_subwindow_so_clamped_days_zero_ne
 
 #[test]
 fn rewrite_user_library_policy_and_configuration_normalize_guid_case_and_hyphens() {
-    let movies_id = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
-    let tv_id = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let movies_id = 10_i64;
+    let tv_id = 11_i64;
     let mut mappings = HashMap::new();
     // Simulate VirtualFolders storing hyphenated uppercase GUIDs while Emby
     // UserPolicy/UserConfiguration store 32-char compact lowercase GUIDs (and vice versa).
@@ -514,17 +508,17 @@ fn rewrite_user_library_policy_and_configuration_normalize_guid_case_and_hyphens
 
     assert_eq!(
         policy["EnabledFolders"],
-        json!([movies_id.simple().to_string()]),
+        json!(["10"]),
         "EnabledFolders must match across GUID hyphenation and case differences"
     );
     assert_eq!(
         policy["EnableContentDeletionFromFolders"],
-        json!([movies_id.simple().to_string()]),
+        json!(["10"]),
         "EnableContentDeletionFromFolders must match across GUID case differences"
     );
     assert_eq!(
         policy["BlockedMediaFolders"],
-        json!([tv_id.simple().to_string(), "KeepLiteralName"]),
+        json!(["11", "KeepLiteralName"]),
         "BlockedMediaFolders must rewrite GUIDs regardless of format while preserving literal names"
     );
 
@@ -533,12 +527,6 @@ fn rewrite_user_library_policy_and_configuration_normalize_guid_case_and_hyphens
         "LatestItemsExcludes": ["B2C3D4E5-F6A7-4819-A123-4567890ABCDE"]
     });
     rewrite_user_library_configuration(&mut configuration, &mappings);
-    assert_eq!(
-        configuration["OrderedViews"],
-        json!([movies_id.simple().to_string(), tv_id.simple().to_string()])
-    );
-    assert_eq!(
-        configuration["LatestItemsExcludes"],
-        json!([tv_id.simple().to_string()])
-    );
+    assert_eq!(configuration["OrderedViews"], json!(["10", "11"]));
+    assert_eq!(configuration["LatestItemsExcludes"], json!(["11"]));
 }

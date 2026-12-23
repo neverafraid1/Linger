@@ -236,7 +236,7 @@ pub async fn record_playback_event(
     state: &ApiState,
     auth: &AuthenticatedUser,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     started: bool,
 ) -> AppResult<()> {
     let Some(user) = emby_db::repo::users::get_by_id(&state.db, user_id).await? else {

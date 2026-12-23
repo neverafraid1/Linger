@@ -9,13 +9,13 @@ use crate::models::{PlaylistItemRow, PlaylistRow};
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct VisiblePlaylistItemPageRow {
     pub entry_id: i64,
-    pub item_id: Uuid,
+    pub item_id: i64,
     pub total_record_count: i64,
 }
 
-pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<PlaylistRow>> {
+pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<PlaylistRow>> {
     let row = sqlx::query_as::<_, PlaylistRow>(
-        "SELECT id, public_id, name, user_id, media_type, created_at FROM playlists WHERE id = $1",
+        "SELECT id, name, user_id, media_type, created_at FROM playlists WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -25,7 +25,7 @@ pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<PlaylistRow>
 
 pub async fn get_by_user(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<PlaylistRow>> {
     let rows = sqlx::query_as::<_, PlaylistRow>(
-        "SELECT id, public_id, name, user_id, media_type, created_at FROM playlists WHERE user_id = $1 ORDER BY name",
+        "SELECT id, name, user_id, media_type, created_at FROM playlists WHERE user_id = $1 ORDER BY name",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -38,8 +38,8 @@ pub async fn insert(
     name: &str,
     user_id: Uuid,
     media_type: Option<&str>,
-) -> AppResult<Uuid> {
-    let id: Uuid = sqlx::query_scalar(
+) -> AppResult<i64> {
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO playlists (name, user_id, media_type) VALUES ($1,$2,$3) RETURNING id",
     )
     .bind(name)
@@ -55,8 +55,8 @@ pub async fn insert_with_items(
     name: &str,
     user_id: Uuid,
     media_type: Option<&str>,
-    item_ids: &[Uuid],
-) -> AppResult<(Uuid, i32)> {
+    item_ids: &[i64],
+) -> AppResult<(i64, i32)> {
     if item_ids.is_empty() {
         let id = insert(pool, name, user_id, media_type).await?;
         return Ok((id, 0));
@@ -72,7 +72,7 @@ pub async fn insert_with_items(
         .filter_map(|id| key_map.get(id).cloned())
         .collect();
 
-    let id: Uuid = sqlx::query_scalar(
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO playlists (name, user_id, media_type) VALUES ($1,$2,$3) RETURNING id",
     )
     .bind(name)
@@ -115,7 +115,7 @@ pub async fn find_by_source_identity(
     user_id: Uuid,
     source_server_id: &str,
     source_item_id: &str,
-) -> AppResult<Option<Uuid>> {
+) -> AppResult<Option<i64>> {
     let id = sqlx::query_scalar(
         "SELECT id FROM playlists WHERE user_id = $1 AND source_server_id = $2 AND source_item_id = $3",
     )
@@ -130,20 +130,20 @@ pub async fn find_by_source_identity(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaylistUpsertOutcome {
     Created {
-        id: Uuid,
+        id: i64,
         member_count: usize,
         deferred_count: usize,
     },
     Replaced {
-        id: Uuid,
+        id: i64,
         member_count: usize,
         deferred_count: usize,
     },
     SkippedExisting {
-        id: Uuid,
+        id: i64,
     },
     PreservedIncomplete {
-        id: Uuid,
+        id: i64,
     },
 }
 
@@ -174,7 +174,7 @@ pub async fn upsert_imported_with_refs(
             .await?;
     let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
 
-    let existing_id: Option<Uuid> = sqlx::query_scalar(
+    let existing_id: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM playlists WHERE user_id = $1 AND source_server_id = $2 AND source_item_id = $3 FOR UPDATE",
     )
     .bind(user_id)
@@ -207,7 +207,7 @@ pub async fn upsert_imported_with_refs(
         })
         .collect();
 
-    let id: Uuid = sqlx::query_scalar(
+    let id: i64 = sqlx::query_scalar(
         r#"INSERT INTO playlists (name, user_id, media_type, source_server_id, source_item_id)
            VALUES ($1, $2, $3, $4, $5)
            ON CONFLICT (user_id, source_server_id, source_item_id)
@@ -271,7 +271,7 @@ pub async fn upsert_imported_with_refs(
     }
 }
 
-pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
+pub async fn delete(pool: &PgPool, id: i64) -> AppResult<()> {
     sqlx::query("DELETE FROM playlists WHERE id = $1")
         .bind(id)
         .execute(pool)
@@ -279,7 +279,7 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
     Ok(())
 }
 
-pub async fn get_items(pool: &PgPool, playlist_id: Uuid) -> AppResult<Vec<PlaylistItemRow>> {
+pub async fn get_items(pool: &PgPool, playlist_id: i64) -> AppResult<Vec<PlaylistItemRow>> {
     let rows = sqlx::query_as::<_, PlaylistItemRow>(
         r#"SELECT entry.playlist_id,
                   entry.entry_id,
@@ -311,8 +311,8 @@ pub async fn get_items(pool: &PgPool, playlist_id: Uuid) -> AppResult<Vec<Playli
 #[allow(clippy::too_many_arguments)]
 pub async fn get_visible_items_page(
     pool: &PgPool,
-    playlist_id: Uuid,
-    visible_library_ids: &[Uuid],
+    playlist_id: i64,
+    visible_library_ids: &[i64],
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
@@ -358,8 +358,8 @@ pub async fn get_visible_items_page(
 
 pub async fn get_visible_item_count(
     pool: &PgPool,
-    playlist_id: Uuid,
-    visible_library_ids: &[Uuid],
+    playlist_id: i64,
+    visible_library_ids: &[i64],
     parental_rating_limit: Option<i32>,
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
@@ -392,7 +392,7 @@ pub async fn get_visible_item_count(
     Ok(count)
 }
 
-pub async fn add_items(pool: &PgPool, playlist_id: Uuid, item_ids: &[Uuid]) -> AppResult<i32> {
+pub async fn add_items(pool: &PgPool, playlist_id: i64, item_ids: &[i64]) -> AppResult<i32> {
     if item_ids.is_empty() {
         return Ok(0);
     }
@@ -457,7 +457,7 @@ pub async fn add_items(pool: &PgPool, playlist_id: Uuid, item_ids: &[Uuid]) -> A
     Ok(i32::try_from(resolved_keys.len()).unwrap_or(i32::MAX))
 }
 
-pub async fn remove_entries(pool: &PgPool, playlist_id: Uuid, entry_ids: &[i64]) -> AppResult<()> {
+pub async fn remove_entries(pool: &PgPool, playlist_id: i64, entry_ids: &[i64]) -> AppResult<()> {
     if entry_ids.is_empty() {
         return Ok(());
     }
@@ -479,7 +479,7 @@ pub async fn remove_entries(pool: &PgPool, playlist_id: Uuid, entry_ids: &[i64])
 /// Reorder playlist entries by providing their numeric PlaylistItemIds.
 pub async fn reorder_entries(
     pool: &PgPool,
-    playlist_id: Uuid,
+    playlist_id: i64,
     ordered_entry_ids: &[i64],
 ) -> AppResult<()> {
     if ordered_entry_ids.is_empty() {

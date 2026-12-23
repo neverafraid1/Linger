@@ -23,7 +23,7 @@ use crate::media_io::media_mime_type;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
 
-pub(super) fn decode_jsonb_or_default<T>(item_id: Uuid, field: &str, value: Value) -> T
+pub(super) fn decode_jsonb_or_default<T>(item_id: i64, field: &str, value: Value) -> T
 where
     T: serde::de::DeserializeOwned + Default,
 {
@@ -45,15 +45,13 @@ pub fn row_to_dto_with_server_id(
     server_id: Option<&str>,
 ) -> BaseItemDto {
     let row_id = row.id;
-    let id = row.public_id.to_string();
+    let id = row.id.to_string();
     let item_type = row.r#type.clone();
     let presentation_unique_key =
         movie_entity_unique_key(&id, row.entity_id, &item_type, server_id);
-    let parent_id = row.parent_public_id.or_else(|| {
-        (is_video_like(&item_type) || item_type == "Series")
-            .then_some(row.library_public_id)
-            .flatten()
-    });
+    let parent_id = row
+        .parent_id
+        .or_else(|| (is_video_like(&item_type) || item_type == "Series").then_some(row.library_id));
     let is_strm_item = is_strm_item_row(&row);
     let stored_streams: Vec<MediaStream> =
         decode_jsonb_or_default(row_id, "media_streams", row.media_streams.clone());
@@ -281,8 +279,8 @@ pub fn row_to_dto_with_server_id(
         item_type: Some(item_type.clone()),
         etag: Some(stable_tag(&format!("{id}:{:?}", row.date_modified))),
         parent_id: parent_id.map(|id| id.to_string()),
-        series_id: row.series_public_id.map(|id| id.to_string()),
-        season_id: row.season_public_id.map(|id| id.to_string()),
+        series_id: row.series_id.map(|id| id.to_string()),
+        season_id: row.season_id.map(|id| id.to_string()),
         series_name,
         season_name,
         index_number: row.index_number,
@@ -387,7 +385,7 @@ pub(super) fn playable_item_dto_with_server_id(
     mut versions: Vec<emby_db::models::MediaItemRow>,
     server_id: Option<&str>,
 ) -> Option<BaseItemDto> {
-    versions.sort_by_key(|row| row.public_id);
+    versions.sort_by_key(|row| row.id);
     if versions.is_empty() {
         return None;
     }
@@ -556,15 +554,15 @@ pub(super) const ITEM_DETAIL_USER_CACHE_TTL: Duration = Duration::from_secs(30);
 /// common payload by physical version, then add the user's play state below.
 /// This keeps one hot title cheap for hundreds of users without ever sharing
 /// favourites, resume position, or download policy between them.
-pub(super) fn shared_item_detail_cache_key(item_id: Uuid) -> String {
+pub(super) fn shared_item_detail_cache_key(item_id: i64) -> String {
     format!("item-detail:shared:{item_id}")
 }
 
-pub(super) fn user_item_detail_cache_key(item_id: Uuid) -> String {
+pub(super) fn user_item_detail_cache_key(item_id: i64) -> String {
     format!("item-detail:user:{item_id}")
 }
 
-pub(super) fn local_user_item_detail_cache_key(user_id: Uuid, item_id: Uuid) -> String {
+pub(super) fn local_user_item_detail_cache_key(user_id: Uuid, item_id: i64) -> String {
     format!("item-detail:local:user:{user_id}:{item_id}")
 }
 
@@ -648,7 +646,7 @@ pub(super) async fn attach_user_data_to_detail_payload(
     state: &ApiState,
     payload: &mut Value,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     downloads_allowed: bool,
 ) -> AppResult<()> {
     let runtime_ticks = payload.get("RunTimeTicks").and_then(Value::as_i64);
@@ -670,7 +668,7 @@ pub(super) async fn attach_user_data_to_detail_payload(
 /// key even when their physical files live in different directories.
 pub(super) fn movie_entity_unique_key(
     item_id: &str,
-    entity_id: uuid::Uuid,
+    entity_id: i64,
     item_type: &str,
     server_id: Option<&str>,
 ) -> String {
@@ -774,21 +772,17 @@ pub fn normalize_media_sources(
             normalize_media_streams(std::mem::take(&mut source.media_streams))
         };
 
-        // Emby derives the primary source ID from the externally visible
-        // decimal item ID. Existing rows may still hold the pre-migration
-        // UUID-based value, so replace that legacy form too. Preserve an
+        // Emby derives the primary source ID from the item ID. Preserve an
         // explicitly stored alternate-source ID after the primary source.
-        let canonical_source_id = format!("mediasource_{}", row.public_id);
-        let legacy_source_id = format!("mediasource_{}", row.id);
-        let legacy_raw_source_id = row.id.to_string();
+        let canonical_source_id = format!("mediasource_{}", row.id);
+        let raw_source_id = row.id.to_string();
         if source_index == 0
             || source.id.is_none()
-            || source.id.as_deref() == Some(legacy_raw_source_id.as_str())
-            || source.id.as_deref() == Some(legacy_source_id.as_str())
+            || source.id.as_deref() == Some(raw_source_id.as_str())
         {
             source.id = Some(canonical_source_id);
         }
-        source.item_id = Some(row.public_id.to_string());
+        source.item_id = Some(row.id.to_string());
         source.path = path;
         source.protocol = Some(protocol);
         source.source_type.get_or_insert(MediaSourceType::Default);
@@ -905,7 +899,7 @@ pub fn normalize_media_sources(
 }
 
 pub(super) fn normalized_chapters_for_item(
-    item_id: Uuid,
+    item_id: i64,
     value: &Value,
 ) -> Vec<emby_dto::media_source::ChapterInfo> {
     let mut chapters: Vec<emby_dto::media_source::ChapterInfo> =

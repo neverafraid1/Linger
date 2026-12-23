@@ -353,11 +353,10 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use serde_json::json;
-    use uuid::Uuid;
 
     fn sample_episode(name: &str, overview: Option<&str>, has_primary: bool) -> CatchUpEpisodeRow {
         CatchUpEpisodeRow {
-            id: Uuid::new_v4(),
+            id: 100,
             name: name.into(),
             overview: overview.map(str::to_string),
             image_tags: if has_primary {

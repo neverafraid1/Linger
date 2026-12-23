@@ -420,7 +420,7 @@ pub fn unique_tmdb_id() -> u64 {
 pub fn empty_media_insert(
     name: String,
     item_type: &str,
-    library_id: uuid::Uuid,
+    library_id: i64,
 ) -> emby_db::repo::items::MediaItemInsert {
     emby_db::repo::items::MediaItemInsert {
         sort_name: Some(name.to_lowercase()),
@@ -446,73 +446,63 @@ pub fn empty_media_insert(
     }
 }
 
-/// Insert a minimal library row and return `(library_id, public_id)`.
-pub async fn insert_test_library(
-    pool: &sqlx::PgPool,
-    name: &str,
-    lib_type: &str,
-) -> (uuid::Uuid, i64) {
-    let id = uuid::Uuid::new_v4();
-    let public_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO libraries (id, name, type, paths, options)
-           VALUES ($1, $2, $3, '["/media"]'::jsonb, '{}'::jsonb)
-           RETURNING public_id"#,
+/// Insert a minimal library row and return its numeric `id`.
+pub async fn insert_test_library(pool: &sqlx::PgPool, name: &str, lib_type: &str) -> i64 {
+    sqlx::query_scalar(
+        r#"INSERT INTO libraries (name, type, paths, options)
+           VALUES ($1, $2, '["/media"]'::jsonb, '{}'::jsonb)
+           RETURNING id"#,
     )
-    .bind(id)
     .bind(name)
     .bind(lib_type)
     .fetch_one(pool)
     .await
-    .unwrap();
-    (id, public_id)
+    .unwrap()
 }
 
 /// Insert a Series and its Episodes directly into the canonical media tables and
-/// return `(series_primary_version_id, vec![(episode_version_id, episode_public_id)])`.
+/// return `(series_primary_version_id, vec![episode_version_id])`.
 pub async fn insert_test_series_and_episodes(
     pool: &sqlx::PgPool,
-    library_id: uuid::Uuid,
+    library_id: i64,
     show_name: &str,
     tmdb: u64,
     episode_runtime_ticks: i64,
     episodes: &[(i32, i32, &str)],
-) -> (uuid::Uuid, Vec<(uuid::Uuid, i64)>) {
-    let series_ent = uuid::Uuid::new_v4();
-    let series_ver = uuid::Uuid::new_v4();
-    sqlx::query(
+) -> (i64, Vec<i64>) {
+    let series_ent: i64 = sqlx::query_scalar(
         r#"INSERT INTO media_entities
-             (id, library_id, name, type, production_year, provider_ids, is_folder, user_data_key)
-           VALUES ($1, $2, $3, 'Series', 2020, $4, TRUE, $5)"#,
+             (library_id, name, type, production_year, provider_ids, is_folder, user_data_key)
+           VALUES ($1, $2, 'Series', 2020, $3, TRUE, $4)
+           RETURNING id"#,
     )
-    .bind(series_ent)
     .bind(library_id)
     .bind(show_name)
     .bind(serde_json::json!({ "Tmdb": tmdb.to_string() }))
     .bind(format!("series:tmdb:{tmdb}"))
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .unwrap();
-    let series_pres = uuid::Uuid::new_v4();
-    sqlx::query(
-        r#"INSERT INTO media_presentations (id, entity_id, library_id)
-           VALUES ($1, $2, $3)"#,
+    let series_pres: i64 = sqlx::query_scalar(
+        r#"INSERT INTO media_presentations (entity_id, library_id)
+           VALUES ($1, $2)
+           RETURNING id"#,
     )
-    .bind(series_pres)
     .bind(series_ent)
     .bind(library_id)
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .unwrap();
-    sqlx::query(
-        r#"INSERT INTO media_versions (id, entity_id, presentation_id, library_id, path, entity_type)
-           VALUES ($1, $2, $3, $4, $5, 'Series')"#,
+    let series_ver: i64 = sqlx::query_scalar(
+        r#"INSERT INTO media_versions (entity_id, presentation_id, library_id, path, entity_type)
+           VALUES ($1, $2, $3, $4, 'Series')
+           RETURNING id"#,
     )
-    .bind(series_ver)
     .bind(series_ent)
     .bind(series_pres)
     .bind(library_id)
-    .bind(format!("/media/{show_name}-{series_ver}"))
-    .execute(pool)
+    .bind(format!("/media/{show_name}-series-{series_ent}"))
+    .fetch_one(pool)
     .await
     .unwrap();
     sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
@@ -524,47 +514,43 @@ pub async fn insert_test_series_and_episodes(
 
     let mut out = Vec::new();
     for &(season, number, ep_name) in episodes {
-        let ep_ent = uuid::Uuid::new_v4();
-        let ep_ver = uuid::Uuid::new_v4();
-        sqlx::query(
+        let ep_ent: i64 = sqlx::query_scalar(
             r#"INSERT INTO media_entities
-                 (id, library_id, name, type, parent_id, series_id, parent_index_number, index_number, provider_ids, user_data_key)
-               VALUES ($1, $2, $3, 'Episode', $4, $4, $5, $6, '{}'::jsonb, $7)"#,
+                 (library_id, name, type, parent_id, series_id, parent_index_number, index_number, provider_ids, user_data_key)
+               VALUES ($1, $2, 'Episode', $3, $3, $4, $5, '{}'::jsonb, $6)
+               RETURNING id"#,
         )
-        .bind(ep_ent)
         .bind(library_id)
         .bind(ep_name)
         .bind(series_ver)
         .bind(season)
         .bind(number)
         .bind(format!("episode:series:tmdb:{tmdb}:s{season}:e{number}"))
-        .execute(pool)
+        .fetch_one(pool)
         .await
         .unwrap();
-        let ep_pres = uuid::Uuid::new_v4();
-        sqlx::query(
-            r#"INSERT INTO media_presentations (id, entity_id, library_id)
-               VALUES ($1, $2, $3)"#,
+        let ep_pres: i64 = sqlx::query_scalar(
+            r#"INSERT INTO media_presentations (entity_id, library_id)
+               VALUES ($1, $2)
+               RETURNING id"#,
         )
-        .bind(ep_pres)
         .bind(ep_ent)
         .bind(library_id)
-        .execute(pool)
+        .fetch_one(pool)
         .await
         .unwrap();
-        let pub_id: i64 = sqlx::query_scalar(
+        let ep_ver: i64 = sqlx::query_scalar(
             r#"INSERT INTO media_versions
-                 (id, entity_id, presentation_id, library_id, path, run_time_ticks,
+                 (entity_id, presentation_id, library_id, path, run_time_ticks,
                   width, height, video_codec, size, entity_type)
-               VALUES ($1, $2, $3, $4, $5, $6, 1920, 1080, 'h264', 500000000, 'Episode')
-               RETURNING public_id"#,
+               VALUES ($1, $2, $3, $4, $5, 1920, 1080, 'h264', 500000000, 'Episode')
+               RETURNING id"#,
         )
-        .bind(ep_ver)
         .bind(ep_ent)
         .bind(ep_pres)
         .bind(library_id)
         .bind(format!(
-            "/media/{show_name}-s{season}e{number}-{ep_ver}.mkv"
+            "/media/{show_name}-s{season}e{number}-ep-{ep_ent}.mkv"
         ))
         .bind(episode_runtime_ticks)
         .fetch_one(pool)
@@ -576,7 +562,7 @@ pub async fn insert_test_series_and_episodes(
             .execute(pool)
             .await
             .unwrap();
-        out.push((ep_ver, pub_id));
+        out.push(ep_ver);
     }
     (series_ver, out)
 }

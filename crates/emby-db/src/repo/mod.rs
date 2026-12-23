@@ -80,7 +80,7 @@ pub(crate) fn policy_filter_sql(
 /// is true.
 pub(crate) fn parent_scope_sql(alias: &str, parent_param: &str, recursive_param: &str) -> String {
     format!(
-        "({parent_param}::uuid IS NULL \
+        "({parent_param}::bigint IS NULL \
           OR {alias}.parent_id = {parent_param} \
           OR ({alias}.parent_id IS NULL AND {alias}.library_id = {parent_param}) \
           OR ({recursive_param}::boolean AND (\
@@ -105,7 +105,7 @@ pub mod people;
 pub mod playback_reporting;
 pub mod playlists;
 pub mod playstate;
-pub mod public_ids;
+pub mod resource_ids;
 pub mod scrobble;
 pub mod search_index;
 pub mod sessions;

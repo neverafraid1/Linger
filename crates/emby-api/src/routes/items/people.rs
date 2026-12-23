@@ -202,7 +202,7 @@ pub(crate) fn person_record_from_stored(stored: emby_db::repo::people::PersonRow
         person: BaseItemPerson {
             name: Some(stored.name),
             id: Some(stored.identity_key),
-            public_id: Some(stored.public_id.to_string()),
+            public_id: Some(stored.id.to_string()),
             primary_image_tag: stored.primary_image_tag,
             ..Default::default()
         },
@@ -220,7 +220,7 @@ pub(crate) fn person_record_from_stored(stored: emby_db::repo::people::PersonRow
 
 pub(super) async fn person_records_for_libraries(
     state: &ApiState,
-    library_ids: Option<Vec<Uuid>>,
+    library_ids: Option<Vec<i64>>,
     policy: emby_db::repo::VisibilityPolicy<'_>,
 ) -> AppResult<Vec<PersonRecord>> {
     Ok(
@@ -257,10 +257,10 @@ pub async fn find_person_record_for_user(
     let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
     let library_ids = &access.visible_library_ids;
     let policy = access.visibility_policy();
-    if let Ok(public_id) = needle.parse::<i64>() {
-        return Ok(emby_db::repo::people::get_by_public_id_in_libraries(
+    if let Ok(person_id) = needle.parse::<i64>() {
+        return Ok(emby_db::repo::people::get_by_id_in_libraries(
             &state.db,
-            public_id,
+            person_id,
             library_ids,
             policy,
         )
@@ -405,9 +405,7 @@ pub(super) async fn apply_person_filters(
     if !requested_ids.is_empty() {
         for id in &requested_ids {
             let person = match id.parse::<i64>() {
-                Ok(public_id) => {
-                    emby_db::repo::people::get_by_public_id(&state.db, public_id).await?
-                }
+                Ok(person_id) => emby_db::repo::people::get_by_id(&state.db, person_id).await?,
                 Err(_) => emby_db::repo::people::get_by_identity(&state.db, id).await?,
             };
             if let Some(person) = person {
@@ -727,12 +725,12 @@ pub(super) async fn person_dtos_with_optional_user_data(
         .map(|record| person_record_to_dto(record, Some(server_id)))
         .collect::<Vec<_>>();
     if include_user_data {
-        let public_ids = dtos
+        let person_ids = dtos
             .iter()
             .filter_map(|dto| dto.id.as_deref()?.parse::<i64>().ok())
             .collect::<Vec<_>>();
         let favorites =
-            emby_db::repo::people::favorite_public_ids(&state.db, user_id, &public_ids).await?;
+            emby_db::repo::people::favorite_ids(&state.db, user_id, &person_ids).await?;
         for dto in &mut dtos {
             let is_favorite = dto
                 .id
@@ -1092,12 +1090,12 @@ pub(super) async fn person_dtos_for_mixed_items(
                 })
         })
         .collect::<Vec<_>>();
-    let public_ids = people
+    let person_ids = people
         .iter()
         .filter_map(|person| person.id.as_deref()?.parse::<i64>().ok())
         .collect::<Vec<_>>();
     let favorites = if item_query.is_favorite.is_some() || include_user_data {
-        emby_db::repo::people::favorite_public_ids(&state.db, user_id, &public_ids).await?
+        emby_db::repo::people::favorite_ids(&state.db, user_id, &person_ids).await?
     } else {
         Default::default()
     };
@@ -1239,25 +1237,21 @@ pub(super) async fn person_dtos_page_for_mixed_items(
 pub(super) async fn projected_requested_virtual_people(
     state: &ApiState,
     user_id: Uuid,
-    requested_ids: &[&str],
+    requested_ids: &[i64],
     item_query: &ItemQuery,
     fields: Option<&str>,
     enable_images: Option<bool>,
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
 ) -> AppResult<Vec<Value>> {
-    let requested_ids = requested_ids
-        .iter()
-        .filter_map(|id| id.parse::<i64>().ok())
-        .collect::<Vec<_>>();
     if requested_ids.is_empty() {
         return Ok(Vec::new());
     }
     let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
     let server_id = state.config.server_id.as_str();
-    Ok(emby_db::repo::people::get_by_public_ids_in_libraries(
+    Ok(emby_db::repo::people::get_by_ids_in_libraries(
         &state.db,
-        &requested_ids,
+        requested_ids,
         &access.visible_library_ids,
         access.visibility_policy(),
     )

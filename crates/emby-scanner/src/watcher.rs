@@ -23,7 +23,6 @@ use notify::{
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
-use uuid::Uuid;
 
 const MAX_POLL_CHANGE_EVENTS: usize = 4096;
 /// Guard against a detached or partially degraded FUSE/CD2 mount that appears
@@ -55,13 +54,13 @@ pub struct FsWatcherManager {
     /// Sender for scan trigger events (consumed by the scanner)
     event_tx: mpsc::Sender<FsEvent>,
     /// Active native watchers: library_id → watcher
-    watchers: HashMap<Uuid, RecommendedWatcher>,
+    watchers: HashMap<i64, RecommendedWatcher>,
     /// Polling fallbacks must be aborted when a library is removed or reconfigured.
-    polling_tasks: HashMap<Uuid, Vec<tokio::task::JoinHandle<()>>>,
+    polling_tasks: HashMap<i64, Vec<tokio::task::JoinHandle<()>>>,
     /// A full refresh marker is queued once per library if the bounded raw
     /// event channel overflows. This preserves correctness without retaining
     /// a task or an event for every changed path.
-    overflowed_libraries: Arc<Mutex<HashSet<Uuid>>>,
+    overflowed_libraries: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl FsWatcherManager {
@@ -79,7 +78,7 @@ impl FsWatcherManager {
     /// registration (which walks every subdirectory synchronously under Linux
     /// inotify) onto Tokio's blocking thread pool. Falls back to polling if
     /// native watching fails (e.g., NFS mount).
-    pub async fn watch_library_async(&mut self, library_id: Uuid, paths: Vec<PathBuf>) {
+    pub async fn watch_library_async(&mut self, library_id: i64, paths: Vec<PathBuf>) {
         self.stop_library_watchers(library_id);
         let tx = self.event_tx.clone();
         let overflowed_libraries = Arc::clone(&self.overflowed_libraries);
@@ -165,12 +164,12 @@ impl FsWatcherManager {
     }
 
     /// Unregister a library's watcher.
-    pub fn unwatch_library(&mut self, library_id: Uuid) {
+    pub fn unwatch_library(&mut self, library_id: i64) {
         self.stop_library_watchers(library_id);
         info!("Stopped watching library {library_id}");
     }
 
-    fn stop_library_watchers(&mut self, library_id: Uuid) {
+    fn stop_library_watchers(&mut self, library_id: i64) {
         self.watchers.remove(&library_id);
         if let Ok(mut overflowed_libraries) = self.overflowed_libraries.lock() {
             overflowed_libraries.remove(&library_id);
@@ -186,7 +185,7 @@ impl FsWatcherManager {
     /// Used by `POST /Library/Media/Updated` and `POST /Library/Refresh`.
     pub async fn trigger_manual_refresh(
         &self,
-        library_id: Option<Uuid>,
+        library_id: Option<i64>,
         path: PathBuf,
     ) -> Result<(), mpsc::error::SendError<FsEvent>> {
         let event = FsEvent {
@@ -198,14 +197,14 @@ impl FsWatcherManager {
     }
 
     /// Start polling mode for a library (all paths).
-    fn start_polling(&mut self, library_id: Uuid, paths: &[PathBuf]) {
+    fn start_polling(&mut self, library_id: i64, paths: &[PathBuf]) {
         for path in paths {
             self.start_polling_path(library_id, path);
         }
     }
 
     /// Start polling mode for a single path.
-    fn start_polling_path(&mut self, library_id: Uuid, path: &Path) {
+    fn start_polling_path(&mut self, library_id: i64, path: &Path) {
         if self.config.poll_interval_secs == 0 {
             info!(
                 "Polling fallback disabled (FS_WATCHER_POLL_INTERVAL_SECS=0); skipping poll for library {library_id} path {}",
@@ -266,9 +265,9 @@ impl FsWatcherManager {
 
 fn enqueue_event_with_overflow_refresh(
     tx: &mpsc::Sender<FsEvent>,
-    overflowed_libraries: &Arc<Mutex<HashSet<Uuid>>>,
+    overflowed_libraries: &Arc<Mutex<HashSet<i64>>>,
     runtime: &tokio::runtime::Handle,
-    library_id: Uuid,
+    library_id: i64,
     event: FsEvent,
 ) {
     match tx.try_send(event) {
@@ -603,12 +602,12 @@ pub async fn run_debounce_loop_with_max_wait(
     let max_wait = max_wait.max(debounce_duration);
     let max_pending_events = max_pending_events.max(1);
     // pending: (library, path) → latest event, initial arrival time, and capped deadline
-    let mut pending: HashMap<(Option<Uuid>, PathBuf), PendingFsEvent> = HashMap::new();
+    let mut pending: HashMap<(Option<i64>, PathBuf), PendingFsEvent> = HashMap::new();
     // A raw channel can be bounded while its consumer still accumulates every
     // distinct pathname during one debounce interval. When a burst exceeds
     // this limit, retain just one full-refresh marker per library instead of
     // risking unbounded memory use or dropping a media change silently.
-    let mut overflowed_libraries: HashMap<Option<Uuid>, (Instant, Instant)> = HashMap::new();
+    let mut overflowed_libraries: HashMap<Option<i64>, (Instant, Instant)> = HashMap::new();
 
     loop {
         let next_due_at = pending.values().map(|event| event.due_at).min();
@@ -741,7 +740,7 @@ fn flush_priority(kind: &FsEventKind) -> u8 {
     }
 }
 
-fn full_refresh_event(library_id: Option<Uuid>) -> FsEvent {
+fn full_refresh_event(library_id: Option<i64>) -> FsEvent {
     FsEvent {
         library_id,
         path: PathBuf::from("/"),
@@ -752,6 +751,7 @@ fn full_refresh_event(library_id: Option<Uuid>) -> FsEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn access_events_do_not_schedule_scans() {
@@ -762,7 +762,7 @@ mod tests {
     async fn debounce_flushes_pending_event_when_input_closes() {
         let (raw_tx, raw_rx) = mpsc::channel(2);
         let (debounced_tx, mut debounced_rx) = mpsc::channel(2);
-        let library_id = Uuid::new_v4();
+        let library_id = 10_i64;
         raw_tx
             .send(FsEvent {
                 library_id: Some(library_id),
@@ -836,7 +836,7 @@ mod tests {
             Duration::from_millis(20),
             1,
         ));
-        let library_id = Uuid::new_v4();
+        let library_id = 10_i64;
         for path in ["/media/one.mkv", "/media/two.mkv", "/media/three.mkv"] {
             raw_tx
                 .send(FsEvent {
@@ -868,7 +868,7 @@ mod tests {
     #[tokio::test]
     async fn raw_queue_overflow_schedules_one_full_refresh() {
         let (tx, mut rx) = mpsc::channel(1);
-        let library_id = Uuid::new_v4();
+        let library_id = 10_i64;
         let overflowed = Arc::new(Mutex::new(HashSet::new()));
         tx.try_send(FsEvent {
             library_id: Some(library_id),
@@ -1027,7 +1027,7 @@ mod tests {
             },
             event_tx,
         );
-        let library_id = Uuid::new_v4();
+        let library_id = 10_i64;
         let missing = std::env::temp_dir().join(format!("linlang-watcher-late-{library_id}"));
 
         manager.watch_library_async(library_id, vec![missing]).await;
@@ -1048,7 +1048,7 @@ mod tests {
             },
             event_tx,
         );
-        let library_id = Uuid::new_v4();
+        let library_id = 10_i64;
         let missing = std::env::temp_dir().join(format!("linlang-watcher-nopoll-{library_id}"));
 
         manager.watch_library_async(library_id, vec![missing]).await;
@@ -1082,7 +1082,7 @@ mod tests {
     async fn debounce_flushes_at_max_wait_under_continuous_burst() {
         let (raw_tx, raw_rx) = mpsc::channel(32);
         let (debounced_tx, mut debounced_rx) = mpsc::channel(8);
-        let library_id = Uuid::new_v4();
+        let library_id = 10_i64;
         let dir = PathBuf::from("/media/TV/ShowA/Season 01");
 
         let task = tokio::spawn(run_debounce_loop_with_max_wait(
@@ -1126,7 +1126,7 @@ mod tests {
         for _ in 0..8 {
             let (raw_tx, raw_rx) = mpsc::channel(8);
             let (debounced_tx, mut debounced_rx) = mpsc::channel(8);
-            let library_id = Uuid::new_v4();
+            let library_id = 10_i64;
 
             raw_tx
                 .send(FsEvent {
@@ -1171,7 +1171,7 @@ mod tests {
     async fn debounce_preserves_renamed_source_when_modified_follows() {
         let (raw_tx, raw_rx) = mpsc::channel(8);
         let (debounced_tx, mut debounced_rx) = mpsc::channel(8);
-        let library_id = Uuid::new_v4();
+        let library_id = 10_i64;
 
         raw_tx
             .send(FsEvent {
@@ -1214,7 +1214,7 @@ mod tests {
     async fn debounce_preserves_manual_refresh_when_modified_follows() {
         let (raw_tx, raw_rx) = mpsc::channel(8);
         let (debounced_tx, mut debounced_rx) = mpsc::channel(8);
-        let library_id = Uuid::new_v4();
+        let library_id = 10_i64;
 
         raw_tx
             .send(FsEvent {

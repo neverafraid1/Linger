@@ -733,11 +733,7 @@ async fn test_encoding_admin_boundaries_streaming_head_playback_policy_and_subti
     )
     .await
     .unwrap();
-    let movie_pub = emby_db::repo::items::get_by_id(&pool, movie_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let movie_pub = movie_id;
 
     let head_stream = app
         .client

@@ -6,7 +6,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 #[derive(Debug, Clone)]
 pub(crate) struct HierarchyItem {
-    pub(crate) id: uuid::Uuid,
+    pub(crate) id: i64,
     pub(crate) needs_scrape: bool,
     pub(crate) force_title_search: bool,
     pub(crate) display_name: Option<String>,
@@ -30,7 +30,7 @@ impl HierarchyItem {
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct QueuedMetadataItem {
-    pub(crate) id: uuid::Uuid,
+    pub(crate) id: i64,
     pub(crate) name: String,
     pub(crate) year: Option<i32>,
     pub(crate) item_type: String,
@@ -56,19 +56,19 @@ pub(crate) const MAX_IN_MEMORY_METADATA_ITEMS: usize = 2_048;
 /// an anonymous temporary file once the bounded hot batch is full.
 pub(crate) struct MetadataWorkQueue {
     pub(crate) hierarchy_items: Vec<QueuedMetadataItem>,
-    pub(crate) hierarchy_indices: std::collections::HashMap<uuid::Uuid, usize>,
+    pub(crate) hierarchy_indices: std::collections::HashMap<i64, usize>,
     pub(crate) media_items: Vec<QueuedMetadataItem>,
-    pub(crate) media_indices: std::collections::HashMap<uuid::Uuid, usize>,
+    pub(crate) media_indices: std::collections::HashMap<i64, usize>,
     pub(crate) spool: tokio::fs::File,
     pub(crate) spooled_items: usize,
-    pub(crate) captured_ids: Option<Vec<uuid::Uuid>>,
+    pub(crate) captured_ids: Option<Vec<i64>>,
 }
 
 pub(crate) struct MetadataWork {
     pub(crate) hierarchy_items: Vec<QueuedMetadataItem>,
     pub(crate) media_items: Vec<QueuedMetadataItem>,
     pub(crate) spool: Option<tokio::fs::File>,
-    pub(crate) captured_ids: Option<Vec<uuid::Uuid>>,
+    pub(crate) captured_ids: Option<Vec<i64>>,
 }
 
 impl MetadataWorkQueue {
@@ -388,7 +388,7 @@ async fn should_update_hierarchy_path(existing_path: Option<&str>, new_path: &st
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ensure_series_item(
     pool: &emby_db::PgPool,
-    library_id: uuid::Uuid,
+    library_id: i64,
     name: &str,
     search_name: &str,
     year: Option<i32>,
@@ -548,8 +548,8 @@ pub(crate) async fn ensure_series_item(
 
 pub(crate) async fn ensure_season_item(
     pool: &emby_db::PgPool,
-    library_id: uuid::Uuid,
-    series_id: uuid::Uuid,
+    library_id: i64,
+    series_id: i64,
     series_name: &str,
     season_number: Option<i32>,
     folder_path: Option<&Path>,

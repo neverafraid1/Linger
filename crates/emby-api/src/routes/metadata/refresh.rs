@@ -10,9 +10,9 @@ pub(super) async fn refresh_item_metadata(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let item_id = match resolve_media_resource_id_cached(&state.inner, &id).await? {
+    let item_id = match parse_media_id(&id) {
         Some(item_id) => item_id,
-        None if id.parse::<i64>().is_ok() => return Ok(StatusCode::NO_CONTENT),
+        None if is_well_formed_media_id(&id) => return Ok(StatusCode::NO_CONTENT),
         None => return Err(metadata_guid_error()),
     };
 
@@ -33,7 +33,6 @@ pub(super) async fn refresh_item_metadata(
     let lib_opts = item_library_options(&state.db, item_id).await?;
     let provider_cfg = metadata_provider_config(&state, &lib_opts).await;
     let name = row.name.clone();
-    let public_id = row.public_id;
     // Emby's clients commonly omit `Recursive` when refreshing a show from
     // its details screen.  A series refresh is expected to refresh its
     // seasons and episodes as well; callers that explicitly send `false`
@@ -51,7 +50,6 @@ pub(super) async fn refresh_item_metadata(
                     message_type: "MetadataRefreshCompleted".into(),
                     data: json!({
                         "ItemId": item_id.to_string(),
-                        "PublicId": public_id.to_string(),
                         "Status": "Failed",
                         "Error": error.to_string(),
                     }),
@@ -117,7 +115,6 @@ pub(super) async fn refresh_item_metadata(
             message_type: "MetadataRefreshCompleted".into(),
             data: json!({
                 "ItemId": item_id.to_string(),
-                "PublicId": public_id.to_string(),
                 "Status": status,
                 "Error": error_message,
             }),
@@ -141,7 +138,7 @@ pub(super) fn refresh_is_recursive(requested: Option<bool>, item_type: &str) -> 
 #[allow(clippy::too_many_arguments)]
 async fn refresh_one_item_metadata(
     state: &ApiState,
-    item_id: Uuid,
+    item_id: i64,
     provider_cfg: &MetadataProviderConfig,
     lib_opts: &Value,
     replace_metadata: bool,
@@ -282,14 +279,14 @@ pub(super) async fn reset_item_metadata(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let item_ids: Vec<Uuid> = q
+    let item_ids: Vec<i64> = q
         .item_ids
         .as_deref()
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(|id| Uuid::parse_str(id).map_err(|_| metadata_guid_error()))
+        .map(|id| id.parse::<i64>().map_err(|_| metadata_guid_error()))
         .collect::<AppResult<_>>()?;
     if item_ids.is_empty() {
         return Ok(StatusCode::NO_CONTENT);
@@ -396,7 +393,7 @@ pub(super) fn media_type_from_item_type(item_type: &str) -> MediaType {
 
 pub(super) async fn item_library_options(
     pool: &emby_db::PgPool,
-    item_id: Uuid,
+    item_id: i64,
 ) -> AppResult<serde_json::Value> {
     let library = emby_db::repo::libraries::get_options_and_type_for_version(pool, item_id).await?;
 
@@ -610,7 +607,7 @@ pub(super) async fn refresh_collection(
     state: ApiState,
     collection: emby_db::models::CollectionRow,
     replace_images: bool,
-    refresh_claim: emby_core::concurrency::InflightGuard<Uuid>,
+    refresh_claim: emby_core::concurrency::InflightGuard<i64>,
 ) {
     if collection.is_locked {
         return;
@@ -630,7 +627,7 @@ pub(super) async fn refresh_collection(
         return;
     };
     let collection_id = collection.id;
-    let collection_public_id = collection.public_id.to_string();
+    let collection_id_str = collection_id.to_string();
 
     tokio::spawn(async move {
         let _refresh_claim = refresh_claim;
@@ -680,8 +677,7 @@ pub(super) async fn refresh_collection(
                 state.broadcast_admin_ws(WsMessage {
                     message_type: "MetadataRefreshCompleted".into(),
                     data: json!({
-                        "ItemId": collection_id.to_string(),
-                        "PublicId": collection_public_id,
+                        "ItemId": collection_id_str,
                         "Status": "Failed",
                         "Error": error.to_string(),
                     }),
@@ -694,7 +690,7 @@ pub(super) async fn refresh_collection(
                     data: json!({
                         "ItemsAdded": [],
                         "ItemsRemoved": [],
-                        "ItemsUpdated": [collection_public_id],
+                        "ItemsUpdated": [collection_id_str],
                         "FoldersAddedTo": [],
                         "FoldersRemovedFrom": [],
                         "IsEmpty": false,
@@ -704,8 +700,7 @@ pub(super) async fn refresh_collection(
                 state.broadcast_admin_ws(WsMessage {
                     message_type: "MetadataRefreshCompleted".into(),
                     data: json!({
-                        "ItemId": collection_id.to_string(),
-                        "PublicId": collection_public_id,
+                        "ItemId": collection_id_str,
                         "Status": "Completed",
                     }),
                     message_id: Uuid::new_v4().to_string(),

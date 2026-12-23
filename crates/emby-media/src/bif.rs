@@ -51,7 +51,7 @@ pub struct BifGenerateParams<'a> {
     pub cache_dir: &'a Path,
     pub ffmpeg_path: &'a Path,
     pub ffprobe_path: &'a Path,
-    pub item_id: Uuid,
+    pub item_id: i64,
     pub media_input: &'a str,
     pub run_time_ticks: Option<i64>,
     pub width_px: Option<i32>,
@@ -63,7 +63,7 @@ pub struct BifGenerateParams<'a> {
 /// Read an already-generated BIF asset from the disk cache without invoking FFmpeg.
 pub async fn cached_bif_asset_for_item(
     cache_dir: &Path,
-    item_id: Uuid,
+    item_id: i64,
     requested_width: Option<i32>,
 ) -> Option<BifAsset> {
     let width = normalize_width(requested_width);

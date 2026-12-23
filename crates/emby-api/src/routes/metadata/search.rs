@@ -223,18 +223,11 @@ pub(super) async fn search_library_options(
 ) -> AppResult<serde_json::Value> {
     for source in [Some(body), search_info].into_iter().flatten() {
         for key in ["ItemId", "itemId", "Id", "id", "ParentId", "parentId"] {
-            let Some(raw_id) = source.get(key).and_then(|v| v.as_str()).map(str::trim) else {
-                continue;
-            };
-            if raw_id.is_empty() {
-                continue;
-            }
-            let resolved = crate::middleware::public_ids::resolve_media_resource_id_cached(
-                &state.inner,
-                raw_id,
-            )
-            .await?;
-            let Some(id) = resolved else {
+            let Some(id) = source.get(key).and_then(|v| {
+                v.as_i64()
+                    .filter(|id| *id > 0 && !matches!(id, 1..=3))
+                    .or_else(|| v.as_str().and_then(parse_media_id))
+            }) else {
                 continue;
             };
             if let Some(row) = emby_db::repo::items::get_by_id(&state.db, id).await? {
@@ -296,7 +289,7 @@ pub(super) async fn apply_search_result(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let mut item_id = parse_metadata_apply_resource_id(&state, &id).await?;
+    let mut item_id = parse_metadata_apply_resource_id(&id)?;
 
     let Some(refresh_claim) = state.try_claim_metadata_refresh(item_id) else {
         return Ok(StatusCode::CONFLICT);
@@ -375,7 +368,6 @@ pub(super) async fn apply_search_result(
     let cache_dir = state.config.cache_dir.clone();
     let pool = state.db.clone();
     let cache_state = state.clone();
-    let public_id = row.public_id;
     let item_type = row.r#type.clone();
     let media_path = row.path.as_deref().map(PathBuf::from);
     let selected_name = body
@@ -432,7 +424,6 @@ pub(super) async fn apply_search_result(
                     message_type: "MetadataRefreshCompleted".into(),
                     data: json!({
                         "ItemId": item_id.to_string(),
-                        "PublicId": public_id.to_string(),
                         "Status": "Failed",
                         "Error": e.to_string(),
                     }),
@@ -443,7 +434,7 @@ pub(super) async fn apply_search_result(
                 // When re-identifying a Series, propagate the new identity down
                 // to its Seasons and Episodes so their titles, overviews, and
                 // artwork match the newly identified show.
-                let mut updated_public_ids = vec![public_id.to_string()];
+                let mut updated_ids = vec![item_id.to_string()];
                 for child_id in descendants {
                     let Ok(Some(child)) = emby_db::repo::items::get_by_id(&pool, child_id).await
                     else {
@@ -475,7 +466,7 @@ pub(super) async fn apply_search_result(
                     )
                     .await
                     {
-                        Ok(_) => updated_public_ids.push(child.public_id.to_string()),
+                        Ok(_) => updated_ids.push(child.id.to_string()),
                         Err(err) => {
                             tracing::warn!(
                                 series_id = %item_id,
@@ -492,7 +483,7 @@ pub(super) async fn apply_search_result(
                     data: json!({
                         "ItemsAdded": [],
                         "ItemsRemoved": [],
-                        "ItemsUpdated": updated_public_ids,
+                        "ItemsUpdated": updated_ids,
                         "FoldersAddedTo": [],
                         "FoldersRemovedFrom": [],
                         "IsEmpty": false,
@@ -503,7 +494,6 @@ pub(super) async fn apply_search_result(
                     message_type: "MetadataRefreshCompleted".into(),
                     data: json!({
                         "ItemId": item_id.to_string(),
-                        "PublicId": public_id.to_string(),
                         "Status": "Completed",
                     }),
                     message_id: Uuid::new_v4().to_string(),

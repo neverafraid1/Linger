@@ -5,10 +5,14 @@ pub(super) async fn list_item_images(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let request_id = match resolve_media_resource_id_cached(&state.inner, &id).await? {
-        Some(owner_id) => owner_id,
-        None => return list_person_images(&state, auth.user_id, &id).await,
+    let Some(request_id) = parse_media_id(&id) else {
+        return list_person_images(&state, auth.user_id, &id).await;
     };
+    if resolve_media_resource_kind_cached(&state.inner, request_id).await?
+        == Some(emby_core::state::MediaResourceKind::Person)
+    {
+        return list_person_images(&state, auth.user_id, &id).await;
+    }
     let owner = require_image_owner_access(&state, auth.user_id, request_id).await?;
     let rows = emby_db::repo::images::list_owner_images_ordered(
         &state.db,
@@ -219,9 +223,12 @@ pub(super) async fn serve_image(
     include_body: bool,
 ) -> Response {
     let q = q.normalized();
-    let item_id = match resolve_media_resource_id_cached(&state.inner, id).await {
-        Ok(Some(item_id)) => item_id,
-        Ok(None) => {
+    let Some(item_id) = parse_media_id(id) else {
+        return serve_unresolved_item_image(state, user_id, id, include_body, &q, request_headers)
+            .await;
+    };
+    match resolve_media_resource_kind_cached(&state.inner, item_id).await {
+        Ok(Some(emby_core::state::MediaResourceKind::Person)) | Ok(None) => {
             return serve_unresolved_item_image(
                 state,
                 user_id,
@@ -232,8 +239,9 @@ pub(super) async fn serve_image(
             )
             .await;
         }
+        Ok(Some(_)) => {}
         Err(error) => return error.into_response(),
-    };
+    }
 
     let owner = match require_image_owner_access(state, user_id, item_id).await {
         Ok(owner) => owner,
@@ -510,7 +518,7 @@ pub(super) struct ChapterImageAsset {
 pub(super) async fn serve_chapter_image(
     state: &ApiState,
     user_id: Uuid,
-    item_id: Uuid,
+    item_id: i64,
     index: i32,
     q: &ImageQuery,
     request_headers: &HeaderMap,
@@ -534,7 +542,7 @@ pub(super) async fn serve_chapter_image(
 
 pub(super) async fn chapter_image_asset(
     state: &ApiState,
-    item_id: Uuid,
+    item_id: i64,
     index: i32,
 ) -> AppResult<Option<ChapterImageAsset>> {
     let Some(index) = usize::try_from(index).ok() else {
@@ -637,7 +645,7 @@ pub(super) fn missing_owned_image_response_for_type(
 }
 
 pub(super) fn unresolved_item_image_response(id: &str, include_body: bool) -> Response {
-    let message = if id.parse::<i64>().is_ok() || Uuid::parse_str(id).is_ok() {
+    let message = if is_well_formed_media_id(id) {
         "Object reference not set to an instance of an object.".to_string()
     } else {
         "Unrecognized Guid format.".to_string()

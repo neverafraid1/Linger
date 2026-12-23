@@ -45,7 +45,7 @@ pub(super) async fn serve_item_file(
     id: String,
     enforce_download_policy: bool,
 ) -> AppResult<Response> {
-    let uid = parse_item_resource_id(&state, &id).await?;
+    let uid = parse_item_resource_id(&id)?;
     let row = require_item_access(&state, auth.user_id, uid).await?;
     if enforce_download_policy {
         if let Some(user_name) = crate::routes::access::policy_denied_user_name(

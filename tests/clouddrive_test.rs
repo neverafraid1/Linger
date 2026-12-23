@@ -410,22 +410,23 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
 
     let (admin_id, admin_token) = create_test_user_key(&pool, true).await;
     let (user_b_id, user_b_token) = create_test_user_key(&pool, false).await;
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type, paths) VALUES ($1, $2, 'tvshows', $3)")
-        .bind(library_id)
-        .bind(format!("cd2_lib_{library_id}"))
-        .bind(json!(["/media/115(10001)/TV"]))
-        .execute(&pool)
-        .await
-        .unwrap();
-    let mv_lib_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type, paths) VALUES ($1, $2, 'movies', $3)")
-        .bind(mv_lib_id)
-        .bind(format!("cd2_mv_{mv_lib_id}"))
-        .bind(json!(["/media/115(10001)/Movies"]))
-        .execute(&pool)
-        .await
-        .unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 = sqlx::query_scalar(
+        "INSERT INTO libraries (name, type, paths) VALUES ($1, 'tvshows', $2) RETURNING id",
+    )
+    .bind(format!("cd2_lib_{suffix}"))
+    .bind(json!(["/media/115(10001)/TV"]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mv_lib_id: i64 = sqlx::query_scalar(
+        "INSERT INTO libraries (name, type, paths) VALUES ($1, 'movies', $2) RETURNING id",
+    )
+    .bind(format!("cd2_mv_{suffix}"))
+    .bind(json!(["/media/115(10001)/Movies"]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
 
     // 1. Test connection with draft credentials before saving
     let test_res: Value = app
@@ -790,7 +791,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         .await
         .unwrap();
     let v4k_row = items::get_by_id(&pool, v4k_id).await.unwrap().unwrap();
-    let v4k_media_source_id = format!("mediasource_{}", v4k_row.public_id);
+    let v4k_media_source_id = format!("mediasource_{}", v4k_row.id);
 
     let count_before_4k = mock_state.prefetched_paths.lock().unwrap().len();
     let play_4k_resp = app
@@ -848,14 +849,15 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
     let pool = test_pool().await;
     let (user_id, token) = create_test_user_key(&pool, true).await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type, paths) VALUES ($1, $2, 'movies', $3)")
-        .bind(library_id)
-        .bind(format!("rename_preserve_{library_id}"))
-        .bind(json!(["/media/Movies"]))
-        .execute(&pool)
-        .await
-        .unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 = sqlx::query_scalar(
+        "INSERT INTO libraries (name, type, paths) VALUES ($1, 'movies', $2) RETURNING id",
+    )
+    .bind(format!("rename_preserve_{suffix}"))
+    .bind(json!(["/media/Movies"]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
 
     let old_path = "/media/Movies/Inception/Inception.mkv";
     let new_file_path = "/media/Movies/Inception/Inception (2010) 4K.mkv";
@@ -960,14 +962,14 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
     );
 
     // 4. Atomic orphan TV container pruning deletes empty synthetic Season/Series only
-    let tv_lib_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type, paths) VALUES ($1, $2, 'tvshows', $3)")
-        .bind(tv_lib_id)
-        .bind(format!("orphan_tv_{tv_lib_id}"))
-        .bind(json!(["/media/TV"]))
-        .execute(&pool)
-        .await
-        .unwrap();
+    let tv_lib_id: i64 = sqlx::query_scalar(
+        "INSERT INTO libraries (name, type, paths) VALUES ($1, 'tvshows', $2) RETURNING id",
+    )
+    .bind(format!("orphan_tv_{suffix}"))
+    .bind(json!(["/media/TV"]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let empty_series = items::insert(
         &pool,
         &MediaItemInsert {
@@ -1048,13 +1050,14 @@ async fn test_list_library_paths_under_prefix_escapes_wildcards_and_boundary() {
     let _app = TestApp::spawn().await;
     let pool = test_pool().await;
 
-    let library_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'tvshows')")
-        .bind(library_id)
-        .bind(format!("prefix_test_{library_id}"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id: i64 = sqlx::query_scalar(
+        "INSERT INTO libraries (name, type) VALUES ($1, 'tvshows') RETURNING id",
+    )
+    .bind(format!("prefix_test_{suffix}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
 
     for (name, path) in [
         ("match", "/media/100%_Show/S01/E01.mkv"),

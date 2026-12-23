@@ -606,7 +606,7 @@ impl ProviderBundle {
 #[allow(clippy::too_many_arguments)]
 pub async fn scrape_item_full(
     pool: &PgPool,
-    item_id: Uuid,
+    item_id: i64,
     name: &str,
     year: Option<i32>,
     item_type: &str,
@@ -1761,7 +1761,7 @@ fn is_metadata_field_locked(locked_fields: &serde_json::Value, field: &str) -> b
 
 async fn materialize_people(
     pool: &PgPool,
-    item_id: Uuid,
+    item_id: i64,
     metadata: &MetadataResult,
     sources: &[&ScrapeSource<'_>],
     cache_dir: &Path,
@@ -1984,7 +1984,7 @@ fn metadata_result_priority(
 
 async fn persist_series_episode_catalog(
     pool: &PgPool,
-    series_id: Uuid,
+    series_id: i64,
     sources: &[&ScrapeSource<'_>],
     merged: &MetadataResult,
     language: &str,
@@ -2372,7 +2372,7 @@ fn build_external_urls(meta: &MetadataResult, media_type: MediaType) -> serde_js
 #[allow(clippy::too_many_arguments)]
 async fn commit_remote_image(
     pool: &PgPool,
-    image_entity_id: Uuid,
+    image_entity_id: i64,
     media_path: Option<&Path>,
     item_type: &str,
     image_type: &str,
@@ -2492,7 +2492,7 @@ fn stable_tag(value: &str) -> String {
 
 async fn apply_local_images(
     pool: &PgPool,
-    item_id: Uuid,
+    item_id: i64,
     media_type: MediaType,
     media_path: Option<&Path>,
     local_image_paths: &[PathBuf],
@@ -2595,7 +2595,7 @@ fn named_image_type(stem: &str) -> Option<&'static str> {
 
 async fn image_external_id(
     pool: &PgPool,
-    item_id: Uuid,
+    item_id: i64,
     media_type: MediaType,
     provider_name: &str,
     merged: &MetadataResult,
@@ -2652,7 +2652,7 @@ pub fn image_requirements_satisfied(
 
 async fn existing_image_tags(
     pool: &PgPool,
-    item_id: Uuid,
+    item_id: i64,
 ) -> anyhow::Result<(HashMap<String, String>, Vec<String>)> {
     let Some((image_tags, backdrop_tags)) =
         emby_db::repo::images::get_entity_image_tags(pool, item_id).await?
@@ -2933,7 +2933,7 @@ async fn save_local_artwork_copy(
 #[allow(clippy::too_many_arguments)]
 pub async fn sync_library_tmdb_collection(
     pool: &PgPool,
-    library_id: Uuid,
+    library_id: i64,
     tmdb_collection_id: &str,
     fallback_name: Option<&str>,
     min_collection_items: usize,
@@ -3105,10 +3105,7 @@ pub async fn sync_library_tmdb_collection(
     Ok(())
 }
 
-async fn item_provider_ids(
-    pool: &PgPool,
-    item_id: Uuid,
-) -> anyhow::Result<HashMap<String, String>> {
+async fn item_provider_ids(pool: &PgPool, item_id: i64) -> anyhow::Result<HashMap<String, String>> {
     let value = sqlx::query_scalar::<_, serde_json::Value>(
         r#"SELECT entity.provider_ids
            FROM media_versions version
@@ -3124,7 +3121,7 @@ async fn item_provider_ids(
 
 async fn hierarchy_provider_key(
     pool: &PgPool,
-    item_id: Uuid,
+    item_id: i64,
     media_type: MediaType,
     provider_key: &str,
 ) -> anyhow::Result<Option<String>> {
@@ -3204,7 +3201,7 @@ fn provider_ids_json_to_map(value: &serde_json::Value) -> HashMap<String, String
 
 async fn apply_local_images_if_any(
     pool: &PgPool,
-    item_id: Uuid,
+    item_id: i64,
     media_type: MediaType,
     media_path: Option<&Path>,
     local_image_paths: &[PathBuf],
@@ -3229,11 +3226,11 @@ async fn apply_local_images_if_any(
 #[allow(clippy::too_many_arguments)]
 async fn try_reuse_canonical_target(
     pool: &PgPool,
-    item_id: Uuid,
-    current_entity_id: Uuid,
+    item_id: i64,
+    current_entity_id: i64,
     target_row: &MediaItemRow,
     incoming_provider_ids: &HashMap<String, String>,
-    expected_episode_coords: Option<(Uuid, i32, i32)>,
+    expected_episode_coords: Option<(i64, i32, i32)>,
     media_type: MediaType,
     media_path: Option<&Path>,
     local_image_paths: &[PathBuf],
@@ -3302,7 +3299,7 @@ async fn try_reuse_canonical_target(
 
 async fn propagate_extra_name_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    locked_ids: &[Uuid],
+    locked_ids: &[i64],
     extra_key: &str,
     new_name: &str,
 ) -> sqlx::Result<()> {
@@ -3310,7 +3307,7 @@ async fn propagate_extra_name_in_tx(
         return Ok(());
     }
     let updated_rows: Vec<(
-        Uuid,
+        i64,
         String,
         Option<String>,
         Option<String>,
@@ -3348,13 +3345,13 @@ async fn propagate_extra_name_in_tx(
 
 async fn propagate_series_name(
     pool: &PgPool,
-    series_id: Uuid,
+    series_id: i64,
     series_name: &str,
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
-    // Tier 2c: lock target entities in ascending UUID order before updating so
+    // Tier 2c: lock target entities in ascending ID order before updating so
     // name propagation never deadlocks against concurrent playstate/metadata writes.
-    let locked_ids: Vec<Uuid> = sqlx::query_scalar(
+    let locked_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM media_entities WHERE series_id = $1 ORDER BY id FOR UPDATE",
     )
     .bind(series_id)
@@ -3368,7 +3365,7 @@ async fn propagate_series_name(
 async fn refresh_entity_search_keys_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     rows: &[(
-        Uuid,
+        i64,
         String,
         Option<String>,
         Option<String>,
@@ -3397,7 +3394,7 @@ async fn refresh_entity_search_keys_tx(
         r#"UPDATE media_entities AS target
            SET search_text = updates.search_text,
                pinyin_sort_name = updates.pinyin_sort_name
-           FROM UNNEST($1::uuid[], $2::text[], $3::text[])
+           FROM UNNEST($1::bigint[], $2::text[], $3::text[])
                 AS updates(id, search_text, pinyin_sort_name)
            WHERE target.id = updates.id
              AND (
@@ -3415,21 +3412,21 @@ async fn refresh_entity_search_keys_tx(
 
 async fn propagate_season_name(
     pool: &PgPool,
-    season_id: Uuid,
+    season_id: i64,
     season_name: &str,
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     // Tier 2a -> Tier 2c: lock season version first, then all affected entities
-    // in ascending UUID order before updating.
-    let season_entity_id: Option<Uuid> =
+    // in ascending ID order before updating.
+    let season_entity_id: Option<i64> =
         sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1 FOR SHARE")
             .bind(season_id)
             .fetch_optional(&mut *tx)
             .await?;
-    let locked_ids: Vec<Uuid> = sqlx::query_scalar(
+    let locked_ids: Vec<i64> = sqlx::query_scalar(
         r#"SELECT id
              FROM media_entities
-            WHERE ($1::uuid IS NOT NULL AND id = $1)
+            WHERE ($1::bigint IS NOT NULL AND id = $1)
                OR season_id = $2
             ORDER BY id
             FOR UPDATE"#,
@@ -3922,7 +3919,7 @@ fn stage_image(
 /// 插入或更新 images 表（Entity 归属）
 async fn upsert_image(
     pool: &PgPool,
-    entity_id: Uuid,
+    entity_id: i64,
     image_type: &str,
     image_index: i32,
     path: &Path,
@@ -3948,7 +3945,7 @@ async fn upsert_image(
 async fn upsert_owned_image(
     pool: &PgPool,
     owner_type: &str,
-    owner_id: Uuid,
+    owner_id: i64,
     image_type: &str,
     image_index: i32,
     path: &Path,
@@ -3992,10 +3989,9 @@ mod decoupling_unit_tests {
 
     fn sample_row(item_type: &str) -> MediaItemRow {
         MediaItemRow {
-            id: Uuid::new_v4(),
-            public_id: 100,
-            entity_id: Uuid::new_v4(),
-            presentation_id: Uuid::new_v4(),
+            id: 100,
+            entity_id: 200,
+            presentation_id: 300,
             guid: None,
             etag: None,
             name: "Inception".into(),
@@ -4003,11 +3999,8 @@ mod decoupling_unit_tests {
             sort_name: None,
             r#type: item_type.into(),
             parent_id: None,
-            parent_public_id: None,
             series_id: None,
-            series_public_id: None,
             season_id: None,
-            season_public_id: None,
             index_number: None,
             parent_index_number: None,
             production_year: Some(2010),
@@ -4020,8 +4013,7 @@ mod decoupling_unit_tests {
             run_time_ticks: None,
             is_folder: false,
             path: Some("/movies/Inception.mkv".into()),
-            library_id: Uuid::new_v4(),
-            library_public_id: Some(10),
+            library_id: 10,
             overview: Some("A thief who steals corporate secrets.".into()),
             tagline: None,
             video_codec: None,

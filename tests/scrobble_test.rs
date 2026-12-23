@@ -583,54 +583,50 @@ async fn spawn_mock_upstream(
 
 async fn insert_test_movie(
     pool: &PgPool,
-    library_id: Uuid,
+    library_id: i64,
     name: &str,
     year: i32,
     tmdb: u64,
     runtime_ticks: i64,
-) -> (Uuid, i64) {
-    let entity_id = Uuid::new_v4();
-    let version_id = Uuid::new_v4();
+) -> i64 {
     let data_key = format!("movie:tmdb:{tmdb}");
     let provider_ids = json!({ "Tmdb": tmdb.to_string() });
-    sqlx::query(
+    let entity_id: i64 = sqlx::query_scalar(
         r#"INSERT INTO media_entities
-             (id, library_id, name, type, production_year, provider_ids, user_data_key)
-           VALUES ($1, $2, $3, 'Movie', $4, $5, $6)"#,
+             (library_id, name, type, production_year, provider_ids, user_data_key)
+           VALUES ($1, $2, 'Movie', $3, $4, $5)
+           RETURNING id"#,
     )
-    .bind(entity_id)
     .bind(library_id)
     .bind(name)
     .bind(year)
     .bind(&provider_ids)
     .bind(&data_key)
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .unwrap();
 
-    let presentation_id = Uuid::new_v4();
-    sqlx::query(
-        r#"INSERT INTO media_presentations (id, entity_id, library_id)
-           VALUES ($1, $2, $3)"#,
+    let presentation_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO media_presentations (entity_id, library_id)
+           VALUES ($1, $2)
+           RETURNING id"#,
     )
-    .bind(presentation_id)
     .bind(entity_id)
     .bind(library_id)
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .unwrap();
 
-    let public_id: i64 = sqlx::query_scalar(
+    let version_id: i64 = sqlx::query_scalar(
         r#"INSERT INTO media_versions
-             (id, entity_id, presentation_id, library_id, path, run_time_ticks)
-           VALUES ($1, $2, $3, $4, $5, $6)
-           RETURNING public_id"#,
+             (entity_id, presentation_id, library_id, path, run_time_ticks)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id"#,
     )
-    .bind(version_id)
     .bind(entity_id)
     .bind(presentation_id)
     .bind(library_id)
-    .bind(format!("/media/{name}-{version_id}.mkv"))
+    .bind(format!("/media/{name}-ent-{entity_id}.mkv"))
     .bind(runtime_ticks)
     .fetch_one(pool)
     .await
@@ -643,7 +639,7 @@ async fn insert_test_movie(
         .await
         .unwrap();
 
-    (version_id, public_id)
+    version_id
 }
 
 async fn build_scrobble_test_app() -> (
@@ -863,13 +859,11 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
         .create_and_login_user(&pool, &format!("sc_rt_{suffix}"), false)
         .await;
 
-    let (lib_main, _lib_main_pub) =
-        insert_test_library(&pool, &format!("Movies-{suffix}"), "movies").await;
-    let (lib_excl, lib_excl_pub) =
-        insert_test_library(&pool, &format!("Excluded-{suffix}"), "movies").await;
-    let (movie_id, movie_pub) =
+    let lib_main = insert_test_library(&pool, &format!("Movies-{suffix}"), "movies").await;
+    let lib_excl = insert_test_library(&pool, &format!("Excluded-{suffix}"), "movies").await;
+    let movie_id =
         insert_test_movie(&pool, lib_main, "The Matrix", 1999, 603, 81_600_000_000).await;
-    let (_excl_movie_id, excl_movie_pub) = insert_test_movie(
+    let excl_movie_id = insert_test_movie(
         &pool,
         lib_excl,
         "Secret Home Video",
@@ -907,7 +901,31 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
             .unwrap();
         assert_eq!(poll["Status"], "authorized");
 
-        // Enable favorites sync and exclude `lib_excl` using public ID.
+        // Passing a Movie ID (non-library resource) in ExcludedLibraryIds MUST return 400.
+        let bad_excl = app
+            .post(&format!("/Linlang/Scrobble/{provider}/Options"))
+            .header("X-Emby-Authorization", emby_auth_header(&token))
+            .json(&json!({
+                "Enabled": true,
+                "ScrobbleEnabled": true,
+                "SyncManualPlaystate": true,
+                "SyncFavorites": true,
+                "SyncCollection": true,
+                "ImportWatchedEnabled": true,
+                "ImportPlaybackProgress": true,
+                "SkipUnwatchedImport": true,
+                "ExcludedLibraryIds": [movie_id.to_string()]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_excl.status(),
+            StatusCode::BAD_REQUEST,
+            "Movie ID must be rejected in Scrobble ExcludedLibraryIds"
+        );
+
+        // Enable favorites sync and exclude `lib_excl` using numeric library ID.
         let opt = app
             .post(&format!("/Linlang/Scrobble/{provider}/Options"))
             .header("X-Emby-Authorization", emby_auth_header(&token))
@@ -920,7 +938,7 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
                 "ImportWatchedEnabled": true,
                 "ImportPlaybackProgress": true,
                 "SkipUnwatchedImport": true,
-                "ExcludedLibraryIds": [lib_excl_pub.to_string()]
+                "ExcludedLibraryIds": [lib_excl.to_string()]
             }))
             .send()
             .await
@@ -933,19 +951,19 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
     for (path, payload) in [
         (
             "/Sessions/Playing",
-            json!({ "ItemId": movie_pub.to_string(), "PositionTicks": 0, "PlaySessionId": "p1" }),
+            json!({ "ItemId": movie_id.to_string(), "PositionTicks": 0, "PlaySessionId": "p1" }),
         ),
         (
             "/Sessions/Playing/Progress",
-            json!({ "ItemId": movie_pub.to_string(), "PositionTicks": 40_800_000_000i64, "IsPaused": true, "PlaySessionId": "p1" }),
+            json!({ "ItemId": movie_id.to_string(), "PositionTicks": 40_800_000_000i64, "IsPaused": true, "PlaySessionId": "p1" }),
         ),
         (
             "/Sessions/Playing/Progress",
-            json!({ "ItemId": movie_pub.to_string(), "PositionTicks": 41_000_000_000i64, "IsPaused": false, "PlaySessionId": "p1" }),
+            json!({ "ItemId": movie_id.to_string(), "PositionTicks": 41_000_000_000i64, "IsPaused": false, "PlaySessionId": "p1" }),
         ),
         (
             "/Sessions/Playing/Stopped",
-            json!({ "ItemId": movie_pub.to_string(), "PositionTicks": 80_000_000_000i64, "PlaySessionId": "p1" }),
+            json!({ "ItemId": movie_id.to_string(), "PositionTicks": 80_000_000_000i64, "PlaySessionId": "p1" }),
         ),
     ] {
         let r = app
@@ -965,7 +983,7 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
     let r = app
         .post("/Sessions/Playing")
         .header("X-Emby-Authorization", emby_auth_header(&token))
-        .json(&json!({ "ItemId": excl_movie_pub.to_string(), "PositionTicks": 0, "PlaySessionId": "p2" }))
+        .json(&json!({ "ItemId": excl_movie_id.to_string(), "PositionTicks": 0, "PlaySessionId": "p2" }))
         .send()
         .await
         .unwrap();
@@ -989,7 +1007,7 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let r = app
-        .post(&format!("/Users/{user_id}/FavoriteItems/{}", eps[0].0))
+        .post(&format!("/Users/{user_id}/FavoriteItems/{}", eps[0]))
         .header("X-Emby-Authorization", emby_auth_header(&token))
         .send()
         .await
@@ -1083,12 +1101,12 @@ async fn test_scrobble_sync_pagination_resume_protection_and_token_refresh() {
         .create_and_login_user(&pool, &format!("sc_sync_{suffix}"), false)
         .await;
 
-    let (lib_id, _) = insert_test_library(&pool, &format!("SyncLib-{suffix}"), "movies").await;
-    let (rewatch_movie_id, _) =
+    let lib_id = insert_test_library(&pool, &format!("SyncLib-{suffix}"), "movies").await;
+    let rewatch_movie_id =
         insert_test_movie(&pool, lib_id, "Inception", 2010, 27205, 88_800_000_000).await;
-    let (paused_movie_id, _) =
+    let paused_movie_id =
         insert_test_movie(&pool, lib_id, "Interstellar", 2014, 157336, 100_000_000_000).await;
-    let (local_only_movie_id, _) =
+    let local_only_movie_id =
         insert_test_movie(&pool, lib_id, "Dune", 2021, 438631, 90_000_000_000).await;
     let (_, eps) = insert_test_series_and_episodes(
         &pool,
@@ -1255,14 +1273,14 @@ async fn test_scrobble_sync_pagination_resume_protection_and_token_refresh() {
 
     // Verify Specials S00E01 & S01E01 are marked played.
     assert!(
-        emby_db::repo::playstate::get(&pool, user_id, eps[0].0)
+        emby_db::repo::playstate::get(&pool, user_id, eps[0])
             .await
             .unwrap()
             .unwrap()
             .played
     );
     assert!(
-        emby_db::repo::playstate::get(&pool, user_id, eps[1].0)
+        emby_db::repo::playstate::get(&pool, user_id, eps[1])
             .await
             .unwrap()
             .unwrap()
@@ -1282,7 +1300,7 @@ async fn test_scrobble_sync_pagination_resume_protection_and_token_refresh() {
     assert_eq!(second_import["SkippedUnchanged"], true);
 
     // 3. ForceFull=true omits If-None-Match so a newly added movie still matches!
-    let (new_movie_id, _) =
+    let new_movie_id =
         insert_test_movie(&pool, lib_id, "Inception Copy", 2010, 27205, 88_800_000_000).await;
     let _ = new_movie_id;
     let force_import: Value = app
@@ -1383,7 +1401,7 @@ async fn test_scrobble_sync_pagination_resume_protection_and_token_refresh() {
         .unwrap();
     assert_eq!(fail_resp.status(), StatusCode::BAD_GATEWAY);
     assert!(
-        emby_db::repo::playstate::get(&pool, user_id, eps[0].0)
+        emby_db::repo::playstate::get(&pool, user_id, eps[0])
             .await
             .unwrap()
             .unwrap()
@@ -1405,7 +1423,7 @@ async fn test_scrobble_sync_pagination_resume_protection_and_token_refresh() {
         .unwrap();
     assert_eq!(fail_p2.status(), StatusCode::BAD_GATEWAY);
     assert!(
-        emby_db::repo::playstate::get(&pool, user_id, eps[1].0)
+        emby_db::repo::playstate::get(&pool, user_id, eps[1])
             .await
             .unwrap()
             .unwrap()
@@ -1464,10 +1482,10 @@ async fn test_scrobble_import_protects_manual_unplayed_advances_force_full_curso
     let (_other_user_id, other_token, _) = app
         .create_and_login_user(&pool, &format!("sc_other_{suffix}"), false)
         .await;
-    let (lib_id, _lib_pub) =
+    let lib_id =
         insert_test_library(&pool, &format!("ScrobbleProtectMovies-{suffix}"), "movies").await;
 
-    let (unplayed_movie_id, unplayed_movie_pub) = insert_test_movie(
+    let unplayed_movie_id = insert_test_movie(
         &pool,
         lib_id,
         "Manual Unplayed Film",
@@ -1476,7 +1494,7 @@ async fn test_scrobble_import_protects_manual_unplayed_advances_force_full_curso
         100_000_000_000,
     )
     .await;
-    let (bad_prog_movie_id, _bad_prog_pub) = insert_test_movie(
+    let bad_prog_movie_id = insert_test_movie(
         &pool,
         lib_id,
         "Bad Progress Film",
@@ -1506,7 +1524,7 @@ async fn test_scrobble_import_protects_manual_unplayed_advances_force_full_curso
         .unwrap();
     let unplay_resp = app
         .delete(&format!(
-            "/Users/{}/PlayedItems/{unplayed_movie_pub}",
+            "/Users/{}/PlayedItems/{unplayed_movie_id}",
             user_id.simple()
         ))
         .header("X-Emby-Authorization", emby_auth_header(&token))

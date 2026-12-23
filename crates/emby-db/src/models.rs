@@ -13,26 +13,22 @@ use uuid::Uuid;
 #[derive(Debug, Clone, FromRow)]
 pub struct MediaItemRow {
     /// Externally addressable playable/version record.
-    pub id: Uuid,
-    pub public_id: i64,
+    pub id: i64,
     /// Canonical work that owns this version's shared metadata.
-    pub entity_id: Uuid,
+    pub entity_id: i64,
     /// Scanner-local presentation group. Distinct directories may retain
     /// separate presentation records while one canonical `entity_id` remains
     /// the single client-visible movie with selectable versions.
-    pub presentation_id: Uuid,
+    pub presentation_id: i64,
     pub guid: Option<String>,
     pub etag: Option<String>,
     pub name: String,
     pub original_title: Option<String>,
     pub sort_name: Option<String>,
     pub r#type: String,
-    pub parent_id: Option<Uuid>,
-    pub parent_public_id: Option<i64>,
-    pub series_id: Option<Uuid>,
-    pub series_public_id: Option<i64>,
-    pub season_id: Option<Uuid>,
-    pub season_public_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub series_id: Option<i64>,
+    pub season_id: Option<i64>,
     pub index_number: Option<i32>,
     pub parent_index_number: Option<i32>,
     pub production_year: Option<i32>,
@@ -45,8 +41,7 @@ pub struct MediaItemRow {
     pub run_time_ticks: Option<i64>,
     pub is_folder: bool,
     pub path: Option<String>,
-    pub library_id: Uuid,
-    pub library_public_id: Option<i64>,
+    pub library_id: i64,
     pub overview: Option<String>,
     pub tagline: Option<String>,
     pub video_codec: Option<String>,
@@ -131,12 +126,12 @@ impl MediaItemRow {
             .filter(|v| !v.is_empty())
             .map(str::to_string);
         emby_core::webhook::DeletedItemSummary {
-            public_id: self.public_id,
+            id: self.id,
             name: self.name.clone(),
             item_type: self.r#type.clone(),
             path: self.path.clone(),
-            series_id: self.series_public_id,
-            season_id: self.season_public_id,
+            series_id: self.series_id,
+            season_id: self.season_id,
             series_name,
             parent_index_number: self.parent_index_number,
             index_number: self.index_number,
@@ -189,8 +184,7 @@ pub struct UserItemDataRow {
 
 #[derive(Debug, Clone, FromRow)]
 pub struct LibraryRow {
-    pub id: Uuid,
-    pub public_id: i64,
+    pub id: i64,
     pub name: String,
     pub r#type: String,
     pub paths: JsonValue,
@@ -214,7 +208,7 @@ pub struct SessionRow {
     pub app_version: Option<String>,
     pub remote_end_point: Option<String>,
     pub last_activity_date: DateTime<Utc>,
-    pub now_playing_item_id: Option<Uuid>,
+    pub now_playing_item_id: Option<i64>,
     pub now_playing_position_ticks: Option<i64>,
     pub is_active: bool,
     pub capabilities: JsonValue,
@@ -246,8 +240,7 @@ pub struct DeviceRow {
 
 #[derive(Debug, Clone, FromRow)]
 pub struct PlaylistRow {
-    pub id: Uuid,
-    pub public_id: i64,
+    pub id: i64,
     pub name: String,
     pub user_id: Uuid,
     pub media_type: Option<String>,
@@ -256,11 +249,11 @@ pub struct PlaylistRow {
 
 #[derive(Debug, Clone, FromRow)]
 pub struct PlaylistItemRow {
-    pub playlist_id: Uuid,
+    pub playlist_id: i64,
     pub entry_id: i64,
     pub data_key: String,
     #[sqlx(default)]
-    pub item_id: Option<Uuid>,
+    pub item_id: Option<i64>,
     pub sort_order: i32,
 }
 
@@ -270,8 +263,7 @@ pub struct PlaylistItemRow {
 
 #[derive(Debug, Clone, FromRow)]
 pub struct CollectionRow {
-    pub id: Uuid,
-    pub public_id: i64,
+    pub id: i64,
     pub name: String,
     pub user_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
@@ -284,16 +276,30 @@ pub struct CollectionRow {
 }
 
 // ============================================================
-// images
+// images / user_images
 // ============================================================
 
 #[derive(Debug, Clone, FromRow)]
 pub struct ImageRow {
-    pub id: Uuid,
+    pub id: i64,
     #[sqlx(rename = "owner_id")]
-    pub item_id: Uuid,
+    pub item_id: i64,
     #[sqlx(default)]
     pub owner_type: Option<String>,
+    pub image_type: String,
+    pub image_index: i32,
+    pub path: String,
+    pub tag: String,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub size: Option<i64>,
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserImageRow {
+    pub id: i64,
+    pub user_id: Uuid,
     pub image_type: String,
     pub image_index: i32,
     pub path: String,
@@ -315,8 +321,7 @@ pub struct ActivityLogRow {
     pub r#type: String,
     pub user_id: Option<Uuid>,
     pub activity_user_id: Option<i64>,
-    pub item_id: Option<Uuid>,
-    pub item_public_id: Option<i64>,
+    pub item_id: Option<i64>,
     pub date: DateTime<Utc>,
     pub severity: String,
     pub short_overview: Option<String>,
@@ -355,7 +360,7 @@ pub struct UserNotificationRow {
     pub user_id: Option<Uuid>,
     pub user_ids: Vec<Uuid>,
     pub device_ids: Vec<String>,
-    pub library_ids: Vec<Uuid>,
+    pub library_ids: Vec<i64>,
     pub event_ids: Vec<String>,
     pub is_self_notification: bool,
     pub group_items: bool,
@@ -385,7 +390,7 @@ pub struct UserScrobbleAccountRow {
     pub import_watched_enabled: bool,
     pub import_playback_progress: bool,
     pub skip_unwatched_import: bool,
-    pub excluded_library_ids: Vec<Uuid>,
+    pub excluded_library_ids: Vec<i64>,
     pub binding_version: i64,
     pub last_activities: JsonValue,
     pub last_etags: JsonValue,

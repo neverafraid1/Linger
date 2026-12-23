@@ -7,8 +7,8 @@ use uuid::Uuid;
 #[allow(clippy::too_many_arguments)]
 pub async fn count_by_type_for_user_in_libraries(
     pool: &PgPool,
-    library_id: Option<Uuid>,
-    library_ids: Option<&[Uuid]>,
+    library_id: Option<i64>,
+    library_ids: Option<&[i64]>,
     user_id: Option<Uuid>,
     is_favorite: Option<bool>,
     parental_rating_limit: Option<i32>,
@@ -31,8 +31,8 @@ pub async fn count_by_type_for_user_in_libraries(
         let rows: Vec<(String, i64)> = sqlx::query_as(
             r#"SELECT item_type, SUM(item_count)::BIGINT
                FROM library_item_counts
-               WHERE ($1::uuid IS NULL OR library_id = $1)
-                 AND ($2::uuid[] IS NULL OR library_id = ANY($2))
+               WHERE ($1::bigint IS NULL OR library_id = $1)
+                 AND ($2::bigint[] IS NULL OR library_id = ANY($2))
                GROUP BY item_type"#,
         )
         .bind(library_id)
@@ -115,15 +115,15 @@ pub async fn count_by_type_for_user_in_libraries(
 /// count rather than summing a partial subset of libraries.
 pub(super) async fn has_complete_library_item_counts(
     pool: &PgPool,
-    library_id: Option<Uuid>,
-    library_ids: Option<&[Uuid]>,
+    library_id: Option<i64>,
+    library_ids: Option<&[i64]>,
 ) -> AppResult<bool> {
     let missing: bool = sqlx::query_scalar(
         r#"SELECT EXISTS (
                SELECT 1
                  FROM libraries l
-                WHERE ($1::uuid IS NULL OR l.id = $1)
-                  AND ($2::uuid[] IS NULL OR l.id = ANY($2))
+                WHERE ($1::bigint IS NULL OR l.id = $1)
+                  AND ($2::bigint[] IS NULL OR l.id = ANY($2))
                   AND NOT EXISTS (
                       SELECT 1 FROM library_item_counts c WHERE c.library_id = l.id
                   )
@@ -141,7 +141,7 @@ pub(super) async fn has_complete_library_item_counts(
 
 /// Refreshes the compact per-library counts after scanner maintenance. This is
 /// deliberately a background operation so `/Items/Counts` stays constant-time.
-pub async fn refresh_library_item_counts(pool: &PgPool, library_id: Uuid) -> AppResult<()> {
+pub async fn refresh_library_item_counts(pool: &PgPool, library_id: i64) -> AppResult<()> {
     sqlx::query("SELECT refresh_library_item_counts($1)")
         .bind(library_id)
         .execute(pool)

@@ -470,12 +470,11 @@ async fn delete_user_and_images_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
 ) -> AppResult<Vec<String>> {
-    let removed_images: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM images WHERE owner_type = 'User' AND owner_id = $1 RETURNING path",
-    )
-    .bind(id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let removed_images: Vec<String> =
+        sqlx::query_scalar("DELETE FROM user_images WHERE user_id = $1 RETURNING path")
+            .bind(id)
+            .fetch_all(&mut **tx)
+            .await?;
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(id)
         .execute(&mut **tx)

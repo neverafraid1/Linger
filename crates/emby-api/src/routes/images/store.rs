@@ -25,7 +25,7 @@ pub(super) async fn validate_and_measure_image(
 pub(crate) async fn save_image_bytes(
     state: &ApiState,
     owner_type: &'static str,
-    owner_id: Uuid,
+    owner_id: i64,
     image_type: &str,
     index: impl Into<Option<i32>>,
     body: &[u8],
@@ -112,10 +112,73 @@ pub(crate) async fn save_image_bytes(
     Ok(())
 }
 
+pub(crate) async fn save_user_image_bytes(
+    state: &ApiState,
+    user_id: Uuid,
+    image_type: &str,
+    index: impl Into<Option<i32>>,
+    body: &[u8],
+    content_type: Option<&str>,
+) -> AppResult<()> {
+    if body.is_empty() {
+        return Err(AppError::ValidationError("Image payload is empty".into()));
+    }
+    if body.len() as u64 > MAX_STORED_IMAGE_BYTES {
+        return Err(AppError::ValidationError(
+            "Image exceeds the 64 MiB storage limit".into(),
+        ));
+    }
+    let image_type = canonical_image_type(image_type);
+    let image_type = image_type.as_str();
+    let index = index.into().unwrap_or(0);
+    let format = content_type
+        .and_then(format_from_content_type)
+        .unwrap_or_else(|| infer_image_format(body));
+    let existing =
+        emby_db::repo::images::get_user_image_path_and_tag(&state.db, user_id, image_type, index)
+            .await?;
+    if let Some((path, tag)) = &existing
+        && *tag == emby_metadata::images::image_content_tag(body)
+        && tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Ok(());
+    }
+    let (width, height) = validate_and_measure_image(state, body).await?;
+    let stored = emby_metadata::images::store_image_blob(
+        &state.config.cache_dir,
+        body,
+        content_type,
+        Some(format),
+    )
+    .await?;
+    let image_path_string = stored.path.to_string_lossy().into_owned();
+    emby_db::repo::images::upsert_user_image(
+        &state.db,
+        user_id,
+        image_type,
+        Some(index),
+        &image_path_string,
+        &stored.tag,
+        width,
+        height,
+        stored.size,
+        &stored.format,
+    )
+    .await?;
+    if let Some((old_path, _)) = existing
+        && old_path != image_path_string
+    {
+        remove_unreferenced_image_paths(state, &[old_path]).await;
+    }
+    Ok(())
+}
+
 pub(super) async fn delete_image_rows(
     state: &ApiState,
     owner_type: &'static str,
-    owner_id: Uuid,
+    owner_id: i64,
     image_type: &str,
     index: Option<i32>,
 ) -> AppResult<()> {
@@ -163,8 +226,8 @@ pub(crate) async fn remove_unreferenced_image_paths(state: &ApiState, paths: &[S
 pub(super) async fn image_storage_owner(
     state: &ApiState,
     owner_type: &'static str,
-    owner_id: Uuid,
-) -> AppResult<(&'static str, Uuid)> {
+    owner_id: i64,
+) -> AppResult<(&'static str, i64)> {
     if owner_type != "Item" {
         return Ok((owner_type, owner_id));
     }
@@ -230,88 +293,49 @@ pub(super) fn infer_image_format(body: &[u8]) -> &'static str {
     }
 }
 
-pub(super) async fn resolve_image_owner_result(
-    state: &ApiState,
-    id: Uuid,
-) -> AppResult<ImageOwner> {
-    if let Some(item) = emby_db::repo::items::get_by_id(&state.db, id).await? {
-        return Ok(ImageOwner {
-            storage_type: "Entity",
-            storage_id: item.entity_id,
-            item_id: Some(id),
-        });
-    }
-    if emby_db::repo::libraries::get_by_id(&state.db, id)
-        .await?
-        .is_some()
-    {
-        return Ok(ImageOwner {
+pub(super) async fn resolve_image_owner_result(state: &ApiState, id: i64) -> AppResult<ImageOwner> {
+    let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
+    match resolve_media_resource_kind_cached(&state.inner, id).await? {
+        Some(emby_core::state::MediaResourceKind::MediaVersion) => {
+            let item = emby_db::repo::items::get_by_id(&state.db, id)
+                .await?
+                .ok_or_else(not_found)?;
+            Ok(ImageOwner {
+                storage_type: "Entity",
+                storage_id: item.entity_id,
+                item_id: Some(id),
+            })
+        }
+        Some(emby_core::state::MediaResourceKind::Library) => Ok(ImageOwner {
             storage_type: "Library",
             storage_id: id,
             item_id: None,
-        });
-    }
-    if emby_db::repo::collections::get_by_id(&state.db, id)
-        .await?
-        .is_some()
-    {
-        return Ok(ImageOwner {
+        }),
+        Some(emby_core::state::MediaResourceKind::Collection) => Ok(ImageOwner {
             storage_type: "Collection",
             storage_id: id,
             item_id: None,
-        });
-    }
-    if crate::routes::taxonomy::genre_owner_by_id(state, id)
-        .await?
-        .is_some()
-    {
-        return Ok(ImageOwner {
+        }),
+        Some(emby_core::state::MediaResourceKind::Genre) => Ok(ImageOwner {
             storage_type: "Genre",
             storage_id: id,
             item_id: None,
-        });
-    }
-    if emby_db::repo::people::get_by_id(&state.db, id)
-        .await?
-        .is_some()
-    {
-        return Ok(ImageOwner {
+        }),
+        Some(emby_core::state::MediaResourceKind::Person) => Ok(ImageOwner {
             storage_type: "Person",
             storage_id: id,
             item_id: None,
-        });
+        }),
+        Some(emby_core::state::MediaResourceKind::Playlist) | None => Err(not_found()),
     }
-    Err(AppError::NotFound(format!(
-        "Item or library {id} not found"
-    )))
 }
 
 pub(super) async fn resolve_image_owner_from_str(
     state: &ApiState,
     id: &str,
 ) -> AppResult<ImageOwner> {
-    if let Some(resolved) = resolve_media_resource_id_cached(&state.inner, id).await? {
-        return resolve_image_owner_result(state, resolved).await;
-    }
-    if let Ok(uuid) = Uuid::parse_str(id)
-        && emby_db::repo::people::get_by_id(&state.db, uuid)
-            .await?
-            .is_some()
-    {
-        return Ok(ImageOwner {
-            storage_type: "Person",
-            storage_id: uuid,
-            item_id: None,
-        });
-    }
-    if let Ok(public_id) = id.parse::<i64>()
-        && let Some(person) = emby_db::repo::people::get_by_public_id(&state.db, public_id).await?
-    {
-        return Ok(ImageOwner {
-            storage_type: "Person",
-            storage_id: person.id,
-            item_id: None,
-        });
+    if let Some(parsed) = parse_media_id(id) {
+        return resolve_image_owner_result(state, parsed).await;
     }
     if let Some(person) = emby_db::repo::people::get_by_identity(&state.db, id).await? {
         return Ok(ImageOwner {
@@ -323,33 +347,17 @@ pub(super) async fn resolve_image_owner_from_str(
     Err(AppError::ValidationError("Invalid item ID".into()))
 }
 
-pub(super) async fn parse_image_owner_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    resolve_media_resource_id_cached(&state.inner, id)
-        .await?
-        .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
+pub(super) fn parse_image_owner_id(id: &str) -> AppResult<i64> {
+    parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
 }
 
 pub(super) async fn require_image_owner_access(
     state: &ApiState,
     user_id: Uuid,
-    id: Uuid,
+    id: i64,
 ) -> AppResult<ImageOwner> {
     let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
-    let kind = match state.inner.media_resource_kinds.get(&id).map(|k| *k) {
-        Some(kind) => Some(kind),
-        None => {
-            let resolved =
-                emby_db::repo::public_ids::resolve_resource_by_uuid(&state.db, id).await?;
-            if let Some(resource) = resolved {
-                state
-                    .inner
-                    .cache_media_resource_kind(resource.id, resource.kind);
-                Some(resource.kind)
-            } else {
-                None
-            }
-        }
-    };
+    let kind = resolve_media_resource_kind_cached(&state.inner, id).await?;
 
     match kind {
         Some(emby_core::state::MediaResourceKind::MediaVersion) => {
@@ -394,20 +402,15 @@ pub(super) async fn require_image_owner_access(
                 Err(not_found())
             }
         }
-        Some(emby_core::state::MediaResourceKind::Playlist) => Err(not_found()),
-        None => {
-            if crate::routes::taxonomy::genre_owner_by_id(state, id)
-                .await?
-                .is_some()
-            {
-                Ok(ImageOwner {
-                    storage_type: "Genre",
-                    storage_id: id,
-                    item_id: None,
-                })
-            } else {
-                Err(not_found())
-            }
-        }
+        Some(emby_core::state::MediaResourceKind::Genre) => Ok(ImageOwner {
+            storage_type: "Genre",
+            storage_id: id,
+            item_id: None,
+        }),
+        Some(
+            emby_core::state::MediaResourceKind::Playlist
+            | emby_core::state::MediaResourceKind::Person,
+        )
+        | None => Err(not_found()),
     }
 }

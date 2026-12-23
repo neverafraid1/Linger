@@ -19,6 +19,7 @@ use super::access::{UserAccessContext, parse_emby_path_user_id, visible_library_
 use super::images::library_primary_image_tags;
 use super::library::collection_folder_base_item;
 use crate::middleware::auth::AuthenticatedUser;
+use crate::resource_ids::parse_media_id;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -59,7 +60,7 @@ async fn get_user_views(
     let (libs, displayed_view_ids) = ordered_visible_libraries(&state, user_id).await?;
     let cache_key = format!(
         "user-views:{user_id}:libraries={}",
-        crate::state::hash_uuid_list(&displayed_view_ids)
+        crate::state::hash_id_list(&displayed_view_ids)
     );
     // A client often asks for views from several startup components. Keep a
     // cache miss to one libraries/images query per visible-library set.
@@ -106,7 +107,15 @@ const LIBRARY_DISPLAY_ORDER_KEY: &str = "LinlangLibraryDisplayOrder";
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 struct LibraryDisplayPreferencesBody {
+    #[serde(
+        default,
+        deserialize_with = "crate::resource_ids::deserialize_media_id_vec"
+    )]
     ordered_views: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::resource_ids::deserialize_media_id_vec"
+    )]
     display_order: Vec<String>,
 }
 
@@ -127,11 +136,7 @@ async fn user_configuration(state: &ApiState, user_id: Uuid) -> AppResult<Value>
         .configuration)
 }
 
-fn compact_library_id(id: Uuid) -> String {
-    id.simple().to_string()
-}
-
-fn configured_view_order(configuration: &Value) -> (bool, Vec<Uuid>) {
+fn configured_view_order(configuration: &Value) -> (bool, Vec<i64>) {
     let configured = configuration
         .get("LinlangLibraryDisplayConfigured")
         .and_then(Value::as_bool)
@@ -142,8 +147,7 @@ fn configured_view_order(configuration: &Value) -> (bool, Vec<Uuid>) {
     let mut seen = HashSet::new();
     let ordered = values
         .iter()
-        .filter_map(Value::as_str)
-        .filter_map(|value| Uuid::parse_str(value).ok())
+        .filter_map(crate::resource_ids::parse_json_media_id)
         .filter(|id| seen.insert(*id))
         .collect::<Vec<_>>();
     // Existing Emby configurations use a nonempty OrderedViews field without
@@ -151,7 +155,7 @@ fn configured_view_order(configuration: &Value) -> (bool, Vec<Uuid>) {
     (configured || !values.is_empty(), ordered)
 }
 
-fn configured_library_display_order(configuration: &Value) -> Vec<Uuid> {
+fn configured_library_display_order(configuration: &Value) -> Vec<i64> {
     let Some(values) = configuration
         .get(LIBRARY_DISPLAY_ORDER_KEY)
         .and_then(Value::as_array)
@@ -161,13 +165,12 @@ fn configured_library_display_order(configuration: &Value) -> Vec<Uuid> {
     let mut seen = HashSet::new();
     values
         .iter()
-        .filter_map(Value::as_str)
-        .filter_map(|value| Uuid::parse_str(value).ok())
+        .filter_map(crate::resource_ids::parse_json_media_id)
         .filter(|id| seen.insert(*id))
         .collect()
 }
 
-fn complete_library_order(order: Vec<Uuid>, available: &[Uuid]) -> Vec<Uuid> {
+fn complete_library_order(order: Vec<i64>, available: &[i64]) -> Vec<i64> {
     let available_set = available.iter().copied().collect::<HashSet<_>>();
     let mut seen = HashSet::new();
     let mut order = order
@@ -179,7 +182,7 @@ fn complete_library_order(order: Vec<Uuid>, available: &[Uuid]) -> Vec<Uuid> {
     order
 }
 
-fn complete_library_display_order(configuration: &Value, available: &[Uuid]) -> Vec<Uuid> {
+fn complete_library_display_order(configuration: &Value, available: &[i64]) -> Vec<i64> {
     let configured = configured_library_display_order(configuration);
     let legacy_visible_order = configured_view_order(configuration).1;
     complete_library_order(
@@ -194,9 +197,9 @@ fn complete_library_display_order(configuration: &Value, available: &[Uuid]) -> 
 
 fn order_displayed_libraries(
     libraries: Vec<emby_db::models::LibraryRow>,
-    allowed: &HashSet<Uuid>,
+    allowed: &HashSet<i64>,
     configuration: &Value,
-) -> (Vec<emby_db::models::LibraryRow>, Vec<Uuid>) {
+) -> (Vec<emby_db::models::LibraryRow>, Vec<i64>) {
     let visible = libraries
         .into_iter()
         .filter(|library| allowed.contains(&library.id))
@@ -208,7 +211,7 @@ fn order_displayed_libraries(
         let ids = visible.iter().map(|library| library.id).collect();
         return (visible, ids);
     }
-    let mut by_id: HashMap<Uuid, emby_db::models::LibraryRow> = visible
+    let mut by_id: HashMap<i64, emby_db::models::LibraryRow> = visible
         .into_iter()
         .map(|library| (library.id, library))
         .collect();
@@ -231,7 +234,7 @@ async fn get_library_display_preferences(
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
     let configuration = user_configuration(&state, user_id).await?;
-    let allowed: HashSet<Uuid> = visible_library_ids(&state, user_id)
+    let allowed: HashSet<i64> = visible_library_ids(&state, user_id)
         .await?
         .into_iter()
         .collect();
@@ -256,26 +259,26 @@ async fn get_library_display_preferences(
         .collect::<Vec<_>>();
     Ok(Json(json!({
         "Items": items.into_iter().map(|library| json!({
-            "Id": library.public_id.to_string(),
-            "Guid": compact_library_id(library.id),
+            "Id": library.id.to_string(),
+            "Guid": library.id.to_string(),
             "Name": library.name,
             "CollectionType": library.r#type,
         })).collect::<Vec<_>>(),
-        "OrderedViews": shown_ids.into_iter().map(compact_library_id).collect::<Vec<_>>(),
-        "DisplayOrder": display_order.into_iter().map(compact_library_id).collect::<Vec<_>>(),
+        "OrderedViews": shown_ids.into_iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+        "DisplayOrder": display_order.into_iter().map(|id| id.to_string()).collect::<Vec<_>>(),
     })))
 }
 
 fn parse_library_display_ids(
     values: Vec<String>,
     field: &str,
-    allowed: &HashSet<Uuid>,
-) -> AppResult<Vec<Uuid>> {
+    allowed: &HashSet<i64>,
+) -> AppResult<Vec<i64>> {
     let mut seen = HashSet::new();
     let mut ids = Vec::with_capacity(values.len());
     for value in values {
-        let id = Uuid::parse_str(&value).map_err(|_| {
-            AppError::ValidationError(format!("{field} must contain library GUIDs"))
+        let id = parse_media_id(&value).ok_or_else(|| {
+            AppError::ValidationError(format!("{field} must contain library IDs"))
         })?;
         if !allowed.contains(&id) {
             return Err(AppError::Forbidden(
@@ -300,7 +303,7 @@ async fn update_library_display_preferences(
 ) -> AppResult<impl IntoResponse> {
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
-    let allowed: HashSet<Uuid> = visible_library_ids(&state, user_id)
+    let allowed: HashSet<i64> = visible_library_ids(&state, user_id)
         .await?
         .into_iter()
         .collect();
@@ -337,7 +340,7 @@ async fn update_library_display_preferences(
                 json!(
                     ordered
                         .into_iter()
-                        .map(compact_library_id)
+                        .map(|id| id.to_string())
                         .collect::<Vec<_>>()
                 ),
             );
@@ -346,7 +349,7 @@ async fn update_library_display_preferences(
                 json!(
                     display_order
                         .into_iter()
-                        .map(compact_library_id)
+                        .map(|id| id.to_string())
                         .collect::<Vec<_>>()
                 ),
             );
@@ -363,10 +366,10 @@ async fn update_library_display_preferences(
 async fn ordered_visible_libraries(
     state: &ApiState,
     user_id: Uuid,
-) -> AppResult<(Vec<emby_db::models::LibraryRow>, Vec<Uuid>)> {
+) -> AppResult<(Vec<emby_db::models::LibraryRow>, Vec<i64>)> {
     let visible_library_ids = visible_library_ids(state, user_id).await?;
     let configuration = user_configuration(state, user_id).await?;
-    let allowed: HashSet<Uuid> = visible_library_ids.into_iter().collect();
+    let allowed: HashSet<i64> = visible_library_ids.into_iter().collect();
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     Ok(order_displayed_libraries(
         libraries,
@@ -449,7 +452,7 @@ async fn get_home_sections(
         );
         if let Some(obj) = section.as_object_mut() {
             obj.insert("CollectionType".into(), json!(lib.r#type));
-            obj.insert("ParentId".into(), json!(lib.public_id.to_string()));
+            obj.insert("ParentId".into(), json!(lib.id.to_string()));
             obj.insert("ParentItem".into(), parent_item);
         }
         sections.push(section);
@@ -842,11 +845,11 @@ mod tests {
     }
 
     #[test]
-    fn order_is_deduplicated_and_accepts_compact_guids() {
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
+    fn order_is_deduplicated_and_accepts_decimal_library_ids() {
+        let first = 10_i64;
+        let second = 11_i64;
         let (configured, order) = configured_view_order(&json!({
-            "OrderedViews": [first.simple().to_string(), second.to_string(), first.to_string()],
+            "OrderedViews": [first.to_string(), second.to_string(), first.to_string()],
         }));
         assert!(configured);
         assert_eq!(order, vec![first, second]);
@@ -854,9 +857,9 @@ mod tests {
 
     #[test]
     fn hidden_library_keeps_its_position_in_complete_display_order() {
-        let first = Uuid::new_v4();
-        let hidden = Uuid::new_v4();
-        let last = Uuid::new_v4();
+        let first = 10_i64;
+        let hidden = 11_i64;
+        let last = 12_i64;
         let available = vec![first, hidden, last];
         let configuration = json!({
             "LinlangLibraryDisplayOrder": [first.to_string(), hidden.to_string(), last.to_string()],
@@ -875,9 +878,9 @@ mod tests {
 
     #[test]
     fn legacy_visible_order_seeds_the_complete_display_order() {
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
-        let hidden = Uuid::new_v4();
+        let first = 10_i64;
+        let second = 11_i64;
+        let hidden = 12_i64;
         let available = vec![first, second, hidden];
 
         assert_eq!(
@@ -885,6 +888,10 @@ mod tests {
                 &json!({ "OrderedViews": [second.to_string(), first.to_string()] }),
                 &available,
             ),
+            vec![second, first, hidden]
+        );
+        assert_eq!(
+            complete_library_display_order(&json!({ "OrderedViews": [second, first] }), &available,),
             vec![second, first, hidden]
         );
     }

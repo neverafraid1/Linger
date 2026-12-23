@@ -757,12 +757,7 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
     assert!(logs_q_val["TotalRecordCount"].is_number());
 
     // 3. Parent Series artwork inheritance on Season/Episode + Episode aspect ratio + MimeType
-    let series_pub = emby_db::repo::items::get_by_id(&pool, series_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
+    let series_pub = series_id.to_string();
 
     let seasons_resp = app
         .get(&format!("/Shows/{series_id}/Seasons?UserId={user_id}"))
@@ -902,18 +897,8 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
     .await
     .unwrap();
 
-    let mv_lib_pub = emby_db::repo::libraries::get_by_id(&pool, mv_lib)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
-    let tv_lib_pub = emby_db::repo::libraries::get_by_id(&pool, tv_lib)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
+    let mv_lib_pub = mv_lib.to_string();
+    let tv_lib_pub = tv_lib.to_string();
 
     let movie_action = emby_db::repo::items::insert(
         &pool,
@@ -1185,12 +1170,7 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
         )
         .await
         .unwrap();
-        let pub_id = emby_db::repo::items::get_by_id(&pool, ep_uuid)
-            .await
-            .unwrap()
-            .unwrap()
-            .public_id
-            .to_string();
+        let pub_id = ep_uuid.to_string();
         ep_pub_ids.push(pub_id);
     }
 
@@ -1348,12 +1328,7 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
     );
 
     // 3. ItemsQuery filter bar: Is4K, MinCommunityRating, NameStartsWith, ExcludeItemIds, VideoCodecs, Containers
-    let mv_action_pub = emby_db::repo::items::get_by_id(&pool, movie_action)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
+    let mv_action_pub = movie_action.to_string();
     for (qs, expected_prefix) in [
         ("Is4K=true", "Alpha Action"),
         ("MinCommunityRating=8", "Alpha Action"),
@@ -1526,18 +1501,8 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
     )
     .await
     .unwrap();
-    let mv_lib_pub = emby_db::repo::libraries::get_by_id(&pool, mv_lib)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
-    let tv_lib_pub = emby_db::repo::libraries::get_by_id(&pool, tv_lib)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
+    let mv_lib_pub = mv_lib.to_string();
+    let tv_lib_pub = tv_lib.to_string();
 
     let _m1 = emby_db::repo::items::insert(
         &pool,
@@ -2290,12 +2255,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     )
     .await
     .unwrap();
-    let movie_pub = emby_db::repo::items::get_by_id(&pool, movie_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
+    let movie_pub = movie_id.to_string();
 
     // Upsert person profile with birthday + birthplace and refresh projection
     let person_key = format!("rich-person-{suffix}");
@@ -2309,7 +2269,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     let people_rows = emby_db::repo::people::upsert_stubs(&pool, &stubs)
         .await
         .unwrap();
-    let person_pub = people_rows[0].public_id.to_string();
+    let person_pub = people_rows[0].id.to_string();
     emby_db::repo::people::complete_metadata_refresh(
         &pool,
         &person_key,
@@ -2386,11 +2346,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     )
     .await
     .unwrap();
-    let ep_pub = emby_db::repo::items::get_by_id(&pool, ep_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let ep_pub = ep_id;
 
     // 1. Movie detail: CriticRating, ForcedSortName, GenreItems, TagItems + chip navigation
     let mv_det: serde_json::Value = app
@@ -2521,12 +2477,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     emby_db::repo::collections::add_items(&pool, col_id, &[movie_id])
         .await
         .unwrap();
-    let col_pub = emby_db::repo::collections::get_by_id(&pool, col_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
+    let col_pub = col_id.to_string();
     let col_det: serde_json::Value = app
         .get(&format!("/Users/{user_id}/Items/{col_pub}"))
         .header("X-Emby-Token", &token)
@@ -2555,12 +2506,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     )
     .await
     .unwrap();
-    let pl_pub = emby_db::repo::playlists::get_by_id(&pool, pl_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
+    let pl_pub = pl_id.to_string();
     let pl_resp = app
         .get(&format!("/Users/{user_id}/Items/{pl_pub}"))
         .header("X-Emby-Token", &token)
@@ -2572,26 +2518,18 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     assert_eq!(pl_det["Type"], "Playlist");
     assert_eq!(pl_det["ChildCount"], 1);
 
-    // 6. Library detail (CollectionFolder) dispatches directly by public_id and legacy UUID
-    let mv_lib_pub = emby_db::repo::libraries::get_by_id(&pool, mv_lib)
+    // 6. Library detail (CollectionFolder) dispatches directly by numeric ID
+    let lib_resp = app
+        .get(&format!("/Users/{user_id}/Items/{mv_lib}"))
+        .header("X-Emby-Token", &token)
+        .send()
         .await
-        .unwrap()
-        .unwrap()
-        .public_id
-        .to_string();
-    for lib_ref in [mv_lib_pub.as_str(), &mv_lib.to_string()] {
-        let lib_resp = app
-            .get(&format!("/Users/{user_id}/Items/{lib_ref}"))
-            .header("X-Emby-Token", &token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(lib_resp.status(), 200);
-        let lib_det: serde_json::Value = lib_resp.json().await.unwrap();
-        assert_eq!(lib_det["Type"], "CollectionFolder");
-        assert_eq!(lib_det["CollectionType"], "movies");
-        assert_eq!(lib_det["ChildCount"], 1);
-    }
+        .unwrap();
+    assert_eq!(lib_resp.status(), 200);
+    let lib_det: serde_json::Value = lib_resp.json().await.unwrap();
+    assert_eq!(lib_det["Type"], "CollectionFolder");
+    assert_eq!(lib_det["CollectionType"], "movies");
+    assert_eq!(lib_det["ChildCount"], 1);
 
     // 7. Unified server settings persist HardwareAcceleration, LAN discovery,
     // and scan delete protection in DB (no env var indirection)
@@ -2748,11 +2686,7 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
     )
     .await
     .unwrap();
-    let lib_pub = emby_db::repo::libraries::get_by_id(&pool, lib_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let lib_pub = lib_id;
 
     let unique_tag = format!("sql-push-tag-{suffix}");
     let movie_id = emby_db::repo::items::insert(
@@ -2828,11 +2762,7 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
     )
     .await
     .unwrap();
-    let movie_pub = emby_db::repo::items::get_by_id(&pool, movie_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let movie_pub = movie_id;
 
     // 1. AppState local cache invalidation (eliminates AppState/ApiState split-brain)
     app_state.cache_item_detail_locally(

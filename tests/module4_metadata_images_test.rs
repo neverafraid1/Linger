@@ -180,7 +180,7 @@ async fn identify_clears_stale_provider_ids_on_target_and_series_descendants() {
         .unwrap()
         .unwrap();
     let response = app
-        .post(&format!("/Items/RemoteSearch/Apply/{}", locked.public_id))
+        .post(&format!("/Items/RemoteSearch/Apply/{}", locked.id))
         .header("X-Emby-Token", &token)
         .json(&json!({ "ProviderIds": { "Tmdb": "new" } }))
         .send()
@@ -188,11 +188,7 @@ async fn identify_clears_stale_provider_ids_on_target_and_series_descendants() {
         .unwrap();
     assert_eq!(response.status(), 204);
 
-    let series_pub = emby_db::repo::items::get_by_id(&pool, series_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let series_pub = series_id;
 
     // Apply a new TMDB-only identify result (no Tvdb/Imdb)
     let new_tmdb = format!("888{suffix}");
@@ -270,11 +266,7 @@ async fn identify_clears_stale_provider_ids_on_target_and_series_descendants() {
     )
     .await
     .unwrap();
-    let duplicate_pub = emby_db::repo::items::get_by_id(&pool, duplicate)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let duplicate_pub = duplicate;
     let merged = app
         .post(&format!("/Items/RemoteSearch/Apply/{duplicate_pub}"))
         .header("X-Emby-Token", &token)
@@ -359,11 +351,7 @@ async fn image_upload_validates_payload_and_appends_backdrops() {
     )
     .await
     .unwrap();
-    let movie_pub = emby_db::repo::items::get_by_id(&pool, movie_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let movie_pub = movie_id;
 
     // 1. Invalid / empty payloads must be rejected with 400 (never saved as .jpg)
     let download = format!("/Items/{movie_pub}/RemoteImages/Download");
@@ -572,7 +560,7 @@ async fn manual_metadata_edits_preserve_omissions_and_replace_provider_bindings(
     let before = items::get_by_id(&pool, id).await.unwrap().unwrap();
     assert_eq!(before.provider_ids["Custom"], "existing");
     let edit = |body: Value| {
-        app.post(&format!("/Items/{}", before.public_id))
+        app.post(&format!("/Items/{}", before.id))
             .header("X-Emby-Token", &token)
             .json(&body)
             .send()
@@ -659,11 +647,7 @@ async fn collection_refresh_respects_lock_data() {
     )
     .await
     .unwrap();
-    let col_pub = emby_db::repo::collections::get_by_id(&pool, col_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let col_pub = col_id;
 
     let resp = app
         .post(&format!("/Items/{col_pub}/Refresh"))
@@ -818,7 +802,7 @@ async fn test_rendered_image_cache_respects_source_mime_and_head_prunes_missing_
     //    and be retrievable via PascalCase `/Images/Primary` without duplicates.
     let png_bytes = minimal_valid_png(12, 180, 220);
     let upload = app
-        .post(&format!("/Items/{}/Images/primary", item.public_id))
+        .post(&format!("/Items/{}/Images/primary", item.id))
         .header("X-Emby-Token", &admin_token)
         .header("Content-Type", "image/png")
         .body(png_bytes)
@@ -838,7 +822,7 @@ async fn test_rendered_image_cache_respects_source_mime_and_head_prunes_missing_
     let jpg_resp = app
         .get(&format!(
             "/Items/{}/Images/Primary?maxWidth=64&format=jpg",
-            item.public_id
+            item.id
         ))
         .header("X-Emby-Token", &admin_token)
         .send()
@@ -854,10 +838,7 @@ async fn test_rendered_image_cache_respects_source_mime_and_head_prunes_missing_
     );
 
     let default_resp = app
-        .get(&format!(
-            "/Items/{}/Images/Primary?maxWidth=64",
-            item.public_id
-        ))
+        .get(&format!("/Items/{}/Images/Primary?maxWidth=64", item.id))
         .header("X-Emby-Token", &admin_token)
         .send()
         .await
@@ -875,7 +856,7 @@ async fn test_rendered_image_cache_respects_source_mime_and_head_prunes_missing_
     // 4. Upload a Logo, delete its backing blob on disk, and send HEAD with an
     //    uncached render dimension. HEAD must return 404 (not 500) and prune the row.
     let logo_upload = app
-        .post(&format!("/Items/{}/Images/logo", item.public_id))
+        .post(&format!("/Items/{}/Images/logo", item.id))
         .header("X-Emby-Token", &admin_token)
         .header("Content-Type", "image/png")
         .body(minimal_valid_png(40, 90, 210))
@@ -893,7 +874,7 @@ async fn test_rendered_image_cache_respects_source_mime_and_head_prunes_missing_
         .client
         .head(format!(
             "{}/Items/{}/Images/Logo?maxWidth=48",
-            app.base_url, item.public_id
+            app.base_url, item.id
         ))
         .header("X-Emby-Token", &admin_token)
         .send()

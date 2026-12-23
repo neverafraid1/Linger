@@ -10,10 +10,9 @@ use axum::{
 use emby_core::error::{AppError, AppResult};
 use serde::Deserialize;
 use std::collections::HashSet;
-use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::access::require_items_access;
 use crate::state::ApiState;
 use emby_dto::misc::CollectionCreationResult;
@@ -41,7 +40,7 @@ struct CreateCollectionRequest {
 async fn require_collection_owner(
     state: &ApiState,
     auth: &AuthenticatedUser,
-    id: Uuid,
+    id: i64,
 ) -> AppResult<emby_db::models::CollectionRow> {
     let row = emby_db::repo::collections::get_by_id(&state.db, id)
         .await?
@@ -60,7 +59,7 @@ async fn create_collection(
     RawQuery(raw_query): RawQuery,
 ) -> AppResult<impl IntoResponse> {
     let request = parse_create_collection_request(raw_query.as_deref())?;
-    let item_ids = resolve_collection_item_ids(&state, &request.ids).await?;
+    let item_ids = resolve_collection_item_ids(&request.ids)?;
     require_items_access(&state, auth.user_id, &item_ids).await?;
     let id = emby_db::repo::collections::insert_with_items(
         &state.db,
@@ -71,13 +70,9 @@ async fn create_collection(
     )
     .await?;
     state.invalidate_media_read_cache().await;
-    let public_id = emby_db::repo::collections::get_by_id(&state.db, id)
-        .await?
-        .ok_or_else(|| AppError::InternalError("Collection disappeared after creation".into()))?
-        .public_id;
 
     Ok(Json(CollectionCreationResult {
-        id: Some(public_id.to_string()),
+        id: Some(id.to_string()),
         name: Some(request.name),
     }))
 }
@@ -126,23 +121,23 @@ fn validate_collection_parent_id(value: Option<&str>) -> AppResult<()> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(());
     };
-    if value.parse::<i64>().is_ok() || Uuid::parse_str(value).is_ok() {
+    if is_well_formed_media_id(value) {
         return Ok(());
     }
     Err(collection_guid_error())
 }
 
-async fn resolve_collection_item_ids(state: &ApiState, values: &[String]) -> AppResult<Vec<Uuid>> {
+fn resolve_collection_item_ids(values: &[String]) -> AppResult<Vec<i64>> {
     let mut ids = Vec::with_capacity(values.len());
     let mut seen = HashSet::with_capacity(values.len());
     for value in values {
-        if value.parse::<i64>().is_ok_and(|value| value == 0) {
+        if value.trim().parse::<i64>().is_ok_and(|value| value == 0) {
             continue;
         }
-        if value.parse::<i64>().is_err() && Uuid::parse_str(value).is_err() {
+        if !is_well_formed_media_id(value) {
             return Err(collection_guid_error());
         }
-        let Some(item_id) = resolve_media_resource_id_cached(&state.inner, value).await? else {
+        let Some(item_id) = parse_media_id(value) else {
             return Err(collection_object_reference_error());
         };
         if seen.insert(item_id) {
@@ -181,7 +176,7 @@ async fn add_collection_items(
     Path(id): Path<String>,
     Query(q): Query<CollectionItemsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = parse_collection_id(&state, &id).await?;
+    let uid = parse_collection_id(&id)?;
     require_collection_owner(&state, &auth, uid).await?;
     if let Some(ids_str) = q.ids.as_deref() {
         let item_ids = parse_item_ids(Some(ids_str))?;
@@ -198,7 +193,7 @@ async fn remove_collection_items(
     Path(id): Path<String>,
     Query(q): Query<CollectionItemsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = parse_collection_id(&state, &id).await?;
+    let uid = parse_collection_id(&id)?;
     require_collection_owner(&state, &auth, uid).await?;
     if let Some(ids_str) = q.ids.as_deref() {
         let item_ids = parse_item_ids(Some(ids_str))?;
@@ -208,21 +203,19 @@ async fn remove_collection_items(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn parse_collection_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    resolve_media_resource_id_cached(&state.inner, id)
-        .await?
-        .ok_or_else(|| AppError::ValidationError("Invalid collection ID".into()))
+fn parse_collection_id(id: &str) -> AppResult<i64> {
+    parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid collection ID".into()))
 }
 
-fn parse_item_ids(value: Option<&str>) -> AppResult<Vec<Uuid>> {
+fn parse_item_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
     value
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| {
-            Uuid::parse_str(value)
-                .map_err(|_| AppError::ValidationError(format!("Invalid item ID: {value}")))
+            parse_media_id(value)
+                .ok_or_else(|| AppError::ValidationError(format!("Invalid item ID: {value}")))
         })
         .collect()
 }

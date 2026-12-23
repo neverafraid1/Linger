@@ -3,12 +3,10 @@
 use emby_core::error::AppResult;
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
-use uuid::Uuid;
 
 use crate::models::LibraryRow;
 
-const SELECT_COLS: &str =
-    r#"id, public_id, name, type as "type", paths, options, created_at, last_scan_at"#;
+const SELECT_COLS: &str = r#"id, name, type as "type", paths, options, created_at, last_scan_at"#;
 
 pub async fn get_all(pool: &PgPool) -> AppResult<Vec<LibraryRow>> {
     let rows = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
@@ -19,21 +17,11 @@ pub async fn get_all(pool: &PgPool) -> AppResult<Vec<LibraryRow>> {
     Ok(rows)
 }
 
-pub async fn get_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<LibraryRow>> {
+pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<LibraryRow>> {
     let row = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
         "SELECT {SELECT_COLS} FROM libraries WHERE id = $1"
     ))
     .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
-}
-
-pub async fn get_by_public_id(pool: &PgPool, public_id: i64) -> AppResult<Option<LibraryRow>> {
-    let row = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
-        "SELECT {SELECT_COLS} FROM libraries WHERE public_id = $1"
-    ))
-    .bind(public_id)
     .fetch_optional(pool)
     .await?;
     Ok(row)
@@ -45,8 +33,8 @@ pub async fn insert(
     library_type: &str,
     paths: &JsonValue,
     options: &JsonValue,
-) -> AppResult<Uuid> {
-    let id: Uuid = sqlx::query_scalar(
+) -> AppResult<i64> {
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO libraries (name, type, paths, options) VALUES ($1,$2,$3,$4) RETURNING id",
     )
     .bind(name)
@@ -60,7 +48,7 @@ pub async fn insert(
 
 pub async fn update(
     pool: &PgPool,
-    id: Uuid,
+    id: i64,
     name: Option<&str>,
     paths: Option<&JsonValue>,
     options: Option<&JsonValue>,
@@ -88,7 +76,7 @@ pub async fn update(
 /// when found (where `changed` is `false` if `mutate` returned `Ok(None)`).
 pub async fn update_locked_with_tx<F>(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    id: Uuid,
+    id: i64,
     mutate: F,
 ) -> AppResult<Option<bool>>
 where
@@ -126,7 +114,7 @@ where
 ///
 /// Returns `Ok(None)` when the library row does not exist; `Ok(Some(changed))`
 /// when found (where `changed` is `false` if `mutate` returned `Ok(None)`).
-pub async fn update_locked_with<F>(pool: &PgPool, id: Uuid, mutate: F) -> AppResult<Option<bool>>
+pub async fn update_locked_with<F>(pool: &PgPool, id: i64, mutate: F) -> AppResult<Option<bool>>
 where
     F: FnOnce(&LibraryRow) -> AppResult<Option<(Option<JsonValue>, Option<JsonValue>)>>,
 {
@@ -140,7 +128,7 @@ where
     Ok(outcome)
 }
 
-pub async fn touch_scan(pool: &PgPool, id: Uuid) -> AppResult<()> {
+pub async fn touch_scan(pool: &PgPool, id: i64) -> AppResult<()> {
     sqlx::query("UPDATE libraries SET last_scan_at = NOW() WHERE id = $1")
         .bind(id)
         .execute(pool)
@@ -151,13 +139,13 @@ pub async fn touch_scan(pool: &PgPool, id: Uuid) -> AppResult<()> {
 /// Atomically delete a library together with its polymorphic `images` rows
 /// (both `'Library'` cover art and `'Entity'` artwork for media entities in
 /// this library), returning removed paths for post-commit file cleanup.
-pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
+pub async fn delete(pool: &PgPool, id: i64) -> AppResult<Vec<String>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT id FROM libraries WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-    let entity_ids: Vec<Uuid> =
+    let entity_ids: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM media_entities WHERE library_id = $1 ORDER BY id")
             .bind(id)
             .fetch_all(&mut *tx)
@@ -184,7 +172,7 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
 
 pub async fn get_options_and_type_for_version(
     pool: &PgPool,
-    version_id: Uuid,
+    version_id: i64,
 ) -> AppResult<Option<(JsonValue, String)>> {
     let row = sqlx::query_as::<_, (JsonValue, String)>(
         "SELECT l.options, l.type FROM libraries l JOIN media_versions version ON version.library_id = l.id WHERE version.id = $1",

@@ -11,7 +11,6 @@ use emby_core::state::{AppState, FsEvent, FsEventKind};
 use emby_db::models::LibraryRow;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
-use uuid::Uuid;
 
 use crate::mount_guard::configured_library_root_paths;
 use crate::workers::wait_for_shutdown;
@@ -105,7 +104,7 @@ pub(crate) fn matching_libraries<'a>(
 }
 
 #[cfg(test)]
-pub(crate) fn matching_library_ids(libraries: &[LibraryRow], server_path: &Path) -> Vec<Uuid> {
+pub(crate) fn matching_library_ids(libraries: &[LibraryRow], server_path: &Path) -> Vec<i64> {
     matching_libraries(libraries, server_path)
         .into_iter()
         .map(|lib| lib.id)
@@ -124,8 +123,8 @@ pub(crate) fn plan_rename_events(
 ) -> Vec<FsEvent> {
     let old_libs = matching_libraries(libraries, old_path);
     let new_libs = matching_libraries(libraries, new_path);
-    let old_ids: HashSet<Uuid> = old_libs.iter().map(|lib| lib.id).collect();
-    let new_ids: HashSet<Uuid> = new_libs.iter().map(|lib| lib.id).collect();
+    let old_ids: HashSet<i64> = old_libs.iter().map(|lib| lib.id).collect();
+    let new_ids: HashSet<i64> = new_libs.iter().map(|lib| lib.id).collect();
 
     let mut events = Vec::new();
 
@@ -532,10 +531,9 @@ mod tests {
 
     use super::*;
 
-    fn test_library(id: Uuid, paths: serde_json::Value, realtime: bool) -> LibraryRow {
+    fn test_library(id: i64, paths: serde_json::Value, realtime: bool) -> LibraryRow {
         LibraryRow {
             id,
-            public_id: 1,
             name: "cloud".into(),
             r#type: "movies".into(),
             paths,
@@ -547,8 +545,8 @@ mod tests {
 
     #[test]
     fn matching_library_ids_ignores_realtime_monitor_flag_and_enforces_boundaries() {
-        let movies = Uuid::from_u128(1);
-        let tv = Uuid::from_u128(2);
+        let movies = 10;
+        let tv = 11;
         let libs = vec![
             test_library(movies, json!(["/media/115/Movies"]), false),
             test_library(tv, json!(["/media/115/TV"]), false),
@@ -646,8 +644,8 @@ mod tests {
 
     #[test]
     fn plan_rename_events_preserves_atomic_same_library_rename_and_splits_cross_library() {
-        let movies = Uuid::from_u128(1);
-        let archive = Uuid::from_u128(2);
+        let movies = 10;
+        let archive = 11;
         let libs = vec![
             test_library(movies, json!(["/media/Movies"]), false),
             test_library(archive, json!(["/media/Archive"]), false),
@@ -718,7 +716,7 @@ mod tests {
 
     #[test]
     fn plan_rename_events_deletes_old_media_when_renamed_to_non_media_in_same_library() {
-        let movies = Uuid::from_u128(1);
+        let movies = 10;
         let libs = vec![test_library(movies, json!(["/media/Movies"]), false)];
 
         // Media -> junk (.mkv.bak): must emit Deleted for old media, NOT Renamed.

@@ -63,7 +63,7 @@ pub struct WebhookConfig {
     pub user_id: Option<Uuid>,
     pub user_ids: HashSet<Uuid>,
     pub device_ids: HashSet<String>,
-    pub library_ids: HashSet<Uuid>,
+    pub library_ids: HashSet<i64>,
     pub event_ids: HashSet<String>,
     pub is_self_notification: bool,
     pub group_items: bool,
@@ -149,7 +149,7 @@ impl WebhookConfig {
         &self,
         event_id: &str,
         user_id: Option<Uuid>,
-        library_id: Option<Uuid>,
+        library_id: Option<i64>,
         device_id: Option<&str>,
     ) -> bool {
         if !self.enabled {
@@ -416,8 +416,7 @@ impl WebhookService {
                 warn!(%error, "Failed to load initial webhook configurations");
             }
 
-            let mut pending_groups: HashMap<(Uuid, Uuid, Uuid), PendingSeriesGroup> =
-                HashMap::new();
+            let mut pending_groups: HashMap<(Uuid, i64, i64), PendingSeriesGroup> = HashMap::new();
             let mut per_endpoint_queues: HashMap<Uuid, VecDeque<DeliveryBatch>> = HashMap::new();
             let mut inflight_endpoints: HashSet<Uuid> = HashSet::new();
             let mut inflight_tasks: HashMap<tokio::task::Id, Uuid> = HashMap::new();
@@ -571,7 +570,7 @@ impl WebhookService {
         &self,
         state: &AppState,
         event: WebhookEvent,
-        pending_groups: &mut HashMap<(Uuid, Uuid, Uuid), PendingSeriesGroup>,
+        pending_groups: &mut HashMap<(Uuid, i64, i64), PendingSeriesGroup>,
         per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     ) {
         let (config_gen, configs) = self.active_configs_with_gen().await;
@@ -987,9 +986,9 @@ impl WebhookService {
 struct PendingSeriesGroup {
     endpoint_id: Uuid,
     config_gen: u64,
-    series_id: Uuid,
-    item_ids: Vec<Uuid>,
-    seen: HashSet<Uuid>,
+    series_id: i64,
+    item_ids: Vec<i64>,
+    seen: HashSet<i64>,
     flush_at: tokio::time::Instant,
 }
 
@@ -1693,7 +1692,7 @@ mod tests {
     #[test]
     fn event_filter_blocks_missing_device_or_unknown_user_when_scoped() {
         let user_a = Uuid::new_v4();
-        let lib_a = Uuid::new_v4();
+        let lib_a = 10_i64;
 
         let mut cfg = sample_config();
         cfg.event_ids.insert("user.authenticationfailed".into());
@@ -1785,8 +1784,8 @@ mod tests {
     fn event_filter_respects_applicable_dimensions() {
         let user_a = Uuid::new_v4();
         let user_b = Uuid::new_v4();
-        let lib_a = Uuid::new_v4();
-        let lib_b = Uuid::new_v4();
+        let lib_a = 10_i64;
+        let lib_b = 11_i64;
 
         let mut cfg = sample_config();
         cfg.user_ids.insert(user_a);

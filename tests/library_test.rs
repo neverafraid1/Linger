@@ -690,11 +690,7 @@ async fn chinese_pinyin_search_traditional_simplified_and_az_prefixes() {
     )
     .await
     .unwrap();
-    let lib_pub = emby_db::repo::libraries::get_by_id(&pool, lib_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let lib_pub = lib_id;
 
     let now = chrono::Utc::now();
     let mut inserted_ids = Vec::new();
@@ -1246,11 +1242,7 @@ async fn test_xhigh_review_regressions() {
     )
     .await
     .unwrap();
-    let tv_lib_pub = emby_db::repo::libraries::get_by_id(&pool, tv_lib_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let tv_lib_pub = tv_lib_id;
     let movie_lib_id = emby_db::repo::libraries::insert(
         &pool,
         &format!("XHigh Movies {suffix}"),
@@ -1293,11 +1285,7 @@ async fn test_xhigh_review_regressions() {
     )
     .await
     .unwrap();
-    let series_pub = emby_db::repo::items::get_by_id(&pool, series_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let series_pub = series_id;
 
     let season_id = emby_db::repo::items::insert(
         &pool,
@@ -1365,11 +1353,7 @@ async fn test_xhigh_review_regressions() {
     )
     .await
     .unwrap();
-    let ep1_pub = emby_db::repo::items::get_by_id(&pool, ep1_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let ep1_pub = ep1_id;
 
     let ep2_id = emby_db::repo::items::insert(
         &pool,
@@ -1404,11 +1388,7 @@ async fn test_xhigh_review_regressions() {
     )
     .await
     .unwrap();
-    let ep2_pub = emby_db::repo::items::get_by_id(&pool, ep2_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let ep2_pub = ep2_id;
 
     // Mark Ep 1 as played and query NextUp + Tags filter (both exercise linlang_normalized_text_array)
     let mark_played = app
@@ -1543,11 +1523,7 @@ async fn test_xhigh_review_regressions() {
     )
     .await
     .unwrap();
-    let movie1_pub = emby_db::repo::items::get_by_id(&pool, movie1_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let movie1_pub = movie1_id;
 
     emby_db::repo::items::invalidate_media_info_for_version(&pool, movie1_id)
         .await
@@ -1593,11 +1569,7 @@ async fn test_xhigh_review_regressions() {
     )
     .await
     .unwrap();
-    let movie2_pub = emby_db::repo::items::get_by_id(&pool, movie2_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let movie2_pub = movie2_id;
 
     let merge_resp = app
         .post(&format!(
@@ -1612,7 +1584,7 @@ async fn test_xhigh_review_regressions() {
         204,
         "Merging two ungrouped versions must succeed without violating singleton presentation unique constraint"
     );
-    let merged_rows: Vec<(uuid::Uuid, Option<String>)> = sqlx::query_as(
+    let merged_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
         "SELECT presentation_id, source_group FROM media_versions WHERE id = ANY($1) ORDER BY id",
     )
     .bind(&vec![movie1_id, movie2_id])
@@ -1807,11 +1779,7 @@ async fn test_stage4_consolidation_regressions() {
     )
     .await
     .unwrap();
-    let tv_lib_pub = emby_db::repo::libraries::get_by_id(&pool, tv_lib_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let tv_lib_pub = tv_lib_id;
 
     let now = chrono::Utc::now();
     let dummy_media_path = format!("/tmp/linlang-stage4-movie-{suffix}.mp4");
@@ -1867,8 +1835,8 @@ async fn test_stage4_consolidation_regressions() {
         .await
         .unwrap()
         .unwrap();
-    let movie_pub = movie_row.public_id;
-    let movie_entity_id: uuid::Uuid =
+    let movie_pub = movie_row.id;
+    let movie_entity_id: i64 =
         sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
             .bind(movie_id)
             .fetch_one(&pool)
@@ -2033,7 +2001,7 @@ async fn test_stage4_consolidation_regressions() {
     )
     .await
     .unwrap();
-    let reset_movie_entity_id: uuid::Uuid =
+    let reset_movie_entity_id: i64 =
         sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
             .bind(reset_movie_id)
             .fetch_one(&pool)
@@ -2087,11 +2055,7 @@ async fn test_stage4_consolidation_regressions() {
     )
     .await
     .unwrap();
-    let series_pub = emby_db::repo::items::get_by_id(&pool, series_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let series_pub = series_id;
     let season_id = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -2157,11 +2121,7 @@ async fn test_stage4_consolidation_regressions() {
     )
     .await
     .unwrap();
-    let ep1_pub = emby_db::repo::items::get_by_id(&pool, ep1_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let ep1_pub = ep1_id;
     let ep2_id = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -2195,11 +2155,7 @@ async fn test_stage4_consolidation_regressions() {
     )
     .await
     .unwrap();
-    let ep2_pub = emby_db::repo::items::get_by_id(&pool, ep2_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let ep2_pub = ep2_id;
 
     // Mark E01 played, then call global /Shows/NextUp WITHOUT SeriesId
     assert_eq!(
@@ -2352,7 +2308,7 @@ async fn test_stage4_consolidation_regressions() {
     assert_eq!(prog_resp.status(), 204);
 
     // Verify progress-only call populated sessions.now_playing_item_id so the batch worker accepts it
-    let (admin_session_id, now_playing_id): (String, Option<uuid::Uuid>) = sqlx::query_as(
+    let (admin_session_id, now_playing_id): (String, Option<i64>) = sqlx::query_as(
         "SELECT id, now_playing_item_id FROM sessions WHERE user_id = $1 ORDER BY last_activity_date DESC LIMIT 1",
     )
     .bind(admin_id)

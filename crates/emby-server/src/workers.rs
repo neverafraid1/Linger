@@ -439,28 +439,28 @@ pub(crate) fn start_playback_progress_updater(
 
 #[derive(Clone, Copy)]
 pub(crate) struct DeletedMediaEvent {
-    pub(crate) library_id: uuid::Uuid,
-    pub(crate) public_id: i64,
-    pub(crate) season_id: Option<uuid::Uuid>,
-    pub(crate) series_id: Option<uuid::Uuid>,
+    pub(crate) library_id: i64,
+    pub(crate) item_id: i64,
+    pub(crate) season_id: Option<i64>,
+    pub(crate) series_id: Option<i64>,
 }
 
 #[derive(Default)]
 pub(crate) struct PendingLibraryRemovals {
     pub(crate) item_ids: Vec<i64>,
     pub(crate) change_count: usize,
-    pub(crate) candidate_seasons: std::collections::HashSet<uuid::Uuid>,
-    pub(crate) candidate_series: std::collections::HashSet<uuid::Uuid>,
+    pub(crate) candidate_seasons: std::collections::HashSet<i64>,
+    pub(crate) candidate_series: std::collections::HashSet<i64>,
 }
 
 fn record_deleted_media_event(
-    pending: &mut std::collections::HashMap<uuid::Uuid, PendingLibraryRemovals>,
+    pending: &mut std::collections::HashMap<i64, PendingLibraryRemovals>,
     event: DeletedMediaEvent,
 ) {
     let library = pending.entry(event.library_id).or_default();
     library.change_count += 1;
     if library.item_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
-        library.item_ids.push(event.public_id);
+        library.item_ids.push(event.item_id);
     }
     if let Some(season_id) = event.season_id {
         library.candidate_seasons.insert(season_id);
@@ -480,7 +480,7 @@ pub(crate) fn start_deleted_media_refresher(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut pending = std::collections::HashMap::<uuid::Uuid, PendingLibraryRemovals>::new();
+        let mut pending = std::collections::HashMap::<i64, PendingLibraryRemovals>::new();
         loop {
             if pending.is_empty() {
                 tokio::select! {
@@ -523,7 +523,7 @@ pub(crate) fn start_deleted_media_refresher(
 
 pub(crate) async fn flush_deleted_media_events(
     state: &AppState,
-    pending: &mut std::collections::HashMap<uuid::Uuid, PendingLibraryRemovals>,
+    pending: &mut std::collections::HashMap<i64, PendingLibraryRemovals>,
 ) {
     if pending.is_empty() {
         return;
@@ -542,9 +542,8 @@ pub(crate) async fn flush_deleted_media_events(
             let scan_lock = state.library_scan_lock(library_id);
             match scan_lock.try_lock() {
                 Ok(_scan_guard) => {
-                    let seasons: Vec<uuid::Uuid> =
-                        batch.candidate_seasons.iter().copied().collect();
-                    let series: Vec<uuid::Uuid> = batch.candidate_series.iter().copied().collect();
+                    let seasons: Vec<i64> = batch.candidate_seasons.iter().copied().collect();
+                    let series: Vec<i64> = batch.candidate_series.iter().copied().collect();
                     let seasons_opt = (!seasons.is_empty()).then_some(seasons.as_slice());
                     let series_opt = (!series.is_empty()).then_some(series.as_slice());
                     match crate::scanner_service::remove_orphaned_tv_hierarchy(
@@ -555,13 +554,13 @@ pub(crate) async fn flush_deleted_media_events(
                     )
                     .await
                     {
-                        Ok(orphaned_public_ids) if !orphaned_public_ids.is_empty() => {
+                        Ok(orphaned_ids) if !orphaned_ids.is_empty() => {
                             let remaining =
                                 MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(batch.item_ids.len());
                             batch
                                 .item_ids
-                                .extend(orphaned_public_ids.iter().take(remaining).copied());
-                            batch.change_count += orphaned_public_ids.len();
+                                .extend(orphaned_ids.iter().take(remaining).copied());
+                            batch.change_count += orphaned_ids.len();
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -584,7 +583,7 @@ pub(crate) async fn flush_deleted_media_events(
             pending.insert(library_id, batch);
         } else {
             let folder_ids = library
-                .map(|lib| vec![lib.public_id.to_string()])
+                .map(|lib| vec![lib.id.to_string()])
                 .unwrap_or_default();
             completed.push((library_id, batch, folder_ids));
         }
@@ -634,7 +633,7 @@ pub(crate) async fn flush_playback_progress(
         .iter()
         .filter_map(|session_id| pending.get(session_id).cloned())
         .collect();
-    let session_updates: Vec<(String, uuid::Uuid, i64)> = selected
+    let session_updates: Vec<(String, i64, i64)> = selected
         .iter()
         .map(|update| {
             (
@@ -647,7 +646,7 @@ pub(crate) async fn flush_playback_progress(
     let resume_updates: Vec<(
         String,
         uuid::Uuid,
-        uuid::Uuid,
+        i64,
         i64,
         Option<i64>,
         Option<bool>,

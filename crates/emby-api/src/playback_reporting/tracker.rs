@@ -136,7 +136,7 @@ struct TrackerKey {
 struct TombstoneKey {
     session_id: String,
     user_id: Uuid,
-    logical_item_id: Uuid,
+    logical_item_id: i64,
     play_session_id: Option<String>,
 }
 
@@ -145,8 +145,8 @@ pub struct ActivePlaybackTracker {
     pub row_id: i64,
     pub session_id: String,
     pub user_id: Uuid,
-    pub logical_item_id: Uuid,
-    pub item_id: Uuid,
+    pub logical_item_id: i64,
+    pub item_id: i64,
     pub play_session_id: Option<String>,
     pub playback_method: String,
     pub started_at: DateTime<Utc>,
@@ -163,8 +163,8 @@ impl ActivePlaybackTracker {
         row_id: i64,
         session_id: String,
         user_id: Uuid,
-        logical_item_id: Uuid,
-        item_id: Uuid,
+        logical_item_id: i64,
+        item_id: i64,
         play_session_id: Option<String>,
         playback_method: String,
         started_at: DateTime<Utc>,
@@ -269,8 +269,8 @@ impl ActivePlaybackTracker {
 
     pub fn matches_instance(
         &self,
-        logical_item_id: Uuid,
-        item_id: Option<Uuid>,
+        logical_item_id: i64,
+        item_id: Option<i64>,
         play_session_id: Option<&str>,
     ) -> bool {
         let item_matches = self.logical_item_id == logical_item_id
@@ -290,8 +290,8 @@ impl ActivePlaybackTracker {
 
     pub fn matches_stop(
         &self,
-        logical_item_id: Option<Uuid>,
-        item_id: Option<Uuid>,
+        logical_item_id: Option<i64>,
+        item_id: Option<i64>,
         play_session_id: Option<&str>,
     ) -> bool {
         if logical_item_id.is_some() || item_id.is_some() {
@@ -369,7 +369,7 @@ impl WorkerState {
         &self,
         session_id: &str,
         user_id: Uuid,
-        logical_item_id: Uuid,
+        logical_item_id: i64,
         play_session_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> bool {
@@ -614,8 +614,8 @@ async fn start_new_tracker(
     pool: &PgPool,
     ws: &mut WorkerState,
     key: TrackerKey,
-    logical_item_id: Uuid,
-    item_id: Uuid,
+    logical_item_id: i64,
+    item_id: i64,
     play_session_id: Option<String>,
     play_method: Option<String>,
     is_paused: bool,
@@ -667,7 +667,6 @@ async fn start_new_tracker(
         user_id_raw: uuid_to_raw(key.user_id),
         user_name_snapshot: ctx.user_name.unwrap_or_default(),
         item_id: Some(ctx.item_id),
-        item_public_id: ctx.item_public_id,
         entity_id: Some(ctx.entity_id),
         series_id: ctx.series_id,
         series_name: ctx.series_name,
@@ -1060,7 +1059,7 @@ mod tests {
     fn pause_and_stop_settlement_never_counts_paused_time() {
         let t0 = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
         let uid = Uuid::new_v4();
-        let item = Uuid::new_v4();
+        let item = 100_i64;
         let mut tracker = ActivePlaybackTracker::new(
             42,
             "s1".into(),
@@ -1094,7 +1093,7 @@ mod tests {
     #[test]
     fn none_is_paused_preserves_current_state_and_short_play_boundaries() {
         let t0 = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
-        let item = Uuid::new_v4();
+        let item = 101_i64;
         let mut tracker = ActivePlaybackTracker::new(
             7,
             "s1".into(),
@@ -1133,7 +1132,7 @@ mod tests {
     #[test]
     fn subsecond_net_duration_prevents_rounding_past_short_play_threshold() {
         let t0 = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
-        let item = Uuid::new_v4();
+        let item = 102_i64;
         let mut tracker = ActivePlaybackTracker::new(
             8,
             "s1".into(),
@@ -1157,7 +1156,7 @@ mod tests {
     #[test]
     fn continuous_time_updates_never_stale_and_gap_over_120s_triggers_stale() {
         let t0 = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
-        let item = Uuid::new_v4();
+        let item = 103_i64;
         let mut tracker = ActivePlaybackTracker::new(
             9,
             "s1".into(),
@@ -1190,9 +1189,9 @@ mod tests {
     fn instance_matching_isolates_delayed_stop_and_multiversion_and_late_ps_binding() {
         let t0 = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
         let uid = Uuid::new_v4();
-        let item_a = Uuid::new_v4();
-        let item_b = Uuid::new_v4();
-        let item_b_v2 = Uuid::new_v4();
+        let item_a = 200_i64;
+        let item_b = 201_i64;
+        let item_b_v2 = 202_i64;
         let mut tracker_b = ActivePlaybackTracker::new(
             2,
             "s1".into(),

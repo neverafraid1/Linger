@@ -345,7 +345,7 @@ async fn import_media_library(
     source_server_id: &str,
     mappings: &[PathMapping],
     job_id: Uuid,
-    source_library_targets: &mut HashMap<String, Uuid>,
+    source_library_targets: &mut HashMap<String, i64>,
     import_cache: &mut MigrationImportCache,
     reporter: &mut ProgressReporter<'_>,
 ) {
@@ -800,7 +800,7 @@ async fn import_collection_library(
     source_server_id: &str,
     mappings: &[PathMapping],
     job_id: Uuid,
-    source_library_targets: &HashMap<String, Uuid>,
+    source_library_targets: &HashMap<String, i64>,
     import_cache: &mut MigrationImportCache,
     reporter: &mut ProgressReporter<'_>,
 ) {
@@ -1085,7 +1085,7 @@ async fn import_users_stage(
     source: &SourceEmby,
     selected_users: &[&SourceUser],
     source_server_id: &str,
-    source_library_targets: &HashMap<String, Uuid>,
+    source_library_targets: &HashMap<String, i64>,
     user_mapping_by_source: &HashMap<String, Option<Uuid>>,
     extra_user_stages: usize,
     reporter: &mut ProgressReporter<'_>,
@@ -1211,7 +1211,7 @@ async fn run_user_sync_stages(
     resolved_users: &[ResolvedMigrationUser],
     source_server_id: &str,
     mappings: &[PathMapping],
-    source_library_targets: &HashMap<String, Uuid>,
+    source_library_targets: &HashMap<String, i64>,
     import_cache: &mut MigrationImportCache,
     reporter: &mut ProgressReporter<'_>,
 ) {

@@ -118,7 +118,6 @@ async fn hills_numeric_playback_stop_persists_resume_position() {
     let pool = test_pool().await;
 
     let user_id = Uuid::new_v4();
-    let library_id = Uuid::new_v4();
     let token = Uuid::new_v4().simple().to_string();
     sqlx::query(
         r#"INSERT INTO users (id, name, password_hash, policy)
@@ -129,12 +128,12 @@ async fn hills_numeric_playback_stop_persists_resume_position() {
     .execute(&pool)
     .await
     .expect("Cannot create test user");
-    sqlx::query("INSERT INTO libraries (id, name, type) VALUES ($1, $2, 'movies')")
-        .bind(library_id)
-        .bind(format!("Hills resume {library_id}"))
-        .execute(&pool)
-        .await
-        .expect("Cannot create test library");
+    let library_id: i64 =
+        sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+            .bind(format!("Hills resume {user_id}"))
+            .fetch_one(&pool)
+            .await
+            .expect("Cannot create test library");
     sqlx::query("INSERT INTO api_keys (key, name, user_id) VALUES ($1, 'Hills test', $2)")
         .bind(&token)
         .bind(user_id)
@@ -169,11 +168,7 @@ async fn hills_numeric_playback_stop_persists_resume_position() {
     )
     .await
     .expect("Cannot create test movie");
-    let public_id = items::get_by_id(&pool, item_id)
-        .await
-        .expect("Cannot query test movie")
-        .expect("Test movie disappeared")
-        .public_id;
+    let public_id = item_id;
     let auth = emby_auth_header(&token);
 
     let start = app
@@ -539,28 +534,16 @@ async fn test_omitted_itemid_stop_persists_playstate_and_userdata_clamps_negativ
     .await
     .unwrap();
 
-    let movie_a_pub = emby_db::repo::items::get_by_id(&pool, movie_a)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
-    let movie_a2_pub = emby_db::repo::items::get_by_id(&pool, movie_a2)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
-    let movie_secret_b_pub = emby_db::repo::items::get_by_id(&pool, movie_secret_b)
-        .await
-        .unwrap()
-        .unwrap()
-        .public_id;
+    let movie_a_pub = movie_a;
+    let movie_a2_pub = movie_a2;
+    let movie_secret_b_pub = movie_secret_b;
 
     // User A sees ONLY lib_a; User B sees all libraries (both non-admin).
     let policy_a = serde_json::json!({
         "IsAdministrator": false,
         "IsDisabled": false,
         "EnableAllFolders": false,
-        "EnabledFolders": [lib_a.simple().to_string()],
+        "EnabledFolders": [lib_a.to_string()],
     });
     let policy_b = serde_json::json!({
         "IsAdministrator": false,

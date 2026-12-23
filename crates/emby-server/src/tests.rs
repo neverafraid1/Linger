@@ -40,8 +40,8 @@ fn orphaned_image_prune_keeps_references_and_rendered_variants() {
 #[tokio::test]
 async fn global_scan_request_coalesces_pending_library_scans() {
     let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
-    let first = uuid::Uuid::new_v4();
-    let second = uuid::Uuid::new_v4();
+    let first = 10_i64;
+    let second = 11_i64;
 
     queue_scan_request(&pending, Some(first), None).await;
     queue_scan_request(&pending, Some(first), None).await;
@@ -58,7 +58,7 @@ async fn global_scan_request_coalesces_pending_library_scans() {
 #[tokio::test]
 async fn synchronous_import_scan_survives_a_global_refresh() {
     let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
-    let library_id = uuid::Uuid::new_v4();
+    let library_id = 10_i64;
     let (completion, receiver) = tokio::sync::oneshot::channel();
 
     queue_synchronous_scan_request(
@@ -95,7 +95,7 @@ async fn synchronous_import_scan_survives_a_global_refresh() {
 async fn normal_scan_stays_separate_from_index_only_import_scan() {
     for import_first in [true, false] {
         let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
-        let library_id = uuid::Uuid::new_v4();
+        let library_id = 10_i64;
         let (completion, _receiver) = tokio::sync::oneshot::channel();
         let import = LibraryScanRequest {
             library_id,
@@ -127,7 +127,7 @@ async fn normal_scan_stays_separate_from_index_only_import_scan() {
 #[tokio::test]
 async fn incremental_scan_requests_merge_paths_until_a_full_refresh_arrives() {
     let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
-    let library_id = uuid::Uuid::new_v4();
+    let library_id = 10_i64;
     let first_path = PathBuf::from("/media/tv/Show/Season 01/Episode 01.mkv");
     let second_path = PathBuf::from("/media/tv/Show/Season 01/poster.jpg");
 
@@ -190,7 +190,7 @@ async fn incremental_scan_paths_keeps_existing_directory_instead_of_climbing_to_
 #[tokio::test]
 async fn bulk_episodes_in_same_season_dir_do_not_overflow_into_full_scan() {
     let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
-    let library_id = uuid::Uuid::new_v4();
+    let library_id = 10_i64;
 
     // 25 episodes * 4 files (mkv + nfo + jpg + srt) = 100 files in ONE season directory.
     for ep in 1..=25 {
@@ -250,7 +250,7 @@ async fn root_level_file_resolves_to_shallow_target_and_vanished_subdir_does_not
 #[tokio::test]
 async fn overflow_over_64_distinct_dirs_splits_into_incremental_batches_instead_of_full_scan() {
     let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
-    let library_id = uuid::Uuid::new_v4();
+    let library_id = 10_i64;
 
     for idx in 0..80 {
         queue_incremental_scan_request(
@@ -624,7 +624,7 @@ fn chinese_season_folder_extracts_season_number_and_enables_contextual_episode_p
 #[test]
 fn hierarchy_item_queues_artwork_refresh_for_scraped_season_missing_primary() {
     let scraped_season = HierarchyItem {
-        id: uuid::Uuid::new_v4(),
+        id: 100,
         needs_scrape: false,
         force_title_search: false,
         display_name: Some("Season 1".into()),
@@ -975,7 +975,7 @@ fn movie_missing_tvdb_id_is_requeued_when_tvdb_is_enabled() {
 #[test]
 fn hierarchy_metadata_items_are_identified_before_episode_work() {
     let item = |item_type: &str| QueuedMetadataItem {
-        id: uuid::Uuid::new_v4(),
+        id: 100,
         name: item_type.into(),
         year: None,
         item_type: item_type.into(),
@@ -997,7 +997,7 @@ fn hierarchy_metadata_items_are_identified_before_episode_work() {
 
 #[tokio::test]
 async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() {
-    let id = uuid::Uuid::new_v4();
+    let id = 100_i64;
     let mut queue = MetadataWorkQueue::new(false).unwrap();
 
     queue
@@ -1037,7 +1037,7 @@ async fn metadata_queue_spills_large_media_batches_to_anonymous_storage() {
     for index in 0..=MAX_IN_MEMORY_METADATA_ITEMS {
         queue
             .push(QueuedMetadataItem {
-                id: uuid::Uuid::from_u128(index as u128 + 1),
+                id: index as i64 + 10,
                 name: format!("Movie {index}"),
                 item_type: "Movie".into(),
                 ..Default::default()
@@ -1239,7 +1239,7 @@ fn server_test_config(database_url: String, data_dir: PathBuf) -> AppConfig {
 async fn deleted_version_removes_artifacts_but_preserves_sibling_sidecar() {
     let root = tempfile::tempdir().unwrap();
     let config = server_test_config(String::new(), root.path().to_owned());
-    let id = uuid::Uuid::new_v4();
+    let id = 100_i64;
     let media = root.path().join("movie.mkv");
     let sibling = root.path().join("movie-mediainfo.json");
     let central =

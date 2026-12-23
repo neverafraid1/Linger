@@ -131,6 +131,10 @@ pub async fn remove_unreferenced_image_paths(
            WHERE NULLIF(candidate.path, '') IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM images image WHERE image.path = candidate.path)
              AND NOT EXISTS (
+                 SELECT 1 FROM user_images user_image
+                  WHERE user_image.path = candidate.path
+             )
+             AND NOT EXISTS (
                  SELECT 1 FROM people person
                   WHERE person.image_path = candidate.path
                     AND person.image_path IS NOT NULL

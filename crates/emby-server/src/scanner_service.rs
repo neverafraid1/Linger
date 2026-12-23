@@ -55,7 +55,7 @@ type FolderLocalAssetCache = std::collections::HashMap<(PathBuf, &'static str), 
 #[derive(Default)]
 struct TvScanHierarchyCache {
     series: std::collections::HashMap<SeriesScanKey, HierarchyItem>,
-    seasons: std::collections::HashMap<(uuid::Uuid, Option<i32>), HierarchyItem>,
+    seasons: std::collections::HashMap<(i64, Option<i32>), HierarchyItem>,
     folder_local: FolderLocalAssetCache,
 }
 
@@ -69,7 +69,7 @@ struct ResolvedTvHierarchy {
 
 async fn invalidate_version_media_info(
     state: &AppState,
-    version_id: uuid::Uuid,
+    version_id: i64,
     media_path: &Path,
 ) -> anyhow::Result<()> {
     emby_db::repo::items::invalidate_media_info_for_version(&state.db, version_id).await?;
@@ -98,7 +98,7 @@ async fn cached_tv_folder_local(
 #[allow(clippy::too_many_arguments)]
 async fn resolve_tv_episode_hierarchy(
     state: &AppState,
-    library_id: uuid::Uuid,
+    library_id: i64,
     opts: &serde_json::Value,
     file_stem: &str,
     media_path: &Path,
@@ -670,7 +670,7 @@ pub(crate) async fn start_fs_watcher(
     let mut watcher_shutdown_rx = shutdown_rx;
     tokio::spawn(async move {
         let mut manager = emby_scanner::watcher::FsWatcherManager::new(watcher_config, watcher_tx);
-        let mut registered = std::collections::HashMap::<uuid::Uuid, Vec<PathBuf>>::new();
+        let mut registered = std::collections::HashMap::<i64, Vec<PathBuf>>::new();
         let mut scheduled_refreshes = std::collections::HashMap::new();
         let mut initial_reconciliation = true;
         loop {
@@ -724,7 +724,7 @@ pub(crate) async fn start_fs_watcher(
 pub(crate) async fn reconcile_library_watchers(
     state: &AppState,
     manager: &mut emby_scanner::watcher::FsWatcherManager,
-    registered: &mut std::collections::HashMap<uuid::Uuid, Vec<PathBuf>>,
+    registered: &mut std::collections::HashMap<i64, Vec<PathBuf>>,
     initial_reconciliation: bool,
 ) -> bool {
     let libraries = match emby_db::repo::libraries::get_all(&state.db).await {
@@ -734,7 +734,7 @@ pub(crate) async fn reconcile_library_watchers(
             return false;
         }
     };
-    let mut desired = std::collections::HashMap::<uuid::Uuid, (String, Vec<PathBuf>, bool)>::new();
+    let mut desired = std::collections::HashMap::<i64, (String, Vec<PathBuf>, bool)>::new();
     for library in libraries {
         let realtime = library
             .options
@@ -772,7 +772,7 @@ pub(crate) async fn reconcile_library_watchers(
         }
     }
 
-    let obsolete: Vec<uuid::Uuid> = registered
+    let obsolete: Vec<i64> = registered
         .keys()
         .filter(|library_id| !desired.contains_key(library_id))
         .copied()
@@ -817,10 +817,10 @@ pub(crate) struct PendingScan {
 }
 
 pub(crate) type PendingScanQueue =
-    std::collections::HashMap<Option<uuid::Uuid>, std::collections::VecDeque<PendingScan>>;
+    std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>>;
 
 pub(crate) struct ScanRequest {
-    pub(crate) library_id: Option<uuid::Uuid>,
+    pub(crate) library_id: Option<i64>,
     pub(crate) task_keys: std::collections::HashSet<String>,
     pub(crate) incremental_paths: Option<std::collections::HashSet<PathBuf>>,
     pub(crate) skip_enrichment: bool,
@@ -852,7 +852,7 @@ pub(crate) async fn queue_synchronous_scan_request(
 
 pub(crate) async fn queue_scan_request(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
-    library_id: Option<uuid::Uuid>,
+    library_id: Option<i64>,
     task_key: Option<String>,
 ) {
     queue_scan_request_with_path(pending, library_id, task_key, None).await;
@@ -860,7 +860,7 @@ pub(crate) async fn queue_scan_request(
 
 pub(crate) async fn queue_incremental_scan_request(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
-    library_id: uuid::Uuid,
+    library_id: i64,
     path: PathBuf,
 ) {
     queue_scan_request_with_path(pending, Some(library_id), None, Some(path)).await;
@@ -868,7 +868,7 @@ pub(crate) async fn queue_incremental_scan_request(
 
 pub(crate) async fn queue_scan_request_with_path(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
-    library_id: Option<uuid::Uuid>,
+    library_id: Option<i64>,
     task_key: Option<String>,
     incremental_path: Option<PathBuf>,
 ) {
@@ -995,7 +995,7 @@ const MAX_FAILED_DELETE_RETRIES: usize = 128;
 const MAX_DELETE_RETRY_ATTEMPTS: u8 = 3;
 
 pub(crate) struct PendingDeleteRetry {
-    library_id: Option<uuid::Uuid>,
+    library_id: Option<i64>,
     path: PathBuf,
     attempts: u8,
     retry_at: std::time::Instant,
@@ -1003,7 +1003,7 @@ pub(crate) struct PendingDeleteRetry {
 
 fn enqueue_delete_retry(
     retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
-    library_id: Option<uuid::Uuid>,
+    library_id: Option<i64>,
     path: PathBuf,
     next_attempt: u8,
 ) {
@@ -1065,7 +1065,7 @@ async fn emit_deleted_media_event(
         let removed = error.0;
         let mut fallback = std::collections::HashMap::new();
         let mut batch = PendingLibraryRemovals {
-            item_ids: vec![removed.public_id],
+            item_ids: vec![removed.item_id],
             change_count: 1,
             ..Default::default()
         };
@@ -1087,7 +1087,7 @@ async fn emit_deleted_media_event(
 #[allow(clippy::too_many_arguments)]
 async fn handle_renamed_fs_event(
     state: &AppState,
-    library_id: uuid::Uuid,
+    library_id: i64,
     from: &Path,
     to: &Path,
     pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
@@ -1181,7 +1181,7 @@ async fn handle_renamed_fs_event(
                 );
                 state.invalidate_media_read_cache().await;
                 let updated_ids: Vec<String> = outcome
-                    .affected_public_ids
+                    .affected_ids
                     .iter()
                     .take(MAX_LIBRARY_CHANGED_ITEM_IDS)
                     .map(ToString::to_string)
@@ -1222,7 +1222,7 @@ async fn handle_renamed_fs_event(
 #[allow(clippy::too_many_arguments)]
 async fn handle_deleted_fs_event(
     state: &AppState,
-    library_id: Option<uuid::Uuid>,
+    library_id: Option<i64>,
     path: &Path,
     pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
     scan_notify: &tokio::sync::Notify,
@@ -1298,7 +1298,7 @@ async fn handle_deleted_fs_event(
 /// descendant so a missing sub-mount can never bypass the library's safety ceiling.
 pub(crate) async fn handle_deleted_directory_event(
     state: &AppState,
-    library_id: uuid::Uuid,
+    library_id: i64,
     dir_path: &Path,
     deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
     delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
@@ -1554,7 +1554,7 @@ pub(crate) enum DeletedMediaRemovalOutcome {
 
 pub(crate) async fn remove_deleted_media_item(
     state: &AppState,
-    library_id: Option<uuid::Uuid>,
+    library_id: Option<i64>,
     path: &std::path::Path,
 ) -> DeletedMediaRemovalOutcome {
     let path_str = path.to_string_lossy().to_string();
@@ -1703,7 +1703,7 @@ pub(crate) async fn remove_deleted_media_item(
     }
     DeletedMediaRemovalOutcome::Removed(DeletedMediaEvent {
         library_id: row.library_id,
-        public_id: row.public_id,
+        item_id: row.id,
         season_id: row.season_id,
         series_id: row.series_id,
     })
@@ -1716,7 +1716,7 @@ pub(crate) struct ScheduledLibraryRefresh {
 
 pub(crate) async fn reconcile_scheduled_refreshes(
     state: &AppState,
-    scheduled: &mut std::collections::HashMap<uuid::Uuid, ScheduledLibraryRefresh>,
+    scheduled: &mut std::collections::HashMap<i64, ScheduledLibraryRefresh>,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
     let libraries = match emby_db::repo::libraries::get_all(&state.db).await {
@@ -1726,7 +1726,7 @@ pub(crate) async fn reconcile_scheduled_refreshes(
             return;
         }
     };
-    let desired: std::collections::HashMap<uuid::Uuid, u64> = libraries
+    let desired: std::collections::HashMap<i64, u64> = libraries
         .into_iter()
         .filter_map(|library| {
             let days = library
@@ -1738,7 +1738,7 @@ pub(crate) async fn reconcile_scheduled_refreshes(
         })
         .collect();
 
-    let existing_ids: Vec<uuid::Uuid> = scheduled.keys().copied().collect();
+    let existing_ids: Vec<i64> = scheduled.keys().copied().collect();
     for library_id in existing_ids {
         let keep = desired.get(&library_id).is_some_and(|days| {
             scheduled
@@ -2089,7 +2089,7 @@ fn collapse_incremental_target_dir(path: &Path) -> PathBuf {
 /// 扫描媒体库，把发现的文件写入数据库，并触发后续自动处理。
 pub(crate) async fn run_library_scan(
     state: &emby_core::state::AppState,
-    library_id: Option<uuid::Uuid>,
+    library_id: Option<i64>,
     incremental_paths: Option<&std::collections::HashSet<PathBuf>>,
     skip_enrichment: bool,
     include_active_imports: bool,
@@ -2298,7 +2298,7 @@ pub(crate) async fn run_library_scan(
         let mut skip_enrichment_new_ids = Vec::new();
         let mut updated_ids = Vec::new();
         let mut updated_count = 0usize;
-        let mut removed_public_ids = Vec::new();
+        let mut removed_ids_list = Vec::new();
         let mut removed_count = 0usize;
         let mut new_items = MetadataWorkQueue::new(extract_previews_after_scan)?;
         // A full TV-library scan commonly sees hundreds of episodes for the
@@ -2308,7 +2308,7 @@ pub(crate) async fn run_library_scan(
         let mut tv_cache = TvScanHierarchyCache::default();
         let read_series_local_metadata =
             scrape_options_for_item(opts, "Series").read_local_metadata;
-        let mut touched_series_ids: std::collections::HashSet<uuid::Uuid> =
+        let mut touched_series_ids: std::collections::HashSet<i64> =
             std::collections::HashSet::new();
 
         let mut discovered_batch = Vec::with_capacity(256);
@@ -2895,8 +2895,8 @@ pub(crate) async fn run_library_scan(
                 // executing any delete batch so a detached or partially mounted
                 // library cannot lose its first batch before crossing the
                 // protection threshold.
-                let mut pending_deletes: Vec<(uuid::Uuid, i64, String)> = Vec::new();
-                let mut cursor: Option<uuid::Uuid> = None;
+                let mut pending_deletes: Vec<(i64, String)> = Vec::new();
+                let mut cursor: Option<i64> = None;
                 const RECONCILE_PATH_PAGE_SIZE: i64 = 5_000;
                 'reconcile_pages: loop {
                     let page = items::list_library_physical_paths_after(
@@ -2909,9 +2909,9 @@ pub(crate) async fn run_library_scan(
                     if page.is_empty() {
                         break;
                     }
-                    cursor = page.last().map(|(id, _, _)| *id);
+                    cursor = page.last().map(|(id, _)| *id);
                     let page_len = page.len();
-                    for (item_id, public_id, path) in page {
+                    for (item_id, path) in page {
                         if scanned_paths.binary_search(&path).is_ok() {
                             continue;
                         }
@@ -2944,7 +2944,7 @@ pub(crate) async fn run_library_scan(
                                 "Additional removed paths omitted from debug logging during this scan"
                             );
                         }
-                        pending_deletes.push((item_id, public_id, path));
+                        pending_deletes.push((item_id, path));
                     }
                     if (page_len as i64) < RECONCILE_PATH_PAGE_SIZE {
                         break;
@@ -2953,13 +2953,11 @@ pub(crate) async fn run_library_scan(
 
                 if !reconciliation_blocked && !pending_deletes.is_empty() {
                     removed_count = pending_deletes.len();
-                    for (_, public_id, _) in
-                        pending_deletes.iter().take(MAX_LIBRARY_CHANGED_ITEM_IDS)
-                    {
-                        removed_public_ids.push(*public_id);
+                    for (item_id, _) in pending_deletes.iter().take(MAX_LIBRARY_CHANGED_ITEM_IDS) {
+                        removed_ids_list.push(*item_id);
                     }
                     for chunk in pending_deletes.chunks(SCAN_RECONCILE_DELETE_BATCH_SIZE) {
-                        let ids: Vec<uuid::Uuid> = chunk.iter().map(|(id, _, _)| *id).collect();
+                        let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
                         let deleted_summaries: Vec<emby_core::webhook::DeletedItemSummary> =
                             if state.has_deleted_webhook_subscribers()
                                 && !state.is_library_import_active(lib.id)
@@ -3005,18 +3003,16 @@ pub(crate) async fn run_library_scan(
             && !reconciliation_blocked
             && (!is_incremental_scan || deferred_orphan_prune)
         {
-            let orphaned_public_ids =
-                remove_orphaned_tv_hierarchy(state, lib.id, None, None).await?;
-            if !orphaned_public_ids.is_empty() {
+            let orphaned_ids = remove_orphaned_tv_hierarchy(state, lib.id, None, None).await?;
+            if !orphaned_ids.is_empty() {
                 info!(
                     library = %lib.name,
-                    removed = orphaned_public_ids.len(),
+                    removed = orphaned_ids.len(),
                     "Removed orphaned synthetic TV hierarchy items"
                 );
-                let remaining =
-                    MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(removed_public_ids.len());
-                removed_public_ids.extend(orphaned_public_ids.iter().take(remaining).copied());
-                removed_count += orphaned_public_ids.len();
+                let remaining = MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(removed_ids_list.len());
+                removed_ids_list.extend(orphaned_ids.iter().take(remaining).copied());
+                removed_count += orphaned_ids.len();
             }
         }
 
@@ -3028,28 +3024,16 @@ pub(crate) async fn run_library_scan(
         // 不在每个 item 插入时广播，而是整个库扫描完成后统一广播一次
         // 这样大批量入库时也只触发一次客户端刷新
         if inserted > 0 || removed_count > 0 || updated_count > 0 {
-            let added_public_ids = if inserted <= MAX_LIBRARY_CHANGED_ITEM_IDS {
-                emby_db::repo::public_ids::media_version_public_ids(&state.db, &inserted_ids)
-                    .await?
-            } else {
-                Vec::new()
-            };
-            let updated_public_ids = if updated_count <= MAX_LIBRARY_CHANGED_ITEM_IDS {
-                emby_db::repo::public_ids::media_version_public_ids(&state.db, &updated_ids).await?
-            } else {
-                Vec::new()
-            };
-            let added_ids = library_changed_item_ids(&added_public_ids, inserted);
-            let removed_ids = library_changed_item_ids(&removed_public_ids, removed_count);
-            let broadcast_updated_ids =
-                library_changed_item_ids(&updated_public_ids, updated_count);
+            let added_ids = library_changed_item_ids(&inserted_ids, inserted);
+            let removed_ids = library_changed_item_ids(&removed_ids_list, removed_count);
+            let broadcast_updated_ids = library_changed_item_ids(&updated_ids, updated_count);
             let msg = emby_core::state::WsMessage {
                 message_type: "LibraryChanged".into(),
                 data: serde_json::json!({
                     "ItemsAdded": added_ids,
                     "ItemsRemoved": removed_ids,
                     "ItemsUpdated": broadcast_updated_ids,
-                    "FoldersAddedTo": [lib.public_id.to_string()],
+                    "FoldersAddedTo": [lib.id.to_string()],
                     "FoldersRemovedFrom": [],
                     "IsEmpty": false,
                 }),
@@ -3113,9 +3097,8 @@ pub(crate) async fn run_library_scan(
             let metadata_updated = Arc::new(AtomicBool::new(false));
             let cancel_rx_for_post = cancel_rx.clone();
             let scan_new_entity_ids = Arc::new(new_entity_ids);
-            let notified_new_entities: Arc<
-                std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>,
-            > = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+            let notified_new_entities: Arc<std::sync::Mutex<std::collections::HashSet<i64>>> =
+                Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
 
             {
                 let process_queued_item =
@@ -3375,7 +3358,7 @@ pub(crate) async fn run_library_scan(
                     if scan_is_cancelled(&cancel_rx) {
                         break;
                     }
-                    let ids: Vec<uuid::Uuid> = chunk.iter().map(|item| item.id).collect();
+                    let ids: Vec<i64> = chunk.iter().map(|item| item.id).collect();
                     let mut preloaded: std::collections::HashMap<_, _> =
                         items::get_by_ids(&pool, &ids)
                             .await
@@ -3422,7 +3405,7 @@ pub(crate) async fn run_library_scan(
                     if pending_batch.is_empty() || scan_is_cancelled(&cancel_rx) {
                         break;
                     }
-                    let ids: Vec<uuid::Uuid> = pending_batch.iter().map(|i| i.id).collect();
+                    let ids: Vec<i64> = pending_batch.iter().map(|i| i.id).collect();
                     let mut preloaded: std::collections::HashMap<_, _> =
                         items::get_by_ids(&pool, &ids)
                             .await
@@ -3577,6 +3560,9 @@ async fn remove_deleted_media_cache(
     state: &AppState,
     cleanup: &emby_db::repo::items::DeletedMediaCleanup,
 ) {
+    for id in &cleanup.version_ids {
+        state.invalidate_media_resource_kind(*id);
+    }
     remove_deleted_media_artifacts(&state.config, &cleanup.version_ids, &cleanup.media_paths).await;
     if let Err(error) = emby_metadata::images::remove_unreferenced_image_paths(
         &state.db,
@@ -3689,14 +3675,14 @@ fn existing_external_subtitles_differ(
 
 pub(crate) async fn remove_orphaned_tv_hierarchy(
     state: &AppState,
-    library_id: uuid::Uuid,
-    candidate_seasons: Option<&[uuid::Uuid]>,
-    candidate_series: Option<&[uuid::Uuid]>,
+    library_id: i64,
+    candidate_seasons: Option<&[i64]>,
+    candidate_series: Option<&[i64]>,
 ) -> anyhow::Result<Vec<i64>> {
     // Delete empty seasons first so they no longer keep an otherwise empty
     // series alive. Each pass atomically locks and re-verifies `NOT EXISTS`
     // inside PostgreSQL so a concurrent insert cannot be orphaned.
-    let mut removed_public_ids = Vec::new();
+    let mut removed_ids = Vec::new();
 
     let season_cleanup = emby_db::repo::items::delete_orphaned_synthetic_tv_containers(
         &state.db,
@@ -3705,8 +3691,8 @@ pub(crate) async fn remove_orphaned_tv_hierarchy(
         candidate_seasons,
     )
     .await?;
-    if !season_cleanup.public_ids.is_empty() {
-        removed_public_ids.extend(season_cleanup.public_ids.iter().copied());
+    if !season_cleanup.version_ids.is_empty() {
+        removed_ids.extend(season_cleanup.version_ids.iter().copied());
         remove_deleted_media_cache(state, &season_cleanup).await;
     }
 
@@ -3717,10 +3703,10 @@ pub(crate) async fn remove_orphaned_tv_hierarchy(
         candidate_series,
     )
     .await?;
-    if !series_cleanup.public_ids.is_empty() {
-        removed_public_ids.extend(series_cleanup.public_ids.iter().copied());
+    if !series_cleanup.version_ids.is_empty() {
+        removed_ids.extend(series_cleanup.version_ids.iter().copied());
         remove_deleted_media_cache(state, &series_cleanup).await;
     }
 
-    Ok(removed_public_ids)
+    Ok(removed_ids)
 }

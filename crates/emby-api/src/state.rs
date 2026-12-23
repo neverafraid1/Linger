@@ -286,9 +286,9 @@ impl ActiveSessionSnapshot {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlaybackRuntimeSnapshot {
-    pub(crate) item_id: Uuid,
-    pub(crate) resolved_item_id: Uuid,
-    pub(crate) library_id: Option<Uuid>,
+    pub(crate) item_id: i64,
+    pub(crate) resolved_item_id: i64,
+    pub(crate) library_id: Option<i64>,
     pub(crate) run_time_ticks: Option<i64>,
     pub(crate) item_path: Option<String>,
     pub(crate) scrobble_completion_sent: bool,
@@ -296,9 +296,9 @@ pub(crate) struct PlaybackRuntimeSnapshot {
 
 #[derive(Debug, Clone)]
 struct PlaybackRuntimeCacheEntry {
-    item_id: Uuid,
-    resolved_item_id: Uuid,
-    library_id: Option<Uuid>,
+    item_id: i64,
+    resolved_item_id: i64,
+    library_id: Option<i64>,
     media_source_id: Option<String>,
     play_session_id: Option<String>,
     run_time_ticks: Option<i64>,
@@ -417,19 +417,19 @@ impl Drop for WsConnectionGuard {
     }
 }
 
-pub(crate) fn hash_uuid_list(ids: &[Uuid]) -> String {
+pub(crate) fn hash_id_list(ids: &[i64]) -> String {
     use sha2::Digest;
     let mut digest = sha2::Sha256::new();
     for id in ids {
-        digest.update(id.as_bytes());
+        digest.update(id.to_be_bytes());
     }
     hex::encode(digest.finalize())
 }
 
-pub(crate) fn hash_sorted_uuid_list(ids: &[Uuid]) -> String {
+pub(crate) fn hash_sorted_id_list(ids: &[i64]) -> String {
     let mut sorted = ids.to_vec();
     sorted.sort_unstable();
-    hash_uuid_list(&sorted)
+    hash_id_list(&sorted)
 }
 
 /// Process action requested by an authenticated system-management endpoint.
@@ -449,7 +449,7 @@ pub enum ServerControl {
 /// awaits this completion channel before importing source metadata.
 #[derive(Debug)]
 pub struct LibraryScanRequest {
-    pub library_id: Uuid,
+    pub library_id: i64,
     pub skip_enrichment: bool,
     pub completion: oneshot::Sender<Result<(), String>>,
 }
@@ -519,10 +519,10 @@ pub struct ApiState {
     media_info_probe_locks: Arc<KeyedAsyncLocks<String>>,
     /// Items that have already been handed to the background probe queue.
     /// RAII guards automatically release claims on cancellation or panic.
-    media_info_probe_pending: Arc<InflightClaimSet<Uuid>>,
+    media_info_probe_pending: Arc<InflightClaimSet<i64>>,
     /// Administrator actions acknowledge before their scraper/download worker
     /// completes. RAII guards keep one worker per target without leaking claims.
-    metadata_refresh_pending: Arc<InflightClaimSet<Uuid>>,
+    metadata_refresh_pending: Arc<InflightClaimSet<i64>>,
     remote_image_download_pending: Arc<InflightClaimSet<String>>,
     /// Collapses cache misses for the same rendered artwork variant.
     rendered_image_locks: Arc<KeyedAsyncLocks<String>>,
@@ -678,7 +678,7 @@ impl ApiState {
             .map_err(|_| AppError::ValidationError("An Emby migration is already running".into()))
     }
 
-    pub(crate) async fn scan_library_and_wait(&self, library_id: Uuid) -> AppResult<()> {
+    pub(crate) async fn scan_library_and_wait(&self, library_id: i64) -> AppResult<()> {
         let Some(tx) = &self.library_scan_tx else {
             return Err(AppError::InternalError(
                 "Synchronous library scanning is unavailable".into(),
@@ -754,15 +754,15 @@ impl ApiState {
         Ok(sessions)
     }
 
-    pub(crate) fn media_info_probe_lock(&self, item_id: Uuid) -> Arc<Mutex<()>> {
+    pub(crate) fn media_info_probe_lock(&self, item_id: i64) -> Arc<Mutex<()>> {
         self.media_info_probe_locks.lock_for(item_id.to_string())
     }
 
-    pub(crate) fn try_claim_media_info_probe(&self, item_id: Uuid) -> Option<InflightGuard<Uuid>> {
+    pub(crate) fn try_claim_media_info_probe(&self, item_id: i64) -> Option<InflightGuard<i64>> {
         self.media_info_probe_pending.try_claim(item_id)
     }
 
-    pub(crate) fn try_claim_metadata_refresh(&self, item_id: Uuid) -> Option<InflightGuard<Uuid>> {
+    pub(crate) fn try_claim_metadata_refresh(&self, item_id: i64) -> Option<InflightGuard<i64>> {
         self.metadata_refresh_pending.try_claim(item_id)
     }
 
@@ -879,9 +879,9 @@ impl ApiState {
     pub(crate) fn cache_playback_runtime(
         &self,
         session_id: &str,
-        item_id: Uuid,
-        resolved_item_id: Uuid,
-        library_id: Option<Uuid>,
+        item_id: i64,
+        resolved_item_id: i64,
+        library_id: Option<i64>,
         media_source_id: Option<String>,
         play_session_id: Option<String>,
         run_time_ticks: Option<i64>,
@@ -920,7 +920,7 @@ impl ApiState {
     /// Marks scrobble completion as emitted for this session's current item.
     /// Returns `true` on the first `false -> true` transition (so a subsequent
     /// `/Stopped` report for the same item does not emit a duplicate stop).
-    pub(crate) fn mark_playback_scrobble_completed(&self, session_id: &str, item_id: Uuid) -> bool {
+    pub(crate) fn mark_playback_scrobble_completed(&self, session_id: &str, item_id: i64) -> bool {
         if let Some(mut entry) = self.playback_runtimes.get_mut(session_id)
             && entry.item_id == item_id
         {
@@ -933,7 +933,7 @@ impl ApiState {
         true
     }
 
-    pub(crate) fn is_playback_scrobble_completed(&self, session_id: &str, item_id: Uuid) -> bool {
+    pub(crate) fn is_playback_scrobble_completed(&self, session_id: &str, item_id: i64) -> bool {
         self.playback_runtimes
             .get(session_id)
             .is_some_and(|entry| entry.item_id == item_id && entry.scrobble_completion_sent)
@@ -942,7 +942,7 @@ impl ApiState {
     pub(crate) fn cached_playback_runtime(
         &self,
         session_id: &str,
-        item_id: Uuid,
+        item_id: i64,
         media_source_id: Option<&str>,
     ) -> Option<PlaybackRuntimeSnapshot> {
         self.playback_runtimes
@@ -970,7 +970,7 @@ impl ApiState {
     pub(crate) fn bind_playback_runtime_play_session_id(
         &self,
         session_id: &str,
-        item_id: Uuid,
+        item_id: i64,
         play_session_id: Option<&str>,
     ) {
         let Some(ps_id) = play_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -992,7 +992,7 @@ impl ApiState {
     pub(crate) fn clear_playback_runtime_if_matches(
         &self,
         session_id: &str,
-        item_id: Option<Uuid>,
+        item_id: Option<i64>,
         play_session_id: Option<&str>,
     ) -> (bool, Option<PlaybackRuntimeSnapshot>) {
         let incoming_ps = play_session_id.map(str::trim).filter(|s| !s.is_empty());

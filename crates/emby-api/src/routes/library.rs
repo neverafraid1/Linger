@@ -13,7 +13,6 @@ use emby_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use super::images::library_primary_image_tags;
 use crate::middleware::auth::AuthenticatedUser;
@@ -110,7 +109,7 @@ async fn refresh_library(
 
 async fn enqueue_library_refresh(
     state: &ApiState,
-    library_id: Option<Uuid>,
+    library_id: Option<i64>,
     path: impl Into<std::path::PathBuf>,
 ) -> AppResult<()> {
     state
@@ -137,7 +136,7 @@ async fn media_updated(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    let visible: std::collections::HashSet<Uuid> = visible_library_ids(&state, auth.user_id)
+    let visible: std::collections::HashSet<i64> = visible_library_ids(&state, auth.user_id)
         .await?
         .into_iter()
         .collect();
@@ -192,7 +191,7 @@ fn media_update_kind(update_type: Option<&str>) -> FsEventKind {
 fn libraries_for_media_path(
     libraries: &[emby_db::models::LibraryRow],
     media_path: &std::path::Path,
-) -> Vec<Uuid> {
+) -> Vec<i64> {
     let mut matches = std::collections::HashSet::new();
     for library in libraries {
         let Some(paths) = library.paths.as_array() else {
@@ -214,7 +213,7 @@ async fn get_media_folders(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
-    let visible: std::collections::HashSet<Uuid> = visible_library_ids(&state, auth.user_id)
+    let visible: std::collections::HashSet<i64> = visible_library_ids(&state, auth.user_id)
         .await?
         .into_iter()
         .collect();
@@ -242,10 +241,6 @@ async fn get_media_folders(
     Ok(Json(json!({ "Items": items, "TotalRecordCount": total })))
 }
 
-pub(crate) fn compact_id(id: Uuid) -> String {
-    id.to_string().replace('-', "")
-}
-
 pub(crate) fn emby_date(dt: chrono::DateTime<chrono::Utc>) -> String {
     format!(
         "{}.{:07}Z",
@@ -268,22 +263,18 @@ pub(crate) fn collection_folder_base_item(
     primary_tag: Option<String>,
     include_user_data: bool,
 ) -> Value {
-    let id = lib.public_id.to_string();
-    let compact = compact_id(lib.id);
+    let id = lib.id.to_string();
     let mut item = serde_json::Map::new();
     item.insert("Name".into(), json!(lib.name));
     item.insert("ServerId".into(), json!(server_id));
     item.insert("Id".into(), json!(id));
-    item.insert("Guid".into(), json!(compact));
-    item.insert(
-        "Etag".into(),
-        json!(stable_tag(&format!("library:{compact}"))),
-    );
+    item.insert("Guid".into(), json!(id));
+    item.insert("Etag".into(), json!(stable_tag(&format!("library:{id}"))));
     item.insert("DateCreated".into(), json!(emby_date(lib.created_at)));
     item.insert("DateModified".into(), json!("0001-01-01T00:00:00.0000000Z"));
     item.insert("CanDelete".into(), json!(false));
     item.insert("CanDownload".into(), json!(false));
-    item.insert("PresentationUniqueKey".into(), json!(compact));
+    item.insert("PresentationUniqueKey".into(), json!(id));
     item.insert("SortName".into(), json!(lib.name));
     item.insert("ForcedSortName".into(), json!(lib.name));
     item.insert("ExternalUrls".into(), json!([]));
@@ -303,7 +294,7 @@ pub(crate) fn collection_folder_base_item(
             }),
         );
     }
-    item.insert("DisplayPreferencesId".into(), json!(compact));
+    item.insert("DisplayPreferencesId".into(), json!(id));
     item.insert("PrimaryImageAspectRatio".into(), json!(16.0 / 9.0));
     item.insert("CollectionType".into(), json!(lib.r#type));
     item.insert(
@@ -364,7 +355,7 @@ async fn get_selectable_folders(
                                     .file_name()
                                     .and_then(|v| v.to_str())
                                     .unwrap_or(path),
-                                "Id": format!("{}:{idx}", lib.public_id),
+                                "Id": format!("{}:{idx}", lib.id),
                                 "Path": path,
                                 "IsUserAccessConfigurable": true,
                             }))
@@ -374,8 +365,8 @@ async fn get_selectable_folders(
                 .unwrap_or_default();
             json!({
                 "Name": lib.name,
-                "Id": lib.public_id.to_string(),
-                "Guid": lib.id.to_string().replace('-', ""),
+                "Id": lib.id.to_string(),
+                "Guid": lib.id.to_string(),
                 "SubFolders": sub_folders,
                 "IsUserAccessConfigurable": true,
             })
@@ -395,11 +386,11 @@ async fn build_virtual_folder_items(state: &ApiState) -> AppResult<Vec<Value>> {
     for lib in &libs {
         let primary_image = primary_image_tags
             .get(&lib.id)
-            .map(|tag| (lib.public_id.to_string(), tag.clone()));
+            .map(|tag| (lib.id.to_string(), tag.clone()));
         let mut folder = serde_json::Map::new();
         folder.insert("Name".into(), json!(lib.name));
-        folder.insert("Id".into(), json!(lib.public_id.to_string()));
-        folder.insert("Guid".into(), json!(compact_id(lib.id)));
+        folder.insert("Id".into(), json!(lib.id.to_string()));
+        folder.insert("Guid".into(), json!(lib.id.to_string()));
         folder.insert("CollectionType".into(), json!(lib.r#type));
         folder.insert(
             "Locations".into(),
@@ -414,7 +405,7 @@ async fn build_virtual_folder_items(state: &ApiState) -> AppResult<Vec<Value>> {
             "LibraryOptions".into(),
             virtual_folder_library_options(&lib.options, &lib.r#type, &lib.paths),
         );
-        folder.insert("ItemId".into(), json!(lib.public_id.to_string()));
+        folder.insert("ItemId".into(), json!(lib.id.to_string()));
         if let Some((primary_item_id, primary_tag)) = primary_image {
             folder.insert("PrimaryImageItemId".into(), json!(primary_item_id));
             folder.insert("PrimaryImageTag".into(), json!(primary_tag));
@@ -520,13 +511,24 @@ async fn virtual_folder_by_id(
     state: &ApiState,
     id_str: &str,
 ) -> AppResult<emby_db::models::LibraryRow> {
-    let library = if let Ok(public_id) = id_str.parse::<i64>() {
-        emby_db::repo::libraries::get_by_public_id(&state.db, public_id).await?
-    } else {
-        let id = Uuid::parse_str(id_str).map_err(|_| unrecognized_guid_error())?;
+    let trimmed = id_str.trim();
+    let id = trimmed
+        .parse::<i64>()
+        .map_err(|_| unrecognized_guid_error())?;
+    let library = if crate::resource_ids::parse_media_id(trimmed).is_some() {
         emby_db::repo::libraries::get_by_id(&state.db, id).await?
+    } else {
+        None
     };
     library.ok_or_else(object_reference_error)
+}
+
+fn body_id_string(body: &Value) -> Option<String> {
+    match body.get("Id") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => n.as_i64().map(|id| id.to_string()),
+        _ => None,
+    }
 }
 
 fn library_paths(paths: &Value) -> Vec<String> {
@@ -776,6 +778,7 @@ async fn delete_virtual_folder(
     })?;
     let library = virtual_folder_by_id(&state, id_str).await?;
     let removed_images = emby_db::repo::libraries::delete(&state.db, library.id).await?;
+    state.invalidate_media_resource_kind(library.id);
     crate::routes::images::remove_unreferenced_image_paths(&state, &removed_images).await;
     state.invalidate_all_visible_library_ids().await;
     state.notify_library_watchers();
@@ -790,11 +793,8 @@ async fn rename_virtual_folder(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let id_str = body
-        .get("Id")
-        .and_then(Value::as_str)
-        .ok_or_else(unrecognized_guid_error)?;
-    let library = virtual_folder_by_id(&state, id_str).await?;
+    let id_str = body_id_string(&body).ok_or_else(unrecognized_guid_error)?;
+    let library = virtual_folder_by_id(&state, &id_str).await?;
     if let Some(new_name) = body.get("NewName").and_then(Value::as_str) {
         emby_db::repo::libraries::update(&state.db, library.id, Some(new_name), None, None).await?;
         state.invalidate_media_read_cache().await;
@@ -811,11 +811,8 @@ async fn add_virtual_folder_path(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let id_str = body
-        .get("Id")
-        .and_then(Value::as_str)
-        .ok_or_else(unrecognized_guid_error)?;
-    let library = virtual_folder_by_id(&state, id_str).await?;
+    let id_str = body_id_string(&body).ok_or_else(unrecognized_guid_error)?;
+    let library = virtual_folder_by_id(&state, &id_str).await?;
     let supplied_path_info = body.get("PathInfo").filter(|value| !value.is_null());
     let path = match supplied_path_info {
         Some(path_info) => path_info
@@ -866,10 +863,9 @@ async fn remove_virtual_folder_path(
         .as_ref()
         .map(|body| refresh_requested(q.refresh_library, body))
         .unwrap_or_else(|| q.refresh_library.unwrap_or(false));
-    let id_str = q.id.as_deref().or_else(|| {
-        body.as_ref()
-            .and_then(|b| b.get("Id").and_then(|v| v.as_str()))
-    });
+    let id_str =
+        q.id.clone()
+            .or_else(|| body.as_ref().and_then(|b| body_id_string(b)));
     let path_str = q.path.as_deref().or_else(|| {
         body.as_ref()
             .and_then(|b| b.get("Path").and_then(|v| v.as_str()))
@@ -877,7 +873,7 @@ async fn remove_virtual_folder_path(
 
     let id_str = id_str.ok_or_else(object_reference_error)?;
     let path = path_str.ok_or_else(|| required_path_error("mediaPath"))?;
-    let library = virtual_folder_by_id(&state, id_str).await?;
+    let library = virtual_folder_by_id(&state, &id_str).await?;
     let updated = emby_db::repo::libraries::update_locked_with(&state.db, library.id, |locked| {
         let existing_paths = library_paths(&locked.paths);
         let existing_infos = stored_path_infos(&existing_paths, &locked.options);
@@ -920,7 +916,7 @@ async fn remove_virtual_folder_path_post(
         State(state),
         Extension(auth),
         Query(RemovePathQuery {
-            id: body.get("Id").and_then(|v| v.as_str()).map(String::from),
+            id: body_id_string(&body),
             path: body.get("Path").and_then(|v| v.as_str()).map(String::from),
             refresh_library: body.get("RefreshLibrary").and_then(Value::as_bool),
         }),
@@ -937,11 +933,8 @@ async fn update_virtual_folder_path(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let id_str = body
-        .get("Id")
-        .and_then(Value::as_str)
-        .ok_or_else(object_reference_error)?;
-    let library = virtual_folder_by_id(&state, id_str).await?;
+    let id_str = body_id_string(&body).ok_or_else(object_reference_error)?;
+    let library = virtual_folder_by_id(&state, &id_str).await?;
     let path_info = body
         .get("PathInfo")
         .ok_or_else(|| required_path_error("path"))?;
@@ -973,11 +966,8 @@ async fn update_library_options(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let id_str = body
-        .get("Id")
-        .and_then(Value::as_str)
-        .ok_or_else(unrecognized_guid_error)?;
-    let library = virtual_folder_by_id(&state, id_str).await?;
+    let id_str = body_id_string(&body).ok_or_else(unrecognized_guid_error)?;
+    let library = virtual_folder_by_id(&state, &id_str).await?;
     if let Some(options) = body.get("LibraryOptions") {
         let updated =
             emby_db::repo::libraries::update_locked_with(&state.db, library.id, |locked| {
@@ -1009,12 +999,10 @@ mod tests {
     use emby_core::state::FsEventKind;
     use emby_db::models::LibraryRow;
     use serde_json::json;
-    use uuid::Uuid;
 
-    fn library(id: Uuid, paths: serde_json::Value) -> LibraryRow {
+    fn library(id: i64, paths: serde_json::Value) -> LibraryRow {
         LibraryRow {
             id,
-            public_id: 1,
             name: "test".into(),
             r#type: "movies".into(),
             paths,
@@ -1104,9 +1092,9 @@ mod tests {
 
     #[test]
     fn media_update_path_targets_only_containing_libraries() {
-        let movies = Uuid::from_u128(1);
-        let shows = Uuid::from_u128(2);
-        let duplicate_root = Uuid::from_u128(3);
+        let movies = 10_i64;
+        let shows = 11_i64;
+        let duplicate_root = 12_i64;
         let libraries = vec![
             library(movies, json!(["/media/movies"])),
             library(shows, json!(["/media/shows"])),
@@ -1163,13 +1151,10 @@ mod tests {
 
     #[test]
     fn refresh_library_query_accepts_an_explicit_library_id() {
-        let library_id = Uuid::new_v4();
         let query: RefreshLibraryQuery =
-            serde_urlencoded::from_str(&format!("LibraryId={library_id}&Directory=%2Fmedia%2Ftv"))
-                .unwrap();
+            serde_urlencoded::from_str("LibraryId=42&Directory=%2Fmedia%2Ftv").unwrap();
 
-        let expected_id = library_id.to_string();
-        assert_eq!(query.library_id.as_deref(), Some(expected_id.as_str()));
+        assert_eq!(query.library_id.as_deref(), Some("42"));
         assert_eq!(query.directory.as_deref(), Some("/media/tv"));
     }
 

@@ -517,29 +517,20 @@ pub(super) async fn get_play_queue(
     rows.retain(|row| can_access_session(&auth, row));
 
     let queues: Vec<_> = rows.iter().map(play_queue_runtime).collect();
-    let mut internal_ids = Vec::new();
-    let mut public_ids = Vec::new();
-    for queue in &queues {
-        for item_id in &queue.item_ids {
-            if let Ok(item_id) = Uuid::parse_str(item_id) {
-                internal_ids.push(item_id);
-            } else if let Ok(item_id) = item_id.parse::<i64>() {
-                public_ids.push(item_id);
-            }
-        }
-    }
-    internal_ids.sort_unstable();
-    internal_ids.dedup();
-    public_ids.sort_unstable();
-    public_ids.dedup();
+    let mut item_ids: Vec<i64> = queues
+        .iter()
+        .flat_map(|queue| queue.item_ids.iter())
+        .filter_map(|item_id| parse_media_id(item_id))
+        .collect();
+    item_ids.sort_unstable();
+    item_ids.dedup();
 
-    let mut queue_items = HashMap::new();
-    for item in emby_db::repo::items::get_by_ids(&state.db, &internal_ids).await? {
-        queue_items.insert(item.id.to_string(), item);
-    }
-    for item in emby_db::repo::items::get_by_public_ids(&state.db, &public_ids).await? {
-        queue_items.insert(item.public_id.to_string(), item);
-    }
+    let queue_items: HashMap<String, emby_db::models::MediaItemRow> =
+        emby_db::repo::items::get_by_ids(&state.db, &item_ids)
+            .await?
+            .into_iter()
+            .map(|item| (item.id.to_string(), item))
+            .collect();
 
     let mut items = Vec::new();
     for queue in queues {
@@ -620,7 +611,7 @@ pub(super) async fn instruct_play(
     if let Some(play_command) = q.play_command.as_deref() {
         root.insert("PlayCommand".into(), json!(play_command));
     }
-    publicize_control_command(&state, &mut command).await?;
+    normalize_control_command_ids(&mut command);
     send_play_command(&state, &id, auth.user_id, command);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -704,7 +695,7 @@ pub(super) async fn instruct_viewing(
     if let Some(item_name) = q.item_name.as_deref() {
         root.insert("ItemName".into(), json!(item_name));
     }
-    publicize_control_command(&state, &mut command).await?;
+    normalize_control_command_ids(&mut command);
     send_direct_general_command(&state, &id, "DisplayContent", command);
     Ok(StatusCode::NO_CONTENT)
 }
