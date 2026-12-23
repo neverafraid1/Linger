@@ -155,32 +155,50 @@ fn push_people_where(
     qb.push(")");
 
     if let Some(term) = search_term.map(str::trim).filter(|v| !v.is_empty()) {
+        let raw_lower = term.to_lowercase();
         let search_pattern = escape_like_substring(term);
         let (norm_opt, norm_pat, compact_opt, compact_pat) =
             chinese_search_terms(term, enable_chinese_search);
-        qb.push(" AND ((linlang_search_bigrams(person.name) @> linlang_search_bigrams(")
-            .push_bind(term.to_string())
-            .push(") AND person.name ILIKE ")
-            .push_bind(search_pattern)
-            .push(" ESCAPE '\\')");
+        let include_raw = !enable_chinese_search || norm_opt.as_deref() != Some(raw_lower.as_str());
+        let mut emitted = false;
+
+        qb.push(" AND (");
         if let (Some(norm), Some(pat)) = (norm_opt, norm_pat) {
             qb.push(
-                " OR (person.search_text <> '' \
+                "(person.search_text <> '' \
                  AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams(",
             )
             .push_bind(norm)
             .push(") AND person.search_text LIKE ")
             .push_bind(pat)
             .push(" ESCAPE '\\')");
+            emitted = true;
         }
         if let (Some(compact), Some(pat)) = (compact_opt, compact_pat) {
+            if emitted {
+                qb.push(" OR ");
+            }
             qb.push(
-                " OR (person.search_text <> '' \
+                "(person.search_text <> '' \
                  AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams(",
             )
             .push_bind(compact)
             .push(") AND person.search_text LIKE ")
             .push_bind(pat)
+            .push(" ESCAPE '\\')");
+            emitted = true;
+        }
+        if include_raw || !emitted {
+            if emitted {
+                qb.push(" OR ");
+            }
+            qb.push(
+                "(person.search_text <> '' \
+                 AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams(",
+            )
+            .push_bind(term.to_string())
+            .push(") AND person.name ILIKE ")
+            .push_bind(search_pattern)
             .push(" ESCAPE '\\')");
         }
         qb.push(")");

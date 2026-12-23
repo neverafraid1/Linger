@@ -94,10 +94,7 @@ fn person_filter_skips_series_child_lookup_for_episode_only_requests() {
 
 #[test]
 fn entity_primary_version_fast_path_guards_version_filters_and_sorts() {
-    use super::query::{
-        can_use_entity_primary_version_fast_path, item_query_excludes_episodes,
-        item_query_has_no_file_paths, item_query_is_catalog_only,
-    };
+    use super::query::{can_use_entity_primary_version_fast_path, item_query_is_catalog_only};
 
     let mut query = ItemQuery {
         item_types: Some(vec!["Movie".into(), "Series".into()]),
@@ -108,8 +105,6 @@ fn entity_primary_version_fast_path_guards_version_filters_and_sorts() {
     assert!(can_use_entity_primary_version_fast_path(&query, true));
     assert!(!can_use_entity_primary_version_fast_path(&query, false));
     assert!(item_query_is_catalog_only(&query));
-    assert!(item_query_excludes_episodes(&query));
-    assert!(!item_query_has_no_file_paths(&query));
 
     query.name_contains = Some("三体".into());
     assert!(can_use_entity_primary_version_fast_path(&query, true));
@@ -154,9 +149,7 @@ fn entity_primary_version_fast_path_guards_version_filters_and_sorts() {
     query.is_resumable = None;
     query.user_id = None;
     query.item_types = Some(vec!["Series".into()]);
-    assert!(item_query_has_no_file_paths(&query));
     assert!(item_query_is_catalog_only(&query));
-    assert!(item_query_excludes_episodes(&query));
 
     query.item_types = Some(vec!["Video".into()]);
     assert!(!can_use_entity_primary_version_fast_path(&query, true));

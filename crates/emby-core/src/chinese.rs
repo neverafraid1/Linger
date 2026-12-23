@@ -57,6 +57,8 @@ pub fn build_search_tokens(fields: &[Option<&str>]) -> String {
         if trimmed.is_empty() {
             continue;
         }
+        push_unique(trimmed.to_lowercase());
+
         let simplified = normalize_simplified(trimmed);
         push_unique(simplified.clone());
 
@@ -379,5 +381,29 @@ mod tests {
             normalize_search_query("三体   \u{3000}\t黑暗森林"),
             "三体 黑暗森林"
         );
+    }
+
+    #[test]
+    fn build_search_tokens_preserves_raw_traditional_and_full_width_superset() {
+        let trad = build_search_tokens(&[Some("龍珠改")]);
+        assert!(trad.lines().any(|line| line == "龍珠改"), "got: {trad}");
+        assert!(trad.lines().any(|line| line == "龙珠改"), "got: {trad}");
+        assert!(trad.lines().any(|line| line == "lzg"), "got: {trad}");
+
+        let fw = build_search_tokens(&[Some("Ｄｒａｇｏｎ  Ball")]);
+        assert!(
+            fw.lines().any(|line| line == "ｄｒａｇｏｎ  ball"),
+            "got: {fw}"
+        );
+        assert!(fw.lines().any(|line| line == "dragon  ball"), "got: {fw}");
+        assert!(fw.lines().any(|line| line == "dragonball"), "got: {fw}");
+
+        // Pure ASCII / already-simplified title incurs zero duplicate lines
+        assert_eq!(build_search_tokens(&[Some("Inception")]), "inception");
+
+        // 1-character titles are preserved verbatim
+        let single = build_search_tokens(&[Some("X"), Some("龙")]);
+        assert!(single.lines().any(|line| line == "x"), "got: {single}");
+        assert!(single.lines().any(|line| line == "龙"), "got: {single}");
     }
 }

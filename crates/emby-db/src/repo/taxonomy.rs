@@ -255,6 +255,7 @@ pub async fn list_person_page(
     let order_dir = if descending { "DESC" } else { "ASC" };
     let search = search.map(str::trim).filter(|value| !value.is_empty());
     if let Some(term) = search {
+        let raw_lower = term.to_lowercase();
         let search_pattern = escape_like_substring(term);
         let normalized_search = if enable_chinese_search {
             let normalized = emby_core::chinese::normalize_search_query(term);
@@ -271,51 +272,59 @@ pub async fn list_person_page(
         };
         let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
         let compact_pattern = compact_search.as_deref().map(escape_like_substring);
-        let (matched_people_cte, offset_param, limit_param) = if normalized_search.is_some()
-            && compact_search.is_some()
-        {
-            (
-                r#"matched_people AS (
-                           SELECT person.identity_key
-                             FROM people person
-                            WHERE (linlang_search_bigrams(person.name) @> linlang_search_bigrams($9)
-                                   AND person.name ILIKE $10 ESCAPE '\')
-                               OR (person.search_text <> ''
-                                   AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($11)
-                                   AND person.search_text LIKE $12 ESCAPE '\')
-                               OR (person.search_text <> ''
-                                   AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($13)
-                                   AND person.search_text LIKE $14 ESCAPE '\')
-                       ),"#,
-                "$15",
-                "$16",
-            )
-        } else if normalized_search.is_some() {
-            (
-                r#"matched_people AS (
-                           SELECT person.identity_key
-                             FROM people person
-                            WHERE (linlang_search_bigrams(person.name) @> linlang_search_bigrams($9)
-                                   AND person.name ILIKE $10 ESCAPE '\')
-                               OR (person.search_text <> ''
-                                   AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($11)
-                                   AND person.search_text LIKE $12 ESCAPE '\')
-                       ),"#,
-                "$13",
-                "$14",
-            )
-        } else {
-            (
-                r#"matched_people AS (
-                           SELECT person.identity_key
-                             FROM people person
-                            WHERE linlang_search_bigrams(person.name) @> linlang_search_bigrams($9)
-                              AND person.name ILIKE $10 ESCAPE '\'
-                       ),"#,
-                "$11",
-                "$12",
-            )
-        };
+        let include_raw =
+            !enable_chinese_search || normalized_search.as_deref() != Some(raw_lower.as_str());
+
+        let mut predicates: Vec<String> = Vec::new();
+        let mut binds: Vec<String> = Vec::new();
+        let mut next_param = 9usize;
+
+        if let (Some(norm), Some(norm_pat)) = (normalized_search, normalized_pattern) {
+            predicates.push(format!(
+                "(person.search_text <> '' \
+                 AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams(${}) \
+                 AND person.search_text LIKE ${} ESCAPE '\\')",
+                next_param,
+                next_param + 1
+            ));
+            binds.push(norm);
+            binds.push(norm_pat);
+            next_param += 2;
+        }
+        if let (Some(compact), Some(compact_pat)) = (compact_search, compact_pattern) {
+            predicates.push(format!(
+                "(person.search_text <> '' \
+                 AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams(${}) \
+                 AND person.search_text LIKE ${} ESCAPE '\\')",
+                next_param,
+                next_param + 1
+            ));
+            binds.push(compact);
+            binds.push(compact_pat);
+            next_param += 2;
+        }
+        if include_raw || predicates.is_empty() {
+            predicates.push(format!(
+                "(person.search_text <> '' \
+                 AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams(${}) \
+                 AND person.name ILIKE ${} ESCAPE '\\')",
+                next_param,
+                next_param + 1
+            ));
+            binds.push(term.to_string());
+            binds.push(search_pattern);
+            next_param += 2;
+        }
+        let matched_people_cte = format!(
+            "matched_people AS (\n\
+                SELECT person.identity_key\n\
+                  FROM people person\n\
+                 WHERE {}\n\
+             ),",
+            predicates.join(" OR ")
+        );
+        let offset_param = format!("${next_param}");
+        let limit_param = format!("${}", next_param + 1);
         let sql = format!(
             r#"WITH {matched_people_cte}
                values_with_source AS (
@@ -356,14 +365,9 @@ pub async fn list_person_page(
             .bind(recursive)
             .bind(parental_rating_limit)
             .bind(normalized_tags)
-            .bind(policy_inclusive)
-            .bind(term)
-            .bind(search_pattern);
-        if let (Some(norm), Some(norm_pattern)) = (normalized_search, normalized_pattern) {
-            query = query.bind(norm).bind(norm_pattern);
-        }
-        if let (Some(compact), Some(compact_pattern)) = (compact_search, compact_pattern) {
-            query = query.bind(compact).bind(compact_pattern);
+            .bind(policy_inclusive);
+        for val in binds {
+            query = query.bind(val);
         }
         let rows = query.bind(start).bind(limit).fetch_all(pool).await?;
         return Ok(rows);

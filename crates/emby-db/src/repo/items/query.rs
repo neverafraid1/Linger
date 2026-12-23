@@ -236,8 +236,6 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     let sort_spec = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
     let entity_fast_path = can_use_entity_primary_version_fast_path(q, collapse_media_versions);
     let catalog_only = item_query_is_catalog_only(q);
-    let excludes_episodes = item_query_excludes_episodes(q);
-    let has_no_file_paths = item_query_has_no_file_paths(q);
     // A user browsing a movie or episode library normally needs a single
     // representative version for each playback group.  Selecting the full
     // JSON-heavy DTO before DISTINCT ON makes PostgreSQL carry every media
@@ -433,6 +431,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 }
             }
             if let Some(ref v) = q.name_contains {
+                let raw_lower = v.to_lowercase();
                 let pattern = escaped_substring_pattern(v);
                 let normalized_chinese = if q.enable_chinese_search {
                     let norm = emby_core::chinese::normalize_search_query(v);
@@ -454,67 +453,56 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 let compact_pattern = compact_chinese
                     .as_deref()
                     .map(escaped_substring_pattern);
-                // Build a narrow candidate set from indexed expressions
-                // before joining the wide API projection. When searching top-level
-                // catalog items (Movie/Series), narrow both branches onto the
-                // compact partial GIN indexes so Episode titles/paths are never
-                // scanned and discarded.
+                // Build a narrow candidate set from the unified `search_text` GIN
+                // index before joining the wide API projection. When searching
+                // top-level catalog items (Movie/Series), narrow onto the compact
+                // partial GIN index so Episode rows are never scanned and discarded.
+                // Aligns with native Emby behavior: SearchTerm matches metadata
+                // titles/names/pinyin only, never raw `media_versions.path`.
                 let entity_scope_clause = if catalog_only {
                     "search_entity.type IN ('Movie', 'Series') AND search_entity.primary_version_id IS NOT NULL AND "
                 } else {
                     ""
                 };
-                let version_scope_clause = if excludes_episodes {
-                    "search_version.path IS NOT NULL AND search_version.entity_type IS DISTINCT FROM 'Episode' AND "
+                let outer_prefix = if entity_fast_path {
+                    " AND media_items.id IN (SELECT search_entity.id FROM media_entities search_entity WHERE "
                 } else {
-                    "search_version.path IS NOT NULL AND "
+                    " AND version.entity_id IN (SELECT search_entity.id FROM media_entities search_entity WHERE "
                 };
-                let (outer_prefix, entity_union_prefix, version_union_prefix) = if entity_fast_path {
-                    (
-                        " AND media_items.id IN (SELECT search_entity.id FROM media_entities search_entity WHERE ",
-                        " UNION SELECT search_entity.id FROM media_entities search_entity WHERE ",
-                        " UNION SELECT search_version.entity_id FROM media_versions search_version WHERE ",
-                    )
-                } else {
-                    (
-                        " AND version.id IN (SELECT search_version.id FROM media_entities search_entity JOIN media_versions search_version ON search_version.entity_id = search_entity.id WHERE ",
-                        " UNION SELECT search_version.id FROM media_entities search_entity JOIN media_versions search_version ON search_version.entity_id = search_entity.id WHERE ",
-                        " UNION SELECT search_version.id FROM media_versions search_version WHERE ",
-                    )
-                };
-                $qb.push(outer_prefix)
-                    .push(entity_scope_clause)
-                    .push("linlang_search_bigrams(")
-                    .push(ENTITY_SEARCH_TEXT_SQL)
-                    .push(") @> linlang_search_bigrams(")
-                    .push_bind(v.clone())
-                    .push(") AND LOWER(")
-                    .push(ENTITY_SEARCH_TEXT_SQL)
-                    .push(") LIKE ")
-                    .push_bind(pattern.clone())
-                    .push(" ESCAPE '\\'");
-                for term_pair in [
-                    normalized_chinese.zip(normalized_pattern),
-                    compact_chinese.zip(compact_pattern),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    let (term, term_pattern) = term_pair;
-                    $qb.push(entity_union_prefix)
+                let entity_union_prefix =
+                    " UNION SELECT search_entity.id FROM media_entities search_entity WHERE ";
+                let mut emitted = false;
+                let include_raw_branch = !q.enable_chinese_search
+                    || normalized_chinese.as_deref() != Some(raw_lower.as_str());
+
+                if let (Some(term), Some(term_pattern)) = (normalized_chinese, normalized_pattern) {
+                    $qb.push(if emitted { entity_union_prefix } else { outer_prefix })
                         .push(entity_scope_clause)
                         .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
                         .push_bind(term)
                         .push(") AND search_entity.search_text LIKE ")
                         .push_bind(term_pattern)
                         .push(" ESCAPE '\\'");
+                    emitted = true;
                 }
-                if !has_no_file_paths {
-                    $qb.push(version_union_prefix)
-                        .push(version_scope_clause)
-                        .push("linlang_search_bigrams(search_version.path) @> linlang_search_bigrams(")
+                if let (Some(term), Some(term_pattern)) = (compact_chinese, compact_pattern) {
+                    $qb.push(if emitted { entity_union_prefix } else { outer_prefix })
+                        .push(entity_scope_clause)
+                        .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
+                        .push_bind(term)
+                        .push(") AND search_entity.search_text LIKE ")
+                        .push_bind(term_pattern)
+                        .push(" ESCAPE '\\'");
+                    emitted = true;
+                }
+                if include_raw_branch || !emitted {
+                    $qb.push(if emitted { entity_union_prefix } else { outer_prefix })
+                        .push(entity_scope_clause)
+                        .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
                         .push_bind(v.clone())
-                        .push(") AND LOWER(search_version.path) LIKE ")
+                        .push(") AND LOWER(")
+                        .push(ENTITY_SEARCH_TEXT_SQL)
+                        .push(") LIKE ")
                         .push_bind(pattern)
                         .push(" ESCAPE '\\'");
                 }
@@ -1284,33 +1272,6 @@ pub(super) fn item_query_is_catalog_only(q: &ItemQuery) -> bool {
         !types.is_empty() && types.iter().all(|t| is_catalog_type(t))
     } else if let Some(item_type) = q.item_type.as_deref() {
         is_catalog_type(item_type)
-    } else {
-        false
-    }
-}
-
-/// Returns true when `Episode` cannot appear in the query result, allowing
-/// path-based search to use the compact non-Episode partial GIN index.
-pub(super) fn item_query_excludes_episodes(q: &ItemQuery) -> bool {
-    if let Some(types) = q.item_types.as_deref() {
-        !types.is_empty() && !types.iter().any(|t| t == "Episode")
-    } else if let Some(item_type) = q.item_type.as_deref() {
-        item_type != "Episode"
-    } else if let Some(excluded) = q.exclude_item_types.as_deref() {
-        excluded.iter().any(|t| t == "Episode")
-    } else {
-        false
-    }
-}
-
-/// Returns true when all requested types are synthetic hierarchy folders
-/// (`Series`/`Season`) that never have a physical file path on `media_versions`.
-pub(super) fn item_query_has_no_file_paths(q: &ItemQuery) -> bool {
-    let is_folder_only_type = |t: &str| matches!(t, "Series" | "Season");
-    if let Some(types) = q.item_types.as_deref() {
-        !types.is_empty() && types.iter().all(|t| is_folder_only_type(t))
-    } else if let Some(item_type) = q.item_type.as_deref() {
-        is_folder_only_type(item_type)
     } else {
         false
     }

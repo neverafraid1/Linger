@@ -37,6 +37,7 @@ pub async fn list_filtered(
     let Some(term) = search_term.map(str::trim).filter(|term| !term.is_empty()) else {
         return get_all(pool).await;
     };
+    let raw_lower = term.to_lowercase();
     let search_pattern = escape_like_substring(term);
     let normalized_search = if enable_chinese_search {
         let normalized = emby_core::chinese::normalize_search_query(term);
@@ -45,25 +46,37 @@ pub async fn list_filtered(
         None
     };
     let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
-    let rows = sqlx::query_as::<_, CollectionRow>(trusted_sql!(
-        r#"SELECT {COLLECTION_SELECT}
-           FROM collections
-           WHERE (
-               (linlang_search_bigrams(name) @> linlang_search_bigrams($1)
-                AND name ILIKE $2 ESCAPE '\')
-               OR ($3::text IS NOT NULL
-                   AND search_text <> ''
-                   AND linlang_search_bigrams(search_text) @> linlang_search_bigrams($3)
-                   AND search_text LIKE $4 ESCAPE '\')
-           )
-           ORDER BY name"#
-    ))
-    .bind(term)
-    .bind(&search_pattern)
-    .bind(normalized_search.as_deref())
-    .bind(normalized_pattern.as_deref())
-    .fetch_all(pool)
-    .await?;
+    let include_raw =
+        !enable_chinese_search || normalized_search.as_deref() != Some(raw_lower.as_str());
+
+    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
+        "SELECT {COLLECTION_SELECT} FROM collections WHERE ("
+    ));
+    let mut emitted = false;
+    if let (Some(norm), Some(pat)) = (normalized_search, normalized_pattern) {
+        qb.push(
+            "(search_text <> '' AND linlang_search_bigrams(search_text) @> linlang_search_bigrams(",
+        )
+        .push_bind(norm)
+        .push(") AND search_text LIKE ")
+        .push_bind(pat)
+        .push(" ESCAPE '\\')");
+        emitted = true;
+    }
+    if include_raw || !emitted {
+        if emitted {
+            qb.push(" OR ");
+        }
+        qb.push(
+            "(search_text <> '' AND linlang_search_bigrams(search_text) @> linlang_search_bigrams(",
+        )
+        .push_bind(term)
+        .push(") AND name ILIKE ")
+        .push_bind(search_pattern)
+        .push(" ESCAPE '\\')");
+    }
+    qb.push(") ORDER BY name");
+    let rows = qb.build_query_as::<CollectionRow>().fetch_all(pool).await?;
     Ok(rows)
 }
 
