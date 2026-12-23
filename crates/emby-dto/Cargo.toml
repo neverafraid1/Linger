@@ -7,8 +7,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+ts-bindings = ["dep:ts-rs"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true }
 chrono = { workspace = true }
+uuid = { workspace = true }
+ts-rs = { workspace = true, optional = true }

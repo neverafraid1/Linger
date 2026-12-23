@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod base_item;
 pub mod enums;
 pub mod media_source;
