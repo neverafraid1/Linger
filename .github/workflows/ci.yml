@@ -57,6 +57,11 @@ jobs:
           python3 -m unittest discover -s scripts -p 'test_check_runtime_guards.py'
           python3 scripts/check-runtime-guards.py
 
+      - name: Run architecture boundary checks
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_check_arch_boundaries.py'
+          python3 scripts/check-arch-boundaries.py
+
       - name: Install the repository Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
 
@@ -88,6 +93,12 @@ jobs:
 
       - name: Run Rust unit tests
         run: cargo test --workspace --exclude emby-integration-tests --locked
+
+      - name: Check admin API TypeScript bindings drift
+        run: |
+          bash scripts/sync-api-types.sh
+          git diff --exit-code admin-ui/src/api/generated/
+          test -z "$(git ls-files --others --exclude-standard admin-ui/src/api/generated/)"
 
   admin_ui:
     name: Build admin UI

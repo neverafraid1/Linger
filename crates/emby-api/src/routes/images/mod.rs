@@ -63,7 +63,6 @@ use store::*;
 
 pub(crate) use emby_app::image_store::{
     canonical_image_type, remove_unreferenced_image_paths, save_image_bytes,
-    save_imported_image_bytes, save_user_image_bytes,
 };
 use emby_app::image_store::{
     cleanup_missing_image_record, delete_image_rows, format_from_content_type, infer_image_format,

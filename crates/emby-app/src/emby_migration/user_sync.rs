@@ -88,7 +88,7 @@ fn logical_media_group_key(
 /// (including favorite BoxSets) for one resolved user.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_user_data_for_user(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     source_server_id: &str,
@@ -237,7 +237,7 @@ pub(super) async fn sync_user_data_for_user(
 }
 
 async fn sync_favorite_collections(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     source_server_id: &str,
@@ -296,7 +296,7 @@ async fn sync_favorite_collections(
 
 #[allow(clippy::too_many_arguments)]
 async fn sync_single_playlist_for_user(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     pl: SourcePlaylistSummary,
@@ -446,7 +446,7 @@ async fn sync_single_playlist_for_user(
 /// accidental overwrite or incomplete source fetches.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_playlists_for_user(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     source_server_id: &str,
@@ -585,7 +585,7 @@ fn extract_episode_series_name_fallback(item_type: &str, item_name: &str) -> Opt
 /// closed date windows, using a duration-independent idempotency fingerprint.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_playback_history_for_user(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     source_server_id: &str,
@@ -761,13 +761,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn closed_date_windows_do_not_overlap_or_skip_days() {
-        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        let end = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+    fn closed_date_windows_do_not_overlap_or_skip_days() -> Result<(), chrono::ParseError> {
+        let start = "2026-01-01".parse::<NaiveDate>()?;
+        let end = "2026-07-01".parse::<NaiveDate>()?;
         let windows = split_closed_date_windows(start, end, 90);
         assert_eq!(windows.len(), 3);
         assert_eq!(windows[0].0, start);
-        assert_eq!(windows.last().unwrap().1, end);
+        assert_eq!(windows.last().map(|window| window.1), Some(end));
         for pair in windows.windows(2) {
             assert_eq!(
                 pair[0].1 + ChronoDuration::days(1),
@@ -775,6 +775,7 @@ mod tests {
                 "adjacent windows must touch with zero overlap and zero gap"
             );
         }
+        Ok(())
     }
 
     #[test]

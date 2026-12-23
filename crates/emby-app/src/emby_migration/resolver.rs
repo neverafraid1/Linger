@@ -195,7 +195,7 @@ fn lookup_direct_provider_candidates(
 /// 5. Trusted external `DeferredProviderKey` (ONLY when local DB has no match and canonical key is NOT `entity:*`)
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_media_batch(
-    state: &ApiState,
+    state: &AppState,
     source_server_id: &str,
     descriptors: &[SourceMediaDescriptor],
     mappings: &[PathMapping],
@@ -474,10 +474,10 @@ mod tests {
             index_number: Some(1),
         };
         let series_pids = json!({ "Tmdb": "1396" });
-        let r = build_deferred_provider_ref(&ep, Some(&series_pids)).unwrap();
+        let r = build_deferred_provider_ref(&ep, Some(&series_pids));
         assert!(matches!(
             r,
-            ResolvedMediaRef::DeferredProviderKey { canonical_key, .. }
+            Some(ResolvedMediaRef::DeferredProviderKey { canonical_key, .. })
             if canonical_key == "episode:tmdb:1396:s0:e1"
         ));
 

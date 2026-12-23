@@ -5,7 +5,7 @@ use emby_core::error::{AppError, AppResult};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-fn hash_password(password: &str) -> AppResult<String> {
+pub fn hash_password(password: &str) -> AppResult<String> {
     let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
         .map_err(|error| AppError::InternalError(format!("Password salt failed: {error}")))?;
     let argon2 = Argon2::default();

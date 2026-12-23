@@ -12,6 +12,7 @@ emby-core = { path = "../emby-core" }
 emby-dto = { path = "../emby-dto" }
 emby-db = { path = "../emby-db" }
 emby-media = { path = "../emby-media" }
+emby-scanner = { path = "../emby-scanner" }
 emby-metadata = { path = "../emby-metadata" }
 argon2 = { workspace = true }
 base64 = { workspace = true }
@@ -20,11 +21,14 @@ chrono = { workspace = true }
 dashmap = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
+hex = { workspace = true }
 image = { workspace = true }
 quick-xml = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 urlencoding = { workspace = true }

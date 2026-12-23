@@ -10,7 +10,10 @@ pub mod state;
 
 pub use emby_app::types::{BackupStatus, EMBY_COMPAT_VERSION, ServerControl, emby_date};
 pub use emby_app::user_helpers;
-pub use emby_app::{bif, opensubtitles, playback_reporting, resource_ids, scrobble, webhooks};
+pub use emby_app::{
+    backup, bif, emby_migration, opensubtitles, playback_reporting, resource_ids, scrobble,
+    webhooks,
+};
 
 #[cfg(test)]
 mod tests {
@@ -28,23 +31,14 @@ mod tests {
     #[test]
     fn account_and_import_defaults_agree() {
         use super::{routes::users, user_helpers};
-        use serde_json::json;
 
-        let policy = json!({
-            "EnableLiveTvAccess": true,
-            "EnableAllFolders": false,
-            "EnabledFolders": ["10"],
-            "MaxParentalRating": 0,
-            "BlockedFolders": ["20"]
-        });
-        let config = json!({"SubtitleMode": "Always", "AudioLanguagePreference": null});
         assert_eq!(
-            users::effective_user_policy(&policy),
-            user_helpers::effective_user_policy(&policy)
+            users::default_user_policy(),
+            user_helpers::default_user_policy()
         );
         assert_eq!(
-            users::effective_user_configuration(&config),
-            user_helpers::effective_user_configuration(&config)
+            users::default_user_configuration(),
+            user_helpers::default_user_configuration()
         );
         assert_eq!(
             users::password_hash_for("").unwrap(),

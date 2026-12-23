@@ -2,7 +2,9 @@
 #![recursion_limit = "256"]
 
 pub mod access;
+pub mod backup;
 pub mod bif;
+pub mod emby_migration;
 pub mod http_client;
 pub mod image_store;
 pub mod item_dto;

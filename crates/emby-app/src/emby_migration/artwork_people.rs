@@ -1,7 +1,11 @@
 use super::*;
+use crate::image_store::{
+    remove_unreferenced_image_paths, save_imported_image_bytes, save_user_image_bytes,
+};
+use crate::user_helpers::{effective_user_configuration, effective_user_policy, password_hash_for};
 
 pub(super) async fn import_entity_artwork(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     source_item: &Value,
     entity_id: i64,
@@ -22,7 +26,7 @@ pub(super) async fn import_entity_artwork(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn import_artwork(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     source_item: &Value,
     owner_type: &'static str,
@@ -51,7 +55,7 @@ pub(super) async fn import_artwork(
                 .image("Items", &source_id, &image_type, index)
                 .await?
             {
-                images::save_imported_image_bytes(
+                save_imported_image_bytes(
                     state,
                     owner_type,
                     owner_id,
@@ -82,7 +86,7 @@ pub(super) async fn import_artwork(
     }
 }
 
-pub(super) fn image_descriptors(item: &Value) -> Vec<(String, i32)> {
+pub fn image_descriptors(item: &Value) -> Vec<(String, i32)> {
     let mut descriptors = Vec::new();
     if let Some(tags) = item.get("ImageTags").and_then(Value::as_object) {
         descriptors.extend(
@@ -118,7 +122,7 @@ pub(super) fn image_descriptors(item: &Value) -> Vec<(String, i32)> {
 }
 
 pub(super) async fn import_library_artwork(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     source_library: &SourceLibrary,
     library_id: i64,
@@ -135,7 +139,7 @@ pub(super) async fn import_library_artwork(
         )
         .await?
     {
-        images::save_imported_image_bytes(
+        save_imported_image_bytes(
             state,
             "Library",
             library_id,
@@ -149,7 +153,7 @@ pub(super) async fn import_library_artwork(
     Ok(())
 }
 
-pub(super) fn has_uncached_people(source_items: &[Value], cache: &PersonImportCache) -> bool {
+pub fn has_uncached_people(source_items: &[Value], cache: &PersonImportCache) -> bool {
     source_items.iter().any(|item| {
         item.get("People")
             .and_then(Value::as_array)
@@ -160,8 +164,27 @@ pub(super) fn has_uncached_people(source_items: &[Value], cache: &PersonImportCa
     })
 }
 
+// Only a missing path or a non-file permits clearing a persisted image.
+// Propagate other errors so a transient storage outage preserves the reference.
+async fn person_image_exists(name: &str, path: &str) -> AppResult<bool> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            tracing::warn!(
+                person = %name,
+                path,
+                kind = ?error.kind(),
+                %error,
+                "Person local image path temporarily unavailable during Emby import; preserving database reference"
+            );
+            Err(AppError::IoError(error))
+        }
+    }
+}
+
 pub(super) async fn prepare_people(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     source_items: &[Value],
     source_server_id: &str,
@@ -270,34 +293,17 @@ pub(super) async fn prepare_people(
                         && let (Some(path), Some(tag)) =
                             (row.image_path.as_deref(), row.primary_image_tag.as_deref())
                     {
-                        match crate::media_io::probe_local_file(Path::new(path)).await {
-                            crate::media_io::LocalFileProbe::File(_) => {
-                                Some((path.to_owned(), tag.to_owned()))
+                        if person_image_exists(&name, path).await? {
+                            Some((path.to_owned(), tag.to_owned()))
+                        } else {
+                            if let Err(error) =
+                                people::clear_missing_local_image(&state.db, &identity, path).await
+                            {
+                                tracing::warn!(person = %name, %error, "Cannot clear missing person image reference");
+                            } else {
+                                cleared_missing_image = true;
                             }
-                            crate::media_io::LocalFileProbe::Missing => {
-                                if let Err(error) = people::clear_missing_local_image(
-                                    &state.db,
-                                    &identity,
-                                    path,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(person = %name, %error, "Cannot clear missing person image reference");
-                                } else {
-                                    cleared_missing_image = true;
-                                }
-                                None
-                            }
-                            crate::media_io::LocalFileProbe::Unavailable(error) => {
-                                tracing::warn!(
-                                    person = %name,
-                                    path,
-                                    kind = ?error.kind(),
-                                    %error,
-                                    "Person local image path temporarily unavailable during Emby import; preserving database reference"
-                                );
-                                return Err(AppError::IoError(error));
-                            }
+                            None
                         }
                     } else {
                         None
@@ -365,7 +371,7 @@ pub(super) async fn prepare_people(
                             .is_some_and(|old_path| old_path != new_path)
                         && let Some(old_path) = row.image_path.clone()
                     {
-                        images::remove_unreferenced_image_paths(&state, &[old_path]).await;
+                        remove_unreferenced_image_paths(&state, &[old_path]).await;
                     }
                     let final_tag = image_tag.or_else(|| {
                         (!cleared_missing_image)
@@ -405,11 +411,7 @@ pub(super) async fn prepare_people(
     Ok(())
 }
 
-pub(super) fn normalized_people(
-    item: &Value,
-    source_server_id: &str,
-    cache: &PersonImportCache,
-) -> Value {
+pub fn normalized_people(item: &Value, source_server_id: &str, cache: &PersonImportCache) -> Value {
     let people = item
         .get("People")
         .and_then(Value::as_array)
@@ -449,7 +451,7 @@ pub(super) fn normalized_people(
     Value::Array(people)
 }
 
-pub(super) fn person_identity(
+pub fn person_identity(
     provider_ids: &Value,
     source_server_id: &str,
     source_id: &str,
@@ -486,7 +488,7 @@ pub(super) fn provider_id<'a>(provider_ids: &'a Value, provider: &str) -> Option
 }
 
 pub(super) async fn save_person_image(
-    state: &ApiState,
+    state: &AppState,
     image: &DownloadedImage,
 ) -> AppResult<(String, String)> {
     let stored = emby_metadata::images::store_image_blob(
@@ -512,7 +514,7 @@ pub(super) enum UserImportOutcome {
 }
 
 pub(super) async fn import_user(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     source_user: &SourceUser,
     source_server_id: &str,
@@ -551,7 +553,7 @@ pub(super) async fn import_user(
         return Ok(UserImportOutcome::Skipped);
     }
 
-    let mut policy = users::effective_user_policy(&source_user.policy);
+    let mut policy = effective_user_policy(&source_user.policy);
     rewrite_user_library_policy(&mut policy, source_library_targets);
     if let Some(policy) = policy.as_object_mut() {
         // Authentication providers are server-local implementations. Copying
@@ -560,7 +562,7 @@ pub(super) async fn import_user(
         policy.remove("AuthenticationProviderId");
         policy.insert("IsDisabled".into(), json!(true));
     }
-    let mut configuration = users::effective_user_configuration(&source_user.configuration);
+    let mut configuration = effective_user_configuration(&source_user.configuration);
     rewrite_user_library_configuration(&mut configuration, source_library_targets);
     if let Some(configuration) = configuration.as_object_mut() {
         configuration.insert(
@@ -569,12 +571,11 @@ pub(super) async fn import_user(
         );
     }
     let random_password = Uuid::new_v4().to_string();
-    let password_hash =
-        tokio::task::spawn_blocking(move || users::password_hash_for(&random_password))
-            .await
-            .map_err(|error| {
-                AppError::InternalError(format!("Imported user password task failed: {error}"))
-            })??;
+    let password_hash = tokio::task::spawn_blocking(move || password_hash_for(&random_password))
+        .await
+        .map_err(|error| {
+            AppError::InternalError(format!("Imported user password task failed: {error}"))
+        })??;
     let user_id = emby_db::repo::users::insert_imported(
         &state.db,
         &source_user.name,
@@ -600,7 +601,7 @@ pub(super) async fn import_user(
 }
 
 pub(super) async fn import_user_image(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     source_user: &SourceUser,
     user_id: Uuid,
@@ -608,7 +609,7 @@ pub(super) async fn import_user_image(
     let Some(image) = source.image("Users", &source_user.id, "Primary", 0).await? else {
         return Ok(());
     };
-    images::save_user_image_bytes(
+    save_user_image_bytes(
         state,
         user_id,
         "Primary",
@@ -632,7 +633,7 @@ fn map_library_id_list(entries: &[Value], mappings: &HashMap<String, i64>) -> Ve
     out
 }
 
-pub(super) fn rewrite_user_library_policy(policy: &mut Value, mappings: &HashMap<String, i64>) {
+pub fn rewrite_user_library_policy(policy: &mut Value, mappings: &HashMap<String, i64>) {
     let Some(policy) = policy.as_object_mut() else {
         return;
     };
@@ -683,7 +684,7 @@ pub(super) fn rewrite_user_library_policy(policy: &mut Value, mappings: &HashMap
     }
 }
 
-pub(super) fn rewrite_user_library_configuration(
+pub fn rewrite_user_library_configuration(
     configuration: &mut Value,
     mappings: &HashMap<String, i64>,
 ) {

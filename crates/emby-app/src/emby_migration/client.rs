@@ -1,7 +1,9 @@
+use reqwest::{Client, StatusCode, Url, header};
+
 use super::*;
 
 #[derive(Clone)]
-pub(super) struct SourceEmby {
+pub struct SourceEmby {
     pub(super) client: Client,
     pub(super) base_url: Url,
     pub(super) api_key: String,
@@ -60,8 +62,8 @@ pub(super) struct SourcePlaylistSummary {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct SourcePlaybackHistoryRow {
-    pub(super) date: String,
+pub struct SourcePlaybackHistoryRow {
+    pub date: String,
     pub(super) time: String,
     pub(super) user_id: String,
     pub(super) item_id: String,
@@ -72,7 +74,7 @@ pub(super) struct SourcePlaybackHistoryRow {
 }
 
 #[derive(Debug)]
-pub(super) enum JsonFetchError {
+pub enum JsonFetchError {
     TooLarge,
     Timeout(String),
     Other(AppError),
@@ -102,7 +104,7 @@ pub(super) fn is_loopback_host(url: &Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-pub(super) fn classify_source_http_status(
+pub fn classify_source_http_status(
     operation: &str,
     status: StatusCode,
     base_url: &Url,
@@ -174,7 +176,7 @@ fn classify_source_transport_error(
 }
 
 impl SourceEmby {
-    pub(super) fn new(server_url: &str, api_key: &str) -> AppResult<Self> {
+    pub fn new(server_url: &str, api_key: &str) -> AppResult<Self> {
         let api_key = api_key.trim();
         if api_key.is_empty() {
             return Err(AppError::ValidationError("ApiKey is required".into()));
@@ -215,7 +217,8 @@ impl SourceEmby {
         })
     }
 
-    pub(super) fn endpoint(&self, segments: &[&str]) -> AppResult<Url> {
+    #[doc(hidden)]
+    pub fn endpoint(&self, segments: &[&str]) -> AppResult<Url> {
         let mut url = self.base_url.clone();
         {
             let mut path = url.path_segments_mut().map_err(|_| {
@@ -229,7 +232,8 @@ impl SourceEmby {
         Ok(url)
     }
 
-    pub(super) async fn get_json_bounded(
+    #[doc(hidden)]
+    pub async fn get_json_bounded(
         &self,
         url: Url,
         operation: &str,
@@ -347,7 +351,8 @@ impl SourceEmby {
         }
     }
 
-    pub(super) async fn fetch_paginated_items<F>(
+    #[doc(hidden)]
+    pub async fn fetch_paginated_items<F>(
         &self,
         operation: &str,
         build_url: F,
@@ -359,7 +364,7 @@ impl SourceEmby {
             .await
     }
 
-    pub(super) async fn preview(&self) -> AppResult<MigrationPreview> {
+    pub async fn preview(&self) -> AppResult<MigrationPreview> {
         let system = self
             .get_json(self.endpoint(&["System", "Info"])?, "system info")
             .await?;
@@ -463,7 +468,8 @@ impl SourceEmby {
         Ok(preview)
     }
 
-    pub(super) async fn item_page(
+    #[doc(hidden)]
+    pub async fn item_page(
         &self,
         parent_id: &str,
         include_types: &str,
@@ -726,7 +732,8 @@ impl SourceEmby {
     /// Fetches Playback Reporting `UserPlaylist` rows for the exact closed local
     /// date interval `[win_start, win_end]`. Automatically bisects the window
     /// (down to 1 day) if the response exceeds 32 MiB or times out.
-    pub(super) async fn user_playback_history_window(
+    #[doc(hidden)]
+    pub async fn user_playback_history_window(
         &self,
         source_user_id_raw: &str,
         win_start: chrono::NaiveDate,
@@ -903,13 +910,13 @@ impl SourceEmby {
     }
 }
 
-pub(super) struct SourcePage {
+pub struct SourcePage {
     pub(super) items: Vec<Value>,
     pub(super) total: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PageDecision {
+pub enum PageDecision {
     Continue,
     Done,
 }
@@ -923,7 +930,7 @@ pub(super) enum PageDecision {
 /// - Continues when `TotalRecordCount` is absent/zero until an empty page arrives.
 /// - Rejects adjacent or non-adjacent repeated pages (keyed by `(Id, PlaylistItemId)`
 ///   so legitimate duplicate playlist entries remain valid).
-pub(super) struct PageTracker {
+pub struct PageTracker {
     operation: String,
     start_index: usize,
     pages_fetched: usize,
@@ -932,7 +939,7 @@ pub(super) struct PageTracker {
 }
 
 impl PageTracker {
-    pub(super) fn new(operation: impl Into<String>) -> Self {
+    pub fn new(operation: impl Into<String>) -> Self {
         Self {
             operation: operation.into(),
             start_index: 0,
@@ -946,7 +953,7 @@ impl PageTracker {
         self.expected_total
     }
 
-    pub(super) fn next_start(&mut self) -> AppResult<usize> {
+    pub fn next_start(&mut self) -> AppResult<usize> {
         if self.pages_fetched >= MAX_PAGINATION_PAGES {
             return Err(AppError::BadGateway(format!(
                 "源 Emby {} 分页数量超过安全上限（{MAX_PAGINATION_PAGES} 页）",
@@ -957,7 +964,7 @@ impl PageTracker {
         Ok(self.start_index)
     }
 
-    pub(super) fn record_page(
+    pub fn record_page(
         &mut self,
         items: &[Value],
         total: Option<usize>,
@@ -1001,17 +1008,17 @@ impl PageTracker {
     }
 }
 
-pub(super) struct DownloadedImage {
-    pub(super) bytes: Vec<u8>,
-    pub(super) content_type: Option<String>,
+pub struct DownloadedImage {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
 }
 
 #[derive(Default)]
-pub(super) struct PersonImportCache {
-    pub(super) identities: HashMap<String, String>,
-    pub(super) person_ids: HashMap<String, i64>,
-    pub(super) primary_image_tags: HashMap<String, String>,
-    pub(super) completed: HashSet<String>,
+pub struct PersonImportCache {
+    pub identities: HashMap<String, String>,
+    pub person_ids: HashMap<String, i64>,
+    pub primary_image_tags: HashMap<String, String>,
+    pub completed: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -1127,8 +1134,8 @@ impl ImportedImageCache {
 }
 
 #[derive(Default)]
-pub(super) struct LibraryImportContext {
-    pub(super) source_series_targets: HashMap<String, i64>,
-    pub(super) source_season_targets: HashMap<String, i64>,
-    pub(super) source_series_season_targets: HashMap<(String, Option<i32>), i64>,
+pub struct LibraryImportContext {
+    pub source_series_targets: HashMap<String, i64>,
+    pub source_season_targets: HashMap<String, i64>,
+    pub source_series_season_targets: HashMap<(String, Option<i32>), i64>,
 }

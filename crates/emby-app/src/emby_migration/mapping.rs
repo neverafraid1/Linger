@@ -1,22 +1,24 @@
 use std::{ffi::OsString, path::PathBuf};
 
+use emby_core::library_options::default_library_options;
+
 use super::*;
+use crate::library_helpers::{options_with_path_infos, stored_path_info, updated_library_options};
 
 /// Caches `read_dir` file listings per parent folder so direct Emby migration
 /// can verify physical file presence in O(folders) instead of O(files) over
 /// network/FUSE mounts such as CloudDrive2.
 #[derive(Default)]
-pub(super) struct DirectoryPresenceCache {
+pub struct DirectoryPresenceCache {
     dirs: HashMap<PathBuf, Option<HashSet<OsString>>>,
 }
 
 impl DirectoryPresenceCache {
-    #[cfg(test)]
-    pub(super) fn cached_dir_count(&self) -> usize {
+    pub fn cached_dir_count(&self) -> usize {
         self.dirs.len()
     }
 
-    pub(super) async fn file_exists(&mut self, path: &Path, allowed_roots: &[PathBuf]) -> bool {
+    pub async fn file_exists(&mut self, path: &Path, allowed_roots: &[PathBuf]) -> bool {
         if !path_is_within_roots(path, allowed_roots) {
             return false;
         }
@@ -82,7 +84,7 @@ impl DirectoryPresenceCache {
     }
 }
 
-pub(super) fn path_is_within_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
+pub fn path_is_within_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
     if !path.is_absolute()
         || path
             .components()
@@ -122,7 +124,7 @@ fn is_season_folder_name(name: &str) -> bool {
 /// Derives `(series_folder_path, season_folder_path)` from a remapped episode
 /// file path while guaranteeing returned paths stay strictly below one of the
 /// library's `allowed_roots`.
-pub(super) fn derive_episode_hierarchy_paths(
+pub fn derive_episode_hierarchy_paths(
     episode_path: &Path,
     allowed_roots: &[PathBuf],
 ) -> (Option<String>, Option<String>) {
@@ -155,7 +157,7 @@ pub(super) fn value_items(value: &Value) -> &[Value] {
 /// Strict variant for migration pagination endpoints: requires either a JSON
 /// array or an object containing an `"Items"` array so malformed/error payloads
 /// are never silently treated as empty lists.
-pub(super) fn strict_value_items<'a>(value: &'a Value, operation: &str) -> AppResult<&'a [Value]> {
+pub fn strict_value_items<'a>(value: &'a Value, operation: &str) -> AppResult<&'a [Value]> {
     value
         .as_array()
         .or_else(|| value.get("Items").and_then(Value::as_array))
@@ -183,7 +185,7 @@ pub(super) fn usize_field(value: &Value, key: &str) -> Option<usize> {
         .and_then(|value| usize::try_from(value).ok())
 }
 
-pub(super) fn source_library(value: &Value) -> Option<SourceLibrary> {
+pub fn source_library(value: &Value) -> Option<SourceLibrary> {
     let id = string_field(value, "Id")?;
     let item_id = string_field(value, "ItemId").unwrap_or_else(|| id.clone());
     let collection_type = string_field(value, "CollectionType")
@@ -240,7 +242,7 @@ pub(super) fn source_user(value: &Value) -> Option<SourceUser> {
     })
 }
 
-pub(super) fn select_libraries<'a>(
+pub fn select_libraries<'a>(
     preview: &'a MigrationPreview,
     request: &MigrationRequest,
 ) -> Vec<&'a SourceLibrary> {
@@ -255,7 +257,7 @@ pub(super) fn select_libraries<'a>(
         .collect()
 }
 
-pub(super) fn select_users<'a>(
+pub fn select_users<'a>(
     preview: &'a MigrationPreview,
     request: &MigrationRequest,
 ) -> Vec<&'a SourceUser> {
@@ -267,7 +269,7 @@ pub(super) fn select_users<'a>(
         .collect()
 }
 
-pub(super) fn validate_selection(
+pub fn validate_selection(
     preview: &MigrationPreview,
     request: &MigrationRequest,
     libraries: &[&SourceLibrary],
@@ -320,9 +322,7 @@ pub(super) fn validate_selection(
     Ok(())
 }
 
-pub(super) fn validate_path_mappings(
-    mut mappings: Vec<PathMapping>,
-) -> AppResult<Vec<PathMapping>> {
+pub fn validate_path_mappings(mut mappings: Vec<PathMapping>) -> AppResult<Vec<PathMapping>> {
     for mapping in &mut mappings {
         let from = mapping.from.trim();
         mapping.from = if matches!(from, "/" | "\\") {
@@ -364,7 +364,7 @@ pub(super) fn validate_path_mappings(
     Ok(mappings)
 }
 
-pub(super) fn remap_path(source: &str, mappings: &[PathMapping]) -> String {
+pub fn remap_path(source: &str, mappings: &[PathMapping]) -> String {
     for mapping in mappings {
         if let Some(remainder) = path_mapping_remainder(source, &mapping.from) {
             if remainder.is_empty() {
@@ -394,12 +394,12 @@ pub(super) fn path_mapping_remainder<'a>(source: &'a str, prefix: &str) -> Optio
         .then_some(remainder)
 }
 
-pub(super) fn imported_library_options(
+pub fn imported_library_options(
     source: &SourceLibrary,
     paths: &[String],
     server_id: &str,
 ) -> Value {
-    let supported = system::default_library_options(&source.collection_type);
+    let supported = default_library_options(&source.collection_type);
     let mut filtered = Map::new();
     if let (Some(source_options), Some(supported_options)) =
         (source.library_options.as_object(), supported.as_object())
@@ -410,13 +410,12 @@ pub(super) fn imported_library_options(
             }
         }
     }
-    let mut options =
-        library::updated_library_options(&Value::Object(filtered), &source.collection_type);
+    let mut options = updated_library_options(&Value::Object(filtered), &source.collection_type);
     let path_infos = paths
         .iter()
-        .map(|path| library::stored_path_info(path, None))
+        .map(|path| stored_path_info(path, None))
         .collect();
-    options = library::options_with_path_infos(&options, path_infos);
+    options = options_with_path_infos(&options, path_infos);
     if let Some(options) = options.as_object_mut() {
         options.insert(
             "LinlangEmbyImport".into(),
@@ -432,7 +431,7 @@ pub(super) fn imported_library_options(
 }
 
 pub(super) async fn upsert_imported_library(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceLibrary,
     paths: &[String],
     options: &Value,
@@ -474,7 +473,7 @@ pub(super) async fn upsert_imported_library(
     };
     // Install the guard before the next await. The row is now visible to the
     // watcher, so this closes the creation-to-registration race.
-    let import_guard = state.inner.begin_library_import(id);
+    let import_guard = state.begin_library_import(id);
     state.invalidate_all_visible_library_ids().await;
     state.notify_library_watchers();
     Ok((id, import_guard))
@@ -531,7 +530,7 @@ pub(super) fn lookup_source_library_target(
 }
 
 pub(super) async fn imported_library_id_map(
-    state: &ApiState,
+    state: &AppState,
     server_id: &str,
 ) -> AppResult<HashMap<String, i64>> {
     let mut result = HashMap::new();
@@ -591,7 +590,7 @@ pub(super) fn record_episode_hierarchy_context(
     }
 }
 
-pub(super) fn hierarchy_target(source_item: &Value, context: &LibraryImportContext) -> Option<i64> {
+pub fn hierarchy_target(source_item: &Value, context: &LibraryImportContext) -> Option<i64> {
     let id = string_field(source_item, "Id")?;
     match string_field(source_item, "Type").as_deref() {
         Some("Series") => context.source_series_targets.get(&id).copied(),
@@ -803,7 +802,7 @@ async fn resolve_strm_target_if_applicable(target_path: &Path) -> Option<String>
 
 #[allow(clippy::too_many_arguments)]
 async fn ensure_direct_episode_hierarchy(
-    state: &ApiState,
+    state: &AppState,
     library_id: i64,
     source_item: &Value,
     target_path: &Path,
@@ -1007,7 +1006,7 @@ async fn ensure_direct_episode_hierarchy(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn import_new_physical_item(
-    state: &ApiState,
+    state: &AppState,
     library_id: i64,
     source_item: &Value,
     target_path: &str,
@@ -1194,7 +1193,7 @@ pub(super) async fn import_new_physical_item(
 }
 
 pub(super) async fn import_source_item(
-    state: &ApiState,
+    state: &AppState,
     source_item: &Value,
     target_id: i64,
     known_entity_id: Option<i64>,
@@ -1260,7 +1259,7 @@ pub(super) async fn import_source_item(
 }
 
 pub(super) async fn import_media_info(
-    state: &ApiState,
+    state: &AppState,
     source_item: &Value,
     target_id: i64,
     mappings: &[PathMapping],
@@ -1293,10 +1292,7 @@ pub(super) async fn import_media_info(
 /// Emby can return a structurally non-empty `MediaSources` array before it has
 /// probed the file. Persisting that placeholder prevents a later scan from
 /// distinguishing it from real media information.
-pub(super) fn imported_media_info_is_incomplete(
-    source_item: &Value,
-    media_sources: &[Value],
-) -> bool {
+pub fn imported_media_info_is_incomplete(source_item: &Value, media_sources: &[Value]) -> bool {
     let maximum = |key: &str| {
         media_sources
             .iter()
@@ -1313,14 +1309,14 @@ pub(super) fn imported_media_info_is_incomplete(
     maximum("Size") <= 0 || maximum("Bitrate") <= 0 || !has_audio_or_video
 }
 
-pub(super) fn streams_have_audio_or_video(streams: &Value) -> bool {
+pub fn streams_have_audio_or_video(streams: &Value) -> bool {
     streams.as_array().into_iter().flatten().any(|stream| {
         string_field(stream, "Type")
             .is_some_and(|kind| matches!(kind.to_ascii_lowercase().as_str(), "video" | "audio"))
     })
 }
 
-pub(super) fn remap_media_stream_paths(streams: &mut Value, mappings: &[PathMapping]) {
+pub fn remap_media_stream_paths(streams: &mut Value, mappings: &[PathMapping]) {
     for stream in streams.as_array_mut().into_iter().flatten() {
         let Some(stream) = stream.as_object_mut() else {
             continue;

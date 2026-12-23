@@ -1,0 +1,273 @@
+"""Unit tests for scripts/check-arch-boundaries.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import pathlib
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+GUARD_SCRIPT = pathlib.Path(__file__).resolve().with_name("check-arch-boundaries.py")
+APP = "crates/emby-app"
+API = "crates/emby-api"
+ROUTES = f"{API}/src/routes"
+CEILING_RULE = "emby-api-route-complexity-ceiling"
+
+
+def load_guard_module():
+    if not GUARD_SCRIPT.exists():
+        raise ModuleNotFoundError(f"Missing module file: {GUARD_SCRIPT}")
+    spec = importlib.util.spec_from_file_location("check_arch_boundaries", GUARD_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class ArchitectureBoundaryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.guard = load_guard_module()
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        self.write(f"{APP}/Cargo.toml", '[dependencies]\nemby-db = { path = "../emby-db" }')
+        self.write(f"{API}/Cargo.toml", '[dependencies]\nemby-app = { path = "../emby-app" }')
+        self.write("crates/emby-db/Cargo.toml", "[dependencies]\nsqlx.workspace = true")
+        self.write(f"{APP}/src/lib.rs", "pub use emby_db::models;")
+        self.write(f"{API}/src/lib.rs", "use axum::Json;")
+
+    def write(self, relative: str, source: str) -> None:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source + "\n", encoding="utf-8")
+
+    def run_guard(self, ceiling: int | None = None) -> tuple[int, str]:
+        options = {} if ceiling is None else {"max_api_route_complexity_exemptions": ceiling}
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            status = self.guard.main(["--root", str(self.root)], **options)
+        return status, output.getvalue()
+
+    def assert_clean(self, ceiling: int | None = None) -> None:
+        status, output = self.run_guard(ceiling)
+        self.assertEqual(status, 0, output)
+        self.assertIn("0 violations", output)
+
+    def assert_violation(
+        self, path: str, line: int, rule: str, ceiling: int | None = None
+    ) -> None:
+        status, output = self.run_guard(ceiling)
+        self.assertEqual(status, 1, output)
+        self.assertIn(f"{path}:{line}: {rule}: ", output)
+        self.assertEqual(output.count(f": {rule}: "), 1, output)
+
+    def test_clean_workspace(self) -> None:
+        self.write(f"{APP}/Cargo.toml", """\
+[package]
+name = "emby-app"
+[dependencies]
+tar.workspace = true
+quick-xml = "0.41"
+flate2 = { workspace = true }
+[features]
+axum = []
+""")
+        self.write(f"{API}/Cargo.toml", '[dependencies]\naxum = "0.8"\ntower-http = "0.7"')
+        self.write("crates/emby-server/Cargo.toml", "[dependencies]\nemby-api.workspace = true")
+        self.write(f"{ROUTES}/items.rs", "use sqlx_helper::Row;")
+        self.write(f"{APP}/src/http.rs", "use tower_service::Service; use my_axum::Json;")
+        self.assert_clean()
+
+    def test_requires_app_manifest(self) -> None:
+        path = f"{APP}/Cargo.toml"
+        (self.root / path).unlink()
+        self.assert_violation(path, 1, "emby-app-manifest")
+
+    def test_app_manifest_rejects_http_and_upper_layers(self) -> None:
+        path = f"{APP}/Cargo.toml"
+        for table, dependency in (
+            ("dependencies", 'axum = "0.8"'),
+            ("dependencies", "tower-http.workspace = true"),
+            ("dependencies", 'web = { package = "axum", version = "0.8" }'),
+            ("dev-dependencies", "tower = { workspace = true }"),
+            ("build-dependencies", 'emby-api = { path = "../emby-api" }'),
+            ("target.'cfg(unix)'.dependencies", 'server = { package = "linlang-server" }'),
+        ):
+            with self.subTest(dependency=dependency):
+                self.write(path, f"# Dependencies\n[{table}]\n{dependency}")
+                self.assert_violation(path, 3, "emby-app-manifest")
+
+    def test_api_manifest_rejects_database_archives_xml_and_server(self) -> None:
+        path = f"{API}/Cargo.toml"
+        for name in ("sqlx", "flate2", "tar", "quick-xml", "linlang-server"):
+            with self.subTest(name=name):
+                self.write(path, f"[dependencies]\n{name} = {{ workspace = true }}")
+                self.assert_violation(path, 2, "emby-api-manifest")
+        self.write(path, """\
+[dependencies]
+db = "1"
+[target.'cfg(windows)'.dev-dependencies]
+db = { package = "sqlx", version = "0.9" }
+""")
+        self.assert_violation(path, 4, "emby-api-manifest")
+
+    def test_all_lower_crates_reject_upward_dependencies(self) -> None:
+        for crate in (
+            "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
+            "emby-metadata", "emby-clouddrive",
+        ):
+            path = f"crates/{crate}/Cargo.toml"
+            for package in ("emby-app", "emby-api", "linlang-server"):
+                with self.subTest(crate=crate, package=package):
+                    self.write(path, f'[dependencies]\n{package} = {{ path = "../{package}" }}')
+                    self.assert_violation(path, 2, "lower-crate-dag")
+            self.write(path, "[dependencies]")
+        path = "crates/emby-core/Cargo.toml"
+        self.write(path, """\
+[target.'cfg(unix)'.build-dependencies.adapter]
+package = "emby-api"
+path = "../emby-api"
+""")
+        self.assert_violation(path, 1, "lower-crate-dag")
+
+    def test_inherited_workspace_alias_only_applies_when_used(self) -> None:
+        self.write("Cargo.toml", '[workspace.dependencies]\nweb = { package = "axum" }')
+        self.assert_clean()
+        path = f"{APP}/Cargo.toml"
+        self.write(path, "[dev-dependencies]\nweb.workspace = true")
+        self.assert_violation(path, 2, "emby-app-manifest")
+
+    def test_api_rejects_production_sqlx_paths_and_imports(self) -> None:
+        path = f"{API}/src/nested/service.rs"
+        for source in (
+            'fn fetch() { sqlx::query("select 1"); }',
+            "use sqlx;",
+            "pub use ::sqlx as db;",
+            "extern crate sqlx as db;",
+            "use {std::io, sqlx as db};",
+            "use r#sqlx /* comment */ ::\n    PgPool;",
+            "#[sqlx::query] fn fetch() {}",
+        ):
+            with self.subTest(source=source):
+                self.write(path, f"// use sqlx;\n{source}")
+                self.assert_violation(path, 2, "emby-api-no-sqlx")
+
+    def test_ignores_nested_comments_and_literals_in_both_crates(self) -> None:
+        source = r'''// use sqlx; use tower;
+/* outer /* nested */ extern crate axum; sqlx::query(); */
+fn examples<'a>(value: &'a str) {
+    let quoted = "\" sqlx::query // axum::Json";
+    let raw = r##"sqlx::query("x") "# tower_http::trace"##;
+    let bytes = br#"use tower; extern crate sqlx;"#;
+    let chars = ('"', b'{', '\u{7d}');
+}'''
+        for crate in (API, APP):
+            self.write(f"{crate}/src/examples.rs", source)
+        self.assert_clean()
+
+    def test_api_skips_only_test_items_and_preserves_lines(self) -> None:
+        path = f"{ROUTES}/nested.rs"
+        source = r'''#[cfg(all(unix, test))]
+#[allow(dead_code)]
+pub(crate) mod tests {
+    fn nested() { let _ = ('}', r#"}"#); sqlx::query("x"); }
+}
+#[cfg(test)] use sqlx::{PgPool, Row};
+#[test] fn example() { use sqlx; }
+mod local { #![cfg(test)] extern crate sqlx; }
+#[cfg(test)] fn helper(x: [u8; 2]) { sqlx::query("y"); }'''
+        self.write(path, source)
+        self.write(f"{ROUTES}/items/tests.rs", "use sqlx;")
+        self.assert_clean()
+        for cfg in ("not(test)", "any(test, unix)"):
+            with self.subTest(cfg=cfg):
+                self.write(path, f"{source}\n#[cfg({cfg})]\nuse sqlx;")
+                self.assert_violation(path, 11, "emby-api-no-sqlx")
+
+    def test_test_only_attributes_do_not_hide_production_code(self) -> None:
+        path = f"{ROUTES}/handler.rs"
+        self.write(path, """\
+mod helpers {
+    #![allow(clippy::cognitive_complexity)]
+    #![cfg(test)]
+    use sqlx;
+}
+#[cfg_attr(test, sqlx::test)]
+fn handler() {}
+""")
+        self.assert_clean(ceiling=0)
+        self.write(path, "#[cfg_attr(test, allow(dead_code))]\nfn handler() { use sqlx; }")
+        self.assert_violation(path, 2, "emby-api-no-sqlx")
+
+    def test_app_rejects_http_even_in_tests(self) -> None:
+        path = f"{APP}/src/nested/tests.rs"
+        for crate in ("axum", "tower", "tower_http"):
+            for source in (
+                f"use {crate}::Service;",
+                f"use {crate} as alias;",
+                f"extern crate {crate};",
+                f"fn helper() {{ {crate}::build(); }}",
+            ):
+                with self.subTest(source=source):
+                    self.write(path, f"#[cfg(test)] mod tests {{\n{source}\n}}")
+                    self.assert_violation(path, 2, "emby-app-no-http")
+
+    def test_reports_all_manifest_and_source_violations(self) -> None:
+        self.write(f"{APP}/Cargo.toml", '[dependencies]\naxum = "0.8"\ntower = "0.5"')
+        self.write(f"{APP}/src/lib.rs", "fn live() { axum::Json(()); }")
+        self.write(f"{APP}/src/tests.rs", "use tower_http::trace;")
+        status, output = self.run_guard()
+        self.assertEqual(status, 1, output)
+        self.assertIn(f"{APP}/Cargo.toml:2: emby-app-manifest: ", output)
+        self.assertIn(f"{APP}/Cargo.toml:3: emby-app-manifest: ", output)
+        self.assertIn(f"{APP}/src/lib.rs:1: emby-app-no-http: ", output)
+        self.assertIn(f"{APP}/src/tests.rs:1: emby-app-no-http: ", output)
+        self.assertIn("4 violations", output)
+
+    def test_route_ceiling_is_shared_across_files_and_inclusive(self) -> None:
+        self.write(f"{ROUTES}/a.rs", "#[expect(clippy::cognitive_complexity)] fn a() {}")
+        path = f"{ROUTES}/b/items.rs"
+        for attribute in (
+            "#[expect(clippy::cognitive_complexity)]",
+            "#[allow(clippy::cognitive_complexity)]",
+            "#[expect(dead_code, clippy::cognitive_complexity)]",
+            "#[cfg_attr(not(test), allow(clippy::cognitive_complexity))]",
+            '#[allow(\n clippy::foo, clippy /* gap */ :: cognitive_complexity,\n reason = "x")]',
+        ):
+            with self.subTest(attribute=attribute):
+                self.write(path, f"// route\n{attribute}\nfn b() {{}}")
+                self.assert_clean(ceiling=2)
+                self.assert_violation(path, 2, CEILING_RULE, ceiling=1)
+
+    def test_ceiling_ignores_tests_other_lints_literals_and_non_routes(self) -> None:
+        self.write(f"{ROUTES}/a.rs", r'''// #[expect(clippy::cognitive_complexity)]
+/* #[allow(clippy::cognitive_complexity)] */
+const EXAMPLE: &str = r#"#[allow(clippy::cognitive_complexity)]"#;
+#[allow(dead_code, reason = "clippy::cognitive_complexity")] fn a() {}
+#[expect(clippy::cognitive_complexity)] #[cfg(test)] fn b() {}
+#[cfg(test)] mod tests { #[allow(clippy::cognitive_complexity)] fn c() {} }
+#[cfg_attr(test, allow(clippy::cognitive_complexity))] fn d() {}
+''')
+        for path in (f"{API}/src/other.rs", f"{APP}/src/routes/a.rs", f"{ROUTES}/tests.rs"):
+            self.write(path, "#[allow(clippy::cognitive_complexity)] fn f() {}")
+        self.assert_clean(ceiling=0)
+
+    def test_default_route_ceiling_counts_each_attribute(self) -> None:
+        path = f"{ROUTES}/a.rs"
+        limit = self.guard.MAX_API_ROUTE_COMPLEXITY_EXEMPTIONS
+        attribute = "#[allow(clippy::cognitive_complexity)]\n"
+        self.write(path, attribute * limit + "fn f() {}")
+        self.assert_clean()
+        self.write(path, attribute * (limit + 1) + "fn f() {}")
+        self.assert_violation(path, limit + 1, CEILING_RULE)
+
+
+if __name__ == "__main__":
+    unittest.main()

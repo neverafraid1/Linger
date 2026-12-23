@@ -1,16 +1,17 @@
 use super::*;
+use crate::library_helpers::validate_library_paths;
 
 /// Persists `emby_import_jobs` progress (including structured `SummaryJson`)
 /// BEFORE broadcasting the matching `EmbyMigrationProgress` WebSocket event.
 struct ProgressReporter<'a> {
-    state: &'a ApiState,
+    state: &'a AppState,
     job_id: Uuid,
     progress: MigrationProgress,
     completed: bool,
 }
 
 impl<'a> ProgressReporter<'a> {
-    fn new(state: &'a ApiState, job_id: Uuid) -> Self {
+    fn new(state: &'a AppState, job_id: Uuid) -> Self {
         Self {
             state,
             job_id,
@@ -91,7 +92,7 @@ impl<'a> ProgressReporter<'a> {
     }
 }
 
-pub(super) async fn fail_job_and_broadcast(state: &ApiState, job_id: Uuid, reason: &str) {
+pub(super) async fn fail_job_and_broadcast(state: &AppState, job_id: Uuid, reason: &str) {
     if let Err(update_error) = import_jobs::mark_failed(&state.db, job_id, reason).await {
         tracing::error!(%job_id, %update_error, "Cannot mark Emby import job as failed");
     }
@@ -107,11 +108,11 @@ pub(super) async fn fail_job_and_broadcast(state: &ApiState, job_id: Uuid, reaso
     });
 }
 
-pub(super) fn is_cancelled(cancel_rx: &ImportCancellation) -> bool {
+pub fn is_cancelled(cancel_rx: &ImportCancellation) -> bool {
     cancel_rx.borrow().is_some()
 }
 
-pub(super) async fn wait_cancelled(cancel_rx: &mut ImportCancellation) {
+pub async fn wait_cancelled(cancel_rx: &mut ImportCancellation) {
     if cancel_rx.wait_for(Option::is_some).await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -119,7 +120,7 @@ pub(super) async fn wait_cancelled(cancel_rx: &mut ImportCancellation) {
 
 /// Race an upstream operation against cancellation, including a reason sent
 /// before the operation started. Dropping the losing future stops its I/O.
-pub(super) async fn until_cancelled<T>(
+pub async fn until_cancelled<T>(
     cancel_rx: &mut ImportCancellation,
     work: impl Future<Output = T>,
 ) -> Option<T> {
@@ -163,7 +164,7 @@ async fn finish_cancelled(reporter: &mut ProgressReporter<'_>, reason: CancelRea
 }
 
 pub(super) async fn run_import_job(
-    state: ApiState,
+    state: AppState,
     source: SourceEmby,
     request: MigrationRequest,
     mappings: Vec<PathMapping>,
@@ -248,7 +249,7 @@ async fn import_preview(
             return None;
         }
     };
-    let own_id = &reporter.state.inner.config.server_id;
+    let own_id = &reporter.state.config.server_id;
     if let Err(error) = reject_self_source_server(&source_preview.server_id, own_id) {
         reporter.fail(error.to_string()).await;
         return None;
@@ -278,7 +279,7 @@ struct PreparedImportJob<'a> {
 }
 
 async fn validate_import_job_selection<'a>(
-    state: &ApiState,
+    state: &AppState,
     source_preview: &'a MigrationPreview,
     request: &MigrationRequest,
     reporter: &mut ProgressReporter<'_>,
@@ -322,7 +323,7 @@ async fn validate_import_job_selection<'a>(
 }
 
 async fn prepare_import_job<'a>(
-    state: &ApiState,
+    state: &AppState,
     source_preview: &'a MigrationPreview,
     request: &MigrationRequest,
     job_id: Uuid,
@@ -376,7 +377,7 @@ async fn prepare_import_job<'a>(
     })
 }
 
-async fn finish_import_job(state: &ApiState, reporter: &mut ProgressReporter<'_>) {
+async fn finish_import_job(state: &AppState, reporter: &mut ProgressReporter<'_>) {
     state.invalidate_all_visible_library_ids().await;
     state.invalidate_media_read_cache().await;
     reporter.progress.phase = "complete".into();
@@ -399,7 +400,7 @@ async fn finish_import_job(state: &ApiState, reporter: &mut ProgressReporter<'_>
 }
 
 async fn execute_import_job(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     request: &MigrationRequest,
     mappings: &[PathMapping],
@@ -503,18 +504,18 @@ async fn execute_import_job(
 /// library inflation once items are discovered), while empty libraries still
 /// consume their single reserved slot on completion.
 #[derive(Default)]
-pub(super) struct LibraryProgressBudget {
+pub struct LibraryProgressBudget {
     reserved_consumed: bool,
     budgeted_items: usize,
     processed_items: usize,
 }
 
 impl LibraryProgressBudget {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(super) fn add_pass_estimate(&mut self, progress: &mut MigrationProgress, est: usize) {
+    pub fn add_pass_estimate(&mut self, progress: &mut MigrationProgress, est: usize) {
         if est == 0 {
             return;
         }
@@ -527,7 +528,7 @@ impl LibraryProgressBudget {
         self.budgeted_items = self.budgeted_items.saturating_add(est);
     }
 
-    pub(super) fn record_item_processed(&mut self, progress: &mut MigrationProgress) {
+    pub fn record_item_processed(&mut self, progress: &mut MigrationProgress) {
         self.processed_items += 1;
         if !self.reserved_consumed {
             self.reserved_consumed = true;
@@ -541,7 +542,7 @@ impl LibraryProgressBudget {
         progress.total = progress.total.max(progress.processed);
     }
 
-    pub(super) fn finish(&mut self, progress: &mut MigrationProgress) {
+    pub fn finish(&mut self, progress: &mut MigrationProgress) {
         if !self.reserved_consumed {
             progress.processed = progress.processed.saturating_add(1);
             progress.total = progress.total.max(progress.processed);
@@ -558,16 +559,16 @@ impl LibraryProgressBudget {
     }
 }
 
-pub(super) struct PrefetchedSourcePage {
-    pub(super) start: usize,
-    pub(super) items: Vec<Value>,
-    pub(super) expected_total: Option<usize>,
+pub struct PrefetchedSourcePage {
+    pub start: usize,
+    pub items: Vec<Value>,
+    pub expected_total: Option<usize>,
 }
 
 /// Streams Emby pages through a bounded `cap = 1` channel so network fetches
 /// for page `N + 1` overlap with processing page `N` while keeping memory
 /// strictly bounded.
-pub(super) fn spawn_source_page_stream(
+pub fn spawn_source_page_stream(
     source: SourceEmby,
     library_item_id: String,
     library_name: String,
@@ -641,7 +642,7 @@ pub(super) fn spawn_source_page_stream(
 /// Bounded producer-consumer worker pool backed by `buffer_unordered` so
 /// artwork downloads stream concurrently alongside metadata writes without
 /// unbounded memory growth or channel deadlocks.
-pub(super) struct BoundedStreamPipeline<J, R> {
+pub struct BoundedStreamPipeline<J, R> {
     job_tx: Option<tokio::sync::mpsc::Sender<J>>,
     done_rx: tokio::sync::mpsc::UnboundedReceiver<R>,
     worker_handle: Option<tokio::task::JoinHandle<()>>,
@@ -652,7 +653,7 @@ where
     J: Send + 'static,
     R: Send + 'static,
 {
-    pub(super) fn spawn<F, Fut>(concurrency: usize, buffer: usize, worker: F) -> Self
+    pub fn spawn<F, Fut>(concurrency: usize, buffer: usize, worker: F) -> Self
     where
         F: Fn(J) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = R> + Send + 'static,
@@ -683,13 +684,13 @@ where
         }
     }
 
-    pub(super) async fn send(&self, job: J) {
+    pub async fn send(&self, job: J) {
         if let Some(tx) = &self.job_tx {
             let _ = tx.send(job).await;
         }
     }
 
-    pub(super) fn try_recv(&mut self) -> Option<R> {
+    pub fn try_recv(&mut self) -> Option<R> {
         self.done_rx.try_recv().ok()
     }
 
@@ -715,8 +716,7 @@ where
         }
     }
 
-    #[cfg(test)]
-    pub(super) async fn finish<F>(&mut self, mut on_result: F)
+    pub async fn finish<F>(&mut self, mut on_result: F)
     where
         F: FnMut(R),
     {
@@ -737,14 +737,14 @@ impl<J, R> Drop for BoundedStreamPipeline<J, R> {
     }
 }
 
-pub(super) fn format_people_progress(library_name: &str, done: usize, total: usize) -> String {
+pub fn format_people_progress(library_name: &str, done: usize, total: usize) -> String {
     format!(
         "正在准备媒体库 {library_name} 的人物资料：{} / {total}",
         done.min(total)
     )
 }
 
-pub(super) fn format_artwork_progress(name: &str, done: usize, total: usize) -> String {
+pub fn format_artwork_progress(name: &str, done: usize, total: usize) -> String {
     format!("正在导入媒体图片：{} / {total}（{name}）", done.min(total))
 }
 
@@ -753,7 +753,7 @@ pub(super) fn format_collection_artwork_progress(name: &str, done: usize, total:
 }
 
 async fn fail_library_early(
-    state: &ApiState,
+    state: &AppState,
     job_id: Uuid,
     source_library: &SourceLibrary,
     progress_message: String,
@@ -773,7 +773,7 @@ async fn fail_library_early(
 }
 
 struct MediaTarget<'a> {
-    state: &'a ApiState,
+    state: &'a AppState,
     library_id: i64,
     source_server_id: &'a str,
     mappings: &'a [PathMapping],
@@ -887,7 +887,7 @@ impl MediaTarget<'_> {
 }
 
 async fn resolve_media_target_paths(
-    state: &ApiState,
+    state: &AppState,
     source_library: &SourceLibrary,
     mappings: &[PathMapping],
     job_id: Uuid,
@@ -914,7 +914,7 @@ async fn resolve_media_target_paths(
         .await;
         return None;
     }
-    if let Err(error) = library::validate_library_paths(&target_paths).await {
+    if let Err(error) = validate_library_paths(&target_paths).await {
         tracing::warn!(
             library = %source_library.name,
             paths = ?target_paths,
@@ -936,7 +936,7 @@ async fn resolve_media_target_paths(
 }
 
 async fn prepare_media_target<'a>(
-    state: &'a ApiState,
+    state: &'a AppState,
     source_library: &SourceLibrary,
     source_server_id: &'a str,
     mappings: &'a [PathMapping],
@@ -1262,7 +1262,7 @@ async fn import_media_page_item(
 
 #[allow(clippy::too_many_arguments)]
 async fn import_media_library(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     source_library: &SourceLibrary,
     source_server_id: &str,
@@ -1573,7 +1573,7 @@ async fn collection_members_for_import(
 
 #[allow(clippy::too_many_arguments)]
 async fn import_single_collection(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     source_collection: Value,
     source_server_id: &str,
@@ -1712,7 +1712,7 @@ async fn import_single_collection(
 
 #[allow(clippy::too_many_arguments)]
 async fn import_collection_page_artwork(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     page_artwork: Vec<(Value, i64)>,
     imported_images: &Arc<ImportedImageCache>,
@@ -1773,7 +1773,7 @@ async fn import_collection_page_artwork(
 
 #[allow(clippy::too_many_arguments)]
 async fn import_collection_library(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     source_library: &SourceLibrary,
     source_server_id: &str,
@@ -1926,7 +1926,7 @@ async fn finish_collection_library(
 
 #[allow(clippy::too_many_arguments)]
 async fn import_users_stage(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     selected_users: &[&SourceUser],
     source_server_id: &str,
@@ -2038,7 +2038,11 @@ async fn finish_user_sync_step(
     reporter.progress.skipped += stats.skipped;
     reporter.progress.failed += stats.failed;
     let summary = select_summary(&mut reporter.progress.summary);
-    summary.merge_from(stats);
+    summary.imported += stats.imported;
+    summary.linked += stats.linked;
+    summary.deferred += stats.deferred;
+    summary.skipped += stats.skipped;
+    summary.failed += stats.failed;
     match result {
         Ok(ok_message) => reporter.progress.message = ok_message,
         Err(error) => {
@@ -2054,7 +2058,7 @@ async fn finish_user_sync_step(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_user_sync_stages(
-    state: &ApiState,
+    state: &AppState,
     source: &SourceEmby,
     request: &MigrationRequest,
     resolved_users: &[ResolvedMigrationUser],

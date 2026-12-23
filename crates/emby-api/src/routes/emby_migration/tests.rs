@@ -1,5 +1,126 @@
-use super::*;
-use axum::response::IntoResponse;
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+
+use axum::{
+    Extension, Json, Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode},
+    response::IntoResponse,
+};
+use emby_app::emby_migration::{
+    MAX_PREVIEW_IMAGE_BYTES, MigrationProgress, PathMapping, SourceEmby, SourceLibrary,
+    populate_missing_locations, preview_image_data_url, reject_self_source_server, test_support::*,
+};
+use emby_core::{config::AppConfig, error::AppError, jobs::CancelReason, state::AppState};
+use emby_media::transcode::TranscodeManager;
+use reqwest::Url;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use super::{ApiState, AuthenticatedUser, router};
+
+async fn migration_router(is_admin: bool) -> Result<(Router, ApiState), AppError> {
+    let config = AppConfig {
+        database_url: "postgres://localhost/unused".into(),
+        database_max_connections: 2,
+        redis_url: None,
+        redis_key_prefix: "test".into(),
+        server_host: "127.0.0.1".into(),
+        server_port: 0,
+        ffmpeg_path: "ffmpeg".into(),
+        ffprobe_path: "ffprobe".into(),
+        transcode_dir: std::env::temp_dir(),
+        cache_dir: std::env::temp_dir(),
+        config_dir: std::env::temp_dir(),
+        data_dir: std::env::temp_dir(),
+        server_id: "migration-test".into(),
+        web_dir: None,
+    };
+    // These paths must return before any database access.
+    let pool = emby_db::PgPool::connect_lazy(&config.database_url)?;
+    pool.close().await;
+    let transcode = TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
+    let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(1);
+    let (app, _, _) = AppState::new(pool, config, fs_tx, None);
+    let state = ApiState::new(app, Arc::new(transcode));
+    let auth = AuthenticatedUser {
+        user_id: Uuid::new_v4(),
+        is_admin,
+        is_api_key: false,
+        device_id: "test".into(),
+        client_name: None,
+        token: String::new(),
+        session_id: String::new(),
+    };
+    let routes = router().with_state(state.clone()).layer(Extension(auth));
+    Ok((routes, state))
+}
+
+#[tokio::test]
+async fn all_migration_routes_require_admin() -> Result<(), Box<dyn std::error::Error>> {
+    let (routes, _) = migration_router(false).await?;
+    let root = "/Linlang/Import/Emby";
+    let id = Uuid::new_v4();
+    for (method, uri) in [
+        (Method::POST, format!("{root}/Preview")),
+        (Method::POST, root.to_owned()),
+        (Method::GET, root.to_owned()),
+        (Method::DELETE, format!("{root}/{id}")),
+        (Method::POST, format!("{root}/{id}/Cancel")),
+    ] {
+        let body = json!({"ServerUrl": "http://localhost", "ApiKey": "key"});
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))?;
+        let response = routes.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_validates_defaults_before_permit() -> Result<(), Box<dyn std::error::Error>> {
+    let (routes, state) = migration_router(true).await?;
+    let _permit = state.try_begin_emby_migration()?;
+    let mut payload = json!({"ServerUrl": "http://localhost", "ApiKey": "key"});
+    for expected in [
+        "Select at least one library or user",
+        "An Emby migration is already running",
+    ] {
+        let request = Request::post("/Linlang/Import/Emby")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))?;
+        let response = routes.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 4096).await?;
+        let error: Value = serde_json::from_slice(&body)?;
+        assert_eq!(error["error_code"], "ValidationError");
+        assert_eq!(error["message"], format!("验证错误: {expected}"));
+        payload["ImportAllLibraries"] = json!(true);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_returns_accepted_and_signals_the_job() -> Result<(), Box<dyn std::error::Error>> {
+    let (routes, state) = migration_router(true).await?;
+    let id = Uuid::new_v4();
+    let (rx, _guard) = state
+        .inner
+        .register_job_cancellation(format!("import:{id}"));
+    let request = Request::post(format!("/Linlang/Import/Emby/{id}/Cancel")).body(Body::empty())?;
+    let response = routes.oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = to_bytes(response.into_body(), 4096).await?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"Id": id, "State": "Cancelling"})
+    );
+    assert_eq!(*rx.borrow(), Some(CancelReason::UserRequested));
+    Ok(())
+}
 
 #[test]
 fn path_mapping_uses_longest_boundary_match() {

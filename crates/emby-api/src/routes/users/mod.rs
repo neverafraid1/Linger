@@ -1,6 +1,5 @@
 //! UserService route handlers.
 
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json, Router,
     body::Body,
@@ -39,10 +38,7 @@ use crud::*;
 use images::*;
 use policy::*;
 
-pub(crate) use policy::{
-    default_user_configuration, default_user_policy, effective_user_configuration,
-    effective_user_policy, password_hash_for,
-};
+pub(crate) use policy::{default_user_configuration, default_user_policy, password_hash_for};
 
 pub fn router() -> Router<ApiState> {
     Router::new()
