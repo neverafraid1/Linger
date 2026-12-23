@@ -506,7 +506,9 @@ fn fingerprint_pcm(args: &[String]) -> std::result::Result<CmdOutput, String> {
         return Err("decoded PCM exceeds the requested fingerprint window".into());
     }
     let samples: Vec<i16> = raw
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .take(limit)
         .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
         .collect();

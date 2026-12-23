@@ -75,13 +75,12 @@ pub(crate) fn plan_file_delete_action(path: &Path) -> FileDeleteAction {
     if emby_scanner::formats::is_media_file(path) {
         return FileDeleteAction::DeleteMedia(path.to_path_buf());
     }
-    if emby_scanner::formats::is_nfo_file(path)
+    if (emby_scanner::formats::is_nfo_file(path)
         || emby_scanner::formats::is_subtitle_file(path)
-        || emby_scanner::formats::is_image_file(path)
+        || emby_scanner::formats::is_image_file(path))
+        && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
     {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            return FileDeleteAction::RefreshParent(parent.to_path_buf());
-        }
+        return FileDeleteAction::RefreshParent(parent.to_path_buf());
     }
     FileDeleteAction::Ignore
 }

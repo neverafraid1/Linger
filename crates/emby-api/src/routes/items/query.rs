@@ -1897,9 +1897,7 @@ pub(super) fn user_items_page_cache_key(
     {
         return None;
     }
-    let Some(limit) = q.limit else {
-        return None;
-    };
+    let limit = q.limit?;
     if !(1..=100).contains(&limit) || q.start_index.unwrap_or_default() < 0 {
         return None;
     }

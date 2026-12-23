@@ -651,7 +651,7 @@ pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> A
                 .bind(community_rating)
                 .bind(&row.official_rating)
                 .bind(row.premiere_date)
-                .bind(&canonical_provider_ids)
+                .bind(canonical_provider_ids)
                 .bind(image_tags_obj)
                 .bind(backdrop_arr)
                 .bind(people_arr)
@@ -1127,6 +1127,7 @@ pub async fn sync_external_subtitles(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn update_media_info(
     pool: &PgPool,
     id: i64,
@@ -1906,14 +1907,15 @@ pub async fn update_tv_episode_structure(
             continue;
         }
 
-        let current_coords: (
+        type EpisodeCoordsRow = (
             String,
             Option<i64>,
             Option<i64>,
             Option<i64>,
             Option<i32>,
             Option<i32>,
-        ) = sqlx::query_as(
+        );
+        let current_coords: EpisodeCoordsRow = sqlx::query_as(
             "SELECT type, parent_id, series_id, season_id, index_number, parent_index_number FROM media_entities WHERE id = $1",
         )
         .bind(entity_id)

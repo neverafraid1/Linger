@@ -316,6 +316,7 @@ pub async fn update_options(
     Ok(row)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn update_sync_state(
     pool: &PgPool,
     user_id: Uuid,

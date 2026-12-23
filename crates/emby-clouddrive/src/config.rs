@@ -144,7 +144,7 @@ impl CloudDriveConfig {
     }
 
     /// Connection target identity used to decide when prefetch state must be isolated on reload.
-    pub fn connection_identity(&self) -> (Option<(String, String, Option<u16>)>, String, String) {
+    pub fn connection_identity(&self) -> ConnectionIdentity {
         (
             self.url_origin(),
             self.redacted_url(),
@@ -152,6 +152,8 @@ impl CloudDriveConfig {
         )
     }
 }
+
+pub type ConnectionIdentity = (Option<(String, String, Option<u16>)>, String, String);
 
 #[cfg(test)]
 mod tests {

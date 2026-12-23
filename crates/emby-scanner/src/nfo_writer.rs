@@ -187,10 +187,10 @@ fn build_nfo_xml(data: &NfoWriteData) -> String {
 }
 
 fn write_opt_tag(xml: &mut String, tag: &str, value: Option<&str>) {
-    if let Some(v) = value {
-        if !v.is_empty() {
-            let _ = writeln!(xml, "  <{tag}>{}</{tag}>", escape_xml(v));
-        }
+    if let Some(v) = value
+        && !v.is_empty()
+    {
+        let _ = writeln!(xml, "  <{tag}>{}</{tag}>", escape_xml(v));
     }
 }
 

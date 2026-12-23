@@ -29,9 +29,11 @@ fn redact_query(query: &str) -> String {
         .map(|pair| {
             let Some((key, value)) = pair.split_once('=') else {
                 let decoded_key = urlencoding::decode(pair).unwrap_or_else(|_| pair.into());
-                return is_sensitive_query_key(&decoded_key)
-                    .then(|| "***".to_string())
-                    .unwrap_or_else(|| pair.to_string());
+                return if is_sensitive_query_key(&decoded_key) {
+                    "***".to_string()
+                } else {
+                    pair.to_string()
+                };
             };
             let decoded_key = urlencoding::decode(key).unwrap_or_else(|_| key.into());
             let decoded_value = urlencoding::decode(value).unwrap_or_else(|_| value.into());

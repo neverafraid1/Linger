@@ -505,7 +505,7 @@ pub(super) async fn download_remote_image(
                 .and_then(|value| value.as_str())
                 .map(str::to_owned)
         })
-        .or_else(|| query.url)
+        .or(query.url)
         .filter(|url| !url.trim().is_empty());
     let Some(url) = url else {
         return Err(AppError::PlainText {

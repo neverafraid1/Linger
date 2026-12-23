@@ -517,7 +517,8 @@ fn user_non_recursive_items_requests_keep_emby_root_browse_mode() {
         assert!(is_user_root_items_request(&query, false), "{raw}");
     }
 
-    for raw in ["Ids=1"] {
+    {
+        let raw = "Ids=1";
         let query: ItemsQuery = serde_urlencoded::from_str(raw).unwrap();
         assert!(!is_user_root_items_request(&query, false), "{raw}");
     }

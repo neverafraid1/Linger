@@ -1684,23 +1684,24 @@ pub async fn scrape_item_full(
             propagate_series_name(pool, hierarchy_item_id, series_name).await?;
         }
     }
-    if item_type == "Season" {
-        if let Some(season_name) = resolved_name.as_deref() {
-            propagate_season_name(pool, hierarchy_item_id, season_name).await?;
-        }
+    if item_type == "Season"
+        && let Some(season_name) = resolved_name.as_deref()
+    {
+        propagate_season_name(pool, hierarchy_item_id, season_name).await?;
     }
     info!("Scraped '{}' successfully", name);
 
     // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
-    if options.save_local_metadata && !options.fill_missing_only {
-        if let Some(mpath) = media_path {
-            let nfo_path = nfo_path_for_media_item(mpath, item_type);
-            let nfo_data = build_nfo_data(&merged, item_type);
-            if let Err(error) = write_nfo(&nfo_path, &nfo_data).await {
-                warn!(path = %nfo_path.display(), %error, "Failed to write local NFO (metadata already saved in DB)");
-            } else {
-                info!("Wrote NFO: {}", nfo_path.display());
-            }
+    if options.save_local_metadata
+        && !options.fill_missing_only
+        && let Some(mpath) = media_path
+    {
+        let nfo_path = nfo_path_for_media_item(mpath, item_type);
+        let nfo_data = build_nfo_data(&merged, item_type);
+        if let Err(error) = write_nfo(&nfo_path, &nfo_data).await {
+            warn!(path = %nfo_path.display(), %error, "Failed to write local NFO (metadata already saved in DB)");
+        } else {
+            info!("Wrote NFO: {}", nfo_path.display());
         }
     }
 
@@ -1814,7 +1815,7 @@ async fn materialize_people(
             return;
         }
     };
-    if let Err(error) = emby_db::repo::people::cache_item_person_projection(&pool, item_id).await {
+    if let Err(error) = emby_db::repo::people::cache_item_person_projection(pool, item_id).await {
         warn!(%error, "Cannot update person wire-ID cache");
     }
     let row_ids = rows
@@ -1976,10 +1977,11 @@ fn metadata_result_priority(
     source_index: usize,
     fallback_priority: u32,
 ) -> u32 {
-    options
-        .metadata_fetchers_configured
-        .then_some(source_index as u32 + 1)
-        .unwrap_or(fallback_priority)
+    if options.metadata_fetchers_configured {
+        source_index as u32 + 1
+    } else {
+        fallback_priority
+    }
 }
 
 async fn persist_series_episode_catalog(
@@ -2088,11 +2090,11 @@ fn clean_title_and_year(raw: &str) -> (String, Option<i32>) {
 
     let mut cut_at = trimmed.len();
     let mut parsed_year = None;
-    if let Some((start, _, year)) = last_year_marker(trimmed) {
-        if start > 0 {
-            cut_at = start;
-            parsed_year = Some(year);
-        }
+    if let Some((start, _, year)) = last_year_marker(trimmed)
+        && start > 0
+    {
+        cut_at = start;
+        parsed_year = Some(year);
     }
     if let Some(episode_at) = episode_marker_start(&trimmed[..cut_at]) {
         cut_at = cut_at.min(episode_at);
@@ -2258,7 +2260,7 @@ fn normalize_series_status(status: &str) -> String {
     match status.trim().to_ascii_lowercase().as_str() {
         "returning series" | "continuing" | "in production" | "planned" => "Continuing".into(),
         "ended" | "canceled" | "cancelled" => "Ended".into(),
-        other if other.is_empty() => String::new(),
+        "" => String::new(),
         _ => status.trim().to_string(),
     }
 }
@@ -2337,10 +2339,10 @@ fn build_external_urls(meta: &MetadataResult, media_type: MediaType) -> serde_js
             format!("https://www.imdb.com/title/{imdb}"),
         );
     }
-    if let Some(tmdb) = provider_id(&meta.provider_ids, "Tmdb") {
-        if let Some(url) = tmdb_external_url(meta, media_type, tmdb) {
-            push_external_url(&mut urls, "TheMovieDb", url);
-        }
+    if let Some(tmdb) = provider_id(&meta.provider_ids, "Tmdb")
+        && let Some(url) = tmdb_external_url(meta, media_type, tmdb)
+    {
+        push_external_url(&mut urls, "TheMovieDb", url);
     }
     if let Some(tvdb) = provider_id(&meta.provider_ids, "Tvdb") {
         let tab = match media_type {
@@ -3297,6 +3299,14 @@ async fn try_reuse_canonical_target(
     Ok(Some(ScrapeOutcome::ReusedExisting))
 }
 
+type EntitySearchKeyRow = (
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    serde_json::Value,
+);
+
 async fn propagate_extra_name_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     locked_ids: &[i64],
@@ -3306,13 +3316,7 @@ async fn propagate_extra_name_in_tx(
     if locked_ids.is_empty() {
         return Ok(());
     }
-    let updated_rows: Vec<(
-        i64,
-        String,
-        Option<String>,
-        Option<String>,
-        serde_json::Value,
-    )> = sqlx::query_as(
+    let updated_rows: Vec<EntitySearchKeyRow> = sqlx::query_as(
         r#"UPDATE media_entities
                SET extra_data = jsonb_set(
                        CASE
@@ -3364,13 +3368,7 @@ async fn propagate_series_name(
 
 async fn refresh_entity_search_keys_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    rows: &[(
-        i64,
-        String,
-        Option<String>,
-        Option<String>,
-        serde_json::Value,
-    )],
+    rows: &[EntitySearchKeyRow],
 ) -> sqlx::Result<()> {
     if rows.is_empty() {
         return Ok(());
@@ -3917,6 +3915,7 @@ fn stage_image(
 }
 
 /// 插入或更新 images 表（Entity 归属）
+#[allow(clippy::too_many_arguments)]
 async fn upsert_image(
     pool: &PgPool,
     entity_id: i64,

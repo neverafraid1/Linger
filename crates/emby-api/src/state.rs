@@ -459,6 +459,7 @@ pub struct LibraryScanRequest {
 /// one coherent server state, and a restore must not race a new backup.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(Default)]
 pub struct BackupStatus {
     pub running: bool,
     pub operation: Option<String>,
@@ -466,19 +467,6 @@ pub struct BackupStatus {
     pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub backup_name: Option<String>,
     pub message: Option<String>,
-}
-
-impl Default for BackupStatus {
-    fn default() -> Self {
-        Self {
-            running: false,
-            operation: None,
-            started_at: None,
-            completed_at: None,
-            backup_name: None,
-            message: None,
-        }
-    }
 }
 
 /// Extended state used by all emby-api route handlers.

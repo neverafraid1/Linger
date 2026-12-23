@@ -446,13 +446,12 @@ pub(super) fn decode_uploaded_image_body(body: &[u8]) -> AppResult<Vec<u8>> {
     let text = std::str::from_utf8(body)
         .map_err(|_| AppError::ValidationError("Invalid or unsupported image payload".into()))?;
     let mut encoded = text.trim();
-    if let Some((_, payload)) = encoded.split_once(',') {
-        if encoded
+    if let Some((_, payload)) = encoded.split_once(',')
+        && encoded
             .get(..encoded.find(',').unwrap_or(0))
             .is_some_and(|prefix| prefix.contains(";base64"))
-        {
-            encoded = payload.trim();
-        }
+    {
+        encoded = payload.trim();
     }
     let normalized: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
     match general_purpose::STANDARD.decode(normalized.as_bytes()) {

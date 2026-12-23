@@ -526,6 +526,7 @@ fn direct_stream_content_type(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_item(
     state: &ApiState,
     auth: &AuthenticatedUser,
@@ -1201,9 +1202,11 @@ fn build_hls_master_playlist(
     let average_bandwidth = (bandwidth as f64 * 0.85).round() as u64;
     let (width, height) = hls_resolution(row).unwrap_or((1920, 1080));
     let frame_rate = hls_frame_rate(row).unwrap_or(24.0);
-    let direct_stream_attributes = (!video_transcoding_enabled)
-        .then(|| hls_direct_stream_attributes(row))
-        .unwrap_or_default();
+    let direct_stream_attributes = if !video_transcoding_enabled {
+        hls_direct_stream_attributes(row)
+    } else {
+        Default::default()
+    };
 
     let mut query_parts = vec![
         format!("api_key={token}"),

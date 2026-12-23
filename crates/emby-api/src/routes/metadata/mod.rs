@@ -255,7 +255,7 @@ pub(crate) fn parental_rating_options() -> Value {
 
 pub(super) enum MetadataReadResource {
     Collection(emby_db::models::CollectionRow),
-    Item(emby_db::models::MediaItemRow),
+    Item(Box<emby_db::models::MediaItemRow>),
 }
 
 impl MetadataReadResource {
@@ -297,7 +297,7 @@ pub(super) async fn find_metadata_read_resource(
         return Ok(None);
     }
     let item = require_item_access(state, auth.user_id, item_id).await?;
-    Ok(Some(MetadataReadResource::Item(item)))
+    Ok(Some(MetadataReadResource::Item(Box::new(item))))
 }
 
 pub(super) async fn require_metadata_read_resource(

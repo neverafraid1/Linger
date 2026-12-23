@@ -727,6 +727,7 @@ async fn detach_or_clear_source_entity(
 /// Persist non-conflicting normalized `media_entity_provider_ids` bindings for
 /// `entity_id` and return the filtered `provider_ids` JSONB with any rejected
 /// conflicting providers removed.
+#[allow(clippy::too_many_arguments)]
 async fn bind_canonical_provider_ids(
     transaction: &mut Transaction<'_, Postgres>,
     entity_id: i64,
@@ -1779,9 +1780,8 @@ pub async fn merge_versions_into_primary(
         .await?;
         let provisional_source_keys: Vec<String> = unused_secondary_entities
             .iter()
-            .filter_map(|(id, key)| {
-                (*key == crate::repo::user_data_key::entity_fallback_key(*id)).then(|| key.clone())
-            })
+            .filter(|&(id, key)| *key == crate::repo::user_data_key::entity_fallback_key(*id))
+            .map(|(_id, key)| key.clone())
             .collect();
         sqlx::query(
             r#"DELETE FROM media_entities entity

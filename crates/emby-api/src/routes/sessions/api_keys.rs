@@ -22,9 +22,11 @@ pub(super) async fn list_api_keys(
         .iter()
         .map(|row| api_key_to_json(&state, row, true))
         .collect();
-    let total = (reports_total && start < total)
-        .then_some(total)
-        .unwrap_or(0);
+    let total = if reports_total && start < total {
+        total
+    } else {
+        0
+    };
     Ok(Json(json!({ "Items": items, "TotalRecordCount": total })))
 }
 
@@ -140,10 +142,8 @@ pub(super) fn api_key_to_json(
         "DateCreated": emby_date(row.created_at),
         "IsActive": true,
     });
-    if include_last_activity {
-        if let Some(last_used_at) = row.last_used_at {
-            value["DateLastActivity"] = json!(emby_date(last_used_at));
-        }
+    if include_last_activity && let Some(last_used_at) = row.last_used_at {
+        value["DateLastActivity"] = json!(emby_date(last_used_at));
     }
     value
 }

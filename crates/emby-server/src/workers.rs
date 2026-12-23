@@ -643,15 +643,7 @@ pub(crate) async fn flush_playback_progress(
             )
         })
         .collect();
-    let resume_updates: Vec<(
-        String,
-        uuid::Uuid,
-        i64,
-        i64,
-        Option<i64>,
-        Option<bool>,
-        chrono::DateTime<chrono::Utc>,
-    )> = selected
+    let resume_updates: Vec<emby_db::repo::playstate::PlaybackProgressUpdate> = selected
         .iter()
         .filter(|update| !update.user_id.is_nil())
         .map(|update| {

@@ -548,7 +548,7 @@ async fn main() {
                     Err(e) => warn!("Now-playing cleanup failed: {e}"),
                     _ => {}
                 }
-                if tick_count % 15 == 0 {
+                if tick_count.is_multiple_of(15) {
                     // 超时：活跃 session 超过 24 小时未活跃 → 标记为非活跃并驱逐内存/WS 缓存
                     let timeout_cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
                     match emby_db::repo::sessions::timeout_inactive(&clean_pool, timeout_cutoff)

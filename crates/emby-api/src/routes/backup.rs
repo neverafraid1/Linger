@@ -110,7 +110,7 @@ async fn get_backups(
             modified_at: metadata.modified().ok().map(chrono::DateTime::<Utc>::from),
         });
     }
-    backups.sort_by(|left, right| right.modified_at.cmp(&left.modified_at));
+    backups.sort_by_key(|backup| std::cmp::Reverse(backup.modified_at));
     Ok(Json(BackupListResponse {
         status: backup_status_snapshot(&state),
         backups,

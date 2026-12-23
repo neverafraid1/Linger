@@ -208,9 +208,11 @@ fn page_devices(
 ) -> (Vec<Value>, usize) {
     let total_count = items.len();
     let (start_index, page_limit, reports_total) = device_page_window(raw_start_index, limit);
-    let total_record_count = (reports_total && start_index < total_count)
-        .then_some(total_count)
-        .unwrap_or(0);
+    let total_record_count = if reports_total && start_index < total_count {
+        total_count
+    } else {
+        0
+    };
     let items = items
         .into_iter()
         .skip(start_index)
@@ -253,9 +255,11 @@ async fn list_devices(
         emby_db::repo::devices::list_page(&state.db, start as i64, page_limit as i64).await?;
 
     let items: Vec<Value> = rows.iter().map(device_row_json).collect();
-    let total_record_count = (reports_total && start < total_count)
-        .then_some(total_count)
-        .unwrap_or(0);
+    let total_record_count = if reports_total && start < total_count {
+        total_count
+    } else {
+        0
+    };
     Ok(Json(
         json!({ "Items": items, "TotalRecordCount": total_record_count }),
     ))

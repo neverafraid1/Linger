@@ -153,14 +153,13 @@ fn display_preferences_response(
 
     // The stock Emby Web preference record only persists custom preferences.
     // Sort fields are accepted in the DTO but read back as the fixed default.
-    if !client.is_some_and(|value| value.eq_ignore_ascii_case("emby")) {
-        if let Some(sort_by) = stored
+    if !client.is_some_and(|value| value.eq_ignore_ascii_case("emby"))
+        && let Some(sort_by) = stored
             .and_then(|value| value.get("SortBy"))
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-        {
-            result.insert("SortBy".into(), json!(sort_by));
-        }
+    {
+        result.insert("SortBy".into(), json!(sort_by));
     }
     let sort_order = if client.is_some_and(|value| value.eq_ignore_ascii_case("emby")) {
         "Ascending"

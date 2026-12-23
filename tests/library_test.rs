@@ -483,7 +483,7 @@ async fn enhancements_endpoint_persists_global_and_library_toggles() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["Id"] == lib_id.to_string())
+        .find(|entry| entry["Id"] == lib_id)
         .expect("newly created library should appear in /Linlang/Enhancements");
     assert_eq!(lib_entry["ExtractMediaInfo"], false);
     assert_eq!(lib_entry["RefreshMetadata"], true);
@@ -599,7 +599,7 @@ async fn enhancements_endpoint_persists_global_and_library_toggles() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["Id"] == lib_id.to_string())
+        .find(|entry| entry["Id"] == lib_id)
         .unwrap();
     assert_eq!(saved_lib["ExtractMediaInfo"], true);
     assert_eq!(saved_lib["RefreshMetadata"], false);
@@ -1587,7 +1587,7 @@ async fn test_xhigh_review_regressions() {
     let merged_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
         "SELECT presentation_id, source_group FROM media_versions WHERE id = ANY($1) ORDER BY id",
     )
-    .bind(&vec![movie1_id, movie2_id])
+    .bind(vec![movie1_id, movie2_id])
     .fetch_all(&pool)
     .await
     .unwrap();
@@ -1615,8 +1615,8 @@ async fn test_xhigh_review_regressions() {
             .unwrap();
 
     for term in [
-        format!("fczlm"),
-        format!("%E5%A4%8D%E4%BB%87%E8%80%85"), // 复仇者
+        "fczlm".to_string(),
+        "%E5%A4%8D%E4%BB%87%E8%80%85".to_string(), // 复仇者
     ] {
         let resp = app
             .get(&format!(
@@ -2369,7 +2369,7 @@ async fn test_stage4_consolidation_regressions() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v["Id"] == movie_pub.to_string()),
+            .any(|v| v["Id"] == movie_pub),
         "Replayed movie must reappear in /Items/Resume"
     );
 
@@ -2443,7 +2443,7 @@ async fn test_stage4_consolidation_regressions() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v["Id"] == movie_pub.to_string()),
+            .any(|v| v["Id"] == movie_pub),
         "Blocked tag item must be hidden from /Items/Resume"
     );
     // Re-tag genre on movie_id via HTTP so only blocked items hold `unique_genre`, then verify /Genres hides it

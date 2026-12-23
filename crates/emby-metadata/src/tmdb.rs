@@ -536,10 +536,10 @@ impl TmdbProvider {
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tmdb".into(), detail.id.to_string());
         provider_ids.insert("TmdbSeries".into(), series_id.to_string());
-        if let Some(ext) = detail.external_ids {
-            if let Some(tvdb) = ext.tvdb_id {
-                provider_ids.insert("Tvdb".into(), tvdb.to_string());
-            }
+        if let Some(ext) = detail.external_ids
+            && let Some(tvdb) = ext.tvdb_id
+        {
+            provider_ids.insert("Tvdb".into(), tvdb.to_string());
         }
 
         Ok(MetadataResult {
@@ -991,10 +991,10 @@ impl MetadataProvider for TmdbProvider {
         }) {
             provider_ids.insert("Imdb".into(), imdb.to_string());
         }
-        if let Some(ref ext) = detail.external_ids {
-            if let Some(tvdb) = ext.tvdb_id {
-                provider_ids.insert("Tvdb".into(), tvdb.to_string());
-            }
+        if let Some(ref ext) = detail.external_ids
+            && let Some(tvdb) = ext.tvdb_id
+        {
+            provider_ids.insert("Tvdb".into(), tvdb.to_string());
         }
         if let Some(homepage) = detail.homepage.as_ref().filter(|v| !v.trim().is_empty()) {
             provider_ids.insert("Official Website".into(), homepage.clone());

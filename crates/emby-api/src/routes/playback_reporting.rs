@@ -138,11 +138,13 @@ fn today_in_offset(tz_offset_mins: i32) -> NaiveDate {
 /// date axis (`include_extra_day = false`), while `ActivityRepository` report
 /// queries (`HourlyReport`, `BreakdownReport`, `MoviesReport`, `TvShowsReport`,
 /// `user_activity`, `UserPlaylist`) use `end - days` inclusive (`include_extra_day = true`).
+type EmbyWindow = (NaiveDate, NaiveDate, DateTime<Utc>, DateTime<Utc>, i32);
+
 fn resolve_emby_window(
     days: Option<i32>,
     end_date: Option<&str>,
     include_extra_day: bool,
-) -> AppResult<(NaiveDate, NaiveDate, DateTime<Utc>, DateTime<Utc>, i32)> {
+) -> AppResult<EmbyWindow> {
     let tz = server_local_tz_offset_mins();
     let days = days.unwrap_or(28).clamp(1, 3650);
     let end = parse_naive_date(end_date, today_in_offset(tz))?;

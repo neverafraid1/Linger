@@ -218,6 +218,7 @@ fn grpc_error_header_response(status: i32, message: &str) -> Response {
         .into_response()
 }
 
+#[allow(clippy::result_large_err)]
 fn check_auth(state: &MockState, headers: &HeaderMap) -> Result<(), Response> {
     let token = headers
         .get(header::AUTHORIZATION)

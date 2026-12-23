@@ -519,11 +519,11 @@ impl TvdbProvider {
         }
         // TVDB accepts IMDb IDs as remote_id. It is substantially safer than
         // a title-only movie search, especially for translated titles.
-        if matches!(query.media_type, Some(MediaType::Movie)) {
-            if let Some(imdb_id) = query.provider_ids.get("Imdb") {
-                path.push_str("&remote_id=");
-                path.push_str(&urlencoding::encode(imdb_id));
-            }
+        if matches!(query.media_type, Some(MediaType::Movie))
+            && let Some(imdb_id) = query.provider_ids.get("Imdb")
+        {
+            path.push_str("&remote_id=");
+            path.push_str(&urlencoding::encode(imdb_id));
         }
         path
     }

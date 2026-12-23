@@ -287,18 +287,18 @@ fn extract_token(req: &Request<Body>) -> Option<String> {
         .and_then(|v| v.to_str().ok())
     {
         let parsed = parse_emby_auth_header(auth_header);
-        if let Some(token) = parsed.token {
-            if !token.is_empty() {
-                return Some(token);
-            }
+        if let Some(token) = parsed.token
+            && !token.is_empty()
+        {
+            return Some(token);
         }
     }
 
     // 2. Try query parameters used by browsers and several third-party clients.
     if let Some(query) = req.uri().query() {
         for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if matches!(
+            if let Some((k, v)) = pair.split_once('=')
+                && matches!(
                     k.to_ascii_lowercase().as_str(),
                     "api_key"
                         | "apikey"
@@ -307,13 +307,13 @@ fn extract_token(req: &Request<Body>) -> Option<String> {
                         | "accesstoken"
                         | "x-emby-token"
                         | "x-mediabrowser-token"
-                ) && !v.is_empty()
-                {
-                    let decoded = urlencoding::decode(v)
-                        .map(|value| value.into_owned())
-                        .unwrap_or_else(|_| v.to_string());
-                    return Some(decoded);
-                }
+                )
+                && !v.is_empty()
+            {
+                let decoded = urlencoding::decode(v)
+                    .map(|value| value.into_owned())
+                    .unwrap_or_else(|_| v.to_string());
+                return Some(decoded);
             }
         }
     }
@@ -598,10 +598,10 @@ pub async fn auth_middleware(
                     })
                     .unwrap_or(false);
             let mut request_device = extract_device_info(&req);
-            if request_device.device_id == "unknown" {
-                if let Some(reported_device_id) = api_key.reported_device_id.as_deref() {
-                    request_device.device_id = reported_device_id.to_string();
-                }
+            if request_device.device_id == "unknown"
+                && let Some(reported_device_id) = api_key.reported_device_id.as_deref()
+            {
+                request_device.device_id = reported_device_id.to_string();
             }
             if request_device.client_name.is_none() {
                 request_device.client_name = Some(api_key.name.clone());
@@ -627,13 +627,13 @@ pub async fn auth_middleware(
             }
             let user_name = user_row.as_ref().map(|row| row.name.as_str());
             if let Err(error) =
-                upsert_device_info(&state, user_id, user_name.as_deref(), &request_device).await
+                upsert_device_info(&state, user_id, user_name, &request_device).await
             {
                 return error.into_response();
             }
             let session_id = api_key_session_id(&token, &request_device.device_id);
-            if request_device.device_id != "unknown" {
-                if let Err(error) = emby_db::repo::sessions::insert(
+            if request_device.device_id != "unknown"
+                && let Err(error) = emby_db::repo::sessions::insert(
                     &state.db,
                     &session_id,
                     (!user_id.is_nil()).then_some(user_id),
@@ -646,9 +646,8 @@ pub async fn auth_middleware(
                     &json!({}),
                 )
                 .await
-                {
-                    return error.into_response();
-                }
+            {
+                return error.into_response();
             }
             if let Err(error) = emby_db::repo::api_keys::touch_last_used(&state.db, &token).await {
                 return error.into_response();

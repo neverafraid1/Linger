@@ -656,10 +656,10 @@ pub(crate) fn updated_library_options(options: &Value, collection_type: &str) ->
         .as_object()
         .and_then(|object| object.get("ContentType"))
         .and_then(Value::as_str);
-    if supplied_content_type.is_none() {
-        if let Some(object) = persisted.as_object_mut() {
-            object.remove("ContentType");
-        }
+    if supplied_content_type.is_none()
+        && let Some(object) = persisted.as_object_mut()
+    {
+        object.remove("ContentType");
     }
     persisted
 }

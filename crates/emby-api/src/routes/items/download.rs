@@ -47,21 +47,20 @@ pub(super) async fn serve_item_file(
 ) -> AppResult<Response> {
     let uid = parse_item_resource_id(&id)?;
     let row = require_item_access(&state, auth.user_id, uid).await?;
-    if enforce_download_policy {
-        if let Some(user_name) = crate::routes::access::policy_denied_user_name(
+    if enforce_download_policy
+        && let Some(user_name) = crate::routes::access::policy_denied_user_name(
             &state,
             auth.user_id,
             "EnableContentDownloading",
         )
         .await?
-        {
-            return Ok((
-                StatusCode::FORBIDDEN,
-                [(header::CONTENT_TYPE, "text/plain")],
-                format!("User {user_name} does not have access to DownloadContent feature."),
-            )
-                .into_response());
-        }
+    {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/plain")],
+            format!("User {user_name} does not have access to DownloadContent feature."),
+        )
+            .into_response());
     }
     if row.is_folder {
         return Err(AppError::NotFound("Item has no downloadable file".into()));

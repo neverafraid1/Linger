@@ -528,21 +528,23 @@ pub async fn record_playback_progress(
     Ok(())
 }
 
+pub type PlaybackProgressUpdate = (
+    String,
+    Uuid,
+    i64,
+    i64,
+    Option<i64>,
+    Option<bool>,
+    DateTime<Utc>,
+);
+
 /// Batch form of [`record_playback_progress`] for the smoothed background
 /// writer. Only a session that is still playing the reported item may update
 /// resume state, preventing a delayed heartbeat from undoing a synchronous
 /// stop or applying to the next item in the same client session.
 pub async fn record_playback_progress_batch(
     pool: &PgPool,
-    updates: &[(
-        String,
-        Uuid,
-        i64,
-        i64,
-        Option<i64>,
-        Option<bool>,
-        DateTime<Utc>,
-    )],
+    updates: &[PlaybackProgressUpdate],
 ) -> AppResult<Vec<Uuid>> {
     if updates.is_empty() {
         return Ok(Vec::new());
@@ -870,66 +872,6 @@ pub async fn set_favorite(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::normalized_playback_state;
-
-    const RUNTIME: i64 = 10_000_000_000;
-
-    #[test]
-    fn playback_resume_thresholds_use_an_absolute_minimum_position() {
-        assert_eq!(
-            normalized_playback_state(RUNTIME / 100, Some(RUNTIME), None),
-            None
-        );
-        assert_eq!(
-            normalized_playback_state(RUNTIME * 2 / 100, Some(RUNTIME), None),
-            Some((RUNTIME * 2 / 100, false))
-        );
-        assert_eq!(
-            normalized_playback_state(RUNTIME / 10, Some(RUNTIME), None),
-            Some((RUNTIME / 10, false))
-        );
-        assert_eq!(
-            normalized_playback_state(RUNTIME * 90 / 100, Some(RUNTIME), None),
-            Some((RUNTIME * 90 / 100, false))
-        );
-        assert_eq!(
-            normalized_playback_state(RUNTIME * 95 / 100, Some(RUNTIME), None),
-            Some((0, true))
-        );
-        assert_eq!(
-            normalized_playback_state(RUNTIME * 2 / 100 + 1, Some(RUNTIME), None),
-            Some((RUNTIME * 2 / 100 + 1, false))
-        );
-
-        let forty_eight_minutes = 48 * 60 * 10_000_000;
-        let thirty_eight_seconds = 38 * 10_000_000;
-        assert_eq!(
-            normalized_playback_state(thirty_eight_seconds, Some(forty_eight_minutes), None),
-            Some((thirty_eight_seconds, false))
-        );
-    }
-
-    #[test]
-    fn playback_completion_flag_and_unknown_runtime_are_supported() {
-        assert_eq!(
-            normalized_playback_state(1, Some(RUNTIME), Some(true)),
-            Some((0, true))
-        );
-        assert_eq!(normalized_playback_state(50, None, None), Some((50, false)));
-    }
-
-    #[test]
-    fn short_videos_do_not_create_resume_positions() {
-        let short_runtime = 60 * 10_000_000;
-        assert_eq!(
-            normalized_playback_state(short_runtime / 2, Some(short_runtime), None),
-            None
-        );
-    }
-}
-
 /// Stores Emby's internal resume-list visibility flag without changing any
 /// playback fields exposed through `UserItemDataDto`.
 pub async fn set_hide_from_resume(
@@ -1072,4 +1014,64 @@ pub async fn count_resume_items(
         .fetch_one(pool)
         .await?;
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalized_playback_state;
+
+    const RUNTIME: i64 = 10_000_000_000;
+
+    #[test]
+    fn playback_resume_thresholds_use_an_absolute_minimum_position() {
+        assert_eq!(
+            normalized_playback_state(RUNTIME / 100, Some(RUNTIME), None),
+            None
+        );
+        assert_eq!(
+            normalized_playback_state(RUNTIME * 2 / 100, Some(RUNTIME), None),
+            Some((RUNTIME * 2 / 100, false))
+        );
+        assert_eq!(
+            normalized_playback_state(RUNTIME / 10, Some(RUNTIME), None),
+            Some((RUNTIME / 10, false))
+        );
+        assert_eq!(
+            normalized_playback_state(RUNTIME * 90 / 100, Some(RUNTIME), None),
+            Some((RUNTIME * 90 / 100, false))
+        );
+        assert_eq!(
+            normalized_playback_state(RUNTIME * 95 / 100, Some(RUNTIME), None),
+            Some((0, true))
+        );
+        assert_eq!(
+            normalized_playback_state(RUNTIME * 2 / 100 + 1, Some(RUNTIME), None),
+            Some((RUNTIME * 2 / 100 + 1, false))
+        );
+
+        let forty_eight_minutes = 48 * 60 * 10_000_000;
+        let thirty_eight_seconds = 38 * 10_000_000;
+        assert_eq!(
+            normalized_playback_state(thirty_eight_seconds, Some(forty_eight_minutes), None),
+            Some((thirty_eight_seconds, false))
+        );
+    }
+
+    #[test]
+    fn playback_completion_flag_and_unknown_runtime_are_supported() {
+        assert_eq!(
+            normalized_playback_state(1, Some(RUNTIME), Some(true)),
+            Some((0, true))
+        );
+        assert_eq!(normalized_playback_state(50, None, None), Some((50, false)));
+    }
+
+    #[test]
+    fn short_videos_do_not_create_resume_positions() {
+        let short_runtime = 60 * 10_000_000;
+        assert_eq!(
+            normalized_playback_state(short_runtime / 2, Some(short_runtime), None),
+            None
+        );
+    }
 }

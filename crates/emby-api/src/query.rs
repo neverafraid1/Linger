@@ -415,11 +415,10 @@ pub fn parse_emby_optional_i32_query_parameter(
         .into_iter()
         .flat_map(|query| query.split('&'))
         .filter_map(|part| part.split_once('='))
-        .filter_map(|(raw_name, raw_value)| {
-            (decode_form_component(raw_name).eq_ignore_ascii_case(parameter)
-                && !raw_value.is_empty())
-            .then(|| decode_form_component(raw_value))
+        .filter(|&(raw_name, raw_value)| {
+            decode_form_component(raw_name).eq_ignore_ascii_case(parameter) && !raw_value.is_empty()
         })
+        .map(|(_raw_name, raw_value)| decode_form_component(raw_value))
         .collect::<Vec<_>>()
         .join(",");
     let value = joined.trim();

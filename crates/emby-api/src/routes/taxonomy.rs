@@ -99,7 +99,7 @@ struct TaxonomyQuery {
 
 pub(crate) fn taxonomy_id(kind: &str, name: &str) -> String {
     let mut hash = 0xcbf29ce484222325u64;
-    for byte in kind.bytes().chain([b':']).chain(name.bytes()) {
+    for byte in kind.bytes().chain(*b":").chain(name.bytes()) {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
@@ -1108,6 +1108,7 @@ async fn list_official_ratings(
     })))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_genre_image(
     state: &ApiState,
     auth: &AuthenticatedUser,

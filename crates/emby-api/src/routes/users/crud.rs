@@ -249,10 +249,10 @@ pub(super) async fn forgot_password(
         .map(str::trim)
         .filter(|v| !v.is_empty());
     let mut user_ids = Vec::new();
-    if let Some(username) = username {
-        if let Some(user) = emby_db::repo::users::get_by_name(&state.db, username).await? {
-            user_ids.push(user.id.to_string());
-        }
+    if let Some(username) = username
+        && let Some(user) = emby_db::repo::users::get_by_name(&state.db, username).await?
+    {
+        user_ids.push(user.id.to_string());
     }
 
     // Do not reveal whether a supplied account exists. Unknown accounts get
@@ -538,7 +538,7 @@ pub(super) async fn create_user(
     if name.is_empty() {
         return Err(AppError::ValidationError("Name is required".into()));
     }
-    if emby_db::repo::users::name_exists(&state.db, &name).await? {
+    if emby_db::repo::users::name_exists(&state.db, name).await? {
         return Err(AppError::ValidationError(format!(
             "User '{name}' already exists"
         )));

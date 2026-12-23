@@ -748,7 +748,7 @@ fn parse_subtitle_timestamp_line(
 ) -> Option<(i64, i64, SubtitleTimestampShape, SubtitleTimestampShape)> {
     let (raw_start, raw_end) = line.split_once("-->")?;
     let (start, start_shape) = parse_subtitle_timestamp(raw_start.trim())?;
-    let end_token = raw_end.trim_start().split_whitespace().next()?;
+    let end_token = raw_end.split_whitespace().next()?;
     let (end, end_shape) = parse_subtitle_timestamp(end_token)?;
     Some((start, end, start_shape, end_shape))
 }
@@ -1239,28 +1239,26 @@ async fn search_remote_subtitles(
     let filtered: Vec<Value> = results
         .into_iter()
         .filter(|r| {
-            if let Some(v) = q.is_forced {
-                if r.get("IsForced").and_then(|v| v.as_bool()).unwrap_or(false) != v {
-                    return false;
-                }
+            if let Some(v) = q.is_forced
+                && r.get("IsForced").and_then(|v| v.as_bool()).unwrap_or(false) != v
+            {
+                return false;
             }
-            if let Some(v) = q.is_hearing_impaired {
-                if r.get("IsHearingImpaired")
+            if let Some(v) = q.is_hearing_impaired
+                && r.get("IsHearingImpaired")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                     != v
-                {
-                    return false;
-                }
+            {
+                return false;
             }
-            if let Some(v) = q.is_perfect_match {
-                if r.get("IsPerfectMatch")
+            if let Some(v) = q.is_perfect_match
+                && r.get("IsPerfectMatch")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                     != v
-                {
-                    return false;
-                }
+            {
+                return false;
             }
             true
         })

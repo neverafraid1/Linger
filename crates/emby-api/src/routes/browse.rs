@@ -1505,17 +1505,19 @@ fn has_nonempty_csv_value(value: Option<&str>) -> bool {
 }
 
 fn show_id_filter_start_index(query: &BrowseQuery, filter: &ShowIdFilter) -> i64 {
-    filter
-        .requires_manual_pagination()
-        .then_some(0)
-        .unwrap_or_else(|| query.start_index.unwrap_or(0))
+    if filter.requires_manual_pagination() {
+        0
+    } else {
+        query.start_index.unwrap_or(0)
+    }
 }
 
 fn show_id_filter_limit(query: &BrowseQuery, filter: &ShowIdFilter) -> Option<i64> {
-    filter
-        .requires_manual_pagination()
-        .then_some(None)
-        .unwrap_or(query.limit)
+    if filter.requires_manual_pagination() {
+        None
+    } else {
+        query.limit
+    }
 }
 
 fn apply_show_id_filter_pagination(

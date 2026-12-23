@@ -156,8 +156,7 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
     if req.intent != ProbeIntent::ForceRefresh
         && req.prefer_sidecar
         && let Some(media_path) = req.media_path
-    {
-        if let Some(sidecar) = probe_mediainfo_sidecar_with_hints(
+        && let Some(sidecar) = probe_mediainfo_sidecar_with_hints(
             media_path,
             &resolved_target,
             req.check_central_sidecar.then_some(req.data_dir),
@@ -165,18 +164,17 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
             req.known_local_file_size,
         )
         .await
-        {
-            if req.intent != ProbeIntent::Playback || sidecar.is_complete_for_playback() {
-                return Ok(Some(ResolvedProbe {
-                    result: sidecar,
-                    from_sidecar: true,
-                }));
-            }
-            tracing::debug!(
-                path = %media_path.display(),
-                "Skipping incomplete mediainfo sidecar during PlaybackInfo; falling back to live probe"
-            );
+    {
+        if req.intent != ProbeIntent::Playback || sidecar.is_complete_for_playback() {
+            return Ok(Some(ResolvedProbe {
+                result: sidecar,
+                from_sidecar: true,
+            }));
         }
+        tracing::debug!(
+            path = %media_path.display(),
+            "Skipping incomplete mediainfo sidecar during PlaybackInfo; falling back to live probe"
+        );
     }
 
     if !req.allow_live_probe {
@@ -211,16 +209,14 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
     // 3. Persist sanitized `-mediainfo.json` sidecar if enabled.
     if req.persist_mode != emby_core::state::MediaInfoPersistMode::Off
         && let Some(media_path) = req.media_path
-    {
-        if let Err(error) =
+        && let Err(error) =
             persist_mediainfo_sidecar(req.persist_mode, req.data_dir, media_path, &result).await
-        {
-            tracing::warn!(
-                path = %media_path.display(),
-                %error,
-                "Failed to persist mediainfo sidecar after probe"
-            );
-        }
+    {
+        tracing::warn!(
+            path = %media_path.display(),
+            %error,
+            "Failed to persist mediainfo sidecar after probe"
+        );
     }
 
     Ok(Some(ResolvedProbe {

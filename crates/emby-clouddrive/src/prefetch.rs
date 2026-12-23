@@ -343,10 +343,10 @@ impl PrefetchState {
         let matching_keys: Vec<PlaybackInstanceKey> = self
             .instances
             .iter()
-            .filter_map(|(k, inst)| {
-                (k.auth_session_id == auth_session_id && inst.canon_server_path == canon_path)
-                    .then(|| k.clone())
+            .filter(|&(k, inst)| {
+                k.auth_session_id == auth_session_id && inst.canon_server_path == canon_path
             })
+            .map(|(k, _inst)| k.clone())
             .collect();
         let mut candidate_clouds = Vec::new();
         for key in matching_keys {
@@ -364,10 +364,8 @@ impl PrefetchState {
         let expired_keys: Vec<PlaybackInstanceKey> = self
             .instances
             .iter()
-            .filter_map(|(k, inst)| {
-                (now.saturating_duration_since(inst.last_seen) > STALE_SESSION_TTL)
-                    .then(|| k.clone())
-            })
+            .filter(|&(_k, inst)| now.saturating_duration_since(inst.last_seen) > STALE_SESSION_TTL)
+            .map(|(k, _inst)| k.clone())
             .collect();
         let mut candidate_clouds = Vec::new();
         for key in expired_keys {

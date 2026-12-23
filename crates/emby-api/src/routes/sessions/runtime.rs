@@ -287,13 +287,13 @@ pub(super) fn play_queue_runtime(row: &emby_db::models::SessionRow) -> PlayQueue
     let stored = session_state_object(&row.capabilities)
         .and_then(|state| state.get(PLAY_QUEUE_STATE_KEY).and_then(Value::as_object));
     let mut item_ids = value_to_string_vec(stored.and_then(|queue| queue.get("ItemIds")));
-    if item_ids.is_empty() {
-        if let Some(item_id) = row.now_playing_item_id {
-            // `now_playing_item_id` is an internal foreign key. It is only a
-            // fallback for legacy sessions; normal reports already keep the
-            // public ID in runtime state and are emitted unchanged.
-            item_ids.push(item_id.to_string());
-        }
+    if item_ids.is_empty()
+        && let Some(item_id) = row.now_playing_item_id
+    {
+        // `now_playing_item_id` is an internal foreign key. It is only a
+        // fallback for legacy sessions; normal reports already keep the
+        // public ID in runtime state and are emitted unchanged.
+        item_ids.push(item_id.to_string());
     }
     let playlist_item_ids =
         value_to_string_vec(stored.and_then(|queue| queue.get("PlaylistItemIds")));
@@ -337,10 +337,11 @@ pub(super) fn play_queue_from_report(
         }
     }
 
-    if item_ids.is_empty() && include_current_item {
-        if let Some(item_id) = report.item_id.as_deref().filter(|value| !value.is_empty()) {
-            item_ids.push(item_id.to_string());
-        }
+    if item_ids.is_empty()
+        && include_current_item
+        && let Some(item_id) = report.item_id.as_deref().filter(|value| !value.is_empty())
+    {
+        item_ids.push(item_id.to_string());
     }
     if playlist_item_ids.is_empty() {
         playlist_item_ids = report.playlist_item_ids.clone();

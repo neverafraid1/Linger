@@ -2362,22 +2362,17 @@ pub(crate) async fn run_library_scan(
 
                 // 已存在：检查是否已刮削（provider_ids 非空说明已刮削过）
                 if let Some(mut existing) = existing_by_path.remove(&path_str) {
-                    if is_strm {
-                        if let Some(decoded_name) =
+                    if is_strm
+                        && let Some(decoded_name) =
                             decode_percent_encoded_display_text(&existing.name)
-                        {
-                            items::update_scanned_display_name(
-                                &state.db,
-                                existing.id,
-                                &decoded_name,
-                            )
+                    {
+                        items::update_scanned_display_name(&state.db, existing.id, &decoded_name)
                             .await?;
-                            info!(
-                                "Decoded URL-escaped STRM display name: '{}' -> '{}'",
-                                existing.name, decoded_name
-                            );
-                            existing.name = decoded_name;
-                        }
+                        info!(
+                            "Decoded URL-escaped STRM display name: '{}' -> '{}'",
+                            existing.name, decoded_name
+                        );
+                        existing.name = decoded_name;
                     }
                     let strm_content_changed = if is_strm {
                         if let Some(strm_target) = resolved_strm_target.as_deref() {
@@ -3488,17 +3483,15 @@ pub(crate) async fn run_library_scan(
 
                 if !scan_is_cancelled(&cancel_rx)
                     && let Some(preview_item_ids) = preview_item_ids
-                {
-                    if let Err(error) = video_previews::extract_new_video_previews(
+                    && let Err(error) = video_previews::extract_new_video_previews(
                         &state_for_preview_extraction,
                         marker_library_id,
                         &preview_item_ids,
                         cancel_rx.clone(),
                     )
                     .await
-                    {
-                        warn!("Post-scan video preview extraction failed: {error:#}");
-                    }
+                {
+                    warn!("Post-scan video preview extraction failed: {error:#}");
                 }
 
                 // Run only after the queued probe pass has supplied durations and
@@ -3611,7 +3604,7 @@ fn build_external_subtitle_streams(
             .filter(|t| !t.is_empty())
             .collect();
         let is_forced = tokens.iter().any(|t| matches!(*t, "forced" | "force"));
-        let is_default = tokens.iter().any(|t| *t == "default");
+        let is_default = tokens.contains(&"default");
         let is_hi = tokens.iter().any(|t| matches!(*t, "sdh" | "hi" | "cc"));
         let language = tokens
             .iter()

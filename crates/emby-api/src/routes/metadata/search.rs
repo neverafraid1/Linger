@@ -94,21 +94,20 @@ pub(super) async fn search_remote(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("tmdb"))
             .map(|(_, v)| v.as_str())
+            && let Ok(meta) = provider.get_collection_metadata(tmdb_id, Some(&lang)).await
         {
-            if let Ok(meta) = provider.get_collection_metadata(tmdb_id, Some(&lang)).await {
-                let result = MetadataSearchResult {
-                    provider_name: provider.name().into(),
-                    external_id: tmdb_id.to_string(),
-                    name: meta.title.unwrap_or_default(),
-                    original_name: meta.original_title,
-                    year: meta.year,
-                    premiere_date: meta.premiere_date,
-                    overview: meta.overview,
-                    image_url: meta.primary_image_url,
-                    provider_ids: meta.provider_ids,
-                };
-                return Ok(Json(json!([remote_search_result_json(result, "BoxSet")])));
-            }
+            let result = MetadataSearchResult {
+                provider_name: provider.name().into(),
+                external_id: tmdb_id.to_string(),
+                name: meta.title.unwrap_or_default(),
+                original_name: meta.original_title,
+                year: meta.year,
+                premiere_date: meta.premiere_date,
+                overview: meta.overview,
+                image_url: meta.primary_image_url,
+                provider_ids: meta.provider_ids,
+            };
+            return Ok(Json(json!([remote_search_result_json(result, "BoxSet")])));
         }
         if name.is_empty() {
             return Ok(Json(json!([])));

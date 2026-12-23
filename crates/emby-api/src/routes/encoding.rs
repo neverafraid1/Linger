@@ -354,14 +354,14 @@ async fn get_full_tone_map_options(
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
-    Ok(tone_map_options_container(&state).await?)
+    tone_map_options_container(&state).await
 }
 
 async fn get_public_tone_map_options(
     State(state): State<ApiState>,
     Extension(_auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(tone_map_options_container(&state).await?)
+    tone_map_options_container(&state).await
 }
 
 async fn update_tone_map_options(

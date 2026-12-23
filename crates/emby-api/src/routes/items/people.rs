@@ -55,15 +55,14 @@ pub(super) fn normalize_people_for_item(
 }
 
 pub(super) fn normalize_person_identity(person: &mut BaseItemPerson) {
-    if person.id.as_deref().map(str::trim).unwrap_or("").is_empty() {
-        if let Some(name) = person
+    if person.id.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && let Some(name) = person
             .name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            person.id = Some(format!("person-{}", stable_tag(name)));
-        }
+    {
+        person.id = Some(format!("person-{}", stable_tag(name)));
     }
 }
 
@@ -296,14 +295,8 @@ pub async fn find_person_item_dto_for_user(
 
 pub(crate) fn person_record_to_dto(record: PersonRecord, server_id: Option<&str>) -> BaseItemDto {
     let id = public_person_id(&record.person).or(record.person.id.clone());
-    let date_created = record
-        .date_created
-        .as_ref()
-        .map(|value| emby_date(value.clone()));
-    let date_modified = record
-        .date_modified
-        .as_ref()
-        .map(|value| emby_date(value.clone()));
+    let date_created = record.date_created.as_ref().map(|value| emby_date(*value));
+    let date_modified = record.date_modified.as_ref().map(|value| emby_date(*value));
     let name = record.person.name.clone();
     let raw_person_id = record.person.id.as_deref().unwrap_or_default();
     let presentation_unique_key = format!(
@@ -501,14 +494,13 @@ pub(super) fn virtual_person_matches_item_query(person: &BaseItemDto, query: &It
         })
     };
 
-    if let Some(provider_filters) = query.any_provider_id_equals.as_ref() {
-        if provider_filters.is_empty()
+    if let Some(provider_filters) = query.any_provider_id_equals.as_ref()
+        && (provider_filters.is_empty()
             || !provider_filters
                 .iter()
-                .any(|(provider_name, provider_id)| provider_matches(provider_name, provider_id))
-        {
-            return false;
-        }
+                .any(|(provider_name, provider_id)| provider_matches(provider_name, provider_id)))
+    {
+        return false;
     }
     if query
         .provider_id_presence

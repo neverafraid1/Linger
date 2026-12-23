@@ -1053,7 +1053,7 @@ mod tests {
 
         manager.watch_library_async(library_id, vec![missing]).await;
 
-        assert!(manager.polling_tasks.get(&library_id).is_none());
+        assert!(!manager.polling_tasks.contains_key(&library_id));
     }
 
     #[tokio::test]
@@ -1206,7 +1206,7 @@ mod tests {
         assert_eq!(flushed.path, PathBuf::from("/media/Movies/New.mkv"));
         assert!(matches!(
             flushed.kind,
-            FsEventKind::Renamed { from } if from == PathBuf::from("/media/Movies/Old.mkv")
+            FsEventKind::Renamed { from } if from == *"/media/Movies/Old.mkv"
         ));
     }
 

@@ -928,6 +928,7 @@ pub(super) async fn root_items_response(
     })))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn root_folder_items(
     state: &ApiState,
     visibility_user_id: Option<Uuid>,
@@ -1912,6 +1913,7 @@ pub(super) async fn collection_child_items(
     Ok((items, result.total_count as i32))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn next_up_episode_rows(
     state: &ApiState,
     user_id: Uuid,

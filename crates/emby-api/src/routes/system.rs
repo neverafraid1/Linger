@@ -1788,18 +1788,14 @@ async fn start_task(
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     match emby_db::repo::tasks::dispatch_by_id(&state.inner, &id).await? {
-        emby_db::repo::tasks::StartTaskResult::NotFound => {
-            return Err(AppError::PlainText {
-                status: StatusCode::NOT_FOUND,
-                message: "Task not found".into(),
-            });
-        }
-        emby_db::repo::tasks::StartTaskResult::NotIdle => {
-            return Err(AppError::PlainText {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: "Cannot run a Task unless it is in the Idle state.".into(),
-            });
-        }
+        emby_db::repo::tasks::StartTaskResult::NotFound => Err(AppError::PlainText {
+            status: StatusCode::NOT_FOUND,
+            message: "Task not found".into(),
+        }),
+        emby_db::repo::tasks::StartTaskResult::NotIdle => Err(AppError::PlainText {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "Cannot run a Task unless it is in the Idle state.".into(),
+        }),
         emby_db::repo::tasks::StartTaskResult::Started => Ok(StatusCode::NO_CONTENT),
     }
 }

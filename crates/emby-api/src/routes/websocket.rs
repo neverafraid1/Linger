@@ -181,11 +181,10 @@ async fn handle_socket(
                     "MessageType": "KeepAlive",
                     "MessageId": Uuid::new_v4().simple().to_string(),
                 });
-                if let Ok(text) = serde_json::to_string(&msg) {
-                    if socket.send(Message::Text(text.into())).await.is_err() {
+                if let Ok(text) = serde_json::to_string(&msg)
+                    && socket.send(Message::Text(text.into())).await.is_err() {
                         break;
                     }
-                }
             }
         }
     }

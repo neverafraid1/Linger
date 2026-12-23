@@ -260,10 +260,10 @@ async fn get_playlist_items(
         q.enable_images,
     )
     .await?;
-    if q.enable_user_data != Some(false) {
-        if let Some(user_id) = requested_user_id {
-            attach_user_data_to_items(&state, &mut dtos, user_id).await?;
-        }
+    if q.enable_user_data != Some(false)
+        && let Some(user_id) = requested_user_id
+    {
+        attach_user_data_to_items(&state, &mut dtos, user_id).await?;
     }
     let dtos: Vec<Value> = entry_dtos
         .drain(..)
@@ -503,7 +503,7 @@ fn reorder_visible_playlist_entries(
     visible_ordered.insert(target_pos, moved);
 
     let mut reordered = all_entry_ids.to_vec();
-    for (slot_idx, entry_id) in visible_slots.into_iter().zip(visible_ordered.into_iter()) {
+    for (slot_idx, entry_id) in visible_slots.into_iter().zip(visible_ordered) {
         reordered[slot_idx] = entry_id;
     }
     Some(reordered)
@@ -727,11 +727,11 @@ mod tests {
         let existing = HashSet::from([first.clone()]);
 
         assert_eq!(
-            add_to_playlist_info(&[first.clone()], &existing),
+            add_to_playlist_info(std::slice::from_ref(&first), &existing),
             json!({ "ContainsDuplicates": true, "ItemCount": 1 })
         );
         assert_eq!(
-            add_to_playlist_info(&[second.clone()], &existing),
+            add_to_playlist_info(std::slice::from_ref(&second), &existing),
             json!({ "ContainsDuplicates": false, "ItemCount": 1 })
         );
         assert_eq!(
