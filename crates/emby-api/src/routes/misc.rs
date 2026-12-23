@@ -2,7 +2,6 @@
 
 use axum::{
     Json, Router,
-    body::Body,
     extract::{Extension, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -104,11 +103,12 @@ fn branding_config_response(login_disclaimer: &str, custom_css: &str) -> Respons
 }
 
 fn branding_css_response(custom_css: &str) -> Response {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/css")
-        .body(Body::from(custom_css.to_owned()))
-        .unwrap()
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/css")],
+        custom_css.to_owned(),
+    )
+        .into_response()
 }
 
 async fn get_branding_config(State(state): State<ApiState>) -> AppResult<Response> {
@@ -132,11 +132,12 @@ async fn serve_openapi() -> Response {
     // The client-visible contract must not depend on the container working
     // directory. Embedding the checked-in specification also avoids a disk
     // read for this public endpoint.
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(OPENAPI_PUBLIC))
-        .unwrap()
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        OPENAPI_PUBLIC,
+    )
+        .into_response()
 }
 
 async fn list_item_types(Extension(_auth): Extension<AuthenticatedUser>) -> impl IntoResponse {

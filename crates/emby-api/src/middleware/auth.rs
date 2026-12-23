@@ -465,6 +465,10 @@ async fn upsert_device_info(
 }
 
 /// Axum middleware function for authentication.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 pub async fn auth_middleware(
     State(state): State<AppState>,
     mut req: Request<Body>,

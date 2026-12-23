@@ -158,6 +158,10 @@ pub async fn store_image_blob(
 /// Remove managed cache files after all database owners release their paths.
 /// Looking up live references at deletion time avoids a mutable refcount that
 /// could drift after crashes, restores, or manual database maintenance.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: separate image reference checks and removal"
+)]
 pub async fn remove_unreferenced_image_paths(
     pool: &sqlx::PgPool,
     cache_dir: &Path,

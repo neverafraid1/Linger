@@ -69,6 +69,15 @@ pub fn convert(content: &str, from: SubtitleFormat, to: SubtitleFormat) -> AppRe
     Ok(output)
 }
 
+// Both SRT and WebVTT end a cue at the next blank line or end of input.
+fn read_cue_text<'a>(lines: &mut impl Iterator<Item = &'a str>) -> String {
+    lines
+        .by_ref()
+        .take_while(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 // ============================================================
 // SRT
 // ============================================================
@@ -80,7 +89,7 @@ fn parse_srt(content: &str) -> AppResult<Vec<SubtitleCue>> {
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let mut cues = Vec::new();
-    let mut lines = normalized.lines().peekable();
+    let mut lines = normalized.lines();
 
     while let Some(line) = lines.next() {
         let line = line.trim();
@@ -104,21 +113,11 @@ fn parse_srt(content: &str) -> AppResult<Vec<SubtitleCue>> {
             AppError::ValidationError(format!("Invalid SRT timestamp '{ts_line}': {e}"))
         })?;
 
-        // Text lines (until blank line)
-        let mut text_lines = Vec::new();
-        while let Some(text_line) = lines.peek() {
-            if text_line.trim().is_empty() {
-                lines.next();
-                break;
-            }
-            text_lines.push(lines.next().unwrap().to_string());
-        }
-
         cues.push(SubtitleCue {
             index,
             start_ms,
             end_ms,
-            text: text_lines.join("\n"),
+            text: read_cue_text(&mut lines),
         });
     }
 
@@ -239,20 +238,11 @@ fn parse_vtt(content: &str) -> AppResult<Vec<SubtitleCue>> {
             AppError::ValidationError(format!("Invalid WebVTT timestamp '{timing_line}': {e}"))
         })?;
 
-        let mut text_lines = Vec::new();
-        while let Some(text_line) = lines.peek() {
-            if text_line.trim().is_empty() {
-                lines.next();
-                break;
-            }
-            text_lines.push(lines.next().expect("peeked line must exist").to_string());
-        }
-
         cues.push(SubtitleCue {
             index: cues.len() + 1,
             start_ms,
             end_ms,
-            text: text_lines.join("\n"),
+            text: read_cue_text(&mut lines),
         });
     }
 

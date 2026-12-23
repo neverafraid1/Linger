@@ -32,6 +32,10 @@ async fn activity_context(state: &ApiState) -> AppResult<ActivityContext> {
 }
 
 fn chinese_time() -> String {
+    #[expect(
+        clippy::expect_used,
+        reason = "constant +08:00 UTC offset is always in range"
+    )]
     let china = FixedOffset::east_opt(8 * 60 * 60).expect("valid China UTC offset");
     let now = chrono::Utc::now().with_timezone(&china);
     let weekday = match now.weekday() {

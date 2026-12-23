@@ -77,18 +77,17 @@ pub async fn insert_with_status(
     row: &MediaItemInsert,
 ) -> AppResult<(i64, i64, bool)> {
     let extracted = extract_insert_fields(row);
-    let source_group = row
+    let Some(source_group) = row
         .source_group
         .as_deref()
         .map(str::trim)
-        .filter(|group| !group.is_empty());
-    if source_group.is_none() {
+        .filter(|group| !group.is_empty())
+    else {
         let (id, entity_id) = insert_without_source_group(pool, row, &extracted).await?;
         return Ok((id, entity_id, true));
-    }
+    };
 
     let mut tx = pool.begin().await?;
-    let source_group = source_group.expect("source group checked above");
     // A source package is the scanner's initial presentation boundary.
     // Metadata identity can later be shared with other presentations.
     lock_source_group(&mut tx, row.library_id, &row.item_type, source_group).await?;

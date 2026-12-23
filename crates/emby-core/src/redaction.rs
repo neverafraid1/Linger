@@ -6,9 +6,8 @@ use regex::Regex;
 
 macro_rules! pattern {
     ($source:expr) => {{
-        static RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new($source).expect("invalid redaction regex"));
-        &*RE
+        static RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new($source).ok());
+        RE.as_ref()
     }};
 }
 
@@ -30,7 +29,11 @@ pub fn redact_log_text(input: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(input);
     macro_rules! mask {
         ($source:expr, $replacement:literal $(,)?) => {
-            if let Cow::Owned(next) = pattern!($source).replace_all(&text, $replacement) {
+            // Never emit a partially redacted line if a pattern fails to compile.
+            let Some(regex) = pattern!($source) else {
+                return Cow::Borrowed("[REDACTED]");
+            };
+            if let Cow::Owned(next) = regex.replace_all(&text, $replacement) {
                 text = Cow::Owned(next);
             }
         };
@@ -101,7 +104,7 @@ fn safe_prefix(buf: &[u8]) -> Option<usize> {
     // Only capture whitespace outside cookies, quotes and multi-word assignments.
     let boundaries = pattern!(
         r#"(?i)\bcookie\s*:.*|"(?:\\.|[^"\\])*(?:"|\\?\z)|\s*[:=]\s*(?:(?:bearer|basic)\s+)?|(\s+)"#
-    );
+    )?;
     let mut split = None;
     for space in boundaries.captures_iter(text).filter_map(|c| c.get(1)) {
         if space.end() == text.len() {

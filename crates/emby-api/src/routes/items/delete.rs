@@ -261,6 +261,10 @@ pub(super) async fn delete_media_item_tree(
     delete_media_versions_and_files(state, item.library_id, item_ids, paths).await
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 pub(super) async fn delete_media_versions_and_files(
     state: &ApiState,
     library_id: i64,

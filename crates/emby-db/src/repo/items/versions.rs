@@ -832,6 +832,10 @@ pub(super) async fn canonical_entity_for_version(
     .await
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: separate version matching and entity selection"
+)]
 pub(super) async fn canonical_entity_for_version_with_options(
     transaction: &mut Transaction<'_, Postgres>,
     version_id: i64,

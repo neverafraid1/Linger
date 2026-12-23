@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::access::parse_emby_path_user_id;
+use crate::routes::ensure_json_object;
 use crate::state::ApiState;
 
 const DISPLAY_PREFERENCES_KEY: &str = "DisplayPreferences";
@@ -236,17 +237,8 @@ async fn get_display_preferences(
     )))
 }
 
-fn ensure_object(value: &mut Value) -> &mut Map<String, Value> {
-    if !value.is_object() {
-        *value = json!({});
-    }
-    value
-        .as_object_mut()
-        .expect("value was normalized to an object")
-}
-
 fn ensure_object_entry<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
-    ensure_object(value)
+    ensure_json_object(value)
         .entry(key.to_string())
         .or_insert_with(|| json!({}))
 }
@@ -282,7 +274,7 @@ async fn update_display_preferences(
         emby_db::repo::users::update_configuration_with(&state.db, user_id, move |configuration| {
             let preferences = ensure_object_entry(configuration, DISPLAY_PREFERENCES_KEY);
             let by_id = ensure_object_entry(preferences, &storage_key);
-            ensure_object(by_id).insert(client_key, stored);
+            ensure_json_object(by_id).insert(client_key, stored);
         })
         .await?;
     if !updated {
@@ -345,7 +337,7 @@ async fn partial_update_user_settings(
             let preferences = ensure_object_entry(configuration, DISPLAY_PREFERENCES_KEY);
             let emby_preferences = ensure_object_entry(preferences, EMBY_DISPLAY_PREFERENCES_KEY);
             let emby_preferences = ensure_object_entry(emby_preferences, "emby");
-            let settings = ensure_object(ensure_object_entry(emby_preferences, "CustomPrefs"));
+            let settings = ensure_json_object(ensure_object_entry(emby_preferences, "CustomPrefs"));
             for (key, value) in patch {
                 settings.insert(key.clone(), json!(user_setting_value(value)));
             }
@@ -360,6 +352,15 @@ async fn partial_update_user_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_preferences_replace_invalid_entries_and_preserve_siblings() {
+        let mut config = json!({"DisplayPreferences": false, "Other": 42});
+        let prefs = ensure_object_entry(&mut config, DISPLAY_PREFERENCES_KEY);
+        ensure_json_object(prefs).insert("web".into(), json!({}));
+        assert_eq!(config["DisplayPreferences"], json!({"web": {}}));
+        assert_eq!(config["Other"], 42);
+    }
 
     #[test]
     fn user_settings_values_are_serialized_as_strings() {

@@ -215,11 +215,19 @@ pub fn redact_media_urls_in_text(text: &str) -> String {
 /// Streams the remote content directly to the client without 302 redirects.
 #[derive(Clone)]
 pub struct StrmRelayHandler {
-    client: Client,
+    client: Result<Client, String>,
 }
 
 impl StrmRelayHandler {
+    /// Defer any HTTP client initialization error until the first relay request.
     pub fn new() -> Self {
+        Self::try_new().unwrap_or_else(|error| Self {
+            client: Err(error.to_string()),
+        })
+    }
+
+    /// Report HTTP client initialization errors immediately.
+    pub fn try_new() -> Result<Self, reqwest::Error> {
         let builder = Client::builder()
             .no_proxy()
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -227,19 +235,22 @@ impl StrmRelayHandler {
             // the total movie duration. A dead upstream must not retain two
             // sockets and an Axum task indefinitely.
             .read_timeout(std::time::Duration::from_secs(60));
-        Self {
-            client: builder.build().expect("Failed to build HTTP client"),
-        }
+        Ok(Self {
+            client: Ok(builder.build()?),
+        })
     }
 
     /// Relay a remote URL, forwarding an optional Range header.
     /// Returns (status_code, content_type, content_length, byte_stream).
     pub async fn relay(&self, url: &str, range_header: Option<&str>) -> AppResult<RelayResponse> {
+        let client = self.client.as_ref().map_err(|error| {
+            AppError::InternalError(format!("Failed to build STRM HTTP client: {error}"))
+        })?;
         let mut last_error: Option<String> = None;
         let safe_url = redact_media_url(url);
 
         for attempt in 1..=3 {
-            let mut req = self.client.get(url);
+            let mut req = client.get(url);
 
             if let Some(range) = range_header {
                 req = req.header("Range", range);
@@ -491,6 +502,18 @@ mod tests {
             !redact_media_urls_in_text("Opening [HTTPS://[::1]/movie.mkv?token=abc] failed")
                 .contains("token=abc")
         );
+    }
+
+    #[tokio::test]
+    async fn strm_relay_try_new_succeeds_and_error_client_fails_gracefully() {
+        let _guard = PROXY_ENV_LOCK.lock().await;
+        assert!(StrmRelayHandler::try_new().is_ok());
+
+        let handler = StrmRelayHandler {
+            client: Err("simulated HTTP client build failure".to_string()),
+        };
+        let result = handler.relay("http://127.0.0.1/movie.mkv", None).await;
+        assert!(matches!(result, Err(AppError::InternalError(_))));
     }
 
     #[tokio::test(flavor = "current_thread")]

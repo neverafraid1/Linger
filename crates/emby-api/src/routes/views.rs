@@ -329,12 +329,7 @@ async fn update_library_display_preferences(
                 .copied()
                 .filter(|id| selected.contains(id))
                 .collect::<Vec<_>>();
-            if !config.is_object() {
-                *config = json!({});
-            }
-            let configuration = config
-                .as_object_mut()
-                .expect("configuration was normalized to an object");
+            let configuration = super::ensure_json_object(config);
             configuration.insert(
                 "OrderedViews".into(),
                 json!(

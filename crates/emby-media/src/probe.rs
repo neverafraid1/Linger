@@ -759,6 +759,10 @@ pub async fn probe_mediainfo_sidecar(
 /// Hint-aware variant of [`probe_mediainfo_sidecar`] used by directory scanners
 /// to avoid redundant `stat` syscalls on FUSE / cloud-drive mounts when the
 /// directory walk already determined which sibling sidecar (if any) exists.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split sidecar discovery and parsing"
+)]
 pub async fn probe_mediainfo_sidecar_with_hints(
     media_path: &Path,
     resolved_target: &str,

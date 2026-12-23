@@ -372,11 +372,12 @@ async fn get_log_by_name(
     let safe_name = validate_log_name(&name)?;
     let log_path = state.config.data_dir.join("logs").join(safe_name);
     match tokio::fs::File::open(&log_path).await {
-        Ok(file) => Ok(axum::response::Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "text/plain; charset=utf-8")
-            .body(axum::body::Body::from_stream(ReaderStream::new(file)))
-            .unwrap()),
+        Ok(file) => Ok((
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            axum::body::Body::from_stream(ReaderStream::new(file)),
+        )
+            .into_response()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(AppError::NotFound(
             format!("Log file '{safe_name}' not found"),
         )),
@@ -626,7 +627,7 @@ fn parse_activity_min_date(value: &str) -> AppResult<chrono::DateTime<chrono::Ut
         return Ok(value.with_timezone(&chrono::Utc));
     }
     if let Ok(value) = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-        return Ok(value.and_hms_opt(0, 0, 0).unwrap().and_utc());
+        return Ok(value.and_time(chrono::NaiveTime::MIN).and_utc());
     }
     for format in [
         "%Y-%m-%dT%H:%M:%S",
@@ -643,7 +644,7 @@ fn parse_activity_min_date(value: &str) -> AppResult<chrono::DateTime<chrono::Ut
             return Ok(value.and_utc());
         }
         if let Ok(value) = chrono::NaiveDate::parse_from_str(value, format) {
-            return Ok(value.and_hms_opt(0, 0, 0).unwrap().and_utc());
+            return Ok(value.and_time(chrono::NaiveTime::MIN).and_utc());
         }
     }
 
@@ -1085,6 +1086,10 @@ async fn get_metadata_provider_settings(
     })))
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 async fn update_configuration(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,

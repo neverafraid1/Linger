@@ -758,6 +758,10 @@ async fn flush_tracker_if_due(pool: &PgPool, ws: &mut WorkerState, key: &Tracker
     }
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 async fn handle_event(
     pool: &PgPool,
     pr_state: &PlaybackReportingState,
@@ -968,15 +972,16 @@ async fn handle_event(
                     incoming_ps.is_some_and(|ps| existing.play_session_id.as_deref() != Some(ps));
                 let can_switch = is_distinct_ps
                     && occurred_at >= existing.last_seen_at
-                    && effective_logical.is_some()
                     && item_id.is_some()
-                    && !ws.is_recently_stopped(
-                        &session_id,
-                        user_id,
-                        effective_logical.unwrap(),
-                        incoming_ps,
-                        occurred_at,
-                    );
+                    && effective_logical.is_some_and(|logical| {
+                        !ws.is_recently_stopped(
+                            &session_id,
+                            user_id,
+                            logical,
+                            incoming_ps,
+                            occurred_at,
+                        )
+                    });
                 if !can_switch {
                     // Delayed progress for a different / previously stopped item; ignore.
                     return;

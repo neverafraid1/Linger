@@ -566,6 +566,10 @@ impl WebhookService {
         }
     }
 
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "subproject-3: decompose into emby-app"
+    )]
     async fn handle_event(
         &self,
         state: &AppState,

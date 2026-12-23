@@ -524,6 +524,10 @@ pub(crate) fn start_deleted_media_refresher(
     })
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split library reconciliation and notifications"
+)]
 pub(crate) async fn flush_deleted_media_events(
     state: &AppState,
     pending: &mut std::collections::HashMap<i64, PendingLibraryRemovals>,

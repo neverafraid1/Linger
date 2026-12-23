@@ -82,6 +82,10 @@ struct CatchUpWorkItem {
 }
 
 /// Run the built-in `RefreshRecentEpisodes` task across enabled TV libraries.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split episode selection and refresh scheduling"
+)]
 pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result<()> {
     let (cancel_rx, _cancel_guard) = state.register_task_cancellation(task_key);
     if tasks::is_cancelling(&state.db, task_key).await? {

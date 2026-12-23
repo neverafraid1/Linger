@@ -1027,7 +1027,8 @@ async fn remove_hls_dir(dir: &std::path::Path) {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::time::Duration;

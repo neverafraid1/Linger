@@ -26,3 +26,6 @@ serde_json = { workspace = true }
 sqlx = { workspace = true }
 tempfile = { workspace = true }
 uuid = { workspace = true }
+
+# Integration tests intentionally do not inherit production panic/complexity lints.
+[lints]

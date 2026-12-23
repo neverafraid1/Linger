@@ -328,6 +328,10 @@ async fn establish_poll_baseline(
         .map(drop)
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: separate polling and change detection"
+)]
 async fn poll_directory_with_changes(
     dir: &Path,
     known: &mut HashMap<PathBuf, FileFingerprint>,

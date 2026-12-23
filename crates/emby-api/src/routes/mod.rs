@@ -1,3 +1,5 @@
+use serde_json::{Map, Value};
+
 pub mod access;
 pub mod activity;
 pub mod backup;
@@ -31,3 +33,13 @@ pub mod users;
 pub mod videos;
 pub mod views;
 pub mod websocket;
+
+/// Preserve existing fields and normalize any non-object value to an empty map.
+fn ensure_json_object(value: &mut Value) -> &mut Map<String, Value> {
+    loop {
+        match value {
+            Value::Object(object) => return object,
+            _ => *value = Value::Object(Map::new()),
+        }
+    }
+}

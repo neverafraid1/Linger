@@ -59,6 +59,10 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state, auth, device_id))
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 async fn handle_socket(
     mut socket: WebSocket,
     state: ApiState,

@@ -15,7 +15,7 @@ use axum::{
     response::IntoResponse,
     routing::{delete, get, post},
 };
-use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, Utc};
 use emby_core::{
     error::{AppError, AppResult},
     playback_reporting::PlaybackReportingConfig,
@@ -103,23 +103,26 @@ fn parse_naive_date(raw: Option<&str>, fallback: NaiveDate) -> AppResult<NaiveDa
         .map_err(|_| AppError::ValidationError(format!("Invalid date '{s}', expected YYYY-MM-DD")))
 }
 
+fn date_range_error() -> AppError {
+    AppError::ValidationError("Playback date range is out of bounds".into())
+}
+
 /// Converts an inclusive local date range `[from_date, to_date]` with timezone
 /// offset `tz_offset_mins` into a half-open UTC range `[start_utc, end_utc)`.
 fn local_date_range_to_utc(
     from_date: NaiveDate,
     to_date: NaiveDate,
     tz_offset_mins: i32,
-) -> (DateTime<Utc>, DateTime<Utc>) {
+) -> AppResult<(DateTime<Utc>, DateTime<Utc>)> {
     let offset = ChronoDuration::minutes(i64::from(clamp_tz_offset_mins(tz_offset_mins)));
-    let start_local = from_date
-        .and_hms_opt(0, 0, 0)
-        .expect("valid midnight")
-        .and_utc();
-    let end_local_excl = (to_date + ChronoDuration::days(1))
-        .and_hms_opt(0, 0, 0)
-        .expect("valid next-day midnight")
-        .and_utc();
-    (start_local - offset, end_local_excl - offset)
+    let midnight_utc = |date: NaiveDate| {
+        date.and_time(NaiveTime::MIN)
+            .and_utc()
+            .checked_sub_signed(offset)
+            .ok_or_else(date_range_error)
+    };
+    let end_exclusive = to_date.succ_opt().ok_or_else(date_range_error)?;
+    Ok((midnight_utc(from_date)?, midnight_utc(end_exclusive)?))
 }
 
 fn server_local_tz_offset_mins() -> i32 {
@@ -149,8 +152,10 @@ fn resolve_emby_window(
     let days = days.unwrap_or(28).clamp(1, 3650);
     let end = parse_naive_date(end_date, today_in_offset(tz))?;
     let span = if include_extra_day { days } else { days - 1 };
-    let start = end - ChronoDuration::days(i64::from(span));
-    let (start_utc, end_utc) = local_date_range_to_utc(start, end, tz);
+    let start = end
+        .checked_sub_signed(ChronoDuration::days(i64::from(span)))
+        .ok_or_else(date_range_error)?;
+    let (start_utc, end_utc) = local_date_range_to_utc(start, end, tz)?;
     Ok((start, end, start_utc, end_utc, tz))
 }
 
@@ -589,7 +594,7 @@ async fn emby_user_day_items(
     require_admin(&auth)?;
     let tz = server_local_tz_offset_mins();
     let day = parse_naive_date(Some(&date_str), today_in_offset(tz))?;
-    let (start_utc, end_utc) = local_date_range_to_utc(day, day, tz);
+    let (start_utc, end_utc) = local_date_range_to_utc(day, day, tz)?;
     let normalized_uid = normalize_user_id_raw(&user_id_raw);
     if normalized_uid.is_empty() {
         return Err(AppError::ValidationError("Invalid user_id".into()));
@@ -827,21 +832,21 @@ type AdminDateBounds = (
     Option<DateTime<Utc>>,
 );
 
-fn build_admin_date_bounds(days: Option<i32>, tz_offset_mins: i32) -> AdminDateBounds {
+fn build_admin_date_bounds(days: Option<i32>, tz_offset_mins: i32) -> AppResult<AdminDateBounds> {
     let d = days.unwrap_or(30);
     if d <= 0 {
-        return (None, None, None, None);
+        return Ok((None, None, None, None));
     }
     let clamped = d.clamp(1, 3650);
     let to_date = today_in_offset(tz_offset_mins);
     let from_date = to_date - ChronoDuration::days(i64::from(clamped - 1));
-    let (start_utc, end_utc) = local_date_range_to_utc(from_date, to_date, tz_offset_mins);
-    (
+    let (start_utc, end_utc) = local_date_range_to_utc(from_date, to_date, tz_offset_mins)?;
+    Ok((
         Some(from_date),
         Some(to_date),
         Some(start_utc),
         Some(end_utc),
-    )
+    ))
 }
 
 async fn admin_summary(
@@ -851,7 +856,7 @@ async fn admin_summary(
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
-    let (from_date, to_date, start_utc, end_utc) = build_admin_date_bounds(q.days, tz);
+    let (from_date, to_date, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
     let cfg = state.playback_reporting.get_config().await;
     let item_types = parse_csv_types(q.item_type.as_deref());
     let filter = PlaybackStatsFilter {
@@ -1072,7 +1077,7 @@ async fn admin_history(
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
-    let (_, _, start_utc, end_utc) = build_admin_date_bounds(q.days, tz);
+    let (_, _, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
     let cfg = state.playback_reporting.get_config().await;
     let filter = PlaybackHistoryFilter {
         stats: PlaybackStatsFilter {
@@ -1250,4 +1255,28 @@ async fn admin_cleanup(
         }
     };
     Ok(Json(json!({ "DeletedCount": deleted })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_day_uses_next_midnight_as_exclusive_end() -> AppResult<()> {
+        let day = parse_naive_date(Some("2024-02-29"), NaiveDate::MIN)?;
+        let (start, end) = local_date_range_to_utc(day, day, 480)?;
+        assert_eq!(start.to_rfc3339(), "2024-02-28T16:00:00+00:00");
+        assert_eq!(end.to_rfc3339(), "2024-02-29T16:00:00+00:00");
+        Ok(())
+    }
+
+    #[test]
+    fn local_date_range_rejects_unrepresentable_utc_bounds() {
+        for (day, offset) in [(NaiveDate::MAX, 0), (NaiveDate::MIN, 60)] {
+            assert!(matches!(
+                local_date_range_to_utc(day, day, offset),
+                Err(AppError::ValidationError(_))
+            ));
+        }
+    }
 }

@@ -127,6 +127,10 @@ pub async fn scan_targets_stream_with_options_cancelable(
 /// Iterative depth-first directory traversal (preserves deterministic sorted
 /// pre-order traversal without heap-boxing every recursive async frame).
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: separate directory traversal and media discovery"
+)]
 async fn scan_tree(
     root: &Path,
     recursive: bool,

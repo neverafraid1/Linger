@@ -111,6 +111,10 @@ pub async fn probe_chapters(ffprobe_path: &Path, media_path: &Path) -> AppResult
 /// - `media_path`: source video file
 /// - `cache_dir`: directory to save images (will create `chapters/{item_id}/` subdir)
 /// - `item_id`: used to namespace the output directory
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split chapter planning and image extraction"
+)]
 pub async fn extract_chapter_images(
     ffmpeg_path: &Path,
     media_path: &Path,

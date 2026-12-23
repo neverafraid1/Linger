@@ -22,6 +22,7 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{parse_media_id, resolve_media_item_id_cached};
 use crate::routes::access::require_item_access;
 use crate::routes::activity;
+use crate::routes::ensure_json_object;
 use crate::routes::items::row_to_dto_with_server_id;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;

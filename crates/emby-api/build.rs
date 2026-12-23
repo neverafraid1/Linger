@@ -6,32 +6,39 @@ use std::{
 
 use serde_json::Value;
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest directory"));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let openapi_path = manifest_dir.join("../..").join("openapi.json");
     println!("cargo:rerun-if-changed={}", openapi_path.display());
 
     let source = fs::read_to_string(&openapi_path)
-        .unwrap_or_else(|error| panic!("cannot read {}: {error}", openapi_path.display()));
+        .map_err(|error| format!("cannot read {}: {error}", openapi_path.display()))?;
     let openapi: Value = serde_json::from_str(&source)
-        .unwrap_or_else(|error| panic!("cannot parse {}: {error}", openapi_path.display()));
-    let output_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let generated = render_boolean_query_routes(&openapi);
-    let output_path = output_dir.join("openapi_boolean_query_routes.rs");
-    fs::write(output_path, generated).expect("write generated OpenAPI boolean query routes");
-
-    let generated = render_integer_query_routes(&openapi);
-    let output_path = output_dir.join("openapi_integer_query_routes.rs");
-    fs::write(output_path, generated).expect("write generated OpenAPI integer query routes");
-
-    let generated = render_query_parameter_names(&openapi);
-    let output_path = output_dir.join("openapi_query_parameter_names.rs");
-    fs::write(output_path, generated).expect("write generated OpenAPI query parameter names");
+        .map_err(|error| format!("cannot parse {}: {error}", openapi_path.display()))?;
+    let output_dir = PathBuf::from(env::var("OUT_DIR")?);
+    let write_output = |name: &str, contents: String| {
+        let path = output_dir.join(name);
+        fs::write(&path, contents)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))
+    };
+    write_output(
+        "openapi_boolean_query_routes.rs",
+        render_boolean_query_routes(&openapi),
+    )?;
+    write_output(
+        "openapi_integer_query_routes.rs",
+        render_integer_query_routes(&openapi),
+    )?;
+    write_output(
+        "openapi_query_parameter_names.rs",
+        render_query_parameter_names(&openapi),
+    )?;
 
     let routes_dir = manifest_dir.join("src").join("routes");
-    let generated = render_registered_api_routes(&routes_dir);
-    let output_path = output_dir.join("registered_api_routes.rs");
-    fs::write(output_path, generated).expect("write generated registered API routes");
+    write_output(
+        "registered_api_routes.rs",
+        render_registered_api_routes(&routes_dir)?,
+    )?;
 
     // Strip excluded paths and minify the OpenAPI document at build time so
     // the server binary serves static bytes directly without a 3.4 MB runtime
@@ -52,10 +59,9 @@ fn main() {
             paths.remove(excluded);
         }
     }
-    let minified =
-        serde_json::to_string(&public_openapi).expect("serialize minified OpenAPI document");
-    fs::write(output_dir.join("openapi_public.json"), minified)
-        .expect("write minified public OpenAPI document");
+    let minified = serde_json::to_string(&public_openapi)?;
+    write_output("openapi_public.json", minified)?;
+    Ok(())
 }
 
 fn render_boolean_query_routes(openapi: &Value) -> String {
@@ -294,9 +300,9 @@ fn route_shape(path: &str) -> String {
     shape
 }
 
-fn render_registered_api_routes(routes_dir: &Path) -> String {
+fn render_registered_api_routes(routes_dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let mut files = Vec::new();
-    collect_route_source_files(routes_dir, &mut files);
+    collect_route_source_files(routes_dir, &mut files)?;
     files.sort();
 
     // Deduplicate case-insensitively while preferring the PascalCase canonical
@@ -305,7 +311,7 @@ fn render_registered_api_routes(routes_dir: &Path) -> String {
     for file in files {
         println!("cargo:rerun-if-changed={}", file.display());
         let source = fs::read_to_string(&file)
-            .unwrap_or_else(|error| panic!("cannot read {}: {error}", file.display()));
+            .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
         for route in extract_route_literals(&source) {
             let key = route.to_ascii_lowercase();
             canonical_by_lower
@@ -331,24 +337,27 @@ fn render_registered_api_routes(routes_dir: &Path) -> String {
         output.push_str(",\n");
     }
     output.push_str("];\n");
-    output
+    Ok(output)
 }
 
-fn collect_route_source_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_route_source_files(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={}", dir.display());
     let entries = fs::read_dir(dir)
-        .unwrap_or_else(|error| panic!("cannot read directory {}: {error}", dir.display()));
+        .map_err(|error| format!("cannot read directory {}: {error}", dir.display()))?;
     for entry in entries {
-        let entry = entry.expect("directory entry");
-        let path = entry.path();
+        let path = entry?.path();
         if path.is_dir() {
-            collect_route_source_files(&path, out);
+            collect_route_source_files(&path, out)?;
         } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
             && path.file_name().and_then(|name| name.to_str()) != Some("tests.rs")
         {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 fn extract_route_literals(source: &str) -> Vec<String> {

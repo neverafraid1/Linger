@@ -604,6 +604,10 @@ impl ProviderBundle {
 /// - `providers`: 按优先级排列的刮削源列表（priority 越小越优先）
 /// - `media_path`: 本地条目文件路径（用于读写 NFO、本地图片匹配）
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: separate metadata lookup, merging and persistence"
+)]
 pub async fn scrape_item_full(
     pool: &PgPool,
     item_id: i64,
@@ -1760,6 +1764,10 @@ fn is_metadata_field_locked(locked_fields: &serde_json::Value, field: &str) -> b
 
 // ── 辅助函数 ──────────────────────────────────────────────────────────
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split person resolution and persistence"
+)]
 async fn materialize_people(
     pool: &PgPool,
     item_id: i64,
@@ -2252,8 +2260,7 @@ fn nfo_to_metadata_result(nfo: emby_scanner::nfo::NfoMetadata) -> MetadataResult
 fn parse_metadata_date(value: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
     value
         .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-        .map(|d| d.and_hms_opt(0, 0, 0).unwrap())
-        .map(|dt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(dt, chrono::Utc))
+        .map(|d| d.and_time(chrono::NaiveTime::MIN).and_utc())
 }
 
 fn normalize_series_status(status: &str) -> String {
@@ -2492,6 +2499,10 @@ fn stable_tag(value: &str) -> String {
     format!("{hash:016x}")
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: separate artwork selection and updates"
+)]
 async fn apply_local_images(
     pool: &PgPool,
     item_id: i64,
@@ -2821,6 +2832,10 @@ async fn parent_has_multiple_videos(media_path: &Path) -> bool {
     false
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: separate artwork path selection and copying"
+)]
 async fn save_local_artwork_copy(
     media_path: Option<&Path>,
     item_type: &str,
@@ -2933,6 +2948,10 @@ async fn save_local_artwork_copy(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split collection lookup and synchronization"
+)]
 pub async fn sync_library_tmdb_collection(
     pool: &PgPool,
     library_id: i64,

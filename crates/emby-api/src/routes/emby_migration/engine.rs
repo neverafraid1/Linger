@@ -197,6 +197,10 @@ pub(super) async fn run_import_job(
     }
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 async fn execute_import_job(
     state: &ApiState,
     source: &SourceEmby,
@@ -700,6 +704,10 @@ async fn fail_library_early(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 async fn import_media_library(
     state: &ApiState,
     source: &SourceEmby,
@@ -1299,6 +1307,10 @@ async fn import_media_library(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 async fn import_collection_library(
     state: &ApiState,
     source: &SourceEmby,

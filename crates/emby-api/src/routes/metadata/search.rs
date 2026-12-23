@@ -175,9 +175,10 @@ pub(super) async fn search_remote(
     Ok(Json(json!(items)))
 }
 
-pub(super) fn combine_metadata_search_errors(errors: Vec<(&str, AppError)>) -> AppError {
-    if errors.len() == 1 {
-        let (_, error) = errors.into_iter().next().unwrap();
+pub(super) fn combine_metadata_search_errors(mut errors: Vec<(&str, AppError)>) -> AppError {
+    if errors.len() == 1
+        && let Some((_, error)) = errors.pop()
+    {
         return error;
     }
     let summary = errors

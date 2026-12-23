@@ -50,6 +50,10 @@ pub async fn detect_intro_markers_for_task(
     detect_intro_markers_scoped(state, library_scope, None, None, task_key).await
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split episode selection and intro detection"
+)]
 pub async fn detect_intro_markers_scoped(
     state: &AppState,
     library_scope: Option<i64>,

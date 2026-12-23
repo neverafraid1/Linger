@@ -512,6 +512,10 @@ pub(super) async fn report_playback_started(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 pub(super) async fn report_playback_progress(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,

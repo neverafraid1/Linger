@@ -1176,6 +1176,10 @@ async fn emit_deleted_media_event(
 /// IDs, `user_item_data`, playlists, and collections), then triggering an
 /// incremental scan on the destination for any sidecar/metadata updates.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split rename reconciliation and scan scheduling"
+)]
 async fn handle_renamed_fs_event(
     state: &AppState,
     library_id: i64,
@@ -1314,6 +1318,10 @@ async fn handle_renamed_fs_event(
 /// native filesystem watchers, enforcing mount health, delete-ratio safety
 /// ceilings, library-scoped echo suppression, and bounded retries on DB errors.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: separate deletion dispatch and retry handling"
+)]
 pub(crate) async fn handle_deleted_fs_event(
     state: &AppState,
     library_id: Option<i64>,
@@ -1501,23 +1509,27 @@ impl<'a> RealtimeDeleteProtection<'a> {
         })
     }
 
-    async fn allows_file_removal(
-        &self,
-        state: &AppState,
-        path: &Path,
-        pre_approved_in_directory_batch: bool,
-    ) -> bool {
-        let empty = match root_directory_is_empty(&self.root).await {
-            Ok(empty) => empty,
-            Err(error) => {
+    async fn probe_empty_root(&self) -> std::io::Result<bool> {
+        root_directory_is_empty(&self.root)
+            .await
+            .inspect_err(|error| {
                 record_mount_failure(self.mount_protection, &self.root);
                 warn!(
                     root = %self.root.display(),
                     %error,
                     "Blocking realtime deletion because library root could not be read"
                 );
-                return false;
-            }
+            })
+    }
+
+    async fn allows_file_removal(
+        &self,
+        state: &AppState,
+        path: &Path,
+        pre_approved_in_directory_batch: bool,
+    ) -> bool {
+        let Ok(empty) = self.probe_empty_root().await else {
+            return false;
         };
         if !self.path_is_missing(path).await {
             return false;
@@ -1571,6 +1583,10 @@ impl<'a> RealtimeDeleteProtection<'a> {
 
 /// Check the entire directory against the library's rolling ceiling before
 /// deleting any descendants, including when the candidate list spans pages.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split directory deletion checks and batch removal"
+)]
 pub(crate) async fn handle_deleted_directory_event(
     state: &AppState,
     library_id: i64,
@@ -1802,6 +1818,10 @@ pub(crate) enum DeletedMediaRemovalOutcome {
     Failed(String),
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: separate deletion checks and media cleanup"
+)]
 pub(crate) async fn remove_deleted_media_item(
     state: &AppState,
     library_id: Option<i64>,
@@ -2292,6 +2312,10 @@ async fn check_full_scan_mounts(
 }
 
 /// 扫描媒体库，把发现的文件写入数据库，并触发后续自动处理。
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split library scanning, ingestion and reconciliation"
+)]
 pub(crate) async fn run_library_scan(
     state: &emby_core::state::AppState,
     library_id: Option<i64>,

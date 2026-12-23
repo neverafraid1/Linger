@@ -8,6 +8,10 @@ use tracing::warn;
 /// 从文件名解析媒体名称和年份
 /// "Big Buck Bunny (2008)" -> ("Big Buck Bunny", Some(2008))
 pub(crate) fn parse_media_name(stem: &str) -> (String, Option<i32>) {
+    #[expect(
+        clippy::expect_used,
+        reason = "constant parenthesized media year regex"
+    )]
     static PARENTHESIZED_YEAR: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?x)
@@ -212,6 +216,7 @@ pub(crate) fn episode_path_context(
     media_path: &Path,
     library_paths: &[PathBuf],
 ) -> Option<EpisodePathContext> {
+    #[expect(clippy::expect_used, reason = "constant season directory regex")]
     static SEASON_DIRECTORY: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)^(?:season|s)[ ._-]*(?P<season>\d{1,4})$")
             .expect("season directory regex must compile")
@@ -259,6 +264,7 @@ pub(crate) fn parent_series_context(
     media_path: &Path,
     library_paths: &[PathBuf],
 ) -> Option<EpisodePathContext> {
+    #[expect(clippy::expect_used, reason = "constant season bundle regex")]
     static SEASON_BUNDLE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)(?:^|[\s._-])S(?P<s_number>\d{1,4})(?:$|[\s._-])|Season[\s._-]*(?P<season_number>\d{1,4})|第[\s._-]*(?P<zh_season>[0-9一二三四五六七八九十百零〇两兩]+)[\s._-]*季",
@@ -363,6 +369,7 @@ pub(crate) fn series_context_from_directory(
 }
 
 pub(crate) fn parse_episode_coordinates(stem: &str) -> Option<(i32, i32)> {
+    #[expect(clippy::expect_used, reason = "constant episode coordinates regex")]
     static COORDINATES: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)(?:^|[\s._-])S(?P<season>\d{1,4})[\s._-]*EP?(?P<episode>\d{1,4})(?:$|[^0-9])",
@@ -377,21 +384,26 @@ pub(crate) fn parse_episode_coordinates(stem: &str) -> Option<(i32, i32)> {
 }
 
 pub(crate) fn contextual_episode_number(stem: &str, has_season_context: bool) -> Option<i32> {
+    #[expect(clippy::expect_used, reason = "constant episode-only regex")]
     static EPISODE_ONLY: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?ix)(?:^|[\s._\-\[])EP?(?P<episode>\d{1,4})(?:$|[\s._\-\]])")
             .expect("episode-only regex must compile")
     });
+    #[expect(clippy::expect_used, reason = "constant Chinese episode regex")]
     static CHINESE_EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"第[\s._-]*(?P<episode>\d{1,4})[\s._-]*(?:集|话|話|期)")
             .expect("Chinese episode regex must compile")
     });
+    #[expect(clippy::expect_used, reason = "constant dash episode regex")]
     static DASH_EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?:^|[\s._])-[\s._]*(?P<episode>\d{1,4})(?:$|[\s._\-\[\(（「])")
             .expect("dash episode regex must compile")
     });
+    #[expect(clippy::expect_used, reason = "constant bracket episode regex")]
     static BRACKET_EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\[(?P<episode>\d{1,4})\]").expect("bracket episode regex must compile")
     });
+    #[expect(clippy::expect_used, reason = "constant leading episode regex")]
     static LEADING_EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^(?P<episode>\d{1,4})(?:$|[\s._\-\[\(（「])")
             .expect("leading episode regex must compile")
@@ -418,6 +430,7 @@ pub(crate) fn contextual_episode_number(stem: &str, has_season_context: bool) ->
 }
 
 pub(crate) fn parse_episode_name(stem: &str) -> Option<ParsedEpisodeName> {
+    #[expect(clippy::expect_used, reason = "constant episode filename regex")]
     static EPISODE_NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)

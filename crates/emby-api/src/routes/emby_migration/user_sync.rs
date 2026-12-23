@@ -87,6 +87,10 @@ fn logical_media_group_key(
 /// Imports watched status, resume positions, play counts, and favorites
 /// (including favorite BoxSets) for one resolved user.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 pub(super) async fn sync_user_data_for_user(
     state: &ApiState,
     source: &SourceEmby,
@@ -281,6 +285,10 @@ pub(super) async fn sync_user_data_for_user(
 /// order and legitimate duplicates. Protects existing local playlists against
 /// accidental overwrite or incomplete source fetches.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 pub(super) async fn sync_playlists_for_user(
     state: &ApiState,
     source: &SourceEmby,

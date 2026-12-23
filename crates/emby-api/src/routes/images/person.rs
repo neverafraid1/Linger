@@ -21,6 +21,10 @@ pub(super) async fn list_person_images(
     })]))
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 pub(crate) async fn serve_person_image(
     state: &ApiState,
     user_id: Uuid,

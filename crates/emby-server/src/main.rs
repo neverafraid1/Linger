@@ -817,6 +817,10 @@ async fn create_dirs(config: &AppConfig) -> std::io::Result<()> {
 
 /// Wait for shutdown signal (Ctrl+C, SIGTERM, or an authenticated API command).
 async fn shutdown_signal(mut server_control_rx: watch::Receiver<ServerControl>) {
+    #[expect(
+        clippy::expect_used,
+        reason = "Ctrl+C registration is required at startup"
+    )]
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -824,6 +828,10 @@ async fn shutdown_signal(mut server_control_rx: watch::Receiver<ServerControl>) 
     };
 
     #[cfg(unix)]
+    #[expect(
+        clippy::expect_used,
+        reason = "SIGTERM registration is required at startup"
+    )]
     let terminate = async {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("Failed to install SIGTERM handler")
@@ -834,19 +842,21 @@ async fn shutdown_signal(mut server_control_rx: watch::Receiver<ServerControl>) 
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
-    tokio::select! {
-        _ = ctrl_c => { info!("Received Ctrl+C, shutting down..."); }
-        _ = terminate => { info!("Received SIGTERM, shutting down..."); }
+    let message = tokio::select! {
+        _ = ctrl_c => "Received Ctrl+C, shutting down...",
+        _ = terminate => "Received SIGTERM, shutting down...",
         changed = server_control_rx.changed() => {
-            if changed.is_ok() {
-                match *server_control_rx.borrow() {
-                    ServerControl::Restart => info!("Received restart request, shutting down gracefully..."),
-                    ServerControl::Shutdown => info!("Received shutdown request, shutting down gracefully..."),
-                    ServerControl::None => {}
-                }
+            if changed.is_err() {
+                return;
+            }
+            match *server_control_rx.borrow() {
+                ServerControl::Restart => "Received restart request, shutting down gracefully...",
+                ServerControl::Shutdown => "Received shutdown request, shutting down gracefully...",
+                ServerControl::None => return,
             }
         }
-    }
+    };
+    info!("{message}");
 }
 
 /// Replaces the server process after the listener has been released.

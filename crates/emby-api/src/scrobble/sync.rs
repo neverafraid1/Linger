@@ -55,6 +55,10 @@ pub struct ExportSyncReport {
 }
 
 /// Imports watched states and resume progress for one `(user_id, provider)`.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 pub async fn import_user(
     app_state: &AppState,
     scrobble_state: &ScrobbleState,

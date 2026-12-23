@@ -404,9 +404,7 @@ fn taxonomy_detail_item(
     let created_at = emby_date(created_at);
     let date_modified = emby_date(date_modified);
     let fallback_id = taxonomy_id(kind, name);
-    let object = item
-        .as_object_mut()
-        .expect("taxonomy detail item must be an object");
+    let object = super::ensure_json_object(&mut item);
     let id = object
         .get("Id")
         .and_then(Value::as_str)
@@ -1109,6 +1107,10 @@ async fn list_official_ratings(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 async fn serve_genre_image(
     state: &ApiState,
     auth: &AuthenticatedUser,

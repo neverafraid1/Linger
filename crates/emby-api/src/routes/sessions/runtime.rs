@@ -1,12 +1,5 @@
 use super::*;
 
-pub(super) fn ensure_json_object(value: &mut Value) -> &mut Map<String, Value> {
-    if !value.is_object() {
-        *value = json!({});
-    }
-    value.as_object_mut().expect("value was just made object")
-}
-
 pub(super) fn session_state_object(capabilities: &Value) -> Option<&Map<String, Value>> {
     capabilities
         .get(SESSION_STATE_KEY)

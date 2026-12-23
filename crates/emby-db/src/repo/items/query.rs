@@ -199,6 +199,10 @@ fn expand_container_aliases(containers: &[String]) -> Vec<String> {
     expanded
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: split item query filters and pagination"
+)]
 pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<MediaItemRow>> {
     use sqlx::QueryBuilder;
 

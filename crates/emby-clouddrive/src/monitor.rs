@@ -148,6 +148,10 @@ impl FileSystemChangeMonitor {
         }
     }
 
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "subproject-3: separate cloud drive reconnect and event handling"
+    )]
     pub(crate) async fn run(
         self: Arc<Self>,
         mut snapshot_rx: watch::Receiver<Arc<RuntimeSnapshot>>,

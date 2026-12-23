@@ -576,6 +576,7 @@ struct MultipartInfo {
 
 fn multipart_info(path: &str) -> Option<MultipartInfo> {
     static PART_RE: OnceLock<regex::Regex> = OnceLock::new();
+    #[expect(clippy::expect_used, reason = "constant multipart filename regex")]
     let re = PART_RE.get_or_init(|| {
         regex::Regex::new(
             r"(?i)(?:^|[ ._\-\[\(])(?P<label>part|pt|cd|disc|disk|dvd)[ ._\-]*(?P<num>\d+)[\]\)]?$",

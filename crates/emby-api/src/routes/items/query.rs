@@ -367,13 +367,12 @@ pub(super) fn parse_emby_date_bound(
     }
     for fmt in ["%Y-%m-%d", "%Y%m%d"] {
         if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, fmt) {
-            let naive = if end_of_day {
-                date.and_hms_micro_opt(23, 59, 59, 999_999)
-            } else {
-                date.and_hms_opt(0, 0, 0)
+            if !end_of_day {
+                return Ok(Some(date.and_time(chrono::NaiveTime::MIN).and_utc()));
             }
-            .expect("valid calendar date boundary");
-            return Ok(Some(naive.and_utc()));
+            if let Some(end) = date.and_hms_micro_opt(23, 59, 59, 999_999) {
+                return Ok(Some(end.and_utc()));
+            }
         }
     }
     Err(AppError::PlainText {
@@ -825,6 +824,10 @@ struct ItemsQueryContext {
     admin_collection_bypass: bool,
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "subproject-3: decompose into emby-app"
+)]
 async fn execute_items_query(
     state: &ApiState,
     ctx: ItemsQueryContext,
@@ -833,18 +836,18 @@ async fn execute_items_query(
     let recursive = q.recursive.unwrap_or(false);
     let has_user_context = ctx.is_user_scoped || ctx.requested_user_id.is_some();
     let root_mode = root_browse_mode(state, q.parent_id.as_deref()).await?;
-    let is_root_request = root_mode.is_some()
-        && if has_user_context {
+    if let Some(root_mode) = root_mode.filter(|_| {
+        if has_user_context {
             is_user_root_items_request(q, recursive)
         } else {
             is_root_items_request(q, recursive)
-        };
-    if is_root_request {
+        }
+    }) {
         return Ok(root_items_response(
             state,
             ctx.visibility_user_id,
             has_user_context,
-            root_mode.expect("root mode is checked above"),
+            root_mode,
             q,
         )
         .await?

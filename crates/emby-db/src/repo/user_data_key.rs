@@ -217,19 +217,12 @@ pub fn derive_entity_user_data_keys(
         }
     }
 
-    if candidates.is_empty() {
-        return EntityUserDataKeys {
-            canonical_key: entity_fallback_key(entity_id),
-            alias_keys: Vec::new(),
-        };
-    }
-
     let mut iter = candidates.into_iter();
-    let canonical_key = iter.next().expect("non-empty candidates");
-    let alias_keys = iter.collect();
     EntityUserDataKeys {
-        canonical_key,
-        alias_keys,
+        canonical_key: iter
+            .next()
+            .unwrap_or_else(|| entity_fallback_key(entity_id)),
+        alias_keys: iter.collect(),
     }
 }
 
@@ -628,10 +621,10 @@ where
         }
         distinct_udks.insert(udk);
     }
-    match distinct_udks.len() {
-        0 => CandidateSelection::Empty,
-        1 => CandidateSelection::Unique(preferred_ver.or(first_ver).expect("non-empty")),
-        _ => CandidateSelection::Ambiguous,
+    match preferred_ver.or(first_ver) {
+        None => CandidateSelection::Empty,
+        Some(id) if distinct_udks.len() == 1 => CandidateSelection::Unique(id),
+        Some(_) => CandidateSelection::Ambiguous,
     }
 }
 
