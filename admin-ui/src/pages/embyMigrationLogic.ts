@@ -227,7 +227,7 @@ export function validateUserMappingsForSubmit(
 
 export function buildSubmittedPathMappings(
   pathRows: PathMappingRow[],
-  preview: Pick<EmbyMigrationPreview, 'Libraries'>,
+  preview: { Libraries: Array<Pick<EmbyMigrationLibrary, 'Id' | 'Locations'>> },
   selectedLibraryIds: Set<string>,
 ): { ok: true; mappings: { From: string; To: string }[] } | { ok: false; error: string } {
   const selectedLibraryPaths = new Set<string>()
@@ -346,10 +346,16 @@ export function getMigrationJobBadge(
   }
 }
 
+// Progress updates also apply to local snapshots before the first job list response.
+type JobDetails = Pick<EmbyImportJob, 'SummaryJson' | 'StartedAt' | 'CompletedAt' | 'Libraries'>
+type JobSnapshot = Omit<EmbyImportJob, keyof JobDetails> & Partial<JobDetails>
+
+export function applyMigrationProgressEvent(entry: EmbyImportJob, data: Record<string, unknown>): EmbyImportJob
+export function applyMigrationProgressEvent(entry: JobSnapshot, data: Record<string, unknown>): JobSnapshot
 export function applyMigrationProgressEvent(
-  entry: EmbyImportJob,
+  entry: JobSnapshot,
   data: Record<string, unknown>,
-): EmbyImportJob {
+): JobSnapshot {
   const nextState =
     typeof data.State === 'string' ? (data.State as EmbyImportJob['State']) : undefined
   return {

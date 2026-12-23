@@ -1,7 +1,50 @@
 // Linlang API 客户端
+import type {
+  BackgroundTriggerResponse,
+  BackupFile,
+  BackupListResponse,
+  BackupStatus,
+  CloudDriveConfigView,
+  CloudDrivePathMapping,
+  CloudDriveTestResult,
+  EmbyImportAccepted,
+  EmbyImportJob,
+  EmbyMigrationPreview,
+  EmbyMigrationPreviewRequest,
+  EmbyMigrationRequest,
+  EnhancementsPayload,
+  MetadataProviderSettings,
+  PlaybackHistoryEntry,
+  PlaybackHistoryPage,
+  PlaybackHistoryQuery,
+  PlaybackStatsCleanupRequest,
+  PlaybackStatsCleanupResult,
+  PlaybackStatsSettings,
+  PlaybackStatsSummary,
+  PlaybackStatsSummaryQuery,
+  ScrobbleDeviceCodeStart,
+  ScrobbleDevicePollResult,
+  ScrobbleExportReport,
+  ScrobbleImportQuery,
+  ScrobbleImportReport,
+  ScrobbleLogEntry,
+  ScrobbleOptionsPayload,
+  ScrobbleProviderId,
+  ScrobbleStatus,
+  UpdateCloudDriveConfigPayload,
+  UpdateEnhancementsRequest,
+  UpdateMetadataProviderSettingsPayload,
+  UpdatePlaybackStatsSettingsPayload,
+  UploadedBackup,
+  UserNotificationInfo,
+  WebhookDeliveryRecord,
+  WebhookTestResult,
+} from './api/generated'
 import { buildSubtitleUploadPayload } from './lib/subtitleUpload'
 import { clearViewCache } from './lib/viewCache'
 import type { LibraryOptions } from './types/library'
+
+export type * from './api/generated'
 
 const BASE = ''  // 相对路径，生产环境和开发代理都能用
 
@@ -135,50 +178,7 @@ export interface SystemInfo {
   CanSelfRestart?: boolean
 }
 
-export interface CloudDriveConfigView {
-  CloudDriveUrl: string
-  HasApiToken: boolean
-  Username: string
-  HasPassword: boolean
-  EnableLibraryRefresh: boolean
-  EnablePlaybackPrefetch: boolean
-  PrefetchHeadMegabytes: number
-  PathPrefixOverrides: string
-}
-
-export interface UpdateCloudDriveConfigPayload {
-  CloudDriveUrl?: string
-  ApiToken?: string
-  ClearApiToken?: boolean
-  Username?: string
-  Password?: string
-  ClearPassword?: boolean
-  EnableLibraryRefresh?: boolean
-  EnablePlaybackPrefetch?: boolean
-  PrefetchHeadMegabytes?: number
-  PathPrefixOverrides?: string
-}
-
-export interface CloudDrivePathMapping {
-  ServerPrefix: string
-  CloudPath: string
-  IsMounted: boolean
-  LocalMount: boolean
-  ReadOnly: boolean
-}
-
 export interface CloudDrivePathMappings {
-  Mappings: CloudDrivePathMapping[]
-  Error?: string
-}
-
-export interface CloudDriveTestResult {
-  Ok: boolean
-  Connected: boolean
-  Authenticated: boolean
-  SystemReady: boolean
-  AccountName: string
-  MountCount: number
   Mappings: CloudDrivePathMapping[]
   Error?: string
 }
@@ -197,28 +197,6 @@ export interface NotificationCategoryInfo {
   Events: NotificationTypeInfo[]
 }
 
-export interface UserNotificationInfo {
-  NotifierKey: string
-  SetupModuleUrl?: string
-  ServiceName?: string
-  PluginId?: string
-  FriendlyName: string
-  Id?: string
-  Enabled: boolean
-  UserIds: string[]
-  DeviceIds: string[]
-  LibraryIds: string[]
-  EventIds: string[]
-  UserId?: string
-  IsSelfNotification: boolean
-  GroupItems: boolean
-  Options: Record<string, string>
-  HasCustomHeaders?: boolean
-  CustomHeaderNames?: string[]
-  CustomHeaders?: Record<string, string>
-  ClearCustomHeaders?: boolean
-}
-
 export interface NotificationSamplePart {
   ContentType: string
   Name?: string
@@ -228,25 +206,6 @@ export interface NotificationSamplePart {
 export interface NotificationSampleInfo {
   ContentType: string
   Parts: NotificationSamplePart[]
-}
-
-export interface WebhookTestResult {
-  Ok: boolean
-  StatusCode?: number
-  LatencyMs: number
-  Error?: string
-}
-
-export interface WebhookDeliveryRecord {
-  Timestamp: string
-  EndpointId: string
-  EndpointName: string
-  TargetHost: string
-  Event: string
-  StatusCode?: number
-  Success: boolean
-  LatencyMs: number
-  Error?: string
 }
 
 export interface CloudDriveInfo {
@@ -282,145 +241,6 @@ export interface CloudDrivePrefetchStatus {
   DirectPaths: number
   LastError?: string
   Recent: string[]
-}
-
-export interface EmbyMigrationLibrary {
-  Id: string
-  Guid?: string | null
-  ItemId: string
-  PrimaryImageItemId?: string | null
-  PrimaryImageTag?: string | null
-  PrimaryImageDataUrl?: string | null
-  Name: string
-  CollectionType: string
-  Locations: string[]
-  MissingLocations?: string[]
-  LibraryOptions: Record<string, unknown>
-  Supported: boolean
-}
-
-export interface EmbyMigrationUser {
-  Id: string
-  Name: string
-  HasPassword: boolean
-  PrimaryImageTag?: string | null
-  Policy: UserPolicy
-  Configuration: UserConfiguration
-}
-
-export interface EmbyMigrationTargetUser {
-  Id: string
-  Name: string
-  IsAdministrator: boolean
-  IsDisabled: boolean
-  SourceServerId?: string | null
-  SourceUserId?: string | null
-}
-
-export interface EmbyMigrationPreview {
-  ServerName: string
-  ServerVersion: string
-  ServerId: string
-  Libraries: EmbyMigrationLibrary[]
-  Users: EmbyMigrationUser[]
-  ExistingUsers: EmbyMigrationTargetUser[]
-  PlaybackReportingAvailable: boolean
-  CurrentPlaybackRetentionDays: number
-}
-
-export interface EmbyMigrationModuleSummary {
-  Imported: number
-  Linked: number
-  Deferred: number
-  Skipped: number
-  Failed: number
-}
-
-export interface EmbyMigrationSummary {
-  Libraries?: EmbyMigrationModuleSummary
-  Collections?: EmbyMigrationModuleSummary
-  Users?: EmbyMigrationModuleSummary
-  UserData?: EmbyMigrationModuleSummary
-  Playlists?: EmbyMigrationModuleSummary
-  PlaybackHistory?: EmbyMigrationModuleSummary
-}
-
-export interface EmbyImportJob {
-  Id: string
-  Scope: string
-  SourceUrl: string
-  State: 'Queued' | 'Running' | 'Completed' | 'Failed' | 'Cancelled'
-  Phase: string
-  CurrentName?: string | null
-  CurrentType?: string | null
-  Processed: number
-  Total: number
-  Imported: number
-  Skipped: number
-  Failed: number
-  Message: string
-  Error?: string | null
-  SummaryJson?: EmbyMigrationSummary | null
-  CreatedAt: string
-  StartedAt?: string | null
-  CompletedAt?: string | null
-  Libraries?: EmbyImportJobLibrary[]
-}
-
-export interface EmbyImportJobLibrary {
-  SourceLibraryId: string
-  Name: string
-  CollectionType: string
-  State: 'Pending' | 'Running' | 'Completed' | 'Failed' | 'Cancelled'
-  Error?: string | null
-}
-
-export interface EmbyImportAccepted {
-  Id: string
-  State: 'Queued' | 'Cancelling' | 'Cancelled'
-}
-
-export interface EmbyMigrationUserMapping {
-  SourceUserId: string
-  TargetUserId: string | null
-}
-
-export interface EmbyMigrationRequest {
-  ServerUrl: string
-  ApiKey: string
-  ExpectedServerId?: string
-  LibraryIds: string[]
-  UserIds: string[]
-  ImportAllLibraries: boolean
-  ImportAllUsers: boolean
-  PathMappings: Array<{ From: string; To: string }>
-  UserMappings?: EmbyMigrationUserMapping[]
-  ImportUserData?: boolean
-  ImportPlaylists?: boolean
-  ReplaceExistingPlaylists?: boolean
-  ImportPlaybackHistory?: boolean
-  PlaybackHistoryDays?: number
-  SourceTzOffsetMinutes?: number
-}
-
-export interface BackupStatus {
-  Running: boolean
-  Operation?: string | null
-  StartedAt?: string | null
-  CompletedAt?: string | null
-  BackupName?: string | null
-  Message?: string | null
-}
-
-export interface BackupFile {
-  Name: string
-  Size: number
-  ModifiedAt?: string | null
-}
-
-export interface BackupListResponse {
-  Status: BackupStatus
-  Backups: BackupFile[]
 }
 
 export interface InitialSetupStatus {
@@ -676,7 +496,8 @@ export interface RemoteSubtitle {
   IsHearingImpaired?: boolean
 }
 
-export interface ServerConfiguration extends MetadataProviderSettings {
+// 设置页会把 /Linlang/MetadataProviders 的字段合并到 /System/Configuration 的响应中。
+export interface ServerConfiguration extends Partial<MetadataProviderSettings> {
   ServerName: string
   EnableUPnP?: boolean
   PublicPort?: number
@@ -717,58 +538,6 @@ export interface ServerConfiguration extends MetadataProviderSettings {
   DownloadImagesInAdvance?: boolean
   SaveLocalMetadata?: boolean
   [key: string]: unknown
-}
-
-/** Linlang 管理界面使用的扩展配置，不属于 Emby System/Configuration 响应。 */
-export interface MetadataProviderSettings {
-  TmdbApiKey?: string
-  TvdbApiKey?: string
-  FanartApiKey?: string
-  TmdbApiKeyConfigured?: boolean
-  TvdbApiKeyConfigured?: boolean
-  FanartApiKeyConfigured?: boolean
-  OpenSubtitlesApiKey?: string
-  OpenSubtitlesUsername?: string
-  OpenSubtitlesPassword?: string
-  OpenSubtitlesApiKeyConfigured?: boolean
-  OpenSubtitlesUsernameConfigured?: boolean
-  OpenSubtitlesPasswordConfigured?: boolean
-  HttpProxy?: string
-}
-
-export type MediaInfoPersistMode = 'off' | 'central' | 'alongside'
-
-export interface EnhancementGlobalConfig {
-  MediaInfoConcurrency: number
-  MetadataScrapeConcurrency: number
-  MarkerDetectionConcurrency: number
-  ExtractRemoteStrmMediaInfo: boolean
-  RemoteStrmProbeIntervalMs: number
-  PreferStrmMediainfoSidecar: boolean
-  PersistMediaInfoMode: MediaInfoPersistMode
-  EnableChineseSearch: boolean
-  EnablePinyinSort: boolean
-  EnableEpisodeCatchUp: boolean
-  EpisodeCatchUpLookbackDays: number
-  EpisodeCatchUpRefreshNonChineseTitles: boolean
-}
-
-export interface LibraryEnhancementEntry {
-  Id: string
-  Name: string
-  CollectionType: string
-  ExtractMediaInfo: boolean
-  RefreshMetadata: boolean
-  MarkerDetection: boolean
-  MarkerDetectionOnScan: boolean
-  ChapterImageExtraction: boolean
-  ChapterImageExtractionOnScan: boolean
-  ThumbnailIntervalSeconds: number
-}
-
-export interface EnhancementsPayload {
-  Global: EnhancementGlobalConfig
-  Libraries: LibraryEnhancementEntry[]
 }
 
 export interface LocalizationOption {
@@ -815,190 +584,6 @@ export interface AdminWsEvent {
   MessageType: string
   Data?: Record<string, unknown>
   MessageId?: string
-}
-
-export type ScrobbleProviderId = 'trakt' | 'ducklog'
-
-export interface ScrobbleAvailableLibrary {
-  Id: string
-  Name: string
-}
-
-export interface ScrobbleStatus {
-  Provider: ScrobbleProviderId
-  DisplayName: string
-  Configured: boolean
-  Connected: boolean
-  Enabled: boolean
-  RemoteUsername?: string | null
-  SupportsCollection: boolean
-  ScrobbleEnabled: boolean
-  SyncManualPlaystate: boolean
-  SyncFavorites: boolean
-  SyncCollection: boolean
-  ImportWatchedEnabled: boolean
-  ImportPlaybackProgress: boolean
-  SkipUnwatchedImport: boolean
-  ExcludedLibraryIds: string[]
-  AvailableLibraries: ScrobbleAvailableLibrary[]
-  LastSyncAt?: string | null
-  LastError?: string | null
-}
-
-export interface ScrobbleDeviceCodeStart {
-  UserCode: string
-  VerificationUrl: string
-  ActivateUrl: string
-  ExpiresIn: number
-  Interval: number
-}
-
-export interface ScrobbleDevicePollResult {
-  Status: 'pending' | 'authorized' | 'expired' | 'denied' | 'not_found' | 'error'
-  Interval: number
-  RemoteUsername?: string | null
-  Error?: string | null
-}
-
-export interface ScrobbleOptionsPayload {
-  Enabled: boolean
-  ScrobbleEnabled: boolean
-  SyncManualPlaystate: boolean
-  SyncFavorites: boolean
-  SyncCollection: boolean
-  ImportWatchedEnabled: boolean
-  ImportPlaybackProgress: boolean
-  SkipUnwatchedImport: boolean
-  ExcludedLibraryIds: string[]
-}
-
-export interface ScrobbleImportReport {
-  MoviesMarked: number
-  EpisodesMarked: number
-  Unmarked: number
-  ProgressUpdated: number
-  SkippedUnchanged: boolean
-}
-
-export interface ScrobbleExportReport {
-  MoviesExported: number
-  EpisodesExported: number
-  CollectionExported: number
-}
-
-export interface ScrobbleLogEntry {
-  Timestamp: string
-  Provider: string
-  Action: string
-  Success: boolean
-  Detail: string
-}
-
-export interface PlaybackStatsUserOption {
-  Id: string
-  Name: string
-}
-
-export interface PlaybackStatsTotals {
-  TotalPlays: number
-  TotalDurationSecs: number
-  ActiveUsers: number
-  DirectPlayCount: number
-  DirectStreamCount: number
-  TranscodeCount: number
-  OtherMethodCount: number
-}
-
-export interface PlaybackDailyPoint {
-  Date: string
-  PlayCount: number
-  DurationSecs: number
-}
-
-export interface PlaybackMediaRank {
-  Label: string
-  ItemId: string
-  Count: number
-  DurationSecs: number
-}
-
-export interface PlaybackUserRank {
-  UserId: string
-  UserName: string
-  PlayCount: number
-  DurationSecs: number
-  LastPlayedAt: string
-  LastItemName: string
-}
-
-export interface PlaybackBreakdownItem {
-  Label: string
-  Count: number
-  DurationSecs: number
-}
-
-export interface LibraryAssetBucket {
-  Label: string
-  Count: number
-}
-
-export interface LibraryAssetSummary {
-  MovieCount: number
-  SeriesCount: number
-  EpisodeCount: number
-  TotalRuntimeTicks: number
-  LocalStorageBytes: number
-  ByResolution: LibraryAssetBucket[]
-  ByVideoCodec: LibraryAssetBucket[]
-}
-
-export interface PlaybackStatsSummary {
-  Enabled: boolean
-  Totals: PlaybackStatsTotals
-  DailyTrend: PlaybackDailyPoint[]
-  HourlyHeatmap: Record<string, number>
-  TopMovies: PlaybackMediaRank[]
-  TopShows: PlaybackMediaRank[]
-  TopUsers: PlaybackUserRank[]
-  ByClient: PlaybackBreakdownItem[]
-  ByDevice: PlaybackBreakdownItem[]
-  ByMethod: PlaybackBreakdownItem[]
-  ByItemType: PlaybackBreakdownItem[]
-  LibraryAssets: LibraryAssetSummary
-  Users: PlaybackStatsUserOption[]
-  ItemTypes: string[]
-}
-
-export interface PlaybackHistoryEntry {
-  Id: number
-  StartedAt: string
-  UserId: string
-  UserName: string
-  ItemId: string
-  ItemType: string
-  ItemName: string
-  SeriesName?: string | null
-  PlaybackMethod: string
-  ClientName: string
-  DeviceName: string
-  RemoteAddress: string
-  PlayDurationSecs: number
-  PauseDurationSecs: number
-  NetDurationSecs: number
-}
-
-export interface PlaybackHistoryPage {
-  Items: PlaybackHistoryEntry[]
-  TotalRecordCount: number
-}
-
-export interface PlaybackStatsSettings {
-  Enabled: boolean
-  RetentionDays: number
-  IgnoreShortPlays: boolean
-  MinDurationSecs: number
-  IgnoredUserIds: string[]
-  AvailableUsers?: PlaybackStatsUserOption[]
 }
 
 type AdminEventListener = (event: AdminWsEvent) => void
@@ -1162,6 +747,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     throw new Error(`服务器为 ${path} 返回了无效的 JSON`)
   }
 }
+
+// 播放统计页面使用 camelCase，查询参数使用生成的 PascalCase 字段。
+type PlaybackParams<T> = { [K in keyof T as Uncapitalize<K & string>]: T[K] }
 
 function queryString(params: Record<string, string | number | boolean | undefined | null>): string {
   const qs = new URLSearchParams()
@@ -1663,18 +1251,15 @@ export const api = {
     return request('GET', '/Linlang/Enhancements')
   },
 
-  async updateEnhancements(payload: {
-    Global?: EnhancementGlobalConfig
-    Libraries?: Array<Partial<LibraryEnhancementEntry> & { Id: string }>
-  }): Promise<EnhancementsPayload> {
+  async updateEnhancements(payload: UpdateEnhancementsRequest): Promise<EnhancementsPayload> {
     return request('POST', '/Linlang/Enhancements', payload)
   },
 
-  async rebuildSearchIndex(): Promise<{ Started: boolean; Reason?: string }> {
+  async rebuildSearchIndex(): Promise<BackgroundTriggerResponse> {
     return request('POST', '/Linlang/Enhancements/RebuildSearchIndex')
   },
 
-  async triggerCatchUpRefresh(): Promise<{ Started: boolean; Reason?: string }> {
+  async triggerCatchUpRefresh(): Promise<BackgroundTriggerResponse> {
     return request('POST', '/Linlang/Enhancements/CatchUpRefresh')
   },
 
@@ -1763,13 +1348,13 @@ export const api = {
 
   async importScrobble(
     provider: ScrobbleProviderId,
-    forceFull = false,
+    forceFull: ScrobbleImportQuery['ForceFull'] = false,
   ): Promise<ScrobbleImportReport> {
     return request(
       'POST',
       `/Linlang/Scrobble/${provider}/Sync/Import${queryString({
-        ForceFull: forceFull ? 'true' : undefined,
-      })}`,
+        ForceFull: forceFull || undefined,
+      } satisfies ScrobbleImportQuery)}`,
       {},
     )
   },
@@ -1787,12 +1372,7 @@ export const api = {
   },
 
   // 播放统计
-  async getPlaybackStatsSummary(params?: {
-    days?: number
-    userId?: string
-    itemType?: string
-    tzOffsetMinutes?: number
-  }): Promise<PlaybackStatsSummary> {
+  async getPlaybackStatsSummary(params?: PlaybackParams<PlaybackStatsSummaryQuery>): Promise<PlaybackStatsSummary> {
     return request(
       'GET',
       `/Linlang/PlaybackStats/Summary${queryString({
@@ -1800,22 +1380,11 @@ export const api = {
         UserId: params?.userId,
         ItemType: params?.itemType,
         TzOffsetMinutes: params?.tzOffsetMinutes,
-      })}`,
+      } satisfies PlaybackStatsSummaryQuery)}`,
     )
   },
 
-  async getPlaybackStatsHistory(params?: {
-    days?: number
-    userId?: string
-    itemType?: string
-    search?: string
-    client?: string
-    device?: string
-    remoteAddress?: string
-    tzOffsetMinutes?: number
-    startIndex?: number
-    limit?: number
-  }): Promise<PlaybackHistoryPage> {
+  async getPlaybackStatsHistory(params?: PlaybackParams<PlaybackHistoryQuery>): Promise<PlaybackHistoryPage> {
     return request(
       'GET',
       `/Linlang/PlaybackStats/History${queryString({
@@ -1829,11 +1398,11 @@ export const api = {
         TzOffsetMinutes: params?.tzOffsetMinutes,
         StartIndex: params?.startIndex,
         Limit: params?.limit,
-      })}`,
+      } satisfies PlaybackHistoryQuery)}`,
     )
   },
 
-  async deletePlaybackStatsHistoryItem(id: number): Promise<void> {
+  async deletePlaybackStatsHistoryItem(id: PlaybackHistoryEntry['Id']): Promise<void> {
     return request('DELETE', `/Linlang/PlaybackStats/History/${id}`)
   },
 
@@ -1841,21 +1410,15 @@ export const api = {
     return request('GET', '/Linlang/PlaybackStats/Settings')
   },
 
-  async updatePlaybackStatsSettings(payload: {
-    Enabled: boolean
-    RetentionDays: number
-    IgnoreShortPlays: boolean
-    MinDurationSecs: number
-    IgnoredUserIds: string[]
-  }): Promise<PlaybackStatsSettings> {
+  async updatePlaybackStatsSettings(payload: UpdatePlaybackStatsSettingsPayload): Promise<PlaybackStatsSettings> {
     return request('POST', '/Linlang/PlaybackStats/Settings', payload)
   },
 
-  async cleanupPlaybackStats(mode: 'expired' | 'unknown_users'): Promise<{ DeletedCount: number }> {
-    return request('POST', '/Linlang/PlaybackStats/Cleanup', { Mode: mode })
+  async cleanupPlaybackStats(mode: PlaybackStatsCleanupRequest['Mode']): Promise<PlaybackStatsCleanupResult> {
+    return request('POST', '/Linlang/PlaybackStats/Cleanup', { Mode: mode } satisfies PlaybackStatsCleanupRequest)
   },
 
-  async updateServerConfiguration(config: Partial<ServerConfiguration>) {
+  async updateServerConfiguration(config: Partial<ServerConfiguration> & UpdateMetadataProviderSettingsPayload) {
     return request('POST', '/System/Configuration', config)
   },
 
@@ -1871,7 +1434,7 @@ export const api = {
     return request('POST', '/Linlang/Import/Emby/Preview', {
       ServerUrl: serverUrl,
       ApiKey: apiKey,
-    })
+    } satisfies EmbyMigrationPreviewRequest)
   },
 
   async importEmbyMigration(payload: EmbyMigrationRequest): Promise<EmbyImportAccepted> {
@@ -1882,11 +1445,11 @@ export const api = {
     return request('GET', '/Linlang/Import/Emby')
   },
 
-  async cancelEmbyImportJob(id: string): Promise<EmbyImportAccepted> {
+  async cancelEmbyImportJob(id: EmbyImportJob['Id']): Promise<EmbyImportAccepted> {
     return request('POST', `/Linlang/Import/Emby/${encodeURIComponent(id)}/Cancel`)
   },
 
-  async deleteEmbyImportJob(id: string): Promise<void> {
+  async deleteEmbyImportJob(id: EmbyImportJob['Id']): Promise<void> {
     return request('DELETE', `/Linlang/Import/Emby/${encodeURIComponent(id)}`)
   },
 
@@ -1898,7 +1461,7 @@ export const api = {
     return request('POST', '/Linlang/Backups')
   },
 
-  async uploadBackup(file: File): Promise<{ Name: string; Size: number }> {
+  async uploadBackup(file: File): Promise<UploadedBackup> {
     const res = await fetch(`${BASE}/Linlang/Backups/Upload`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/gzip', 'X-Emby-Authorization': getAuthHeader() },
@@ -1908,14 +1471,14 @@ export const api = {
       handleUnauthorized(res, '/Linlang/Backups/Upload')
       throw await responseError(res)
     }
-    return res.json() as Promise<{ Name: string; Size: number }>
+    return res.json() as Promise<UploadedBackup>
   },
 
-  async restoreBackup(name: string): Promise<BackupStatus> {
+  async restoreBackup(name: BackupFile['Name']): Promise<BackupStatus> {
     return request('POST', `/Linlang/Backups/${encodeURIComponent(name)}/Restore`)
   },
 
-  async downloadBackup(name: string): Promise<void> {
+  async downloadBackup(name: BackupFile['Name']): Promise<void> {
     const path = `/Linlang/Backups/${encodeURIComponent(name)}`
     const res = await fetch(`${BASE}${path}`, { headers: { 'X-Emby-Authorization': getAuthHeader() } })
     if (!res.ok) {

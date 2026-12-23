@@ -421,7 +421,11 @@ export default function EmbyMigrationPage() {
         Failed: 0,
         Message: '已加入后台迁移队列',
         Error: null,
+        SummaryJson: null,
         CreatedAt: new Date().toISOString(),
+        StartedAt: null,
+        CompletedAt: null,
+        Libraries: [],
       }
       knownJobIdsRef.current.add(accepted.Id)
       setJobs(curr => [optimisticJob, ...curr.filter(j => j.Id !== accepted.Id)])
