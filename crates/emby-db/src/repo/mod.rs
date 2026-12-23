@@ -44,30 +44,52 @@ pub(crate) fn escape_like_substring(value: &str) -> String {
     format!("%{}%", escape_like(value))
 }
 
-/// Builds a parameterized SQL predicate enforcing `BlockedTags` (inclusive or
-/// exclusive) on a `media_entities` table alias.
+/// Builds a parameterized SQL predicate enforcing `BlockedTags` (absent,
+/// inclusive, or exclusive) on a `media_entities` table alias.
+///
+/// Distinct SQL shapes are emitted for absent/inclusive/exclusive modes so
+/// PostgreSQL generic prepared plans can statically prove the partial GIN
+/// predicate (`jsonb_typeof(tags) = 'array' AND tags <> '[]'::jsonb`) for
+/// inclusive policies while keeping positional parameter bindings unchanged.
 pub(crate) fn tag_policy_filter_sql(
     alias: &str,
     tags_param: &str,
     inclusive_param: &str,
+    has_tags: bool,
+    inclusive: bool,
 ) -> String {
-    format!(
-        "({tags_param}::TEXT[] IS NULL OR cardinality({tags_param}) = 0 OR \
-          CASE WHEN {inclusive_param} THEN (jsonb_typeof({alias}.tags) = 'array' AND jsonb_array_length({alias}.tags) > 0 AND linlang_normalized_text_array({alias}.tags) ?| {tags_param}) \
-               ELSE NOT (linlang_normalized_text_array({alias}.tags) ?| {tags_param}) END)"
-    )
+    if !has_tags {
+        format!(
+            "({tags_param}::TEXT[] IS NULL AND ({inclusive_param}::BOOLEAN OR NOT {inclusive_param}::BOOLEAN))"
+        )
+    } else if inclusive {
+        format!(
+            "({inclusive_param}::BOOLEAN \
+              AND jsonb_typeof({alias}.tags) = 'array' \
+              AND {alias}.tags <> '[]'::jsonb \
+              AND linlang_normalized_text_array({alias}.tags) ?| {tags_param})"
+        )
+    } else {
+        format!(
+            "(NOT {inclusive_param}::BOOLEAN \
+              AND NOT (linlang_normalized_text_array({alias}.tags) ?| {tags_param}))"
+        )
+    }
 }
 
 /// Builds a parameterized SQL visibility predicate enforcing `MaxParentalRating`
-/// and `BlockedTags` (inclusive or exclusive) on a `media_entities` table alias.
+/// and `BlockedTags` (absent, inclusive, or exclusive) on a `media_entities`
+/// table alias.
 pub(crate) fn policy_filter_sql(
     alias: &str,
     rating_param: &str,
     tags_param: &str,
     inclusive_param: &str,
+    has_tags: bool,
+    inclusive: bool,
 ) -> String {
     let rating_expression = crate::repo::items::inherited_parental_rating_value_sql(alias);
-    let tag_filter = tag_policy_filter_sql(alias, tags_param, inclusive_param);
+    let tag_filter = tag_policy_filter_sql(alias, tags_param, inclusive_param, has_tags, inclusive);
     format!(
         "({rating_param}::INTEGER IS NULL OR ({rating_param}::INTEGER >= 0 AND ({rating_expression}) <= {rating_param})) \
          AND {tag_filter}"

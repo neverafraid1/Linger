@@ -587,7 +587,14 @@ pub async fn get_browse_summaries(
         return Ok(Vec::new());
     }
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let policy_filter = crate::repo::policy_filter_sql("entity", "$4", "$5", "$6");
+    let policy_filter = crate::repo::policy_filter_sql(
+        "entity",
+        "$4",
+        "$5",
+        "$6",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let rows: Vec<CollectionBrowseSummary> = sqlx::query_as(trusted_sql!(
         r#"WITH requested_keys AS (
                SELECT DISTINCT entity.user_data_key AS data_key

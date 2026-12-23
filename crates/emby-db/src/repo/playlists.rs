@@ -323,7 +323,14 @@ pub async fn get_visible_items_page(
         return Ok(Vec::new());
     }
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let policy_filter = crate::repo::policy_filter_sql("entity", "$5", "$6", "$7");
+    let policy_filter = crate::repo::policy_filter_sql(
+        "entity",
+        "$5",
+        "$6",
+        "$7",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let rows = sqlx::query_as::<_, VisiblePlaylistItemPageRow>(trusted_sql!(
         r#"SELECT entry.entry_id,
                   resolved.primary_version_id AS item_id,
@@ -368,7 +375,14 @@ pub async fn get_visible_item_count(
         return Ok(0);
     }
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let policy_filter = crate::repo::policy_filter_sql("entity", "$3", "$4", "$5");
+    let policy_filter = crate::repo::policy_filter_sql(
+        "entity",
+        "$3",
+        "$4",
+        "$5",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let count = sqlx::query_scalar(trusted_sql!(
         r#"SELECT COUNT(*)
            FROM playlist_items entry

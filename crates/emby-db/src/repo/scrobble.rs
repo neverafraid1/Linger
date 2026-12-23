@@ -457,7 +457,14 @@ pub async fn list_syncable_movies(
         return Ok(Vec::new());
     }
     let normalized_tags = normalize_policy_tags(policy_tags);
-    let policy_sql = policy_filter_sql("e", "$3", "$4", "$5");
+    let policy_sql = policy_filter_sql(
+        "e",
+        "$3",
+        "$4",
+        "$5",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let sql = trusted_sql!(
         "SELECT DISTINCT ON (e.user_data_key)
                 v.id AS version_id,
@@ -508,7 +515,14 @@ pub async fn list_syncable_episodes(
         return Ok(Vec::new());
     }
     let normalized_tags = normalize_policy_tags(policy_tags);
-    let policy_sql = policy_filter_sql("e", "$3", "$4", "$5");
+    let policy_sql = policy_filter_sql(
+        "e",
+        "$3",
+        "$4",
+        "$5",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let sql = trusted_sql!(
         "SELECT DISTINCT ON (e.user_data_key)
                 v.id AS version_id,
@@ -562,7 +576,14 @@ pub async fn list_syncable_series(
         return Ok(Vec::new());
     }
     let normalized_tags = normalize_policy_tags(policy_tags);
-    let policy_sql = policy_filter_sql("e", "$2", "$3", "$4");
+    let policy_sql = policy_filter_sql(
+        "e",
+        "$2",
+        "$3",
+        "$4",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let sql = trusted_sql!(
         "SELECT DISTINCT ON (e.user_data_key)
                 v.id AS version_id,

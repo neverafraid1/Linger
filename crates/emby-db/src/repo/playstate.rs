@@ -328,7 +328,14 @@ pub async fn get_recently_played_item_ids_for_user(
         return Ok(Vec::new());
     }
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let policy_filter = crate::repo::policy_filter_sql("e", "$4", "$5", "$6");
+    let policy_filter = crate::repo::policy_filter_sql(
+        "e",
+        "$4",
+        "$5",
+        "$6",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let ids = sqlx::query_scalar::<_, i64>(trusted_sql!(
         r#"SELECT resolved.primary_version_id
            FROM user_item_data u
@@ -923,7 +930,14 @@ pub async fn get_resume_item_page(
     }
 
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let policy_filter = crate::repo::policy_filter_sql("candidate", "$5", "$6", "$7");
+    let policy_filter = crate::repo::policy_filter_sql(
+        "candidate",
+        "$5",
+        "$6",
+        "$7",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let sql = format!(
         r#"SELECT {}
            FROM user_item_data data
@@ -983,7 +997,14 @@ pub async fn count_resume_items(
     }
 
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let policy_filter = crate::repo::policy_filter_sql("candidate", "$5", "$6", "$7");
+    let policy_filter = crate::repo::policy_filter_sql(
+        "candidate",
+        "$5",
+        "$6",
+        "$7",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let sql = format!(
         r#"SELECT COUNT(*)
            FROM user_item_data data

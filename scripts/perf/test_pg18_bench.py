@@ -19,6 +19,11 @@ class Pg18BenchTests(unittest.TestCase):
             "postgres://u:p@localhost:5432/linger",
             "postgres://u:p@localhost:5432/linger_test",
             "postgres://u:p@localhost:5432/linger_live_test",
+            "postgres://u:p@localhost:5432/emby",
+            "postgres://u:p@localhost:5432/my_custom_dev_db",
+            "postgres://u:p@localhost:5432/linlang%5Fperf%5Fbench",
+            "postgres://u:p@localhost:5432/linlang_perf_bench?dbname=linlang",
+            "postgres://u:p@localhost:5432/linlang_perf_bench?service=prod",
             "postgres://u:p@localhost:5432/",
             "http://localhost:5432/linlang_perf_bench",
         ):
@@ -26,8 +31,11 @@ class Pg18BenchTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pg18_bench.validate_database_url(bad)
 
-        ok = "postgres://u:p@localhost:15432/linlang_perf_bench"
-        self.assertEqual(pg18_bench.validate_database_url(ok), ok)
+        for ok in (
+            "postgres://u:p@localhost:15432/linlang_perf_bench",
+            "postgres://u:p@localhost:15432/perf_bench_ab1",
+        ):
+            self.assertEqual(pg18_bench.validate_database_url(ok), ok)
 
     def test_render_seed_sql_uses_bigint_schema_and_populates_search_and_people(self) -> None:
         sql = pg18_bench.render_seed_sql(
@@ -93,8 +101,10 @@ class Pg18BenchTests(unittest.TestCase):
         self.assertIn("linlang_search_bigrams(search_version.path)", before["search_chinese_simplified"])
         self.assertNotIn("search_version.path", after["search_chinese_simplified"])
         self.assertIn("search_entity.search_text <> ''", after["search_traditional_chinese_off"])
-        self.assertIn("jsonb_array_length(media_items.genres) > 0", after["get_similar_items"])
-        self.assertIn("jsonb_array_length(media_items.tags) > 0", after["tags_filter"])
+        self.assertIn("media_items.genres <> '[]'::jsonb", after["get_similar_items"])
+        self.assertIn("media_items.tags <> '[]'::jsonb", after["tags_filter"])
+        self.assertIn("next_up_global", after)
+        self.assertIn("next_up_series", after)
 
     def test_compute_write_bench_total_items_matches_sql_ctes(self) -> None:
         # write_sql inserts bench_movies (500) + bench_series (100) + bench_episodes (5000) = 5600

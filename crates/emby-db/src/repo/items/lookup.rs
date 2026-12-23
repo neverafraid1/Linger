@@ -767,11 +767,18 @@ pub async fn get_similar_items(
         return Ok(Vec::new());
     }
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let policy_filter = crate::repo::policy_filter_sql("media_items", "$5", "$6", "$7");
+    let policy_filter = crate::repo::policy_filter_sql(
+        "media_items",
+        "$5",
+        "$6",
+        "$7",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let partial_genres_guard = if matches!(item_type, "Movie" | "Series") {
         "AND media_items.type = ANY(ARRAY['Movie'::text, 'Series'::text]) \
          AND jsonb_typeof(media_items.genres) = 'array' \
-         AND jsonb_array_length(media_items.genres) > 0"
+         AND media_items.genres <> '[]'::jsonb"
     } else {
         ""
     };

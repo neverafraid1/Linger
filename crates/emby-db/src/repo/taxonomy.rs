@@ -35,8 +35,15 @@ pub async fn list_values(
     policy_inclusive: bool,
 ) -> AppResult<Vec<String>> {
     let parent_scope = parent_scope_sql("media_items", "$4", "$5");
-    let policy_filter = policy_filter_sql("media_items", "$6", "$7", "$8");
     let normalized_tags = normalize_policy_tags(policy_tags);
+    let policy_filter = policy_filter_sql(
+        "media_items",
+        "$6",
+        "$7",
+        "$8",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let values_source = match kind {
         TaxonomyKind::People => format!(
             r#"SELECT BTRIM(credit.name) AS taxonomy_name,
@@ -113,8 +120,15 @@ pub async fn find_visible_value(
     policy_inclusive: bool,
 ) -> AppResult<Option<(String, DateTime<Utc>)>> {
     let parent_scope = parent_scope_sql("media_items", "$4", "$5");
-    let policy_filter = policy_filter_sql("media_items", "$7", "$8", "$9");
     let normalized_tags = normalize_policy_tags(policy_tags);
+    let policy_filter = policy_filter_sql(
+        "media_items",
+        "$7",
+        "$8",
+        "$9",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let source_sql = match kind {
         TaxonomyKind::People => format!(
             r#"SELECT BTRIM(credit.name), media_items.date_created
@@ -250,8 +264,15 @@ pub async fn list_person_page(
     limit: i64,
 ) -> AppResult<Vec<(Option<String>, i64)>> {
     let parent_scope = parent_scope_sql("media_items", "$4", "$5");
-    let policy_filter = policy_filter_sql("media_items", "$6", "$7", "$8");
     let normalized_tags = normalize_policy_tags(policy_tags);
+    let policy_filter = policy_filter_sql(
+        "media_items",
+        "$6",
+        "$7",
+        "$8",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let order_dir = if descending { "DESC" } else { "ASC" };
     let search = search.map(str::trim).filter(|value| !value.is_empty());
     if let Some(term) = search {
@@ -432,8 +453,15 @@ pub async fn list_official_ratings(
         return Ok(Vec::new());
     }
     let parent_scope = parent_scope_sql("media_entities", "$3", "$4");
-    let policy_filter = policy_filter_sql("media_entities", "$5", "$6", "$7");
     let normalized_tags = normalize_policy_tags(policy_tags);
+    let policy_filter = policy_filter_sql(
+        "media_entities",
+        "$5",
+        "$6",
+        "$7",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let sql = format!(
         r#"SELECT DISTINCT official_rating
            FROM media_entities
@@ -473,8 +501,15 @@ pub async fn list_name_prefixes(
         return Ok(Vec::new());
     }
     let parent_scope = parent_scope_sql("media_entities", "$3", "$4");
-    let policy_filter = policy_filter_sql("media_entities", "$5", "$6", "$7");
     let normalized_tags = normalize_policy_tags(policy_tags);
+    let policy_filter = policy_filter_sql(
+        "media_entities",
+        "$5",
+        "$6",
+        "$7",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let sql = if use_pinyin_sort {
         format!(
             r#"SELECT DISTINCT CASE
@@ -546,8 +581,15 @@ pub async fn list_dictionary_values(
         return Ok(Vec::new());
     }
     let parent_scope = parent_scope_sql("entity", "$4", "$5");
-    let policy_filter = policy_filter_sql("entity", "$6", "$7", "$8");
     let normalized_tags = normalize_policy_tags(policy_tags);
+    let policy_filter = policy_filter_sql(
+        "entity",
+        "$6",
+        "$7",
+        "$8",
+        normalized_tags.is_some(),
+        policy_inclusive,
+    );
     let sql = match kind {
         DictionaryKind::Tags => format!(
             r#"SELECT DISTINCT BTRIM(tag.value #>> '{{}}') AS val

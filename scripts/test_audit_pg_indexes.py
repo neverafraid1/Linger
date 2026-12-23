@@ -140,16 +140,19 @@ class AuditPgIndexesTests(unittest.TestCase):
             "q_ok": {"indexes": ["idx_a"], "seq_scans": [], "total_cost": 10.0},
             "q_seq": {"indexes": ["idx_b"], "seq_scans": [], "total_cost": 10.0},
             "q_cost": {"indexes": ["idx_c"], "seq_scans": [], "total_cost": 10.0},
+            "q_low_cost": {"indexes": ["idx_d"], "seq_scans": [], "total_cost": 4.0},
         }
         simulated = {
             "q_ok": {"indexes": ["idx_alt"], "seq_scans": [], "total_cost": 12.0},
             "q_seq": {"indexes": [], "seq_scans": ["media_entities"], "total_cost": 5000.0},
             "q_cost": {"indexes": ["idx_alt2"], "seq_scans": [], "total_cost": 35.0},
+            "q_low_cost": {"indexes": ["idx_alt3"], "seq_scans": [], "total_cost": 12.0},
         }
         diffs = {d["name"]: d for d in mod.diff_simulation(baseline, simulated)}
         self.assertEqual(diffs["q_ok"]["status"], "OK")
         self.assertEqual(diffs["q_seq"]["status"], "REGRESSION")
         self.assertEqual(diffs["q_cost"]["status"], "COST_REGRESSION")
+        self.assertEqual(diffs["q_low_cost"]["status"], "COST_REGRESSION")
 
     def test_builtin_corpus_anchors_exist_in_repo(self) -> None:
         mod = load_audit_module()
@@ -157,7 +160,7 @@ class AuditPgIndexesTests(unittest.TestCase):
 
     def test_simulate_drop_rejects_protected_databases(self) -> None:
         mod = load_audit_module()
-        for protected in ("linlang", "linlang_test", "linlang_ci_test", "linger", "postgres"):
+        for protected in ("linlang", "linlang_test", "linlang_ci_test", "linger", "postgres", "emby", "custom_db"):
             with self.subTest(db=protected):
                 with self.assertRaises(ValueError):
                     mod.main(

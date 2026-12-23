@@ -616,7 +616,25 @@ async fn run_database_restore(database_url: &str, input: &Path) -> AppResult<()>
         .arg("--single-transaction")
         .arg(input);
     configure_pg_command(&mut command, database_url)?;
-    run_command(&mut command, "pg_restore").await
+    run_command(&mut command, "pg_restore").await?;
+
+    // Verify restored `_sqlx_migrations` checksums & schema compatibility before
+    // exiting the restore rollback window so incompatible pre-convergence backups
+    // fail cleanly and trigger automatic rollback instead of bricking restart.
+    let verify_pool = emby_db::pool::create_pool(database_url, 1)
+        .await
+        .map_err(|error| {
+            AppError::InternalError(format!(
+                "Cannot open restored database for schema verification: {error}"
+            ))
+        })?;
+    let migrate_result = emby_db::pool::run_migrations(&verify_pool).await;
+    verify_pool.close().await;
+    migrate_result.map_err(|error| {
+        AppError::ValidationError(format!(
+            "Restored backup schema is incompatible with this server version: {error}"
+        ))
+    })
 }
 
 async fn run_tar_create(staging: &Path, archive: &Path) -> AppResult<()> {

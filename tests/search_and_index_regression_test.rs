@@ -100,8 +100,10 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     for (title, fname) in [
         ("流浪地球", "earth.mkv"),
         ("X", "single_x.mkv"),
+        ("M", "single_m.mkv"),
         ("龙", "single_han.mkv"),
         ("三体：黑暗森林", "santi.mkv"),
+        (&format!("ΝΙΚΟΣ {suffix}"), "greek.mkv"),
     ] {
         emby_db::repo::items::insert(
             &pool,
@@ -116,6 +118,25 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         .await
         .unwrap();
     }
+
+    // Seed Greek uppercase person (`ΝΙΚΟΣ`) to verify Rust vs PG libc LOWER() final-sigma parity
+    let greek_actor_key = format!("tmdb:greek-{suffix}");
+    let greek_actor_name = format!("ΝΙΚΟΣ {suffix}");
+    let greek_movie_id = emby_db::repo::items::insert(
+        &pool,
+        &movie_insert(
+            lib_id,
+            &format!("Greek Host {suffix}"),
+            format!("/tmp/search_parity_{suffix}/greek_host.mkv"),
+            json!([]),
+            json!([{"Id": greek_actor_key, "Name": greek_actor_name, "Type": "Actor"}]),
+        ),
+    )
+    .await
+    .unwrap();
+    emby_db::repo::people::materialize_item_credits(&pool, greek_movie_id)
+        .await
+        .unwrap();
 
     // Seed an Episode whose path contains the path-only token (must NOT match SearchTerm)
     emby_db::repo::items::insert(
@@ -184,9 +205,16 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     .await
     .unwrap();
 
-    // Collection with Traditional Chinese name
+    // Collection with Traditional Chinese name + raw SQL collection omitting search_text
     let col_name = format!("龍珠合集{suffix}");
     emby_db::repo::collections::insert(&pool, &col_name, Some(admin_id), false)
+        .await
+        .unwrap();
+    let raw_col_name = format!("RawSqlCol{suffix}");
+    sqlx::query("INSERT INTO collections (name, user_id) VALUES ($1, $2)")
+        .bind(&raw_col_name)
+        .bind(admin_id)
+        .execute(&pool)
         .await
         .unwrap();
 
@@ -218,6 +246,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         ("lzg", "龍珠改"),
         ("三体 黑暗森林", "三体：黑暗森林"),
         ("X", "X"),
+        ("M", "M"),
         ("龙", "龙"),
         (raw_movie_name.as_str(), raw_movie_name.as_str()),
     ] {
@@ -258,6 +287,35 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
 
     let single_x_off = query_names("X", false, vec![lib_id]).await;
     assert_eq!(single_x_off, vec!["X"]);
+
+    let single_m_off = query_names("M", false, vec![lib_id]).await;
+    assert!(
+        single_m_off.iter().any(|n| n == "M"),
+        "expected M in single_m_off, got {single_m_off:?}"
+    );
+
+    let single_han_off = query_names("龙", false, vec![lib_id]).await;
+    assert_eq!(single_han_off, vec!["龙"]);
+
+    // Greek uppercase final-sigma parity under enable_chinese_search = false (Rust vs PG libc LOWER())
+    let greek_movie_off = query_names(&format!("ΝΙΚΟΣ {suffix}"), false, vec![lib_id]).await;
+    assert_eq!(greek_movie_off, vec![format!("ΝΙΚΟΣ {suffix}")]);
+
+    let greek_person_off = emby_db::repo::people::list_page_in_libraries(
+        &pool,
+        &[lib_id],
+        VisibilityPolicy::default(),
+        Some(&greek_actor_name),
+        false,
+        false,
+        false,
+        0,
+        20,
+    )
+    .await
+    .unwrap();
+    assert_eq!(greek_person_off.len(), 1);
+    assert_eq!(greek_person_off[0].name, greek_actor_name);
 
     let raw_sql_off = query_names(&raw_movie_name, false, vec![lib_id]).await;
     assert_eq!(raw_sql_off, vec![raw_movie_name.clone()]);
@@ -410,6 +468,10 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
             .await
             .unwrap();
     assert!(!col_off_simp.iter().any(|c| c.name == col_name));
+    let raw_col_hits = emby_db::repo::collections::list_filtered(&pool, Some(&raw_col_name), false)
+        .await
+        .unwrap();
+    assert!(raw_col_hits.iter().any(|c| c.name == raw_col_name));
 
     // Smoke-check HTTP /Users/{id}/Items?SearchTerm=
     let http_resp: serde_json::Value = app
@@ -658,7 +720,7 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
                    nextval(pg_get_serial_sequence('public.media_presentations', 'id')) AS pid,
                    nextval('public.emby_public_media_id_seq') AS vid,
                    i
-               FROM generate_series(1, 500) AS g(i)
+               FROM generate_series(1, 2000) AS g(i)
            ),
            ins_e AS (
                INSERT INTO media_entities (id, library_id, name, type, is_folder, genres, tags, search_text)
@@ -737,43 +799,68 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
         "expected people_chinese_search_bigram_idx, got:\n{p_people}"
     );
 
-    // get_similar_items partial genres GIN
-    let p_genres = explain_plan(
-        &mut tx,
-        "SELECT id FROM media_entities media_items \
-         WHERE media_items.type = 'Movie' \
+    // get_similar_items partial genres GIN under forced generic prepared plan
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "PREPARE similar_genres_plan(text, text[]) AS \
+         SELECT id FROM media_entities media_items \
+         WHERE media_items.type = $1 \
            AND media_items.type = ANY(ARRAY['Movie'::text, 'Series'::text]) \
            AND jsonb_typeof(media_items.genres) = 'array' \
-           AND jsonb_array_length(media_items.genres) > 0 \
-           AND media_items.genres ?| ARRAY['Sci-Fi']::text[]",
+           AND media_items.genres <> '[]'::jsonb \
+           AND media_items.genres ?| $2",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let p_genres = explain_plan(
+        &mut tx,
+        "EXECUTE similar_genres_plan('Movie', ARRAY['Sci-Fi']::text[])",
     )
     .await;
+    sqlx::query("DEALLOCATE similar_genres_plan")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     assert!(
         p_genres.contains("media_entities_genres_idx"),
-        "expected partial media_entities_genres_idx, got:\n{p_genres}"
+        "expected partial media_entities_genres_idx under generic plan, got:\n{p_genres}"
     );
 
-    // Positive tags filter uses partial media_entities_normalized_tags_idx
+    // Positive tags filter + shared inclusive policy_filter_sql use partial
+    // media_entities_normalized_tags_idx under forced generic prepared plan
+    sqlx::query(
+        "PREPARE inclusive_policy_tags_plan(bigint, text[], boolean) AS \
+         SELECT id FROM media_entities media_items \
+         WHERE media_items.library_id = $1 \
+           AND ($3::boolean \
+                AND jsonb_typeof(media_items.tags) = 'array' \
+                AND media_items.tags <> '[]'::jsonb \
+                AND linlang_normalized_text_array(media_items.tags) ?| $2)",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     let p_tags = explain_plan(
         &mut tx,
-        "SELECT id FROM media_entities media_items \
-         WHERE jsonb_typeof(media_items.tags) = 'array' \
-           AND jsonb_array_length(media_items.tags) > 0 \
-           AND linlang_normalized_text_array(media_items.tags) ? 'classic'",
+        &format!("EXECUTE inclusive_policy_tags_plan({lib_id}, ARRAY['classic']::text[], TRUE)"),
     )
     .await;
+    sqlx::query("DEALLOCATE inclusive_policy_tags_plan")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     assert!(
         p_tags.contains("media_entities_normalized_tags_idx"),
-        "expected partial media_entities_normalized_tags_idx, got:\n{p_tags}"
+        "expected partial media_entities_normalized_tags_idx under generic plan, got:\n{p_tags}"
     );
 
     // HasSubtitles = true uses partial media_versions_has_subtitles_idx on the
     // exact items/query.rs join shape (entity_id join without version.library_id
     // filter) even under forced generic prepared plans.
-    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
     sqlx::query(
         "PREPARE has_sub_plan(bigint) AS \
          SELECT version.id, media_items.name \
@@ -808,14 +895,14 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
         "media_versions_has_subtitles_idx must lead with (entity_id, id), got: {sub_idx_def}"
     );
 
-    // Verify counts.rs and people.rs inclusive tag queries match the partial tags GIN index
+    // Verify counts.rs inclusive tag query matches the partial tags GIN index
     let p_counts_tags = explain_plan(
         &mut tx,
         &format!(
             "SELECT mi.type, COUNT(*) FROM media_entities mi \
              WHERE mi.library_id = {lib_id} \
                AND jsonb_typeof(mi.tags) = 'array' \
-               AND jsonb_array_length(mi.tags) > 0 \
+               AND mi.tags <> '[]'::jsonb \
                AND linlang_normalized_text_array(mi.tags) ?| ARRAY['classic']::text[] \
              GROUP BY mi.type"
         ),

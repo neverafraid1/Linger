@@ -26,6 +26,7 @@ TARGET_TABLES = ("media_entities", "media_versions", "people", "person_credits")
 PROTECTED_DB_NAMES = frozenset(
     {"linlang", "linlang_test", "linlang_ci_test", "linger", "linger_test", "linger_live_test", "postgres"}
 )
+BENCH_DB_NAME_RE = re.compile(r"^(?:linlang_)?perf_bench(?:_[a-z0-9_]+)?$")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,11 +56,21 @@ def validate_database_url(database_url: str, allow_readonly_protected: bool = Tr
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("postgres", "postgresql"):
         raise ValueError(f"Unsupported database URL scheme: {parsed.scheme!r}")
+    if "%" in parsed.path:
+        raise ValueError("Refusing percent-encoded database path in URL")
+    query_params = {k.lower() for k in urllib.parse.parse_qs(parsed.query, keep_blank_values=True)}
+    if "dbname" in query_params or "service" in query_params:
+        raise ValueError("Refusing libpq dbname/service query override in URL")
     db_name = parsed.path.lstrip("/").strip()
     if not db_name:
         raise ValueError("Database URL must specify a non-empty database name")
-    if not allow_readonly_protected and db_name.lower() in PROTECTED_DB_NAMES:
-        raise ValueError(f"Refusing to run against protected database {db_name!r}")
+    if not allow_readonly_protected and (
+        db_name.lower() in PROTECTED_DB_NAMES or not BENCH_DB_NAME_RE.fullmatch(db_name)
+    ):
+        raise ValueError(
+            f"Refusing --simulate-drop against non-benchmark database {db_name!r} "
+            "(database name must match ^(?:linlang_)?perf_bench(?:_[a-z0-9_]+)?$)"
+        )
     return url
 
 
@@ -190,7 +201,7 @@ def diff_simulation(
 
         if new_seqs:
             status = "REGRESSION"
-        elif ratio > cost_ratio_threshold and (sim_cost - base_cost) > 10.0:
+        elif ratio > cost_ratio_threshold:
             status = "COST_REGRESSION"
         else:
             status = "OK"
@@ -465,7 +476,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="get_similar_items_genres",
         source_file="crates/emby-db/src/repo/items/lookup.rs",
-        sql_anchor="media_items.genres ?|",
+        sql_anchor="media_items.genres <> '[]'::jsonb",
         sql="""
             SELECT DISTINCT ON (media_items.id) version.id, media_items.name
             FROM media_versions version
@@ -474,7 +485,7 @@ CORPUS: list[CorpusEntry] = [
               AND media_items.type = 'Movie'
               AND media_items.type = ANY(ARRAY['Movie'::text, 'Series'::text])
               AND jsonb_typeof(media_items.genres) = 'array'
-              AND jsonb_array_length(media_items.genres) > 0
+              AND media_items.genres <> '[]'::jsonb
               AND media_items.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
               AND media_items.is_folder = FALSE
               AND media_items.genres ?| ARRAY['Sci-Fi', 'Drama']::text[]
@@ -485,14 +496,14 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="tags_filter_normalized",
         source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="jsonb_typeof(media_items.tags) = 'array' AND jsonb_array_length(media_items.tags) > 0 AND linlang_normalized_text_array(media_items.tags)",
+        sql_anchor="jsonb_typeof(media_items.tags) = 'array' AND media_items.tags <> '[]'::jsonb AND linlang_normalized_text_array(media_items.tags)",
         sql="""
             SELECT version.id, media_items.name
             FROM media_entities media_items
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.library_id = {movie_lib}
               AND jsonb_typeof(media_items.tags) = 'array'
-              AND jsonb_array_length(media_items.tags) > 0
+              AND media_items.tags <> '[]'::jsonb
               AND linlang_normalized_text_array(media_items.tags) ? 'classic'
             ORDER BY media_items.date_created DESC, media_items.id DESC
             LIMIT 50
@@ -511,6 +522,165 @@ CORPUS: list[CorpusEntry] = [
               AND version.has_subtitles = TRUE
             ORDER BY media_items.date_created DESC, media_items.id DESC
             LIMIT 50
+        """,
+    ),
+    CorpusEntry(
+        name="has_subtitles_false",
+        source_file="crates/emby-db/src/repo/items/query.rs",
+        sql_anchor="AND version.has_subtitles = FALSE",
+        sql="""
+            SELECT version.id, media_items.name
+            FROM media_versions version
+            JOIN media_entities media_items ON media_items.id = version.entity_id
+            WHERE media_items.library_id = {movie_lib}
+              AND media_items.type = 'Movie'
+              AND version.has_subtitles = FALSE
+            ORDER BY media_items.date_created DESC, media_items.id DESC
+            LIMIT 50
+        """,
+    ),
+    CorpusEntry(
+        name="search_episode_text",
+        source_file="crates/emby-db/src/repo/items/query.rs",
+        sql_anchor="linlang_search_bigrams(search_entity.search_text)",
+        sql="""
+            SELECT media_items.id, media_items.name
+            FROM media_entities media_items
+            JOIN media_versions version ON version.id = media_items.primary_version_id
+            WHERE media_items.type = 'Episode'
+              AND media_items.id IN (
+                  SELECT search_entity.id FROM media_entities search_entity
+                  WHERE search_entity.search_text <> ''
+                    AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams('episode')
+                    AND search_entity.search_text LIKE '%episode%' ESCAPE '\\'
+              )
+            ORDER BY media_items.date_created DESC, media_items.id DESC
+            LIMIT 30
+        """,
+    ),
+    CorpusEntry(
+        name="search_catalog_chinese_disabled",
+        source_file="crates/emby-db/src/repo/items/query.rs",
+        sql_anchor="ENTITY_SEARCH_TEXT_SQL",
+        sql="""
+            SELECT media_items.id, media_items.name
+            FROM media_entities media_items
+            JOIN media_versions version ON version.id = media_items.primary_version_id
+            WHERE media_items.type IN ('Movie', 'Series')
+              AND media_items.id IN (
+                  SELECT search_entity.id FROM media_entities search_entity
+                  WHERE search_entity.type IN ('Movie', 'Series') AND search_entity.primary_version_id IS NOT NULL
+                    AND search_entity.search_text <> ''
+                    AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams('龍珠改')
+                    AND LOWER(COALESCE(search_entity.name, '')) LIKE '%龍珠改%' ESCAPE '\\'
+              )
+            ORDER BY media_items.date_created DESC, media_items.id DESC
+            LIMIT 30
+        """,
+    ),
+    CorpusEntry(
+        name="next_up_global",
+        source_file="crates/emby-db/src/repo/items/hierarchy.rs",
+        sql_anchor="pub async fn get_next_up_global(",
+        sql="""
+            WITH played_series AS (
+                SELECT DISTINCT m.series_id, MAX(ud.last_played_date) AS last_played
+                FROM user_item_data ud
+                JOIN media_entities m ON m.user_data_key = ud.data_key
+                WHERE ud.user_id = '{user_id}'::uuid
+                  AND ud.played = TRUE
+                  AND m.type = 'Episode'
+                  AND m.series_id IS NOT NULL
+                  AND m.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+                GROUP BY m.series_id
+            )
+            SELECT DISTINCT ON (m.series_id) m.primary_version_id, m.name, ps.last_played
+            FROM played_series ps
+            JOIN media_entities m ON m.series_id = ps.series_id
+            LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.data_key = m.user_data_key
+            WHERE m.type = 'Episode'
+              AND m.primary_version_id IS NOT NULL
+              AND COALESCE(ud.played, FALSE) = FALSE
+            ORDER BY m.series_id, m.parent_index_number ASC NULLS LAST, m.index_number ASC NULLS LAST, m.id ASC
+            LIMIT 20
+        """,
+    ),
+    CorpusEntry(
+        name="next_up_series",
+        source_file="crates/emby-db/src/repo/items/hierarchy.rs",
+        sql_anchor="pub async fn get_next_up_for_series(",
+        sql="""
+            SELECT m.primary_version_id, m.name
+            FROM media_entities m
+            LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.data_key = m.user_data_key
+            WHERE m.series_id = {series_ver}
+              AND m.type = 'Episode'
+              AND m.primary_version_id IS NOT NULL
+              AND COALESCE(ud.played, FALSE) = FALSE
+            ORDER BY m.parent_index_number ASC NULLS LAST, m.index_number ASC NULLS LAST, m.id ASC
+            LIMIT 1
+        """,
+    ),
+    CorpusEntry(
+        name="resume_page",
+        source_file="crates/emby-db/src/repo/playstate.rs",
+        sql_anchor="hide_from_resume = FALSE",
+        sql="""
+            SELECT version.id, media_items.name, ud.last_played_date
+            FROM user_item_data ud
+            JOIN media_entities media_items ON media_items.user_data_key = ud.data_key
+            JOIN media_versions version ON version.id = media_items.primary_version_id
+            WHERE ud.user_id = '{user_id}'::uuid
+              AND ud.playback_position_ticks > 0
+              AND ud.played = FALSE
+              AND ud.hide_from_resume = FALSE
+              AND ud.last_played_date IS NOT NULL
+            ORDER BY ud.last_played_date DESC, ud.data_key
+            LIMIT 20
+        """,
+    ),
+    CorpusEntry(
+        name="taxonomy_people_search",
+        source_file="crates/emby-db/src/repo/taxonomy.rs",
+        sql_anchor="linlang_search_bigrams(person.search_text)",
+        sql="""
+            WITH matched_people AS (
+                SELECT person.identity_key
+                FROM people person
+                WHERE person.search_text <> ''
+                  AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams('周星驰')
+                  AND person.search_text LIKE '%周星驰%' ESCAPE '\\'
+            )
+            SELECT BTRIM(credit.name)
+            FROM matched_people mp
+            JOIN person_credits credit
+              ON credit.identity_key = mp.identity_key
+             AND credit.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+            JOIN media_entities media_items ON media_items.id = credit.entity_id
+            WHERE media_items.type = ANY(ARRAY['Movie', 'Series']::text[])
+            LIMIT 30
+        """,
+    ),
+    CorpusEntry(
+        name="scanner_path_batch",
+        source_file="crates/emby-db/src/repo/items/lookup.rs",
+        sql_anchor="pub async fn get_scanner_items_by_paths(",
+        sql="""
+            SELECT version.id, version.path
+            FROM media_versions version
+            WHERE version.library_id = {movie_lib}
+              AND version.path = ANY(ARRAY['{movie_path}']::text[])
+        """,
+    ),
+    CorpusEntry(
+        name="provider_id_lookup",
+        source_file="crates/emby-db/src/repo/items/lookup.rs",
+        sql_anchor="pub async fn entity_candidates_by_providers(",
+        sql="""
+            SELECT entity_id
+            FROM media_entity_provider_ids
+            WHERE lower(provider) = 'tmdb'
+              AND lower(external_id) = '100010'
         """,
     ),
     CorpusEntry(
@@ -686,6 +856,12 @@ CORPUS: list[CorpusEntry] = [
         sql_anchor="media_entities_series_version_fkey",
         sql="SELECT 1 FROM public.media_entities WHERE series_id = {series_ver}",
     ),
+    CorpusEntry(
+        name="fk_delete_check_person_credits_library_id",
+        source_file="migrations/001_initial_schema.sql",
+        sql_anchor="person_credits_library_id_fkey",
+        sql="SELECT 1 FROM public.person_credits WHERE library_id = {movie_lib}",
+    ),
 ]
 
 
@@ -753,6 +929,12 @@ def run_explain_batch(
 ) -> dict[str, dict[str, Any]]:
     lines = ["BEGIN;"]
     if drop_indexes:
+        lines.append(
+            "DO $$ BEGIN "
+            "IF current_database() !~ '^(?:linlang_)?perf_bench(?:_[a-z0-9_]+)?$' THEN "
+            "RAISE EXCEPTION 'Refusing --simulate-drop on non-benchmark database: %', current_database(); "
+            "END IF; END $$;"
+        )
         for idx in drop_indexes:
             if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", idx):
                 raise ValueError(f"Invalid index identifier: {idx!r}")
@@ -811,7 +993,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     indexes = load_indexes(url, args.docker_container)
     samples = resolve_samples(url, args.docker_container)
-    rendered = [(e.name, e.sql.format(**samples)) for e in CORPUS]
+    escaped_samples = {
+        k: (v.replace("'", "''") if isinstance(v, str) else v)
+        for k, v in samples.items()
+    }
+    rendered = [(e.name, e.sql.format(**escaped_samples)) for e in CORPUS]
 
     baseline = run_explain_batch(url, args.docker_container, rendered)
 

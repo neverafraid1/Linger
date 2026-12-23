@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import statistics
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from typing import Any
 PROTECTED_DB_NAMES = frozenset(
     {"linlang", "linlang_test", "linlang_ci_test", "linger", "linger_test", "linger_live_test", "postgres"}
 )
+BENCH_DB_NAME_RE = re.compile(r"^(?:linlang_)?perf_bench(?:_[a-z0-9_]+)?$")
 TARGET_TABLES = ("media_entities", "media_versions", "people", "person_credits")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCHEMA_PATH = REPO_ROOT / "migrations" / "001_initial_schema.sql"
@@ -35,12 +37,18 @@ def validate_database_url(database_url: str) -> str:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("postgres", "postgresql"):
         raise ValueError(f"Unsupported database URL scheme: {parsed.scheme!r}")
+    if "%" in parsed.path:
+        raise ValueError("Refusing percent-encoded database path in benchmark URL")
+    query_params = {k.lower() for k in urllib.parse.parse_qs(parsed.query, keep_blank_values=True)}
+    if "dbname" in query_params or "service" in query_params:
+        raise ValueError("Refusing libpq dbname/service query override in benchmark URL")
     db_name = parsed.path.lstrip("/").strip()
     if not db_name:
         raise ValueError("Database URL must specify a non-empty database name")
-    if db_name.lower() in PROTECTED_DB_NAMES:
+    if db_name.lower() in PROTECTED_DB_NAMES or not BENCH_DB_NAME_RE.fullmatch(db_name):
         raise ValueError(
-            f"Refusing to run destructive benchmark against protected database {db_name!r}"
+            f"Refusing to run destructive benchmark against non-benchmark database {db_name!r} "
+            "(database name must match ^(?:linlang_)?perf_bench(?:_[a-z0-9_]+)?$)"
         )
     return url
 
@@ -734,6 +742,7 @@ def build_bench_queries(
             FROM people AS person
             WHERE EXISTS (
                 SELECT 1 FROM person_credits credit
+                JOIN media_entities entity ON entity.id = credit.entity_id
                 WHERE credit.identity_key = person.identity_key
                   AND credit.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
             )
@@ -834,6 +843,7 @@ def build_bench_queries(
             FROM people AS person
             WHERE EXISTS (
                 SELECT 1 FROM person_credits credit
+                JOIN media_entities entity ON entity.id = credit.entity_id
                 WHERE credit.identity_key = person.identity_key
                   AND credit.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
             )
@@ -852,7 +862,7 @@ def build_bench_queries(
               AND media_items.type = 'Movie'
               AND media_items.type = ANY(ARRAY['Movie'::text, 'Series'::text])
               AND jsonb_typeof(media_items.genres) = 'array'
-              AND jsonb_array_length(media_items.genres) > 0
+              AND media_items.genres <> '[]'::jsonb
               AND media_items.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
               AND media_items.is_folder = FALSE
               AND media_items.genres ?| (
@@ -869,7 +879,7 @@ def build_bench_queries(
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.library_id = {movie_lib}
               AND jsonb_typeof(media_items.tags) = 'array'
-              AND jsonb_array_length(media_items.tags) > 0
+              AND media_items.tags <> '[]'::jsonb
               AND linlang_normalized_text_array(media_items.tags) ? 'classic'
             ORDER BY media_items.date_created DESC, media_items.id DESC
             LIMIT 50
@@ -877,24 +887,30 @@ def build_bench_queries(
 
     has_subtitles_sql = (
         f"""
-            SELECT version.id, media_items.name
-            FROM media_versions version
-            JOIN media_entities media_items ON media_items.id = version.entity_id
-            WHERE media_items.library_id = {movie_lib}
-              AND media_items.type = 'Movie'
-              AND version.has_subtitles = TRUE
-            ORDER BY media_items.date_created DESC, media_items.id DESC
+            SELECT * FROM (
+                SELECT DISTINCT ON (media_items.id) version.id, media_items.name, media_items.date_created, media_items.id AS entity_id
+                FROM media_versions version
+                JOIN media_entities media_items ON media_items.id = version.entity_id
+                WHERE media_items.library_id = {movie_lib}
+                  AND media_items.type = 'Movie'
+                  AND version.has_subtitles = TRUE
+                ORDER BY media_items.id, version.id ASC
+            ) collapsed
+            ORDER BY collapsed.date_created DESC, collapsed.entity_id DESC
             LIMIT 50
         """
         if has_subtitles_col
         else f"""
-            SELECT version.id, media_items.name
-            FROM media_versions version
-            JOIN media_entities media_items ON media_items.id = version.entity_id
-            WHERE media_items.library_id = {movie_lib}
-              AND media_items.type = 'Movie'
-              AND (version.media_streams @> '[{{"Type":"Subtitle"}}]'::jsonb) = TRUE
-            ORDER BY media_items.date_created DESC, media_items.id DESC
+            SELECT * FROM (
+                SELECT DISTINCT ON (media_items.id) version.id, media_items.name, media_items.date_created, media_items.id AS entity_id
+                FROM media_versions version
+                JOIN media_entities media_items ON media_items.id = version.entity_id
+                WHERE media_items.library_id = {movie_lib}
+                  AND media_items.type = 'Movie'
+                  AND (version.media_streams @> '[{{"Type":"Subtitle"}}]'::jsonb) = TRUE
+                ORDER BY media_items.id, version.id ASC
+            ) collapsed
+            ORDER BY collapsed.date_created DESC, collapsed.entity_id DESC
             LIMIT 50
         """
     )
@@ -931,6 +947,45 @@ def build_bench_queries(
                   AND ud.last_played_date IS NOT NULL
                 ORDER BY ud.last_played_date DESC, ud.data_key
                 LIMIT 20
+            """,
+        ),
+        (
+            "next_up_global",
+            f"""
+                WITH played_series AS (
+                    SELECT DISTINCT m.series_id, MAX(ud.last_played_date) AS last_played
+                    FROM user_item_data ud
+                    JOIN media_entities m ON m.user_data_key = ud.data_key
+                    WHERE ud.user_id = '{user_id}'::uuid
+                      AND ud.played = TRUE
+                      AND m.type = 'Episode'
+                      AND m.series_id IS NOT NULL
+                      AND m.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+                    GROUP BY m.series_id
+                )
+                SELECT DISTINCT ON (m.series_id) m.primary_version_id, m.name, ps.last_played
+                FROM played_series ps
+                JOIN media_entities m ON m.series_id = ps.series_id
+                LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.data_key = m.user_data_key
+                WHERE m.type = 'Episode'
+                  AND m.primary_version_id IS NOT NULL
+                  AND COALESCE(ud.played, FALSE) = FALSE
+                ORDER BY m.series_id, m.parent_index_number ASC NULLS LAST, m.index_number ASC NULLS LAST, m.id ASC
+                LIMIT 20
+            """,
+        ),
+        (
+            "next_up_series",
+            f"""
+                SELECT m.primary_version_id, m.name
+                FROM media_entities m
+                LEFT JOIN user_item_data ud ON ud.user_id = '{user_id}'::uuid AND ud.data_key = m.user_data_key
+                WHERE m.series_id = {series_ver}
+                  AND m.type = 'Episode'
+                  AND m.primary_version_id IS NOT NULL
+                  AND COALESCE(ud.played, FALSE) = FALSE
+                ORDER BY m.parent_index_number ASC NULLS LAST, m.index_number ASC NULLS LAST, m.id ASC
+                LIMIT 1
             """,
         ),
         (
@@ -1327,9 +1382,23 @@ def print_markdown_summary(report: dict[str, Any]) -> None:
 
 def cmd_seed(args: argparse.Namespace) -> int:
     url = validate_database_url(args.database_url or os.environ.get("PERF_DATABASE_URL", ""))
-    schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    schema_path = pathlib.Path(args.schema_file) if args.schema_file else SCHEMA_PATH
+    schema_sql = schema_path.read_text(encoding="utf-8")
     t0 = time.perf_counter()
-    run_psql(url, "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;", args.docker_container)
+    reset_guard_sql = """
+    DO $$
+    BEGIN
+        IF current_setting('server_version_num')::int < 180000 THEN
+            RAISE EXCEPTION 'Expected PostgreSQL 18+, got %', current_setting('server_version');
+        END IF;
+        IF current_database() !~ '^(?:linlang_)?perf_bench(?:_[a-z0-9_]+)?$' THEN
+            RAISE EXCEPTION 'Refusing destructive reset on non-benchmark database: %', current_database();
+        END IF;
+    END $$;
+    DROP SCHEMA IF EXISTS public CASCADE;
+    CREATE SCHEMA public;
+    """
+    run_psql(url, reset_guard_sql, args.docker_container)
     run_psql(url, schema_sql, args.docker_container)
     seed_sql = render_seed_sql(
         movies=args.movies,
@@ -1394,6 +1463,7 @@ def main(argv: list[str] | None = None) -> int:
     p_seed = sub.add_parser("seed", help="Reset public schema and seed 100k synthetic catalog")
     p_seed.add_argument("--database-url", default="", help="Isolated PG18 URL (or PERF_DATABASE_URL)")
     p_seed.add_argument("--docker-container", default=None, help="Optional Docker container running psql")
+    p_seed.add_argument("--schema-file", default="", help="Optional schema SQL path (defaults to migrations/001_initial_schema.sql)")
     p_seed.add_argument("--movies", type=int, default=10000)
     p_seed.add_argument("--series", type=int, default=1000)
     p_seed.add_argument("--seasons-per-series", type=int, default=4)

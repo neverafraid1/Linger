@@ -36,11 +36,14 @@ pub fn contains_hanzi(input: &str) -> bool {
     input.chars().any(|c| c.to_pinyin().is_some())
 }
 
-/// Build a newline-separated lowercase search index text covering:
-/// 1. Simplified normalized forms of each non-empty field (enables bi-directional
+/// Build a newline-separated search index text covering:
+/// 1. Raw lowercased forms (plus verbatim text when non-ASCII uppercase letters
+///    are present so PostgreSQL libc `LOWER()` matches Rust Unicode casing, e.g.
+///    Greek final sigma `ΝΙΚΟΣ` -> `νικοσ`/`νικος`).
+/// 2. Simplified normalized forms of each non-empty field (enables bi-directional
 ///    Traditional/Simplified matching when queries are also simplified).
-/// 2. Punctuation/space-stripped simplified forms (so `龙珠改` matches `龙珠：改`).
-/// 3. Compact full pinyin (`longzhugai`), spaced full pinyin (`long zhu gai`),
+/// 3. Punctuation/space-stripped simplified forms (so `龙珠改` matches `龙珠：改`).
+/// 4. Compact full pinyin (`longzhugai`), spaced full pinyin (`long zhu gai`),
 ///    and initials (`lzg`) with polyphonic variants (capped at 8) for Chinese text.
 pub fn build_search_tokens(fields: &[Option<&str>]) -> String {
     let mut lines: Vec<String> = Vec::new();
@@ -56,6 +59,9 @@ pub fn build_search_tokens(fields: &[Option<&str>]) -> String {
         let trimmed = field.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if trimmed.chars().any(|c| !c.is_ascii() && c.is_uppercase()) {
+            push_unique(trimmed.to_string());
         }
         push_unique(trimmed.to_lowercase());
 
@@ -402,8 +408,15 @@ mod tests {
         assert_eq!(build_search_tokens(&[Some("Inception")]), "inception");
 
         // 1-character titles are preserved verbatim
-        let single = build_search_tokens(&[Some("X"), Some("龙")]);
+        let single = build_search_tokens(&[Some("X"), Some("M"), Some("龙")]);
         assert!(single.lines().any(|line| line == "x"), "got: {single}");
+        assert!(single.lines().any(|line| line == "m"), "got: {single}");
         assert!(single.lines().any(|line| line == "龙"), "got: {single}");
+
+        // Non-ASCII uppercase preserves verbatim text so PG libc LOWER() matches
+        // contextual casing (e.g. Greek final sigma ΝΙΚΟΣ -> νικοσ vs Rust νικος)
+        let greek = build_search_tokens(&[Some("ΝΙΚΟΣ")]);
+        assert!(greek.lines().any(|line| line == "ΝΙΚΟΣ"), "got: {greek}");
+        assert!(greek.lines().any(|line| line == "νικος"), "got: {greek}");
     }
 }

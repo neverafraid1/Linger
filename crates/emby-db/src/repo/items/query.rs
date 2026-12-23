@@ -853,7 +853,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
             }
             if let Some(ref tags) = q.tags {
                 for tag in tags {
-                    $qb.push(" AND jsonb_typeof(media_items.tags) = 'array' AND jsonb_array_length(media_items.tags) > 0 AND linlang_normalized_text_array(media_items.tags) ? ")
+                    $qb.push(" AND jsonb_typeof(media_items.tags) = 'array' AND media_items.tags <> '[]'::jsonb AND linlang_normalized_text_array(media_items.tags) ? ")
                         .push_bind(tag.to_lowercase());
                 }
             }
@@ -867,7 +867,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
             if let Some(tags) = crate::repo::normalize_policy_tags(q.policy_blocked_tags.as_deref())
             {
                 if q.policy_tag_blocking_mode_inclusive {
-                    $qb.push(" AND jsonb_typeof(media_items.tags) = 'array' AND jsonb_array_length(media_items.tags) > 0 AND linlang_normalized_text_array(media_items.tags) ?| ")
+                    $qb.push(" AND jsonb_typeof(media_items.tags) = 'array' AND media_items.tags <> '[]'::jsonb AND linlang_normalized_text_array(media_items.tags) ?| ")
                         .push_bind(tags);
                 } else {
                     $qb.push(" AND NOT (linlang_normalized_text_array(media_items.tags) ?| ")
@@ -916,7 +916,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
             if let Some(tags) = crate::repo::normalize_policy_tags(q.policy_blocked_tags.as_deref())
             {
                 if q.policy_tag_blocking_mode_inclusive {
-                    $qb.push(" AND jsonb_typeof(ep.tags) = 'array' AND jsonb_array_length(ep.tags) > 0 AND linlang_normalized_text_array(ep.tags) ?| ")
+                    $qb.push(" AND jsonb_typeof(ep.tags) = 'array' AND ep.tags <> '[]'::jsonb AND linlang_normalized_text_array(ep.tags) ?| ")
                         .push_bind(tags);
                 } else {
                     $qb.push(" AND NOT (linlang_normalized_text_array(ep.tags) ?| ")

@@ -144,7 +144,7 @@ fn push_people_where(
     }
     if let Some(tags) = normalize_policy_tags(policy.blocked_tags) {
         if policy.tag_blocking_mode_inclusive {
-            qb.push(" AND jsonb_typeof(entity.tags) = 'array' AND jsonb_array_length(entity.tags) > 0 AND linlang_normalized_text_array(entity.tags) ?| ")
+            qb.push(" AND jsonb_typeof(entity.tags) = 'array' AND entity.tags <> '[]'::jsonb AND linlang_normalized_text_array(entity.tags) ?| ")
                 .push_bind(tags);
         } else {
             qb.push(" AND NOT (linlang_normalized_text_array(entity.tags) ?| ")
@@ -489,7 +489,14 @@ pub async fn get_by_identity_in_libraries(
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
-    let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
+    let policy_filter = policy_filter_sql(
+        "entity",
+        "$3",
+        "$4",
+        "$5",
+        normalized_tags.is_some(),
+        policy.tag_blocking_mode_inclusive,
+    );
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
@@ -529,7 +536,14 @@ pub async fn get_by_name_in_libraries(
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
-    let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
+    let policy_filter = policy_filter_sql(
+        "entity",
+        "$3",
+        "$4",
+        "$5",
+        normalized_tags.is_some(),
+        policy.tag_blocking_mode_inclusive,
+    );
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
@@ -571,7 +585,14 @@ pub async fn get_by_names_in_libraries(
         .map(|name| name.to_lowercase())
         .collect::<Vec<_>>();
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
-    let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
+    let policy_filter = policy_filter_sql(
+        "entity",
+        "$3",
+        "$4",
+        "$5",
+        normalized_tags.is_some(),
+        policy.tag_blocking_mode_inclusive,
+    );
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT DISTINCT ON (LOWER(person.name)) {PERSON_SELECT}
              FROM people AS person
@@ -601,7 +622,14 @@ pub async fn list_in_libraries(
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Vec<PersonRow>> {
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
-    let policy_filter = policy_filter_sql("entity", "$2", "$3", "$4");
+    let policy_filter = policy_filter_sql(
+        "entity",
+        "$2",
+        "$3",
+        "$4",
+        normalized_tags.is_some(),
+        policy.tag_blocking_mode_inclusive,
+    );
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
@@ -714,7 +742,14 @@ pub async fn get_by_id_in_libraries(
     policy: VisibilityPolicy<'_>,
 ) -> AppResult<Option<PersonRow>> {
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
-    let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
+    let policy_filter = policy_filter_sql(
+        "entity",
+        "$3",
+        "$4",
+        "$5",
+        normalized_tags.is_some(),
+        policy.tag_blocking_mode_inclusive,
+    );
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person
@@ -751,7 +786,14 @@ pub async fn get_by_ids_in_libraries(
         return Ok(Vec::new());
     }
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
-    let policy_filter = policy_filter_sql("entity", "$3", "$4", "$5");
+    let policy_filter = policy_filter_sql(
+        "entity",
+        "$3",
+        "$4",
+        "$5",
+        normalized_tags.is_some(),
+        policy.tag_blocking_mode_inclusive,
+    );
     Ok(sqlx::query_as(trusted_sql!(
         r#"SELECT {PERSON_SELECT}
            FROM people AS person

@@ -80,7 +80,7 @@ pub async fn count_by_type_for_user_in_libraries(
     if let Some(tags) = normalized_tags {
         if policy_inclusive {
             query
-                .push(" AND jsonb_typeof(mi.tags) = 'array' AND jsonb_array_length(mi.tags) > 0 AND linlang_normalized_text_array(mi.tags) ?| ")
+                .push(" AND jsonb_typeof(mi.tags) = 'array' AND mi.tags <> '[]'::jsonb AND linlang_normalized_text_array(mi.tags) ?| ")
                 .push_bind(tags);
         } else {
             query

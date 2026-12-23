@@ -893,12 +893,12 @@ CREATE INDEX media_entities_chinese_search_bigram_idx ON public.media_entities U
 CREATE INDEX media_entities_emby_import_idx ON public.media_entities USING btree (((extra_data -> 'LinlangEmbyImport'::text) ->> 'ServerId'::text), ((extra_data -> 'LinlangEmbyImport'::text) ->> 'ItemId'::text)) WHERE ((primary_version_id IS NOT NULL) AND (((extra_data -> 'LinlangEmbyImport'::text) ->> 'ServerId'::text) IS NOT NULL));
 CREATE INDEX media_entities_episode_season_created_idx ON public.media_entities USING btree (season_id, date_created DESC) WHERE ((type = 'Episode'::text) AND (season_id IS NOT NULL));
 CREATE INDEX media_entities_episode_series_created_idx ON public.media_entities USING btree (series_id, date_created DESC) WHERE ((type = 'Episode'::text) AND (series_id IS NOT NULL));
-CREATE INDEX media_entities_genres_idx ON public.media_entities USING gin (genres) WHERE ((type = ANY (ARRAY['Movie'::text, 'Series'::text])) AND (jsonb_typeof(genres) = 'array'::text) AND (jsonb_array_length(genres) > 0));
+CREATE INDEX media_entities_genres_idx ON public.media_entities USING gin (genres) WHERE ((type = ANY (ARRAY['Movie'::text, 'Series'::text])) AND (jsonb_typeof(genres) = 'array'::text) AND (genres <> '[]'::jsonb));
 CREATE INDEX media_entities_library_episode_order_idx ON public.media_entities USING btree (library_id, parent_index_number, index_number, sort_name, id) WHERE (type = 'Episode'::text);
 CREATE INDEX media_entities_library_type_created_idx ON public.media_entities USING btree (library_id, type, date_created DESC, id DESC);
 CREATE INDEX media_entities_library_type_premiere_idx ON public.media_entities USING btree (library_id, type, premiere_date DESC NULLS LAST, id DESC) WHERE (primary_version_id IS NOT NULL);
 CREATE INDEX media_entities_library_type_sort_name_idx ON public.media_entities USING btree (library_id, type, sort_name, id);
-CREATE INDEX media_entities_normalized_tags_idx ON public.media_entities USING gin (public.linlang_normalized_text_array(tags)) WHERE ((jsonb_typeof(tags) = 'array'::text) AND (jsonb_array_length(tags) > 0));
+CREATE INDEX media_entities_normalized_tags_idx ON public.media_entities USING gin (public.linlang_normalized_text_array(tags)) WHERE ((jsonb_typeof(tags) = 'array'::text) AND (tags <> '[]'::jsonb));
 CREATE INDEX media_entities_parent_idx ON public.media_entities USING btree (parent_id) WHERE (parent_id IS NOT NULL);
 CREATE INDEX media_entities_pinyin_sort_idx ON public.media_entities USING btree (library_id, type, COALESCE(NULLIF(pinyin_sort_name, ''::text), lower(COALESCE(NULLIF(btrim(sort_name), ''::text), name)))) WHERE (primary_version_id IS NOT NULL);
 CREATE INDEX media_entities_recent_episodes_idx ON public.media_entities USING btree (library_id, date_created DESC, primary_version_id DESC) WHERE ((type = 'Episode'::text) AND (primary_version_id IS NOT NULL));
