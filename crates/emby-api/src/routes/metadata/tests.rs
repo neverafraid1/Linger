@@ -389,3 +389,23 @@ fn remote_image_provider_ids_resolve_hierarchy_and_movie_tvdb_correctly() {
     );
     assert_eq!(episode_no_own_tvdb.tvdb_id.as_deref(), Some("81189:1:5"));
 }
+
+#[test]
+fn combine_metadata_search_errors_preserves_single_error_and_avoids_500() {
+    let single_auth = combine_metadata_search_errors(vec![(
+        "TheMovieDb",
+        AppError::ValidationError("TMDB 认证失败（HTTP 401），请检查 API Key 配置".into()),
+    )]);
+    assert!(matches!(single_auth, AppError::ValidationError(_)));
+
+    let multi = combine_metadata_search_errors(vec![
+        (
+            "TheMovieDb",
+            AppError::GatewayTimeout("请求 TMDB 超时".into()),
+        ),
+        ("TheTvDb", AppError::BadGateway("TVDB 返回异常状态".into())),
+    ]);
+    assert!(matches!(multi, AppError::BadGateway(_)));
+    let msg = multi.to_string();
+    assert!(msg.contains("TheMovieDb") && msg.contains("TheTvDb"));
+}

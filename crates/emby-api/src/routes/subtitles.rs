@@ -377,9 +377,7 @@ async fn extract_embedded_subtitle_to_cache(
     );
     let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
         .await
-        .map_err(|_| {
-            AppError::InternalError("ffmpeg subtitle extraction timed out after 60s".into())
-        })?
+        .map_err(|_| AppError::GatewayTimeout("提取内嵌字幕超时（60 秒）".into()))?
         .map_err(|error| {
             AppError::InternalError(format!("ffmpeg subtitle extraction failed: {error}"))
         })?;
@@ -540,9 +538,7 @@ async fn extract_attachment_to_cache(
             .kill_on_drop(true);
         let status = tokio::time::timeout(std::time::Duration::from_secs(60), command.status())
             .await
-            .map_err(|_| {
-                AppError::InternalError("ffmpeg attachment extraction timed out after 60s".into())
-            })??;
+            .map_err(|_| AppError::GatewayTimeout("提取内嵌附件超时（60 秒）".into()))??;
         if (dump || status.success()) && has_attachment_data(&temp_path).await? {
             tokio::fs::rename(&temp_path, &output_path).await?;
             temp_guard.disarm();

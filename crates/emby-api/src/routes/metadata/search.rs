@@ -120,8 +120,7 @@ pub(super) async fn search_remote(
         };
         let items = provider
             .search_collection(&query)
-            .await
-            .map_err(|error| AppError::InternalError(error.to_string()))?
+            .await?
             .into_iter()
             .map(|result| remote_search_result_json(result, "BoxSet"))
             .collect::<Vec<_>>();
@@ -144,7 +143,7 @@ pub(super) async fn search_remote(
 
     let mut items = Vec::new();
     let mut successful_provider_requests = 0usize;
-    let mut provider_errors = Vec::new();
+    let mut provider_errors: Vec<(&str, AppError)> = Vec::new();
     let sources = provider_cfg.providers.scrape_sources();
     for fetcher in &scrape_opts.metadata_fetcher_order {
         if let Some(filter) = search_provider_filter
@@ -165,18 +164,28 @@ pub(super) async fn search_remote(
                 successful_provider_requests += 1;
                 items.extend(results);
             }
-            Err(error) => provider_errors.push(format!("{}: {error}", source.name)),
+            Err(error) => provider_errors.push((source.name, error)),
         }
     }
 
     if successful_provider_requests == 0 && !provider_errors.is_empty() {
-        return Err(AppError::InternalError(format!(
-            "All metadata search providers failed: {}",
-            provider_errors.join("; ")
-        )));
+        return Err(combine_metadata_search_errors(provider_errors));
     }
 
     Ok(Json(json!(items)))
+}
+
+pub(super) fn combine_metadata_search_errors(errors: Vec<(&str, AppError)>) -> AppError {
+    if errors.len() == 1 {
+        let (_, error) = errors.into_iter().next().unwrap();
+        return error;
+    }
+    let summary = errors
+        .into_iter()
+        .map(|(name, error)| format!("{name}: {error}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    AppError::BadGateway(format!("所有元数据搜索源均失败：{summary}"))
 }
 
 pub(super) async fn search_provider_results(
@@ -184,10 +193,7 @@ pub(super) async fn search_provider_results(
     query: &emby_metadata::provider::MetadataSearchQuery,
     item_type: &str,
 ) -> AppResult<Vec<Value>> {
-    let results = provider
-        .search(query)
-        .await
-        .map_err(|error| AppError::InternalError(error.to_string()))?;
+    let results = provider.search(query).await?;
     Ok(results
         .into_iter()
         .map(|result| remote_search_result_json(result, item_type))

@@ -668,8 +668,8 @@ impl ApiState {
 
     pub(crate) async fn scan_library_and_wait(&self, library_id: i64) -> AppResult<()> {
         let Some(tx) = &self.library_scan_tx else {
-            return Err(AppError::InternalError(
-                "Synchronous library scanning is unavailable".into(),
+            return Err(AppError::ServiceUnavailable(
+                "同步媒体库扫描服务暂不可用".into(),
             ));
         };
         let (completion, receiver) = oneshot::channel();
@@ -679,10 +679,10 @@ impl ApiState {
             completion,
         })
         .await
-        .map_err(|_| AppError::InternalError("Library scan worker is unavailable".into()))?;
+        .map_err(|_| AppError::ServiceUnavailable("媒体库扫描工作线程暂不可用".into()))?;
         receiver
             .await
-            .map_err(|_| AppError::InternalError("Library scan worker stopped".into()))?
+            .map_err(|_| AppError::ServiceUnavailable("媒体库扫描工作线程已停止".into()))?
             .map_err(AppError::InternalError)
     }
 
@@ -832,7 +832,7 @@ impl ApiState {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| AppError::InternalError("Metadata refresh queue is unavailable".into()))
+            .map_err(|_| AppError::ServiceUnavailable("元数据刷新队列暂不可用".into()))
     }
 
     pub(crate) fn playback_lifecycle_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
@@ -1017,7 +1017,7 @@ impl ApiState {
         self.remote_image_download_semaphore
             .acquire()
             .await
-            .map_err(|_| AppError::InternalError("Remote image download semaphore closed".into()))
+            .map_err(|_| AppError::ServiceUnavailable("远程图片下载并发队列暂不可用".into()))
     }
 
     pub(crate) async fn acquire_media_extraction_permit(
@@ -1026,7 +1026,7 @@ impl ApiState {
         self.media_extraction_semaphore
             .acquire()
             .await
-            .map_err(|_| AppError::InternalError("Media extraction semaphore closed".into()))
+            .map_err(|_| AppError::ServiceUnavailable("媒体提取并发队列暂不可用".into()))
     }
 
     pub fn set_image_render_concurrency(&self, limit: usize) {

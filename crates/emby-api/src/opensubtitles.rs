@@ -33,7 +33,7 @@ fn shared_opensubtitles_http_client(proxy: Option<&str>) -> AppResult<reqwest::C
         .timeout(OPENSUBTITLES_REQUEST_TIMEOUT);
     if let Some(proxy_url) = cache_key.as_deref() {
         builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|e| {
-            AppError::InternalError(format!("Invalid HTTP proxy for OpenSubtitles: {e}"))
+            AppError::ValidationError(format!("OpenSubtitles HTTP 代理地址无效: {e}"))
         })?);
     }
     let client = builder.build().map_err(|e| {
@@ -53,7 +53,48 @@ const MAX_PROVIDER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
 
 fn opensubtitles_error(message: impl Into<String>) -> AppError {
-    AppError::InternalError(message.into())
+    AppError::BadGateway(message.into())
+}
+
+pub(crate) fn classify_opensubtitles_http_status(
+    operation: &str,
+    status: reqwest::StatusCode,
+) -> AppError {
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return AppError::ValidationError(format!(
+            "OpenSubtitles {operation} 认证失败（HTTP {}），请检查 API Key 或账号密码",
+            status.as_u16()
+        ));
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return AppError::ServiceUnavailable(
+            "OpenSubtitles 触发限流（HTTP 429），请稍后重试".into(),
+        );
+    }
+    AppError::BadGateway(format!(
+        "OpenSubtitles {operation} 返回异常状态（HTTP {status}）"
+    ))
+}
+
+fn classify_opensubtitles_request_error(operation: &str, error: reqwest::Error) -> AppError {
+    let is_timeout = error.is_timeout();
+    tracing::warn!(
+        operation,
+        error = %error.without_url(),
+        "OpenSubtitles request failed"
+    );
+    if is_timeout {
+        AppError::GatewayTimeout(format!(
+            "请求 OpenSubtitles {operation} 超时，请检查网络或代理设置"
+        ))
+    } else {
+        AppError::BadGateway(format!(
+            "连接 OpenSubtitles {operation} 失败，请检查网络或代理设置"
+        ))
+    }
 }
 
 fn opensubtitles_user_agent() -> String {
@@ -75,9 +116,8 @@ async fn response_bytes_limited(
     let mut body = bytes::BytesMut::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            opensubtitles_error(format!("OpenSubtitles response read failed: {error}"))
-        })?;
+        let chunk =
+            chunk.map_err(|error| classify_opensubtitles_request_error("response read", error))?;
         if body.len().saturating_add(chunk.len()) > limit {
             return Err(opensubtitles_error(format!(
                 "OpenSubtitles response exceeds the {limit}-byte limit"
@@ -215,15 +255,14 @@ impl OpenSubtitlesClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| opensubtitles_error(format!("OpenSubtitles search failed: {e}")))?;
+            .map_err(|e| classify_opensubtitles_request_error("search", e))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = response_text_limited(resp, MAX_ERROR_RESPONSE_BYTES)
                 .await
                 .unwrap_or_else(|_| "<response body omitted>".into());
-            return Err(opensubtitles_error(format!(
-                "OpenSubtitles search returned {status}: {text}"
-            )));
+            tracing::warn!(%status, body = %text, "OpenSubtitles search returned error");
+            return Err(classify_opensubtitles_http_status("search", status));
         }
 
         let bytes = response_bytes_limited(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
@@ -257,30 +296,32 @@ impl OpenSubtitlesClient {
             .json(&json!({ "file_id": file_id }))
             .send()
             .await
-            .map_err(|e| opensubtitles_error(format!("OpenSubtitles download failed: {e}")))?;
+            .map_err(|e| classify_opensubtitles_request_error("download", e))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let text = response_text_limited(resp, MAX_ERROR_RESPONSE_BYTES)
                 .await
                 .unwrap_or_else(|_| "<response body omitted>".into());
-            return Err(opensubtitles_error(format!(
-                "OpenSubtitles download returned {status}: {text}"
-            )));
+            tracing::warn!(%status, body = %text, "OpenSubtitles download returned error");
+            return Err(classify_opensubtitles_http_status("download", status));
         }
 
         let bytes = response_bytes_limited(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
         let dl: DownloadResponse = serde_json::from_slice(&bytes).map_err(|e| {
             opensubtitles_error(format!("OpenSubtitles download response invalid: {e}"))
         })?;
-        let response = self.http.get(&dl.link).send().await.map_err(|e| {
-            opensubtitles_error(format!("OpenSubtitles subtitle file fetch failed: {e}"))
-        })?;
+        let response = self
+            .http
+            .get(&dl.link)
+            .send()
+            .await
+            .map_err(|e| classify_opensubtitles_request_error("subtitle file fetch", e))?;
         if !response.status().is_success() {
-            return Err(opensubtitles_error(format!(
-                "OpenSubtitles subtitle file returned {}",
-                response.status()
-            )));
+            return Err(classify_opensubtitles_http_status(
+                "subtitle file fetch",
+                response.status(),
+            ));
         }
         let data = response_bytes_limited(response, MAX_PROVIDER_RESPONSE_BYTES).await?;
 
@@ -323,19 +364,25 @@ impl OpenSubtitlesClient {
             .body(login_body)
             .send()
             .await
-            .map_err(|e| opensubtitles_error(format!("OpenSubtitles XML-RPC login failed: {e}")))?;
+            .map_err(|e| classify_opensubtitles_request_error("XML-RPC login", e))?;
         let login_text = response_text_limited(login_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
         let login_values = parse_xmlrpc_fields(login_text, &["token", "status"]).await?;
+        let status = login_values.get("status").cloned().unwrap_or_default();
+        if status.starts_with("401") || status.starts_with("403") {
+            return Err(AppError::ValidationError(format!(
+                "OpenSubtitles XML-RPC 登录认证失败（{status}），请检查账号密码"
+            )));
+        }
         let token = login_values.get("token").cloned().ok_or_else(|| {
             opensubtitles_error(format!(
                 "OpenSubtitles XML-RPC login response invalid: {}",
-                login_values
-                    .get("status")
-                    .cloned()
-                    .unwrap_or_else(|| "missing token".into())
+                if status.is_empty() {
+                    "missing token"
+                } else {
+                    &status
+                }
             ))
         })?;
-        let status = login_values.get("status").cloned().unwrap_or_default();
         if !status.starts_with("200") {
             return Err(opensubtitles_error(format!(
                 "OpenSubtitles XML-RPC login returned {status}"
@@ -358,9 +405,7 @@ impl OpenSubtitlesClient {
             .body(download_body)
             .send()
             .await
-            .map_err(|e| {
-                opensubtitles_error(format!("OpenSubtitles XML-RPC download failed: {e}"))
-            })?;
+            .map_err(|e| classify_opensubtitles_request_error("XML-RPC download", e))?;
         let download_text =
             response_text_limited(download_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
         let download_values = parse_xmlrpc_fields(download_text, &["status", "data"]).await?;
@@ -409,9 +454,7 @@ impl OpenSubtitlesClient {
             .body(search_body)
             .send()
             .await
-            .map_err(|e| {
-                opensubtitles_error(format!("OpenSubtitles XML-RPC search failed: {e}"))
-            })?;
+            .map_err(|e| classify_opensubtitles_request_error("XML-RPC search", e))?;
         let search_text = response_text_limited(search_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
         let (status, subtitles) = parse_xmlrpc_search(search_text).await?;
         if !status.starts_with("200") {
@@ -438,15 +481,14 @@ impl OpenSubtitlesClient {
             .json(&json!({ "username": username, "password": password }))
             .send()
             .await
-            .map_err(|e| opensubtitles_error(format!("OpenSubtitles login failed: {e}")))?;
+            .map_err(|e| classify_opensubtitles_request_error("login", e))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = response_text_limited(resp, MAX_ERROR_RESPONSE_BYTES)
                 .await
                 .unwrap_or_else(|_| "<response body omitted>".into());
-            return Err(opensubtitles_error(format!(
-                "OpenSubtitles login returned {status}: {text}"
-            )));
+            tracing::warn!(%status, body = %text, "OpenSubtitles login returned error");
+            return Err(classify_opensubtitles_http_status("login", status));
         }
         let bytes = response_bytes_limited(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
         let parsed: LoginResponse = serde_json::from_slice(&bytes).map_err(|e| {
@@ -870,5 +912,48 @@ mod tests {
         assert_eq!(subtitles.len(), 1);
         assert_eq!(subtitles[0]["Name"], "Tom & Jerry's Adventure.srt");
         assert_eq!(subtitles[0]["Comment"], "BluRay <1080p>");
+    }
+
+    #[test]
+    fn opensubtitles_upstream_errors_never_return_500_or_401() {
+        use axum::response::IntoResponse;
+
+        let bad_proxy = super::OpenSubtitlesClient::new(super::OpenSubtitlesConfig {
+            api_key: String::new(),
+            username: None,
+            password: None,
+            http_proxy: Some("://not-a-valid-proxy".into()),
+        })
+        .err()
+        .expect("invalid proxy must fail");
+        assert_eq!(
+            bad_proxy.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+
+        let unauth =
+            super::classify_opensubtitles_http_status("login", reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+
+        let limited = super::classify_opensubtitles_http_status(
+            "search",
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+        );
+        assert_eq!(
+            limited.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let bad_gw = super::classify_opensubtitles_http_status(
+            "download",
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        );
+        assert_eq!(
+            bad_gw.into_response().status(),
+            axum::http::StatusCode::BAD_GATEWAY
+        );
     }
 }

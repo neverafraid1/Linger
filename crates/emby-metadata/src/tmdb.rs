@@ -260,7 +260,7 @@ impl TmdbProvider {
             .rate_limiter
             .acquire()
             .await
-            .map_err(|_| AppError::InternalError("TMDB rate limiter closed".into()))?;
+            .map_err(|_| AppError::ServiceUnavailable("TMDB 并发限流队列暂不可用".into()))?;
 
         let url = format!("{TMDB_BASE}{path}");
         debug!("TMDB GET {url}");
@@ -281,18 +281,18 @@ impl TmdbProvider {
         let resp = req
             .send()
             .await
-            .map_err(|e| AppError::InternalError(format!("TMDB request failed: {e}")))?;
+            .map_err(|e| crate::provider::classify_upstream_request_error("TMDB", e))?;
 
         if !resp.status().is_success() {
-            return Err(AppError::InternalError(format!(
-                "TMDB returned HTTP {}",
-                resp.status()
-            )));
+            return Err(crate::provider::classify_upstream_http_status(
+                "TMDB",
+                resp.status(),
+            ));
         }
 
         resp.json::<T>()
             .await
-            .map_err(|e| AppError::InternalError(format!("TMDB JSON parse error: {e}")))
+            .map_err(|e| crate::provider::classify_upstream_parse_error("TMDB", e))
     }
 
     fn image_url(path: &str, size: &str) -> String {

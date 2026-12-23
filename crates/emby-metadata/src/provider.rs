@@ -70,6 +70,61 @@ pub(crate) fn shared_http_client(
     Ok(client)
 }
 
+/// Map an upstream metadata provider HTTP error status to a non-500 API error.
+/// Upstream 401/403 map to 400 ValidationError (never 401, which would clear
+/// the caller's Linlang session).
+pub(crate) fn classify_upstream_http_status(
+    provider_name: &str,
+    status: reqwest::StatusCode,
+) -> AppError {
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return AppError::ValidationError(format!(
+            "{provider_name} 认证失败（HTTP {}），请检查 API Key 配置",
+            status.as_u16()
+        ));
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return AppError::ServiceUnavailable(format!(
+            "{provider_name} 请求触发限流（HTTP 429），请稍后重试"
+        ));
+    }
+    AppError::BadGateway(format!("{provider_name} 返回异常状态（HTTP {status}）"))
+}
+
+/// Map an upstream metadata provider transport error without exposing URL query
+/// secrets (such as TMDB/FanArt `api_key=...`).
+pub(crate) fn classify_upstream_request_error(
+    provider_name: &str,
+    error: reqwest::Error,
+) -> AppError {
+    let is_timeout = error.is_timeout();
+    tracing::warn!(
+        provider = provider_name,
+        error = %error.without_url(),
+        "Metadata provider request failed"
+    );
+    if is_timeout {
+        AppError::GatewayTimeout(format!("请求 {provider_name} 超时，请检查网络或代理设置"))
+    } else {
+        AppError::BadGateway(format!("无法连接 {provider_name}，请检查网络或代理设置"))
+    }
+}
+
+pub(crate) fn classify_upstream_parse_error(
+    provider_name: &str,
+    error: reqwest::Error,
+) -> AppError {
+    tracing::warn!(
+        provider = provider_name,
+        error = %error.without_url(),
+        "Metadata provider returned invalid JSON"
+    );
+    AppError::BadGateway(format!("{provider_name} 返回了无效的响应数据"))
+}
+
 /// Build or reuse a 30s metadata HTTP client, falling back to a direct
 /// connection if the configured proxy URL is invalid.
 pub(crate) fn metadata_http_client(proxy_url: Option<&str>, provider_name: &str) -> Client {
@@ -319,5 +374,30 @@ pub trait MetadataProvider: Send + Sync {
         _language: Option<&str>,
     ) -> AppResult<Vec<EpisodeCatalogEntry>> {
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn upstream_http_status_classification_avoids_500_and_401_logout() {
+        let unauth = classify_upstream_http_status("TMDB", StatusCode::UNAUTHORIZED);
+        assert!(matches!(unauth, AppError::ValidationError(_)));
+        assert!(unauth.to_string().contains("401"));
+
+        let forbidden = classify_upstream_http_status("TVDB", StatusCode::FORBIDDEN);
+        assert!(matches!(forbidden, AppError::ValidationError(_)));
+
+        let rate_limited = classify_upstream_http_status("TMDB", StatusCode::TOO_MANY_REQUESTS);
+        assert!(matches!(rate_limited, AppError::ServiceUnavailable(_)));
+
+        let bad_gw = classify_upstream_http_status("FanArt", StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(matches!(bad_gw, AppError::BadGateway(_)));
+
+        let not_found = classify_upstream_http_status("TMDB", StatusCode::NOT_FOUND);
+        assert!(matches!(not_found, AppError::BadGateway(_)));
     }
 }

@@ -46,7 +46,7 @@ impl FanartProvider {
             .rate_limiter
             .acquire()
             .await
-            .map_err(|_| AppError::InternalError("fanart.tv rate limiter closed".into()))?;
+            .map_err(|_| AppError::ServiceUnavailable("FanArt 并发限流队列暂不可用".into()))?;
 
         let url = format!("{FANART_BASE}{path}");
         debug!("fanart.tv GET {url}");
@@ -56,18 +56,18 @@ impl FanartProvider {
             .query(&[("api_key", self.api_key.as_str())])
             .send()
             .await
-            .map_err(|e| AppError::InternalError(format!("fanart.tv request failed: {e}")))?;
+            .map_err(|e| crate::provider::classify_upstream_request_error("FanArt", e))?;
 
         if !resp.status().is_success() {
-            return Err(AppError::InternalError(format!(
-                "fanart.tv returned HTTP {}",
-                resp.status()
-            )));
+            return Err(crate::provider::classify_upstream_http_status(
+                "FanArt",
+                resp.status(),
+            ));
         }
 
         resp.json::<Value>()
             .await
-            .map_err(|e| AppError::InternalError(format!("fanart.tv JSON parse error: {e}")))
+            .map_err(|e| crate::provider::classify_upstream_parse_error("FanArt", e))
     }
 }
 

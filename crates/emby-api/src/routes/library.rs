@@ -120,7 +120,7 @@ async fn enqueue_library_refresh(
             kind: FsEventKind::ManualRefresh,
         })
         .await
-        .map_err(|_| AppError::InternalError("Library scan queue is unavailable".into()))
+        .map_err(|_| AppError::ServiceUnavailable("媒体库扫描队列暂不可用".into()))
 }
 
 fn refresh_requested(query_value: Option<bool>, body: &Value) -> bool {
@@ -166,9 +166,7 @@ async fn media_updated(
                         kind: kind.clone(),
                     })
                     .await
-                    .map_err(|_| {
-                        AppError::InternalError("Library scan queue is unavailable".into())
-                    })?;
+                    .map_err(|_| AppError::ServiceUnavailable("媒体库扫描队列暂不可用".into()))?;
             }
         }
     }

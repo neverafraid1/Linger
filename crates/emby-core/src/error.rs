@@ -23,6 +23,15 @@ pub enum AppError {
     #[error("验证错误: {0}")]
     ValidationError(String),
 
+    #[error("{0}")]
+    BadGateway(String),
+
+    #[error("{0}")]
+    GatewayTimeout(String),
+
+    #[error("{0}")]
+    ServiceUnavailable(String),
+
     #[error("内部错误: {0}")]
     InternalError(String),
 
@@ -56,6 +65,11 @@ impl IntoResponse for AppError {
             AppError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "Unauthorized"),
             AppError::Forbidden(_) => (StatusCode::FORBIDDEN, "Forbidden"),
             AppError::ValidationError(_) => (StatusCode::BAD_REQUEST, "ValidationError"),
+            AppError::BadGateway(_) => (StatusCode::BAD_GATEWAY, "BadGateway"),
+            AppError::GatewayTimeout(_) => (StatusCode::GATEWAY_TIMEOUT, "GatewayTimeout"),
+            AppError::ServiceUnavailable(_) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+            }
             AppError::InternalError(_) => (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
             AppError::DatabaseError(_) => (StatusCode::INTERNAL_SERVER_ERROR, "DatabaseError"),
             AppError::MediaProbeError { .. } => {
@@ -65,13 +79,29 @@ impl IntoResponse for AppError {
             AppError::IoError(_) => (StatusCode::INTERNAL_SERVER_ERROR, "IoError"),
         };
 
-        let message = if status.is_server_error() {
-            // Database errors, local paths, FFmpeg commands and upstream URLs
+        let message = match &self {
+            // Database errors, local paths, FFmpeg commands and internal failures
             // belong in server logs, not in responses visible to clients.
-            tracing::error!(error = %self, error_code, "request failed");
-            "Internal server error".to_string()
-        } else {
-            self.to_string()
+            AppError::InternalError(_)
+            | AppError::DatabaseError(_)
+            | AppError::MediaProbeError { .. }
+            | AppError::TranscodeError(_)
+            | AppError::IoError(_) => {
+                tracing::error!(error = %self, error_code, "request failed");
+                "Internal server error".to_string()
+            }
+            AppError::BadGateway(_)
+            | AppError::GatewayTimeout(_)
+            | AppError::ServiceUnavailable(_) => {
+                tracing::warn!(
+                    error = %self,
+                    error_code,
+                    status = status.as_u16(),
+                    "upstream or availability request failed"
+                );
+                self.to_string()
+            }
+            _ => self.to_string(),
         };
 
         let body = json!({
@@ -127,5 +157,38 @@ mod tests {
         assert_eq!(value["message"], "Internal server error");
         assert!(!String::from_utf8_lossy(&body).contains("/private/media"));
         assert!(!String::from_utf8_lossy(&body).contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn upstream_and_availability_errors_return_non_500_with_actionable_messages() {
+        let cases = [
+            (
+                AppError::BadGateway("源 Emby 服务返回异常状态（HTTP 502）".into()),
+                StatusCode::BAD_GATEWAY,
+                "BadGateway",
+                "源 Emby 服务返回异常状态（HTTP 502）",
+            ),
+            (
+                AppError::GatewayTimeout("连接源 Emby 超时".into()),
+                StatusCode::GATEWAY_TIMEOUT,
+                "GatewayTimeout",
+                "连接源 Emby 超时",
+            ),
+            (
+                AppError::ServiceUnavailable("上游 API 触发限流，请稍后重试".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailable",
+                "上游 API 触发限流，请稍后重试",
+            ),
+        ];
+
+        for (error, expected_status, expected_code, expected_message) in cases {
+            let response = error.into_response();
+            assert_eq!(response.status(), expected_status);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["error_code"], expected_code);
+            assert_eq!(value["message"], expected_message);
+        }
     }
 }

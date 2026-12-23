@@ -151,19 +151,19 @@ impl TvdbProvider {
             .json(&serde_json::json!({"apikey": self.api_key}))
             .send()
             .await
-            .map_err(|e| AppError::InternalError(format!("TVDB auth failed: {e}")))?;
+            .map_err(|e| crate::provider::classify_upstream_request_error("TVDB", e))?;
 
         if !resp.status().is_success() {
-            return Err(AppError::InternalError(format!(
-                "TVDB auth returned HTTP {}",
-                resp.status()
-            )));
+            return Err(crate::provider::classify_upstream_http_status(
+                "TVDB",
+                resp.status(),
+            ));
         }
 
         let auth: AuthResponse = resp
             .json()
             .await
-            .map_err(|e| AppError::InternalError(format!("TVDB auth parse error: {e}")))?;
+            .map_err(|e| crate::provider::classify_upstream_parse_error("TVDB", e))?;
 
         Ok(auth.data.token)
     }
@@ -195,7 +195,7 @@ impl TvdbProvider {
             .rate_limiter
             .acquire()
             .await
-            .map_err(|_| AppError::InternalError("TVDB rate limiter closed".into()))?;
+            .map_err(|_| AppError::ServiceUnavailable("TVDB 并发限流队列暂不可用".into()))?;
 
         let token = self.get_token().await?;
         let url = format!("{TVDB_BASE}{path}");
@@ -207,7 +207,7 @@ impl TvdbProvider {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| AppError::InternalError(format!("TVDB request failed: {e}")))?;
+            .map_err(|e| crate::provider::classify_upstream_request_error("TVDB", e))?;
 
         if resp.status() == 401 {
             // Token expired — only clear it when this request still observes
@@ -230,29 +230,29 @@ impl TvdbProvider {
                 .bearer_auth(&new_token)
                 .send()
                 .await
-                .map_err(|e| AppError::InternalError(format!("TVDB retry failed: {e}")))?;
+                .map_err(|e| crate::provider::classify_upstream_request_error("TVDB", e))?;
             if !resp2.status().is_success() {
-                return Err(AppError::InternalError(format!(
-                    "TVDB retry returned HTTP {}",
-                    resp2.status()
-                )));
+                return Err(crate::provider::classify_upstream_http_status(
+                    "TVDB",
+                    resp2.status(),
+                ));
             }
             return resp2
                 .json::<T>()
                 .await
-                .map_err(|e| AppError::InternalError(format!("TVDB JSON error: {e}")));
+                .map_err(|e| crate::provider::classify_upstream_parse_error("TVDB", e));
         }
 
         if !resp.status().is_success() {
-            return Err(AppError::InternalError(format!(
-                "TVDB returned HTTP {}",
-                resp.status()
-            )));
+            return Err(crate::provider::classify_upstream_http_status(
+                "TVDB",
+                resp.status(),
+            ));
         }
 
         resp.json::<T>()
             .await
-            .map_err(|e| AppError::InternalError(format!("TVDB JSON error: {e}")))
+            .map_err(|e| crate::provider::classify_upstream_parse_error("TVDB", e))
     }
 
     fn hierarchy_parts(external_id: &str, expected: usize) -> AppResult<Vec<i64>> {
@@ -1044,8 +1044,8 @@ impl MetadataProvider for TvdbProvider {
             }
             page += 1;
             if page >= 100 {
-                return Err(AppError::InternalError(format!(
-                    "TVDB episode catalogue for series {external_id} exceeded 100 pages"
+                return Err(AppError::BadGateway(format!(
+                    "TVDB 剧集列表分页超过上限（series {external_id}，100 页）"
                 )));
             }
         }
