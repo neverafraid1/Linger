@@ -41,6 +41,7 @@ use emby_core::{
         default_password_verification_concurrency, normalize_hardware_acceleration,
     },
     linlang_build_revision, linlang_version,
+    redaction::RedactingLineWriter,
     state::{AppState, FsEvent, non_empty_config_value},
 };
 use emby_db::pool::{create_pool, run_migrations};
@@ -653,6 +654,31 @@ async fn main() {
 }
 
 #[derive(Clone)]
+struct RedactingMakeWriter<M> {
+    inner: M,
+}
+
+impl<M> RedactingMakeWriter<M> {
+    fn new(inner: M) -> Self {
+        Self { inner }
+    }
+}
+
+impl<'a, M: tracing_subscriber::fmt::MakeWriter<'a>> tracing_subscriber::fmt::MakeWriter<'a>
+    for RedactingMakeWriter<M>
+{
+    type Writer = RedactingLineWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactingLineWriter::new(self.inner.make_writer())
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        RedactingLineWriter::new(self.inner.make_writer_for(meta))
+    }
+}
+
+#[derive(Clone)]
 struct BroadcastMakeWriter {
     tx: Arc<broadcast::Sender<String>>,
 }
@@ -727,23 +753,23 @@ fn init_tracing(
                 .with_target(true)
                 .with_ansi(false)
                 .with_timer(LocalTime::rfc_3339())
-                .with_writer(stdout_writer),
+                .with_writer(RedactingMakeWriter::new(stdout_writer)),
         )
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
                 .with_ansi(false)
                 .with_timer(LocalTime::rfc_3339())
-                .with_writer(file_writer),
+                .with_writer(RedactingMakeWriter::new(file_writer)),
         )
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
                 .with_ansi(false)
                 .with_timer(LocalTime::rfc_3339())
-                .with_writer(BroadcastMakeWriter {
+                .with_writer(RedactingMakeWriter::new(BroadcastMakeWriter {
                     tx: Arc::clone(&log_broadcast_tx),
-                }),
+                })),
         )
         .init();
 

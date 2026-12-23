@@ -8,6 +8,7 @@ pub mod error;
 pub mod library_options;
 pub mod media_info;
 pub mod playback_reporting;
+pub mod redaction;
 pub mod scrobble;
 pub mod state;
 pub mod webhook;

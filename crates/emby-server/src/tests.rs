@@ -10,6 +10,29 @@ use crate::scanner_service::*;
 use crate::workers::*;
 
 #[test]
+fn redacting_broadcast_writer_redacts_secrets_before_broadcast() -> anyhow::Result<()> {
+    use std::io::Write;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    let (sender, mut rx) = broadcast::channel(4);
+    let tx = Arc::new(sender);
+    let make_writer = RedactingMakeWriter::new(BroadcastMakeWriter { tx });
+    {
+        let mut writer = make_writer.make_writer();
+        writer.write_all(b"postgres://u:pa")?;
+        writer.write_all(b"ss@host/db X-Emby-Token: sec")?;
+        writer.write_all(b"ret123\n")?;
+    }
+
+    assert_eq!(
+        rx.try_recv()?,
+        "postgres://***@host/db X-Emby-Token: [REDACTED]"
+    );
+    assert!(rx.is_empty());
+    Ok(())
+}
+
+#[test]
 fn orphaned_image_prune_keeps_references_and_rendered_variants() {
     let cache_dir = cache_test_path("image-prune");
     let images = cache_dir.join("images");
