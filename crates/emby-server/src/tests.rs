@@ -35,6 +35,29 @@ fn redacting_broadcast_writer_redacts_secrets_before_broadcast() -> anyhow::Resu
 }
 
 #[test]
+fn broadcast_line_writer_bounds_oversized_messages() -> anyhow::Result<()> {
+    use std::io::Write;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    let (sender, mut rx) = broadcast::channel(4);
+    let tx = Arc::new(sender);
+    let make_writer = RedactingMakeWriter::new(BroadcastMakeWriter { tx });
+    {
+        let mut writer = make_writer.make_writer();
+        writer.write_all(&vec![b'x'; 300 * 1024])?;
+        writer.write_all(b" api_key=secret_tail\n")?;
+    }
+
+    let line = rx.try_recv()?;
+    assert!(!line.contains("secret_tail"));
+    assert!(line.len() <= MAX_BROADCAST_LINE_BYTES);
+    assert!(line.ends_with(" ... [truncated]"));
+    assert_eq!(line.matches("[truncated]").count(), 1);
+    assert!(rx.is_empty());
+    Ok(())
+}
+
+#[test]
 fn orphaned_image_prune_keeps_references_and_rendered_variants() {
     let cache_dir = cache_test_path("image-prune");
     let images = cache_dir.join("images");
@@ -1220,6 +1243,17 @@ async fn mount_health_check_validates_roots_and_optional_sentinel() {
 }
 
 #[tokio::test]
+async fn scanner_traversal_timeout_helper_fails_closed() {
+    let probe = std::future::pending::<std::io::Result<bool>>();
+    let traversal = probe_path_exists_with_timeout(Duration::from_millis(20), probe);
+    let error = tokio::time::timeout(Duration::from_secs(1), traversal)
+        .await
+        .expect("the traversal probe did not enforce its timeout")
+        .expect_err("a stalled traversal probe must not report a missing path");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[tokio::test]
 async fn probe_symlink_metadata_times_out_fail_closed() {
     let result = run_mount_probe_with_timeout(
         Duration::from_millis(20),
@@ -1292,6 +1326,74 @@ fn realtime_delete_breaker_trips_at_ceiling_and_resets_after_window() {
 }
 
 #[test]
+fn full_scan_reconcile_accounts_for_rolling_realtime_deletes() {
+    let mut breaker = RealtimeDeleteCircuitBreaker::new();
+    let library_id = 1;
+    let now = std::time::Instant::now();
+
+    for existing in (49..=60).rev() {
+        assert_eq!(
+            breaker.check_next_delete(library_id, existing, 1, 50, 20, false, now),
+            Ok(())
+        );
+        breaker.record_deleted(library_id, now);
+    }
+    assert!(!breaker.is_tripped(library_id, now));
+    assert!(
+        breaker
+            .check_next_delete(library_id, 48, 1, 50, 20, false, now)
+            .is_err()
+    );
+    assert!(breaker.is_tripped(library_id, now));
+
+    // The 12 realtime deletes put the remaining count below the 50-item threshold.
+    assert!(
+        breaker
+            .evaluate_full_scan_reconcile(library_id, 48, 1, 47, 50, 20, false, now)
+            .is_err()
+    );
+    assert!(breaker.is_tripped(library_id, now));
+}
+
+#[test]
+fn full_scan_can_trip_on_combined_losses_before_realtime_cooldown() {
+    let mut breaker = RealtimeDeleteCircuitBreaker::new();
+    let now = std::time::Instant::now();
+    for _ in 0..11 {
+        breaker.record_deleted(1, now);
+    }
+    // Eleven of the original sixty are gone. One more is exactly 20%.
+    assert!(
+        breaker
+            .evaluate_full_scan_reconcile(1, 49, 48, 1, 50, 20, false, now)
+            .is_ok()
+    );
+    assert!(
+        breaker
+            .evaluate_full_scan_reconcile(1, 49, 47, 2, 50, 20, false, now)
+            .is_err()
+    );
+    assert!(breaker.is_tripped(1, now));
+    assert!(
+        breaker
+            .evaluate_full_scan_reconcile(1, 49, 48, 1, 50, 20, false, now)
+            .is_err()
+    );
+    assert!(
+        breaker
+            .evaluate_full_scan_reconcile(1, 49, 47, 2, 50, 20, true, now)
+            .is_ok()
+    );
+    assert!(breaker.is_tripped(1, now));
+    let later = now + Duration::from_secs(601);
+    assert!(
+        breaker
+            .evaluate_full_scan_reconcile(1, 49, 47, 2, 50, 20, false, later)
+            .is_ok()
+    );
+}
+
+#[test]
 fn delete_breaker_catches_consecutive_directory_deletes() {
     let mut breaker = RealtimeDeleteCircuitBreaker::new();
     let library_id = 1;
@@ -1336,7 +1438,7 @@ fn log_retention_resolution_fails_closed_on_db_or_parse_error() {
     );
 }
 
-fn server_test_config(database_url: String, data_dir: PathBuf) -> AppConfig {
+fn server_test_config(data_dir: &Path, database_url: String) -> AppConfig {
     AppConfig {
         database_url,
         database_max_connections: 8,
@@ -1349,7 +1451,7 @@ fn server_test_config(database_url: String, data_dir: PathBuf) -> AppConfig {
         transcode_dir: data_dir.join("transcodes"),
         cache_dir: data_dir.join("cache"),
         config_dir: data_dir.join("config"),
-        data_dir,
+        data_dir: data_dir.to_path_buf(),
         server_id: uuid::Uuid::new_v4().simple().to_string(),
         web_dir: None,
     }
@@ -1358,7 +1460,7 @@ fn server_test_config(database_url: String, data_dir: PathBuf) -> AppConfig {
 #[tokio::test]
 async fn deleted_version_removes_artifacts_but_preserves_sibling_sidecar() {
     let root = tempfile::tempdir().unwrap();
-    let config = server_test_config(String::new(), root.path().to_owned());
+    let config = server_test_config(root.path(), String::new());
     let id = 100_i64;
     let media = root.path().join("movie.mkv");
     let sibling = root.path().join("movie-mediainfo.json");
@@ -1405,7 +1507,7 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
         .unwrap();
     }
 
-    let config = server_test_config(database_url, temp_dir.path().join("data"));
+    let config = server_test_config(&temp_dir.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (state, _activity_rx, _progress_rx) =
         AppState::new(pool.clone(), config, fs_event_tx, None);
@@ -1466,15 +1568,57 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
         .unwrap();
 }
 
+fn validate_disposable_test_db_url(url: &str) -> Result<(), String> {
+    // Parse the effective database with the same driver used to open the pool.
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .map_err(|_| "Invalid PostgreSQL test URL".to_owned())?;
+    let name = options
+        .get_database()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let shared = matches!(
+        name.as_str(),
+        "linlang" | "linger" | "postgres" | "linlang_ci_test" | "linger_live_test"
+    );
+    let disposable = ["test", "bench", "tmp", "guard"]
+        .iter()
+        .any(|tag| name.contains(*tag));
+    if shared || !disposable {
+        return Err("Refusing to migrate a non-disposable database in a mount test".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn mount_test_database_url_rejects_non_disposable_databases() {
+    for url in [
+        "postgres://u:p@host/linlang",
+        "postgres://u:p@host/linger",
+        "postgres://u:p@host/postgres",
+        "postgres://u:p@host/linlang_ci_test",
+        "postgres://u:p@host/linger_live_test",
+        "postgres://test:guard@host/media?application_name=tmp",
+    ] {
+        assert!(validate_disposable_test_db_url(url).is_err(), "{url}");
+    }
+    assert!(validate_disposable_test_db_url("postgres://u:p@host/linlang_test").is_ok());
+    assert_eq!(
+        validate_disposable_test_db_url("postgres://u:p@host/linlang_guard_test"),
+        Ok(())
+    );
+}
+
 async fn mount_test_state() -> anyhow::Result<(tempfile::TempDir, AppState)> {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    validate_disposable_test_db_url(&database_url).map_err(anyhow::Error::msg)?;
     let pool = create_pool(&database_url, 4).await?;
     run_migrations(&pool).await?;
 
     let temp = tempfile::tempdir()?;
-    let config = server_test_config(database_url, temp.path().join("data"));
+    let config = server_test_config(&temp.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (state, _activity_rx, _progress_rx) = AppState::new(pool, config, fs_event_tx, None);
     Ok((temp, state))
@@ -1643,6 +1787,68 @@ async fn realtime_single_file_delete_burst_trips_circuit_breaker() -> anyhow::Re
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn full_scan_respects_tripped_realtime_delete_breaker_below_min_items() -> anyhow::Result<()>
+{
+    let (temp, state) = mount_test_state().await?;
+    let lib_root = temp.path().join("Movies");
+    let dropped = lib_root.join("Dropped");
+    let mut paths = mount_movie_paths(&dropped, 59);
+    paths.push(lib_root.join("Surviving").join("Survivor (2024).mkv"));
+    let library_id =
+        seed_mount_test_library_and_movies(&state.db, &lib_root, &json!({}), &paths).await?;
+    tokio::fs::remove_dir_all(dropped).await?;
+
+    let mount_protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+    let is_tripped = || {
+        mount_protection
+            .lock()
+            .unwrap()
+            .delete_breaker
+            .is_tripped(library_id, std::time::Instant::now())
+    };
+    let pending_scans = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let scan_notify = tokio::sync::Notify::new();
+    let (del_tx, _del_rx) = mpsc::channel(16);
+    let mut retries = std::collections::VecDeque::new();
+    for (index, path) in paths[..15].iter().enumerate() {
+        handle_deleted_fs_event(
+            &state,
+            Some(library_id),
+            path,
+            &pending_scans,
+            &scan_notify,
+            &del_tx,
+            &mut retries,
+            0,
+            &mount_protection,
+        )
+        .await;
+        assert_eq!(is_tripped(), index >= 12, "delete event {}", index + 1);
+    }
+    assert!(retries.is_empty());
+    let before_scan = count_library_physical_versions(&state.db, library_id).await?;
+    assert_eq!(before_scan, 48);
+
+    run_library_scan(
+        &state,
+        Some(library_id),
+        None,
+        true,
+        false,
+        None,
+        Some(&mount_protection),
+    )
+    .await?;
+    let remaining = count_library_physical_versions(&state.db, library_id).await?;
+    let still_tripped = is_tripped();
+    libraries::delete(&state.db, library_id).await?;
+    assert_eq!(remaining, 48);
+    assert!(still_tripped);
+    Ok(())
+}
+
 /// Fault-injection test: queue session activity and playback progress updates
 /// and immediately signal graceful shutdown before the periodic flush timers
 /// fire, verifying PostgreSQL receives both updates before worker exit.
@@ -1657,7 +1863,7 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let temp_dir = tempfile::tempdir().unwrap();
-    let config = server_test_config(database_url, temp_dir.path().join("data"));
+    let config = server_test_config(&temp_dir.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (state, activity_rx, progress_rx) = AppState::new(pool.clone(), config, fs_event_tx, None);
 
@@ -1803,12 +2009,14 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
 
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
-async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index() {
+async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index()
+-> anyhow::Result<()> {
     let db_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&db_url, 4).await.unwrap();
-    emby_db::pool::run_migrations(&pool).await.unwrap();
+    validate_disposable_test_db_url(&db_url).map_err(anyhow::Error::msg)?;
+    let pool = emby_db::pool::create_pool(&db_url, 4).await?;
+    emby_db::pool::run_migrations(&pool).await?;
 
     let temp = tempfile::tempdir().unwrap();
     let lib_root = temp.path().join("Movies");
@@ -1872,15 +2080,7 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
         insert_movie(p, format!("Drop {i}")).await;
     }
 
-    let config =
-        emby_core::config::AppConfig::from_env().unwrap_or_else(|_| emby_core::config::AppConfig {
-            database_url: db_url.clone(),
-            data_dir: temp.path().to_path_buf(),
-            cache_dir: temp.path().join("cache"),
-            config_dir: temp.path().join("config"),
-            transcode_dir: temp.path().join("transcode"),
-            ..emby_core::config::AppConfig::from_env().unwrap()
-        });
+    let config = server_test_config(temp.path(), db_url);
     let (fs_tx, _fs_rx) = mpsc::channel(16);
     let (state, _act_rx, _prog_rx) = AppState::new(pool.clone(), config, fs_tx, None);
     let (del_tx, mut del_rx) = mpsc::channel(256);
@@ -1930,6 +2130,7 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
     emby_db::repo::libraries::delete(&pool, library_id)
         .await
         .unwrap();
+    Ok(())
 }
 
 #[tokio::test]
@@ -2145,7 +2346,7 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     std::fs::write(&v1, b"fake-video-1080p").unwrap();
     std::fs::write(&v2, b"fake-video-2160p").unwrap();
 
-    let config = server_test_config(database_url, temp_dir.path().join("data"));
+    let config = server_test_config(&temp_dir.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (webhook_tx, mut webhook_rx) = mpsc::channel(128);
     let (state, _activity_rx, _progress_rx) =

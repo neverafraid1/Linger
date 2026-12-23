@@ -465,10 +465,6 @@ async fn upsert_device_info(
 }
 
 /// Axum middleware function for authentication.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
 pub async fn auth_middleware(
     State(state): State<AppState>,
     mut req: Request<Body>,
@@ -502,10 +498,7 @@ pub async fn auth_middleware(
         }
     };
 
-    tracing::debug!(
-        "auth_middleware: path={path}, token_prefix={}",
-        &token[..8.min(token.len())]
-    );
+    tracing::debug!(%path, "auth_middleware: authenticating request");
 
     // Look up session in cache first (fast path)
     // 注意：必须在 next.run 之前 drop DashMap 的 Ref，否则会死锁
@@ -563,238 +556,246 @@ pub async fn auth_middleware(
         }
     }
 
-    // Session not in cache — check API keys table
-    let api_key_result = emby_db::repo::api_keys::get_by_key(&state.db, &token).await;
+    match emby_db::repo::api_keys::get_by_key(&state.db, &token).await {
+        Ok(Some(key)) => authenticate_api_key(&state, req, next, token, key).await,
+        Ok(None) => authenticate_stored_session(&state, req, next, token).await,
+        Err(error) => error.into_response(),
+    }
+}
 
-    match api_key_result {
-        Ok(Some(api_key)) => {
-            // API key auth — treat as admin if no user_id
-            let user_id = api_key.user_id.unwrap_or(uuid::Uuid::nil());
-            let user_row = if user_id.is_nil() {
-                None
-            } else {
-                match emby_db::repo::users::get_by_id(&state.db, user_id).await {
-                    Ok(Some(user)) => Some(user),
-                    Ok(None) => {
-                        return (
-                            StatusCode::UNAUTHORIZED,
-                            Json(json!({
-                                "error_code": "Unauthorized",
-                                "message": "The API key user no longer exists."
-                            })),
-                        )
-                            .into_response();
-                    }
-                    Err(error) => return error.into_response(),
-                }
-            };
-            if user_row.as_ref().is_some_and(user_is_disabled) {
-                return disabled_user_response();
-            }
-            let is_admin = user_id.is_nil()
-                || user_row
-                    .as_ref()
-                    .map(|u| {
-                        u.policy
-                            .get("IsAdministrator")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-            let mut request_device = extract_device_info(&req);
-            if request_device.device_id == "unknown"
-                && let Some(reported_device_id) = api_key.reported_device_id.as_deref()
-            {
-                request_device.device_id = reported_device_id.to_string();
-            }
-            if request_device.client_name.is_none() {
-                request_device.client_name = Some(api_key.name.clone());
-            }
-            if request_device.device_name.is_none() {
-                request_device.device_name = api_key.device_name.clone();
-            }
-            if request_device.version.is_none() {
-                request_device.version = Some(api_key.app_version.clone());
-            }
-            if request_device.remote_end_point.is_none() && !api_key.ip_address.is_empty() {
-                request_device.remote_end_point = Some(api_key.ip_address.clone());
-            }
-            match device_is_disabled(&state, &request_device.device_id).await {
-                Ok(true) => return disabled_device_response(),
-                Err(error) => return error.into_response(),
-                Ok(false) => {}
-            }
-            if user_row.as_ref().is_some_and(|user| {
-                !user_policy_allows_device(&user.policy, &request_device.device_id)
-            }) {
-                return invalid_or_expired_access_token_response();
-            }
-            let user_name = user_row.as_ref().map(|row| row.name.as_str());
-            if let Err(error) =
-                upsert_device_info(&state, user_id, user_name, &request_device).await
-            {
-                return error.into_response();
-            }
-            let session_id = api_key_session_id(&token, &request_device.device_id);
-            if request_device.device_id != "unknown"
-                && let Err(error) = emby_db::repo::sessions::insert(
-                    &state.db,
-                    &session_id,
-                    (!user_id.is_nil()).then_some(user_id),
-                    &request_device.device_id,
-                    request_device.device_name.as_deref(),
-                    request_device.client_name.as_deref(),
-                    request_device.version.as_deref(),
-                    request_device.version.as_deref(),
-                    request_device.remote_end_point.as_deref(),
-                    &json!({}),
+async fn authenticate_api_key(
+    state: &AppState,
+    mut req: Request<Body>,
+    next: Next,
+    token: String,
+    api_key: emby_db::models::ApiKeyRow,
+) -> Response {
+    // API key auth — treat as admin if no user_id
+    let user_id = api_key.user_id.unwrap_or(uuid::Uuid::nil());
+    let user_row = if user_id.is_nil() {
+        None
+    } else {
+        match emby_db::repo::users::get_by_id(&state.db, user_id).await {
+            Ok(Some(user)) => Some(user),
+            Ok(None) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "error_code": "Unauthorized",
+                        "message": "The API key user no longer exists."
+                    })),
                 )
-                .await
-            {
-                return error.into_response();
+                    .into_response();
             }
-            if let Err(error) = emby_db::repo::api_keys::touch_last_used(&state.db, &token).await {
-                return error.into_response();
-            }
+            Err(error) => return error.into_response(),
+        }
+    };
+    if user_row.as_ref().is_some_and(user_is_disabled) {
+        return disabled_user_response();
+    }
+    let is_admin = user_id.is_nil()
+        || user_row
+            .as_ref()
+            .map(|u| {
+                u.policy
+                    .get("IsAdministrator")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+    let mut request_device = extract_device_info(&req);
+    if request_device.device_id == "unknown"
+        && let Some(reported_device_id) = api_key.reported_device_id.as_deref()
+    {
+        request_device.device_id = reported_device_id.to_string();
+    }
+    if request_device.client_name.is_none() {
+        request_device.client_name = Some(api_key.name.clone());
+    }
+    if request_device.device_name.is_none() {
+        request_device.device_name = api_key.device_name.clone();
+    }
+    if request_device.version.is_none() {
+        request_device.version = Some(api_key.app_version.clone());
+    }
+    if request_device.remote_end_point.is_none() && !api_key.ip_address.is_empty() {
+        request_device.remote_end_point = Some(api_key.ip_address.clone());
+    }
+    match device_is_disabled(state, &request_device.device_id).await {
+        Ok(true) => return disabled_device_response(),
+        Err(error) => return error.into_response(),
+        Ok(false) => {}
+    }
+    if user_row
+        .as_ref()
+        .is_some_and(|user| !user_policy_allows_device(&user.policy, &request_device.device_id))
+    {
+        return invalid_or_expired_access_token_response();
+    }
+    let user_name = user_row.as_ref().map(|row| row.name.as_str());
+    if let Err(error) = upsert_device_info(state, user_id, user_name, &request_device).await {
+        return error.into_response();
+    }
+    let session_id = api_key_session_id(&token, &request_device.device_id);
+    if request_device.device_id != "unknown"
+        && let Err(error) = emby_db::repo::sessions::insert(
+            &state.db,
+            &session_id,
+            (!user_id.is_nil()).then_some(user_id),
+            &request_device.device_id,
+            request_device.device_name.as_deref(),
+            request_device.client_name.as_deref(),
+            request_device.version.as_deref(),
+            request_device.version.as_deref(),
+            request_device.remote_end_point.as_deref(),
+            &json!({}),
+        )
+        .await
+    {
+        return error.into_response();
+    }
+    if let Err(error) = emby_db::repo::api_keys::touch_last_used(&state.db, &token).await {
+        return error.into_response();
+    }
 
-            state
-                .cache_session(
-                    token.clone(),
-                    emby_core::state::SessionCache {
-                        session_id: session_id.clone(),
-                        user_id,
-                        device_id: request_device.device_id.clone(),
-                        is_admin,
-                        is_api_key: true,
-                        client_name: request_device.client_name.clone(),
-                        device_name: request_device.device_name.clone(),
-                    },
-                )
-                .await;
-
-            req.extensions_mut().insert(AuthenticatedUser {
+    state
+        .cache_session(
+            token.clone(),
+            emby_core::state::SessionCache {
+                session_id: session_id.clone(),
                 user_id,
+                device_id: request_device.device_id.clone(),
                 is_admin,
                 is_api_key: true,
-                device_id: request_device.device_id,
-                client_name: request_device.client_name,
-                token: token.clone(),
-                session_id,
-            });
+                client_name: request_device.client_name.clone(),
+                device_name: request_device.device_name.clone(),
+            },
+        )
+        .await;
 
-            next.run(req).await
-        }
-        Ok(None) => {
-            // Check DB sessions as fallback (for tokens not yet in memory cache)
-            match emby_db::repo::sessions::get_by_token(&state.db, &token).await {
-                Ok(Some(session_row)) if session_row.is_active => {
-                    let _ = state.activity_tx.try_send(session_row.id.clone());
+    req.extensions_mut().insert(AuthenticatedUser {
+        user_id,
+        is_admin,
+        is_api_key: true,
+        device_id: request_device.device_id,
+        client_name: request_device.client_name,
+        token,
+        session_id,
+    });
 
-                    // Load user to get admin status and device owner metadata.
-                    let session_user_id = session_row.user_id.unwrap_or_else(uuid::Uuid::nil);
-                    let user_row = match session_row.user_id {
-                        Some(user_id) => {
-                            match emby_db::repo::users::get_by_id(&state.db, user_id).await {
-                                Ok(Some(user)) => Some(user),
-                                Ok(None) => {
-                                    return (
-                                        StatusCode::UNAUTHORIZED,
-                                        Json(json!({
-                                            "error_code": "Unauthorized",
-                                            "message": "The session user no longer exists."
-                                        })),
-                                    )
-                                        .into_response();
-                                }
-                                Err(error) => return error.into_response(),
-                            }
-                        }
-                        None => None,
-                    };
-                    if user_row.as_ref().is_some_and(user_is_disabled) {
-                        return disabled_user_response();
-                    }
-                    if user_row.as_ref().is_some_and(|user| {
-                        !user_policy_allows_device(&user.policy, &session_row.device_id)
-                    }) {
-                        return invalid_or_expired_access_token_response();
-                    }
-                    match device_is_disabled(&state, &session_row.device_id).await {
-                        Ok(true) => return disabled_device_response(),
-                        Err(error) => return error.into_response(),
-                        Ok(false) => {}
-                    }
-                    let is_admin = user_row
-                        .as_ref()
-                        .map(|u| {
-                            u.policy
-                                .get("IsAdministrator")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(false);
+    next.run(req).await
+}
 
-                    // Cache the session
-                    state
-                        .cache_session(
-                            token.clone(),
-                            emby_core::state::SessionCache {
-                                session_id: session_row.id.clone(),
-                                user_id: session_user_id,
-                                device_id: session_row.device_id.clone(),
-                                is_admin,
-                                is_api_key: false,
-                                client_name: session_row.client_name.clone(),
-                                device_name: session_row.device_name.clone(),
-                            },
-                        )
-                        .await;
+async fn authenticate_stored_session(
+    state: &AppState,
+    mut req: Request<Body>,
+    next: Next,
+    token: String,
+) -> Response {
+    let session_row = match emby_db::repo::sessions::get_by_token(&state.db, &token).await {
+        Ok(Some(session)) if session.is_active => session,
+        Ok(_) => return invalid_or_expired_access_token_response(),
+        Err(error) => return error.into_response(),
+    };
+    let _ = state.activity_tx.try_send(session_row.id.clone());
 
-                    let mut request_device = extract_device_info(&req);
-                    request_device.device_id = session_row.device_id.clone();
-                    if request_device.client_name.is_none() {
-                        request_device.client_name = session_row.client_name.clone();
-                    }
-                    if request_device.device_name.is_none() {
-                        request_device.device_name = session_row.device_name.clone();
-                    }
-                    if request_device.version.is_none() {
-                        request_device.version = session_row
-                            .app_version
-                            .clone()
-                            .or_else(|| session_row.client_version.clone());
-                    }
-                    if request_device.remote_end_point.is_none() {
-                        request_device.remote_end_point = session_row.remote_end_point.clone();
-                    }
-                    if let Err(error) = upsert_device_info(
-                        &state,
-                        session_user_id,
-                        user_row.as_ref().map(|row| row.name.as_str()),
-                        &request_device,
-                    )
-                    .await
-                    {
-                        return error.into_response();
-                    }
-                    req.extensions_mut().insert(AuthenticatedUser {
-                        user_id: session_user_id,
-                        is_admin,
-                        is_api_key: false,
-                        device_id: session_row.device_id,
-                        client_name: session_row.client_name.or(request_device.client_name),
-                        token: token.clone(),
-                        session_id: session_row.id,
-                    });
-
-                    next.run(req).await
-                }
-                Ok(_) => invalid_or_expired_access_token_response(),
-                Err(error) => error.into_response(),
+    // Load user to get admin status and device owner metadata.
+    let session_user_id = session_row.user_id.unwrap_or_else(uuid::Uuid::nil);
+    let user_row = match session_row.user_id {
+        Some(user_id) => match emby_db::repo::users::get_by_id(&state.db, user_id).await {
+            Ok(Some(user)) => Some(user),
+            Ok(None) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "error_code": "Unauthorized",
+                        "message": "The session user no longer exists."
+                    })),
+                )
+                    .into_response();
             }
-        }
-        Err(e) => e.into_response(),
+            Err(error) => return error.into_response(),
+        },
+        None => None,
+    };
+    if user_row.as_ref().is_some_and(user_is_disabled) {
+        return disabled_user_response();
     }
+    if user_row
+        .as_ref()
+        .is_some_and(|user| !user_policy_allows_device(&user.policy, &session_row.device_id))
+    {
+        return invalid_or_expired_access_token_response();
+    }
+    match device_is_disabled(state, &session_row.device_id).await {
+        Ok(true) => return disabled_device_response(),
+        Err(error) => return error.into_response(),
+        Ok(false) => {}
+    }
+    let is_admin = user_row
+        .as_ref()
+        .map(|u| {
+            u.policy
+                .get("IsAdministrator")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+
+    // Cache the session
+    state
+        .cache_session(
+            token.clone(),
+            emby_core::state::SessionCache {
+                session_id: session_row.id.clone(),
+                user_id: session_user_id,
+                device_id: session_row.device_id.clone(),
+                is_admin,
+                is_api_key: false,
+                client_name: session_row.client_name.clone(),
+                device_name: session_row.device_name.clone(),
+            },
+        )
+        .await;
+
+    let mut request_device = extract_device_info(&req);
+    request_device.device_id = session_row.device_id.clone();
+    if request_device.client_name.is_none() {
+        request_device.client_name = session_row.client_name.clone();
+    }
+    if request_device.device_name.is_none() {
+        request_device.device_name = session_row.device_name.clone();
+    }
+    if request_device.version.is_none() {
+        request_device.version = session_row
+            .app_version
+            .clone()
+            .or_else(|| session_row.client_version.clone());
+    }
+    if request_device.remote_end_point.is_none() {
+        request_device.remote_end_point = session_row.remote_end_point.clone();
+    }
+    if let Err(error) = upsert_device_info(
+        state,
+        session_user_id,
+        user_row.as_ref().map(|row| row.name.as_str()),
+        &request_device,
+    )
+    .await
+    {
+        return error.into_response();
+    }
+    req.extensions_mut().insert(AuthenticatedUser {
+        user_id: session_user_id,
+        is_admin,
+        is_api_key: false,
+        device_id: session_row.device_id,
+        client_name: session_row.client_name.or(request_device.client_name),
+        token,
+        session_id: session_row.id,
+    });
+
+    next.run(req).await
 }
 
 #[cfg(test)]
@@ -860,6 +861,55 @@ mod tests {
         assert_eq!(device.client_name.as_deref(), Some("Sakura BOT"));
         assert_eq!(device.version.as_deref(), Some("1.0.0"));
         assert_eq!(device.remote_end_point.as_deref(), Some("192.0.2.10"));
+    }
+
+    #[tokio::test]
+    async fn auth_middleware_handles_multibyte_utf8_token_without_panicking() {
+        use axum::{Router, middleware, routing::get};
+        use emby_core::config::AppConfig;
+        use tower::ServiceExt;
+
+        let config = AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 2,
+            redis_url: None,
+            redis_key_prefix: "test".into(),
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "auth-test".into(),
+            web_dir: None,
+        };
+        // A closed pool gives a deterministic database error without a live server.
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        pool.close().await;
+        let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(1);
+        let (state, _activity_rx, _progress_rx) = AppState::new(pool, config, fs_tx, None);
+        let app = Router::new()
+            .route("/Items", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(state, auth_middleware));
+
+        let token = "密钥测试令牌";
+        let request = Request::builder()
+            .uri(format!("/Items?api_key={}", urlencoding::encode(token)))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(extract_token(&request).as_deref(), Some(token));
+        assert!(!token.is_char_boundary(8));
+
+        // Exercise the debug event that previously sliced the token at byte 8.
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

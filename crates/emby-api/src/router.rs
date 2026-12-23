@@ -8,6 +8,7 @@ use axum::{
     middleware,
     response::{IntoResponse, Redirect, Response},
 };
+use emby_core::redaction::is_sensitive_query_key;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::classify::ServerErrorsFailureClass;
 use tower_http::compression::{CompressionLayer, Predicate};
@@ -53,37 +54,14 @@ fn redact_query(query: &str) -> String {
 /// the complete parameter when it embeds a credential assignment too, instead
 /// of relying only on the outer query key.
 fn contains_sensitive_assignment(value: &str) -> bool {
-    let value = value.to_ascii_lowercase();
-    [
-        "api_key",
-        "apikey",
-        "token",
-        "access_token",
-        "accesstoken",
-        "x-emby-token",
-        "x-mediabrowser-token",
-        "pw",
-        "password",
-        "currentpw",
-        "newpw",
-        "currentpassword",
-        "newpassword",
-        "pin",
-        "secret",
-    ]
-    .iter()
-    .any(|key| {
-        value.match_indices(key).any(|(index, _)| {
-            matches!(
-                value[index + key.len()..]
-                    .trim_start_matches(|character: char| {
-                        character.is_ascii_whitespace() || matches!(character, '\'' | '\"')
-                    })
-                    .chars()
-                    .next(),
-                Some('=' | ':')
-            )
-        })
+    value.match_indices(['=', ':']).any(|(index, _)| {
+        let prefix = value[..index]
+            .trim_end_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '\'' | '"'));
+        let key = prefix
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+            .next()
+            .unwrap_or_default();
+        is_sensitive_query_key(key)
     })
 }
 
@@ -98,27 +76,6 @@ fn redact_path(path: &str) -> String {
         }
     }
     segments.join("/")
-}
-
-fn is_sensitive_query_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "api_key"
-            | "apikey"
-            | "token"
-            | "access_token"
-            | "accesstoken"
-            | "x-emby-token"
-            | "x-mediabrowser-token"
-            | "pw"
-            | "password"
-            | "currentpw"
-            | "newpw"
-            | "currentpassword"
-            | "newpassword"
-            | "pin"
-            | "secret"
-    )
 }
 
 const MIN_GZIP_RESPONSE_BYTES: u64 = 512;
@@ -440,6 +397,14 @@ mod tests {
         assert_eq!(
             redact_query("api%5Fkey=secret&name=value&Password=hunter2&Pw=old&NewPw=new&Pin=1234"),
             "api%5Fkey=***&name=value&Password=***&Pw=***&NewPw=***&Pin=***"
+        );
+    }
+
+    #[test]
+    fn query_redaction_covers_all_shared_sensitive_keys() {
+        assert_eq!(
+            redact_query("refresh_token=s1&X-Amz-Signature=s2&client_secret=s3&limit=10"),
+            "refresh_token=***&X-Amz-Signature=***&client_secret=***&limit=10"
         );
     }
 

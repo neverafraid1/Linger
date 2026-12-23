@@ -21,6 +21,24 @@ fn might_contain_secret(input: &str) -> bool {
                 .any(|s| s.eq_ignore_ascii_case(PATH)))
 }
 
+// Keep the raw log matcher and decoded API query keys in sync. Accept compact
+// Emby spellings as well as literal and URL-encoded separators.
+macro_rules! sensitive_query_keys {
+    () => {
+        concat!(
+            r"(?:api(?:[-_]|%5f|%2d)?key|x(?:[-_]|%5f|%2d)(?:emby|mediabrowser)(?:[-_]|%5f|%2d)token|",
+            r"token|(?:access|refresh)(?:[-_]|%5f|%2d)?token|(?:current|new)?(?:[-_]|%5f|%2d)?(?:password|pw)|",
+            r"pin|secret|client(?:[-_]|%5f|%2d)?secret|sign|signature|auth|key|k|cookie|",
+            r"x(?:[-_]|%5f|%2d)amz(?:[-_]|%5f|%2d)(?:signature|credential|security(?:[-_]|%5f|%2d)token))"
+        )
+    };
+}
+
+pub fn is_sensitive_query_key(key: &str) -> bool {
+    pattern!(concat!(r"(?i)\A", sensitive_query_keys!(), r"\z"))
+        .is_none_or(|regex| regex.is_match(key))
+}
+
 pub fn redact_log_text(input: &str) -> Cow<'_, str> {
     if !might_contain_secret(input) {
         return Cow::Borrowed(input);
@@ -39,45 +57,51 @@ pub fn redact_log_text(input: &str) -> Cow<'_, str> {
         };
     }
 
+    // Consume complete JSON strings before touching escaped credentials inside them.
+    mask!(
+        concat!(
+            r#"(?i)("(?:authorization|set[-_]?cookie|tmdb[-_]?api[-_]?key|webhook[-_]?secret|"#,
+            sensitive_query_keys!(),
+            r#")"\s*:\s*)"(?:\\.|[^"\\])*""#
+        ),
+        r#"${1}"[REDACTED]""#
+    );
     mask!(
         r#"(?i)\b((?:https?|rtmps?|rtsps?|postgres(?:ql)?|rediss?|socks5h?|ftp)://)[^/\s@'"]*:[^/\s@'"]*@"#,
         "${1}***@"
     );
     mask!(r#"(?i)(/Auth/Keys/)[^/\s?&#'"]+"#, "${1}[REDACTED]");
-    mask!(r"(?i)\b((?:Set-)?Cookie\s*:\s*)[^\r\n]+", "${1}[REDACTED]");
     mask!(
-        r#"(?i)\b(Authorization\s*[:=]\s*(?:Bearer|Basic)\s+)[^\s,;'"&]+"#,
+        r"(?i)\b((?:Set[-_])?Cookie\s*:\s*)[^\r\n]+",
         "${1}[REDACTED]"
     );
     mask!(
-        r#"(?i)\b(X-(?:Emby|MediaBrowser)-Token\s*:\s*)[^\s,;'"&]+"#,
+        r#"(?i)\b(Authorization\s*[:=]\s*(?:\\*")?(?:Bearer|Basic)\s+)[^\s,;'"&\\]+"#,
         "${1}[REDACTED]"
     );
     mask!(
-        r#"(?i)\b(Token\s*=\s*)"(?:\\.|[^"\\])*""#,
+        r#"(?i)\b((?:X-(?:Emby|MediaBrowser)-Token\s*[:=]|Token\s*=)\s*\\+")[^"\r\n]*?(\\+")"#,
+        "${1}[REDACTED]${2}"
+    );
+    mask!(
+        r#"(?i)\b((?:X-(?:Emby|MediaBrowser)-Token\s*[:=]|Token\s*=)\s*)"(?:\\.|[^"\\])*""#,
         r#"${1}"[REDACTED]""#
     );
-    mask!(r#"(?i)\b(Token\s*=\s*)[^\s,;'"&#<>)]+"#, "${1}[REDACTED]");
+    mask!(
+        r#"(?i)\b((?:X-(?:Emby|MediaBrowser)-Token\s*[:=]|Token\s*=)\s*)[^\s,;'"&#<>)\\]+"#,
+        "${1}[REDACTED]"
+    );
     mask!(
         concat!(
-            r"(?i)([?&](?:api(?:_|%5f)key|x-emby-token|x-mediabrowser-token|token|",
-            r"(?:access|refresh)(?:_|%5f)token|password|pw|newpw|pin|secret|client(?:_|%5f)secret|",
-            r"sign|signature|x-amz-signature|x-amz-credential|x-amz-security-token|",
-            r##"auth|key|k|cookie)=)[^&\s'"#<>)]*"##
+            r"(?i)((?:[?&]|\bquery=)",
+            sensitive_query_keys!(),
+            r##"=)[^&\s'"#<>)]*"##
         ),
         "${1}[REDACTED]"
     );
     mask!(
         r#"((?:^|[\s;,"'])(?:UID|CID|SEID|KID)=)[^;\s,"']+"#,
         "${1}[REDACTED]"
-    );
-    mask!(
-        concat!(
-            r#"(?i)("(?:api_?key|access_?token|refresh_?token|password|pw|new_?pw|current_?pw|"#,
-            r"secret|client_?secret|cookie|authorization|x-emby-token|x-mediabrowser-token|",
-            r#"tmdb_?api_?key|webhook_?secret)"\s*:\s*)"(?:\\.|[^"\\])*""#
-        ),
-        r#"${1}"[REDACTED]""#
     );
     // Cookie headers have already been masked, so only match cookie= here.
     mask!(
@@ -100,25 +124,61 @@ fn safe_prefix(buf: &[u8]) -> Option<usize> {
         Err(e) if e.error_len().is_none() => std::str::from_utf8(&buf[..e.valid_up_to()]).ok()?,
         Err(_) => return None,
     };
-    let target = text.len() - OVERLAP;
-    // Only capture whitespace outside cookies, quotes and multi-word assignments.
-    let boundaries = pattern!(
-        r#"(?i)\bcookie\s*:.*|"(?:\\.|[^"\\])*(?:"|\\?\z)|\s*[:=]\s*(?:(?:bearer|basic)\s+)?|(\s+)"#
-    )?;
+    let target = text.len().checked_sub(OVERLAP)?;
+    if target == 0 {
+        return None;
+    }
+    let boundaries =
+        pattern!(r#"(?i)"(?:\\.|[^"\\])*(?:"|\\?\z)|\s*[:=]\s*(?:(?:bearer|basic)\s+)?|(\s+)"#)?;
+    // Match assignments independently of quote parity. A stray inch mark in
+    // device=65" must never make a later quoted password look like plain text.
+    // Walk each set of protected spans once, even on whitespace-heavy lines.
+    let mut headers = pattern!(
+        r#"(?i)\b(?:(?:set[-_])?cookie\s*:[^\r\n]*|authorization\s*[:=]\s*(?:\\*")?(?:bearer|basic)\s+)"#
+    )?
+    .find_iter(text)
+    .peekable();
+    // Track every opening assignment, including one nested in an earlier
+    // malformed field. Escaped quotes never close an assignment prematurely.
+    let mut quotes = pattern!(r#"[:=]\s*\\*"|\\.|["\r\n]"#)?
+        .find_iter(text)
+        .peekable();
+    let mut in_assignment = false;
     let mut split = None;
     for space in boundaries.captures_iter(text).filter_map(|c| c.get(1)) {
-        if space.end() == text.len() {
+        let end = space.end();
+        if end == text.len() {
             break;
         }
-        if space.end() > target {
-            return split.or(Some(space.end()));
+        while let Some(mark) = quotes.next_if(|mark| mark.start() < end) {
+            match mark.as_str().as_bytes().first().copied() {
+                Some(b':' | b'=') => in_assignment = true,
+                Some(b'\\') => {}
+                _ => in_assignment = false,
+            }
         }
-        split = Some(space.end());
+        if in_assignment || inside_protected_span(&mut headers, end) {
+            continue;
+        }
+        if end > target {
+            return split.or(Some(end));
+        }
+        split = Some(end);
     }
     if split.is_none() && !might_contain_secret(text) && !text.contains(char::is_whitespace) {
         return Some(text.floor_char_boundary(target));
     }
     split
+}
+
+fn inside_protected_span<'a>(
+    spans: &mut std::iter::Peekable<impl Iterator<Item = regex::Match<'a>>>,
+    end: usize,
+) -> bool {
+    while spans.peek().is_some_and(|span| span.end() < end) {
+        spans.next();
+    }
+    spans.peek().is_some_and(|span| span.start() < end)
 }
 
 pub struct RedactingLineWriter<W: Write> {
@@ -222,6 +282,45 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_query_keys_match_router_and_log_spellings() {
+        for key in [
+            "API-KEY",
+            "X_Emby_Token",
+            "X_MediaBrowser_Token",
+            "AccessToken",
+            "Refresh-Token",
+            "Client_Secret",
+            "New_Pw",
+            "CurrentPassword",
+            "X_Amz_Credential",
+            "X-Amz-Security_Token",
+            "k",
+            "cookie",
+        ] {
+            assert!(is_sensitive_query_key(key), "{key}");
+            let query = format!("query={key}=SAMPLE&limit=10");
+            assert_eq!(
+                redact_log_text(&query),
+                format!("query={key}=[REDACTED]&limit=10")
+            );
+        }
+        assert!(!is_sensitive_query_key("display_key"));
+    }
+
+    #[test]
+    fn redacts_tracing_query_fields_without_leading_question_mark() {
+        for input in [
+            "query=refresh_token=SAMPLE&limit=10",
+            "query=X-Amz-Signature=SAMPLE&limit=10",
+            "query=client_secret=SAMPLE&limit=10",
+        ] {
+            let redacted = redact_log_text(input);
+            assert!(!redacted.contains("SAMPLE"), "{redacted}");
+            assert!(redacted.contains("limit=10"), "{redacted}");
+        }
+    }
+
+    #[test]
     fn redacts_api_key_paths_auth_headers_cookies_and_json_fields() {
         for (input, expected) in [
             (
@@ -260,6 +359,38 @@ mod tests {
     }
 
     #[test]
+    fn redacts_escaped_json_quoted_headers_and_set_cookie() {
+        let json = r#"{"authorization":"MediaBrowser Client=\"Infuse\", Token=\"SAMPLE\""}"#;
+        assert_eq!(redact_log_text(json), r#"{"authorization":"[REDACTED]"}"#);
+
+        let auth = r#"MediaBrowser Client="Infuse", Token="SAMPLE""#;
+        let debug_auth = format!("authorization={auth:?}");
+        for (input, secret) in [
+            (debug_auth.as_str(), "SAMPLE"),
+            (
+                r#"authorization="MediaBrowser Token=\\"SAMPLE\\"""#,
+                "SAMPLE",
+            ),
+            (r#"Authorization: "Bearer eyJ.abc.def""#, "eyJ.abc.def"),
+            (r#"X-Emby-Token: "tok123""#, "tok123"),
+            (r#"X-MediaBrowser-Token: "tok456""#, "tok456"),
+            (r#"{"set-cookie": "session=abc; HttpOnly"}"#, "session=abc"),
+        ] {
+            let redacted = redact_log_text(input);
+            assert!(!redacted.contains(secret), "{redacted}");
+        }
+
+        let bearer = redact_log_text(r#"authorization="Bearer eyJ.abc.def""#);
+        assert!(
+            matches!(
+                bearer.as_ref(),
+                r#"authorization="Bearer [REDACTED]""# | r#"authorization="[REDACTED]""#
+            ),
+            "{bearer}"
+        );
+    }
+
+    #[test]
     fn redaction_preserves_benign_logs_and_mediabrowser_client_metadata() {
         let benign = concat!(
             "2026-12-23T12:00:00Z INFO emby_server: Scanning /media/电影/千与千寻 (2001)/",
@@ -273,6 +404,48 @@ mod tests {
             redact_log_text(auth),
             r#"Authorization: MediaBrowser Client="Infuse", Device="AppleTV", Token="[REDACTED]""#
         );
+    }
+
+    #[test]
+    fn redacting_line_writer_does_not_split_quoted_secret_after_unmatched_quote() -> io::Result<()>
+    {
+        let mut line = "x".repeat(261_544);
+        line.push_str(r#" device=65" password="alpha beta" payload="#);
+        line.push_str(&"y".repeat(720));
+        line.push('\n');
+
+        let mut output = Vec::new();
+        {
+            let mut writer = RedactingLineWriter::new(&mut output);
+            writer.write_all(line.as_bytes())?;
+        }
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("alpha"));
+        assert!(!output.contains("beta"));
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_whitespace_cannot_expose_the_tail_of_a_secret() -> io::Result<()> {
+        for prefix in [
+            "Cookie: session=alpha; beta",
+            "Set-Cookie: session=alpha; beta",
+            r#"Authorization: "Bearer beta"#,
+            r#"authorization="Basic beta"#,
+            r#"device="65 password="alpha beta"#,
+            r#"device=65" password=\"alpha beta"#,
+        ] {
+            let line = format!("{prefix}{}\nok\n", "x".repeat(MAX_LINE_BUFFER_BYTES));
+            let mut output = Vec::new();
+            RedactingLineWriter::new(&mut output).write_all(line.as_bytes())?;
+            let text = String::from_utf8_lossy(&output);
+            assert!(
+                !text.contains("alpha") && !text.contains("beta"),
+                "{prefix}"
+            );
+            assert!(text.ends_with("[REDACTED]\nok\n"), "{prefix}");
+        }
+        Ok(())
     }
 
     #[test]

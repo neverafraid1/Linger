@@ -64,7 +64,11 @@ def lex(source: str) -> tuple[list[str], list[int], dict[int, int]]:
                 inline = source[start:match.start()].strip()
                 markers[line if inline else line + 1] = len(words)
         else:
-            words.append('""' if match["literal"] else word.removeprefix("r#"))
+            if match["literal"]:
+                # A lint reason needs an actual, nonempty string literal.
+                value = word.partition('"')[2].rpartition('"')[0]
+                word = '""' if word.startswith(('"', 'r')) and value.strip() else "<literal>"
+            words.append(word.removeprefix("r#"))
             lines.append(line)
         line += source.count("\n", match.start(), pos)
     return words, lines, markers
@@ -144,13 +148,24 @@ def forbidden_lints(attr: list[str], module: bool) -> Iterator[str]:
         if not test_only(next(args, [])):
             for nested in args:
                 yield from forbidden_lints(nested, module)
-    elif attr[:2] == ["allow", "("]:
+    elif attr[:2] in (["allow", "("], ["expect", "("]):
+        reason = ["reason", "=", '""'] in arguments(attr)
         for lint in LINT.findall(" ".join(attr)):
-            if module or lint == "unwrap_used":
+            if module or lint == "unwrap_used" or (lint == "expect_used" and not reason):
                 yield lint
 
 
-def paths(words: list[str], pairs: dict[int, int], i: int, prefix: str = "") -> Iterator[str]:
+def is_module(words: list[str], pairs: dict[int, int], i: int) -> bool:
+    if words[i:i + 1] == ["pub"]:
+        i += 1
+        if words[i:i + 1] == ["("] and i in pairs:
+            i = pairs[i] + 1
+    return words[i:i + 1] == ["mod"]
+
+
+def paths(
+    words: list[str], pairs: dict[int, int], i: int, prefix: str = ""
+) -> Iterator[tuple[str, str]]:
     """Expand nested use trees, including use std::{fs, net::{TcpStream, ...}}."""
     while i + 1 < len(words) and words[i + 1] == "::":
         prefix += words[i] + "::"
@@ -163,31 +178,107 @@ def paths(words: list[str], pairs: dict[int, int], i: int, prefix: str = "") -> 
                 j = pairs.get(j, j) + 1
             j += 1
     elif i < len(words):
-        yield prefix + words[i]
+        path = prefix.rstrip(":") if words[i] == "self" else prefix + words[i]
+        alias = path.split("::")[-1]
+        if i + 2 < len(words) and words[i + 1] == "as":
+            alias = words[i + 2]
+        yield path, alias
 
 
-def is_path_method(words: list[str], i: int, scope: int) -> bool:
+def module_imports(
+    words: list[str], pairs: dict[int, int], start: int, end: int
+) -> dict[str, str]:
+    """Resolve imports across the whole block, including uses before declarations."""
+    aliases = {}
+    i = start
+    while i < end:
+        if words[i] == "#":
+            item, attrs = attributes(words, pairs, i)
+            if any(test_only(attr) for _, _, attr in attrs):
+                i = skip_test_item(words, pairs, item, attrs[0][1])
+                continue
+        if words[i] == "use":
+            root = i + 1
+            if words[root:root + 1] == ["::"]:
+                root += 1
+            for path, alias in paths(words, pairs, root):
+                if alias != "_":
+                    aliases[alias] = path
+        i = pairs.get(i, i) + 1
+    return aliases
+
+
+def metadata_predicate(words: list[str], pairs: dict[int, int], scope: int, i: int) -> bool:
+    """Only exempt the binding inside the metadata combinator's own closure."""
+    for start in range(i - 2, scope, -1):
+        if words[start] != "(" or pairs.get(start, -1) <= i:
+            continue
+        if words[start - 1] not in {"is_ok_and", "is_some_and", "map", "filter", "and_then"}:
+            continue
+        arg = start + 1
+        if words[arg] == "move":
+            arg += 1
+        if words[arg:arg + 3] != ["|", words[i - 2], "|"]:
+            continue
+        # Walk back over result adapters without skipping a type-changing map.
+        dot = start - 2
+        while words[dot - 4:dot] in ([".", "ok", "(", ")"], [".", "as_ref", "(", ")"]):
+            dot -= 4
+        if words[dot - 2:dot] == [".", "await"]:
+            dot -= 2
+        if words[dot - 1:dot + 1] != [")", "."]:
+            return False
+        return any(
+            pairs.get(opener) == dot - 1
+            and words[opener - 1] in {"file_type", "metadata", "symlink_metadata"}
+            for opener in range(dot - 2, scope, -1)
+        )
+    return False
+
+
+def timed_metadata(words: list[str], pairs: dict[int, int], scope: int, i: int) -> bool:
+    """Recognize an async file operation passed directly to a timeout."""
+    end = i + 3
+    if words[end:end + 1] == [","]:
+        end += 1
+    if words[end:end + 3] != [")", ".", "await"]:
+        return False
+    for start in range(i - 2, scope, -1):
+        if pairs.get(start) == end:
+            return words[start - 1] == "timeout" and words[i - 3] == ","
+    return False
+
+
+def is_path_method(words: list[str], pairs: dict[int, int], i: int, scope: int) -> bool:
     method = words[i]
     if words[i + 1:i + 3] != ["(", ")"]:
         return False
     after = words[i + 3:i + 5]
-    if after == [".", "await"]:
-        return False
-    if method == "metadata" and after == [".", "get"]:
-        return False  # FFmpeg stream tags
-    if method not in ("is_file", "is_dir"):
-        return True
-
     # These predicates also exist on in-memory Metadata, FileType and tar
     # EntryType. Account for common bindings and chained file_type() calls.
     receiver = words[i - 2]
     context = " ".join(words[scope:i - 1])
-    if receiver in (")", "?", "await"):
-        return not re.search(r"\b(file_type|metadata|symlink_metadata) \( [^;{}]*$", context)
     name = re.escape(receiver)
     typed = rf"\b{name} : (?:& (?:' \w+ )?(?:mut )?)?(?:std :: (?:fs|path) :: )?"
+    if method in ("is_file", "is_dir") and metadata_predicate(words, pairs, scope, i):
+        return False
     if re.search(typed + r"Path(?:Buf)?\b", context):
         return True
+    if after == [".", "await"]:
+        return False
+    if method == "metadata":
+        if after == [".", "get"]:
+            return False  # FFmpeg stream tags
+        if timed_metadata(words, pairs, scope, i):
+            async_file = (
+                typed + r"tokio :: fs :: (File|DirEntry)\b"
+                + rf"|\blet (?:mut )?{name} = tokio :: fs :: File ::"
+            )
+            return not re.search(async_file, context)
+    if method not in ("is_file", "is_dir"):
+        return True
+    if receiver in (")", "?", "await"):
+        return not re.search(r"\b(file_type|metadata|symlink_metadata) \( [^;{}]*$", context)
     return not (
         re.search(typed + r"(?:Metadata|FileType)\b", context)
         or re.search(r"(?:^|_)(?:meta|metadata|file_type|entry_type|ft|kind|m)$", receiver)
@@ -197,18 +288,26 @@ def is_path_method(words: list[str], i: int, scope: int) -> bool:
 
 
 def blocking_calls(
-    words: list[str], pairs: dict[int, int], i: int, scope: int
+    words: list[str], pairs: dict[int, int], i: int, scope: int, aliases: dict[str, str]
 ) -> Iterator[str]:
     word = words[i]
-    if word in ("std", "reqwest") and words[i + 1:i + 2] == ["::"]:
-        for path in paths(words, pairs, i):
+    if words[i + 1:i + 2] == ["::"] and word in ("std", "reqwest"):
+        for path, _ in paths(words, pairs, i):
             if path not in FS_TYPES and BLOCKING.match(path):
+                yield path
+    elif (
+        words[i + 1:i + 2] == ["::"]
+        and aliases.get(word) in {"std::thread", "std::process", "std::net"}
+        and (not i or words[i - 1] != "::")
+    ):
+        for path, _ in paths(words, pairs, i + 2, aliases[word] + "::"):
+            if BLOCKING.match(path):
                 yield path
     elif word in ("Path", "PathBuf") and words[i + 1:i + 2] == ["::"]:
         if i + 2 < len(words) and words[i + 2] in PATH_METHODS:
             yield f"{word}::{words[i + 2]}"
     elif word in PATH_METHODS and i >= 2 and words[i - 1] == ".":
-        if is_path_method(words, i, scope):
+        if is_path_method(words, pairs, i, scope):
             yield f".{word}()"
 
 
@@ -243,10 +342,17 @@ def check_source(source: str) -> Iterator[tuple[int, str, str]]:
     pairs = delimiter_pairs(words)
     # (start, end, allow blocking) for each enclosing fn or async block.
     scopes = [(0, len(words), False)]
+    imports = [(len(words), module_imports(words, pairs, 0, len(words)))]
     i = 0
     while i < len(words):
         while i >= scopes[-1][1]:
             scopes.pop()
+        while i >= imports[-1][0]:
+            imports.pop()
+        if words[i] == "{" and i in pairs:
+            local = module_imports(words, pairs, i + 1, pairs[i])
+            outer = imports[-1][1]
+            imports.append((pairs[i], outer | local if local else outer))
         if words[i] == "#":
             start, attrs = attributes(words, pairs, i)
             if attrs:
@@ -254,9 +360,9 @@ def check_source(source: str) -> Iterator[tuple[int, str, str]]:
                     i = skip_test_item(words, pairs, start, attrs[0][1])
                     continue
                 for pos, inner, attr in attrs:
-                    module = inner or "mod" in words[start:start + 5]
+                    module = inner or is_module(words, pairs, start)
                     for lint in forbidden_lints(attr, module):
-                        yield lines[pos], "clippy-allow", f"forbidden allow(clippy::{lint})"
+                        yield lines[pos], "clippy-allow", f"forbidden lint suppression: clippy::{lint}"
                 i = start
                 continue
 
@@ -266,7 +372,7 @@ def check_source(source: str) -> Iterator[tuple[int, str, str]]:
 
         scope, _, allowed = scopes[-1]
         if not allowed and lines[i] not in markers:
-            for call in blocking_calls(words, pairs, i, scope):
+            for call in blocking_calls(words, pairs, i, scope, imports[-1][1]):
                 yield lines[i], "blocking-io", f"{call} may block a Tokio worker"
         i += 1
 

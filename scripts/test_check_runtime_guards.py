@@ -58,6 +58,75 @@ class RuntimeGuardTests(unittest.TestCase):
             with self.subTest(call=call):
                 self.assert_violation(f"async fn handler() {{\n    let _ = {call};\n}}", 2)
 
+    def test_reports_blocking_calls_through_imported_std_modules(self) -> None:
+        for source in (
+            "use std::thread; fn f() { thread::sleep(d); }",
+            'use std::process; fn f() { let _ = process::Command::new("ls"); }',
+            'use std::net; fn f() { let _ = net::UdpSocket::bind("0.0.0.0:0"); }',
+        ):
+            with self.subTest(source=source):
+                self.assert_violation(source, 1)
+
+    def test_aliases_are_scoped_and_support_grouped_imports(self) -> None:
+        for binding, call in (
+            ("thread as worker", "worker::sleep(d)"),
+            ("process as child", 'child::Command::new("ls")'),
+            ("net::{self as sockets}", "sockets::TcpListener::bind(addr)"),
+            ("net as sockets", "sockets::TcpStream::connect(addr)"),
+        ):
+            self.assert_violation(f"use std::{{{binding}}};\nfn f() {{ {call}; }}", 2)
+        self.assert_violation("fn f() { worker::sleep(d); }\nuse std::thread as worker;", 1)
+        status, output = self.run_guard("""
+mod outer { use std::net; }
+use tokio::net;
+async fn f() { net::TcpListener::bind(addr).await; }
+""")
+        self.assertEqual(status, 0, output)
+
+    def test_metadata_exemptions_do_not_hide_path_checks(self) -> None:
+        for expression in (
+            "tokio::time::timeout(d, p.metadata()).await",
+            "tokio::fs::metadata(p).await.is_ok_and(|info| p.is_file())",
+            "tokio::fs::metadata(p).await.map(|_| p).is_ok_and(|value| value.is_dir())",
+            "tokio::fs::metadata(p).await.is_ok_and(|p| p.is_dir()); p.is_dir()",
+        ):
+            self.assert_violation(f"async fn f(p: &Path) {{ {expression}; }}", 1)
+        status, output = self.run_guard("""
+async fn f(p: &Path) {
+    tokio::fs::metadata(p).await.ok().is_some_and(|details| { details.is_file() });
+    let handle = tokio::fs::File::open(p).await?;
+    tokio::time::timeout(d, handle.metadata()).await;
+}
+""")
+        self.assertEqual(status, 0, output)
+
+    def test_lint_reasons_and_restricted_module_visibility(self) -> None:
+        for attribute in ("allow", "expect"):
+            suppression = f'#[{attribute}(clippy::expect_used, reason = "static regex")]'
+            self.assert_violation(f"{suppression} pub(in crate::outer) mod inner {{}}", 1)
+            self.assert_violation(f'#[{attribute}(clippy::expect_used, reason = "")] fn f() {{}}', 1)
+            status, output = self.run_guard(f"{suppression} pub(in crate::outer) fn f() {{}}")
+            self.assertEqual(status, 0, output)
+
+    def test_allows_async_metadata_in_predicates_and_timeouts(self) -> None:
+        for source in (
+            "async fn f(p: &Path) { let _ = tokio::fs::metadata(p).await.is_ok_and(|info| info.is_dir()); }",
+            "async fn f(file: tokio::fs::File) { let _ = tokio::time::timeout(d, file.metadata()).await; }",
+        ):
+            with self.subTest(source=source):
+                status, output = self.run_guard(source)
+                self.assertEqual(status, 0, output)
+
+    def test_reports_forbidden_function_lint_suppressions(self) -> None:
+        for source in (
+            "pub(in crate::outer) mod inner { #[allow(clippy::expect_used)] fn f() {} }",
+            '#[expect(clippy::unwrap_used, reason = "no")] fn f() {}',
+            "#[allow(clippy::expect_used)] fn f() {}",
+            "#[expect(clippy::expect_used)] fn f() {}",
+        ):
+            with self.subTest(source=source):
+                self.assert_violation(source, 1)
+
     def test_reports_forbidden_clippy_allows(self) -> None:
         for attribute in (
             "#![allow(clippy::unwrap_used)]",

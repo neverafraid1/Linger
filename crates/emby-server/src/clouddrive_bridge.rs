@@ -383,7 +383,9 @@ async fn dispatch_cloud_change(
                         continue;
                     }
                     if matches!(event.kind, FsEventKind::Modified)
-                        && !tokio::fs::try_exists(&event.path).await.unwrap_or(false)
+                        && !crate::mount_guard::probe_path_exists(&event.path)
+                            .await
+                            .unwrap_or(false)
                     {
                         continue;
                     }
@@ -493,7 +495,10 @@ async fn handle_delete(
             }
         }
         FileDeleteAction::RefreshParent(parent_dir) => {
-            if tokio::fs::try_exists(&parent_dir).await.unwrap_or(false) {
+            if crate::mount_guard::probe_path_exists(&parent_dir)
+                .await
+                .unwrap_or(false)
+            {
                 for lib in matched {
                     let roots = configured_library_root_paths(&lib.paths);
                     let target = if roots.iter().any(|root| root == &parent_dir) {

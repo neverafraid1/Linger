@@ -6,10 +6,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use emby_core::error::AppResult;
 use tokio::sync::{Semaphore, mpsc, watch};
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::formats::{is_media_file, is_nfo_file, is_subtitle_file};
 
@@ -124,13 +125,140 @@ pub async fn scan_targets_stream_with_options_cancelable(
     Ok(combined)
 }
 
+const TRAVERSAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct DirectoryFiles {
+    media: Vec<PathBuf>,
+    companions: Vec<PathBuf>,
+    subdirs: Vec<PathBuf>,
+}
+
+async fn classify_file(
+    files: &mut DirectoryFiles,
+    entry: &tokio::fs::DirEntry,
+    path: PathBuf,
+    options: &ScanOptions,
+    ignored_extensions: &HashSet<String>,
+    errors: &mut Vec<String>,
+) {
+    // IgnoreFileExtensions
+    if !ignored_extensions.is_empty() {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+            .unwrap_or_default();
+        if ignored_extensions.contains(&ext) {
+            debug!("Skipping ignored extension: {}", path.display());
+            return;
+        }
+    }
+    if is_media_file(&path) {
+        if options.sample_ignore_size > 0
+            && !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+            && is_sample_media_path(&path)
+        {
+            match tokio::time::timeout(TRAVERSAL_TIMEOUT, entry.metadata()).await {
+                Ok(Ok(meta)) if meta.len() < options.sample_ignore_size => {
+                    debug!(
+                        size = meta.len(),
+                        "Skipping sample video file: {}",
+                        path.display()
+                    );
+                    return;
+                }
+                Err(_) => errors.push(format!("Timed out reading metadata for {}", path.display())),
+                _ => {}
+            }
+        }
+        files.media.push(path);
+    } else if is_nfo_file(&path)
+        || is_subtitle_file(&path)
+        || crate::formats::is_image_file(&path)
+        || is_mediainfo_sidecar_file(&path)
+    {
+        files.companions.push(path);
+    }
+}
+
+async fn read_directory_files(
+    dir: &Path,
+    result: &mut ScanResult,
+    options: &ScanOptions,
+    ignored_extensions: &HashSet<String>,
+) -> Option<DirectoryFiles> {
+    let open = tokio::time::timeout(TRAVERSAL_TIMEOUT, tokio::fs::read_dir(dir)).await;
+    let mut read_dir = match open {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(error)) => {
+            result
+                .errors
+                .push(format!("Cannot read {}: {error}", dir.display()));
+            return None;
+        }
+        Err(_) => {
+            result
+                .errors
+                .push(format!("Timed out opening directory {}", dir.display()));
+            return None;
+        }
+    };
+    let mut files = DirectoryFiles::default();
+    loop {
+        let entry = match tokio::time::timeout(TRAVERSAL_TIMEOUT, read_dir.next_entry()).await {
+            Ok(Ok(Some(entry))) => entry,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                result.errors.push(format!(
+                    "Cannot continue reading {}: {error}",
+                    dir.display()
+                ));
+                break;
+            }
+            Err(_) => {
+                result
+                    .errors
+                    .push(format!("Timed out reading next entry in {}", dir.display()));
+                break;
+            }
+        };
+        result.total_files_scanned += 1;
+        let path = entry.path();
+        if options.ignore_hidden && is_hidden(&path) {
+            continue;
+        }
+        match tokio::time::timeout(TRAVERSAL_TIMEOUT, entry.file_type()).await {
+            Ok(Ok(ft)) if ft.is_dir() => files.subdirs.push(path),
+            Ok(Ok(ft)) if ft.is_file() || ft.is_symlink() => {
+                classify_file(
+                    &mut files,
+                    &entry,
+                    path,
+                    options,
+                    ignored_extensions,
+                    &mut result.errors,
+                )
+                .await;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => result
+                .errors
+                .push(format!("Cannot stat {}: {error}", path.display())),
+            Err(_) => result
+                .errors
+                .push(format!("Timed out inspecting {}", path.display())),
+        }
+    }
+    Some(files)
+}
+
 /// Iterative depth-first directory traversal (preserves deterministic sorted
 /// pre-order traversal without heap-boxing every recursive async frame).
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: separate directory traversal and media discovery"
-)]
 async fn scan_tree(
     root: &Path,
     recursive: bool,
@@ -164,101 +292,14 @@ async fn scan_tree(
             }
         };
 
-        let mut read_dir = match tokio::fs::read_dir(&dir).await {
-            Ok(rd) => rd,
-            Err(e) => {
-                warn!("Cannot read directory {}: {e}", dir.display());
-                result
-                    .errors
-                    .push(format!("Cannot read {}: {e}", dir.display()));
-                continue;
-            }
+        let Some(DirectoryFiles {
+            media: mut media_files,
+            companions: mut companion_files,
+            mut subdirs,
+        }) = read_directory_files(&dir, result, options, ignored_extensions).await
+        else {
+            continue;
         };
-
-        let mut media_files: Vec<PathBuf> = Vec::new();
-        let mut companion_files: Vec<PathBuf> = Vec::new();
-        let mut subdirs: Vec<PathBuf> = Vec::new();
-
-        loop {
-            let entry = match read_dir.next_entry().await {
-                Ok(Some(entry)) => entry,
-                Ok(None) => break,
-                Err(error) => {
-                    warn!(
-                        "Cannot continue reading directory {}: {error}",
-                        dir.display()
-                    );
-                    result.errors.push(format!(
-                        "Cannot continue reading {}: {error}",
-                        dir.display()
-                    ));
-                    break;
-                }
-            };
-            result.total_files_scanned += 1;
-            let path = entry.path();
-
-            // IgnoreHiddenFiles
-            if options.ignore_hidden && is_hidden(&path) {
-                continue;
-            }
-
-            match entry.file_type().await {
-                Ok(ft) if ft.is_dir() => {
-                    if !is_hidden(&path) || !options.ignore_hidden {
-                        subdirs.push(path);
-                    }
-                }
-                Ok(ft) if ft.is_file() || ft.is_symlink() => {
-                    // IgnoreFileExtensions
-                    if !ignored_extensions.is_empty() {
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
-                            .unwrap_or_default();
-                        if ignored_extensions.contains(&ext) {
-                            debug!("Skipping ignored extension: {}", path.display());
-                            continue;
-                        }
-                    }
-                    if is_media_file(&path) {
-                        if options.sample_ignore_size > 0
-                            && !path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
-                            && is_sample_media_path(&path)
-                            && let Ok(meta) = entry.metadata().await
-                            && meta.len() < options.sample_ignore_size
-                        {
-                            debug!(
-                                size = meta.len(),
-                                threshold = options.sample_ignore_size,
-                                "Skipping sample video file: {}",
-                                path.display()
-                            );
-                            continue;
-                        }
-                        media_files.push(path);
-                    } else if is_nfo_file(&path)
-                        || is_subtitle_file(&path)
-                        || crate::formats::is_image_file(&path)
-                        || is_mediainfo_sidecar_file(&path)
-                    {
-                        companion_files.push(path);
-                    }
-                }
-                Err(e) => {
-                    warn!("Cannot stat {}: {e}", path.display());
-                    result
-                        .errors
-                        .push(format!("Cannot stat {}: {e}", path.display()));
-                }
-                _ => {}
-            }
-        }
-
         drop(_permit);
 
         media_files.sort_unstable();

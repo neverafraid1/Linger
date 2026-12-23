@@ -683,15 +683,28 @@ struct BroadcastMakeWriter {
     tx: Arc<broadcast::Sender<String>>,
 }
 
+const MAX_BROADCAST_LINE_BYTES: usize = 64 * 1024;
+
 struct BroadcastLineWriter {
     tx: Arc<broadcast::Sender<String>>,
     buf: Vec<u8>,
+    truncated: bool,
 }
 
 impl std::io::Write for BroadcastLineWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.tx.receiver_count() > 0 {
-            self.buf.extend_from_slice(buf);
+        if !self.truncated && self.tx.receiver_count() > 0 {
+            let remaining = MAX_BROADCAST_LINE_BYTES - self.buf.len();
+            self.buf.extend_from_slice(&buf[..buf.len().min(remaining)]);
+            if buf.len() > remaining {
+                const MARKER: &[u8] = b" ... [truncated]";
+                let end = MAX_BROADCAST_LINE_BYTES - MARKER.len();
+                let boundary = std::str::from_utf8(&self.buf[..end])
+                    .map_or_else(|error| error.valid_up_to(), str::len);
+                self.buf.truncate(boundary);
+                self.buf.extend_from_slice(MARKER);
+                self.truncated = true;
+            }
         }
         Ok(buf.len())
     }
@@ -721,6 +734,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BroadcastMakeWriter {
         BroadcastLineWriter {
             tx: Arc::clone(&self.tx),
             buf: Vec::new(),
+            truncated: false,
         }
     }
 }

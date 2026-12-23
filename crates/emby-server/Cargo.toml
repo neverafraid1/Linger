@@ -40,3 +40,4 @@ urlencoding = { workspace = true }
 
 [dev-dependencies]
 argon2 = { workspace = true }
+sqlx = { workspace = true }

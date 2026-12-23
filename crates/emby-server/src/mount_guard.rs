@@ -145,15 +145,45 @@ impl RealtimeDeleteCircuitBreaker {
             return Err("Realtime deletion history is at capacity".into());
         }
 
-        // Restore the pre-burst denominator even as successful deletes shrink the DB.
+        self.evaluate_full_scan_reconcile(
+            library_id,
+            current_existing_count,
+            current_existing_count.saturating_sub(additional_missing),
+            additional_missing,
+            min_items,
+            max_ratio_percent,
+            allow_mass_delete,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_full_scan_reconcile(
+        &mut self,
+        library_id: i64,
+        current_existing_count: usize,
+        discovered_count: usize,
+        missing_count: usize,
+        min_items: usize,
+        max_ratio_percent: u8,
+        allow_mass_delete: bool,
+        now: Instant,
+    ) -> Result<(), String> {
+        let history = self.libraries.entry(library_id).or_default();
+        history.prune(now, self.window);
+        if !allow_mass_delete && missing_count > 0 && history.tripped_until.is_some() {
+            return Err("Realtime delete circuit breaker is in cooldown".into());
+        }
+
+        // Restore both counts to their pre-burst baseline. Otherwise realtime
+        // removals could drop the remaining catalog below the minimum size.
         let deleted_in_window = history.recent_deletes.len();
-        let baseline = current_existing_count.saturating_add(deleted_in_window);
-        let cumulative_missing = deleted_in_window.saturating_add(additional_missing);
-        let surviving = baseline.saturating_sub(cumulative_missing);
+        let effective_existing = current_existing_count.saturating_add(deleted_in_window);
+        let effective_missing = missing_count.saturating_add(deleted_in_window);
         let result = evaluate_reconcile_delete_protection(
-            baseline,
-            surviving,
-            cumulative_missing,
+            effective_existing,
+            discovered_count,
+            effective_missing,
             min_items,
             max_ratio_percent,
             allow_mass_delete,
@@ -318,6 +348,21 @@ pub(crate) async fn root_directory_is_empty_with_timeout(
         Ok(entries.next_entry().await?.is_none())
     })
     .await
+}
+
+pub(crate) async fn probe_path_exists(path: &Path) -> io::Result<bool> {
+    probe_path_exists_with_timeout(MOUNT_PROBE_TIMEOUT, tokio::fs::try_exists(path)).await
+}
+
+pub(crate) async fn probe_path_exists_with_timeout<F>(timeout: Duration, fut: F) -> io::Result<bool>
+where
+    F: Future<Output = io::Result<bool>>,
+{
+    run_mount_probe_with_timeout(timeout, "path existence check", fut).await
+}
+
+pub(crate) async fn probe_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    run_mount_probe_with_timeout(MOUNT_PROBE_TIMEOUT, "metadata", tokio::fs::metadata(path)).await
 }
 
 pub(crate) async fn probe_symlink_metadata(path: &Path) -> io::Result<std::fs::Metadata> {

@@ -1,21 +1,25 @@
 //! Library watcher, scan queue coalescing, reconciliation, and ingestion.
 
+mod ingestion;
+mod post_scan;
+
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use emby_api::state::LibraryScanRequest;
-use emby_core::state::{AppState, FsEvent, FsEventKind};
+use emby_core::state::{AppState, EnhancementConfig, FsEvent, FsEventKind, RuntimeConfig};
 use emby_db::models::LibraryRow;
+use emby_db::repo::{items, libraries};
 use emby_media::artifacts::{remove_deleted_media_artifacts, remove_version_caches};
 use emby_metadata::scraper::ProviderBundle;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use emby_scanner::scanner::{
+    ScanOptions, ScanResult, ScanTarget, scan_targets_stream_with_options_cancelable,
+};
 use tokio::sync::{mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::media_parser::*;
@@ -26,6 +30,7 @@ use crate::workers::{
     flush_deleted_media_events, start_deleted_media_refresher, wait_for_shutdown,
 };
 use crate::{intro_detection, video_previews};
+use ingestion::ScanIngestion;
 
 type SharedMountProtection = Arc<std::sync::Mutex<MountProtectionState>>;
 
@@ -540,6 +545,7 @@ pub(crate) async fn start_fs_watcher(
                     &deleted_media_tx,
                     &mut delete_retries,
                     &protection_for_events,
+                    &mut next_backoff_warning,
                 )
                 .await;
                 continue;
@@ -564,8 +570,13 @@ pub(crate) async fn start_fs_watcher(
                                 %error,
                                 "Skipping timed-out Modified event"
                             );
-                            back_off_event_root(&state_for_events, &protection_for_events, &event)
-                                .await;
+                            back_off_event_root(
+                                &state_for_events,
+                                &protection_for_events,
+                                event.library_id,
+                                &event.path,
+                            )
+                            .await;
                             continue;
                         }
                         Err(error) => error.kind() == ErrorKind::NotFound,
@@ -1048,7 +1059,7 @@ fn skip_backed_off_path(
         guard.probe_backoff.is_path_backed_off(path, now)
     });
     if backed_off && now >= *next_warning {
-        warn!(path = %path.display(), "Skipping Modified events during mount probe backoff");
+        warn!(path = %path.display(), "Skipping filesystem events during mount probe backoff");
         *next_warning = now + MOUNT_PROBE_FAILURE_BACKOFF;
     }
     backed_off
@@ -1063,14 +1074,15 @@ fn record_mount_failure(mount_protection: &SharedMountProtection, root: &Path) {
 async fn back_off_event_root(
     state: &AppState,
     mount_protection: &SharedMountProtection,
-    event: &FsEvent,
+    library_id: Option<i64>,
+    path: &Path,
 ) {
-    let Some(library_id) = event.library_id else {
+    let Some(library_id) = library_id else {
         return;
     };
     match emby_db::repo::libraries::get_by_id(&state.db, library_id).await {
         Ok(Some(library)) => {
-            if let Some(root) = containing_library_root(&library, &event.path) {
+            if let Some(root) = containing_library_root(&library, path) {
                 record_mount_failure(mount_protection, &root);
             }
         }
@@ -1171,57 +1183,51 @@ async fn emit_deleted_media_event(
     }
 }
 
-/// Handle a same-library `Renamed { from -> to }` event atomically by updating
-/// stored `path` values in PostgreSQL inside one transaction (preserving version
-/// IDs, `user_item_data`, playlists, and collections), then triggering an
-/// incremental scan on the destination for any sidecar/metadata updates.
-#[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: split rename reconciliation and scan scheduling"
-)]
-async fn handle_renamed_fs_event(
+async fn sidecar_parent_exists(
+    state: &AppState,
+    library_id: i64,
+    path: &Path,
+    mount_protection: &SharedMountProtection,
+) -> std::io::Result<bool> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(false);
+    };
+    let result = probe_path_exists(parent).await;
+    if let Err(error) = &result {
+        if error.kind() == ErrorKind::TimedOut {
+            back_off_event_root(state, mount_protection, Some(library_id), path).await;
+        }
+        warn!(library_id, path = %parent.display(), %error, "Cannot inspect sidecar parent");
+    }
+    result
+}
+
+enum RenameAction {
+    Skip,
+    DeleteSource,
+    DeleteAndRescan,
+    RescanDestination,
+}
+
+async fn prepare_rename(
     state: &AppState,
     library_id: i64,
     from: &Path,
     to: &Path,
     pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
-    scan_notify: &tokio::sync::Notify,
-    deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
-    delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
     mount_protection: &SharedMountProtection,
-) {
-    state.unmark_recently_deleted_path(library_id, to);
-    let to_meta = match tokio::fs::metadata(to).await {
+) -> RenameAction {
+    let to_meta = match probe_metadata(to).await {
         Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // Destination already vanished -> process source as deleted.
-            handle_deleted_fs_event(
-                state,
-                Some(library_id),
-                from,
-                pending_scans,
-                scan_notify,
-                deleted_media_tx,
-                delete_retries,
-                0,
-                mount_protection,
-            )
-            .await;
-            return;
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return RenameAction::DeleteSource,
         Err(error) => {
-            warn!(
-                library_id = %library_id,
-                from = %from.display(),
-                to = %to.display(),
-                %error,
-                "Cannot inspect rename destination; skipping rename"
-            );
-            return;
+            if error.kind() == ErrorKind::TimedOut {
+                back_off_event_root(state, mount_protection, Some(library_id), to).await;
+            }
+            warn!(library_id, to = %to.display(), %error, "Cannot inspect rename destination");
+            return RenameAction::Skip;
         }
     };
-
     let from_str = from.to_string_lossy();
     let to_str = to.to_string_lossy();
 
@@ -1234,94 +1240,135 @@ async fn handle_renamed_fs_event(
         emby_db::repo::items::migrate_renamed_file_path(&state.db, library_id, &from_str, &to_str)
             .await
     } else {
-        // Sidecar (.nfo / .srt / image) rename: refresh both parent directories if present.
-        if let Some(old_parent) = from.parent().filter(|p| !p.as_os_str().is_empty())
-            && tokio::fs::try_exists(old_parent).await.unwrap_or(false)
-        {
-            queue_incremental_scan_request(pending_scans, library_id, from.to_path_buf()).await;
+        match sidecar_parent_exists(state, library_id, from, mount_protection).await {
+            Ok(true) => {
+                queue_incremental_scan_request(pending_scans, library_id, from.to_path_buf()).await;
+            }
+            Ok(false) => {}
+            Err(_) => return RenameAction::Skip,
         }
-        queue_incremental_scan_request(pending_scans, library_id, to.to_path_buf()).await;
-        scan_notify.notify_one();
-        return;
+        return RenameAction::RescanDestination;
     };
 
+    finish_rename(state, library_id, &from_str, &to_str, migration_result).await
+}
+
+async fn finish_rename(
+    state: &AppState,
+    library_id: i64,
+    from_str: &str,
+    to_str: &str,
+    migration_result: emby_core::error::AppResult<items::RenamedPathOutcome>,
+) -> RenameAction {
     match migration_result {
         Ok(outcome) if outcome.conflicted => {
             warn!(
-                library_id = %library_id,
-                from = %from_str,
-                to = %to_str,
-                "In-place rename conflicted with existing target path; falling back to protected delete + scan"
+                library_id, from = %from_str, to = %to_str,
+                "Rename conflicted with existing path, falling back to protected delete and scan"
             );
-            handle_deleted_fs_event(
-                state,
-                Some(library_id),
-                from,
-                pending_scans,
-                scan_notify,
-                deleted_media_tx,
-                delete_retries,
-                0,
-                mount_protection,
-            )
-            .await;
-            queue_incremental_scan_request(pending_scans, library_id, to.to_path_buf()).await;
-            scan_notify.notify_one();
+            RenameAction::DeleteAndRescan
         }
         Ok(outcome) => {
             if outcome.migrated_count > 0 {
                 info!(
-                    library_id = %library_id,
-                    from = %from_str,
-                    to = %to_str,
-                    migrated = outcome.migrated_count,
+                    library_id, from = %from_str, to = %to_str, migrated = outcome.migrated_count,
                     "Migrated renamed media path(s) in-place, preserving user watch data"
                 );
-                state.invalidate_media_read_cache().await;
-                let updated_ids: Vec<String> = outcome
-                    .affected_ids
-                    .iter()
-                    .take(MAX_LIBRARY_CHANGED_ITEM_IDS)
-                    .map(ToString::to_string)
-                    .collect();
-                state.broadcast_ws(emby_core::state::WsMessage {
-                    message_type: "LibraryChanged".into(),
-                    data: serde_json::json!({
-                        "ItemsAdded": [],
-                        "ItemsRemoved": [],
-                        "ItemsUpdated": updated_ids,
-                        "FoldersAddedTo": [],
-                        "FoldersRemovedFrom": [],
-                        "IsEmpty": false,
-                    }),
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                });
+                notify_renamed_items(state, &outcome.affected_ids).await;
             }
-            // Queue incremental scan on destination to pick up any updated NFO/subtitles/artwork
-            // or newly moved unindexed files.
-            queue_incremental_scan_request(pending_scans, library_id, to.to_path_buf()).await;
-            scan_notify.notify_one();
+            RenameAction::RescanDestination
         }
         Err(error) => {
             warn!(
-                library_id = %library_id,
-                from = %from_str,
-                to = %to_str,
-                %error,
-                "Failed to migrate renamed media path(s) in database; preserving catalog until next scan"
+                library_id, from = %from_str, to = %to_str, %error,
+                "Failed to migrate renamed media path(s), preserving catalog until next scan"
             );
+            RenameAction::Skip
         }
     }
+}
+
+async fn notify_renamed_items(state: &AppState, affected_ids: &[i64]) {
+    state.invalidate_media_read_cache().await;
+    let updated_ids: Vec<String> = affected_ids
+        .iter()
+        .take(MAX_LIBRARY_CHANGED_ITEM_IDS)
+        .map(ToString::to_string)
+        .collect();
+    state.broadcast_ws(emby_core::state::WsMessage {
+        message_type: "LibraryChanged".into(),
+        data: serde_json::json!({
+            "ItemsAdded": [],
+            "ItemsRemoved": [],
+            "ItemsUpdated": updated_ids,
+            "FoldersAddedTo": [],
+            "FoldersRemovedFrom": [],
+            "IsEmpty": false,
+        }),
+        message_id: uuid::Uuid::new_v4().to_string(),
+    });
+}
+
+/// Handle a same-library `Renamed { from -> to }` event atomically by updating
+/// stored `path` values in PostgreSQL inside one transaction (preserving version
+/// IDs, `user_item_data`, playlists, and collections), then triggering an
+/// incremental scan on the destination for any sidecar/metadata updates.
+#[allow(clippy::too_many_arguments)]
+async fn handle_renamed_fs_event(
+    state: &AppState,
+    library_id: i64,
+    from: &Path,
+    to: &Path,
+    pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
+    scan_notify: &tokio::sync::Notify,
+    deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
+    delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
+    mount_protection: &SharedMountProtection,
+    next_backoff_warning: &mut Instant,
+) {
+    if skip_backed_off_path(mount_protection, from, next_backoff_warning)
+        || skip_backed_off_path(mount_protection, to, next_backoff_warning)
+    {
+        return;
+    }
+    state.unmark_recently_deleted_path(library_id, to);
+    let action = prepare_rename(state, library_id, from, to, pending_scans, mount_protection).await;
+    if matches!(
+        action,
+        RenameAction::DeleteSource | RenameAction::DeleteAndRescan
+    ) {
+        handle_deleted_fs_event(
+            state,
+            Some(library_id),
+            from,
+            pending_scans,
+            scan_notify,
+            deleted_media_tx,
+            delete_retries,
+            0,
+            mount_protection,
+        )
+        .await;
+    }
+    if matches!(
+        action,
+        RenameAction::RescanDestination | RenameAction::DeleteAndRescan
+    ) {
+        queue_incremental_scan_request(pending_scans, library_id, to.to_path_buf()).await;
+        scan_notify.notify_one();
+    }
+}
+
+fn is_sidecar_file(path: &Path) -> bool {
+    emby_scanner::formats::is_nfo_file(path)
+        || emby_scanner::formats::is_subtitle_file(path)
+        || emby_scanner::formats::is_image_file(path)
 }
 
 /// Unified realtime deletion handler shared by CloudDrive2 push events and
 /// native filesystem watchers, enforcing mount health, delete-ratio safety
 /// ceilings, library-scoped echo suppression, and bounded retries on DB errors.
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: separate deletion dispatch and retry handling"
-)]
 pub(crate) async fn handle_deleted_fs_event(
     state: &AppState,
     library_id: Option<i64>,
@@ -1373,35 +1420,30 @@ pub(crate) async fn handle_deleted_fs_event(
         }
         DeletedMediaRemovalOutcome::BlockedByMountProtection => {}
         DeletedMediaRemovalOutcome::NotIndexed => {
+            let Some(lib_id) = library_id else {
+                return;
+            };
             if emby_scanner::formats::is_media_file(path) {
-                debug!(
-                    path = %path.display(),
-                    "Silently ignoring delete for already-unindexed media file"
-                );
-            } else if emby_scanner::formats::is_nfo_file(path)
-                || emby_scanner::formats::is_subtitle_file(path)
-                || emby_scanner::formats::is_image_file(path)
-            {
-                if let (Some(lib_id), Some(parent)) = (
-                    library_id,
-                    path.parent().filter(|p| !p.as_os_str().is_empty()),
-                ) && tokio::fs::try_exists(parent).await.unwrap_or(false)
+                return;
+            }
+            if is_sidecar_file(path) {
+                if let Ok(true) = sidecar_parent_exists(state, lib_id, path, mount_protection).await
                 {
                     queue_incremental_scan_request(pending_scans, lib_id, path.to_path_buf()).await;
                     scan_notify.notify_one();
                 }
-            } else if let Some(lib_id) = library_id {
-                handle_deleted_directory_event(
-                    state,
-                    lib_id,
-                    path,
-                    deleted_media_tx,
-                    delete_retries,
-                    attempt,
-                    mount_protection,
-                )
-                .await;
+                return;
             }
+            handle_deleted_directory_event(
+                state,
+                lib_id,
+                path,
+                deleted_media_tx,
+                delete_retries,
+                attempt,
+                mount_protection,
+            )
+            .await;
         }
     }
 }
@@ -2005,12 +2047,14 @@ pub(crate) async fn incremental_scan_targets_async(
     library_paths: &[PathBuf],
     changed_paths: &std::collections::HashSet<PathBuf>,
 ) -> Vec<emby_scanner::scanner::ScanTarget> {
-    use emby_scanner::scanner::ScanTarget;
-
     let mut canonical_roots = Vec::with_capacity(library_paths.len());
     for root in library_paths {
-        let canonical = tokio::fs::canonicalize(root).await.ok();
-        let exists = tokio::fs::try_exists(root).await.unwrap_or(false);
+        let exists = match probe_metadata(root).await {
+            Ok(meta) => meta.is_dir(),
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(_) => continue,
+        };
+        let canonical = probe_canonical_path(root).await.ok();
         canonical_roots.push((root, canonical, exists));
     }
 
@@ -2018,14 +2062,13 @@ pub(crate) async fn incremental_scan_targets_async(
     let mut shallow_candidates = std::collections::HashSet::new();
 
     for changed_path in changed_paths {
-        let meta = tokio::fs::symlink_metadata(changed_path).await;
-        let (target_dir, is_existing_dir, vanished) = match meta {
-            Ok(m) if m.is_dir() => (changed_path.as_path(), true, false),
-            Ok(_) => (changed_path.parent().unwrap_or(changed_path), false, false),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                (changed_path.parent().unwrap_or(changed_path), false, true)
-            }
-            Err(_) => (changed_path.parent().unwrap_or(changed_path), false, false),
+        // Do not follow a newly created symlink into a different media tree.
+        let parent = changed_path.parent().unwrap_or(changed_path);
+        let (target_dir, vanished) = match probe_symlink_metadata(changed_path).await {
+            Ok(meta) if meta.is_dir() => (changed_path.as_path(), false),
+            Ok(_) => (parent, false),
+            Err(error) if error.kind() == ErrorKind::NotFound => (parent, true),
+            Err(_) => continue,
         };
 
         let canonical_changed = canonicalize_existing_ancestor(target_dir).await;
@@ -2049,24 +2092,18 @@ pub(crate) async fn incremental_scan_targets_async(
         // debounce, do NOT climb up to its parent directory (which may be the
         // library root and trigger a full recursive scan). Deletions are already
         // processed by `Deleted` events.
-        if vanished && root_exists {
-            let is_sidecar_file = emby_scanner::formats::is_nfo_file(changed_path)
-                || emby_scanner::formats::is_subtitle_file(changed_path)
-                || emby_scanner::formats::is_image_file(changed_path);
-            if !is_sidecar_file {
-                continue;
-            }
-            // Sidecar deletions still refresh their surviving immediate directory.
-            if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
-                continue;
-            }
+        if vanished
+            && root_exists
+            && (!is_sidecar_file(changed_path)
+                || !matches!(probe_path_exists(&candidate).await, Ok(true)))
+        {
+            continue;
         }
 
         if candidate == *matched_root {
             // A change directly inside a library root (e.g. `/media/Movies/A.mkv`)
             // MUST only shallow-scan the root directory, never recurse into every
             // movie subdirectory!
-            let _ = is_existing_dir;
             shallow_candidates.insert(candidate);
         } else {
             recursive_candidates.insert(candidate);
@@ -2104,14 +2141,27 @@ pub(crate) async fn incremental_scan_paths_async(
         .collect()
 }
 
+async fn probe_canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    run_mount_probe_with_timeout(
+        MOUNT_PROBE_TIMEOUT,
+        "canonical path",
+        tokio::fs::canonicalize(path),
+    )
+    .await
+}
+
 async fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut tail = Vec::new();
     for ancestor in path.ancestors() {
-        if let Ok(mut canonical) = tokio::fs::canonicalize(ancestor).await {
-            for component in tail.into_iter().rev() {
-                canonical.push(component);
+        match probe_canonical_path(ancestor).await {
+            Ok(mut canonical) => {
+                for component in tail.into_iter().rev() {
+                    canonical.push(component);
+                }
+                return Some(canonical);
             }
-            return Some(canonical);
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
         if let Some(name) = ancestor.file_name() {
             tail.push(name.to_os_string());
@@ -2195,12 +2245,18 @@ async fn discover_tv_folder_local_metadata(
     } else {
         return (None, Vec::new());
     };
-    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+    let Ok(mut entries) =
+        run_mount_probe_with_timeout(MOUNT_PROBE_TIMEOUT, "TV folder", tokio::fs::read_dir(dir))
+            .await
+    else {
         return (None, Vec::new());
     };
     let mut nfo_path = None;
     let mut image_paths = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
+    while let Ok(Some(entry)) =
+        run_mount_probe_with_timeout(MOUNT_PROBE_TIMEOUT, "TV folder entry", entries.next_entry())
+            .await
+    {
         let path = entry.path();
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
@@ -2291,31 +2347,60 @@ fn collapse_incremental_target_dir(path: &Path) -> PathBuf {
 async fn check_full_scan_mounts(
     roots: &[PathBuf],
     sentinel: Option<&str>,
-    mount_protection: Option<&SharedMountProtection>,
+    mount_protection: &SharedMountProtection,
 ) -> Result<(), String> {
     // A full scan can confirm recovery during backoff. Track each root separately
     // so a failed probe never puts a healthy sibling into backoff.
     for root in roots {
         let result = check_library_mount_health(std::slice::from_ref(root), sentinel).await;
-        if let Some(protection) = mount_protection {
-            with_mount_protection(protection, |guard| {
-                if result.is_ok() {
-                    guard.probe_backoff.reset_root(root);
-                } else {
-                    guard.probe_backoff.record_failure(root, Instant::now());
-                }
-            });
-        }
+        with_mount_protection(mount_protection, |guard| {
+            if result.is_ok() {
+                guard.probe_backoff.reset_root(root);
+            } else {
+                guard.probe_backoff.record_failure(root, Instant::now());
+            }
+        });
         result?;
     }
     Ok(())
 }
 
+/// Settings shared by discovery, reconciliation and background enrichment for one library.
+struct LibraryScan {
+    state: AppState,
+    lib: LibraryRow,
+    library_paths: Vec<PathBuf>,
+    opts: serde_json::Value,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    is_incremental_scan: bool,
+    skip_enrichment: bool,
+    refresh_metadata: bool,
+    extract_media_info: bool,
+    detect_markers_after_scan: bool,
+    extract_previews_after_scan: bool,
+    central_mediainfo_dir_exists: bool,
+    read_series_local_metadata: bool,
+    tvdb_available: bool,
+    enhancements: EnhancementConfig,
+    provider_bundle: ProviderBundle,
+    metadata_lang: String,
+    proxy_url: Option<String>,
+}
+
+#[derive(Default)]
+struct ScanChanges {
+    inserted: usize,
+    inserted_ids: Vec<i64>,
+    updated_count: usize,
+    updated_ids: Vec<i64>,
+    removed_count: usize,
+    removed_ids_list: Vec<i64>,
+    new_entity_ids: HashSet<i64>,
+    skip_enrichment_new_ids: Vec<i64>,
+    touched_series_ids: HashSet<i64>,
+}
+
 /// 扫描媒体库，把发现的文件写入数据库，并触发后续自动处理。
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: split library scanning, ingestion and reconciliation"
-)]
 pub(crate) async fn run_library_scan(
     state: &emby_core::state::AppState,
     library_id: Option<i64>,
@@ -2325,13 +2410,6 @@ pub(crate) async fn run_library_scan(
     cancel_rx: Option<watch::Receiver<bool>>,
     mount_protection: Option<&SharedMountProtection>,
 ) -> anyhow::Result<()> {
-    use emby_db::repo::items::MediaItemInsert;
-    use emby_db::repo::{items, libraries};
-    use emby_scanner::scanner::{
-        ScanOptions, ScanTarget, scan_targets_stream_with_options_cancelable,
-    };
-    use serde_json::json;
-
     if scan_is_cancelled(&cancel_rx) {
         return Ok(());
     }
@@ -2349,19 +2427,9 @@ pub(crate) async fn run_library_scan(
 
     // 读取运行时配置
     let rt = state.runtime_config.read().await.clone();
-    let proxy_url = rt.http_proxy.clone();
-    let delete_protect_min_items = rt.scan_delete_protect_min_items;
-    let delete_protect_max_ratio_percent = rt.scan_delete_protect_max_ratio_percent;
-    let enhancements = rt.enhancements.clone().sanitized();
-    // 服务器全局元数据语言与分级地区（fallback）
-    let global_metadata_lang = rt
-        .preferred_metadata_language
-        .clone()
-        .unwrap_or_else(|| "zh-CN".into());
-    let global_metadata_country = rt.effective_metadata_country().to_string();
-    let tvdb_available =
-        emby_core::state::non_empty_config_value(rt.tvdb_api_key.clone()).is_some();
-
+    let protection = mount_protection
+        .cloned()
+        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(MountProtectionState::new())));
     for lib in targets {
         if scan_is_cancelled(&cancel_rx) {
             info!(
@@ -2370,71 +2438,103 @@ pub(crate) async fn run_library_scan(
             );
             break;
         }
-        let library_scan_lock = state.library_scan_lock(lib.id);
-        let _library_scan_guard = library_scan_lock.lock().await;
+        scan_single_library(
+            state,
+            lib,
+            incremental_paths,
+            skip_enrichment,
+            &cancel_rx,
+            &protection,
+            &rt,
+        )
+        .await?;
+    }
+    Ok(())
+}
 
-        let is_incremental_scan = incremental_paths.is_some();
-        let library_paths = configured_library_root_paths(&lib.paths);
+async fn scan_single_library(
+    state: &AppState,
+    lib: LibraryRow,
+    incremental_paths: Option<&std::collections::HashSet<PathBuf>>,
+    skip_enrichment: bool,
+    cancel_rx: &Option<watch::Receiver<bool>>,
+    protection: &SharedMountProtection,
+    rt: &RuntimeConfig,
+) -> anyhow::Result<()> {
+    let library_scan_lock = state.library_scan_lock(lib.id);
+    let _library_scan_guard = library_scan_lock.lock().await;
 
-        if library_paths.is_empty() {
-            warn!("Library {} has no paths configured", lib.name);
-            continue;
-        }
+    let is_incremental_scan = incremental_paths.is_some();
+    let library_paths = configured_library_root_paths(&lib.paths);
 
-        let effective_options =
-            emby_core::library_options::effective_library_options(&lib.options, &lib.r#type);
-        let opts = &effective_options;
-        let mount_sentinel_file = library_mount_sentinel_file(opts);
-        let allow_mass_delete = library_option_bool(opts, "LinlangAllowMassDelete", false);
+    if library_paths.is_empty() {
+        warn!("Library {} has no paths configured", lib.name);
+        return Ok(());
+    }
 
-        let scan_targets = match incremental_paths {
-            Some(paths) => {
-                let resolved = incremental_scan_targets_async(&library_paths, paths).await;
-                if resolved.is_empty() {
-                    debug!(
-                        library = %lib.name,
-                        library_id = %lib.id,
-                        "Incremental scan had no surviving target paths; skipping without full-library fallback"
-                    );
-                    continue;
-                }
-                resolved
+    let effective_options =
+        emby_core::library_options::effective_library_options(&lib.options, &lib.r#type);
+    let mount_sentinel_file = library_mount_sentinel_file(&effective_options);
+    let scan_targets = match incremental_paths {
+        Some(paths) => {
+            let resolved = incremental_scan_targets_async(&library_paths, paths).await;
+            if resolved.is_empty() {
+                debug!(
+                    library = %lib.name,
+                    library_id = %lib.id,
+                    "Incremental scan had no surviving target paths; skipping without full-library fallback"
+                );
+                return Ok(());
             }
-            None => library_paths
-                .iter()
-                .cloned()
-                .map(ScanTarget::RecursiveDir)
-                .collect(),
-        };
-
-        if !is_incremental_scan
-            && let Err(reason) = check_full_scan_mounts(
-                &library_paths,
-                mount_sentinel_file.as_deref(),
-                mount_protection,
-            )
-            .await
-        {
-            error!(
-                library = %lib.name,
-                library_id = %lib.id,
-                reason,
-                "Aborting library scan because mount health check failed; preserving existing catalog"
-            );
-            continue;
+            resolved
         }
+        None => library_paths
+            .iter()
+            .cloned()
+            .map(ScanTarget::RecursiveDir)
+            .collect(),
+    };
 
-        if is_incremental_scan {
-            info!(
-                "Incrementally scanning library: {} ({}) across {} changed target(s)",
-                lib.name,
-                lib.id,
-                scan_targets.len()
-            );
-        } else {
-            info!("Scanning library: {} ({})", lib.name, lib.id);
-        }
+    if !is_incremental_scan
+        && let Err(reason) =
+            check_full_scan_mounts(&library_paths, mount_sentinel_file.as_deref(), protection).await
+    {
+        error!(
+            library = %lib.name,
+            library_id = %lib.id,
+            reason,
+            "Aborting library scan because mount health check failed; preserving existing catalog"
+        );
+        return Ok(());
+    }
 
+    let scan = LibraryScan::new(
+        state,
+        lib,
+        library_paths,
+        effective_options,
+        rt,
+        skip_enrichment,
+        cancel_rx.clone(),
+        is_incremental_scan,
+    )
+    .await;
+    scan.run(scan_targets, protection, rt).await
+}
+
+impl LibraryScan {
+    #[allow(clippy::too_many_arguments)]
+    async fn new(
+        state: &AppState,
+        lib: LibraryRow,
+        library_paths: Vec<PathBuf>,
+        effective_options: serde_json::Value,
+        rt: &RuntimeConfig,
+        skip_enrichment: bool,
+        cancel_rx: Option<watch::Receiver<bool>>,
+        is_incremental_scan: bool,
+    ) -> Self {
+        let opts = &effective_options;
         let extract_media_info = should_extract_media_info_during_scan(skip_enrichment, opts);
         let refresh_metadata = !skip_enrichment
             && library_option_bool(opts, "LinlangRefreshMetadataDuringLibraryScan", true);
@@ -2445,7 +2545,7 @@ pub(crate) async fn run_library_scan(
             && library_option_bool(opts, "EnableChapterImageExtraction", false)
             && library_option_bool(opts, "ExtractChapterImagesDuringLibraryScan", false);
         let central_mediainfo_dir_exists =
-            tokio::fs::try_exists(state.config.data_dir.join("mediainfo"))
+            probe_path_exists(&state.config.data_dir.join("mediainfo"))
                 .await
                 .unwrap_or(false);
 
@@ -2454,7 +2554,7 @@ pub(crate) async fn run_library_scan(
             .get("PreferredMetadataLanguage")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(&global_metadata_lang)
+            .unwrap_or_else(|| rt.preferred_metadata_language.as_deref().unwrap_or("zh-CN"))
             .to_string();
         let metadata_country = opts
             .get("MetadataCountryCode")
@@ -2462,9 +2562,50 @@ pub(crate) async fn run_library_scan(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_uppercase())
-            .unwrap_or_else(|| global_metadata_country.clone());
+            .unwrap_or_else(|| rt.effective_metadata_country().to_string());
         let provider_bundle =
-            ProviderBundle::from_app_state(state, &rt, &metadata_lang, &metadata_country);
+            ProviderBundle::from_app_state(state, rt, &metadata_lang, &metadata_country);
+        let read_series_local_metadata =
+            scrape_options_for_item(opts, "Series").read_local_metadata;
+        Self {
+            state: state.clone(),
+            lib,
+            library_paths,
+            opts: effective_options,
+            cancel_rx,
+            is_incremental_scan,
+            skip_enrichment,
+            refresh_metadata,
+            extract_media_info,
+            detect_markers_after_scan,
+            extract_previews_after_scan,
+            central_mediainfo_dir_exists,
+            read_series_local_metadata,
+            tvdb_available: emby_core::state::non_empty_config_value(rt.tvdb_api_key.clone())
+                .is_some(),
+            enhancements: rt.enhancements.clone().sanitized(),
+            provider_bundle,
+            metadata_lang,
+            proxy_url: rt.http_proxy.clone(),
+        }
+    }
+
+    async fn discover(
+        &self,
+        scan_targets: Vec<ScanTarget>,
+    ) -> anyhow::Result<(ScanIngestion, ScanResult)> {
+        let lib = &self.lib;
+        let opts = &self.opts;
+        if self.is_incremental_scan {
+            info!(
+                "Incrementally scanning library: {} ({}) across {} changed target(s)",
+                lib.name,
+                lib.id,
+                scan_targets.len()
+            );
+        } else {
+            info!("Scanning library: {} ({})", lib.name, lib.id);
+        }
 
         // 扫描选项
         let scan_opts = ScanOptions {
@@ -2501,567 +2642,50 @@ pub(crate) async fn run_library_scan(
         // library scan overlap directory traversal with database ingestion
         // without retaining every DiscoveredItem in memory.
         let (scan_tx, mut scan_rx) = mpsc::channel(512);
-        let scan_targets_for_task = scan_targets.clone();
-        let scan_options_for_task = scan_opts.clone();
-        let scan_semaphore = state.io_semaphore.clone();
-        let cancel_rx_for_walk = cancel_rx.clone();
+        let scan_semaphore = self.state.io_semaphore.clone();
+        let cancel_rx_for_walk = self.cancel_rx.clone();
         let scan_task = tokio::spawn(async move {
             scan_targets_stream_with_options_cancelable(
-                &scan_targets_for_task,
+                &scan_targets,
                 scan_semaphore,
-                &scan_options_for_task,
+                &scan_opts,
                 &scan_tx,
                 cancel_rx_for_walk,
             )
             .await
         });
 
-        // Collect only compact paths for later deletion reconciliation.
-        // A HashSet doubles the already unavoidable path allocation with a
-        // large bucket table.  Full-library reconciliation only needs exact
-        // membership, so a sorted unique vector has a much smaller memory
-        // footprint for hundreds of thousands of files.
-        let mut scanned_paths: Vec<String> = Vec::new();
-        let mut discovered_count = 0usize;
-
-        // 把发现的文件写入数据库（跳过已存在的）
-        // 同时收集"已存在但未刮削"的 item，也加入刮削队列
-        let mut inserted = 0;
-        let mut inserted_ids = Vec::new();
-        let mut new_entity_ids = std::collections::HashSet::new();
-        let mut skip_enrichment_new_ids = Vec::new();
-        let mut updated_ids = Vec::new();
-        let mut updated_count = 0usize;
-        let mut removed_ids_list = Vec::new();
-        let mut removed_count = 0usize;
-        let mut new_items = MetadataWorkQueue::new(extract_previews_after_scan)?;
-        // A full TV-library scan commonly sees hundreds of episodes for the
-        // same show. Hierarchy rows are stable throughout this scan, so reuse
-        // them instead of repeatedly querying/rewriting the same Series and
-        // Season records. Metadata itself is still refreshed after the scan.
-        let mut tv_cache = TvScanHierarchyCache::default();
-        let read_series_local_metadata =
-            scrape_options_for_item(opts, "Series").read_local_metadata;
-        let mut touched_series_ids: std::collections::HashSet<i64> =
-            std::collections::HashSet::new();
-
-        let mut discovered_batch = Vec::with_capacity(256);
-        while scan_rx.recv_many(&mut discovered_batch, 256).await > 0 {
-            if scan_is_cancelled(&cancel_rx) {
-                discovered_batch.clear();
+        let mut ingestion = ScanIngestion::new(self.extract_previews_after_scan)?;
+        let mut batch = Vec::with_capacity(256);
+        while scan_rx.recv_many(&mut batch, 256).await > 0 {
+            if scan_is_cancelled(&self.cancel_rx) {
                 break;
             }
-            let batch_paths = discovered_batch
-                .iter()
-                .map(|item| item.media_path.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-            let mut existing_by_path =
-                items::get_scanner_items_by_paths(&state.db, lib.id, &batch_paths)
-                    .await?
-                    .into_iter()
-                    .map(|item| (item.path.clone(), item))
-                    .collect::<std::collections::HashMap<_, _>>();
-            let mut batch_seen = std::collections::HashSet::with_capacity(discovered_batch.len());
-            for discovered in discovered_batch.drain(..) {
-                let path_str = discovered.media_path.to_string_lossy().to_string();
-                if !batch_seen.insert(path_str.clone()) {
-                    continue;
-                }
-                scanned_paths.push(path_str.clone());
-                discovered_count += 1;
-                let raw_file_stem = discovered
-                    .media_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Unknown");
-                let is_strm = is_strm_path(&path_str);
-                // A number of importers write URL-escaped remote filenames as the
-                // `.strm` filename. Decode that *display* value before parsing it,
-                // but keep the filesystem path and target URL entirely verbatim.
-                let file_stem = strm_display_file_stem(raw_file_stem, is_strm);
-                let parsed_file_name = parse_media_name(&file_stem);
-                let movie_folder = (lib.r#type == "movies")
-                    .then(|| {
-                        movie_folder_context(&discovered.media_path, &library_paths, &file_stem)
-                    })
-                    .flatten();
-                let resolved_strm_source = if is_strm {
-                    read_resolved_strm_source(&discovered.media_path).await
-                } else {
-                    None
-                };
-                let resolved_strm_target = resolved_strm_source
-                    .as_ref()
-                    .map(emby_media::strm::MediaSource::as_ffmpeg_input);
-
-                // 已存在：检查是否已刮削（provider_ids 非空说明已刮削过）
-                if let Some(mut existing) = existing_by_path.remove(&path_str) {
-                    if is_strm
-                        && let Some(decoded_name) =
-                            decode_percent_encoded_display_text(&existing.name)
-                    {
-                        items::update_scanned_display_name(&state.db, existing.id, &decoded_name)
-                            .await?;
-                        info!(
-                            "Decoded URL-escaped STRM display name: '{}' -> '{}'",
-                            existing.name, decoded_name
-                        );
-                        existing.name = decoded_name;
-                    }
-                    let strm_content_changed = if is_strm {
-                        if let Some(strm_target) = resolved_strm_target.as_deref() {
-                            let current_target = existing.strm_target.as_deref();
-                            let target_changed = current_target != Some(strm_target);
-                            let content_changed =
-                                strm_target_content_changed(current_target, strm_target);
-                            let patch_paths = |sources: &serde_json::Value| {
-                                replace_media_source_paths(sources, strm_target)
-                            };
-                            if target_changed
-                                || patch_paths(&existing.media_sources) != existing.media_sources
-                            {
-                                items::update_strm_target(
-                                    &state.db,
-                                    existing.id,
-                                    strm_target,
-                                    patch_paths,
-                                )
-                                .await?;
-                                existing.strm_target = Some(strm_target.to_string());
-                                info!(
-                                    "Updated STRM target/media source for '{}': {}",
-                                    existing.name,
-                                    media_target_for_log(strm_target)
-                                );
-                            }
-                            if content_changed {
-                                invalidate_version_media_info(
-                                    state,
-                                    existing.id,
-                                    &discovered.media_path,
-                                )
-                                .await?;
-                                existing.media_streams = json!([]);
-                                existing.size = Some(0);
-                                info!(
-                                    item_id = %existing.id,
-                                    name = %existing.name,
-                                    "STRM target asset path changed; invalidated stored media info and preview caches"
-                                );
-                            }
-                            content_changed
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    // Detect in-place replacement of local non-STRM media files
-                    // (e.g. upgrading 1080p -> 4K at the same path) so stale
-                    // technical streams/resolution and preview caches are invalidated.
-                    let local_file_size_changed = if !is_strm
-                        && !media_streams_are_missing(&existing.media_streams)
-                        && let Some(stored_size) = existing.size.filter(|s| *s > 0)
-                    {
-                        match tokio::fs::metadata(&discovered.media_path).await {
-                            Ok(meta)
-                                if meta.is_file()
-                                    && i64::try_from(meta.len()).ok().is_some_and(
-                                        |disk_size| disk_size > 0 && disk_size != stored_size,
-                                    ) =>
-                            {
-                                invalidate_version_media_info(
-                                    state,
-                                    existing.id,
-                                    &discovered.media_path,
-                                )
-                                .await?;
-                                existing.media_streams = json!([]);
-                                info!(
-                                    item_id = %existing.id,
-                                    path = %discovered.media_path.display(),
-                                    stored_size,
-                                    disk_size = meta.len(),
-                                    "Local media file size changed; invalidated stored media info and preview caches"
-                                );
-                                true
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        false
-                    };
-                    // Synchronize sibling external subtitle additions/removals for
-                    // already-indexed media without disturbing embedded streams.
-                    if !(lib.r#type == "tvshows" && existing.r#type != "Episode") {
-                        let desired_external_subtitles =
-                            build_external_subtitle_streams(&discovered.subtitle_paths, &file_stem);
-                        if existing_external_subtitles_differ(
-                            &existing.media_streams,
-                            &desired_external_subtitles,
-                        ) && items::sync_external_subtitles(
-                            &state.db,
-                            existing.id,
-                            &desired_external_subtitles,
-                        )
-                        .await?
-                        {
-                            updated_count += 1;
-                            if updated_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
-                                updated_ids.push(existing.id);
-                            }
-                            debug!(
-                                item_id = %existing.id,
-                                name = %existing.name,
-                                "Synced external subtitle streams during library scan"
-                            );
-                        }
-                    }
-                    if lib.r#type == "tvshows" && existing.r#type != "Episode" {
-                        warn!(
-                            "Rebuilding TV library item with wrong type: {} was {}",
-                            existing.name, existing.r#type
-                        );
-                        let cleanup = items::delete(&state.db, existing.id).await?;
-                        remove_deleted_media_cache(state, &cleanup).await;
-                    } else {
-                        let (
-                            episode_identity_reset,
-                            touched_tv_series,
-                            requeue_name,
-                            requeue_year,
-                            requeue_type,
-                        ) = if lib.r#type == "tvshows" {
-                            // Resolve by the freshly parsed directory identity
-                            // on every rescan. Reusing `existing.series_id`
-                            // blindly preserves historical parser mistakes and
-                            // leaves one physical show split across Series rows.
-                            let tv = resolve_tv_episode_hierarchy(
-                                state,
-                                lib.id,
-                                opts,
-                                &file_stem,
-                                &discovered.media_path,
-                                &library_paths,
-                                read_series_local_metadata,
-                                is_incremental_scan,
-                                refresh_metadata,
-                                true,
-                                &mut tv_cache,
-                                &mut new_items,
-                            )
-                            .await?;
-                            let parsed_episode_name = tv
-                                .episode
-                                .episode_title
-                                .clone()
-                                .unwrap_or_else(|| file_stem.to_string());
-                            let managed_extra_patch = json!({
-                                "SeriesName": tv.series_display_name,
-                                "SeasonName": tv.season_display_name,
-                            });
-                            let extra_managed_differs = existing.extra_data.get("SeriesName")
-                                != managed_extra_patch.get("SeriesName")
-                                || existing.extra_data.get("SeasonName")
-                                    != managed_extra_patch.get("SeasonName");
-                            let needs_structure_update = existing.r#type != "Episode"
-                                || existing.parent_id != Some(tv.season.id)
-                                || existing.series_id != Some(tv.series.id)
-                                || existing.season_id != Some(tv.season.id)
-                                || existing.index_number != tv.episode.episode_number
-                                || existing.parent_index_number != tv.episode.season_number
-                                || extra_managed_differs;
-                            let structure_update = if needs_structure_update {
-                                items::update_tv_episode_structure(
-                                    &state.db,
-                                    existing.id,
-                                    tv.season.id,
-                                    tv.series.id,
-                                    tv.season.id,
-                                    tv.episode.episode_number,
-                                    tv.episode.season_number,
-                                    &managed_extra_patch,
-                                )
-                                .await?
-                            } else {
-                                items::EpisodeStructureUpdate::Unchanged
-                            };
-                            (
-                                structure_update == items::EpisodeStructureUpdate::IdentityReset,
-                                Some((tv.series.id, needs_structure_update)),
-                                parsed_episode_name,
-                                tv.episode.year,
-                                "Episode".to_string(),
-                            )
-                        } else {
-                            (
-                                false,
-                                None,
-                                existing.name.clone(),
-                                existing.production_year,
-                                existing.r#type.clone(),
-                            )
-                        };
-
-                        // 未刮削、未探测、集号/父剧变更拆分，或配置要求的封面仍缺失时重新入队。
-                        // ProviderIds 只能说明识别成功，不能说明图片下载也已完成。
-                        let has_sibling_sidecar = enhancements.prefer_strm_mediainfo_sidecar
-                            && discovered.mediainfo_sidecar_path.is_some();
-                        let has_sidecar_candidate = has_sibling_sidecar
-                            || (extract_media_info
-                                && enhancements.prefer_strm_mediainfo_sidecar
-                                && central_mediainfo_dir_exists);
-                        let not_scraped = episode_identity_reset
-                            || existing.provider_ids == serde_json::json!({});
-                        let not_probed = media_info_requires_background_probe(
-                            &existing.media_streams,
-                            existing.strm_target.as_deref(),
-                            enhancements.extract_remote_strm_media_info,
-                            has_sidecar_candidate,
-                        );
-                        let missing_images = episode_identity_reset
-                            || item_needs_image_scrape(
-                                &existing.r#type,
-                                &existing.image_tags,
-                                opts,
-                                &discovered.image_paths,
-                            );
-                        let missing_tvdb_crosswalk = item_needs_tvdb_crosswalk(
-                            &existing.r#type,
-                            &existing.provider_ids,
-                            opts,
-                            tvdb_available,
-                        );
-                        let needs_probe =
-                            not_probed || strm_content_changed || local_file_size_changed;
-                        let wants_media_info = (extract_media_info && needs_probe)
-                            || (has_sibling_sidecar
-                                && (media_streams_are_missing(&existing.media_streams)
-                                    || strm_content_changed
-                                    || local_file_size_changed));
-                        let needs_metadata = episode_identity_reset
-                            || existing_item_needs_metadata_refresh(
-                                is_incremental_scan,
-                                not_scraped,
-                                missing_images,
-                                missing_tvdb_crosswalk,
-                                discovered.nfo_path.is_some(),
-                                !discovered.image_paths.is_empty(),
-                            );
-                        if let Some((series_id, needs_structure_update)) = touched_tv_series
-                            && (needs_structure_update
-                                || strm_content_changed
-                                || local_file_size_changed
-                                || wants_media_info)
-                        {
-                            touched_series_ids.insert(series_id);
-                        }
-                        if wants_media_info || (refresh_metadata && needs_metadata) {
-                            debug!("Re-queuing incomplete item: {}", existing.name);
-                            new_items
-                                .push(QueuedMetadataItem {
-                                    id: existing.id,
-                                    name: requeue_name,
-                                    year: requeue_year,
-                                    item_type: requeue_type,
-                                    media_path: Some(discovered.media_path.clone()),
-                                    nfo_path: discovered.nfo_path.clone(),
-                                    image_paths: discovered.image_paths.clone(),
-                                    mediainfo_sidecar_path: discovered
-                                        .mediainfo_sidecar_path
-                                        .clone(),
-                                    sibling_sidecar_checked: true,
-                                    force_live_probe: strm_content_changed
-                                        || local_file_size_changed,
-                                    ..Default::default()
-                                })
-                                .await?;
-                        }
-                        continue;
-                    }
-                }
-
-                // strm 文件：读取内容获取真实路径/URL
-                // path_str（strm 文件路径）作为数据库 key 用于去重
-                // actual_path（真实路径/URL）存入 media_sources 供播放用
-                let (db_path, actual_path, container, size) = if is_strm {
-                    let Some(real_path) = resolved_strm_target.clone() else {
-                        continue;
-                    };
-
-                    debug!(
-                        "STRM: {} → {}",
-                        discovered.media_path.display(),
-                        media_target_for_log(&real_path)
-                    );
-                    // db_path = strm 文件路径（用于去重/删除检测）
-                    // actual_path = 真实路径/URL（用于播放）
-                    // Emby treats a .strm item as a STRM container entry. It keeps
-                    // the target URL/path for playback, but does not derive the
-                    // item's media info from the target file.
-                    (path_str.clone(), real_path, Some("strm".into()), Some(0))
-                } else {
-                    let container = discovered
-                        .media_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.to_lowercase());
-                    let size = tokio::fs::metadata(&discovered.media_path)
-                        .await
-                        .map(|m| m.len() as i64)
-                        .ok();
-                    (path_str.clone(), path_str.clone(), container, size)
-                };
-
-                let mut parent_id = None;
-                let mut series_id = None;
-                let mut season_id = None;
-                let mut index_number = None;
-                let mut parent_index_number = None;
-                let mut series_name_for_dto = None;
-                let mut season_name_for_dto = None;
-                let (name, year, item_type) = if lib.r#type == "tvshows" {
-                    let tv = resolve_tv_episode_hierarchy(
-                        state,
-                        lib.id,
-                        opts,
-                        &file_stem,
-                        &discovered.media_path,
-                        &library_paths,
-                        read_series_local_metadata,
-                        is_incremental_scan,
-                        !skip_enrichment,
-                        false,
-                        &mut tv_cache,
-                        &mut new_items,
-                    )
-                    .await?;
-                    parent_id = Some(tv.season.id);
-                    series_id = Some(tv.series.id);
-                    season_id = Some(tv.season.id);
-                    index_number = tv.episode.episode_number;
-                    parent_index_number = tv.episode.season_number;
-                    series_name_for_dto = Some(tv.series_display_name);
-                    season_name_for_dto = Some(tv.season_display_name);
-                    (
-                        tv.episode
-                            .episode_title
-                            .clone()
-                            .unwrap_or_else(|| file_stem.to_string()),
-                        tv.episode.year,
-                        "Episode".to_string(),
-                    )
-                } else {
-                    let item_type = match lib.r#type.as_str() {
-                        "movies" => "Movie",
-                        _ => "Video",
-                    };
-                    let (name, year) = movie_folder
-                        .as_ref()
-                        .map(|context| (context.name.clone(), context.year))
-                        .unwrap_or(parsed_file_name);
-                    (name, year, item_type.to_string())
-                };
-                let mut extra_data = json!({});
-                if let Some(obj) = extra_data.as_object_mut() {
-                    if let Some(series_name) = series_name_for_dto {
-                        obj.insert("SeriesName".into(), json!(series_name));
-                    }
-                    if let Some(season_name) = season_name_for_dto {
-                        obj.insert("SeasonName".into(), json!(season_name));
-                    }
-                }
-
-                let external_subtitle_streams =
-                    build_external_subtitle_streams(&discovered.subtitle_paths, &file_stem);
-                let row = MediaItemInsert {
-                    name: name.clone(),
-                    sort_name: Some(name.to_lowercase()),
-                    item_type: item_type.to_string(),
-                    library_id: lib.id,
-                    parent_id,
-                    series_id,
-                    season_id,
-                    index_number,
-                    parent_index_number,
-                    // path 始终存文件系统路径（strm 文件路径 / 普通媒体文件路径）
-                    // 用于去重检测和删除检测，保证与 scanned_paths 一致
-                    path: Some(db_path),
-                    production_year: year,
-                    date_created: chrono::Utc::now(),
-                    container,
-                    size,
-                    is_folder: false,
-                    media_sources: json!([]),
-                    media_streams: serde_json::Value::Array(external_subtitle_streams),
-                    provider_ids: json!({}),
-                    image_tags: json!({}),
-                    backdrop_image_tags: json!([]),
-                    people: json!([]),
-                    genres: json!([]),
-                    studios: json!([]),
-                    tags: json!([]),
-                    // strm 的真实路径/URL 存入强类型 strm_target 列，播放时读取
-                    strm_target: is_strm.then_some(actual_path),
-                    source_group: if item_type == "Episode" {
-                        None
-                    } else {
-                        movie_folder.map(|context| context.source_group)
-                    },
-                    extra_data,
-                    chapters: json!([]),
-                    external_urls: json!([]),
-                    remote_trailers: json!([]),
-                    locked_fields: json!([]),
-                    ..Default::default()
-                };
-
-                let (id, entity_id, created_new_entity) =
-                    items::insert_with_status(&state.db, &row).await?;
-                inserted += 1;
-                if let Some(sid) = series_id {
-                    touched_series_ids.insert(sid);
-                }
-                if inserted_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
-                    inserted_ids.push(id);
-                }
-                let is_playable_media = matches!(item_type.as_str(), "Movie" | "Episode");
-                if created_new_entity && is_playable_media {
-                    new_entity_ids.insert(entity_id);
-                }
-                debug!("Added: {} ({})", name, id);
-                if skip_enrichment {
-                    if created_new_entity
-                        && is_playable_media
-                        && !state.is_library_import_active(lib.id)
-                    {
-                        skip_enrichment_new_ids.push(id);
-                    }
-                } else {
-                    new_items
-                        .push(QueuedMetadataItem {
-                            id,
-                            name,
-                            year,
-                            item_type,
-                            media_path: Some(discovered.media_path.clone()),
-                            nfo_path: discovered.nfo_path.clone(),
-                            image_paths: discovered.image_paths.clone(),
-                            mediainfo_sidecar_path: discovered.mediainfo_sidecar_path.clone(),
-                            sibling_sidecar_checked: true,
-                            is_new: is_playable_media,
-                            ..Default::default()
-                        })
-                        .await?;
-                }
-            }
+            ingestion.ingest_batch(self, &mut batch).await?;
         }
-
         drop(scan_rx);
         let result = scan_task
             .await
             .map_err(|error| anyhow::anyhow!("Scanner task failed: {error}"))??;
-        let scan_cancelled = scan_is_cancelled(&cancel_rx);
+        Ok((ingestion, result))
+    }
+
+    async fn run(
+        self,
+        scan_targets: Vec<ScanTarget>,
+        protection: &SharedMountProtection,
+        rt: &RuntimeConfig,
+    ) -> anyhow::Result<()> {
+        let lib = &self.lib;
+        let (ingestion, result) = self.discover(scan_targets).await?;
+        let ScanIngestion {
+            mut changes,
+            new_items,
+            mut scanned_paths,
+            ..
+        } = ingestion;
+        let discovered_count = scanned_paths.len();
+        let scan_cancelled = scan_is_cancelled(&self.cancel_rx);
         let has_metadata_work = !new_items.is_empty();
         let metadata_work = new_items.finish().await?;
         info!(
@@ -3078,159 +2702,68 @@ pub(crate) async fn run_library_scan(
         scanned_paths.sort_unstable();
         scanned_paths.dedup();
 
-        info!("Library {}: inserted {} new items", lib.name, inserted);
-
-        // ── 清理已删除的文件 ──────────────────────────────────────────
-        let mut reconciliation_blocked = false;
-        if scan_cancelled {
-            info!(
-                "Library {}: skipping deleted-file reconciliation because scan was cancelled",
-                lib.name
-            );
-            reconciliation_blocked = true;
-        } else if is_incremental_scan {
-            debug!(
-                "Library {}: skipping deleted-file reconciliation for incremental scan",
-                lib.name
-            );
-        } else if scan_had_errors {
-            warn!(
-                "Library {}: skipping deleted-file reconciliation because the scan had errors",
-                lib.name
-            );
-            reconciliation_blocked = true;
-        } else {
-            let existing_db_count = count_library_physical_versions(&state.db, lib.id).await?;
-            if let Err(reason) = evaluate_reconcile_delete_protection(
-                existing_db_count,
-                scanned_paths.len(),
-                existing_db_count,
-                delete_protect_min_items,
-                delete_protect_max_ratio_percent,
-                allow_mass_delete,
-            ) && scanned_paths.is_empty()
-            {
-                error!(
-                    library = %lib.name,
-                    library_id = %lib.id,
-                    existing_db_count,
-                    discovered_count = scanned_paths.len(),
-                    reason,
-                    "Mount-anomaly protection tripped: skipping deleted-file reconciliation"
-                );
-                reconciliation_blocked = true;
-            } else {
-                // Evaluate deletion candidates in bounded keyset pages before
-                // executing any delete batch so a detached or partially mounted
-                // library cannot lose its first batch before crossing the
-                // protection threshold.
-                let mut pending_deletes: Vec<(i64, String)> = Vec::new();
-                let mut cursor: Option<i64> = None;
-                const RECONCILE_PATH_PAGE_SIZE: i64 = 5_000;
-                'reconcile_pages: loop {
-                    let page = items::list_library_physical_paths_after(
-                        &state.db,
-                        lib.id,
-                        cursor,
-                        RECONCILE_PATH_PAGE_SIZE,
-                    )
-                    .await?;
-                    if page.is_empty() {
-                        break;
-                    }
-                    cursor = page.last().map(|(id, _)| *id);
-                    let page_len = page.len();
-                    for (item_id, path) in page {
-                        if scanned_paths.binary_search(&path).is_ok() {
-                            continue;
-                        }
-                        let next_missing = pending_deletes.len() + 1;
-                        if let Err(reason) = evaluate_reconcile_delete_protection(
-                            existing_db_count,
-                            scanned_paths.len(),
-                            next_missing,
-                            delete_protect_min_items,
-                            delete_protect_max_ratio_percent,
-                            allow_mass_delete,
-                        ) {
-                            error!(
-                                library = %lib.name,
-                                library_id = %lib.id,
-                                existing_db_count,
-                                discovered_count = scanned_paths.len(),
-                                missing_at_least = next_missing,
-                                reason,
-                                "Mass-deletion protection tripped: aborting reconciliation with zero deletions"
-                            );
-                            reconciliation_blocked = true;
-                            pending_deletes.clear();
-                            break 'reconcile_pages;
-                        }
-                        if pending_deletes.len() < MAX_RECONCILE_REMOVED_PATH_LOGS {
-                            debug!("Queued deleted file for removal: {path}");
-                        } else if pending_deletes.len() == MAX_RECONCILE_REMOVED_PATH_LOGS {
-                            debug!(
-                                "Additional removed paths omitted from debug logging during this scan"
-                            );
-                        }
-                        pending_deletes.push((item_id, path));
-                    }
-                    if (page_len as i64) < RECONCILE_PATH_PAGE_SIZE {
-                        break;
-                    }
-                }
-
-                if !reconciliation_blocked && !pending_deletes.is_empty() {
-                    removed_count = pending_deletes.len();
-                    for (item_id, _) in pending_deletes.iter().take(MAX_LIBRARY_CHANGED_ITEM_IDS) {
-                        removed_ids_list.push(*item_id);
-                    }
-                    for chunk in pending_deletes.chunks(SCAN_RECONCILE_DELETE_BATCH_SIZE) {
-                        let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
-                        let deleted_summaries: Vec<emby_core::webhook::DeletedItemSummary> =
-                            if state.has_deleted_webhook_subscribers()
-                                && !state.is_library_import_active(lib.id)
-                            {
-                                match items::get_by_ids(&state.db, &ids).await {
-                                    Ok(rows) => rows
-                                        .iter()
-                                        .filter(|row| {
-                                            matches!(
-                                                row.r#type.as_str(),
-                                                "Movie" | "Episode" | "Series" | "Season"
-                                            )
-                                        })
-                                        .map(emby_db::models::MediaItemRow::to_deleted_webhook_summary)
-                                        .collect(),
-                                    Err(error) => {
-                                        warn!(library_id = %lib.id, %error, "Failed to load item snapshots for library.deleted webhook");
-                                        Vec::new()
-                                    }
-                                }
-                            } else {
-                                Vec::new()
-                            };
-                        let cleanup = items::delete_many(&state.db, &ids).await?;
-                        remove_deleted_media_cache(state, &cleanup).await;
-                        if !deleted_summaries.is_empty() {
-                            state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryDeleted {
-                                library_id: lib.id,
-                                items: deleted_summaries,
-                            });
-                        }
-                    }
-                    info!(
-                        "Library {}: removed {} deleted items",
-                        lib.name, removed_count
-                    );
-                }
-            }
+        info!(
+            "Library {}: inserted {} new items",
+            lib.name, changes.inserted
+        );
+        self.finish_catalog(
+            &scanned_paths,
+            &mut changes,
+            scan_had_errors,
+            protection,
+            rt,
+        )
+        .await?;
+        drop(scanned_paths);
+        self.broadcast_changes(&mut changes);
+        if !scan_is_cancelled(&self.cancel_rx) {
+            self.enrich(changes, has_metadata_work.then_some(metadata_work))
+                .await?;
         }
+        Ok(())
+    }
+
+    async fn finish_catalog(
+        &self,
+        scanned_paths: &[String],
+        changes: &mut ScanChanges,
+        scan_had_errors: bool,
+        protection: &SharedMountProtection,
+        rt: &RuntimeConfig,
+    ) -> anyhow::Result<()> {
+        let state = &self.state;
+        let lib = &self.lib;
+        let was_tripped = with_mount_protection(protection, |guard| {
+            guard.delete_breaker.is_tripped(lib.id, Instant::now())
+        });
+        let reconciliation_blocked = if scan_is_cancelled(&self.cancel_rx) || scan_had_errors {
+            warn!(library = %lib.name, "Skipping reconciliation after an incomplete scan");
+            true
+        } else if self.is_incremental_scan {
+            false
+        } else {
+            match self
+                .pending_deletions(scanned_paths, protection, rt)
+                .await?
+            {
+                Some(ids) => {
+                    let removed = self.remove_missing_items(&ids, protection).await?;
+                    changes.removed_count = removed;
+                    changes.removed_ids_list.extend(
+                        ids.iter()
+                            .take(removed.min(MAX_LIBRARY_CHANGED_ITEM_IDS))
+                            .copied(),
+                    );
+                    removed < ids.len()
+                }
+                None => true,
+            }
+        };
 
         let deferred_orphan_prune = state.take_tv_orphan_prune_needed(lib.id);
         if lib.r#type == "tvshows"
             && !reconciliation_blocked
-            && (!is_incremental_scan || deferred_orphan_prune)
+            && (!self.is_incremental_scan || deferred_orphan_prune)
         {
             let orphaned_ids = remove_orphaned_tv_hierarchy(state, lib.id, None, None).await?;
             if !orphaned_ids.is_empty() {
@@ -3239,31 +2772,184 @@ pub(crate) async fn run_library_scan(
                     removed = orphaned_ids.len(),
                     "Removed orphaned synthetic TV hierarchy items"
                 );
-                let remaining = MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(removed_ids_list.len());
-                removed_ids_list.extend(orphaned_ids.iter().take(remaining).copied());
-                removed_count += orphaned_ids.len();
+                let remaining =
+                    MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(changes.removed_ids_list.len());
+                changes
+                    .removed_ids_list
+                    .extend(orphaned_ids.iter().take(remaining).copied());
+                changes.removed_count += orphaned_ids.len();
             }
         }
 
         emby_db::repo::libraries::touch_scan(&state.db, lib.id).await?;
         emby_db::repo::items::refresh_library_item_counts(&state.db, lib.id).await?;
         state.invalidate_media_read_cache().await;
-        if !is_incremental_scan
-            && !reconciliation_blocked
-            && let Some(protection) = mount_protection
-        {
+        if !self.is_incremental_scan && !reconciliation_blocked && !was_tripped {
             with_mount_protection(protection, |guard| {
-                guard.delete_breaker.reset_library(lib.id);
+                // A realtime event can also trip the breaker during the DB awaits above.
+                if !guard.delete_breaker.is_tripped(lib.id, Instant::now()) {
+                    guard.delete_breaker.reset_library(lib.id);
+                }
             });
         }
+        Ok(())
+    }
 
+    // Validate the entire keyset walk before deleting the first batch.
+    // None indicates that protection blocked the pass, even if no IDs were collected.
+    async fn pending_deletions(
+        &self,
+        scanned_paths: &[String],
+        protection: &SharedMountProtection,
+        rt: &RuntimeConfig,
+    ) -> anyhow::Result<Option<Vec<i64>>> {
+        const PAGE_SIZE: i64 = 5_000;
+        let lib = &self.lib;
+        let pool = &self.state.db;
+        let existing = count_library_physical_versions(pool, lib.id).await?;
+        let allow_mass_delete = library_option_bool(&self.opts, "LinlangAllowMassDelete", false);
+        let blocked = |missing: usize| {
+            let result = with_mount_protection(protection, |guard| {
+                guard.delete_breaker.evaluate_full_scan_reconcile(
+                    lib.id,
+                    existing,
+                    scanned_paths.len(),
+                    missing,
+                    rt.scan_delete_protect_min_items,
+                    rt.scan_delete_protect_max_ratio_percent,
+                    allow_mass_delete,
+                    Instant::now(),
+                )
+            });
+            if let Err(reason) = result {
+                error!(
+                    library = %lib.name,
+                    library_id = lib.id,
+                    existing,
+                    discovered = scanned_paths.len(),
+                    missing,
+                    reason,
+                    "Mass-deletion protection tripped, aborting reconciliation with zero deletions"
+                );
+                return true;
+            }
+            false
+        };
+        if scanned_paths.is_empty() && blocked(existing) {
+            return Ok(None);
+        }
+        let mut ids = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page =
+                items::list_library_physical_paths_after(pool, lib.id, cursor, PAGE_SIZE).await?;
+            cursor = page.last().map(|(id, _)| *id);
+            let page_len = page.len();
+            for (id, path) in page {
+                if scanned_paths.binary_search(&path).is_ok() {
+                    continue;
+                }
+                if blocked(ids.len() + 1) {
+                    return Ok(None);
+                }
+                if ids.len() < MAX_RECONCILE_REMOVED_PATH_LOGS {
+                    debug!("Queued deleted file for removal: {path}");
+                } else if ids.len() == MAX_RECONCILE_REMOVED_PATH_LOGS {
+                    debug!("Additional removed paths omitted from debug logging during this scan");
+                }
+                ids.push(id);
+            }
+            if (page_len as i64) < PAGE_SIZE {
+                break;
+            }
+        }
+        // Later pages may have contained no missing items while realtime
+        // deletions changed the rolling window.
+        if scan_is_cancelled(&self.cancel_rx) || (!ids.is_empty() && blocked(ids.len())) {
+            return Ok(None);
+        }
+        Ok(Some(ids))
+    }
+
+    async fn remove_missing_items(
+        &self,
+        pending: &[i64],
+        protection: &SharedMountProtection,
+    ) -> anyhow::Result<usize> {
+        let state = &self.state;
+        let lib = &self.lib;
+        let allow_mass_delete = library_option_bool(&self.opts, "LinlangAllowMassDelete", false);
+        let mut removed = 0;
+        for ids in pending.chunks(SCAN_RECONCILE_DELETE_BATCH_SIZE) {
+            let deleted_summaries: Vec<emby_core::webhook::DeletedItemSummary> = if state
+                .has_deleted_webhook_subscribers()
+                && !state.is_library_import_active(lib.id)
+            {
+                match items::get_by_ids(&state.db, ids).await {
+                    Ok(rows) => rows
+                        .iter()
+                        .filter(|row| {
+                            matches!(
+                                row.r#type.as_str(),
+                                "Movie" | "Episode" | "Series" | "Season"
+                            )
+                        })
+                        .map(emby_db::models::MediaItemRow::to_deleted_webhook_summary)
+                        .collect(),
+                    Err(error) => {
+                        warn!(
+                            library_id = %lib.id, %error,
+                            "Failed to load item snapshots for library.deleted webhook"
+                        );
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            // Recheck immediately before each write, including after webhook reads.
+            if !allow_mass_delete
+                && with_mount_protection(protection, |guard| {
+                    guard.delete_breaker.is_tripped(lib.id, Instant::now())
+                })
+            {
+                warn!(
+                    library_id = lib.id,
+                    "Stopping reconciliation during delete cooldown"
+                );
+                break;
+            }
+            let cleanup = items::delete_many(&state.db, ids).await?;
+            removed += ids.len();
+            remove_deleted_media_cache(state, &cleanup).await;
+            if !deleted_summaries.is_empty() {
+                state.emit_webhook(emby_core::webhook::WebhookEvent::LibraryDeleted {
+                    library_id: lib.id,
+                    items: deleted_summaries,
+                });
+            }
+        }
+        if removed > 0 {
+            info!("Library {}: removed {} deleted items", lib.name, removed);
+        }
+        Ok(removed)
+    }
+
+    fn broadcast_changes(&self, changes: &mut ScanChanges) {
+        let state = &self.state;
+        let lib = &self.lib;
+        let inserted = changes.inserted;
+        let removed_count = changes.removed_count;
+        let updated_count = changes.updated_count;
+        let skip_enrichment_new_ids = std::mem::take(&mut changes.skip_enrichment_new_ids);
         // ── LibraryChanged 广播（防抖：只在有实际变化时广播一次）────────
         // 不在每个 item 插入时广播，而是整个库扫描完成后统一广播一次
         // 这样大批量入库时也只触发一次客户端刷新
         if inserted > 0 || removed_count > 0 || updated_count > 0 {
-            let added_ids = library_changed_item_ids(&inserted_ids, inserted);
-            let removed_ids = library_changed_item_ids(&removed_ids_list, removed_count);
-            let broadcast_updated_ids = library_changed_item_ids(&updated_ids, updated_count);
+            let added_ids = library_changed_item_ids(&changes.inserted_ids, inserted);
+            let removed_ids = library_changed_item_ids(&changes.removed_ids_list, removed_count);
+            let broadcast_updated_ids =
+                library_changed_item_ids(&changes.updated_ids, updated_count);
             let msg = emby_core::state::WsMessage {
                 message_type: "LibraryChanged".into(),
                 data: serde_json::json!({
@@ -3293,492 +2979,7 @@ pub(crate) async fn run_library_scan(
                 item_ids: skip_enrichment_new_ids,
             });
         }
-        if scan_cancelled {
-            break;
-        }
-        if has_metadata_work {
-            let MetadataWork {
-                hierarchy_items,
-                media_items,
-                spool,
-                captured_ids,
-            } = metadata_work;
-            let pool = state.db.clone();
-            let cache_dir = state.config.cache_dir.clone();
-            let data_dir = state.config.data_dir.clone();
-            let providers_for_spawn = provider_bundle.clone();
-            let proxy_for_spawn = proxy_url.clone();
-            let lang_for_spawn = metadata_lang.clone();
-            let lib_options_for_spawn = opts.clone();
-            let state_for_marker_detection = state.clone();
-            let post_scan_task_concurrency = enhancements
-                .media_info_concurrency
-                .max(enhancements.metadata_scrape_concurrency)
-                .clamp(1, 16);
-            let probe_semaphore = Arc::clone(&state.probe_semaphore);
-            let background_probe_gate = Arc::clone(&state.background_probe_gate);
-            let metadata_scrape_gate = Arc::clone(&state.metadata_scrape_gate);
-            let remote_strm_throttle = Arc::clone(&state.remote_strm_throttle);
-            let enhancements_for_spawn = enhancements.clone();
-            let marker_library_id = lib.id;
-            let preview_item_ids = captured_ids;
-            let state_for_preview_extraction = state.clone();
-            let defer_movie_collection_sync = lib.r#type == "movies"
-                && opts
-                    .get("ImportCollections")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-            let touched_tmdb_collections: Arc<
-                tokio::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
-            > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-            let metadata_updated = Arc::new(AtomicBool::new(false));
-            let cancel_rx_for_post = cancel_rx.clone();
-            let scan_new_entity_ids = Arc::new(new_entity_ids);
-            let notified_new_entities: Arc<std::sync::Mutex<std::collections::HashSet<i64>>> =
-                Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-
-            {
-                let process_queued_item =
-                    |queued: QueuedMetadataItem,
-                     preloaded_row: Option<emby_db::models::MediaItemRow>| {
-                        let pool = pool.clone();
-                        let cache_dir = cache_dir.clone();
-                        let data_dir = data_dir.clone();
-                        let providers_for_spawn = providers_for_spawn.clone();
-                        let probe_semaphore = Arc::clone(&probe_semaphore);
-                        let background_probe_gate = Arc::clone(&background_probe_gate);
-                        let metadata_scrape_gate = Arc::clone(&metadata_scrape_gate);
-                        let remote_strm_throttle = Arc::clone(&remote_strm_throttle);
-                        let enhancements = enhancements_for_spawn.clone();
-                        let proxy_for_spawn = proxy_for_spawn.clone();
-                        let lang_for_spawn = lang_for_spawn.clone();
-                        let lib_options_for_spawn = lib_options_for_spawn.clone();
-                        let touched_tmdb_collections = Arc::clone(&touched_tmdb_collections);
-                        let metadata_updated = Arc::clone(&metadata_updated);
-                        let cancel_rx = cancel_rx_for_post.clone();
-                        let state_for_webhook = state_for_marker_detection.clone();
-                        let scan_new_entity_ids = Arc::clone(&scan_new_entity_ids);
-                        let notified_new_entities = Arc::clone(&notified_new_entities);
-                        async move {
-                            if scan_is_cancelled(&cancel_rx) {
-                                return;
-                            }
-                            let item_id = queued.id;
-                            let force_title_search = queued.force_title_search;
-                            let is_new = queued.is_new;
-                            let name = queued.name;
-                            let year = queued.year;
-                            let item_type = queued.item_type;
-                            let stored_row = match preloaded_row {
-                                Some(row) => row,
-                                None => match items::get_by_id(&pool, item_id).await {
-                                    Ok(Some(row)) => row,
-                                    Ok(None) => {
-                                        warn!(
-                                            "Skipping background processing for missing item {item_id}"
-                                        );
-                                        return;
-                                    }
-                                    Err(error) => {
-                                        warn!(
-                                            "Cannot load item {item_id} for background processing: {error}"
-                                        );
-                                        return;
-                                    }
-                                },
-                            };
-
-                            // 媒体探测（统一走 resolve_media_probe，复用目录枚举到的 sidecar 提示避免网盘多余 stat）
-                            if stored_row.is_playable()
-                                && let Some(path) = stored_row.play_path()
-                            {
-                                let has_sidecar_candidate = !queued.force_live_probe
-                                    && enhancements.prefer_strm_mediainfo_sidecar
-                                    && (queued.mediainfo_sidecar_path.is_some()
-                                        || central_mediainfo_dir_exists);
-                                let needs_media_info = queued.force_live_probe
-                                    || media_info_requires_background_probe(
-                                        &stored_row.media_streams,
-                                        stored_row.strm_target(),
-                                        enhancements.extract_remote_strm_media_info,
-                                        has_sidecar_candidate,
-                                    );
-                                if needs_media_info {
-                                    let source =
-                                        emby_media::strm::MediaSource::from_resolved_strm_target(
-                                            path.to_owned(),
-                                        );
-                                    let known_sibling_sidecar = queued
-                                        .sibling_sidecar_checked
-                                        .then_some(queued.mediainfo_sidecar_path.as_deref());
-                                    match emby_media::probe::resolve_media_probe(
-                                        emby_media::probe::MediaProbeRequest {
-                                            intent: emby_media::probe::ProbeIntent::Scan,
-                                            source: &source,
-                                            media_path: stored_row.path.as_deref().map(Path::new),
-                                            data_dir: &data_dir,
-                                            prefer_sidecar: !queued.force_live_probe
-                                                && enhancements.prefer_strm_mediainfo_sidecar,
-                                            persist_mode: enhancements.persist_media_info_mode,
-                                            allow_live_probe: extract_media_info,
-                                            allow_remote_strm_probe: enhancements
-                                                .extract_remote_strm_media_info,
-                                            remote_strm_interval_ms: enhancements
-                                                .remote_strm_probe_interval_ms,
-                                            probe_semaphore: &probe_semaphore,
-                                            background_probe_gate: Some(&background_probe_gate),
-                                            remote_strm_throttle: Some(&remote_strm_throttle),
-                                            known_sibling_sidecar,
-                                            check_central_sidecar: central_mediainfo_dir_exists,
-                                            known_local_file_size: stored_row.size,
-                                        },
-                                    )
-                                    .await
-                                    {
-                                        Ok(Some(resolved)) => {
-                                            if let Err(e) = items::persist_probed_media(
-                                                &pool,
-                                                item_id,
-                                                &resolved.result.to_db_fields(),
-                                            )
-                                            .await
-                                            {
-                                                warn!(
-                                                    "Failed to update media info for {item_id}: {e}"
-                                                );
-                                            } else {
-                                                info!("Probed media info for '{name}'");
-                                            }
-                                        }
-                                        Ok(None) => {}
-                                        Err(e) => warn!("Probe failed for '{name}': {e}"),
-                                    }
-                                }
-                            }
-
-                            if scan_is_cancelled(&cancel_rx) {
-                                return;
-                            }
-
-                            // 刮削元数据（使用媒体库指定的语言、分级地区和选项）
-                            if refresh_metadata {
-                                let sources = providers_for_spawn.scrape_sources();
-                                let has_local_metadata =
-                                    queued.nfo_path.is_some() || !queued.image_paths.is_empty();
-                                if sources.is_empty() && !has_local_metadata {
-                                    debug!(
-                                        "No metadata providers or local metadata configured, skipping scrape for '{name}'"
-                                    );
-                                } else {
-                                    let mpath = if queued.media_path.is_some() {
-                                        queued.media_path.clone()
-                                    } else {
-                                        stored_row.path.as_deref().map(std::path::PathBuf::from)
-                                    };
-
-                                    let mut scrape_opts =
-                                        scrape_options_for_item(&lib_options_for_spawn, &item_type);
-                                    scrape_opts.force_title_search = force_title_search;
-                                    scrape_opts.defer_collection_sync = defer_movie_collection_sync
-                                        && item_type.eq_ignore_ascii_case("Movie");
-                                    scrape_opts.reuse_existing_canonical = true;
-
-                                    let _scrape_permit = metadata_scrape_gate.acquire().await;
-                                    if scan_is_cancelled(&cancel_rx) {
-                                        return;
-                                    }
-                                    match emby_metadata::scraper::scrape_item_full(
-                                        &pool,
-                                        item_id,
-                                        &name,
-                                        year,
-                                        &item_type,
-                                        &sources,
-                                        mpath.as_deref(),
-                                        queued.nfo_path.as_deref(),
-                                        &queued.image_paths,
-                                        &cache_dir,
-                                        Some(&lang_for_spawn),
-                                        proxy_for_spawn.as_deref(),
-                                        &scrape_opts,
-                                    )
-                                    .await
-                                    {
-                                        Ok(emby_metadata::scraper::ScrapeOutcome::Updated {
-                                            tmdb_collection_id,
-                                            tmdb_collection_name,
-                                        }) => {
-                                            metadata_updated.store(true, Ordering::Relaxed);
-                                            if let Some(collection_id) =
-                                                tmdb_collection_id.filter(|_| {
-                                                    defer_movie_collection_sync
-                                                        && item_type.eq_ignore_ascii_case("Movie")
-                                                })
-                                            {
-                                                let mut guard =
-                                                    touched_tmdb_collections.lock().await;
-                                                guard
-                                                    .entry(collection_id)
-                                                    .and_modify(|existing| {
-                                                        if existing.is_none()
-                                                            && tmdb_collection_name.is_some()
-                                                        {
-                                                            *existing =
-                                                                tmdb_collection_name.clone();
-                                                        }
-                                                    })
-                                                    .or_insert(tmdb_collection_name);
-                                            }
-                                        }
-                                        // A newly bound version can reuse or join an
-                                        // existing complete/locked entity without
-                                        // writing new metadata; invalidate read cache
-                                        // so the new MediaSource is immediately visible.
-                                        Ok(
-                                            emby_metadata::scraper::ScrapeOutcome::ReusedExisting,
-                                        ) => {
-                                            metadata_updated.store(true, Ordering::Relaxed);
-                                        }
-                                        Ok(
-                                            emby_metadata::scraper::ScrapeOutcome::SkippedLocked,
-                                        ) if !stored_row.is_locked() => {
-                                            metadata_updated.store(true, Ordering::Relaxed);
-                                        }
-                                        Ok(_) => {}
-                                        Err(e) => warn!("Scrape failed for '{name}': {e}"),
-                                    }
-                                }
-                            }
-
-                            if is_new
-                                && matches!(item_type.as_str(), "Movie" | "Episode")
-                                && state_for_webhook.webhook_tx.is_some()
-                                && !state_for_webhook.is_library_import_active(marker_library_id)
-                            {
-                                // Resolve the version's final canonical entity after scraping:
-                                // emit exactly once per entity newly created in this scan, so
-                                // concurrent multi-version scrapes emit once and attaching to
-                                // an already-existing (even locked) entity never misfires.
-                                let final_entity_id = match items::entity_id_for_version(
-                                    &pool, item_id,
-                                )
-                                .await
-                                {
-                                    Ok(Some(entity_id)) => entity_id,
-                                    Ok(None) => return,
-                                    Err(error) => {
-                                        warn!(%item_id, %error, "Failed to resolve final entity for library.new webhook");
-                                        return;
-                                    }
-                                };
-                                if scan_new_entity_ids.contains(&final_entity_id) {
-                                    let first_for_entity = notified_new_entities
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .insert(final_entity_id);
-                                    if first_for_entity {
-                                        state_for_webhook.emit_webhook(
-                                            emby_core::webhook::WebhookEvent::LibraryNew {
-                                                library_id: marker_library_id,
-                                                item_ids: vec![item_id],
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    };
-
-                // Finish the small hierarchy layer first so seasons and episodes
-                // observe resolved series provider IDs.
-                for chunk in hierarchy_items.chunks(256) {
-                    if scan_is_cancelled(&cancel_rx) {
-                        break;
-                    }
-                    let ids: Vec<i64> = chunk.iter().map(|item| item.id).collect();
-                    let mut preloaded: std::collections::HashMap<_, _> =
-                        items::get_by_ids(&pool, &ids)
-                            .await
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|row| (row.id, row))
-                            .collect();
-                    for queued in chunk {
-                        if scan_is_cancelled(&cancel_rx) {
-                            break;
-                        }
-                        let row = preloaded.remove(&queued.id);
-                        process_queued_item(queued.clone(), row).await;
-                    }
-                }
-
-                // Batch-load rows in chunks of 256 to eliminate per-item
-                // `get_by_id` round trips while keeping the live task set bounded.
-                const POST_SCAN_LOAD_CHUNK: usize = 256;
-                let mut processing_tasks = JoinSet::new();
-                let mut pending_batch: Vec<QueuedMetadataItem> =
-                    Vec::with_capacity(POST_SCAN_LOAD_CHUNK);
-                let mut spool_lines = spool.map(|file| BufReader::new(file).lines());
-                let mut media_iter = media_items.into_iter();
-                let mut source_exhausted = false;
-
-                while !source_exhausted && !scan_is_cancelled(&cancel_rx) {
-                    while pending_batch.len() < POST_SCAN_LOAD_CHUNK {
-                        if let Some(lines) = spool_lines.as_mut() {
-                            if let Some(line) = lines.next_line().await? {
-                                let queued: QueuedMetadataItem = serde_json::from_str(&line)?;
-                                pending_batch.push(queued);
-                                continue;
-                            }
-                            spool_lines = None;
-                        }
-                        if let Some(queued) = media_iter.next() {
-                            pending_batch.push(queued);
-                        } else {
-                            source_exhausted = true;
-                            break;
-                        }
-                    }
-                    if pending_batch.is_empty() || scan_is_cancelled(&cancel_rx) {
-                        break;
-                    }
-                    let ids: Vec<i64> = pending_batch.iter().map(|i| i.id).collect();
-                    let mut preloaded: std::collections::HashMap<_, _> =
-                        items::get_by_ids(&pool, &ids)
-                            .await
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|row| (row.id, row))
-                            .collect();
-                    for queued in pending_batch.drain(..) {
-                        if scan_is_cancelled(&cancel_rx) {
-                            break;
-                        }
-                        while processing_tasks.len() >= post_scan_task_concurrency {
-                            if let Some(Err(error)) = processing_tasks.join_next().await {
-                                warn!("Background library processing task failed: {error}");
-                            }
-                        }
-                        let row = preloaded.remove(&queued.id);
-                        processing_tasks.spawn(process_queued_item(queued, row));
-                    }
-                }
-                while let Some(result) = processing_tasks.join_next().await {
-                    if let Err(error) = result {
-                        warn!("Background library processing task failed: {error}");
-                    }
-                }
-
-                if metadata_updated.load(Ordering::Relaxed) {
-                    items::refresh_library_item_counts(&pool, lib.id).await?;
-                }
-
-                // Batch-sync only the automatic TMDB movie collections touched
-                // during this scan instead of rescanning every collection in
-                // the library on every incremental scan.
-                if defer_movie_collection_sync && !scan_is_cancelled(&cancel_rx) {
-                    let collections: Vec<(String, Option<String>)> = {
-                        let mut guard = touched_tmdb_collections.lock().await;
-                        guard.drain().collect()
-                    };
-                    if !collections.is_empty() {
-                        let min_items = opts
-                            .get("MinCollectionItems")
-                            .and_then(serde_json::Value::as_u64)
-                            .and_then(|v| usize::try_from(v).ok())
-                            .unwrap_or(2)
-                            .clamp(1, 50);
-                        let image_lang = opts
-                            .get("PreferredImageLanguage")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::trim)
-                            .filter(|v| !v.is_empty())
-                            .unwrap_or(&metadata_lang);
-                        for (collection_tmdb_id, fallback_name) in collections {
-                            if scan_is_cancelled(&cancel_rx) {
-                                break;
-                            }
-                            if let Err(error) =
-                                emby_metadata::scraper::sync_library_tmdb_collection(
-                                    &pool,
-                                    lib.id,
-                                    &collection_tmdb_id,
-                                    fallback_name.as_deref(),
-                                    min_items,
-                                    &cache_dir,
-                                    &metadata_lang,
-                                    image_lang,
-                                    proxy_url.as_deref(),
-                                    providers_for_spawn.tmdb.as_deref(),
-                                )
-                                .await
-                            {
-                                warn!(
-                                    collection_tmdb_id,
-                                    "Failed to sync automatic TMDB collection for library '{}': {error}",
-                                    lib.name
-                                );
-                            }
-                        }
-                    }
-                }
-
-                if !scan_is_cancelled(&cancel_rx)
-                    && let Some(preview_item_ids) = preview_item_ids
-                    && let Err(error) = video_previews::extract_new_video_previews(
-                        &state_for_preview_extraction,
-                        marker_library_id,
-                        &preview_item_ids,
-                        cancel_rx.clone(),
-                    )
-                    .await
-                {
-                    warn!("Post-scan video preview extraction failed: {error:#}");
-                }
-
-                // Run only after the queued probe pass has supplied durations and
-                // stream URLs for all newly discovered episodes. On incremental
-                // scans, limit detection strictly to shows with changed episodes.
-                if !scan_is_cancelled(&cancel_rx) && detect_markers_after_scan {
-                    let series_scope = is_incremental_scan.then_some(&touched_series_ids);
-                    if let Err(error) = intro_detection::detect_intro_markers_scoped(
-                        &state_for_marker_detection,
-                        Some(marker_library_id),
-                        series_scope,
-                        cancel_rx.clone(),
-                        None,
-                    )
-                    .await
-                    {
-                        warn!("Intro marker detection after scan failed: {error:#}");
-                    }
-                }
-
-                // Invalidate media read & local item-detail caches AFTER post-scan
-                // probes, scrapes, previews, and intro markers finish so clients
-                // immediately observe the enriched metadata instead of stale stubs.
-                state.invalidate_media_read_cache().await;
-            }
-        } else if !scan_is_cancelled(&cancel_rx)
-            && detect_markers_after_scan
-            && (!is_incremental_scan || !touched_series_ids.is_empty())
-        {
-            let series_scope = is_incremental_scan.then_some(&touched_series_ids);
-            if let Err(error) = intro_detection::detect_intro_markers_scoped(
-                state,
-                Some(lib.id),
-                series_scope,
-                cancel_rx.clone(),
-                None,
-            )
-            .await
-            {
-                warn!("Intro marker detection after scan failed: {error:#}");
-            }
-        }
     }
-
-    Ok(())
 }
 
 pub(crate) fn library_changed_item_ids(ids: &[i64], change_count: usize) -> Vec<String> {
