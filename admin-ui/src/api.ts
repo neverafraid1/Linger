@@ -294,6 +294,7 @@ export interface EmbyMigrationLibrary {
   Name: string
   CollectionType: string
   Locations: string[]
+  MissingLocations?: string[]
   LibraryOptions: Record<string, unknown>
   Supported: boolean
 }

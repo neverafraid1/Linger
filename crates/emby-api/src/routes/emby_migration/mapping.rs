@@ -17,8 +17,8 @@ pub(super) fn strict_value_items<'a>(value: &'a Value, operation: &str) -> AppRe
         .or_else(|| value.get("Items").and_then(Value::as_array))
         .map(Vec::as_slice)
         .ok_or_else(|| {
-            AppError::InternalError(format!(
-                "Source Emby {operation} response is missing an Items array"
+            AppError::BadGateway(format!(
+                "源 Emby {operation} 响应缺少 Items 数组，请确认源服务器接口正常"
             ))
         })
 }
@@ -66,6 +66,7 @@ pub(super) fn source_library(value: &Value) -> Option<SourceLibrary> {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect(),
+        missing_locations: Vec::new(),
         library_options: value
             .get("LibraryOptions")
             .cloned()

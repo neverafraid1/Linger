@@ -82,12 +82,95 @@ impl From<JsonFetchError> for AppError {
     fn from(value: JsonFetchError) -> Self {
         match value {
             JsonFetchError::TooLarge => {
-                AppError::InternalError("Source Emby JSON response exceeded 32 MiB limit".into())
+                AppError::BadGateway("源 Emby 返回的数据超过 32 MiB 限制".into())
             }
-            JsonFetchError::Timeout(msg) => AppError::InternalError(msg),
+            JsonFetchError::Timeout(msg) => AppError::GatewayTimeout(msg),
             JsonFetchError::Other(err) => err,
         }
     }
+}
+
+pub(super) fn is_loopback_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.eq_ignore_ascii_case("localhost.")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(super) fn classify_source_http_status(
+    operation: &str,
+    status: StatusCode,
+    base_url: &Url,
+) -> AppError {
+    if status == StatusCode::UNAUTHORIZED {
+        if is_loopback_host(base_url) {
+            return AppError::ValidationError(
+                "源 Emby 认证失败（HTTP 401）：请检查 API Key 是否有效；若 Linlang 运行在 Docker 容器内，请勿填写 127.0.0.1 / localhost（会指向容器自身），请改用宿主机局域网 IP 或 host.docker.internal".into(),
+            );
+        }
+        return AppError::ValidationError(
+            "源 Emby 认证失败（HTTP 401）：请检查 API Key 是否正确且未被吊销".into(),
+        );
+    }
+    if status == StatusCode::FORBIDDEN {
+        return AppError::ValidationError(
+            "源 Emby 拒绝访问（HTTP 403）：请确认使用的是具有管理员权限的 API Key".into(),
+        );
+    }
+    if status.is_redirection() {
+        return AppError::ValidationError(format!(
+            "源 Emby 地址发生了重定向（HTTP {}），请直接填写最终的 http/https 地址",
+            status.as_u16()
+        ));
+    }
+    if status == StatusCode::NOT_FOUND {
+        return AppError::ValidationError(format!(
+            "源 Emby {operation} 返回 404，请检查服务器地址是否正确（请填基础地址，无需附带 /web 等路径）"
+        ));
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return AppError::ServiceUnavailable(format!(
+            "源 Emby {operation} 请求过于频繁（HTTP 429），请稍后重试"
+        ));
+    }
+    AppError::BadGateway(format!("源 Emby {operation} 返回异常状态（HTTP {status}）"))
+}
+
+fn classify_source_transport_error(
+    operation: &str,
+    error: reqwest::Error,
+    base_url: &Url,
+) -> JsonFetchError {
+    let is_timeout = error.is_timeout();
+    let is_connect = error.is_connect();
+    tracing::warn!(
+        operation,
+        error = %error.without_url(),
+        "Source Emby transport error"
+    );
+    if is_timeout {
+        return JsonFetchError::Timeout(format!(
+            "连接源 Emby {operation} 超时，请检查网络或服务器负载"
+        ));
+    }
+    if is_connect {
+        if is_loopback_host(base_url) {
+            return JsonFetchError::Other(AppError::BadGateway(
+                "无法连接到源 Emby：若 Linlang 运行在 Docker 容器内，请勿使用 127.0.0.1 / localhost，请改用宿主机局域网 IP 或 host.docker.internal".into(),
+            ));
+        }
+        return JsonFetchError::Other(AppError::BadGateway(format!(
+            "无法连接到源 Emby 服务器（{operation}），请检查地址、端口与网络连通性"
+        )));
+    }
+    JsonFetchError::Other(AppError::BadGateway(format!(
+        "请求源 Emby {operation} 失败，请检查网络连接或反代配置"
+    )))
 }
 
 impl SourceEmby {
@@ -160,20 +243,16 @@ impl SourceEmby {
         if let Some(timeout) = timeout_override {
             req = req.timeout(timeout);
         }
-        let response = req.send().await.map_err(|error| {
-            if error.is_timeout() {
-                JsonFetchError::Timeout(format!("Source Emby {operation} timed out: {error}"))
-            } else {
-                JsonFetchError::Other(AppError::InternalError(format!(
-                    "Source Emby {operation} failed: {error}"
-                )))
-            }
-        })?;
+        let response = req
+            .send()
+            .await
+            .map_err(|error| classify_source_transport_error(operation, error, &self.base_url))?;
         if !response.status().is_success() {
-            return Err(JsonFetchError::Other(AppError::InternalError(format!(
-                "Source Emby {operation} returned HTTP {}",
-                response.status()
-            ))));
+            return Err(JsonFetchError::Other(classify_source_http_status(
+                operation,
+                response.status(),
+                &self.base_url,
+            )));
         }
         if response
             .content_length()
@@ -185,13 +264,13 @@ impl SourceEmby {
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| {
-                if error.is_timeout() {
-                    JsonFetchError::Timeout(format!(
-                        "Source Emby {operation} read timed out: {error}"
-                    ))
+                let is_timeout = error.is_timeout();
+                tracing::warn!(operation, error = %error.without_url(), "Source Emby body read error");
+                if is_timeout {
+                    JsonFetchError::Timeout(format!("读取源 Emby {operation} 响应超时"))
                 } else {
-                    JsonFetchError::Other(AppError::InternalError(format!(
-                        "Source Emby {operation} read failed: {error}"
+                    JsonFetchError::Other(AppError::BadGateway(format!(
+                        "读取源 Emby {operation} 响应失败"
                     )))
                 }
             })?;
@@ -205,8 +284,9 @@ impl SourceEmby {
             bytes.extend_from_slice(&chunk);
         }
         serde_json::from_slice::<Value>(&bytes).map_err(|error| {
-            JsonFetchError::Other(AppError::InternalError(format!(
-                "Source Emby {operation} returned invalid JSON: {error}"
+            tracing::warn!(operation, %error, "Source Emby returned invalid JSON");
+            JsonFetchError::Other(AppError::BadGateway(format!(
+                "源 Emby {operation} 返回了无效的 JSON 响应，请确认填写的是 Emby 服务器地址而非网页或网关登录页"
             )))
         })
     }
@@ -666,8 +746,8 @@ impl SourceEmby {
             match self.get_json_bounded(url, "playback history", None).await {
                 Ok(value) => {
                     let rows = value.as_array().ok_or_else(|| {
-                        AppError::InternalError(
-                            "Source Emby playback history did not return a JSON array".into(),
+                        AppError::BadGateway(
+                            "源 Emby 播放统计历史接口未返回有效的 JSON 数组".into(),
                         )
                     })?;
                     for row in rows {
@@ -736,7 +816,7 @@ impl SourceEmby {
     ) -> AppResult<Option<DownloadedImage>> {
         let _permit =
             self.image_semaphore.acquire().await.map_err(|_| {
-                AppError::InternalError("Source Emby image semaphore closed".into())
+                AppError::ServiceUnavailable("源 Emby 图片下载并发队列暂不可用".into())
             })?;
         let index_text = index.to_string();
         let indexed_image = image_type.eq_ignore_ascii_case("Backdrop")
@@ -758,16 +838,21 @@ impl SourceEmby {
             request = request.timeout(Duration::from_secs(15));
         }
         let response = request.send().await.map_err(|error| {
-            AppError::InternalError(format!("Source Emby image download failed: {error}"))
+            AppError::from(classify_source_transport_error(
+                "image download",
+                error,
+                &self.base_url,
+            ))
         })?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !response.status().is_success() {
-            return Err(AppError::InternalError(format!(
-                "Source Emby image download returned HTTP {}",
-                response.status()
-            )));
+            return Err(classify_source_http_status(
+                "image download",
+                response.status(),
+                &self.base_url,
+            ));
         }
         if response
             .content_length()
@@ -786,7 +871,13 @@ impl SourceEmby {
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| {
-                AppError::InternalError(format!("Source Emby image read failed: {error}"))
+                let is_timeout = error.is_timeout();
+                tracing::warn!(error = %error.without_url(), "Source Emby image body read failed");
+                if is_timeout {
+                    AppError::GatewayTimeout("读取源 Emby 图片响应超时".into())
+                } else {
+                    AppError::BadGateway("读取源 Emby 图片响应失败".into())
+                }
             })?;
             if bytes
                 .len()
@@ -857,8 +948,8 @@ impl PageTracker {
 
     pub(super) fn next_start(&mut self) -> AppResult<usize> {
         if self.pages_fetched >= MAX_PAGINATION_PAGES {
-            return Err(AppError::InternalError(format!(
-                "Source Emby {} exceeded maximum pagination limit ({MAX_PAGINATION_PAGES} pages)",
+            return Err(AppError::BadGateway(format!(
+                "源 Emby {} 分页数量超过安全上限（{MAX_PAGINATION_PAGES} 页）",
                 self.operation
             )));
         }
@@ -878,8 +969,8 @@ impl PageTracker {
             if let Some(expected) = self.expected_total
                 && self.start_index < expected
             {
-                return Err(AppError::InternalError(format!(
-                    "Source Emby {} truncated: empty page at StartIndex={} before TotalRecordCount={expected}",
+                return Err(AppError::BadGateway(format!(
+                    "源 Emby {} 分页响应提前截断（StartIndex={}，TotalRecordCount={expected}）",
                     self.operation, self.start_index
                 )));
             }
@@ -895,8 +986,8 @@ impl PageTracker {
             })
             .collect();
         if !self.seen_sigs.insert(sig) {
-            return Err(AppError::InternalError(format!(
-                "Source Emby {} returned repeated page at StartIndex={}",
+            return Err(AppError::BadGateway(format!(
+                "源 Emby {} 在 StartIndex={} 返回了重复分页",
                 self.operation, self.start_index
             )));
         }

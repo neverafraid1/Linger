@@ -5,6 +5,8 @@ import {
   ArrowRightLeft,
   BarChart3,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
   FolderKanban,
   History,
@@ -30,12 +32,17 @@ import {
   buildMigrationRequestPayload,
   buildSubmittedPathMappings,
   clampTimezoneOffset,
+  collectSelectedPathStatus,
   defaultPreviewOptions,
   getDefaultHistoryDays,
   getHistoryDaysOptions,
   getMigrationJobBadge,
+  getSourceLibraryDisplayMeta,
   hasUnmappedSameNameWarning,
+  isPathCoveredByMappings,
+  nextSelectionsAfterSubmit,
   parseTimezoneOffsetInput,
+  shouldAutoExpandPathMapping,
   validateUserMappingsForSubmit,
 } from './embyMigrationLogic'
 import { useFeedback } from '../components/Feedback'
@@ -125,6 +132,7 @@ export default function EmbyMigrationPage() {
   // source_user_id -> '' (create new) | target_user_id
   const [userMappingMap, setUserMappingMap] = useState<Record<string, string>>({})
   const [pathRows, setPathRows] = useState<Array<{ from: string; to: string }>>([])
+  const [pathMappingExpanded, setPathMappingExpanded] = useState(false)
 
   // Data module switches
   const [importUserData, setImportUserData] = useState(true)
@@ -226,6 +234,19 @@ export default function EmbyMigrationPage() {
     [preview],
   )
 
+  const selectedPathStatus = useMemo(
+    () => collectSelectedPathStatus(preview?.Libraries ?? [], selectedLibraries),
+    [preview, selectedLibraries],
+  )
+
+  const uncoveredMissingLocations = useMemo(
+    () =>
+      selectedPathStatus.missingLocations.filter(
+        loc => !isPathCoveredByMappings(loc, pathRows),
+      ),
+    [selectedPathStatus.missingLocations, pathRows],
+  )
+
   const historyDaysOptions = useMemo(
     () => getHistoryDaysOptions(preview?.CurrentPlaybackRetentionDays ?? 0),
     [preview?.CurrentPlaybackRetentionDays],
@@ -237,6 +258,7 @@ export default function EmbyMigrationPage() {
     setSelectedUsers(new Set())
     setUserMappingMap({})
     setPathRows([])
+    setPathMappingExpanded(false)
     const defaults = defaultPreviewOptions(-new Date().getTimezoneOffset())
     setImportPlaybackHistory(defaults.importPlaybackHistory)
     setReplaceExistingPlaylists(defaults.replaceExistingPlaylists)
@@ -250,8 +272,11 @@ export default function EmbyMigrationPage() {
     clearPreviewState()
     try {
       const result = await api.previewEmbyMigration(serverUrl.trim(), apiKey.trim())
+      const initialLibraries = new Set(
+        result.Libraries.filter(l => l.Supported).map(l => l.Id),
+      )
       setPreview(result)
-      setSelectedLibraries(new Set(result.Libraries.filter(l => l.Supported).map(l => l.Id)))
+      setSelectedLibraries(initialLibraries)
       setSelectedUsers(new Set(result.Users.map(u => u.Id)))
 
       // Pre-populate mappings ONLY for users previously imported from this exact source server.
@@ -266,12 +291,9 @@ export default function EmbyMigrationPage() {
       }
       setUserMappingMap(nextMappings)
 
-      // Collect all distinct source locations across preview libraries so even
-      // user-data-only migrations can remap local paths cleanly.
-      const uniquePaths = Array.from(
-        new Set(result.Libraries.flatMap(l => l.Locations).filter(Boolean)),
-      )
-      setPathRows(uniquePaths.map(p => ({ from: p, to: p })))
+      const initialPathStatus = collectSelectedPathStatus(result.Libraries, initialLibraries)
+      setPathRows([])
+      setPathMappingExpanded(shouldAutoExpandPathMapping(initialPathStatus, []))
 
       setPlaybackHistoryDays(getDefaultHistoryDays(result.CurrentPlaybackRetentionDays))
     } catch (reason) {
@@ -281,12 +303,28 @@ export default function EmbyMigrationPage() {
     }
   }
 
+  function updateSelectedLibraries(next: Set<string>) {
+    setSelectedLibraries(next)
+    if (preview) {
+      const nextStatus = collectSelectedPathStatus(preview.Libraries, next)
+      if (nextStatus.missingLocations.length > 0) {
+        setPathMappingExpanded(true)
+      }
+    }
+  }
+
   function toggleLibrary(id: string) {
-    setSelectedLibraries(curr => {
-      const next = new Set(curr)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
+    const next = new Set(selectedLibraries)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    updateSelectedLibraries(next)
+  }
+
+  function addMissingPathRow(sourcePath: string) {
+    setPathMappingExpanded(true)
+    setPathRows(curr => {
+      if (curr.some(row => row.from.trim() === sourcePath)) return curr
+      return [...curr, { from: sourcePath, to: '' }]
     })
   }
 
@@ -372,9 +410,17 @@ export default function EmbyMigrationPage() {
       knownJobIdsRef.current.add(accepted.Id)
       setJobs(curr => [optimisticJob, ...curr.filter(j => j.Id !== accepted.Id)])
       setActiveJobId(accepted.Id)
-      // Clear API key from memory immediately after successful submission.
-      setApiKey('')
-      clearPreviewState()
+      // Keep API key and preview alive for the lifetime of this page (cleared on
+      // unmount or manual clear) so administrators can migrate libraries in batches
+      // without re-pasting credentials each time.
+      const nextSelections = nextSelectionsAfterSubmit(
+        selectedLibraries,
+        libIds,
+        selectedUsers,
+        userIds,
+      )
+      updateSelectedLibraries(nextSelections.selectedLibraries)
+      setSelectedUsers(nextSelections.selectedUsers)
       feedback.toast.success('迁移任务已启动，可在下方实时查看进度')
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '提交迁移任务失败')
@@ -458,7 +504,7 @@ export default function EmbyMigrationPage() {
                 required
               />
             </Field>
-            <Field label="源 Emby 管理员 API Key（仅内存使用，不持久化）">
+            <Field label="源 Emby 管理员 API Key（仅当前页面有效，离开页面自动清除，不持久化）">
               <Input
                 type="password"
                 value={apiKey}
@@ -481,6 +527,21 @@ export default function EmbyMigrationPage() {
               <ArrowRightLeft className="h-4 w-4" />
               {connecting ? '正在连接读取...' : preview ? '重新读取源服务器' : '连接并读取可迁移项'}
             </Button>
+            {(apiKey || preview) && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={connecting || submitting}
+                onClick={() => {
+                  setApiKey('')
+                  clearPreviewState()
+                }}
+              >
+                <X className="h-3.5 w-3.5" />
+                清除凭据
+              </Button>
+            )}
             {hasRunningJob && (
               <span className="text-xs text-amber-500">
                 当前已有运行中的迁移任务，请等待完成后再发起新任务。
@@ -503,7 +564,7 @@ export default function EmbyMigrationPage() {
                   variant="ghost"
                   size="sm"
                   onClick={() =>
-                    setSelectedLibraries(new Set(supportedLibraries.map(l => l.Id)))
+                    updateSelectedLibraries(new Set(supportedLibraries.map(l => l.Id)))
                   }
                 >
                   全选
@@ -511,7 +572,7 @@ export default function EmbyMigrationPage() {
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() => setSelectedLibraries(new Set())}
+                  onClick={() => updateSelectedLibraries(new Set())}
                 >
                   全不选
                 </Button>
@@ -527,6 +588,7 @@ export default function EmbyMigrationPage() {
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {preview.Libraries.map(lib => {
                   const checked = lib.Supported && selectedLibraries.has(lib.Id)
+                  const display = getSourceLibraryDisplayMeta(lib)
                   return (
                     <label
                       key={lib.Id}
@@ -534,7 +596,9 @@ export default function EmbyMigrationPage() {
                         'flex items-center gap-3 rounded-xl border border-line px-3.5 py-2.5 text-sm transition-colors',
                         lib.Supported
                           ? 'cursor-pointer hover:bg-subtle'
-                          : 'cursor-not-allowed opacity-45',
+                          : display.isPlaylists
+                            ? 'cursor-default bg-subtle/40 opacity-85'
+                            : 'cursor-not-allowed opacity-45',
                         checked && 'border-accent/60 bg-accent-soft/40',
                       )}
                     >
@@ -547,12 +611,16 @@ export default function EmbyMigrationPage() {
                       />
                       <SourceLibraryImage library={lib} />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium text-ink">{lib.Name}</div>
-                        <div className="truncate text-xs text-ink-muted">
-                          {lib.CollectionType === 'boxsets'
-                            ? '合集库（支持电影与剧集成员）'
-                            : `${lib.CollectionType} · ${lib.Locations.join(', ') || '-'}`}
-                          {!lib.Supported ? ' · 暂不支持' : ''}
+                        <div className="flex items-center gap-2">
+                          <span className="truncate font-medium text-ink">{lib.Name}</span>
+                          {display.badge && (
+                            <Badge tone={display.badge.tone} className="shrink-0">
+                              {display.badge.label}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="truncate text-xs text-ink-muted" title={display.subtitle}>
+                          {display.subtitle}
                         </div>
                       </div>
                     </label>
@@ -561,65 +629,153 @@ export default function EmbyMigrationPage() {
               </div>
             )}
 
-            {/* 独立路径映射区（媒体库导入与纯用户数据导入均可使用） */}
+            {/* 独立路径映射区（按容器路径探测结果智能展开/折叠） */}
             <div className="mt-5 border-t border-line pt-4">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs font-semibold text-ink">
-                    路径映射（源 Emby 路径 → Linlang 容器路径）
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink hover:text-accent"
+                      onClick={() => setPathMappingExpanded(open => !open)}
+                    >
+                      {pathMappingExpanded ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
+                      路径映射（源 Emby 路径 → Linlang 容器路径）
+                    </button>
+                    {selectedPathStatus.missingLocations.length > 0 ? (
+                      uncoveredMissingLocations.length === 0 ? (
+                        <Badge tone="success">已为缺失路径配置映射</Badge>
+                      ) : (
+                        <Badge tone="warning">
+                          检测到 {uncoveredMissingLocations.length} 个源路径在当前容器内不存在
+                        </Badge>
+                      )
+                    ) : selectedPathStatus.totalLocations > 0 ? (
+                      <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-500">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        源路径与当前容器一致，无需映射
+                      </span>
+                    ) : (
+                      <span className="text-xs text-ink-faint">
+                        未选择带目录的媒体库（纯用户迁移可按需展开配置）
+                      </span>
+                    )}
                   </div>
                   <div className="text-[11px] text-ink-faint">
-                    用于媒体库创建扫描，以及纯用户数据迁移时按路径匹配无外部 ID 的本地视频。
+                    路径映射仅在 Linlang 容器内挂载路径与源 Emby 不一致时用于路径前缀替换（不会修改 docker-compose.yml 挂载）；路径一致时留空即可。
                   </div>
                 </div>
                 <Button
-                  variant="secondary"
+                  variant="ghost"
                   size="sm"
-                  disabled={submitting}
-                  onClick={() => setPathRows(rows => [...rows, { from: '', to: '' }])}
+                  onClick={() => setPathMappingExpanded(open => !open)}
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  添加映射
+                  {pathMappingExpanded ? '收起' : '手动配置映射'}
                 </Button>
               </div>
-              {pathRows.length === 0 ? (
-                <div className="text-xs text-ink-faint">暂无路径映射（如需按路径匹配可点击上方添加）。</div>
-              ) : (
-                <div className="space-y-2">
-                  {pathRows.map((row, idx) => (
-                    <div key={idx} className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_1fr_auto]">
-                      <Input
-                        value={row.from}
-                        onChange={e =>
-                          setPathRows(curr =>
-                            curr.map((item, i) => (i === idx ? { ...item, from: e.target.value } : item)),
+
+              {pathMappingExpanded && (
+                <div className="mt-3 space-y-3">
+                  {selectedPathStatus.missingLocations.length > 0 && (
+                    <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs">
+                      <div className="flex items-start gap-2 font-medium text-amber-500">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>
+                          以下已选媒体库的源路径在当前 Linlang 容器内不存在，请补充路径前缀映射，或调整 docker-compose.yml 挂载后重新读取：
+                        </span>
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-1.5 pl-6">
+                        {selectedPathStatus.missingLocations.map(loc => {
+                          const covered = isPathCoveredByMappings(loc, pathRows)
+                          return (
+                            <button
+                              key={loc}
+                              type="button"
+                              disabled={submitting}
+                              onClick={() => addMissingPathRow(loc)}
+                              className={cn(
+                                'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors',
+                                covered
+                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
+                                  : 'border-amber-500/40 bg-surface text-ink hover:border-accent',
+                              )}
+                              title={covered ? '已匹配下方路径映射' : '点击填入下方映射列表'}
+                            >
+                              <span>{loc}</span>
+                              {covered ? (
+                                <CheckCircle2 className="h-3 w-3 shrink-0" />
+                              ) : (
+                                <Plus className="h-3 w-3 shrink-0 text-amber-500" />
+                              )}
+                            </button>
                           )
-                        }
-                        placeholder="源 Emby 路径，如 /strm/电影"
-                        className="font-mono text-xs"
-                        disabled={submitting}
-                      />
-                      <Input
-                        value={row.to}
-                        onChange={e =>
-                          setPathRows(curr =>
-                            curr.map((item, i) => (i === idx ? { ...item, to: e.target.value } : item)),
-                          )
-                        }
-                        placeholder="Linlang 容器路径，如 /media/电影"
-                        className="font-mono text-xs"
-                        disabled={submitting}
-                      />
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={submitting}
-                        onClick={() => setPathRows(curr => curr.filter((_, i) => i !== idx))}
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </Button>
+                        })}
+                      </div>
                     </div>
-                  ))}
+                  )}
+
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[11px] text-ink-faint">
+                      示例：源路径 <code className="font-mono">/strm/电影</code> → 目标路径{' '}
+                      <code className="font-mono">/media/电影</code>（支持按父目录前缀批量替换）。
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={submitting}
+                      onClick={() => setPathRows(rows => [...rows, { from: '', to: '' }])}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      添加映射
+                    </Button>
+                  </div>
+
+                  {pathRows.length === 0 ? (
+                    <div className="text-xs text-ink-faint">
+                      当前未配置路径映射（路径一致时无需添加；如需前缀替换可点击上方「添加映射」或点击缺失路径快速填入）。
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {pathRows.map((row, idx) => (
+                        <div key={idx} className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                          <Input
+                            value={row.from}
+                            onChange={e =>
+                              setPathRows(curr =>
+                                curr.map((item, i) => (i === idx ? { ...item, from: e.target.value } : item)),
+                              )
+                            }
+                            placeholder="源 Emby 路径，如 /strm/电影"
+                            className="font-mono text-xs"
+                            disabled={submitting}
+                          />
+                          <Input
+                            value={row.to}
+                            onChange={e =>
+                              setPathRows(curr =>
+                                curr.map((item, i) => (i === idx ? { ...item, to: e.target.value } : item)),
+                              )
+                            }
+                            placeholder="Linlang 容器路径，如 /media/电影"
+                            className="font-mono text-xs"
+                            disabled={submitting}
+                          />
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={submitting}
+                            onClick={() => setPathRows(curr => curr.filter((_, i) => i !== idx))}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

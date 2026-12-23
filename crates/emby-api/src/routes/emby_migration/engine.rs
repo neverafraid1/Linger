@@ -152,11 +152,10 @@ async fn execute_import_job(
             return;
         }
     };
-    if source_preview
-        .server_id
-        .eq_ignore_ascii_case(&state.inner.config.server_id)
+    if let Err(error) =
+        reject_self_source_server(&source_preview.server_id, &state.inner.config.server_id)
     {
-        reporter.fail("不能将当前 Linlang 实例自身作为迁移源").await;
+        reporter.fail(error.to_string()).await;
         return;
     }
     if let Some(expected) = request
@@ -317,6 +316,254 @@ async fn execute_import_job(
     reporter.emit().await;
 }
 
+/// Tracks a library's reserved `1` placeholder slot in `MigrationProgress.total`
+/// so each real item is counted once (no 2x metadata+artwork doubling and no `+1`
+/// library inflation once items are discovered), while empty libraries still
+/// consume their single reserved slot on completion.
+#[derive(Default)]
+pub(super) struct LibraryProgressBudget {
+    reserved_consumed: bool,
+    budgeted_items: usize,
+    processed_items: usize,
+}
+
+impl LibraryProgressBudget {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn add_pass_estimate(&mut self, progress: &mut MigrationProgress, est: usize) {
+        if est == 0 {
+            return;
+        }
+        if !self.reserved_consumed {
+            progress.total = progress.total.saturating_add(est.saturating_sub(1));
+            self.reserved_consumed = true;
+        } else {
+            progress.total = progress.total.saturating_add(est);
+        }
+        self.budgeted_items = self.budgeted_items.saturating_add(est);
+    }
+
+    pub(super) fn record_item_processed(&mut self, progress: &mut MigrationProgress) {
+        self.processed_items += 1;
+        if !self.reserved_consumed {
+            self.reserved_consumed = true;
+            self.budgeted_items = self.budgeted_items.max(1);
+        }
+        if self.processed_items > self.budgeted_items {
+            self.budgeted_items += 1;
+            progress.total = progress.total.saturating_add(1);
+        }
+        progress.processed = progress.processed.saturating_add(1);
+        progress.total = progress.total.max(progress.processed);
+    }
+
+    pub(super) fn finish(&mut self, progress: &mut MigrationProgress) {
+        if !self.reserved_consumed {
+            progress.processed = progress.processed.saturating_add(1);
+            progress.total = progress.total.max(progress.processed);
+            self.reserved_consumed = true;
+        }
+    }
+
+    pub(super) fn processed_items(&self) -> usize {
+        self.processed_items
+    }
+
+    pub(super) fn budgeted_items(&self) -> usize {
+        self.budgeted_items.max(self.processed_items)
+    }
+}
+
+pub(super) struct PrefetchedSourcePage {
+    pub(super) start: usize,
+    pub(super) items: Vec<Value>,
+    pub(super) expected_total: Option<usize>,
+}
+
+/// Streams Emby pages through a bounded `cap = 1` channel so network fetches
+/// for page `N + 1` overlap with processing page `N` while keeping memory
+/// strictly bounded.
+pub(super) fn spawn_source_page_stream(
+    source: SourceEmby,
+    library_item_id: String,
+    library_name: String,
+    include_types: &'static str,
+) -> tokio::sync::mpsc::Receiver<Result<PrefetchedSourcePage, String>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let mut tracker = PageTracker::new(format!("library {library_name} items"));
+        loop {
+            let start = match tracker.next_start() {
+                Ok(start) => start,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(format!(
+                            "媒体库 {library_name} 的条目列表分页失败：{error}"
+                        )))
+                        .await;
+                    break;
+                }
+            };
+            let page = match source
+                .item_page(&library_item_id, include_types, start)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(
+                        library = %library_name,
+                        include_types,
+                        start_index = start,
+                        %error,
+                        "Emby import could not read a source item page"
+                    );
+                    let _ = tx
+                        .send(Err(format!(
+                            "媒体库 {library_name} 的条目列表读取失败：{error}"
+                        )))
+                        .await;
+                    break;
+                }
+            };
+            let decision = match tracker.record_page(&page.items, page.total) {
+                Ok(decision) => decision,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(format!("媒体库 {library_name} 分页异常：{error}")))
+                        .await;
+                    break;
+                }
+            };
+            let expected_total = tracker.expected_total();
+            let done = page.items.is_empty() || matches!(decision, PageDecision::Done);
+            if tx
+                .send(Ok(PrefetchedSourcePage {
+                    start,
+                    items: page.items,
+                    expected_total,
+                }))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if done {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Bounded producer-consumer worker pool backed by `buffer_unordered` so
+/// artwork downloads stream concurrently alongside metadata writes without
+/// unbounded memory growth or channel deadlocks.
+pub(super) struct BoundedStreamPipeline<J, R> {
+    job_tx: Option<tokio::sync::mpsc::Sender<J>>,
+    done_rx: tokio::sync::mpsc::UnboundedReceiver<R>,
+    worker_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl<J, R> BoundedStreamPipeline<J, R>
+where
+    J: Send + 'static,
+    R: Send + 'static,
+{
+    pub(super) fn spawn<F, Fut>(concurrency: usize, buffer: usize, worker: F) -> Self
+    where
+        F: Fn(J) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = R> + Send + 'static,
+    {
+        let (job_tx, job_rx) = tokio::sync::mpsc::channel::<J>(buffer.max(1));
+        let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel::<R>();
+        let worker = Arc::new(worker);
+        let worker_handle = tokio::spawn(async move {
+            let stream = futures_util::stream::unfold(job_rx, |mut rx| async move {
+                rx.recv().await.map(|job| (job, rx))
+            })
+            .map(|job| {
+                let worker = Arc::clone(&worker);
+                async move { worker(job).await }
+            })
+            .buffer_unordered(concurrency.max(1));
+            tokio::pin!(stream);
+            while let Some(result) = stream.next().await {
+                if done_tx.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            job_tx: Some(job_tx),
+            done_rx,
+            worker_handle: Some(worker_handle),
+        }
+    }
+
+    pub(super) async fn send(&self, job: J) {
+        if let Some(tx) = &self.job_tx {
+            let _ = tx.send(job).await;
+        }
+    }
+
+    pub(super) fn try_recv(&mut self) -> Option<R> {
+        self.done_rx.try_recv().ok()
+    }
+
+    pub(super) fn close_inputs(&mut self) {
+        self.job_tx.take();
+    }
+
+    pub(super) async fn recv(&mut self) -> Option<R> {
+        self.done_rx.recv().await
+    }
+
+    pub(super) async fn join(&mut self) {
+        self.job_tx.take();
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn finish<F>(&mut self, mut on_result: F)
+    where
+        F: FnMut(R),
+    {
+        self.close_inputs();
+        while let Some(result) = self.recv().await {
+            on_result(result);
+        }
+        self.join().await;
+    }
+}
+
+impl<J, R> Drop for BoundedStreamPipeline<J, R> {
+    fn drop(&mut self) {
+        self.job_tx.take();
+        if let Some(handle) = self.worker_handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+pub(super) fn format_people_progress(library_name: &str, done: usize, total: usize) -> String {
+    format!(
+        "正在准备媒体库 {library_name} 的人物资料：{} / {total}",
+        done.min(total)
+    )
+}
+
+pub(super) fn format_artwork_progress(name: &str, done: usize, total: usize) -> String {
+    format!("正在导入媒体图片：{} / {total}（{name}）", done.min(total))
+}
+
+pub(super) fn format_collection_artwork_progress(name: &str, done: usize, total: usize) -> String {
+    format!("正在导入合集图片：{} / {total}（{name}）", done.min(total))
+}
+
 async fn fail_library_early(
     state: &ApiState,
     job_id: Uuid,
@@ -431,27 +678,14 @@ async fn import_media_library(
         register_source_library_target(source_library_targets, guid, library_id);
     }
 
-    reporter.progress.phase = "scan".into();
-    reporter.progress.message = format!("正在扫描媒体库：{}", source_library.name);
+    reporter.progress.enter_phase(
+        "scan",
+        Some(&source_library.name),
+        Some("Library"),
+        format!("正在扫描媒体库：{}", source_library.name),
+    );
     reporter.emit().await;
-    let scan_started_at = Instant::now();
-    let mut scan_heartbeat = tokio::time::interval(Duration::from_secs(5));
-    scan_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    scan_heartbeat.tick().await;
-    let mut scan = Box::pin(state.scan_library_and_wait(library_id));
-    let scan_result = loop {
-        tokio::select! {
-            result = &mut scan => break result,
-            _ = scan_heartbeat.tick() => {
-                reporter.progress.message = format!(
-                    "正在扫描媒体库：{}（已等待 {} 秒）",
-                    source_library.name,
-                    scan_started_at.elapsed().as_secs(),
-                );
-                reporter.emit().await;
-            }
-        }
-    };
+    let scan_result = state.scan_library_and_wait(library_id).await;
     if let Err(error) = scan_result {
         tracing::warn!(library = %source_library.name, %error, "Emby import target library scan failed");
         fail_library_early(
@@ -468,109 +702,94 @@ async fn import_media_library(
 
     let mut context = LibraryImportContext::default();
     let mut library_failed = false;
+    let mut budget = LibraryProgressBudget::new();
     let mut last_item_progress = Instant::now() - Duration::from_secs(1);
 
+    let artwork_state = state.clone();
+    let artwork_source = source.clone();
+    let artwork_images = Arc::clone(&import_cache.imported_images);
+    let mut artwork_pipeline = BoundedStreamPipeline::spawn(
+        IMPORT_IMAGE_CONCURRENCY,
+        ARTWORK_PIPELINE_BUFFER,
+        move |(source_item, target_id, name): (Value, i64, String)| {
+            let state = artwork_state.clone();
+            let source = artwork_source.clone();
+            let imported_images = Arc::clone(&artwork_images);
+            async move {
+                let result =
+                    import_item_artwork(&state, &source, &source_item, target_id, &imported_images)
+                        .await;
+                (name, result)
+            }
+        },
+    );
+
     for (include_types, hierarchy) in [("Movie,Episode,Video", false), ("Series,Season", true)] {
-        let mut tracker = PageTracker::new(format!("library {} items", source_library.name));
+        let mut page_rx = spawn_source_page_stream(
+            source.clone(),
+            source_library.item_id.clone(),
+            source_library.name.clone(),
+            include_types,
+        );
         let mut total_added = false;
-        loop {
-            let start = match tracker.next_start() {
-                Ok(start) => start,
-                Err(error) => {
-                    reporter.progress.failed += 1;
-                    library_failed = true;
-                    reporter.progress.message = format!(
-                        "媒体库 {} 的条目列表分页失败：{}",
-                        source_library.name, error
-                    );
-                    reporter.emit().await;
-                    break;
-                }
-            };
-            let page = match source
-                .item_page(&source_library.item_id, include_types, start)
-                .await
-            {
+        while let Some(page_result) = page_rx.recv().await {
+            let page = match page_result {
                 Ok(page) => page,
-                Err(error) => {
+                Err(message) => {
                     reporter.progress.failed += 1;
                     library_failed = true;
-                    reporter.progress.message = format!(
-                        "媒体库 {} 的条目列表读取失败：{}",
-                        source_library.name, error
-                    );
-                    tracing::warn!(
-                        library = %source_library.name,
-                        include_types,
-                        start_index = start,
-                        %error,
-                        "Emby import could not read a source item page"
+                    reporter.progress.enter_phase(
+                        "library",
+                        Some(&source_library.name),
+                        Some("Library"),
+                        message,
                     );
                     reporter.emit().await;
                     break;
                 }
             };
-            let decision = match tracker.record_page(&page.items, page.total) {
-                Ok(decision) => decision,
-                Err(error) => {
-                    reporter.progress.failed += 1;
-                    library_failed = true;
-                    reporter.progress.message =
-                        format!("媒体库 {} 分页异常：{}", source_library.name, error);
-                    reporter.emit().await;
-                    break;
-                }
-            };
+            let start = page.start;
             if !total_added {
-                let est = tracker.expected_total().unwrap_or(page.items.len());
-                reporter.progress.total = reporter
-                    .progress
-                    .total
-                    .saturating_add(est.saturating_mul(2));
+                let est = page.expected_total.unwrap_or(page.items.len());
+                budget.add_pass_estimate(&mut reporter.progress, est);
                 total_added = true;
             }
             if page.items.is_empty() {
                 break;
             }
             let page_len = page.items.len();
+            let pass_total = page
+                .expected_total
+                .unwrap_or(start.saturating_add(page_len))
+                .max(start.saturating_add(page_len));
             let page_started_at = Instant::now();
 
             for (batch_index, source_items) in page.items.chunks(PERSON_ITEM_BATCH_SIZE).enumerate()
             {
-                reporter.progress.phase = "people".into();
-                reporter.progress.message = format!(
-                    "正在准备媒体库 {} 的人物资料：{} / {}",
-                    source_library.name,
-                    (batch_index * PERSON_ITEM_BATCH_SIZE).min(page_len),
-                    page_len,
+                while let Some((art_name, art_result)) = artwork_pipeline.try_recv() {
+                    budget.record_item_processed(&mut reporter.progress);
+                    if let Err(error) = art_result {
+                        reporter.progress.failed += 1;
+                        library_failed = true;
+                        tracing::warn!(item = %art_name, %error, "Emby import could not import item artwork");
+                    }
+                }
+                let global_before = start.saturating_add(batch_index * PERSON_ITEM_BATCH_SIZE);
+                reporter.progress.enter_phase(
+                    "people",
+                    Some(&source_library.name),
+                    Some("Library"),
+                    format_people_progress(&source_library.name, global_before, pass_total),
                 );
                 reporter.emit().await;
-                let people_started_at = Instant::now();
-                let mut people_heartbeat = tokio::time::interval(Duration::from_secs(5));
-                people_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                people_heartbeat.tick().await;
-                let mut people_import = Box::pin(prepare_people(
+                let people_result = prepare_people(
                     state,
                     source,
                     source_items,
                     source_server_id,
                     &mut import_cache.people,
-                ));
-                let people_result = loop {
-                    tokio::select! {
-                        result = &mut people_import => break result,
-                        _ = people_heartbeat.tick() => {
-                            reporter.progress.message = format!(
-                                "正在准备媒体库 {} 的人物资料：{} / {}（已等待 {} 秒）",
-                                source_library.name,
-                                (batch_index * PERSON_ITEM_BATCH_SIZE).min(page_len),
-                                page_len,
-                                people_started_at.elapsed().as_secs(),
-                            );
-                            reporter.emit().await;
-                        }
-                    }
-                };
+                )
+                .await;
                 if let Err(error) = people_result {
                     reporter.progress.failed += 1;
                     library_failed = true;
@@ -585,27 +804,38 @@ async fn import_media_library(
                         "Emby import could not prepare people for a source page"
                     );
                 } else {
-                    reporter.progress.message = format!(
-                        "正在准备媒体库 {} 的人物资料：{} / {}",
-                        source_library.name,
-                        ((batch_index + 1) * PERSON_ITEM_BATCH_SIZE).min(page_len),
-                        page_len,
-                    );
+                    let global_after = start
+                        .saturating_add(((batch_index + 1) * PERSON_ITEM_BATCH_SIZE).min(page_len));
+                    reporter.progress.message =
+                        format_people_progress(&source_library.name, global_after, pass_total);
                 }
                 reporter.emit().await;
                 last_item_progress = Instant::now();
             }
 
-            let mut page_artwork = Vec::with_capacity(page_len);
-            for source_item in page.items {
+            for (item_offset, source_item) in page.items.into_iter().enumerate() {
+                while let Some((art_name, art_result)) = artwork_pipeline.try_recv() {
+                    budget.record_item_processed(&mut reporter.progress);
+                    if let Err(error) = art_result {
+                        reporter.progress.failed += 1;
+                        library_failed = true;
+                        tracing::warn!(item = %art_name, %error, "Emby import could not import item artwork");
+                    }
+                }
                 let name =
                     string_field(&source_item, "Name").unwrap_or_else(|| "未命名媒体".into());
                 let item_type =
                     string_field(&source_item, "Type").unwrap_or_else(|| "Video".into());
-                reporter.progress.phase = "metadata".into();
-                reporter.progress.current_name = Some(name.clone());
-                reporter.progress.current_type = Some(item_type);
-                reporter.progress.message = format!("正在导入：{name}");
+                let global_index = start.saturating_add(item_offset + 1);
+                reporter.progress.enter_phase(
+                    "metadata",
+                    Some(&name),
+                    Some(&item_type),
+                    format!(
+                        "正在导入：{name}（{} / {pass_total}）",
+                        global_index.min(pass_total)
+                    ),
+                );
 
                 let target = if hierarchy {
                     Ok(hierarchy_target(&source_item, &context))
@@ -616,7 +846,7 @@ async fn import_media_library(
                     Ok(Some(target_id)) => target_id,
                     Ok(None) => {
                         reporter.progress.skipped += 1;
-                        reporter.progress.processed += 2;
+                        budget.record_item_processed(&mut reporter.progress);
                         reporter.progress.message =
                             format!("未找到对应的 Linlang 媒体，已跳过：{name}");
                         if reporter.progress.processed.is_multiple_of(25)
@@ -630,7 +860,7 @@ async fn import_media_library(
                     Err(error) => {
                         reporter.progress.failed += 1;
                         library_failed = true;
-                        reporter.progress.processed += 2;
+                        budget.record_item_processed(&mut reporter.progress);
                         reporter.progress.message = format!("匹配失败 {name}：{error}");
                         reporter.emit().await;
                         continue;
@@ -657,114 +887,80 @@ async fn import_media_library(
                                 .insert(source_id, surviving_target_id);
                         }
                         reporter.progress.imported += 1;
-                        reporter.progress.message = format!("已导入：{name}");
-                        page_artwork.push((source_item, surviving_target_id));
+                        reporter.progress.message = format!(
+                            "已导入：{name}（{} / {pass_total}）",
+                            global_index.min(pass_total)
+                        );
+                        artwork_pipeline
+                            .send((source_item, surviving_target_id, name))
+                            .await;
                     }
                     Err(error) => {
                         reporter.progress.failed += 1;
                         library_failed = true;
                         reporter.progress.message = format!("导入失败 {name}：{error}");
-                        reporter.progress.processed += 2;
+                        budget.record_item_processed(&mut reporter.progress);
                         reporter.emit().await;
                         last_item_progress = Instant::now();
                         continue;
                     }
                 }
-                reporter.progress.processed += 1;
             }
 
-            let artwork_total = page_artwork.len();
-            let artwork_results = futures_util::stream::iter(page_artwork.into_iter().map(
-                |(source_item, target_id)| {
-                    let state = state.clone();
-                    let source = source.clone();
-                    let imported_images = Arc::clone(&import_cache.imported_images);
-                    let name =
-                        string_field(&source_item, "Name").unwrap_or_else(|| "未命名媒体".into());
-                    async move {
-                        let result = import_item_artwork(
-                            &state,
-                            &source,
-                            &source_item,
-                            target_id,
-                            &imported_images,
-                        )
-                        .await;
-                        (name, result)
-                    }
-                },
-            ))
-            .buffer_unordered(IMPORT_IMAGE_CONCURRENCY);
-            tokio::pin!(artwork_results);
-            let mut artwork_processed = 0usize;
-            while let Some((name, result)) = artwork_results.next().await {
-                artwork_processed += 1;
-                reporter.progress.processed += 1;
-                reporter.progress.phase = "artwork".into();
-                reporter.progress.current_name = Some(name.clone());
-                reporter.progress.current_type = Some("Image".into());
-                let had_error = result.is_err();
-                if let Err(error) = result {
-                    reporter.progress.failed += 1;
-                    library_failed = true;
-                    reporter.progress.message = format!(
-                        "图片导入失败 {name}（{artwork_processed} / {artwork_total}）：{error}"
-                    );
-                    tracing::warn!(item = %name, %error, "Emby import could not import item artwork");
-                } else {
-                    reporter.progress.message = format!(
-                        "正在导入媒体图片：{artwork_processed} / {artwork_total}（{name}）"
-                    );
-                }
-                if had_error
-                    || artwork_processed == artwork_total
-                    || last_item_progress.elapsed() >= Duration::from_millis(200)
-                {
-                    reporter.emit().await;
-                    last_item_progress = Instant::now();
-                }
-            }
-
-            let processed_items = start.saturating_add(page_len);
-            reporter.progress.message = if let Some(total) = tracker.expected_total() {
-                format!(
-                    "媒体库 {}：已处理 {} / {} 个源条目",
-                    source_library.name,
-                    processed_items.min(total),
-                    total,
-                )
-            } else {
-                format!(
-                    "媒体库 {}：已处理 {} 个源条目",
-                    source_library.name, processed_items,
-                )
-            };
-            reporter.emit().await;
             tracing::info!(
                 library = %source_library.name,
                 include_types,
                 start_index = start,
                 item_count = page_len,
                 elapsed_ms = page_started_at.elapsed().as_millis() as u64,
-                "Emby import source page completed"
+                "Emby import source page enqueued"
             );
             last_item_progress = Instant::now();
-            if matches!(decision, PageDecision::Done) {
-                break;
-            }
         }
     }
+
+    artwork_pipeline.close_inputs();
+    while let Some((name, result)) = artwork_pipeline.recv().await {
+        budget.record_item_processed(&mut reporter.progress);
+        let done = budget.processed_items();
+        let total = budget.budgeted_items();
+        let had_error = result.is_err();
+        let msg = if let Err(error) = result {
+            reporter.progress.failed += 1;
+            library_failed = true;
+            tracing::warn!(item = %name, %error, "Emby import could not import item artwork");
+            format!(
+                "图片导入失败 {name}（{} / {total}）：{error}",
+                done.min(total)
+            )
+        } else {
+            format_artwork_progress(&name, done, total)
+        };
+        reporter
+            .progress
+            .enter_phase("artwork", Some(&name), Some("Image"), msg);
+        if had_error || done >= total || last_item_progress.elapsed() >= Duration::from_millis(200)
+        {
+            reporter.emit().await;
+            last_item_progress = Instant::now();
+        }
+    }
+    artwork_pipeline.join().await;
 
     if let Err(error) = import_library_artwork(state, source, source_library, library_id).await {
         reporter.progress.failed += 1;
         library_failed = true;
-        reporter.progress.message =
-            format!("媒体库 {} 的封面导入失败：{}", source_library.name, error);
+        reporter.progress.enter_phase(
+            "artwork",
+            Some(&source_library.name),
+            Some("Library"),
+            format!("媒体库 {} 的封面导入失败：{}", source_library.name, error),
+        );
         tracing::warn!(library = %source_library.name, %error, "Emby import could not import library artwork");
         reporter.emit().await;
     }
 
-    reporter.progress.processed += 1;
+    budget.finish(&mut reporter.progress);
     if library_failed {
         reporter.progress.summary.libraries.failed += 1;
         if let Err(record_error) = import_jobs::mark_library_failed(
@@ -777,17 +973,25 @@ async fn import_media_library(
         {
             tracing::warn!(%job_id, library = %source_library.name, %record_error, "Cannot record failed Emby import library status");
         }
-        reporter.progress.message =
-            format!("媒体库 {} 导入完成，但有部分失败", source_library.name);
+        reporter.progress.enter_phase(
+            "library",
+            Some(&source_library.name),
+            Some("Library"),
+            format!("媒体库 {} 导入完成，但有部分失败", source_library.name),
+        );
     } else {
-        reporter.progress.imported += 1;
         reporter.progress.summary.libraries.imported += 1;
         if let Err(record_error) =
             import_jobs::mark_library_completed(&state.db, job_id, &source_library.id).await
         {
             tracing::warn!(%job_id, library = %source_library.name, %record_error, "Cannot record completed Emby import library status");
         }
-        reporter.progress.message = format!("媒体库 {} 导入完成", source_library.name);
+        reporter.progress.enter_phase(
+            "library",
+            Some(&source_library.name),
+            Some("Library"),
+            format!("媒体库 {} 导入完成", source_library.name),
+        );
     }
     reporter.emit().await;
 }
@@ -818,6 +1022,8 @@ async fn import_collection_library(
     let mut tracker = PageTracker::new(format!("collection library {}", source_library.name));
     let mut total_added = false;
     let mut library_failed = false;
+    let mut budget = LibraryProgressBudget::new();
+    let mut collection_artwork_done = 0usize;
 
     loop {
         let start = match tracker.next_start() {
@@ -861,16 +1067,18 @@ async fn import_collection_library(
         };
         if !total_added {
             let est = tracker.expected_total().unwrap_or(page.items.len());
-            reporter.progress.total = reporter
-                .progress
-                .total
-                .saturating_add(est.saturating_mul(2));
+            budget.add_pass_estimate(&mut reporter.progress, est);
             total_added = true;
         }
         if page.items.is_empty() {
             break;
         }
-        let mut page_artwork = Vec::with_capacity(page.items.len());
+        let page_len = page.items.len();
+        let pass_total = tracker
+            .expected_total()
+            .unwrap_or(start.saturating_add(page_len))
+            .max(start.saturating_add(page_len));
+        let mut page_artwork = Vec::with_capacity(page_len);
         for source_collection in page.items {
             let name =
                 string_field(&source_collection, "Name").unwrap_or_else(|| "未命名合集".into());
@@ -878,14 +1086,22 @@ async fn import_collection_library(
                 reporter.progress.failed += 1;
                 reporter.progress.summary.collections.failed += 1;
                 library_failed = true;
-                reporter.progress.processed += 2;
-                reporter.progress.message = format!("合集 {name} 缺少源 ID，已跳过");
+                budget.record_item_processed(&mut reporter.progress);
+                reporter.progress.enter_phase(
+                    "collection",
+                    Some(&name),
+                    Some("BoxSet"),
+                    format!("合集 {name} 缺少源 ID，已跳过"),
+                );
                 reporter.emit().await;
                 continue;
             };
-            reporter.progress.current_name = Some(name.clone());
-            reporter.progress.current_type = Some("BoxSet".into());
-            reporter.progress.message = format!("正在导入合集：{name}");
+            reporter.progress.enter_phase(
+                "collection",
+                Some(&name),
+                Some("BoxSet"),
+                format!("正在导入合集：{name}"),
+            );
             reporter.emit().await;
 
             let result = async {
@@ -990,16 +1206,14 @@ async fn import_collection_library(
                     reporter.progress.failed += 1;
                     reporter.progress.summary.collections.failed += 1;
                     library_failed = true;
-                    reporter.progress.processed += 1;
+                    budget.record_item_processed(&mut reporter.progress);
                     reporter.progress.message = format!("合集 {name} 导入失败：{error}");
                     tracing::warn!(collection = %name, %error, "Emby collection import failed");
                 }
             }
-            reporter.progress.processed += 1;
             reporter.emit().await;
         }
 
-        let artwork_total = page_artwork.len();
         let artwork_results = futures_util::stream::iter(page_artwork.into_iter().map(
             |(source_collection, collection_id)| {
                 let state = state.clone();
@@ -1025,25 +1239,24 @@ async fn import_collection_library(
         ))
         .buffer_unordered(IMPORT_IMAGE_CONCURRENCY);
         tokio::pin!(artwork_results);
-        let mut artwork_processed = 0usize;
         while let Some((name, result)) = artwork_results.next().await {
-            artwork_processed += 1;
-            reporter.progress.processed += 1;
-            reporter.progress.phase = "artwork".into();
-            reporter.progress.current_name = Some(name.clone());
-            reporter.progress.current_type = Some("CollectionImage".into());
-            if let Err(error) = result {
+            collection_artwork_done += 1;
+            budget.record_item_processed(&mut reporter.progress);
+            let msg = if let Err(error) = result {
                 reporter.progress.failed += 1;
                 reporter.progress.summary.collections.failed += 1;
                 library_failed = true;
-                reporter.progress.message = format!(
-                    "合集图片导入失败 {name}（{artwork_processed} / {artwork_total}）：{error}"
-                );
                 tracing::warn!(collection = %name, %error, "Emby import could not import collection artwork");
+                format!(
+                    "合集图片导入失败 {name}（{} / {pass_total}）：{error}",
+                    collection_artwork_done.min(pass_total)
+                )
             } else {
-                reporter.progress.message =
-                    format!("正在导入合集图片：{artwork_processed} / {artwork_total}（{name}）");
-            }
+                format_collection_artwork_progress(&name, collection_artwork_done, pass_total)
+            };
+            reporter
+                .progress
+                .enter_phase("artwork", Some(&name), Some("CollectionImage"), msg);
             reporter.emit().await;
         }
 
@@ -1052,11 +1265,15 @@ async fn import_collection_library(
         }
     }
 
-    reporter.progress.processed += 1;
+    budget.finish(&mut reporter.progress);
     if !library_failed {
-        reporter.progress.imported += 1;
         reporter.progress.summary.libraries.imported += 1;
-        reporter.progress.message = format!("合集 {} 导入完成", source_library.name);
+        reporter.progress.enter_phase(
+            "collection",
+            Some(&source_library.name),
+            Some("CollectionLibrary"),
+            format!("合集 {} 导入完成", source_library.name),
+        );
         if let Err(record_error) =
             import_jobs::mark_library_completed(&state.db, job_id, &source_library.id).await
         {
@@ -1064,7 +1281,12 @@ async fn import_collection_library(
         }
     } else {
         reporter.progress.summary.libraries.failed += 1;
-        reporter.progress.message = format!("合集 {} 导入完成，但有部分失败", source_library.name);
+        reporter.progress.enter_phase(
+            "collection",
+            Some(&source_library.name),
+            Some("CollectionLibrary"),
+            format!("合集 {} 导入完成，但有部分失败", source_library.name),
+        );
         if let Err(record_error) = import_jobs::mark_library_failed(
             &state.db,
             job_id,

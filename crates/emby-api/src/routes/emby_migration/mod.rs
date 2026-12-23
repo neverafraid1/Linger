@@ -43,8 +43,9 @@ use crate::{
 
 pub(super) const SOURCE_PAGE_SIZE: usize = 250;
 pub(super) const PERSON_BATCH_SIZE: usize = 100;
-pub(super) const PERSON_ITEM_BATCH_SIZE: usize = 25;
-pub(super) const IMPORT_IMAGE_CONCURRENCY: usize = 4;
+pub(super) const PERSON_ITEM_BATCH_SIZE: usize = 50;
+pub(super) const IMPORT_IMAGE_CONCURRENCY: usize = 8;
+pub(super) const ARTWORK_PIPELINE_BUFFER: usize = 32;
 pub(super) const MAX_SOURCE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const PREVIEW_IMAGE_SIZE: u32 = 96;
 pub(super) const MAX_PREVIEW_IMAGE_BYTES: usize = 512 * 1024;
@@ -158,6 +159,8 @@ pub(super) struct SourceLibrary {
     pub(super) name: String,
     pub(super) collection_type: String,
     pub(super) locations: Vec<String>,
+    #[serde(default)]
+    pub(super) missing_locations: Vec<String>,
     pub(super) library_options: Value,
     pub(super) supported: bool,
 }
@@ -236,6 +239,19 @@ pub(super) struct MigrationProgress {
 }
 
 impl MigrationProgress {
+    pub(super) fn enter_phase(
+        &mut self,
+        phase: &str,
+        current_name: Option<&str>,
+        current_type: Option<&str>,
+        message: impl Into<String>,
+    ) {
+        self.phase = phase.into();
+        self.current_name = current_name.map(str::to_owned);
+        self.current_type = current_type.map(str::to_owned);
+        self.message = message.into();
+    }
+
     pub(super) fn fail(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.phase = "error".into();
@@ -260,6 +276,40 @@ pub(super) struct ImportJobDetails {
     pub(super) libraries: Vec<import_jobs::EmbyImportJobLibraryRow>,
 }
 
+pub(super) fn reject_self_source_server(
+    source_server_id: &str,
+    own_server_id: &str,
+) -> AppResult<()> {
+    if source_server_id.eq_ignore_ascii_case(own_server_id) {
+        return Err(AppError::ValidationError(
+            "不能将当前 Linlang 实例自身作为迁移源，请填写源 Emby 服务器地址".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn populate_missing_locations(libraries: &mut [SourceLibrary]) {
+    for library in libraries {
+        library.missing_locations.clear();
+        if !library.supported {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for location in &library.locations {
+            let trimmed = location.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let is_dir = tokio::fs::metadata(trimmed)
+                .await
+                .is_ok_and(|meta| meta.is_dir());
+            if !is_dir {
+                library.missing_locations.push(trimmed.to_owned());
+            }
+        }
+    }
+}
+
 pub(super) async fn preview(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -268,6 +318,8 @@ pub(super) async fn preview(
     require_admin(&auth)?;
     let source = SourceEmby::new(&request.server_url, &request.api_key)?;
     let mut preview = source.preview_with_images().await?;
+    reject_self_source_server(&preview.server_id, &state.inner.config.server_id)?;
+    populate_missing_locations(&mut preview.libraries).await;
     let existing_users = emby_db::repo::users::list_migration_targets(&state.db)
         .await?
         .into_iter()

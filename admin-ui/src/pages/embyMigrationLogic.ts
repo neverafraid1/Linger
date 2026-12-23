@@ -1,5 +1,6 @@
 import type {
   EmbyImportJob,
+  EmbyMigrationLibrary,
   EmbyMigrationPreview,
   EmbyMigrationRequest,
   EmbyMigrationSummary,
@@ -20,6 +21,105 @@ export const BASE_HISTORY_DAYS_OPTIONS: HistoryDaysOption[] = [
 export interface PathMappingRow {
   from: string
   to: string
+}
+
+export interface SourceLibraryDisplayMeta {
+  subtitle: string
+  badge?: { label: string; tone: 'neutral' | 'accent' | 'warning' }
+  isPlaylists: boolean
+}
+
+export interface SelectedPathStatus {
+  totalLocations: number
+  missingLocations: string[]
+}
+
+export function getSourceLibraryDisplayMeta(
+  lib: Pick<EmbyMigrationLibrary, 'CollectionType' | 'Locations' | 'Supported'>,
+): SourceLibraryDisplayMeta {
+  const collectionType = (lib.CollectionType || '').toLowerCase()
+  if (collectionType === 'playlists') {
+    return {
+      subtitle: '已归入下方步骤 3「同步个人视频播放列表」（按用户迁移）',
+      badge: { label: '见步骤 3', tone: 'accent' },
+      isPlaylists: true,
+    }
+  }
+  if (collectionType === 'boxsets') {
+    return {
+      subtitle: '合集库（支持电影与剧集成员）',
+      isPlaylists: false,
+    }
+  }
+  const locationsText = lib.Locations.join(', ') || '-'
+  if (!lib.Supported) {
+    return {
+      subtitle: `${lib.CollectionType} · ${locationsText}`,
+      badge: { label: '暂不支持', tone: 'neutral' },
+      isPlaylists: false,
+    }
+  }
+  return {
+    subtitle: `${lib.CollectionType} · ${locationsText}`,
+    isPlaylists: false,
+  }
+}
+
+export function collectSelectedPathStatus(
+  libraries: Array<Pick<EmbyMigrationLibrary, 'Id' | 'Locations' | 'MissingLocations' | 'Supported'>>,
+  selectedLibraryIds: Set<string>,
+): SelectedPathStatus {
+  const totalSet = new Set<string>()
+  const missingSet = new Set<string>()
+  for (const lib of libraries) {
+    if (!lib.Supported || !selectedLibraryIds.has(lib.Id)) continue
+    for (const loc of lib.Locations) {
+      const trimmed = loc.trim()
+      if (trimmed) totalSet.add(trimmed)
+    }
+    for (const missing of lib.MissingLocations ?? []) {
+      const trimmed = missing.trim()
+      if (trimmed) missingSet.add(trimmed)
+    }
+  }
+  return {
+    totalLocations: totalSet.size,
+    missingLocations: Array.from(missingSet),
+  }
+}
+
+export function shouldAutoExpandPathMapping(
+  status: SelectedPathStatus,
+  pathRows: PathMappingRow[],
+): boolean {
+  return (
+    status.missingLocations.length > 0 ||
+    pathRows.some(row => row.from.trim().length > 0 || row.to.trim().length > 0)
+  )
+}
+
+function normalizePathPrefix(path: string): string {
+  const trimmed = path.trim()
+  if (trimmed === '/') return '/'
+  return trimmed.replace(/\/+$/, '')
+}
+
+export function isPathCoveredByMappings(
+  missingPath: string,
+  pathRows: PathMappingRow[],
+): boolean {
+  const target = normalizePathPrefix(missingPath)
+  if (!target) return false
+  for (const row of pathRows) {
+    const from = normalizePathPrefix(row.from)
+    const to = row.to.trim()
+    if (!from || !to) continue
+    if (from === '/') return target.startsWith('/')
+    if (target === from || target.startsWith(`${from}/`)) {
+      return true
+    }
+  }
+  return false
 }
 
 export interface PreviewOptionDefaults {
@@ -204,6 +304,20 @@ export function buildMigrationRequestPayload(params: {
 
 export function isLibraryMigrationJob(job: Pick<EmbyImportJob, 'Scope'>): boolean {
   return job.Scope !== 'Users' && job.Scope !== 'UsersAndData'
+}
+
+export function nextSelectionsAfterSubmit(
+  selectedLibraries: Set<string>,
+  submittedLibraryIds: string[],
+  selectedUsers: Set<string>,
+  submittedUserIds: string[],
+): { selectedLibraries: Set<string>; selectedUsers: Set<string> } {
+  const submittedLibs = new Set(submittedLibraryIds)
+  const submittedUsrs = new Set(submittedUserIds)
+  return {
+    selectedLibraries: new Set(Array.from(selectedLibraries).filter(id => !submittedLibs.has(id))),
+    selectedUsers: new Set(Array.from(selectedUsers).filter(id => !submittedUsrs.has(id))),
+  }
 }
 
 export function getMigrationJobBadge(

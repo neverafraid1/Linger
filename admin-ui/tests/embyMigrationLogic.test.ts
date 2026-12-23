@@ -8,9 +8,14 @@ import {
   getDefaultHistoryDays,
   getHistoryDaysOptions,
   getMigrationJobBadge,
+  getSourceLibraryDisplayMeta,
   hasUnmappedSameNameWarning,
   isLibraryMigrationJob,
+  isPathCoveredByMappings,
+  collectSelectedPathStatus,
+  nextSelectionsAfterSubmit,
   parseTimezoneOffsetInput,
+  shouldAutoExpandPathMapping,
   validateUserMappingsForSubmit,
 } from '../src/pages/embyMigrationLogic.js'
 
@@ -208,4 +213,106 @@ test('classifies library migration jobs, partial-failure badges, and WS progress
   const afterPartialPatch = applyMigrationProgressEvent(updated, { Message: 'done' })
   assert.equal(afterPartialPatch.SummaryJson?.Libraries?.Imported, 1)
   assert.equal(afterPartialPatch.Message, 'done')
+})
+
+test('getSourceLibraryDisplayMeta directs playlists to step 3 instead of showing unsupported', () => {
+  const playlists = getSourceLibraryDisplayMeta({
+    CollectionType: 'playlists',
+    Locations: ['/config/data/playlists'],
+    Supported: false,
+  })
+  assert.ok(playlists.subtitle.includes('步骤 3'))
+  assert.ok(!playlists.subtitle.includes('暂不支持'))
+  assert.equal(playlists.badge?.label, '见步骤 3')
+  assert.equal(playlists.badge?.tone, 'accent')
+
+  const music = getSourceLibraryDisplayMeta({
+    CollectionType: 'music',
+    Locations: ['/media/music'],
+    Supported: false,
+  })
+  assert.equal(music.badge?.label, '暂不支持')
+
+  const boxsets = getSourceLibraryDisplayMeta({
+    CollectionType: 'boxsets',
+    Locations: [],
+    Supported: true,
+  })
+  assert.ok(boxsets.subtitle.includes('合集库'))
+  assert.equal(boxsets.badge, undefined)
+})
+
+test('collectSelectedPathStatus and auto-expand logic collapse when all paths exist and expand on missing paths', () => {
+  const libraries = [
+    {
+      Id: 'lib-movies',
+      Locations: ['/CloudNAS/Movies'],
+      MissingLocations: [],
+      Supported: true,
+    },
+    {
+      Id: 'lib-tv',
+      Locations: ['/mnt/emby/TV', '/CloudNAS/Movies'],
+      MissingLocations: ['/mnt/emby/TV'],
+      Supported: true,
+    },
+    {
+      Id: 'lib-music',
+      Locations: ['/old/music'],
+      MissingLocations: ['/old/music'],
+      Supported: false,
+    },
+  ]
+
+  const allMatched = collectSelectedPathStatus(libraries, new Set(['lib-movies']))
+  assert.equal(allMatched.totalLocations, 1)
+  assert.deepEqual(allMatched.missingLocations, [])
+  assert.equal(shouldAutoExpandPathMapping(allMatched, []), false)
+
+  const withMissing = collectSelectedPathStatus(libraries, new Set(['lib-movies', 'lib-tv', 'lib-music']))
+  assert.equal(withMissing.totalLocations, 2)
+  assert.deepEqual(withMissing.missingLocations, ['/mnt/emby/TV'])
+  assert.equal(shouldAutoExpandPathMapping(withMissing, []), true)
+
+  const noneSelected = collectSelectedPathStatus(libraries, new Set())
+  assert.equal(noneSelected.totalLocations, 0)
+  assert.deepEqual(noneSelected.missingLocations, [])
+  assert.equal(shouldAutoExpandPathMapping(noneSelected, []), false)
+  assert.equal(
+    shouldAutoExpandPathMapping(noneSelected, [{ from: '/src', to: '/dst' }]),
+    true,
+  )
+
+  assert.equal(
+    isPathCoveredByMappings('/mnt/emby/TV', [{ from: '/mnt/emby', to: '/CloudNAS' }]),
+    true,
+  )
+  assert.equal(
+    isPathCoveredByMappings('/mnt/emby2/TV', [{ from: '/mnt/emby', to: '/CloudNAS' }]),
+    false,
+  )
+  assert.equal(
+    isPathCoveredByMappings('/mnt/emby/TV', [{ from: '/mnt/emby', to: '' }]),
+    false,
+  )
+})
+
+test('nextSelectionsAfterSubmit unchecks submitted libraries and users while keeping remaining selections ready', () => {
+  const next = nextSelectionsAfterSubmit(
+    new Set(['lib-anime', 'lib-movies', 'lib-tv']),
+    ['lib-anime'],
+    new Set(['u1', 'u2']),
+    ['u1'],
+  )
+  assert.deepEqual(Array.from(next.selectedLibraries), ['lib-movies', 'lib-tv'])
+  assert.deepEqual(Array.from(next.selectedUsers), ['u2'])
+
+  const allSubmitted = nextSelectionsAfterSubmit(
+    new Set(['lib-anime']),
+    ['lib-anime'],
+    new Set(),
+    [],
+  )
+  assert.deepEqual(Array.from(allSubmitted.selectedLibraries), [])
+  assert.deepEqual(Array.from(allSubmitted.selectedUsers), [])
 })

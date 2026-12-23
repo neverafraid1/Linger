@@ -1,4 +1,5 @@
 use super::*;
+use axum::response::IntoResponse;
 
 #[test]
 fn path_mapping_uses_longest_boundary_match() {
@@ -35,6 +36,7 @@ fn imported_options_ignore_unknown_source_settings() {
         name: "Movies".into(),
         collection_type: "movies".into(),
         locations: vec!["/source".into()],
+        missing_locations: Vec::new(),
         library_options: json!({
             "PreferredMetadataLanguage": "zh-CN",
             "UnknownFutureEmbyOption": true,
@@ -401,7 +403,7 @@ async fn paginator_rejects_non_adjacent_cycle() {
         .await
         .expect_err("non-adjacent repeated page must fail");
     assert!(
-        err.to_string().contains("repeated") || err.to_string().contains("identical"),
+        matches!(err, AppError::BadGateway(_)) && err.to_string().contains("重复分页"),
         "unexpected error: {err}"
     );
 }
@@ -529,4 +531,422 @@ fn rewrite_user_library_policy_and_configuration_normalize_guid_case_and_hyphens
     rewrite_user_library_configuration(&mut configuration, &mappings);
     assert_eq!(configuration["OrderedViews"], json!(["10", "11"]));
     assert_eq!(configuration["LatestItemsExcludes"], json!(["11"]));
+}
+
+#[tokio::test]
+async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500() {
+    use axum::http::header;
+
+    let unauth_source = spawn_mock_source(axum::Router::new().route(
+        "/System/Info",
+        axum::routing::get(|| async { StatusCode::UNAUTHORIZED }),
+    ))
+    .await;
+    let err = unauth_source.preview().await.unwrap_err();
+    let resp = err.into_response();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let msg = serde_json::from_slice::<Value>(&body).unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(msg.contains("401"), "unexpected message: {msg}");
+    assert!(
+        msg.contains("host.docker.internal"),
+        "loopback 401 should hint Docker host.docker.internal: {msg}"
+    );
+
+    let remote_url = Url::parse("http://192.168.50.10:8096/").unwrap();
+    let remote_401 =
+        classify_source_http_status("system info", StatusCode::UNAUTHORIZED, &remote_url);
+    assert!(matches!(remote_401, AppError::ValidationError(_)));
+    assert!(!remote_401.to_string().contains("host.docker.internal"));
+
+    let forbidden_source = spawn_mock_source(axum::Router::new().route(
+        "/System/Info",
+        axum::routing::get(|| async { StatusCode::FORBIDDEN }),
+    ))
+    .await;
+    assert!(matches!(
+        forbidden_source.preview().await.unwrap_err(),
+        AppError::ValidationError(_)
+    ));
+
+    let redirect_source = spawn_mock_source(axum::Router::new().route(
+        "/System/Info",
+        axum::routing::get(|| async {
+            (
+                StatusCode::FOUND,
+                [(header::LOCATION, "https://emby.example.com/System/Info")],
+            )
+        }),
+    ))
+    .await;
+    let redirect_err = redirect_source.preview().await.unwrap_err();
+    assert!(matches!(redirect_err, AppError::ValidationError(_)));
+    assert!(redirect_err.to_string().contains("重定向"));
+
+    let not_found_source = spawn_mock_source(axum::Router::new().route(
+        "/System/Info",
+        axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+    ))
+    .await;
+    assert!(matches!(
+        not_found_source.preview().await.unwrap_err(),
+        AppError::ValidationError(_)
+    ));
+
+    let rate_limited_source = spawn_mock_source(axum::Router::new().route(
+        "/System/Info",
+        axum::routing::get(|| async { StatusCode::TOO_MANY_REQUESTS }),
+    ))
+    .await;
+    assert!(matches!(
+        rate_limited_source.preview().await.unwrap_err(),
+        AppError::ServiceUnavailable(_)
+    ));
+
+    let upstream_500_source = spawn_mock_source(axum::Router::new().route(
+        "/System/Info",
+        axum::routing::get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+    ))
+    .await;
+    let resp_502 = upstream_500_source
+        .preview()
+        .await
+        .unwrap_err()
+        .into_response();
+    assert_eq!(resp_502.status(), StatusCode::BAD_GATEWAY);
+
+    let html_source = spawn_mock_source(axum::Router::new().route(
+        "/System/Info",
+        axum::routing::get(|| async { (StatusCode::OK, "<html><body>Login</body></html>") }),
+    ))
+    .await;
+    let resp_html = html_source.preview().await.unwrap_err().into_response();
+    assert_eq!(resp_html.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn source_transport_connection_refused_and_timeout_never_return_500() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let refused_source = SourceEmby::new(&format!("http://{closed_addr}"), "test-key").unwrap();
+    let refused_err = refused_source.preview().await.unwrap_err();
+    assert!(matches!(refused_err, AppError::BadGateway(_)));
+    assert!(
+        refused_err.to_string().contains("host.docker.internal"),
+        "loopback connection refused should remind about Docker networking: {refused_err}"
+    );
+
+    let slow_source = spawn_mock_source(axum::Router::new().route(
+        "/System/Info",
+        axum::routing::get(|| async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Json(json!({"ServerName": "Slow"}))
+        }),
+    ))
+    .await;
+    let url = slow_source.endpoint(&["System", "Info"]).unwrap();
+    let timeout_err: AppError = slow_source
+        .get_json_bounded(url, "system info", Some(Duration::from_millis(30)))
+        .await
+        .unwrap_err()
+        .into();
+    assert!(matches!(timeout_err, AppError::GatewayTimeout(_)));
+    assert_eq!(
+        timeout_err.into_response().status(),
+        StatusCode::GATEWAY_TIMEOUT
+    );
+}
+
+#[test]
+fn strict_value_items_page_tracker_and_self_source_guard_avoid_500() {
+    let missing_items =
+        strict_value_items(&json!({"error": "unexpected"}), "library items").unwrap_err();
+    assert!(matches!(missing_items, AppError::BadGateway(_)));
+
+    let mut tracker = PageTracker::new("library items");
+    tracker.next_start().unwrap();
+    let truncated = tracker.record_page(&[], Some(5)).unwrap_err();
+    assert!(matches!(truncated, AppError::BadGateway(_)));
+
+    let mut dup_tracker = PageTracker::new("library items");
+    dup_tracker.next_start().unwrap();
+    dup_tracker
+        .record_page(&[json!({"Id": "1"})], Some(2))
+        .unwrap();
+    dup_tracker.next_start().unwrap();
+    let repeated = dup_tracker
+        .record_page(&[json!({"Id": "1"})], Some(2))
+        .unwrap_err();
+    assert!(matches!(repeated, AppError::BadGateway(_)));
+
+    assert!(matches!(
+        reject_self_source_server("abc-123", "ABC-123"),
+        Err(AppError::ValidationError(_))
+    ));
+    assert!(reject_self_source_server("source-123", "local-456").is_ok());
+}
+
+#[tokio::test]
+async fn populate_missing_locations_reports_only_missing_or_non_directory_paths_for_supported_libraries()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let existing_dir = temp.path().join("movies");
+    std::fs::create_dir_all(&existing_dir).unwrap();
+    let regular_file = temp.path().join("not-a-dir.txt");
+    std::fs::write(&regular_file, b"hello").unwrap();
+    let missing_dir = temp.path().join("missing-tv");
+
+    let existing_str = existing_dir.to_string_lossy().into_owned();
+    let file_str = regular_file.to_string_lossy().into_owned();
+    let missing_str = missing_dir.to_string_lossy().into_owned();
+
+    let mut libraries = vec![
+        SourceLibrary {
+            id: "movies".into(),
+            guid: None,
+            item_id: "movies".into(),
+            primary_image_item_id: None,
+            primary_image_tag: None,
+            primary_image_data_url: None,
+            name: "Movies".into(),
+            collection_type: "movies".into(),
+            locations: vec![
+                existing_str.clone(),
+                file_str.clone(),
+                missing_str.clone(),
+                missing_str.clone(),
+            ],
+            missing_locations: Vec::new(),
+            library_options: json!({}),
+            supported: true,
+        },
+        SourceLibrary {
+            id: "playlists".into(),
+            guid: None,
+            item_id: "playlists".into(),
+            primary_image_item_id: None,
+            primary_image_tag: None,
+            primary_image_data_url: None,
+            name: "Playlists".into(),
+            collection_type: "playlists".into(),
+            locations: vec![missing_str.clone()],
+            missing_locations: Vec::new(),
+            library_options: json!({}),
+            supported: false,
+        },
+    ];
+
+    populate_missing_locations(&mut libraries).await;
+
+    assert_eq!(libraries[0].missing_locations, vec![file_str, missing_str]);
+    assert!(libraries[1].missing_locations.is_empty());
+
+    let serialized = serde_json::to_value(&libraries[0]).unwrap();
+    assert_eq!(serialized["MissingLocations"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn library_progress_budget_counts_each_item_once_without_doubling_or_plus_one_inflation() {
+    // 1. Single-pass 710-movie library: total becomes 710 (not 1421), finish does not add +1
+    let mut progress = MigrationProgress {
+        total: 1,
+        ..Default::default()
+    };
+    let mut budget = LibraryProgressBudget::new();
+    budget.add_pass_estimate(&mut progress, 710);
+    assert_eq!(progress.total, 710);
+    for _ in 0..710 {
+        budget.record_item_processed(&mut progress);
+    }
+    budget.finish(&mut progress);
+    assert_eq!(progress.processed, 710);
+    assert_eq!(progress.total, 710);
+
+    // 2. Two-pass TV library: 200 episodes + 15 series/seasons = 215 total
+    let mut tv_progress = MigrationProgress {
+        total: 1,
+        ..Default::default()
+    };
+    let mut tv_budget = LibraryProgressBudget::new();
+    tv_budget.add_pass_estimate(&mut tv_progress, 200);
+    assert_eq!(tv_progress.total, 200);
+    tv_budget.add_pass_estimate(&mut tv_progress, 15);
+    assert_eq!(tv_progress.total, 215);
+
+    // 3. Empty library: consumes its 1 reserved slot on finish
+    let mut empty_progress = MigrationProgress {
+        total: 1,
+        ..Default::default()
+    };
+    let mut empty_budget = LibraryProgressBudget::new();
+    empty_budget.add_pass_estimate(&mut empty_progress, 0);
+    empty_budget.finish(&mut empty_progress);
+    assert_eq!(empty_progress.processed, 1);
+    assert_eq!(empty_progress.total, 1);
+
+    // 4. Under-reported TotalRecordCount never lets processed exceed total
+    let mut overflow_progress = MigrationProgress {
+        total: 1,
+        ..Default::default()
+    };
+    let mut overflow_budget = LibraryProgressBudget::new();
+    overflow_budget.add_pass_estimate(&mut overflow_progress, 2);
+    for _ in 0..4 {
+        overflow_budget.record_item_processed(&mut overflow_progress);
+    }
+    assert_eq!(overflow_progress.processed, 4);
+    assert_eq!(overflow_progress.total, 4);
+}
+
+#[test]
+fn global_progress_messages_avoid_page_local_counts_and_phase_transition_clears_stale_item() {
+    let people_msg = format_people_progress("动画电影", 300, 710);
+    assert_eq!(people_msg, "正在准备媒体库 动画电影 的人物资料：300 / 710");
+    assert!(!people_msg.contains("/ 250"));
+    assert!(!people_msg.contains("已等待"));
+
+    let artwork_msg = format_artwork_progress("火星特快", 505, 710);
+    assert_eq!(artwork_msg, "正在导入媒体图片：505 / 710（火星特快）");
+
+    let mut progress = MigrationProgress {
+        phase: "artwork".into(),
+        current_name: Some("火星特快".into()),
+        current_type: Some("Image".into()),
+        ..Default::default()
+    };
+    progress.enter_phase(
+        "people",
+        Some("动画电影"),
+        Some("Library"),
+        format_people_progress("动画电影", 250, 710),
+    );
+    assert_eq!(progress.phase, "people");
+    assert_eq!(progress.current_name.as_deref(), Some("动画电影"));
+    assert_eq!(progress.current_type.as_deref(), Some("Library"));
+}
+
+#[tokio::test]
+async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop() {
+    use axum::{Json, extract::Query, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_clone = Arc::clone(&requests);
+    let router = axum::Router::new().route(
+        "/Items",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let requests = Arc::clone(&requests_clone);
+            async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let start: usize = params
+                    .get("StartIndex")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let items = match start {
+                    0 => vec![json!({"Id": "1"}), json!({"Id": "2"})],
+                    2 => vec![json!({"Id": "3"}), json!({"Id": "4"})],
+                    4 => vec![json!({"Id": "5"})],
+                    _ => vec![],
+                };
+                Json(json!({ "Items": items, "TotalRecordCount": 5 }))
+            }
+        }),
+    );
+
+    let source = spawn_mock_source(router).await;
+    let mut rx = spawn_source_page_stream(
+        source.clone(),
+        "lib-1".into(),
+        "动画电影".into(),
+        "Movie,Episode,Video",
+    );
+
+    let mut collected_ids = Vec::new();
+    let mut starts = Vec::new();
+    while let Some(page) = rx.recv().await {
+        let page = page.expect("prefetched page should succeed");
+        starts.push(page.start);
+        assert_eq!(page.expected_total, Some(5));
+        for item in page.items {
+            collected_ids.push(item["Id"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(starts, vec![0, 2, 4]);
+    assert_eq!(collected_ids, vec!["1", "2", "3", "4", "5"]);
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+    // Dropping the receiver early cancels prefetch cleanly without fetching all remaining pages.
+    requests.store(0, Ordering::SeqCst);
+    let mut rx_short = spawn_source_page_stream(
+        source,
+        "lib-1".into(),
+        "动画电影".into(),
+        "Movie,Episode,Video",
+    );
+    let first = rx_short.recv().await.unwrap().unwrap();
+    assert_eq!(first.start, 0);
+    drop(rx_short);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        requests.load(Ordering::SeqCst) <= 2,
+        "dropping page stream should bound prefetched pages to at most 1 ahead"
+    );
+}
+
+#[tokio::test]
+async fn bounded_stream_pipeline_runs_workers_concurrently_and_drains_all_results() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active_clone = Arc::clone(&active);
+    let max_clone = Arc::clone(&max_active);
+
+    let mut pipeline = BoundedStreamPipeline::spawn(4, 8, move |item: usize| {
+        let active = Arc::clone(&active_clone);
+        let max_active = Arc::clone(&max_clone);
+        async move {
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            active.fetch_sub(1, Ordering::SeqCst);
+            if item == 7 {
+                Err(format!("boom-{item}"))
+            } else {
+                Ok(item * 10)
+            }
+        }
+    });
+
+    let mut seen = Vec::new();
+    for i in 0..12 {
+        pipeline.send(i).await;
+        while let Some(res) = pipeline.try_recv() {
+            seen.push(res);
+        }
+    }
+    pipeline
+        .finish(|res| {
+            seen.push(res);
+        })
+        .await;
+
+    assert_eq!(seen.len(), 12);
+    assert!(
+        max_active.load(Ordering::SeqCst) >= 2,
+        "bounded pipeline must overlap worker execution concurrently"
+    );
+    assert!(
+        max_active.load(Ordering::SeqCst) <= 4,
+        "bounded pipeline must respect concurrency cap"
+    );
+    let errors: Vec<_> = seen.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert_eq!(errors, vec![&"boom-7".to_string()]);
 }
