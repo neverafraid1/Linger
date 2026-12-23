@@ -50,15 +50,6 @@ pub async fn set_tx(tx: &mut Transaction<'_, Postgres>, key: &str, value: &str) 
     Ok(())
 }
 
-/// Delete a setting (revert to env/default).
-pub async fn delete(pool: &PgPool, key: &str) -> AppResult<()> {
-    sqlx::query("DELETE FROM server_settings WHERE key = $1")
-        .bind(key)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 /// Atomically upsert (`Some(value)`) and/or delete (`None`) settings in a
 /// single database transaction.
 pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> AppResult<()> {

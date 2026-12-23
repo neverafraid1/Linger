@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::library::emby_date;
-use crate::state::{ApiState, ServerControl, normalize_log_level};
+use crate::state::{ApiState, ServerControl, WsConnectionGuard, normalize_log_level};
 use std::{
     collections::BTreeSet,
     net::{IpAddr, SocketAddr},
@@ -76,8 +76,14 @@ pub fn router() -> Router<ApiState> {
         .route("/System/Logs", get(list_log_files))
         .route("/System/Logs/Log", get(get_log_compat))
         .route("/System/ActivityLog/Entries", get(get_activity_log))
-        .route("/System/Restart", post(restart_server))
-        .route("/System/Shutdown", post(shutdown_server))
+        .route(
+            "/System/Restart",
+            post(|s, a| control_server(s, a, ServerControl::Restart)),
+        )
+        .route(
+            "/System/Shutdown",
+            post(|s, a| control_server(s, a, ServerControl::Shutdown)),
+        )
         .route("/System/Endpoint", get(get_endpoint_info))
         .route("/System/WakeOnLanInfo", get(get_wol_info))
         .route(
@@ -470,19 +476,6 @@ async fn send_log_lines(socket: &mut WebSocket, lines: Vec<String>) -> bool {
     socket.send(Message::Text(payload.into())).await.is_ok()
 }
 
-struct LogWsGuard {
-    state: ApiState,
-    session_key: String,
-    connection_id: u64,
-}
-
-impl Drop for LogWsGuard {
-    fn drop(&mut self) {
-        self.state
-            .unregister_ws_connection(&self.session_key, self.connection_id);
-    }
-}
-
 async fn stream_log_file(
     mut socket: WebSocket,
     state: ApiState,
@@ -499,11 +492,7 @@ async fn stream_log_file(
         auth.device_id.clone(),
         &auth.token,
     );
-    let _guard = LogWsGuard {
-        state: state.clone(),
-        session_key,
-        connection_id,
-    };
+    let _guard = WsConnectionGuard::new(state.clone(), session_key, connection_id);
 
     // Flush any bytes appended between the client's history fetch and the WS upgrade once.
     if let Ok(metadata) = tokio::fs::metadata(&log_path).await
@@ -530,35 +519,6 @@ async fn stream_log_file(
     let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(30));
     ping_interval.tick().await;
 
-    if !is_active_log {
-        // Archived log files are immutable; keep the socket open for pings/close/revocation only.
-        loop {
-            tokio::select! {
-                message = socket.recv() => match message {
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(_)) => {}
-                },
-                revoked = revocation_rx.recv() => {
-                    if matches!(revoked, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
-                        let _ = socket.send(Message::Close(None)).await;
-                        break;
-                    }
-                }
-                _ = ping_interval.tick() => {
-                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        return;
-    }
-
     loop {
         tokio::select! {
             message = socket.recv() => match message {
@@ -581,7 +541,7 @@ async fn stream_log_file(
                     break;
                 }
             }
-            received = log_rx.recv() => match received {
+            received = log_rx.recv(), if is_active_log => match received {
                 Ok(first_line) => {
                     // Drain any immediately queued lines into one WebSocket frame.
                     let mut lines = vec![first_line];
@@ -765,26 +725,13 @@ async fn get_activity_log(
     })))
 }
 
-async fn restart_server(
+async fn control_server(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
+    action: ServerControl,
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
-    if !state.request_server_control(ServerControl::Restart) {
-        return Err(AppError::PlainText {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "Server process control is unavailable.".into(),
-        });
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn shutdown_server(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-) -> AppResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
-    if !state.request_server_control(ServerControl::Shutdown) {
+    if !state.request_server_control(action) {
         return Err(AppError::PlainText {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "Server process control is unavailable.".into(),
@@ -1434,62 +1381,28 @@ async fn update_configuration(
     save_arr!("sort_remove_words", "SortRemoveWords");
 
     // TMDB/TVDB/fanart/OpenSubtitles key — 非脱敏值才更新；空值表示清除数据库覆盖项。
-    let tmdb_update = body
-        .get("TmdbApiKey")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|key| !key.contains("***"))
-        .map(|key| {
-            if key.is_empty() {
-                db_updates.push(("tmdb_api_key", None));
-                None
-            } else {
-                db_updates.push(("tmdb_api_key", Some(key.to_string())));
-                Some(key.to_string())
+    let mut extract_masked_secret =
+        |field: &str, db_key: &'static str, trim: bool| -> Option<Option<String>> {
+            let raw = body.get(field).and_then(|v| v.as_str())?;
+            let value = if trim { raw.trim() } else { raw };
+            if value.contains("***") {
+                return None;
             }
-        });
-    let tvdb_update = body
-        .get("TvdbApiKey")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|key| !key.contains("***"))
-        .map(|key| {
-            if key.is_empty() {
-                db_updates.push(("tvdb_api_key", None));
-                None
+            if value.is_empty() {
+                db_updates.push((db_key, None));
+                Some(None)
             } else {
-                db_updates.push(("tvdb_api_key", Some(key.to_string())));
-                Some(key.to_string())
+                db_updates.push((db_key, Some(value.to_string())));
+                Some(Some(value.to_string()))
             }
-        });
-    let fanart_update = body
-        .get("FanartApiKey")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|key| !key.contains("***"))
-        .map(|key| {
-            if key.is_empty() {
-                db_updates.push(("fanart_api_key", None));
-                None
-            } else {
-                db_updates.push(("fanart_api_key", Some(key.to_string())));
-                Some(key.to_string())
-            }
-        });
-    let opensubtitles_key_update = body
-        .get("OpenSubtitlesApiKey")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|key| !key.contains("***"))
-        .map(|key| {
-            if key.is_empty() {
-                db_updates.push(("opensubtitles_api_key", None));
-                None
-            } else {
-                db_updates.push(("opensubtitles_api_key", Some(key.to_string())));
-                Some(key.to_string())
-            }
-        });
+        };
+    let tmdb_update = extract_masked_secret("TmdbApiKey", "tmdb_api_key", true);
+    let tvdb_update = extract_masked_secret("TvdbApiKey", "tvdb_api_key", true);
+    let fanart_update = extract_masked_secret("FanartApiKey", "fanart_api_key", true);
+    let opensubtitles_key_update =
+        extract_masked_secret("OpenSubtitlesApiKey", "opensubtitles_api_key", true);
+    let opensubtitles_password_update =
+        extract_masked_secret("OpenSubtitlesPassword", "opensubtitles_password", false);
     let opensubtitles_username_update = body
         .get("OpenSubtitlesUsername")
         .and_then(|v| v.as_str())
@@ -1499,19 +1412,6 @@ async fn update_configuration(
                 None
             } else {
                 Some(username.to_string())
-            }
-        });
-    let opensubtitles_password_update = body
-        .get("OpenSubtitlesPassword")
-        .and_then(|v| v.as_str())
-        .filter(|password| !password.contains("***"))
-        .map(|password| {
-            if password.is_empty() {
-                db_updates.push(("opensubtitles_password", None));
-                None
-            } else {
-                db_updates.push(("opensubtitles_password", Some(password.to_string())));
-                Some(password.to_string())
             }
         });
 
@@ -2129,7 +2029,7 @@ async fn get_available_library_options(
                     provider("The Open Movie Database", false, vec![]),
                 ],
                 vec!["Primary", "Banner", "Backdrop", "Logo", "Art", "Thumb"],
-                default_image_options(false, true),
+                default_image_options(false),
             ),
             available_type_option(
                 "Season",
@@ -2190,7 +2090,7 @@ async fn get_available_library_options(
             vec![
                 "Primary", "Banner", "Backdrop", "Logo", "Art", "Thumb", "Disc",
             ],
-            default_image_options(true, true),
+            default_image_options(true),
         )]
     };
     let default_library_options = default_library_options(&content_type);
@@ -2237,7 +2137,7 @@ fn available_type_option(
     })
 }
 
-fn default_image_options(include_disc: bool, include_logo: bool) -> Vec<serde_json::Value> {
+fn default_image_options(include_disc: bool) -> Vec<serde_json::Value> {
     let mut options = vec![
         serde_json::json!({ "Type": "Backdrop", "Limit": 1, "MinWidth": 1280 }),
         serde_json::json!({ "Type": "Art", "Limit": 0, "MinWidth": 0 }),
@@ -2249,10 +2149,8 @@ fn default_image_options(include_disc: bool, include_logo: bool) -> Vec<serde_js
         serde_json::json!({ "Type": "Primary", "Limit": 1, "MinWidth": 0 }),
         serde_json::json!({ "Type": "Banner", "Limit": 0, "MinWidth": 0 }),
         serde_json::json!({ "Type": "Thumb", "Limit": 1, "MinWidth": 0 }),
+        serde_json::json!({ "Type": "Logo", "Limit": 1, "MinWidth": 0 }),
     ]);
-    if include_logo {
-        options.push(serde_json::json!({ "Type": "Logo", "Limit": 1, "MinWidth": 0 }));
-    }
     options
 }
 

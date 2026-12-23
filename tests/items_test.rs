@@ -1,7 +1,7 @@
 //! Integration tests for ItemsService endpoints.
 //! Derived from openapi.json definitions.
 
-use crate::common::TestApp;
+use crate::common::{TestApp, test_pool};
 
 /// GET /Items — requires auth → 401 without token
 #[tokio::test]
@@ -244,35 +244,6 @@ async fn test_user_items_requires_auth() {
     assert_eq!(resp.status(), 401);
 }
 
-async fn m10_test_pool() -> sqlx::PgPool {
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&database_url, 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
-    pool
-}
-
-async fn m10_authenticate(app: &TestApp, username: &str, device_id: &str) -> String {
-    let auth_header = format!(
-        r#"MediaBrowser Client="M10Test", Device="Test", DeviceId="{device_id}", Version="1.0""#
-    );
-    let resp = app
-        .post("/Users/AuthenticateByName")
-        .header("X-Emby-Authorization", auth_header)
-        .json(&serde_json::json!({ "Username": username, "Pw": "" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    body["AccessToken"].as_str().unwrap().to_string()
-}
-
 /// Module 10 contract suite: unscoped `/Items?Recursive=true`, mixed sort,
 /// directory download guard, scoped `/Persons?IsFavorite`, case-insensitive item
 /// types, multi-version & virtual `ExcludeItemIds`, container/genre/studio
@@ -287,7 +258,7 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
     use uuid::Uuid;
 
     let app = TestApp::spawn().await;
-    let pool = m10_test_pool().await;
+    let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
     let now = Utc::now();
 
@@ -304,7 +275,9 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
     )
     .await
     .unwrap();
-    let token = m10_authenticate(&app, &admin_name, &format!("dev-m10-{suffix}")).await;
+    let token = app
+        .authenticate_token(&admin_name, &format!("dev-m10-{suffix}"))
+        .await;
 
     let temp_dir = std::env::temp_dir().join(format!("linlang-m10-{suffix}"));
     let series_dir = temp_dir.join("ShowDir");

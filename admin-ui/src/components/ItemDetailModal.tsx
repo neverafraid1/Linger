@@ -29,58 +29,6 @@ export function matchesMetadataRefreshEvent(data: Record<string, unknown> | unde
   return targetId === publicId || targetId === itemId || targetId === itemId.replace(/-/g, '')
 }
 
-export interface MediaStreamInfo {
-  Type?: string
-  Codec?: string
-  Language?: string
-  Width?: number
-  Height?: number
-  Channels?: number
-  SampleRate?: number
-  AverageFrameRate?: number
-  IsDefault?: boolean
-  IsExternal?: boolean
-  Index?: number
-  Title?: string
-}
-
-export interface MediaItem {
-  Id: string
-  Name: string
-  Type: string
-  ProductionYear?: number
-  CommunityRating?: number
-  OfficialRating?: string
-  Overview?: string
-  RunTimeTicks?: number
-  ImageTags?: Record<string, string>
-  BackdropImageTags?: string[]
-  IsFolder?: boolean
-  IndexNumber?: number
-  ParentIndexNumber?: number
-  SeriesName?: string
-  SeriesId?: string
-  Genres?: string[]
-  Studios?: Array<{ Name: string }>
-  People?: Array<{ Name: string; Role?: string; Type?: string }>
-  ProviderIds?: Record<string, string>
-  Container?: string
-  Width?: number
-  Height?: number
-  Size?: number
-  Path?: string
-  TagLine?: string
-  Tagline?: string
-  Taglines?: string[]
-  MediaStreams?: MediaStreamInfo[]
-  ChildCount?: number
-  RecursiveItemCount?: number
-  EndDate?: string
-  Status?: string
-  DateModified?: string
-  UserData?: { IsFavorite?: boolean; Played?: boolean }
-}
-
 export type DetailTab = 'info' | 'media' | 'people' | 'subtitles' | 'scrape'
 
 export const ITEM_FIELDS = [
@@ -136,10 +84,10 @@ function formatLanguage(lang?: string): string {
   return mapped || lang.toUpperCase()
 }
 
-function toMediaItem(itemId: string, candidate?: Partial<MediaItem> | Partial<BaseItem> | null): MediaItem | null {
+function toBaseItem(itemId: string, candidate?: Partial<BaseItem> | null): BaseItem | null {
   if (!candidate) return null
   return {
-    ...(candidate as Partial<MediaItem>),
+    ...candidate,
     Id: candidate.Id || itemId,
     Name: candidate.Name || '',
     Type: candidate.Type || 'Movie',
@@ -148,7 +96,7 @@ function toMediaItem(itemId: string, candidate?: Partial<MediaItem> | Partial<Ba
 
 export interface ItemDetailModalProps {
   itemId: string
-  initialItem?: Partial<MediaItem> | Partial<BaseItem> | null
+  initialItem?: Partial<BaseItem> | null
   initialTab?: DetailTab
   onClose: () => void
   onRefresh?: () => void
@@ -167,7 +115,7 @@ export default function ItemDetailModal({
     (tab: DetailTab): DetailTab => (!isAdmin && tab === 'scrape' ? 'info' : tab),
     [isAdmin],
   )
-  const [item, setItem] = useState<MediaItem | null>(() => toMediaItem(itemId, initialItem))
+  const [item, setItem] = useState<BaseItem | null>(() => toBaseItem(itemId, initialItem))
   const [detailLoading, setDetailLoading] = useState(true)
   const [detailError, setDetailError] = useState('')
   const [activeTab, setActiveTab] = useState<DetailTab>(() => clampTab(initialTab))
@@ -215,7 +163,7 @@ export default function ItemDetailModal({
     try {
       const full = await api.getItem(itemId, ITEM_FIELDS)
       if (!mounted.current || seq !== detailRequestSeq.current) return
-      setItem(full as unknown as MediaItem)
+      setItem(full)
     } catch (error) {
       if (!mounted.current || seq !== detailRequestSeq.current) return
       setDetailError(error instanceof Error ? error.message : '加载媒体详情失败')
@@ -225,7 +173,7 @@ export default function ItemDetailModal({
   }, [itemId])
 
   useEffect(() => {
-    const preview = toMediaItem(itemId, initialItemRef.current)
+    const preview = toBaseItem(itemId, initialItemRef.current)
     if (preview) setItem(preview)
     else setItem(null)
     setScrapeMsg('')
@@ -283,7 +231,7 @@ export default function ItemDetailModal({
       watchMediaStreams?: boolean
       successText?: string
       timeoutText?: string
-      target?: MediaItem
+      target?: BaseItem
     } = {},
   ) {
     const target = options.target || item

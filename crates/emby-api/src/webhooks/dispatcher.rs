@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use emby_core::{
-    error::{AppError, AppResult},
+    error::AppResult,
     state::AppState,
     webhook::{
         DeletedItemSummary, ItemUserDataWebhookKind, PlaybackWebhookKind, TaskWebhookKind,
@@ -216,11 +216,6 @@ pub struct WebhookTestResult {
     pub error: Option<String>,
 }
 
-struct CachedWebhookHttpClient {
-    proxy: Option<String>,
-    client: reqwest::Client,
-}
-
 #[derive(Default)]
 struct ConfigSnapshot {
     generation: u64,
@@ -230,7 +225,7 @@ struct ConfigSnapshot {
 pub struct WebhookService {
     configs: Arc<RwLock<ConfigSnapshot>>,
     deliveries: Arc<StdMutex<VecDeque<WebhookDeliveryRecord>>>,
-    http_client: Arc<RwLock<Option<CachedWebhookHttpClient>>>,
+    http_client: Arc<crate::state::ProxyHttpClientCache>,
     auth_fail_seen: Arc<StdMutex<HashMap<String, Instant>>>,
 }
 
@@ -247,7 +242,7 @@ impl WebhookService {
             deliveries: Arc::new(StdMutex::new(VecDeque::with_capacity(
                 DELIVERY_LOG_CAPACITY,
             ))),
-            http_client: Arc::new(RwLock::new(None)),
+            http_client: Arc::new(crate::state::ProxyHttpClientCache::new()),
             auth_fail_seen: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -328,40 +323,14 @@ impl WebhookService {
     }
 
     async fn http_client(&self, state: &AppState) -> AppResult<reqwest::Client> {
-        let proxy = state
-            .runtime_config
-            .read()
+        self.http_client
+            .get_or_build(state, |builder| {
+                builder
+                    .timeout(HTTP_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+            })
             .await
-            .http_proxy
-            .clone()
-            .filter(|p| !p.trim().is_empty());
-        {
-            let cached = self.http_client.read().await;
-            if let Some(entry) = cached.as_ref().filter(|entry| entry.proxy == proxy) {
-                return Ok(entry.client.clone());
-            }
-        }
-        let mut cached = self.http_client.write().await;
-        if let Some(entry) = cached.as_ref().filter(|entry| entry.proxy == proxy) {
-            return Ok(entry.client.clone());
-        }
-        let mut builder = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(proxy_url) = proxy.as_deref() {
-            let proxy_cfg = reqwest::Proxy::all(proxy_url).map_err(|error| {
-                AppError::ValidationError(format!("Invalid proxy URL: {error}"))
-            })?;
-            builder = builder.proxy(proxy_cfg);
-        }
-        let client = builder.build().map_err(|error| {
-            AppError::InternalError(format!("Failed to build webhook HTTP client: {error}"))
-        })?;
-        *cached = Some(CachedWebhookHttpClient {
-            proxy,
-            client: client.clone(),
-        });
-        Ok(client)
+            .map_err(Into::into)
     }
 
     /// Synchronously delivers a single `system.webhooktest` notification

@@ -41,6 +41,7 @@ import {
   SectionCard,
 } from '../components/ui/primitives'
 import { SwitchRow } from '../components/ui/switch'
+import { formatDateTime } from '../lib/format'
 import { cn } from '../lib/utils'
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -201,12 +202,6 @@ function buildNotificationPayload(form: EditorFormState): { payload?: UserNotifi
     payload.CustomHeaders = parsedHeaders.headers
   }
   return { payload }
-}
-
-function formatTime(iso: string): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  return date.toLocaleString('zh-CN', { hour12: false })
 }
 
 async function fetchAllUsers(): Promise<User[]> {
@@ -628,7 +623,7 @@ export default function WebhooksPage() {
                 {deliveries.map((rec, idx) => (
                   <tr key={`${rec.Timestamp}-${rec.EndpointId}-${idx}`}>
                     <td className="py-2 pr-3 font-mono text-[11px] text-ink-muted whitespace-nowrap">
-                      {formatTime(rec.Timestamp)}
+                      {formatDateTime(rec.Timestamp, { includeSeconds: true, rawOnInvalid: true })}
                     </td>
                     <td className="py-2 pr-3 font-medium text-ink whitespace-nowrap">
                       {rec.EndpointName}

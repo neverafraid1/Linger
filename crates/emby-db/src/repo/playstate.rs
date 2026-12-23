@@ -985,7 +985,7 @@ pub async fn get_resume_item_page(
     }
 
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let rating_expression = crate::repo::items::inherited_parental_rating_value_sql("candidate");
+    let policy_filter = crate::repo::policy_filter_sql("candidate", "$5", "$6", "$7");
     let sql = format!(
         r#"SELECT {}
            FROM user_item_data data
@@ -998,10 +998,7 @@ pub async fn get_resume_item_page(
                   AND candidate.library_id = ANY($2)
                   AND ($3::UUID IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3 OR candidate.series_id = $3 OR candidate.season_id = $3)
                   AND ($4::TEXT[] IS NULL OR LOWER(candidate.type) = ANY($4))
-                  AND ($5::INTEGER IS NULL OR ($5::INTEGER >= 0 AND ({rating_expression}) <= $5))
-                  AND ($6::TEXT[] IS NULL OR cardinality($6) = 0 OR
-                       CASE WHEN $7 THEN linlang_normalized_text_array(candidate.tags) ?| $6
-                            ELSE NOT (linlang_normalized_text_array(candidate.tags) ?| $6) END)
+                  AND {policy_filter}
                 ORDER BY candidate.date_created ASC, candidate.id ASC
                 LIMIT 1
            ) resolved ON TRUE
@@ -1048,7 +1045,7 @@ pub async fn count_resume_items(
     }
 
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let rating_expression = crate::repo::items::inherited_parental_rating_value_sql("candidate");
+    let policy_filter = crate::repo::policy_filter_sql("candidate", "$5", "$6", "$7");
     let sql = format!(
         r#"SELECT COUNT(*)
            FROM user_item_data data
@@ -1065,10 +1062,7 @@ pub async fn count_resume_items(
                     AND candidate.library_id = ANY($2)
                     AND ($3::UUID IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3 OR candidate.series_id = $3 OR candidate.season_id = $3)
                     AND ($4::TEXT[] IS NULL OR LOWER(candidate.type) = ANY($4))
-                    AND ($5::INTEGER IS NULL OR ($5::INTEGER >= 0 AND ({rating_expression}) <= $5))
-                    AND ($6::TEXT[] IS NULL OR cardinality($6) = 0 OR
-                         CASE WHEN $7 THEN linlang_normalized_text_array(candidate.tags) ?| $6
-                              ELSE NOT (linlang_normalized_text_array(candidate.tags) ?| $6) END)
+                    AND {policy_filter}
              )"#,
     );
     let total = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))

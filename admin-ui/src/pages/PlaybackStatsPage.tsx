@@ -18,7 +18,6 @@ import {
 } from 'lucide-react'
 import {
   api,
-  type PlaybackBreakdownItem,
   type PlaybackHistoryEntry,
   type PlaybackMediaRank,
   type PlaybackStatsSettings,
@@ -742,11 +741,19 @@ export default function PlaybackStatsPage() {
                 <div className="mt-4 grid grid-cols-1 gap-5 md:grid-cols-2">
                   <div>
                     <div className="mb-2 text-xs font-semibold text-ink-muted">分辨率分布（按主版本）</div>
-                    <AssetBucketList items={summary.LibraryAssets.ByResolution} />
+                    <BreakdownList
+                      items={summary.LibraryAssets.ByResolution}
+                      emptyText="暂无媒体资产数据"
+                      formatCount={count => count.toLocaleString()}
+                    />
                   </div>
                   <div>
                     <div className="mb-2 text-xs font-semibold text-ink-muted">视频编码分布（按主版本）</div>
-                    <AssetBucketList items={summary.LibraryAssets.ByVideoCodec} />
+                    <BreakdownList
+                      items={summary.LibraryAssets.ByVideoCodec}
+                      emptyText="暂无媒体资产数据"
+                      formatCount={count => count.toLocaleString()}
+                    />
                   </div>
                 </div>
               </SectionCard>
@@ -1177,10 +1184,12 @@ function BreakdownList({
   items,
   totalOverride,
   emptyText,
+  formatCount = count => `${count} 次`,
 }: {
-  items: PlaybackBreakdownItem[]
+  items: ReadonlyArray<{ Label: string; Count: number }>
   totalOverride?: number
   emptyText: string
+  formatCount?: (count: number) => string
 }) {
   if (items.length === 0) {
     return <div className="py-3 text-xs text-ink-faint">{emptyText}</div>
@@ -1195,42 +1204,11 @@ function BreakdownList({
         return (
           <div key={item.Label} className="space-y-1">
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="truncate text-ink" title={item.Label}>
+              <span className="truncate font-medium text-ink" title={item.Label}>
                 {item.Label}
               </span>
               <span className="shrink-0 text-ink-muted tabular-nums">
-                {item.Count} 次 ({formatSharePct(item.Count, totalCount)})
-              </span>
-            </div>
-            <div className="h-1.5 overflow-hidden rounded-full bg-subtle">
-              <div className="h-full rounded-full bg-accent/70" style={{ width: `${barWidth}%` }} />
-            </div>
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
-function AssetBucketList({ items }: { items: { Label: string; Count: number }[] }) {
-  if (items.length === 0) {
-    return <div className="py-2 text-xs text-ink-faint">暂无媒体资产数据</div>
-  }
-  const total = Math.max(
-    1,
-    items.reduce((sum, i) => sum + i.Count, 0),
-  )
-  return (
-    <div className="space-y-2">
-      {items.map(bucket => {
-        const rawPct = Math.min(100, (bucket.Count / total) * 100)
-        const barWidth = bucket.Count > 0 ? Math.max(2, rawPct) : 0
-        return (
-          <div key={bucket.Label} className="space-y-1">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-ink">{bucket.Label}</span>
-              <span className="text-ink-muted tabular-nums">
-                {bucket.Count.toLocaleString()} ({formatSharePct(bucket.Count, total)})
+                {formatCount(item.Count)} ({formatSharePct(item.Count, totalCount)})
               </span>
             </div>
             <div className="h-1.5 overflow-hidden rounded-full bg-subtle">

@@ -7,68 +7,7 @@ use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::common::TestApp;
-
-fn test_database_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into())
-}
-
-async fn test_pool() -> sqlx::PgPool {
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
-    pool
-}
-
-async fn authenticate(app: &TestApp, username: &str, device_id: &str) -> String {
-    let auth_header = format!(
-        r#"MediaBrowser Client="DbMultiVersionTest", Device="Test", DeviceId="{device_id}", Version="1.0""#
-    );
-    let resp = app
-        .post("/Users/AuthenticateByName")
-        .header("X-Emby-Authorization", auth_header)
-        .json(&json!({ "Username": username, "Pw": "" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200, "auth failed for {username}");
-    let body: Value = resp.json().await.unwrap();
-    body["AccessToken"].as_str().unwrap().to_string()
-}
-
-fn empty_media_insert(
-    name: String,
-    item_type: &str,
-    library_id: Uuid,
-) -> emby_db::repo::items::MediaItemInsert {
-    emby_db::repo::items::MediaItemInsert {
-        sort_name: Some(name.to_lowercase()),
-        name,
-        item_type: item_type.into(),
-        library_id,
-        date_created: Utc::now(),
-        media_sources: json!([]),
-        media_streams: json!([]),
-        provider_ids: json!({}),
-        image_tags: json!({}),
-        backdrop_image_tags: json!([]),
-        people: json!([]),
-        genres: json!([]),
-        studios: json!([]),
-        tags: json!([]),
-        chapters: json!([]),
-        external_urls: json!([]),
-        remote_trailers: json!([]),
-        locked_fields: json!([]),
-        extra_data: json!({}),
-        ..Default::default()
-    }
-}
+use crate::common::{TestApp, empty_media_insert, test_pool};
 
 /// Contract 1 (H2): Multi-version Movie/Episode user-state filters
 /// (`IsPlayed=false`, `IsFavorite=false`, `IsResumable=false`) and
@@ -117,7 +56,9 @@ async fn multi_version_user_state_filters_and_counts_use_entity_level() {
     )
     .await
     .unwrap();
-    let token = authenticate(&app, &format!("mv-user-{suffix}"), &format!("dev-{suffix}")).await;
+    let token = app
+        .authenticate_token(&format!("mv-user-{suffix}"), &format!("dev-{suffix}"))
+        .await;
 
     // Movie 1: 2 versions (V1 primary, V2 secondary), marked Played + Favorite on V2
     let mut m1_v1_in = empty_media_insert(format!("Watched Fav Movie {suffix}"), "Movie", lib_id);
@@ -705,12 +646,9 @@ async fn people_upsert_stubs_deduplicates_and_unicode_person_lookup_works() {
     )
     .await
     .unwrap();
-    let token = authenticate(
-        &app,
-        &format!("unicode-user-{suffix}"),
-        &format!("u-{suffix}"),
-    )
-    .await;
+    let token = app
+        .authenticate_token(&format!("unicode-user-{suffix}"), &format!("u-{suffix}"))
+        .await;
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
         &format!("Unicode Lib {suffix}"),
@@ -808,10 +746,12 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
     )
     .await
     .unwrap();
-    let admin_token =
-        authenticate(&app, &format!("m5-admin-{suffix}"), &format!("a-{suffix}")).await;
-    let viewer_token =
-        authenticate(&app, &format!("m5-viewer-{suffix}"), &format!("v-{suffix}")).await;
+    let admin_token = app
+        .authenticate_token(&format!("m5-admin-{suffix}"), &format!("a-{suffix}"))
+        .await;
+    let viewer_token = app
+        .authenticate_token(&format!("m5-viewer-{suffix}"), &format!("v-{suffix}"))
+        .await;
 
     // 1. reset_provider_identity_for_version must clear tmdb_collection_id & tmdb_collection_name
     let mut m1_in = empty_media_insert(format!("Collection Movie {suffix}"), "Movie", lib_id);

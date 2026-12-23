@@ -4,7 +4,6 @@
 //! TV content by TVDB series id.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use emby_core::error::{AppError, AppResult};
@@ -15,7 +14,7 @@ use tracing::debug;
 
 use crate::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
-    RemoteImageResult, shared_http_client, validate_numeric_external_id,
+    RemoteImageResult, metadata_http_client, validate_numeric_external_id,
 };
 
 const FANART_BASE: &str = "https://webservice.fanart.tv/v3";
@@ -27,19 +26,9 @@ pub struct FanartProvider {
 }
 
 impl FanartProvider {
-    pub fn new(api_key: String, max_concurrent: usize) -> Self {
-        Self::with_proxy(api_key, max_concurrent, None)
-    }
-
     pub fn with_proxy(api_key: String, max_concurrent: usize, proxy_url: Option<&str>) -> Self {
-        let client =
-            shared_http_client(proxy_url, Duration::from_secs(30)).unwrap_or_else(|error| {
-                tracing::warn!(%error, "Invalid metadata proxy; fanart.tv will connect directly");
-                shared_http_client(None, Duration::from_secs(30)).unwrap_or_else(|_| Client::new())
-            });
-
         Self {
-            client,
+            client: metadata_http_client(proxy_url, "fanart.tv"),
             api_key,
             rate_limiter: Arc::new(Semaphore::new(max_concurrent.max(1))),
         }
@@ -355,8 +344,8 @@ mod tests {
     #[test]
     fn can_replace_the_instance_rate_limiter() {
         let limiter = Arc::new(Semaphore::new(2));
-        let provider =
-            FanartProvider::new("key".into(), 1).with_shared_rate_limiter(limiter.clone());
+        let provider = FanartProvider::with_proxy("key".into(), 1, None)
+            .with_shared_rate_limiter(limiter.clone());
 
         assert!(Arc::ptr_eq(&provider.rate_limiter, &limiter));
     }

@@ -325,6 +325,113 @@ struct CachedHttpClient {
     client: reqwest::Client,
 }
 
+#[derive(Debug)]
+pub(crate) enum ProxyClientBuildError {
+    InvalidProxy(String),
+    Build(String),
+}
+
+impl From<ProxyClientBuildError> for AppError {
+    fn from(error: ProxyClientBuildError) -> Self {
+        match error {
+            ProxyClientBuildError::InvalidProxy(msg) => AppError::ValidationError(msg),
+            ProxyClientBuildError::Build(msg) => AppError::InternalError(msg),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProxyHttpClientCache {
+    cached: RwLock<Option<CachedHttpClient>>,
+}
+
+impl ProxyHttpClientCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) async fn get_or_build(
+        &self,
+        state: &AppState,
+        configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<reqwest::Client, ProxyClientBuildError> {
+        let proxy = state
+            .runtime_config
+            .read()
+            .await
+            .http_proxy
+            .clone()
+            .filter(|p| !p.trim().is_empty());
+        {
+            let cached = self.cached.read().await;
+            if let Some(entry) = cached.as_ref().filter(|entry| entry.proxy == proxy) {
+                return Ok(entry.client.clone());
+            }
+        }
+        let mut cached = self.cached.write().await;
+        if let Some(entry) = cached.as_ref().filter(|entry| entry.proxy == proxy) {
+            return Ok(entry.client.clone());
+        }
+        let mut builder = configure(reqwest::Client::builder());
+        if let Some(proxy_url) = proxy.as_deref() {
+            let proxy_cfg = reqwest::Proxy::all(proxy_url).map_err(|error| {
+                ProxyClientBuildError::InvalidProxy(format!("Invalid proxy URL: {error}"))
+            })?;
+            builder = builder.proxy(proxy_cfg);
+        }
+        let client = builder.build().map_err(|error| {
+            ProxyClientBuildError::Build(format!("Failed to build HTTP client: {error}"))
+        })?;
+        *cached = Some(CachedHttpClient {
+            proxy,
+            client: client.clone(),
+        });
+        Ok(client)
+    }
+}
+
+/// Atomically unregisters a WebSocket connection only if it is still the active
+/// connection for `session_id`, even when the connection task is aborted.
+/// Deliberately does NOT hold a `broadcast::Sender` clone so external eviction
+/// from `state.ws_connections` immediately closes the session receiver.
+pub(crate) struct WsConnectionGuard {
+    state: ApiState,
+    session_id: String,
+    connection_id: u64,
+}
+
+impl WsConnectionGuard {
+    pub(crate) fn new(state: ApiState, session_id: String, connection_id: u64) -> Self {
+        Self {
+            state,
+            session_id,
+            connection_id,
+        }
+    }
+}
+
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        self.state
+            .unregister_ws_connection(&self.session_id, self.connection_id);
+    }
+}
+
+pub(crate) fn hash_uuid_list(ids: &[Uuid]) -> String {
+    use sha2::Digest;
+    let mut digest = sha2::Sha256::new();
+    for id in ids {
+        digest.update(id.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
+pub(crate) fn hash_sorted_uuid_list(ids: &[Uuid]) -> String {
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    hash_uuid_list(&sorted)
+}
+
 /// Process action requested by an authenticated system-management endpoint.
 ///
 /// The API layer only asks for an action. The server binary owns the actual
@@ -468,7 +575,7 @@ pub struct ApiState {
     item_dto_gate: Arc<DynamicGate>,
     /// Reuses the connection pool for remote artwork and rebuilds it only
     /// when an administrator changes the configured HTTP proxy.
-    image_http_client: Arc<RwLock<Option<CachedHttpClient>>>,
+    image_http_client: Arc<ProxyHttpClientCache>,
     /// FFmpeg's encoder inventory is fixed for the lifetime of the container.
     /// Cache it after the first administrator opens the encoding page instead
     /// of spawning FFmpeg for each codec definition request.
@@ -524,7 +631,7 @@ impl ApiState {
                 default_password_verification_concurrency(),
             )),
             item_dto_gate: Arc::new(DynamicGate::new(default_item_dto_concurrency())),
-            image_http_client: Arc::new(RwLock::new(None)),
+            image_http_client: Arc::new(ProxyHttpClientCache::new()),
             video_codec_info: Arc::new(tokio::sync::OnceCell::new()),
             emby_migration_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
@@ -548,11 +655,6 @@ impl ApiState {
 
     pub fn with_clouddrive(mut self, clouddrive: Arc<CloudDriveService>) -> Self {
         self.clouddrive = clouddrive;
-        self
-    }
-
-    pub fn with_webhooks(mut self, webhooks: Arc<crate::webhooks::WebhookService>) -> Self {
-        self.webhooks = webhooks;
         self
     }
 
@@ -677,6 +779,54 @@ impl ApiState {
 
     pub(crate) fn media_read_cache_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
         self.media_read_cache_locks.lock_for(cache_key)
+    }
+
+    pub(crate) async fn get_or_compute_media_read_json<F, Fut>(
+        &self,
+        cache_key: &str,
+        ttl: Duration,
+        compute: F,
+    ) -> AppResult<Value>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = AppResult<Value>>,
+    {
+        if let Some(value) = self.cached_media_read_json(cache_key).await {
+            return Ok(value);
+        }
+        let cache_lock = self.media_read_cache_lock(cache_key.to_owned());
+        let _guard = cache_lock.lock().await;
+        if let Some(value) = self.cached_media_read_json(cache_key).await {
+            return Ok(value);
+        }
+        let value = compute().await?;
+        self.cache_media_read_json(cache_key, &value, ttl).await;
+        Ok(value)
+    }
+
+    pub(crate) async fn get_or_compute_user_media_read_json<F, Fut>(
+        &self,
+        user_id: Uuid,
+        cache_key: &str,
+        ttl: Duration,
+        compute: F,
+    ) -> AppResult<Value>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = AppResult<Value>>,
+    {
+        if let Some(value) = self.cached_user_media_read_json(user_id, cache_key).await {
+            return Ok(value);
+        }
+        let cache_lock = self.media_read_cache_lock(cache_key.to_owned());
+        let _guard = cache_lock.lock().await;
+        if let Some(value) = self.cached_user_media_read_json(user_id, cache_key).await {
+            return Ok(value);
+        }
+        let value = compute().await?;
+        self.cache_user_media_read_json(user_id, cache_key, &value, ttl)
+            .await;
+        Ok(value)
     }
 
     pub(crate) fn media_extraction_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
@@ -917,44 +1067,16 @@ impl ApiState {
     }
 
     pub(crate) async fn image_http_client(&self) -> AppResult<reqwest::Client> {
-        let proxy = self
-            .runtime_config
-            .read()
-            .await
-            .http_proxy
-            .clone()
-            .filter(|proxy| !proxy.is_empty());
-        {
-            let cached = self.image_http_client.read().await;
-            if let Some(client) = cached.as_ref().filter(|client| client.proxy == proxy) {
-                return Ok(client.client.clone());
-            }
-        }
-
-        let mut cached = self.image_http_client.write().await;
-        if let Some(client) = cached.as_ref().filter(|client| client.proxy == proxy) {
-            return Ok(client.client.clone());
-        }
-
         // Redirects are followed by the image route only after every target
         // has passed the same SSRF checks as the original URL.
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(proxy_url) = proxy.as_deref() {
-            let proxy_config = reqwest::Proxy::all(proxy_url).map_err(|error| {
-                AppError::ValidationError(format!("Invalid proxy URL: {error}"))
-            })?;
-            builder = builder.proxy(proxy_config);
-        }
-        let client = builder.build().map_err(|error| {
-            AppError::InternalError(format!("Build HTTP client failed: {error}"))
-        })?;
-        *cached = Some(CachedHttpClient {
-            proxy,
-            client: client.clone(),
-        });
-        Ok(client)
+        self.image_http_client
+            .get_or_build(&self.inner, |builder| {
+                builder
+                    .timeout(Duration::from_secs(60))
+                    .redirect(reqwest::redirect::Policy::none())
+            })
+            .await
+            .map_err(Into::into)
     }
 }
 

@@ -27,7 +27,7 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Collections/{id}/Items/Delete",
-            post(remove_collection_items_post),
+            post(remove_collection_items),
         )
 }
 
@@ -206,15 +206,6 @@ async fn remove_collection_items(
         state.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn remove_collection_items_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-    Query(q): Query<CollectionItemsQuery>,
-) -> AppResult<impl IntoResponse> {
-    remove_collection_items(State(state), Extension(auth), Path(id), Query(q)).await
 }
 
 async fn parse_collection_id(state: &ApiState, id: &str) -> AppResult<Uuid> {

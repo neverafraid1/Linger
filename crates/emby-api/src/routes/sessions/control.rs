@@ -601,16 +601,6 @@ pub(super) async fn send_named_command(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn send_system_command(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((id, command)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
-    require_session_control(&state, &auth, &id).await?;
-    send_control_general_command(&state, &id, auth.user_id, &command);
-    Ok(StatusCode::NO_CONTENT)
-}
-
 pub(super) async fn instruct_play(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,

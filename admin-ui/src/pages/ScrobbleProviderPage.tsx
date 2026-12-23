@@ -34,6 +34,7 @@ import {
   SectionCard,
 } from '../components/ui/primitives'
 import { SwitchRow } from '../components/ui/switch'
+import { formatDateTime } from '../lib/format'
 import { cn } from '../lib/utils'
 
 interface Props {
@@ -70,13 +71,6 @@ const ACTION_LABELS: Record<string, string> = {
   'favorite.remove': '取消收藏',
   'sync.import': '云端拉取',
   'sync.export': '推送到云端',
-}
-
-function formatDateTime(raw?: string | null): string {
-  if (!raw) return '从未同步'
-  const dt = new Date(raw)
-  if (Number.isNaN(dt.getTime())) return raw
-  return dt.toLocaleString('zh-CN', { hour12: false })
 }
 
 function optionsFromStatus(status: ScrobbleStatus): ScrobbleOptionsPayload {
@@ -477,7 +471,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
               <div className="rounded-xl border border-line bg-subtle/40 px-4 py-3">
                 <div className="text-[11px] font-medium text-ink-faint">上次同步时间</div>
                 <div className="mt-1 text-sm font-semibold text-ink">
-                  {formatDateTime(status.LastSyncAt)}
+                  {formatDateTime(status.LastSyncAt, { empty: '从未同步', includeSeconds: true, rawOnInvalid: true })}
                 </div>
               </div>
               <div className="rounded-xl border border-line bg-subtle/40 px-4 py-3">
@@ -767,7 +761,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
                   </div>
                 </div>
                 <span className="shrink-0 font-mono text-[11px] text-ink-faint">
-                  {formatDateTime(entry.Timestamp)}
+                  {formatDateTime(entry.Timestamp, { empty: '从未同步', includeSeconds: true, rawOnInvalid: true })}
                 </span>
               </div>
             ))}

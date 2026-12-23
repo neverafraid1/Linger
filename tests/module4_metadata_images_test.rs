@@ -5,39 +5,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::common::TestApp;
-
-fn test_database_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into())
-}
-
-async fn test_pool() -> sqlx::PgPool {
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
-    pool
-}
-
-async fn authenticate(app: &TestApp, username: &str, device_id: &str) -> String {
-    let auth_header = format!(
-        r#"MediaBrowser Client="Module4Test", Device="Test", DeviceId="{device_id}", Version="1.0""#
-    );
-    let resp = app
-        .post("/Users/AuthenticateByName")
-        .header("X-Emby-Authorization", auth_header)
-        .json(&json!({ "Username": username, "Pw": "" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200, "auth failed for {username}");
-    let body: Value = resp.json().await.unwrap();
-    body["AccessToken"].as_str().unwrap().to_string()
-}
+use crate::common::{TestApp, test_pool};
 
 fn png_crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -103,12 +71,9 @@ async fn identify_clears_stale_provider_ids_on_target_and_series_descendants() {
     )
     .await
     .unwrap();
-    let token = authenticate(
-        &app,
-        &format!("m4-id-admin-{suffix}"),
-        &format!("m4-{suffix}"),
-    )
-    .await;
+    let token = app
+        .authenticate_token(&format!("m4-id-admin-{suffix}"), &format!("m4-{suffix}"))
+        .await;
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
         &format!("M4 TV Lib {suffix}"),
@@ -354,12 +319,9 @@ async fn image_upload_validates_payload_and_appends_backdrops() {
     )
     .await
     .unwrap();
-    let token = authenticate(
-        &app,
-        &format!("m4-img-admin-{suffix}"),
-        &format!("img-{suffix}"),
-    )
-    .await;
+    let token = app
+        .authenticate_token(&format!("m4-img-admin-{suffix}"), &format!("img-{suffix}"))
+        .await;
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
         &format!("M4 Img Lib {suffix}"),
@@ -554,7 +516,9 @@ async fn manual_metadata_edits_preserve_omissions_and_replace_provider_bindings(
     )
     .await
     .unwrap();
-    let token = authenticate(&app, &username, &format!("edit-{suffix}")).await;
+    let token = app
+        .authenticate_token(&username, &format!("edit-{suffix}"))
+        .await;
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
         &format!("Metadata {suffix}"),
@@ -676,12 +640,9 @@ async fn collection_refresh_respects_lock_data() {
     )
     .await
     .unwrap();
-    let token = authenticate(
-        &app,
-        &format!("m4-col-admin-{suffix}"),
-        &format!("col-{suffix}"),
-    )
-    .await;
+    let token = app
+        .authenticate_token(&format!("m4-col-admin-{suffix}"), &format!("col-{suffix}"))
+        .await;
 
     let col_id =
         emby_db::repo::collections::insert(&pool, &format!("Original {suffix}"), None, false)
@@ -770,7 +731,9 @@ async fn test_rendered_image_cache_respects_source_mime_and_head_prunes_missing_
     )
     .await
     .unwrap();
-    let admin_token = authenticate(&app, &admin_name, &format!("img-a-{suffix}")).await;
+    let admin_token = app
+        .authenticate_token(&admin_name, &format!("img-a-{suffix}"))
+        .await;
 
     let user_name = format!("m4-img-user-{suffix}");
     let user_id = emby_db::repo::users::insert(
@@ -782,7 +745,9 @@ async fn test_rendered_image_cache_respects_source_mime_and_head_prunes_missing_
     )
     .await
     .unwrap();
-    let user_token = authenticate(&app, &user_name, &format!("img-u-{suffix}")).await;
+    let user_token = app
+        .authenticate_token(&user_name, &format!("img-u-{suffix}"))
+        .await;
 
     let library_id = emby_db::repo::libraries::insert(
         &pool,

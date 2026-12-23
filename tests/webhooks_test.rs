@@ -19,7 +19,7 @@ use emby_db::repo::items::{self, MediaItemInsert};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::common::{TestApp, emby_auth_header};
+use crate::common::{TestApp, emby_auth_header, test_pool};
 
 /// Serializes integration tests that mutate global `user_notifications` rows and
 /// emit global events (`user.authenticationfailed`, `notifications.admin`) on the
@@ -125,13 +125,6 @@ async fn wait_for_events(state: &Arc<ReceiverState>, min_count: usize) -> Vec<Ca
     }
 }
 
-async fn db_pool() -> emby_db::PgPool {
-    let url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    emby_db::pool::create_pool(&url, 5).await.unwrap()
-}
-
 async fn create_user_and_login(
     app: &TestApp,
     pool: &emby_db::PgPool,
@@ -139,33 +132,7 @@ async fn create_user_and_login(
 ) -> (Uuid, String) {
     let prefix = if is_admin { "wh_admin" } else { "wh_user" };
     let username = format!("{prefix}_{}", Uuid::new_v4().simple());
-    let policy = json!({
-        "IsAdministrator": is_admin,
-        "EnableAllFolders": true,
-        "EnableAllDevices": true,
-        "IsDisabled": false
-    });
-    let user_id = emby_db::repo::users::create_with_optional_playstate_copy(
-        pool,
-        &username,
-        "",
-        &policy,
-        &json!({}),
-        None,
-    )
-    .await
-    .unwrap();
-
-    let login = app
-        .post("/Users/AuthenticateByName")
-        .header("X-Emby-Authorization", emby_auth_header(""))
-        .json(&json!({ "Username": username, "Pw": "" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(login.status(), 200);
-    let body: Value = login.json().await.unwrap();
-    let token = body["AccessToken"].as_str().unwrap().to_string();
+    let (user_id, token, _) = app.create_and_login_user(pool, &username, is_admin).await;
     (user_id, token)
 }
 
@@ -198,7 +165,7 @@ fn assert_no_null_values(val: &Value, path: &str) {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_webhooks_emby_rest_contract_and_permissions() {
     let app = TestApp::spawn_with_webhooks().await;
-    let pool = db_pool().await;
+    let pool = test_pool().await;
     let (_admin_id, admin_token) = create_admin_and_login(&app, &pool).await;
     let (_user_id, user_token) = create_normal_user_and_login(&app, &pool).await;
     let (hook_url, receiver, receiver_handle) = spawn_mock_receiver().await;
@@ -435,7 +402,7 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
 async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
     let _guard = WEBHOOK_TEST_LOCK.lock().await;
     let app = TestApp::spawn_with_webhooks().await;
-    let pool = db_pool().await;
+    let pool = test_pool().await;
     let (admin_id, admin_token) = create_admin_and_login(&app, &pool).await;
     let (hook_url, receiver, receiver_handle) = spawn_mock_receiver().await;
 
@@ -678,30 +645,36 @@ async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
     // 2. Favorite (item.rate), markplayed, markunplayed, auth failed, and admin notification (with 500 retry!).
     let admin_id_str = admin_id.simple().to_string();
     assert_eq!(
-        app.post(&format!("/Users/{admin_id_str}/FavoriteItems/{ep_pub}"))
-            .header("X-Emby-Authorization", &auth_hdr)
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        app.post_auth(
+            &format!("/Users/{admin_id_str}/FavoriteItems/{ep_pub}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
         200
     );
     assert_eq!(
-        app.post(&format!("/Users/{admin_id_str}/PlayedItems/{ep_pub}"))
-            .header("X-Emby-Authorization", &auth_hdr)
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        app.post_auth(
+            &format!("/Users/{admin_id_str}/PlayedItems/{ep_pub}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
         200
     );
     assert_eq!(
-        app.delete(&format!("/Users/{admin_id_str}/PlayedItems/{ep_pub}"))
-            .header("X-Emby-Authorization", &auth_hdr)
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        app.delete_auth(
+            &format!("/Users/{admin_id_str}/PlayedItems/{ep_pub}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
         200
     );
     // Auth failed (unknown user)
@@ -756,7 +729,7 @@ async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_webhooks_multiversion_playback_and_omitted_itemid_pause_stop() {
     let app = TestApp::spawn_with_webhooks().await;
-    let pool = db_pool().await;
+    let pool = test_pool().await;
     let (_admin_id, admin_token) = create_admin_and_login(&app, &pool).await;
     let (hook_url, receiver, receiver_handle) = spawn_mock_receiver().await;
 
@@ -917,7 +890,7 @@ async fn test_webhooks_multiversion_playback_and_omitted_itemid_pause_stop() {
 async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no_retry() {
     let _guard = WEBHOOK_TEST_LOCK.lock().await;
     let app = TestApp::spawn_with_webhooks().await;
-    let pool = db_pool().await;
+    let pool = test_pool().await;
     let (admin_id, admin_token) = create_admin_and_login(&app, &pool).await;
     let auth_hdr = emby_auth_header(&admin_token);
     let (hook_url, receiver, receiver_handle) = spawn_mock_receiver().await;

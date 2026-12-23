@@ -5,13 +5,7 @@
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
 use serde_json::json;
 
-use crate::common::TestApp;
-
-fn test_database_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into())
-}
+use crate::common::{TestApp, test_pool};
 
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
@@ -71,12 +65,7 @@ async fn http_gzip_compresses_large_json_and_skips_small_responses() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn strm_playback_info_uses_mediainfo_sidecar_without_remote_probe() {
     let app = TestApp::spawn().await;
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let temp_dir = std::env::temp_dir().join(format!("linlang-strm-playback-{suffix}"));
@@ -237,12 +226,7 @@ async fn strm_playback_info_uses_mediainfo_sidecar_without_remote_probe() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn emby_compat_case_insensitive_routes_trailing_slash_websocket_and_unprojected_people() {
     let app = TestApp::spawn().await;
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let username = format!("compat-user-{suffix}");
@@ -448,12 +432,7 @@ async fn emby_compat_case_insensitive_routes_trailing_slash_websocket_and_unproj
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_similar_userdata() {
     let app = TestApp::spawn().await;
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let user_id = emby_db::repo::users::insert(
@@ -875,12 +854,7 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
     let app = TestApp::spawn().await;
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let user_id = emby_db::repo::users::insert(
@@ -1505,12 +1479,7 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
     use chrono::TimeZone;
 
     let app = TestApp::spawn().await;
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let user_id = emby_db::repo::users::insert(
@@ -2204,12 +2173,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     use chrono::TimeZone;
 
     let app = TestApp::spawn().await;
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let user_id = emby_db::repo::users::insert(
@@ -2708,20 +2672,12 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
 #[tokio::test]
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
 async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() {
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&db_url, 5)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let instance_id = uuid::Uuid::new_v4();
     let test_data = std::env::temp_dir().join(format!("linlang-refactor-{instance_id}"));
     let config = emby_core::config::AppConfig {
-        database_url: db_url,
+        database_url: crate::common::test_database_url(),
         database_max_connections: 10,
         redis_url: None,
         redis_key_prefix: "linlang:test".into(),

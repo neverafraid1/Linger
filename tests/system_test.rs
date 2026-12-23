@@ -1,7 +1,7 @@
 //! Integration tests for SystemService endpoints.
 //! Derived from openapi.json definitions.
 
-use crate::common::TestApp;
+use crate::common::{TestApp, test_pool};
 
 /// GET /System/Info/Public — no auth required → 200 with version fields
 #[tokio::test]
@@ -87,70 +87,6 @@ async fn test_activity_log_requires_auth() {
     assert_eq!(resp.status(), 401);
 }
 
-async fn m11_test_pool() -> sqlx::PgPool {
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&database_url, 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
-    pool
-}
-
-async fn m11_authenticate(app: &TestApp, username: &str, device_id: &str) -> String {
-    let auth_header = format!(
-        r#"MediaBrowser Client="M11Test", Device="Test", DeviceId="{device_id}", Version="1.0""#
-    );
-    let resp = app
-        .post("/Users/AuthenticateByName")
-        .header("X-Emby-Authorization", auth_header)
-        .json(&serde_json::json!({ "Username": username, "Pw": "" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    body["AccessToken"].as_str().unwrap().to_string()
-}
-
-async fn m11_ws_handshake(app: &TestApp, path_and_query: &str) -> (String, tokio::net::TcpStream) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let addr = app.base_url.strip_prefix("http://").unwrap();
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let req = format!(
-        "GET {path_and_query} HTTP/1.1\r\n\
-         Host: {addr}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-         Sec-WebSocket-Version: 13\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    let mut b = [0u8; 1];
-    while !buf.ends_with(b"\r\n\r\n") {
-        let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut b))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(n > 0);
-        buf.push(b[0]);
-    }
-    (String::from_utf8_lossy(&buf).into_owned(), stream)
-}
-
-async fn m11_open_ws(app: &TestApp, path_and_query: &str) -> tokio::net::TcpStream {
-    let (header, stream) = m11_ws_handshake(app, path_and_query).await;
-    assert!(
-        header.starts_with("HTTP/1.1 101"),
-        "Expected 101 upgrade for {path_and_query}, got: {header}"
-    );
-    stream
-}
-
 /// Module 11 contract suite: query middleware ordering & duplicate ApiKey,
 /// Branding configuration & CSS, IsBehindProxy & Encoding HW accel
 /// preservation, DisplayPreferences case-insensitivity & admin UserSettings
@@ -165,7 +101,7 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
     use uuid::Uuid;
 
     let app = TestApp::spawn().await;
-    let pool = m11_test_pool().await;
+    let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
 
     let admin_name = format!("m11-admin-{suffix}");
@@ -189,8 +125,12 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
     .await
     .unwrap();
 
-    let admin_token = m11_authenticate(&app, &admin_name, &format!("dev-m11-adm-{suffix}")).await;
-    let user_token = m11_authenticate(&app, &user_name, &format!("dev-m11-usr-{suffix}")).await;
+    let admin_token = app
+        .authenticate_token(&admin_name, &format!("dev-m11-adm-{suffix}"))
+        .await;
+    let user_token = app
+        .authenticate_token(&user_name, &format!("dev-m11-usr-{suffix}"))
+        .await;
 
     // Bug #6: Unauthenticated malformed query must return 401 (auth BEFORE query normalization)
     let unauth_bad_query = app.get("/Items?Limit=abc").send().await.unwrap();
@@ -392,11 +332,11 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
 
     // Bug #4: Missing log file on /System/Logs/{name}/Stream WS handshake must
     // return 404 (not 500), and an open live-log WS must close on session logout.
-    let (missing_log_header, _stream) = m11_ws_handshake(
-        &app,
-        &format!("/System/Logs/nonexistent-{suffix}.log/Stream?api_key={admin_token}"),
-    )
-    .await;
+    let (missing_log_header, _stream) = app
+        .ws_handshake(&format!(
+            "/System/Logs/nonexistent-{suffix}.log/Stream?api_key={admin_token}"
+        ))
+        .await;
     assert!(
         missing_log_header.starts_with("HTTP/1.1 404"),
         "Missing log file WS handshake on /System/Logs/{{name}}/Stream must return 404, got: {missing_log_header}"
@@ -418,13 +358,14 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         let temp_log_path = log_dir.join(&temp_log_name);
         std::fs::write(&temp_log_path, "initial line\n").unwrap();
 
-        let logout_admin_token =
-            m11_authenticate(&app, &admin_name, &format!("dev-m11-logws-{suffix}")).await;
-        let mut log_ws = m11_open_ws(
-            &app,
-            &format!("/System/Logs/{temp_log_name}/Stream?api_key={logout_admin_token}"),
-        )
-        .await;
+        let logout_admin_token = app
+            .authenticate_token(&admin_name, &format!("dev-m11-logws-{suffix}"))
+            .await;
+        let mut log_ws = app
+            .open_ws(&format!(
+                "/System/Logs/{temp_log_name}/Stream?api_key={logout_admin_token}"
+            ))
+            .await;
 
         let logout_resp = app
             .post("/Sessions/Logout")
@@ -472,8 +413,12 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         .unwrap();
     }
 
-    let mut ws_a = m11_open_ws(&app, &format!("/socket?api_key={api_key}&deviceId={dev_a}")).await;
-    let mut ws_b = m11_open_ws(&app, &format!("/socket?api_key={api_key}&deviceId={dev_b}")).await;
+    let mut ws_a = app
+        .open_ws(&format!("/socket?api_key={api_key}&deviceId={dev_a}"))
+        .await;
+    let mut ws_b = app
+        .open_ws(&format!("/socket?api_key={api_key}&deviceId={dev_b}"))
+        .await;
 
     // Both sockets must stay open right after opening ws_b (no cross-eviction)
     let mut probe_a = [0u8; 16];
@@ -535,7 +480,7 @@ async fn test_advanced_performance_configuration_roundtrip_and_validation() {
     use uuid::Uuid;
 
     let app = TestApp::spawn().await;
-    let pool = m11_test_pool().await;
+    let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
     let admin_name = format!("adv-cfg-admin-{suffix}");
     let admin_id = emby_db::repo::users::insert(
@@ -547,7 +492,9 @@ async fn test_advanced_performance_configuration_roundtrip_and_validation() {
     )
     .await
     .unwrap();
-    let admin_token = m11_authenticate(&app, &admin_name, &format!("dev-adv-{suffix}")).await;
+    let admin_token = app
+        .authenticate_token(&admin_name, &format!("dev-adv-{suffix}"))
+        .await;
 
     let initial: Value = app
         .get("/System/Configuration")

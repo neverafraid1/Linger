@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use emby_core::error::{AppError, AppResult};
 use reqwest::Client;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 /// Validate that a provider external identifier is strictly ASCII digits so
 /// untrusted input cannot inject path traversal (`..`, `/`) or query/fragment
@@ -69,6 +70,81 @@ pub(crate) fn shared_http_client(
     Ok(client)
 }
 
+/// Build or reuse a 30s metadata HTTP client, falling back to a direct
+/// connection if the configured proxy URL is invalid.
+pub(crate) fn metadata_http_client(proxy_url: Option<&str>, provider_name: &str) -> Client {
+    shared_http_client(proxy_url, Duration::from_secs(30)).unwrap_or_else(|error| {
+        tracing::warn!(%error, "Invalid metadata proxy; {provider_name} will connect directly");
+        shared_http_client(None, Duration::from_secs(30)).unwrap_or_else(|_| Client::new())
+    })
+}
+
+pub(crate) fn normalized_search_key(value: &str) -> String {
+    value
+        .replace('：', ":")
+        .nfd()
+        .filter(|ch| !is_combining_mark(*ch))
+        .map(|ch| {
+            if ch.is_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn search_tokens(value: &str) -> Vec<&str> {
+    value
+        .split_whitespace()
+        .filter(|token| token.len() > 1)
+        .collect()
+}
+
+pub(crate) fn score_search_result(
+    query: &MetadataSearchQuery,
+    result: &MetadataSearchResult,
+) -> i32 {
+    let query_key = normalized_search_key(&query.name);
+    let name_key = normalized_search_key(&result.name);
+    let original_key = result
+        .original_name
+        .as_deref()
+        .map(normalized_search_key)
+        .unwrap_or_default();
+
+    let mut score = 0;
+    if name_key == query_key || original_key == query_key {
+        score += 1_000;
+    } else if name_key.contains(&query_key) || original_key.contains(&query_key) {
+        score += 450;
+    } else if query_key.contains(&name_key) && !name_key.is_empty() {
+        score += 250;
+    }
+
+    let query_tokens = search_tokens(&query_key);
+    let result_key = format!("{name_key} {original_key}");
+    let result_tokens = search_tokens(&result_key);
+    for token in &query_tokens {
+        if result_tokens.iter().any(|candidate| candidate == token) {
+            score += 50;
+        }
+    }
+
+    if let (Some(query_year), Some(result_year)) = (query.year, result.year) {
+        if query_year == result_year {
+            score += 300;
+        } else {
+            score -= (query_year - result_year).abs().min(25) * 10;
+        }
+    }
+
+    score
+}
+
 /// The type of media being scraped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaType {
@@ -83,7 +159,6 @@ pub enum MediaType {
 #[derive(Debug, Clone, Default)]
 pub struct MetadataSearchQuery {
     pub name: String,
-    pub original_name: Option<String>,
     pub year: Option<i32>,
     pub media_type: Option<MediaType>,
     /// External IDs to match (e.g. {"Imdb": "tt0468569"})
@@ -130,7 +205,6 @@ pub struct MetadataResult {
 
     // Ratings
     pub community_rating: Option<f32>,
-    pub critic_rating: Option<f32>,
     pub official_rating: Option<String>,
 
     // Classification
@@ -155,16 +229,11 @@ pub struct MetadataResult {
     /// materialization; title artwork continues to use `get_images`.
     pub primary_image_url: Option<String>,
 
-    // Series-specific
-    pub season_count: Option<i32>,
-    pub episode_count: Option<i32>,
-
     // Season-specific
     pub season_number: Option<i32>,
 
     // Episode-specific
     pub episode_number: Option<i32>,
-    pub series_name: Option<String>,
 }
 
 /// A remote episode discovered while loading a complete series catalogue.

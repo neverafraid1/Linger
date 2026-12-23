@@ -25,5 +25,3 @@ hex = { workspace = true }
 image = { workspace = true }
 urlencoding = { workspace = true }
 
-[dev-dependencies]
-tokio = { workspace = true }

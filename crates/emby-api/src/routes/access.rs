@@ -121,35 +121,6 @@ pub fn parse_emby_path_user_id(value: &str) -> AppResult<Uuid> {
     })
 }
 
-/// Applies the tag portion of `UserPolicy` to a media-item query. Emby uses
-/// `BlockedTags` as either a deny list or, in inclusive mode, an allow list.
-/// `IncludeTags` is persisted but does not constrain normal library browsing.
-pub async fn apply_tag_visibility_policy(
-    state: &ApiState,
-    user_id: Uuid,
-    query: &mut emby_db::repo::items::ItemQuery,
-) -> AppResult<()> {
-    let Some(policy) = tag_visibility_policy(state, user_id).await? else {
-        return Ok(());
-    };
-    query.policy_tag_blocking_mode_inclusive = policy.inclusive;
-    query.policy_blocked_tags = Some(policy.tags);
-    Ok(())
-}
-
-/// Returns the tag visibility rule in a form reusable by specialized SQL
-/// feeds which cannot be expressed through [`ItemQuery`].
-pub async fn tag_visibility_policy(
-    state: &ApiState,
-    user_id: Uuid,
-) -> AppResult<Option<TagVisibilityPolicy>> {
-    if user_id.is_nil() {
-        return Ok(None);
-    }
-    let policy = user_policy(state, user_id).await?;
-    Ok(extract_tag_visibility_policy(&policy))
-}
-
 fn extract_tag_visibility_policy(policy: &Value) -> Option<TagVisibilityPolicy> {
     if policy
         .get("IsAdministrator")
@@ -277,20 +248,6 @@ pub async fn can_access_library(
         .await?
         .into_iter()
         .any(|id| id == library_id))
-}
-
-/// Returns the browse-only parental-rating limit from a user's policy.
-///
-/// Emby does not apply this limit to a direct item lookup, and server admins
-/// remain unrestricted. A missing or null value means unrestricted, while a
-/// negative configured value deliberately produces an empty browse result.
-pub async fn parental_rating_limit(state: &ApiState, user_id: Uuid) -> AppResult<Option<i32>> {
-    if user_id.is_nil() {
-        return Ok(None);
-    }
-    Ok(policy_parental_rating_limit(
-        &user_policy(state, user_id).await?,
-    ))
 }
 
 fn policy_parental_rating_limit(policy: &Value) -> Option<i32> {

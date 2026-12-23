@@ -28,7 +28,7 @@ import { copyText } from '../clipboard'
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
 import { Field, Input, NumericInput } from '../components/ui/input'
-import { AlertBanner, Badge, LoadingState, PageHeader, SectionCard } from '../components/ui/primitives'
+import { AlertBanner, Badge, LoadingState, PageHeader, SectionCard, SectionNav } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { SwitchRow } from '../components/ui/switch'
 import { formatBytes } from '../lib/format'
@@ -111,14 +111,49 @@ function InfoRow({ label, value, mono, copyable }: {
   )
 }
 
-function includeSelectedOption(options: LocalizationOption[], value: string): LocalizationOption[] {
-  if (!value || options.some(option => option.Value === value)) return options
-  return [{ Name: value, Value: value }, ...options]
-}
-
-function includeSelectedCountry(countries: LocalizationCountry[], value: string): LocalizationCountry[] {
-  if (!value || countries.some(country => country.Name === value)) return countries
-  return [{ Name: value, DisplayName: value }, ...countries]
+function CredentialField({
+  label,
+  configured,
+  value,
+  placeholder,
+  autoComplete = 'off',
+  disabled,
+  onChange,
+  onClear,
+}: {
+  label: string
+  configured?: boolean
+  value: string
+  placeholder: string
+  autoComplete?: string
+  disabled?: boolean
+  onChange: (value: string) => void
+  onClear: () => void
+}) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <label className="text-[13px] font-medium text-ink">{label}</label>
+        <div className="flex items-center gap-2">
+          <Badge tone={configured ? 'success' : 'neutral'}>
+            {configured ? '已配置' : '未配置'}
+          </Badge>
+          {configured && (
+            <Button variant="link" size="sm" disabled={disabled} onClick={onClear}>
+              清除
+            </Button>
+          )}
+        </div>
+      </div>
+      <Input
+        type="password"
+        value={value}
+        onChange={event => onChange(event.target.value)}
+        placeholder={configured ? '输入新值以替换' : placeholder}
+        autoComplete={autoComplete}
+      />
+    </div>
+  )
 }
 
 export default function ServerSettingsPage() {
@@ -379,28 +414,7 @@ export default function ServerSettingsPage() {
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
       <div className="grid grid-cols-1 lg:grid-cols-[200px_minmax(0,760px)] gap-6 items-start">
-        <nav className="flex lg:flex-col gap-1 overflow-x-auto pb-2 lg:pb-0 lg:sticky lg:top-0 border-b lg:border-b-0 border-line">
-          {SECTIONS.map(item => {
-            const Icon = item.icon
-            const active = section === item.id
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSection(item.id)}
-                className={cn(
-                  'flex h-9 shrink-0 items-center gap-2.5 rounded-lg px-3 text-[13.5px] font-medium transition-colors',
-                  active
-                    ? 'bg-accent-soft text-accent font-semibold'
-                    : 'text-ink-muted hover:bg-subtle hover:text-ink',
-                )}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </button>
-            )
-          })}
-        </nav>
+        <SectionNav items={SECTIONS} value={section} onChange={setSection} />
 
         <form onSubmit={handleSave} className="space-y-4">
           {section === 'general' && (
@@ -555,90 +569,35 @@ export default function ServerSettingsPage() {
             <>
               <SectionCard title="元数据提供方" icon={<KeyRound className="h-4 w-4" />}>
                 <div className="space-y-4">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="text-[13px] font-medium text-ink">TheMovieDb API Key</label>
-                      <div className="flex items-center gap-2">
-                        <Badge tone={merged.TmdbApiKeyConfigured ? 'success' : 'neutral'}>
-                          {merged.TmdbApiKeyConfigured ? '已配置' : '未配置'}
-                        </Badge>
-                        {merged.TmdbApiKeyConfigured && (
-                          <Button
-                            variant="link"
-                            size="sm"
-                            disabled={saving}
-                            onClick={() => void clearProviderKey('TmdbApiKey', 'TMDB')}
-                          >
-                            清除
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                    <Input
-                      type="password"
-                      value={credentials.TmdbApiKey ?? ''}
-                      onChange={event => updateCredential('TmdbApiKey', event.target.value)}
-                      placeholder={merged.TmdbApiKeyConfigured ? '输入新值以替换' : 'TMDB API Key'}
-                      autoComplete="off"
-                    />
-                  </div>
+                  <CredentialField
+                    label="TheMovieDb API Key"
+                    configured={merged.TmdbApiKeyConfigured}
+                    value={credentials.TmdbApiKey ?? ''}
+                    placeholder="TMDB API Key"
+                    disabled={saving}
+                    onChange={value => updateCredential('TmdbApiKey', value)}
+                    onClear={() => void clearProviderKey('TmdbApiKey', 'TMDB')}
+                  />
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="text-[13px] font-medium text-ink">TheTVDB API Key</label>
-                        <div className="flex items-center gap-2">
-                          <Badge tone={merged.TvdbApiKeyConfigured ? 'success' : 'neutral'}>
-                            {merged.TvdbApiKeyConfigured ? '已配置' : '未配置'}
-                          </Badge>
-                          {merged.TvdbApiKeyConfigured && (
-                            <Button
-                              variant="link"
-                              size="sm"
-                              disabled={saving}
-                              onClick={() => void clearProviderKey('TvdbApiKey', 'TVDB')}
-                            >
-                              清除
-                            </Button>
-                          )}
-                        </div>
-                      </div>
-                      <Input
-                        type="password"
-                        value={credentials.TvdbApiKey ?? ''}
-                        onChange={event => updateCredential('TvdbApiKey', event.target.value)}
-                        placeholder={merged.TvdbApiKeyConfigured ? '输入新值以替换' : 'TVDB API Key'}
-                        autoComplete="off"
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="text-[13px] font-medium text-ink">fanart.tv API Key</label>
-                        <div className="flex items-center gap-2">
-                          <Badge tone={merged.FanartApiKeyConfigured ? 'success' : 'neutral'}>
-                            {merged.FanartApiKeyConfigured ? '已配置' : '未配置'}
-                          </Badge>
-                          {merged.FanartApiKeyConfigured && (
-                            <Button
-                              variant="link"
-                              size="sm"
-                              disabled={saving}
-                              onClick={() => void clearProviderKey('FanartApiKey', 'fanart.tv')}
-                            >
-                              清除
-                            </Button>
-                          )}
-                        </div>
-                      </div>
-                      <Input
-                        type="password"
-                        value={credentials.FanartApiKey ?? ''}
-                        onChange={event => updateCredential('FanartApiKey', event.target.value)}
-                        placeholder={merged.FanartApiKeyConfigured ? '输入新值以替换' : 'fanart.tv API Key'}
-                        autoComplete="off"
-                      />
-                    </div>
+                    <CredentialField
+                      label="TheTVDB API Key"
+                      configured={merged.TvdbApiKeyConfigured}
+                      value={credentials.TvdbApiKey ?? ''}
+                      placeholder="TVDB API Key"
+                      disabled={saving}
+                      onChange={value => updateCredential('TvdbApiKey', value)}
+                      onClear={() => void clearProviderKey('TvdbApiKey', 'TVDB')}
+                    />
+                    <CredentialField
+                      label="fanart.tv API Key"
+                      configured={merged.FanartApiKeyConfigured}
+                      value={credentials.FanartApiKey ?? ''}
+                      placeholder="fanart.tv API Key"
+                      disabled={saving}
+                      onChange={value => updateCredential('FanartApiKey', value)}
+                      onClear={() => void clearProviderKey('FanartApiKey', 'fanart.tv')}
+                    />
                   </div>
                 </div>
               </SectionCard>
@@ -649,21 +608,17 @@ export default function ServerSettingsPage() {
                     <Select
                       value={merged.PreferredMetadataLanguage || 'zh-CN'}
                       onValueChange={value => update('PreferredMetadataLanguage', value)}
-                      options={includeSelectedOption(metadataLanguages, merged.PreferredMetadataLanguage || 'zh-CN').map(
-                        option => ({ value: option.Value, label: option.Name }),
-                      )}
+                      options={metadataLanguages.map(option => ({ value: option.Value, label: option.Name }))}
                     />
                   </Field>
                   <Field label="国家 / 地区">
                     <Select
                       value={merged.MetadataCountryCode || 'US'}
                       onValueChange={value => update('MetadataCountryCode', value)}
-                      options={includeSelectedCountry(metadataCountries, merged.MetadataCountryCode || 'US').map(
-                        country => ({
-                          value: country.Name,
-                          label: country.DisplayName || country.EnglishName || country.Name,
-                        }),
-                      )}
+                      options={metadataCountries.map(country => ({
+                        value: country.Name,
+                        label: country.DisplayName || country.EnglishName || country.Name,
+                      }))}
                     />
                   </Field>
                 </div>
@@ -671,33 +626,15 @@ export default function ServerSettingsPage() {
 
               <SectionCard title="OpenSubtitles">
                 <div className="space-y-4">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="text-[13px] font-medium text-ink">API Key</label>
-                      <div className="flex items-center gap-2">
-                        <Badge tone={merged.OpenSubtitlesApiKeyConfigured ? 'success' : 'neutral'}>
-                          {merged.OpenSubtitlesApiKeyConfigured ? '已配置' : '未配置'}
-                        </Badge>
-                        {merged.OpenSubtitlesApiKeyConfigured && (
-                          <Button
-                            variant="link"
-                            size="sm"
-                            disabled={saving}
-                            onClick={() => void clearProviderKey('OpenSubtitlesApiKey', 'OpenSubtitles API Key')}
-                          >
-                            清除
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                    <Input
-                      type="password"
-                      value={credentials.OpenSubtitlesApiKey ?? ''}
-                      onChange={event => updateCredential('OpenSubtitlesApiKey', event.target.value)}
-                      placeholder={merged.OpenSubtitlesApiKeyConfigured ? '输入新值以替换' : 'OpenSubtitles API Key'}
-                      autoComplete="off"
-                    />
-                  </div>
+                  <CredentialField
+                    label="API Key"
+                    configured={merged.OpenSubtitlesApiKeyConfigured}
+                    value={credentials.OpenSubtitlesApiKey ?? ''}
+                    placeholder="OpenSubtitles API Key"
+                    disabled={saving}
+                    onChange={value => updateCredential('OpenSubtitlesApiKey', value)}
+                    onClear={() => void clearProviderKey('OpenSubtitlesApiKey', 'OpenSubtitles API Key')}
+                  />
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <Field label="用户名">
                       <Input
@@ -706,33 +643,16 @@ export default function ServerSettingsPage() {
                         autoComplete="username"
                       />
                     </Field>
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="text-[13px] font-medium text-ink">密码</label>
-                        <div className="flex items-center gap-2">
-                          <Badge tone={merged.OpenSubtitlesPasswordConfigured ? 'success' : 'neutral'}>
-                            {merged.OpenSubtitlesPasswordConfigured ? '已配置' : '未配置'}
-                          </Badge>
-                          {merged.OpenSubtitlesPasswordConfigured && (
-                            <Button
-                              variant="link"
-                              size="sm"
-                              disabled={saving}
-                              onClick={() => void clearProviderKey('OpenSubtitlesPassword', 'OpenSubtitles 密码')}
-                            >
-                              清除
-                            </Button>
-                          )}
-                        </div>
-                      </div>
-                      <Input
-                        type="password"
-                        value={credentials.OpenSubtitlesPassword ?? ''}
-                        onChange={event => updateCredential('OpenSubtitlesPassword', event.target.value)}
-                        placeholder={merged.OpenSubtitlesPasswordConfigured ? '输入新值以替换' : '密码'}
-                        autoComplete="new-password"
-                      />
-                    </div>
+                    <CredentialField
+                      label="密码"
+                      configured={merged.OpenSubtitlesPasswordConfigured}
+                      value={credentials.OpenSubtitlesPassword ?? ''}
+                      placeholder="密码"
+                      autoComplete="new-password"
+                      disabled={saving}
+                      onChange={value => updateCredential('OpenSubtitlesPassword', value)}
+                      onClear={() => void clearProviderKey('OpenSubtitlesPassword', 'OpenSubtitles 密码')}
+                    />
                   </div>
                 </div>
               </SectionCard>

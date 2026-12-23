@@ -8,13 +8,9 @@ license.workspace = true
 emby-core = { path = "../emby-core" }
 tokio = { workspace = true }
 notify = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
 quick-xml = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
 tempfile = { workspace = true }

@@ -503,19 +503,6 @@ pub async fn get_owner_image_path_and_tag(
     Ok(row)
 }
 
-pub async fn get_dimensions_by_path(
-    pool: &PgPool,
-    path: &str,
-) -> emby_core::error::AppResult<Option<(Option<i32>, Option<i32>)>> {
-    let row = sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
-        "SELECT width, height FROM images WHERE path = $1 AND width IS NOT NULL AND height IS NOT NULL LIMIT 1",
-    )
-    .bind(path)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
-}
-
 /// Passing None appends under the owner lock. Explicit indices replace only that slot.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_owner_image(

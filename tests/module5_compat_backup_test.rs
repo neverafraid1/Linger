@@ -8,42 +8,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::common::TestApp;
-
-fn test_database_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into())
-}
-
-async fn test_pool() -> sqlx::PgPool {
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
-    pool
-}
-
-async fn authenticate(app: &TestApp, username: &str, device_id: &str) -> (String, String) {
-    let auth_header = format!(
-        r#"MediaBrowser Client="Module5Test", Device="Test", DeviceId="{device_id}", Version="1.0""#
-    );
-    let resp = app
-        .post("/Users/AuthenticateByName")
-        .header("X-Emby-Authorization", auth_header)
-        .json(&json!({ "Username": username, "Pw": "" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200, "auth failed for {username}");
-    let body: Value = resp.json().await.unwrap();
-    (
-        body["AccessToken"].as_str().unwrap().to_string(),
-        body["SessionInfo"]["Id"].as_str().unwrap().to_string(),
-    )
-}
+use crate::common::{TestApp, test_pool};
 
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
@@ -61,8 +26,9 @@ async fn tags_playlist_delete_and_root_parent_id_contracts() {
     )
     .await
     .unwrap();
-    let (token, _) =
-        authenticate(&app, &format!("m5-admin-{suffix}"), &format!("m5-{suffix}")).await;
+    let (token, _) = app
+        .authenticate(&format!("m5-admin-{suffix}"), &format!("m5-{suffix}"))
+        .await;
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
         &format!("M5 Movies {suffix}"),
@@ -244,12 +210,9 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
     )
     .await
     .unwrap();
-    let (token, _session_id) = authenticate(
-        &app,
-        &format!("m5-rec-admin-{suffix}"),
-        &format!("m5r-{suffix}"),
-    )
-    .await;
+    let (token, _session_id) = app
+        .authenticate(&format!("m5-rec-admin-{suffix}"), &format!("m5r-{suffix}"))
+        .await;
 
     let temp_dir = std::env::temp_dir().join(format!("linlang-m5-dl-{suffix}"));
     std::fs::create_dir_all(&temp_dir).unwrap();

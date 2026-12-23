@@ -322,11 +322,6 @@ export const AUTO_REFRESH_INTERVAL_OPTIONS = [
   { value: '90', label: '每 90 天' },
 ]
 
-export const THUMBNAIL_INTERVAL_OPTIONS = [
-  { value: 10, label: '每 10 秒' },
-  { value: -1, label: '章节标记' },
-]
-
 export const COLLECTION_TYPES = [
   { value: 'movies', label: '电影' },
   { value: 'tvshows', label: '电视剧' },

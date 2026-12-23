@@ -15,6 +15,38 @@ pub(crate) fn quoted_etag(tag: &str) -> String {
     format!("\"{tag}\"")
 }
 
+pub(super) fn image_response_builder(
+    content_type: &str,
+    tag: &str,
+    content_length: Option<u64>,
+) -> axum::http::response::Builder {
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ETAG, quoted_etag(tag))
+        .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL)
+        .header(header::ACCEPT_RANGES, "bytes");
+    if let Some(len) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+    }
+    builder
+}
+
+pub(super) fn image_bytes_response(
+    data: Vec<u8>,
+    mime: &str,
+    tag: &str,
+    include_body: bool,
+) -> Response {
+    image_response_builder(mime, tag, Some(data.len() as u64))
+        .body(if include_body {
+            Body::from(data)
+        } else {
+            Body::empty()
+        })
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 pub(crate) fn not_modified_image_response(headers: &HeaderMap, tag: &str) -> Option<Response> {
     let expected = quoted_etag(tag);
     let matches = headers
@@ -431,40 +463,11 @@ pub(super) fn decode_uploaded_image_body(body: &[u8]) -> AppResult<Vec<u8>> {
     }
 }
 
-#[derive(Clone)]
-pub struct LibraryImageInfo {
-    pub tag: String,
-}
-
-pub async fn library_image_metadata(
-    state: &ApiState,
-    library_id: Uuid,
-    image_type: &str,
-) -> AppResult<Option<LibraryImageInfo>> {
-    let row =
-        emby_db::repo::images::get_owner_image(&state.db, "Library", library_id, image_type, 0)
-            .await?;
-    if let Some(row) = row {
-        return Ok(Some(LibraryImageInfo { tag: row.tag }));
-    }
-    if image_type.eq_ignore_ascii_case("Primary")
-        && emby_db::repo::libraries::get_by_id(&state.db, library_id)
-            .await?
-            .is_some()
-    {
-        return Ok(Some(LibraryImageInfo {
-            tag: library_fallback_primary_image_tag(library_id),
-        }));
-    }
-    Ok(None)
-}
-
 /// Resolves primary image tags for a known set of library rows in one query.
 /// Root and Views responses frequently contain every accessible library; doing
 /// the single-library lookup for each entry turns those requests into N+1
 /// database reads. Every supplied ID is already known to be a library, so the
-/// same generated fallback tag used by `library_image_metadata` is valid when
-/// no explicit image row exists.
+/// deterministic fallback tag is valid when no explicit image row exists.
 pub async fn library_primary_image_tags(
     state: &ApiState,
     library_ids: &[Uuid],
@@ -515,26 +518,7 @@ pub(super) async fn fallback_library_image_response(
             );
         }
     };
-    let builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ETAG, quoted_etag(&tag))
-        .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, data.len().to_string());
-    if include_body {
-        Some(
-            builder
-                .body(Body::from(data))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        )
-    } else {
-        Some(
-            builder
-                .body(Body::empty())
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        )
-    }
+    Some(image_bytes_response(data, &mime, &tag, include_body))
 }
 
 pub(super) fn library_fallback_primary_image_tag(library_id: Uuid) -> String {

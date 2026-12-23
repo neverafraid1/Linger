@@ -26,17 +26,16 @@ use super::dto::{
     supports_shared_item_detail_cache, user_item_detail_cache_key,
 };
 use super::hierarchy::{
-    BoxSetBrowseFilters, aggregate_root_item_value, apply_parent_or_library_filter,
-    apply_root_library_browse_type, attach_folder_runtime_ticks, attach_tv_folder_counts,
-    attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection, collection_box_sets,
-    collection_child_items, collection_detail_item, collection_type_is_allowed,
-    collections_requested_by_id, is_box_set_only_request, is_playlist_only_request,
-    is_root_items_request, is_user_root_items_request, library_detail_item,
-    merge_requested_collection_items, merge_requested_items_with_virtual_entries,
-    playlist_detail_item, playlist_folder_items, requested_item_positions,
-    requested_item_positions_with_virtual_entries, root_browse_mode, root_items_response,
-    selected_system_root_items, sort_media_rows_by_requested_ids, user_root_item_value,
-    visible_collection_count,
+    BoxSetBrowseFilters, ItemListOptions, aggregate_root_item_value,
+    apply_parent_or_library_filter, apply_root_library_browse_type, attach_folder_runtime_ticks,
+    attach_tv_folder_counts, attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection,
+    collection_box_sets, collection_child_items, collection_detail_item,
+    collection_type_is_allowed, collections_requested_by_id, finalize_item_list,
+    is_box_set_only_request, is_playlist_only_request, is_root_items_request,
+    is_user_root_items_request, library_detail_item, merge_requested_items_with_virtual_entries,
+    playlist_detail_item, playlist_folder_items, requested_item_positions_with_virtual_entries,
+    root_browse_mode, root_items_response, selected_system_root_items,
+    sort_media_rows_by_requested_ids, user_root_item_value, visible_collection_count,
 };
 use super::people::{
     apply_person_filters, can_page_virtual_people_in_database, find_person_item_dto_for_user,
@@ -55,12 +54,12 @@ use super::user_data::{
 };
 use crate::middleware::auth::AuthenticatedUser;
 use crate::middleware::public_ids::{
-    resolve_media_resource_id_cached, resolve_media_resource_ids_cached, resolve_optional_parent_id,
+    is_well_formed_media_resource_id, resolve_media_resource_id_cached,
+    resolve_media_resource_ids_cached, resolve_optional_parent_id,
 };
 use crate::routes::access::{
-    UserAccessContext, apply_tag_visibility_policy, item_if_accessible, parental_rating_limit,
-    parse_emby_path_user_id, parse_emby_query_user_id, policy_denied_user_name,
-    require_item_access, visible_library_ids,
+    UserAccessContext, item_if_accessible, parse_emby_path_user_id, parse_emby_query_user_id,
+    policy_denied_user_name, require_item_access,
 };
 use crate::state::ApiState;
 
@@ -520,6 +519,39 @@ fn resolve_media_types_item_types(media_types: Option<&str>) -> Option<Vec<Strin
     }
 }
 
+/// Intersects `include_types` with the canonical item types corresponding to
+/// Emby's `MediaTypes` query parameter. Returns `true` when the intersection
+/// is empty (forcing an empty query result).
+pub(crate) fn intersect_media_types(
+    include_types: &mut Vec<String>,
+    media_types: Option<&str>,
+    lowercase: bool,
+) -> bool {
+    let Some(media_type_items) = resolve_media_types_item_types(media_types) else {
+        return false;
+    };
+    if media_type_items.is_empty() {
+        return true;
+    }
+    if include_types.is_empty() {
+        *include_types = if lowercase {
+            media_type_items
+                .into_iter()
+                .map(|value| value.to_ascii_lowercase())
+                .collect()
+        } else {
+            media_type_items
+        };
+        return false;
+    }
+    include_types.retain(|item_type| {
+        media_type_items
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(item_type))
+    });
+    include_types.is_empty()
+}
+
 /// Shared filter application for both `/Items` and `/Users/{user_id}/Items`.
 /// Centralizes type, person, genre/GenreIds, studio/StudioIds, tag, media-type,
 /// and ExcludeItemIds filtering so the two routes never drift apart.
@@ -542,21 +574,8 @@ async fn apply_shared_items_query_filters(
         })
         .unwrap_or_default();
 
-    if let Some(media_type_items) = resolve_media_types_item_types(q.media_types.as_deref()) {
-        if media_type_items.is_empty() {
-            query.force_empty = true;
-        } else if include_types.is_empty() {
-            include_types = media_type_items;
-        } else {
-            include_types.retain(|item_type| {
-                media_type_items
-                    .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(item_type))
-            });
-            if include_types.is_empty() {
-                query.force_empty = true;
-            }
-        }
+    if intersect_media_types(&mut include_types, q.media_types.as_deref(), false) {
+        query.force_empty = true;
     }
 
     if include_types.len() == 1 {
@@ -1058,8 +1077,6 @@ async fn execute_items_query(
     let server_id = state.config.server_id.as_str();
     let mut rows = result.items;
     sort_media_rows_by_requested_ids(&mut rows, &requested_ids);
-    let requested_positions = include_requested_collections
-        .then(|| requested_item_positions(&requested_ids, &requested_collections, &rows));
     let requested_media_public_ids: HashMap<Uuid, String> = rows
         .iter()
         .map(|row| (row.id, row.public_id.to_string()))
@@ -1199,7 +1216,10 @@ async fn execute_items_query(
     if !ctx.is_user_scoped && !has_search_term {
         remove_series_runtime_ticks(&mut items);
     }
-    if include_requested_virtual_people || include_requested_system_roots {
+    if include_requested_virtual_people
+        || include_requested_system_roots
+        || include_requested_collections
+    {
         let requested_person_ids = requested_item_ids.virtual_person_ids();
         let mut virtual_items = if include_requested_virtual_people {
             projected_requested_virtual_people(
@@ -1261,35 +1281,6 @@ async fn execute_items_query(
             start_index,
             limit,
         );
-        let total = paged_total_record_count(q, total, items.len());
-        return Ok(json!({
-            "Items": items,
-            "TotalRecordCount": total,
-        }));
-    }
-    if let Some(positions) = requested_positions {
-        let (collections, _) = collection_box_sets(
-            state,
-            ctx.visibility_user_id,
-            ctx.admin_collection_bypass,
-            has_user_context && q.enable_user_data != Some(false),
-            requested_is_favorite(q),
-            0,
-            None,
-            &csv_uuids(q.list_item_ids.as_deref())?,
-            &requested_collection_ids,
-            &box_set_filters,
-            q.search_term.as_deref(),
-            None,
-            None,
-            q.fields.as_deref(),
-            q.enable_images,
-            q.enable_image_types.as_deref(),
-            q.image_type_limit,
-        )
-        .await?;
-        let (items, total) =
-            merge_requested_collection_items(items, collections, &positions, start_index, limit);
         let total = paged_total_record_count(q, total, items.len());
         return Ok(json!({
             "Items": items,
@@ -1362,13 +1353,11 @@ pub(super) async fn get_item_counts(
     }
 
     let visibility_user_id = user_id.unwrap_or(auth.user_id);
-    let access = crate::routes::access::UserAccessContext::load(&state, visibility_user_id).await?;
+    let access = UserAccessContext::load(&state, visibility_user_id).await?;
     let visible_libraries = access.visible_library_ids.clone();
     let rating_limit = access.parental_rating_limit;
     let policy_tags = access.policy_tags();
     let policy_inclusive = access.policy_inclusive();
-    let mut library_ids = visible_libraries.clone();
-    library_ids.sort_unstable();
     let admin_bypass = auth.is_admin && user_id.is_none();
     let favorite_scope = match q.is_favorite {
         Some(true) => "true",
@@ -1385,73 +1374,56 @@ pub(super) async fn get_item_counts(
     cache_tags.dedup();
     let cache_key = format!(
         "item-counts:{visibility_user_id}:admin={admin_bypass}:favorite={favorite_scope}:libraries={}:rating={:?}:tags={}:inc={policy_inclusive}",
-        hex::encode(sha2::Sha256::digest(
-            library_ids
-                .iter()
-                .flat_map(|id| id.as_bytes().iter().copied())
-                .collect::<Vec<u8>>()
-        )),
+        crate::state::hash_sorted_uuid_list(&visible_libraries),
         rating_limit,
         cache_tags.join(","),
     );
-    if let Some(value) = state
-        .cached_user_media_read_json(visibility_user_id, &cache_key)
-        .await
-    {
-        return Ok(Json(value).into_response());
-    }
+    let ttl = Duration::from_secs(if q.is_favorite.is_some() { 10 } else { 60 });
     // Item counts are requested by several client startup views at once. A
     // per-key lock turns a cold Redis miss into one aggregate query instead
     // of making every concurrent login scan the same visible libraries.
-    let cache_lock = state.media_read_cache_lock(cache_key.clone());
-    let _cache_lock_guard = cache_lock.lock().await;
-    if let Some(value) = state
-        .cached_user_media_read_json(visibility_user_id, &cache_key)
-        .await
-    {
-        return Ok(Json(value).into_response());
-    }
-    let counts = emby_db::repo::items::count_by_type_for_user_in_libraries(
-        &state.db,
-        None,
-        Some(&visible_libraries),
-        user_id,
-        q.is_favorite,
-        rating_limit,
-        policy_tags,
-        policy_inclusive,
-    )
-    .await?;
-    let mut result = ItemCounts::default();
-    for (t, c) in counts {
-        match t.as_str() {
-            "Movie" => result.movie_count = c as i32,
-            "Series" => result.series_count = c as i32,
-            "Episode" => result.episode_count = c as i32,
-            "Audio" => result.song_count = c as i32,
-            "MusicAlbum" => result.album_count = c as i32,
-            "MusicArtist" => result.artist_count = c as i32,
-            "MusicVideo" => result.music_video_count = c as i32,
-            "Trailer" => result.trailer_count = c as i32,
-            "BoxSet" => result.box_set_count = c as i32,
-            "Book" => result.book_count = c as i32,
-            _ => result.item_count += c as i32,
-        }
-    }
-    result.box_set_count +=
-        visible_collection_count(&state, visibility_user_id, admin_bypass, q.is_favorite, &[])
+    let value = state
+        .get_or_compute_user_media_read_json(visibility_user_id, &cache_key, ttl, || async {
+            let counts = emby_db::repo::items::count_by_type_for_user_in_libraries(
+                &state.db,
+                None,
+                Some(&visible_libraries),
+                user_id,
+                q.is_favorite,
+                rating_limit,
+                policy_tags,
+                policy_inclusive,
+            )
             .await?;
-    let value = serde_json::to_value(result)
-        .map_err(|error| AppError::InternalError(format!("Cannot encode item counts: {error}")))?;
-    let ttl = if q.is_favorite.is_some() { 10 } else { 60 };
-    state
-        .cache_user_media_read_json(
-            visibility_user_id,
-            &cache_key,
-            &value,
-            Duration::from_secs(ttl),
-        )
-        .await;
+            let mut result = ItemCounts::default();
+            for (t, c) in counts {
+                match t.as_str() {
+                    "Movie" => result.movie_count = c as i32,
+                    "Series" => result.series_count = c as i32,
+                    "Episode" => result.episode_count = c as i32,
+                    "Audio" => result.song_count = c as i32,
+                    "MusicAlbum" => result.album_count = c as i32,
+                    "MusicArtist" => result.artist_count = c as i32,
+                    "MusicVideo" => result.music_video_count = c as i32,
+                    "Trailer" => result.trailer_count = c as i32,
+                    "BoxSet" => result.box_set_count = c as i32,
+                    "Book" => result.book_count = c as i32,
+                    _ => result.item_count += c as i32,
+                }
+            }
+            result.box_set_count += visible_collection_count(
+                &state,
+                visibility_user_id,
+                admin_bypass,
+                q.is_favorite,
+                &[],
+            )
+            .await?;
+            serde_json::to_value(result).map_err(|error| {
+                AppError::InternalError(format!("Cannot encode item counts: {error}"))
+            })
+        })
+        .await?;
     Ok(Json(value).into_response())
 }
 
@@ -1466,17 +1438,11 @@ pub(super) async fn get_item_prefixes(
             "Cannot access another user's item prefixes".into(),
         ));
     }
-    let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
-    let visible_libraries = access.visible_library_ids;
+    let access = UserAccessContext::load(&state, user_id).await?;
+    let visible_libraries = access.visible_library_ids.clone();
     let rating_limit = access.parental_rating_limit;
-    let policy_tags = access
-        .tag_visibility_policy
-        .as_ref()
-        .map(|p| p.tags.as_slice());
-    let policy_inclusive = access
-        .tag_visibility_policy
-        .as_ref()
-        .is_some_and(|p| p.inclusive);
+    let policy_tags = access.policy_tags();
+    let policy_inclusive = access.policy_inclusive();
     let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
     let recursive = q.recursive.unwrap_or(true);
     let include_types = q.include_item_types.as_deref().map(|raw| {
@@ -1486,8 +1452,6 @@ pub(super) async fn get_item_prefixes(
             .map(str::to_ascii_lowercase)
             .collect::<Vec<_>>()
     });
-    let mut library_ids = visible_libraries.clone();
-    library_ids.sort_unstable();
     let mut cache_types = include_types.clone().unwrap_or_default();
     cache_types.sort();
     let mut cache_tags = policy_tags.unwrap_or_default().to_vec();
@@ -1501,47 +1465,35 @@ pub(super) async fn get_item_prefixes(
     // Prefixes depend on visible libraries, policy filters, optional parent/type scope, and pinyin sort flag.
     let cache_key = format!(
         "item-prefixes:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}:pinyin={use_pinyin_sort}",
-        hex::encode(sha2::Sha256::digest(
-            library_ids
-                .iter()
-                .flat_map(|id| id.as_bytes().iter().copied())
-                .collect::<Vec<u8>>(),
-        )),
+        crate::state::hash_sorted_uuid_list(&visible_libraries),
         parent_id.map(|id| id.to_string()).unwrap_or_default(),
         recursive,
         cache_types.join(","),
         rating_limit,
         cache_tags.join(","),
     );
-    if let Some(value) = state.cached_media_read_json(&cache_key).await {
-        return Ok(Json(value).into_response());
-    }
-    let cache_lock = state.media_read_cache_lock(cache_key.clone());
-    let _cache_lock_guard = cache_lock.lock().await;
-    if let Some(value) = state.cached_media_read_json(&cache_key).await {
-        return Ok(Json(value).into_response());
-    }
-    let rows = emby_db::repo::taxonomy::list_name_prefixes(
-        &state.db,
-        &visible_libraries,
-        include_types.as_deref(),
-        parent_id,
-        recursive,
-        use_pinyin_sort,
-        rating_limit,
-        policy_tags,
-        policy_inclusive,
-    )
-    .await?;
-    let items: Vec<Value> = rows
-        .into_iter()
-        .filter(|prefix| !prefix.is_empty())
-        .map(|prefix| json!({ "Name": prefix }))
-        .collect();
-    let value = Value::Array(items);
-    state
-        .cache_media_read_json(&cache_key, &value, Duration::from_secs(60))
-        .await;
+    let value = state
+        .get_or_compute_media_read_json(&cache_key, Duration::from_secs(60), || async {
+            let rows = emby_db::repo::taxonomy::list_name_prefixes(
+                &state.db,
+                &visible_libraries,
+                include_types.as_deref(),
+                parent_id,
+                recursive,
+                use_pinyin_sort,
+                rating_limit,
+                policy_tags,
+                policy_inclusive,
+            )
+            .await?;
+            let items: Vec<Value> = rows
+                .into_iter()
+                .filter(|prefix| !prefix.is_empty())
+                .map(|prefix| json!({ "Name": prefix }))
+                .collect();
+            Ok(Value::Array(items))
+        })
+        .await?;
     Ok(Json(value).into_response())
 }
 
@@ -1641,12 +1593,15 @@ pub(super) async fn parse_item_resource_id(state: &ApiState, id: &str) -> AppRes
         .ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
 }
 
-pub(super) async fn get_item_without_user(OriginalUri(uri): OriginalUri) -> Response {
-    crate::router::emby_file_not_found_response(uri.path())
-}
-
-pub(super) async fn get_item_without_user_head(OriginalUri(uri): OriginalUri) -> Response {
-    crate::router::emby_file_not_found_head_response(uri.path())
+pub(super) async fn get_item_without_user(
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if method == Method::HEAD {
+        crate::router::emby_file_not_found_head_response(uri.path())
+    } else {
+        crate::router::emby_file_not_found_response(uri.path())
+    }
 }
 
 pub(super) fn empty_item_query_result() -> Json<Value> {
@@ -1923,39 +1878,32 @@ pub(super) async fn get_user_items(
         .is_some()
         .then(|| user_items_page_cache_key(user_id, &q, enable_pinyin_sort, enable_chinese_search))
         .flatten();
-    if let Some(cache_key) = cache_key.as_deref()
-        && let Some(value) = state.cached_user_media_read_json(user_id, cache_key).await
-    {
-        return Ok(Json(value));
-    }
-    let cache_lock = cache_key
-        .as_deref()
-        .map(|key| state.media_read_cache_lock(key.to_owned()));
-    let _cache_lock_guard = match cache_lock.as_ref() {
-        Some(cache_lock) => Some(cache_lock.lock().await),
-        None => None,
+    let compute = || async {
+        execute_items_query(
+            &state,
+            ItemsQueryContext {
+                visibility_user_id: user_id,
+                requested_user_id: Some(user_id),
+                is_user_scoped: true,
+                admin_collection_bypass: false,
+            },
+            &q,
+        )
+        .await
     };
-    if let Some(cache_key) = cache_key.as_deref()
-        && let Some(value) = state.cached_user_media_read_json(user_id, cache_key).await
-    {
-        return Ok(Json(value));
-    }
-    let value = execute_items_query(
-        &state,
-        ItemsQueryContext {
-            visibility_user_id: user_id,
-            requested_user_id: Some(user_id),
-            is_user_scoped: true,
-            admin_collection_bypass: false,
-        },
-        &q,
-    )
-    .await?;
-    if let Some(cache_key) = cache_key.as_deref() {
-        state
-            .cache_user_media_read_json(user_id, cache_key, &value, Duration::from_secs(30))
-            .await;
-    }
+    let value = match cache_key.as_deref() {
+        Some(cache_key) => {
+            state
+                .get_or_compute_user_media_read_json(
+                    user_id,
+                    cache_key,
+                    Duration::from_secs(30),
+                    compute,
+                )
+                .await?
+        }
+        None => compute().await?,
+    };
     Ok(Json(value))
 }
 
@@ -2034,8 +1982,7 @@ pub(super) async fn get_user_item(
         "2" => return Ok(Json(user_root_item_value(&state, user_id).await?).into_response()),
         _ => {}
     }
-    let is_well_formed_resource_id =
-        Uuid::parse_str(&id_str).is_ok() || id_str.parse::<i64>().is_ok();
+    let is_well_formed_resource_id = is_well_formed_media_resource_id(&id_str);
     let resource =
         match crate::middleware::public_ids::resolve_media_resource_cached(&state.inner, &id_str)
             .await?
@@ -2104,40 +2051,18 @@ pub(super) async fn get_user_item(
         ),
         None => local_user_item_detail_cache_key(user_id, item_id),
     };
-    if let Some(value) = state.cached_item_detail_response_locally(&local_user_cache_key) {
-        return Ok(([(header::CONTENT_TYPE, "application/json")], value).into_response());
-    }
-    if let Some(value) = state
-        .cached_user_media_read_json(user_id, &user_cache_key)
-        .await
+    if let Some(bytes) =
+        cached_user_item_detail_bytes(&state, user_id, &user_cache_key, &local_user_cache_key)
+            .await?
     {
-        let bytes = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
-            AppError::InternalError(format!("Cannot encode item detail: {error}"))
-        })?);
-        state.cache_item_detail_response_locally(
-            local_user_cache_key.clone(),
-            bytes.clone(),
-            ITEM_DETAIL_USER_CACHE_TTL,
-        );
         return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
     let user_cache_lock = state.media_read_cache_lock(local_user_cache_key.clone());
     let _user_cache_lock_guard = user_cache_lock.lock().await;
-    if let Some(value) = state.cached_item_detail_response_locally(&local_user_cache_key) {
-        return Ok(([(header::CONTENT_TYPE, "application/json")], value).into_response());
-    }
-    if let Some(value) = state
-        .cached_user_media_read_json(user_id, &user_cache_key)
-        .await
+    if let Some(bytes) =
+        cached_user_item_detail_bytes(&state, user_id, &user_cache_key, &local_user_cache_key)
+            .await?
     {
-        let bytes = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
-            AppError::InternalError(format!("Cannot encode item detail: {error}"))
-        })?);
-        state.cache_item_detail_response_locally(
-            local_user_cache_key.clone(),
-            bytes.clone(),
-            ITEM_DETAIL_USER_CACHE_TTL,
-        );
         return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
     let downloads_allowed = policy_denied_user_name(&state, user_id, "EnableContentDownloading")
@@ -2197,6 +2122,32 @@ pub(super) async fn get_user_item(
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
+async fn cached_user_item_detail_bytes(
+    state: &ApiState,
+    user_id: Uuid,
+    user_cache_key: &str,
+    local_user_cache_key: &str,
+) -> AppResult<Option<Bytes>> {
+    if let Some(bytes) = state.cached_item_detail_response_locally(local_user_cache_key) {
+        return Ok(Some(bytes));
+    }
+    if let Some(value) = state
+        .cached_user_media_read_json(user_id, user_cache_key)
+        .await
+    {
+        let bytes = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
+            AppError::InternalError(format!("Cannot encode item detail: {error}"))
+        })?);
+        state.cache_item_detail_response_locally(
+            local_user_cache_key.to_owned(),
+            bytes.clone(),
+            ITEM_DETAIL_USER_CACHE_TTL,
+        );
+        return Ok(Some(bytes));
+    }
+    Ok(None)
+}
+
 #[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 pub(super) struct LatestQuery {
@@ -2236,10 +2187,9 @@ pub(super) async fn get_latest_items(
         is_played: q.is_played,
         ..Default::default()
     };
-    let visible_library_ids = visible_library_ids(&state, user_id).await?;
-    query.library_ids = Some(visible_library_ids.clone());
-    query.parental_rating_limit = parental_rating_limit(&state, user_id).await?;
-    apply_tag_visibility_policy(&state, user_id, &mut query).await?;
+    let access = UserAccessContext::load(&state, user_id).await?;
+    access.apply_to_item_query(&mut query);
+    let visible_library_ids = access.visible_library_ids;
     let mut library_type = None;
     let mut parent_media_type = None;
     let mut parent_media_series_id = None;
@@ -2321,62 +2271,49 @@ pub(super) async fn get_latest_items(
     } else {
         None
     };
-    if let Some(cache_key) = cache_key.as_deref()
-        && let Some(value) = state.cached_user_media_read_json(user_id, cache_key).await
-    {
-        return Ok(Json(value).into_response());
-    }
-    let cache_lock = cache_key
-        .as_deref()
-        .map(|key| state.media_read_cache_lock(key.to_string()));
-    let _cache_lock_guard = match cache_lock.as_ref() {
-        Some(cache_lock) => Some(cache_lock.lock().await),
-        None => None,
+    let compute = || async {
+        let result = emby_db::repo::items::query_items(&state.db, &query).await?;
+        let server_id = state.config.server_id.as_str();
+        let items = rows_to_list_dtos_off_thread(
+            &state,
+            result.items,
+            Some(server_id),
+            ItemProjection::Latest,
+            q.fields.as_deref(),
+        )
+        .await?;
+        let items = finalize_item_list(
+            &state,
+            items,
+            user_id,
+            ItemListOptions {
+                projection: ItemProjection::Latest,
+                fields: q.fields.as_deref(),
+                enable_images: q.enable_images,
+                enable_image_types: q.enable_image_types.as_deref(),
+                image_type_limit: q.image_type_limit,
+                enable_user_data: q.enable_user_data,
+                include_tv_counts: true,
+            },
+        )
+        .await?;
+        serde_json::to_value(items).map_err(|error| {
+            AppError::InternalError(format!("Cannot encode latest items: {error}"))
+        })
     };
-    if let Some(cache_key) = cache_key.as_deref()
-        && let Some(value) = state.cached_user_media_read_json(user_id, cache_key).await
-    {
-        return Ok(Json(value).into_response());
-    }
-    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
-    let server_id = state.config.server_id.as_str();
-    let mut items = rows_to_list_dtos_off_thread(
-        &state,
-        result.items,
-        Some(server_id),
-        ItemProjection::Latest,
-        q.fields.as_deref(),
-    )
-    .await?;
-    attach_tv_folder_metadata_for_projection(
-        &state,
-        &mut items,
-        ItemProjection::Latest,
-        q.fields.as_deref(),
-        q.enable_images,
-    )
-    .await?;
-    if q.enable_user_data != Some(false) {
-        attach_user_data_to_items(&state, &mut items, user_id).await?;
-        attach_tv_folder_counts(&state, &mut items, user_id).await?;
-    } else {
-        apply_user_download_policy_to_items(&state, &mut items, user_id).await?;
-    }
-    let items = project_items_with_image_options(
-        items,
-        ItemProjection::Latest,
-        q.fields.as_deref(),
-        q.enable_images,
-        q.enable_image_types.as_deref(),
-        q.image_type_limit,
-    );
-    let value = serde_json::to_value(items)
-        .map_err(|error| AppError::InternalError(format!("Cannot encode latest items: {error}")))?;
-    if let Some(cache_key) = cache_key.as_deref() {
-        state
-            .cache_user_media_read_json(user_id, cache_key, &value, Duration::from_secs(30))
-            .await;
-    }
+    let value = match cache_key.as_deref() {
+        Some(cache_key) => {
+            state
+                .get_or_compute_user_media_read_json(
+                    user_id,
+                    cache_key,
+                    Duration::from_secs(30),
+                    compute,
+                )
+                .await?
+        }
+        None => compute().await?,
+    };
     Ok(Json(value).into_response())
 }
 
@@ -2451,57 +2388,30 @@ pub(super) async fn get_resume_items(
     }
     let start = q.start_index.unwrap_or(0).max(0);
     let take = q.limit.unwrap_or(i64::MAX).max(0);
-    let allowed = visible_library_ids(&state, user_id).await?;
     let parent_id = resolve_optional_parent_id(&state.inner, q.parent_id.as_deref()).await?;
     let mut include_types: Vec<String> = csv_values(q.include_item_types.as_deref())
         .into_iter()
         .map(|value| value.to_ascii_lowercase())
         .collect();
-    let force_empty =
-        if let Some(media_type_items) = resolve_media_types_item_types(q.media_types.as_deref()) {
-            if media_type_items.is_empty() {
-                true
-            } else if include_types.is_empty() {
-                include_types = media_type_items
-                    .into_iter()
-                    .map(|value| value.to_ascii_lowercase())
-                    .collect();
-                false
-            } else {
-                include_types.retain(|item_type| {
-                    media_type_items
-                        .iter()
-                        .any(|allowed| allowed.eq_ignore_ascii_case(item_type))
-                });
-                include_types.is_empty()
-            }
-        } else {
-            false
-        };
-    if force_empty {
+    if intersect_media_types(&mut include_types, q.media_types.as_deref(), true) {
         return Ok(Json(json!({
             "Items": [],
             "TotalRecordCount": 0
         })));
     }
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
-    let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(&state, user_id).await?;
+    let allowed = &access.visible_library_ids;
     let rating_limit = access.parental_rating_limit;
-    let policy_tags = access
-        .tag_visibility_policy
-        .as_ref()
-        .map(|p| p.tags.as_slice());
-    let policy_inclusive = access
-        .tag_visibility_policy
-        .as_ref()
-        .is_some_and(|p| p.inclusive);
+    let policy_tags = access.policy_tags();
+    let policy_inclusive = access.policy_inclusive();
     let total = if q.enable_total_record_count == Some(false) {
         0
     } else {
         emby_db::repo::playstate::count_resume_items(
             &state.db,
             user_id,
-            &allowed,
+            allowed,
             parent_id,
             include_types_opt.as_deref(),
             rating_limit,
@@ -2513,7 +2423,7 @@ pub(super) async fn get_resume_items(
     let ordered_rows = emby_db::repo::playstate::get_resume_item_page(
         &state.db,
         user_id,
-        &allowed,
+        allowed,
         parent_id,
         include_types_opt.as_deref(),
         rating_limit,
@@ -2551,27 +2461,30 @@ pub(super) async fn get_resume_items(
     })))
 }
 
-pub(super) async fn get_local_trailers(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((user_id_str, id_str)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
+async fn get_child_items_by_type(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    user_id_str: &str,
+    id_str: &str,
+    item_type: &str,
+) -> AppResult<Json<Vec<BaseItemDto>>> {
+    let user_id = parse_emby_path_user_id(user_id_str)?;
     if !auth.is_admin && auth.user_id != user_id {
         return Err(AppError::Forbidden(
             "Cannot access another user's items".into(),
         ));
     }
-    let item_id = parse_item_resource_id(&state, &id_str).await?;
-    require_item_access(&state, user_id, item_id).await?;
+    let item_id = parse_item_resource_id(state, id_str).await?;
+    require_item_access(state, user_id, item_id).await?;
+    let access = UserAccessContext::load(state, user_id).await?;
     let mut query = ItemQuery {
         parent_id: Some(item_id),
-        item_type: Some("Trailer".into()),
-        parental_rating_limit: parental_rating_limit(&state, user_id).await?,
+        item_type: Some(item_type.into()),
         skip_total_count: true,
         ..Default::default()
     };
-    apply_tag_visibility_policy(&state, user_id, &mut query).await?;
+    access.apply_to_item_query(&mut query);
+    query.library_ids = None;
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let server_id = state.config.server_id.as_str();
     let items: Vec<BaseItemDto> = result
@@ -2580,6 +2493,14 @@ pub(super) async fn get_local_trailers(
         .map(|row| row_to_dto_with_server_id(row, Some(server_id)))
         .collect();
     Ok(Json(items))
+}
+
+pub(super) async fn get_local_trailers(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Path((user_id_str, id_str)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    get_child_items_by_type(&state, &auth, &user_id_str, &id_str, "Trailer").await
 }
 
 pub(super) async fn get_special_features(
@@ -2587,45 +2508,18 @@ pub(super) async fn get_special_features(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's items".into(),
-        ));
-    }
-    let item_id = parse_item_resource_id(&state, &id_str).await?;
-    require_item_access(&state, user_id, item_id).await?;
-    let mut query = ItemQuery {
-        parent_id: Some(item_id),
-        item_type: Some("Clip".into()),
-        parental_rating_limit: parental_rating_limit(&state, user_id).await?,
-        skip_total_count: true,
-        ..Default::default()
-    };
-    apply_tag_visibility_policy(&state, user_id, &mut query).await?;
-    let result = emby_db::repo::items::query_items(&state.db, &query).await?;
-    let server_id = state.config.server_id.as_str();
-    let items: Vec<BaseItemDto> = result
-        .items
-        .into_iter()
-        .map(|row| row_to_dto_with_server_id(row, Some(server_id)))
-        .collect();
-    Ok(Json(items))
+    get_child_items_by_type(&state, &auth, &user_id_str, &id_str, "Clip").await
 }
 
 pub(super) async fn get_intros(
     Extension(_auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
-    if Uuid::parse_str(&user_id_str).is_err() || !intro_queue_item_id_is_valid(&id_str) {
+    if Uuid::parse_str(&user_id_str).is_err() || !is_well_formed_media_resource_id(&id_str) {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
         });
     }
     Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })))
-}
-
-pub(super) fn intro_queue_item_id_is_valid(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok() || value.parse::<i64>().is_ok()
 }

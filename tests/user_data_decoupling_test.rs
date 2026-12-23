@@ -3,6 +3,7 @@
 //! multi-version metadata scrape deduplication & single-flight, and TV Series
 //! rename identity resolution.
 
+use crate::common::{empty_media_insert, test_pool, test_pool_with_size};
 use async_trait::async_trait;
 use chrono::Utc;
 use emby_core::error::AppResult;
@@ -19,54 +20,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use uuid::Uuid;
 
-fn test_database_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into())
-}
-
-async fn test_pool() -> sqlx::PgPool {
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
-    pool
-}
-
 fn random_numeric_id(prefix: u32) -> String {
     let n = (Uuid::new_v4().as_u128() % 900_000 + 100_000) as u32;
     format!("{prefix}{n}")
-}
-
-fn empty_media_insert(
-    name: String,
-    item_type: &str,
-    library_id: Uuid,
-) -> emby_db::repo::items::MediaItemInsert {
-    emby_db::repo::items::MediaItemInsert {
-        sort_name: Some(name.to_lowercase()),
-        name,
-        item_type: item_type.into(),
-        library_id,
-        date_created: Utc::now(),
-        media_sources: json!([]),
-        media_streams: json!([]),
-        provider_ids: json!({}),
-        image_tags: json!({}),
-        backdrop_image_tags: json!([]),
-        people: json!([]),
-        genres: json!([]),
-        studios: json!([]),
-        tags: json!([]),
-        chapters: json!([]),
-        external_urls: json!([]),
-        remote_trailers: json!([]),
-        locked_fields: json!([]),
-        extra_data: json!({}),
-        ..Default::default()
-    }
 }
 
 /// Offline directory rename (`绝命毒师/...` -> `绝命毒师 (2008)/...`):
@@ -2520,10 +2476,7 @@ async fn multi_version_episode_rename_detaches_only_renamed_version() {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn concurrent_pg_transactions_are_deadlock_free_and_race_safe() {
-    let pool = emby_db::pool::create_pool(&test_database_url(), 12)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool).await.unwrap();
+    let pool = test_pool_with_size(12).await;
     let suffix = Uuid::new_v4().simple().to_string();
 
     let user_id = emby_db::repo::users::insert(
@@ -2564,7 +2517,8 @@ async fn concurrent_pg_transactions_are_deadlock_free_and_race_safe() {
         let m_id = emby_db::repo::items::insert(&pool, &m).await.unwrap();
 
         let ext_col_id = format!("conc-col-{suffix}-{round}");
-        let col_id = emby_db::repo::collections::upsert_imported(
+        let initial_refs = [emby_db::repo::user_data_key::ResolvedMediaRef::local(m_id)];
+        let col_id = emby_db::repo::collections::upsert_imported_with_refs(
             &pool,
             "conc-test-server",
             &ext_col_id,
@@ -2572,20 +2526,22 @@ async fn concurrent_pg_transactions_are_deadlock_free_and_race_safe() {
             None,
             &json!({}),
             false,
-            &[m_id],
+            &initial_refs,
+            true,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .id();
 
         let updated_col_name = format!("Imported {round} Updated");
         let empty_provider_ids = json!({});
-        let col_member_ids = [m_id];
+        let col_member_refs = [emby_db::repo::user_data_key::ResolvedMediaRef::local(m_id)];
         let meta_update = emby_db::repo::items::MediaItemUpdate {
             provider_ids: Some(json!({ "Tmdb": tmdb_id, "Imdb": imdb_id })),
             ..Default::default()
         };
         let (res_col, res_meta) = tokio::join!(
-            emby_db::repo::collections::upsert_imported(
+            emby_db::repo::collections::upsert_imported_with_refs(
                 &pool,
                 "conc-test-server",
                 &ext_col_id,
@@ -2593,7 +2549,8 @@ async fn concurrent_pg_transactions_are_deadlock_free_and_race_safe() {
                 None,
                 &empty_provider_ids,
                 false,
-                &col_member_ids,
+                &col_member_refs,
+                true,
             ),
             emby_db::repo::items::update_metadata(&pool, m_id, &meta_update),
         );
@@ -3358,10 +3315,7 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn round2_deterministic_barriers_and_cross_library_concurrency() {
-    let pool = emby_db::pool::create_pool(&test_database_url(), 16)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool).await.unwrap();
+    let pool = test_pool_with_size(16).await;
     let suffix = Uuid::new_v4().simple().to_string();
 
     let user_id = emby_db::repo::users::insert(
@@ -3734,7 +3688,11 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
         .unwrap();
 
         let ext_id = format!("r2-colrace-{suffix}-{round}");
-        let col_id = emby_db::repo::collections::upsert_imported(
+        let initial_refs = [
+            emby_db::repo::user_data_key::ResolvedMediaRef::local(old_m_id),
+            emby_db::repo::user_data_key::ResolvedMediaRef::local(keep_m_id),
+        ];
+        let col_id = emby_db::repo::collections::upsert_imported_with_refs(
             &pool,
             "r2-server",
             &ext_id,
@@ -3742,21 +3700,25 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
             None,
             &json!({}),
             false,
-            &[old_m_id, keep_m_id],
+            &initial_refs,
+            true,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .id();
 
         let col_name = format!("ColRace {round}");
         let empty_pids = json!({});
-        let keep_only = [keep_m_id];
+        let keep_only_refs = [emby_db::repo::user_data_key::ResolvedMediaRef::local(
+            keep_m_id,
+        )];
         let add_keep = [keep_m_id];
         let migrate_upd = emby_db::repo::items::MediaItemUpdate {
             provider_ids: Some(json!({ "Tmdb": tmdb_new, "Imdb": imdb_old })),
             ..Default::default()
         };
         let (r_imp, r_add, r_mig) = tokio::join!(
-            emby_db::repo::collections::upsert_imported(
+            emby_db::repo::collections::upsert_imported_with_refs(
                 &pool,
                 "r2-server",
                 &ext_id,
@@ -3764,7 +3726,8 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
                 None,
                 &empty_pids,
                 false,
-                &keep_only,
+                &keep_only_refs,
+                true,
             ),
             emby_db::repo::collections::add_items(&pool, col_id, &add_keep),
             emby_db::repo::items::update_metadata(&pool, old_m_id, &migrate_upd),
@@ -3935,10 +3898,7 @@ async fn wait_until_blocked_on_pid(pool: &sqlx::PgPool, barrier_pid: i32) {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
-    let pool = emby_db::pool::create_pool(&test_database_url(), 16)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool).await.unwrap();
+    let pool = test_pool_with_size(16).await;
     let suffix = Uuid::new_v4().simple().to_string();
     let cache_dir = tempfile::tempdir().unwrap();
     let media_dir = tempfile::tempdir().unwrap();
@@ -4751,10 +4711,7 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
-    let pool = emby_db::pool::create_pool(&test_database_url(), 16)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool).await.unwrap();
+    let pool = test_pool_with_size(16).await;
     let suffix = Uuid::new_v4().simple().to_string();
     let base: u64 = 800_000 + (u64::from(Uuid::new_v4().as_u128() as u16) % 50_000);
 

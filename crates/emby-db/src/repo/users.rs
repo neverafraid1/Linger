@@ -164,13 +164,16 @@ pub async fn insert_imported(
     Ok(id)
 }
 
-pub async fn insert(
-    pool: &PgPool,
+async fn insert_user_row<'e, E>(
+    executor: E,
     name: &str,
     password_hash: &str,
     policy: &JsonValue,
     configuration: &JsonValue,
-) -> AppResult<Uuid> {
+) -> AppResult<Uuid>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let id: Uuid = sqlx::query_scalar(
         r#"INSERT INTO users (name, password_hash, policy, configuration, is_disabled)
            VALUES (
@@ -187,9 +190,19 @@ pub async fn insert(
     .bind(password_hash)
     .bind(policy)
     .bind(configuration)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(id)
+}
+
+pub async fn insert(
+    pool: &PgPool,
+    name: &str,
+    password_hash: &str,
+    policy: &JsonValue,
+    configuration: &JsonValue,
+) -> AppResult<Uuid> {
+    insert_user_row(pool, name, password_hash, policy, configuration).await
 }
 
 /// Atomically create a user and optionally copy `user_item_data` playstate
@@ -203,24 +216,7 @@ pub async fn create_with_optional_playstate_copy(
     copy_playstate_from: Option<Uuid>,
 ) -> AppResult<Uuid> {
     let mut tx = pool.begin().await?;
-    let id: Uuid = sqlx::query_scalar(
-        r#"INSERT INTO users (name, password_hash, policy, configuration, is_disabled)
-           VALUES (
-               $1, $2, $3, $4,
-               CASE
-                   WHEN jsonb_typeof($3->'IsDisabled') = 'boolean'
-                   THEN ($3->>'IsDisabled')::boolean
-                   ELSE FALSE
-               END
-           )
-           RETURNING id"#,
-    )
-    .bind(name)
-    .bind(password_hash)
-    .bind(policy)
-    .bind(configuration)
-    .fetch_one(&mut *tx)
-    .await?;
+    let id = insert_user_row(&mut *tx, name, password_hash, policy, configuration).await?;
     if let Some(source_user_id) = copy_playstate_from {
         sqlx::query(
             r#"INSERT INTO user_item_data (
@@ -380,22 +376,6 @@ async fn apply_policy_and_revoke_sessions_in_tx(
     Ok(())
 }
 
-/// Atomically persist policy/disabled state and revoke any sessions that are
-/// no longer allowed under the updated policy.
-pub async fn update_policy_and_revoke_sessions(
-    pool: &PgPool,
-    id: Uuid,
-    policy: &JsonValue,
-    revoke_all_tokens: bool,
-    enabled_devices: Option<&[String]>,
-) -> AppResult<()> {
-    let mut tx = pool.begin().await?;
-    apply_policy_and_revoke_sessions_in_tx(&mut tx, id, policy, revoke_all_tokens, enabled_devices)
-        .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 /// Atomically persist a policy update while guaranteeing the server never loses
 /// its last remaining active administrator under concurrent updates.
 pub async fn update_policy_and_revoke_sessions_guarded(
@@ -443,24 +423,7 @@ pub async fn update_configuration_with<F>(pool: &PgPool, id: Uuid, mutate: F) ->
 where
     F: FnOnce(&mut JsonValue),
 {
-    let mut tx = pool.begin().await?;
-    let Some(mut configuration): Option<JsonValue> =
-        sqlx::query_scalar("SELECT configuration FROM users WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-    else {
-        tx.rollback().await?;
-        return Ok(false);
-    };
-    mutate(&mut configuration);
-    sqlx::query("UPDATE users SET configuration = $2 WHERE id = $1")
-        .bind(id)
-        .bind(&configuration)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(true)
+    update_name_and_configuration_with(pool, id, None, mutate).await
 }
 
 /// Atomically update a user's optional display name and configuration under a
@@ -503,20 +466,28 @@ pub async fn touch_login(pool: &PgPool, id: Uuid) -> AppResult<()> {
     Ok(())
 }
 
-/// Atomically delete a user and its polymorphic `images` rows, returning the
-/// removed image paths for post-commit unreferenced file cleanup.
-pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
-    let mut tx = pool.begin().await?;
+async fn delete_user_and_images_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> AppResult<Vec<String>> {
     let removed_images: Vec<String> = sqlx::query_scalar(
         "DELETE FROM images WHERE owner_type = 'User' AND owner_id = $1 RETURNING path",
     )
     .bind(id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
+    Ok(removed_images)
+}
+
+/// Atomically delete a user and its polymorphic `images` rows, returning the
+/// removed image paths for post-commit unreferenced file cleanup.
+pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
+    let mut tx = pool.begin().await?;
+    let removed_images = delete_user_and_images_in_tx(&mut tx, id).await?;
     tx.commit().await?;
     Ok(removed_images)
 }
@@ -542,25 +513,9 @@ pub async fn delete_guarded(pool: &PgPool, id: Uuid) -> AppResult<DeleteUserResu
         tx.rollback().await?;
         return Ok(DeleteUserResult::LastActiveAdmin);
     }
-    let removed_images: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM images WHERE owner_type = 'User' AND owner_id = $1 RETURNING path",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    let removed_images = delete_user_and_images_in_tx(&mut tx, id).await?;
     tx.commit().await?;
     Ok(DeleteUserResult::Deleted(removed_images))
-}
-
-pub async fn count(pool: &PgPool) -> AppResult<i64> {
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(pool)
-        .await?;
-    Ok(n)
 }
 
 const INITIAL_ADMIN_LOCK_ID: i64 = 5_274_103_641_991;

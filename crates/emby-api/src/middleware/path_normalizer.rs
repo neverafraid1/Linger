@@ -22,7 +22,7 @@ use axum::{
     http::{Request, Uri},
     routing::IntoMakeService,
 };
-use tower::{Layer, Service};
+use tower::Service;
 
 include!(concat!(env!("OUT_DIR"), "/registered_api_routes.rs"));
 
@@ -299,18 +299,6 @@ fn rewrite_request_uri(uri: &mut Uri) {
         if let Ok(rebuilt) = Uri::from_parts(parts) {
             *uri = rebuilt;
         }
-    }
-}
-
-/// Outermost Tower layer that canonicalizes Emby paths before Axum routing.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NormalizeEmbyPathLayer;
-
-impl<S> Layer<S> for NormalizeEmbyPathLayer {
-    type Service = NormalizeEmbyPath<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        NormalizeEmbyPath::new(inner)
     }
 }
 

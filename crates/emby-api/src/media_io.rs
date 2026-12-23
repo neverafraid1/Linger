@@ -212,6 +212,54 @@ pub(crate) fn media_mime_type(container: Option<&str>, path: Option<&str>) -> Op
     known_container_mime(ext)
 }
 
+pub(crate) async fn media_source_for_probe(
+    row: &emby_db::models::MediaItemRow,
+) -> emby_core::error::AppResult<Option<emby_media::strm::MediaSource>> {
+    if let Some(target) = row.strm_target() {
+        return Ok(Some(media_source_from_path_or_url(target)));
+    }
+
+    let Some(path) = row
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(None);
+    };
+    if path.to_ascii_lowercase().ends_with(".strm") {
+        let content = emby_media::strm::read_strm_file(Path::new(path))
+            .await
+            .map_err(|error| {
+                emby_core::error::AppError::InternalError(format!(
+                    "Failed to read STRM file '{path}': {error}"
+                ))
+            })?;
+        return Ok(Some(emby_media::strm::MediaSource::from_strm_content(
+            &content,
+        )?));
+    }
+    Ok(Some(media_source_from_path_or_url(path)))
+}
+
+pub(crate) fn media_source_from_path_or_url(path: &str) -> emby_media::strm::MediaSource {
+    if is_remote_media_target(path) {
+        emby_media::strm::MediaSource::Remote {
+            url: path.to_string(),
+        }
+    } else {
+        emby_media::strm::MediaSource::local(PathBuf::from(path))
+    }
+}
+
+pub(crate) fn is_remote_media_target(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.starts_with("http://")
+        || path.starts_with("https://")
+        || path.starts_with("rtmp://")
+        || path.starts_with("rtsp://")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

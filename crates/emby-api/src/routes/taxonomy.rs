@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Extension, Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -12,7 +12,6 @@ use emby_core::error::{AppError, AppResult};
 use emby_db::repo::items::{SortDirection, SortSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::Digest;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
@@ -24,8 +23,9 @@ use crate::routes::images::{
     read_image_source_for_render, render_cached_stored_image, serve_person_image,
 };
 use crate::routes::items::{
-    ItemProjection, attach_user_data, default_user_data_json, find_person_item_dto_for_user,
-    person_record_from_stored, person_record_to_dto, project_item_dto,
+    ItemProjection, attach_user_data, default_user_data_json, default_user_data_with_favorite,
+    find_person_item_dto_for_user, person_record_from_stored, person_record_to_dto,
+    project_item_dto,
 };
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
@@ -37,31 +37,31 @@ pub fn router() -> Router<ApiState> {
         .route("/Genres/{name}", get(get_genre))
         .route(
             "/Genres/{name}/Images/{image_type}",
-            get(get_genre_image).head(head_genre_image),
+            get(get_genre_image).head(get_genre_image),
         )
         .route(
             "/Genres/{name}/Images/{image_type}/{index}",
-            get(get_genre_image_by_index).head(head_genre_image_by_index),
+            get(get_genre_image_by_index).head(get_genre_image_by_index),
         )
         .route("/Persons", get(list_persons))
         .route("/Persons/{name}", get(get_person))
         .route(
             "/Persons/{name}/Images/{image_type}",
-            get(get_person_image).head(head_person_image),
+            get(get_person_image).head(get_person_image),
         )
         .route(
             "/Persons/{name}/Images/{image_type}/{index}",
-            get(get_person_image_by_index).head(head_person_image_by_index),
+            get(get_person_image_by_index).head(get_person_image_by_index),
         )
         .route("/Studios", get(list_studios))
         .route("/Studios/{name}", get(get_studio))
         .route(
             "/Studios/{name}/Images/{image_type}",
-            get(get_studio_image).head(head_studio_image),
+            get(studio_image_not_found).head(studio_image_not_found),
         )
         .route(
             "/Studios/{name}/Images/{image_type}/{index}",
-            get(get_studio_image_by_index).head(head_studio_image_by_index),
+            get(studio_image_not_found).head(studio_image_not_found),
         )
         .route("/OfficialRatings", get(list_official_ratings))
 }
@@ -171,8 +171,6 @@ async fn taxonomy_values_for_query(
         .tag_visibility_policy
         .as_ref()
         .is_some_and(|p| p.inclusive);
-    let mut cache_library_ids = visible.clone();
-    cache_library_ids.sort_unstable();
     let mut cache_types = include_types.clone().unwrap_or_default();
     cache_types.sort();
     let mut cache_tags = policy_tags.unwrap_or_default().to_vec();
@@ -183,58 +181,37 @@ async fn taxonomy_values_for_query(
     // applied. This mirrors the existing cached People taxonomy path.
     let cache_key = format!(
         "taxonomy-values:{cache_kind}:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}",
-        hex::encode(sha2::Sha256::digest(
-            cache_library_ids
-                .iter()
-                .flat_map(|id| id.as_bytes().iter().copied())
-                .collect::<Vec<u8>>(),
-        )),
+        crate::state::hash_sorted_uuid_list(&visible),
         parent_id.map(|id| id.to_string()).unwrap_or_default(),
         q.recursive.unwrap_or(true),
         cache_types.join(","),
         rating_limit,
         cache_tags.join(","),
     );
-    if let Some(values) = cached_taxonomy_values(state, policy_user_id, &cache_key).await {
-        return Ok(values);
-    }
-    let cache_lock = state.media_read_cache_lock(cache_key.clone());
-    let _cache_lock_guard = cache_lock.lock().await;
-    if let Some(values) = cached_taxonomy_values(state, policy_user_id, &cache_key).await {
-        return Ok(values);
-    }
-    let values = emby_db::repo::taxonomy::list_values(
-        &state.db,
-        db_taxonomy_kind(kind),
-        &video_item_types(),
-        &visible,
-        include_types.as_deref(),
-        parent_id,
-        q.recursive.unwrap_or(true),
-        rating_limit,
-        policy_tags,
-        policy_inclusive,
-    )
-    .await?;
-    state
-        .cache_user_media_read_json(
+    let value = state
+        .get_or_compute_user_media_read_json(
             policy_user_id,
             &cache_key,
-            &json!({ "Items": &values }),
             Duration::from_secs(30),
+            || async {
+                let values = emby_db::repo::taxonomy::list_values(
+                    &state.db,
+                    db_taxonomy_kind(kind),
+                    &video_item_types(),
+                    &visible,
+                    include_types.as_deref(),
+                    parent_id,
+                    q.recursive.unwrap_or(true),
+                    rating_limit,
+                    policy_tags,
+                    policy_inclusive,
+                )
+                .await?;
+                Ok(json!({ "Items": values }))
+            },
         )
-        .await;
-    Ok(values)
-}
-
-async fn cached_taxonomy_values(
-    state: &ApiState,
-    user_id: Uuid,
-    cache_key: &str,
-) -> Option<Vec<String>> {
-    state
-        .cached_user_media_read_json(user_id, cache_key)
-        .await?
+        .await?;
+    Ok(value
         .get("Items")
         .and_then(Value::as_array)
         .map(|items| {
@@ -244,6 +221,7 @@ async fn cached_taxonomy_values(
                 .map(str::to_string)
                 .collect()
         })
+        .unwrap_or_default())
 }
 
 fn taxonomy_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> AppResult<Uuid> {
@@ -632,20 +610,13 @@ async fn person_taxonomy_page_for_query(
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     let descending = SortDirection::parse_first(q.sort_order.as_deref()).is_descending();
-    let mut cache_library_ids = visible.clone();
-    cache_library_ids.sort_unstable();
     let mut cache_types = include_types.clone().unwrap_or_default();
     cache_types.sort();
     let mut cache_tags = policy_tags.unwrap_or_default().to_vec();
     cache_tags.sort();
     let cache_key = format!(
         "person-taxonomy:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}:search={}:zh={enable_chinese_search}:desc={descending}:start={start}:limit={limit}",
-        hex::encode(sha2::Sha256::digest(
-            cache_library_ids
-                .iter()
-                .flat_map(|id| id.as_bytes().iter().copied())
-                .collect::<Vec<u8>>(),
-        )),
+        crate::state::hash_sorted_uuid_list(&visible),
         parent_id.map(|id| id.to_string()).unwrap_or_default(),
         q.recursive.unwrap_or(true),
         cache_types.join(","),
@@ -653,79 +624,57 @@ async fn person_taxonomy_page_for_query(
         cache_tags.join(","),
         search.as_deref().unwrap_or_default(),
     );
-    if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
-        let items = value
-            .get("Items")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(total) = value.get("TotalRecordCount").and_then(Value::as_u64) {
-            return Ok(PagedTaxonomyValues {
-                items,
-                total: total as usize,
-            });
-        }
-    }
-    // A people page can aggregate tens of thousands of credits.  Coalesce a
+    // A people page can aggregate tens of thousands of credits. Coalesce a
     // cold shared-cache miss so concurrent browse clients do not all execute
     // the same DISTINCT/materialized taxonomy query.
-    let cache_lock = state.media_read_cache_lock(cache_key.clone());
-    let _cache_lock_guard = cache_lock.lock().await;
-    if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
-        let items = value
-            .get("Items")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(total) = value.get("TotalRecordCount").and_then(Value::as_u64) {
-            return Ok(PagedTaxonomyValues {
-                items,
-                total: total as usize,
-            });
-        }
-    }
-    let rows = emby_db::repo::taxonomy::list_person_page(
-        &state.db,
-        &video_item_types(),
-        &visible,
-        include_types.as_deref(),
-        parent_id,
-        q.recursive.unwrap_or(true),
-        rating_limit,
-        policy_tags,
-        policy_inclusive,
-        search.as_deref(),
-        enable_chinese_search,
-        descending,
-        start,
-        limit,
-    )
-    .await?;
-    let total = rows.first().map(|(_, total)| *total as usize).unwrap_or(0);
-    let page = PagedTaxonomyValues {
-        items: rows.into_iter().filter_map(|(name, _)| name).collect(),
-        total,
-    };
-    let cached = json!({
-        "Items": &page.items,
-        "TotalRecordCount": page.total,
-    });
-    state
-        .cache_user_media_read_json(user_id, &cache_key, &cached, Duration::from_secs(30))
-        .await;
-    Ok(page)
+    let value = state
+        .get_or_compute_user_media_read_json(
+            user_id,
+            &cache_key,
+            Duration::from_secs(30),
+            || async {
+                let rows = emby_db::repo::taxonomy::list_person_page(
+                    &state.db,
+                    &video_item_types(),
+                    &visible,
+                    include_types.as_deref(),
+                    parent_id,
+                    q.recursive.unwrap_or(true),
+                    rating_limit,
+                    policy_tags,
+                    policy_inclusive,
+                    search.as_deref(),
+                    enable_chinese_search,
+                    descending,
+                    start,
+                    limit,
+                )
+                .await?;
+                let total = rows.first().map(|(_, total)| *total as usize).unwrap_or(0);
+                let items: Vec<String> = rows.into_iter().filter_map(|(name, _)| name).collect();
+                Ok(json!({
+                    "Items": items,
+                    "TotalRecordCount": total,
+                }))
+            },
+        )
+        .await?;
+    let items = value
+        .get("Items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = value
+        .get("TotalRecordCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    Ok(PagedTaxonomyValues { items, total })
 }
 
 fn video_item_types() -> Vec<&'static str> {
@@ -787,43 +736,45 @@ async fn get_genre(
 }
 
 async fn get_genre_image(
+    method: Method,
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((name, image_type)): Path<(String, String)>,
     Query(q): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> Response {
-    serve_genre_image(&state, &auth, &name, &image_type, 0, true, q, &headers).await
-}
-
-async fn head_genre_image(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((name, image_type)): Path<(String, String)>,
-    Query(q): Query<ImageQuery>,
-    headers: HeaderMap,
-) -> Response {
-    serve_genre_image(&state, &auth, &name, &image_type, 0, false, q, &headers).await
+    serve_genre_image(
+        &state,
+        &auth,
+        &name,
+        &image_type,
+        0,
+        method != Method::HEAD,
+        q,
+        &headers,
+    )
+    .await
 }
 
 async fn get_genre_image_by_index(
+    method: Method,
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((name, image_type, index)): Path<(String, String, i32)>,
     Query(q): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> Response {
-    serve_genre_image(&state, &auth, &name, &image_type, index, true, q, &headers).await
-}
-
-async fn head_genre_image_by_index(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((name, image_type, index)): Path<(String, String, i32)>,
-    Query(q): Query<ImageQuery>,
-    headers: HeaderMap,
-) -> Response {
-    serve_genre_image(&state, &auth, &name, &image_type, index, false, q, &headers).await
+    serve_genre_image(
+        &state,
+        &auth,
+        &name,
+        &image_type,
+        index,
+        method != Method::HEAD,
+        q,
+        &headers,
+    )
+    .await
 }
 
 async fn list_persons(
@@ -890,12 +841,7 @@ async fn list_persons(
             })
             .map(|mut person| {
                 if has_explicit_query_user_id(&q) {
-                    person["UserData"] = json!({
-                        "PlaybackPositionTicks": 0,
-                        "PlayCount": 0,
-                        "IsFavorite": is_favorite,
-                        "Played": false,
-                    });
+                    person["UserData"] = default_user_data_with_favorite(is_favorite);
                 }
                 person
             })
@@ -947,12 +893,12 @@ async fn list_persons(
             let mut item =
                 project_item_dto(person, ItemProjection::Person, q.fields.as_deref(), None);
             if has_explicit_query_user_id(&q) {
-                item["UserData"] = json!({
-                    "PlaybackPositionTicks": 0,
-                    "PlayCount": 0,
-                    "IsFavorite": item.get("Id").and_then(Value::as_str).and_then(|id| id.parse::<i64>().ok()).is_some_and(|id| favorite_person_ids.contains(&id)),
-                    "Played": false,
-                });
+                let is_favorite = item
+                    .get("Id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| id.parse::<i64>().ok())
+                    .is_some_and(|id| favorite_person_ids.contains(&id));
+                item["UserData"] = default_user_data_with_favorite(is_favorite);
             }
             items.push(item);
         } else {
@@ -1018,6 +964,7 @@ async fn get_person(
 }
 
 async fn get_person_image(
+    method: Method,
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((name, image_type)): Path<(String, String)>,
@@ -1027,23 +974,19 @@ async fn get_person_image(
     if !image_type.eq_ignore_ascii_case("Primary") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    serve_person_image(&state, auth.user_id, &name, true, &q, &headers).await
-}
-
-async fn head_person_image(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((name, image_type)): Path<(String, String)>,
-    Query(q): Query<ImageQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if !image_type.eq_ignore_ascii_case("Primary") {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    serve_person_image(&state, auth.user_id, &name, false, &q, &headers).await
+    serve_person_image(
+        &state,
+        auth.user_id,
+        &name,
+        method != Method::HEAD,
+        &q,
+        &headers,
+    )
+    .await
 }
 
 async fn get_person_image_by_index(
+    method: Method,
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((name, image_type, index)): Path<(String, String, i32)>,
@@ -1053,20 +996,15 @@ async fn get_person_image_by_index(
     if index != 0 || !image_type.eq_ignore_ascii_case("Primary") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    serve_person_image(&state, auth.user_id, &name, true, &q, &headers).await
-}
-
-async fn head_person_image_by_index(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((name, image_type, index)): Path<(String, String, i32)>,
-    Query(q): Query<ImageQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if index != 0 || !image_type.eq_ignore_ascii_case("Primary") {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    serve_person_image(&state, auth.user_id, &name, false, &q, &headers).await
+    serve_person_image(
+        &state,
+        auth.user_id,
+        &name,
+        method != Method::HEAD,
+        &q,
+        &headers,
+    )
+    .await
 }
 
 async fn list_studios(
@@ -1113,36 +1051,8 @@ async fn get_studio(
     )))
 }
 
-async fn get_studio_image(
-    State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
-    Path((name, image_type)): Path<(String, String)>,
-) -> Response {
-    serve_taxonomy_image(&state, None, "Studio", &name, &image_type, 0, true).await
-}
-
-async fn head_studio_image(
-    State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
-    Path((name, image_type)): Path<(String, String)>,
-) -> Response {
-    serve_taxonomy_image(&state, None, "Studio", &name, &image_type, 0, false).await
-}
-
-async fn get_studio_image_by_index(
-    State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
-    Path((name, image_type, index)): Path<(String, String, i32)>,
-) -> Response {
-    serve_taxonomy_image(&state, None, "Studio", &name, &image_type, index, true).await
-}
-
-async fn head_studio_image_by_index(
-    State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
-    Path((name, image_type, index)): Path<(String, String, i32)>,
-) -> Response {
-    serve_taxonomy_image(&state, None, "Studio", &name, &image_type, index, false).await
+async fn studio_image_not_found(Extension(_auth): Extension<AuthenticatedUser>) -> Response {
+    StatusCode::NOT_FOUND.into_response()
 }
 
 async fn list_official_ratings(
@@ -1337,18 +1247,6 @@ fn missing_genre_image_response(name: &str, image_type: &str, include_body: bool
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     }
-}
-
-async fn serve_taxonomy_image(
-    _state: &ApiState,
-    _user_id: Option<Uuid>,
-    _kind: &str,
-    _name: &str,
-    _image_type: &str,
-    _index: i32,
-    _include_body: bool,
-) -> Response {
-    StatusCode::NOT_FOUND.into_response()
 }
 
 #[cfg(test)]

@@ -112,25 +112,15 @@ pub async fn probe_chapters(ffprobe_path: &Path, media_path: &Path) -> AppResult
 /// - `media_path`: source video file
 /// - `cache_dir`: directory to save images (will create `chapters/{item_id}/` subdir)
 /// - `item_id`: used to namespace the output directory
-/// - `interval_secs`: if > 0 and no chapters found, generate thumbnails every N seconds
 pub async fn extract_chapter_images(
     ffmpeg_path: &Path,
     media_path: &Path,
     ffprobe_path: &Path,
     cache_dir: &Path,
     item_id: Uuid,
-    interval_secs: Option<u32>,
     cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<Vec<ChapterInfo>> {
     let mut chapters = probe_chapters(ffprobe_path, media_path).await?;
-
-    // If no chapters and interval_secs is set, generate at regular intervals
-    if chapters.is_empty()
-        && let Some(interval) = interval_secs
-        && interval > 0
-    {
-        chapters = generate_interval_chapters(ffprobe_path, media_path, interval).await?;
-    }
 
     if chapters.is_empty() {
         return Ok(vec![]);
@@ -243,67 +233,6 @@ pub async fn extract_chapter_images(
         "Extracted {extracted}/{} chapter images for item {item_id}",
         chapters.len()
     );
-
-    Ok(chapters)
-}
-
-/// Generate chapter points at regular intervals when no chapters exist.
-async fn generate_interval_chapters(
-    ffprobe_path: &Path,
-    media_path: &Path,
-    interval_secs: u32,
-) -> AppResult<Vec<ChapterInfo>> {
-    // Get video duration
-    let mut command = tokio::process::Command::new(ffprobe_path);
-    force_direct_media_network(
-        command
-            .args(["-v", "quiet", "-print_format", "json", "-show_format"])
-            .arg(media_path)
-            .kill_on_drop(true),
-    );
-    let output = tokio::time::timeout(FFPROBE_TIMEOUT, command.output())
-        .await
-        .map_err(|_| AppError::InternalError("ffprobe duration scan timed out".into()))?
-        .map_err(|e| AppError::InternalError(format!("ffprobe failed: {e}")))?;
-
-    if !output.status.success() {
-        return Err(AppError::InternalError(format!(
-            "ffprobe exited with {} while reading media duration",
-            output.status
-        )));
-    }
-
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
-        AppError::InternalError(format!("ffprobe returned invalid format JSON: {error}"))
-    })?;
-
-    let duration_secs = json
-        .get("format")
-        .and_then(|f| f.get("duration"))
-        .and_then(|d| d.as_str())
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0);
-
-    if duration_secs <= 0.0 {
-        return Ok(vec![]);
-    }
-
-    let mut chapters = Vec::new();
-    let mut t = 0.0f64;
-    let mut i = 0;
-
-    while t < duration_secs {
-        chapters.push(ChapterInfo {
-            index: i,
-            title: None,
-            start_time_secs: t,
-            start_position_ticks: (t * 10_000_000.0) as i64,
-            image_path: None,
-            image_tag: None,
-        });
-        t += interval_secs as f64;
-        i += 1;
-    }
 
     Ok(chapters)
 }

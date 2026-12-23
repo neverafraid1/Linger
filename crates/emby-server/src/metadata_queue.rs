@@ -28,14 +28,13 @@ impl HierarchyItem {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct QueuedMetadataItem {
     pub(crate) id: uuid::Uuid,
     pub(crate) name: String,
     pub(crate) year: Option<i32>,
     pub(crate) item_type: String,
     pub(crate) media_path: Option<PathBuf>,
-    pub(crate) media_read_path: Option<PathBuf>,
     pub(crate) nfo_path: Option<PathBuf>,
     pub(crate) image_paths: Vec<PathBuf>,
     #[serde(default)]
@@ -157,9 +156,6 @@ pub(crate) fn merge_queued_metadata_item(
     if existing.media_path.is_none() {
         existing.media_path = incoming.media_path;
     }
-    if existing.media_read_path.is_none() {
-        existing.media_read_path = incoming.media_read_path;
-    }
     if existing.nfo_path.is_none() {
         existing.nfo_path = incoming.nfo_path;
     }
@@ -176,156 +172,6 @@ pub(crate) fn merge_queued_metadata_item(
 
 pub(crate) fn is_tv_hierarchy_metadata_item(item: &QueuedMetadataItem) -> bool {
     matches!(item.item_type.as_str(), "Series" | "Season")
-}
-
-#[cfg(test)]
-pub(crate) async fn queue_metadata_item(
-    queue: &mut MetadataWorkQueue,
-    id: uuid::Uuid,
-    name: impl Into<String>,
-    year: Option<i32>,
-    item_type: impl Into<String>,
-) -> anyhow::Result<()> {
-    queue_metadata_item_with_local(
-        queue,
-        id,
-        name,
-        year,
-        item_type,
-        None,
-        None,
-        None,
-        Vec::new(),
-        None,
-        false,
-        false,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn queue_series_metadata_item(
-    queue: &mut MetadataWorkQueue,
-    id: uuid::Uuid,
-    name: impl Into<String>,
-    year: Option<i32>,
-    force_title_search: bool,
-    folder_path: Option<PathBuf>,
-    nfo_path: Option<PathBuf>,
-    image_paths: Vec<PathBuf>,
-) -> anyhow::Result<()> {
-    queue
-        .push(QueuedMetadataItem {
-            id,
-            name: name.into(),
-            year,
-            item_type: "Series".into(),
-            media_path: folder_path,
-            media_read_path: None,
-            nfo_path,
-            image_paths,
-            mediainfo_sidecar_path: None,
-            sibling_sidecar_checked: false,
-            force_live_probe: false,
-            force_title_search,
-            is_new: false,
-        })
-        .await
-}
-
-pub(crate) async fn queue_season_metadata_item(
-    queue: &mut MetadataWorkQueue,
-    id: uuid::Uuid,
-    name: impl Into<String>,
-    folder_path: Option<PathBuf>,
-    nfo_path: Option<PathBuf>,
-    image_paths: Vec<PathBuf>,
-) -> anyhow::Result<()> {
-    queue
-        .push(QueuedMetadataItem {
-            id,
-            name: name.into(),
-            year: None,
-            item_type: "Season".into(),
-            media_path: folder_path,
-            media_read_path: None,
-            nfo_path,
-            image_paths,
-            mediainfo_sidecar_path: None,
-            sibling_sidecar_checked: false,
-            force_live_probe: false,
-            force_title_search: false,
-            is_new: false,
-        })
-        .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn queue_metadata_item_with_local(
-    queue: &mut MetadataWorkQueue,
-    id: uuid::Uuid,
-    name: impl Into<String>,
-    year: Option<i32>,
-    item_type: impl Into<String>,
-    media_path: Option<PathBuf>,
-    media_read_path: Option<PathBuf>,
-    nfo_path: Option<PathBuf>,
-    image_paths: Vec<PathBuf>,
-    mediainfo_sidecar_path: Option<PathBuf>,
-    sibling_sidecar_checked: bool,
-    force_live_probe: bool,
-) -> anyhow::Result<()> {
-    queue_metadata_item_with_local_flag(
-        queue,
-        id,
-        name,
-        year,
-        item_type,
-        media_path,
-        media_read_path,
-        nfo_path,
-        image_paths,
-        mediainfo_sidecar_path,
-        sibling_sidecar_checked,
-        force_live_probe,
-        false,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn queue_metadata_item_with_local_flag(
-    queue: &mut MetadataWorkQueue,
-    id: uuid::Uuid,
-    name: impl Into<String>,
-    year: Option<i32>,
-    item_type: impl Into<String>,
-    media_path: Option<PathBuf>,
-    media_read_path: Option<PathBuf>,
-    nfo_path: Option<PathBuf>,
-    image_paths: Vec<PathBuf>,
-    mediainfo_sidecar_path: Option<PathBuf>,
-    sibling_sidecar_checked: bool,
-    force_live_probe: bool,
-    is_new: bool,
-) -> anyhow::Result<()> {
-    queue
-        .push(QueuedMetadataItem {
-            id,
-            name: name.into(),
-            year,
-            item_type: item_type.into(),
-            media_path,
-            media_read_path,
-            nfo_path,
-            image_paths,
-            mediainfo_sidecar_path,
-            sibling_sidecar_checked,
-            force_live_probe,
-            force_title_search: false,
-            is_new,
-        })
-        .await
 }
 
 pub(crate) fn season_display_name(season_number: Option<i32>) -> String {

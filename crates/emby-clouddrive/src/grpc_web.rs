@@ -106,6 +106,7 @@ pub fn encode_data_frame(payload: &[u8]) -> Vec<u8> {
 
 /// Parse all data and trailer frames from a complete gRPC-Web response body,
 /// requiring an explicit, valid `grpc-status: 0` trailer frame.
+#[cfg(test)]
 pub fn parse_frames<T: ProtoDecode>(body: &[u8]) -> Result<Vec<T>, GrpcWebError> {
     let mut decoder = FrameDecoder::new(MAX_GRPC_WEB_FRAME_BYTES);
     decoder.push(body);
@@ -339,10 +340,6 @@ impl GrpcWebChannel {
         })
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
     fn build_request(
         &self,
         client: &Client,
@@ -399,33 +396,6 @@ impl GrpcWebChannel {
             status: GrpcStatus::Internal,
             message: format!("{service}/{method} returned no message."),
         })
-    }
-
-    pub async fn server_stream_collect<Req, Rep>(
-        &self,
-        service: &str,
-        method: &str,
-        request: &Req,
-        bearer_token: Option<&str>,
-    ) -> Result<Vec<Rep>, GrpcWebError>
-    where
-        Req: ProtoEncode,
-        Rep: ProtoDecode,
-    {
-        let mut replies = Vec::new();
-        self.server_stream_for_each(
-            service,
-            method,
-            request,
-            bearer_token,
-            MAX_FINITE_STREAM_BYTES,
-            |msg| {
-                replies.push(msg);
-                Ok(())
-            },
-        )
-        .await?;
-        Ok(replies)
     }
 
     /// Incrementally stream and decode a finite server-streaming RPC without

@@ -534,7 +534,6 @@ pub struct PrefetchFileRangesRequest {
 }
 
 impl PrefetchFileRangesRequest {
-    pub const PRIORITY_LOW: u32 = 0;
     pub const PRIORITY_NORMAL: u32 = 1;
     pub const PRIORITY_HIGH: u32 = 2;
 }

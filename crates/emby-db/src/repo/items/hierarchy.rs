@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use super::{SELECT_COLS, inherited_parental_rating_value_sql};
+use super::SELECT_COLS;
 use crate::models::MediaItemRow;
 
 #[derive(Debug, Clone, Copy, sqlx::FromRow)]
@@ -292,8 +292,9 @@ pub async fn get_next_up_for_series(
     limit: i64,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let rating_expression = inherited_parental_rating_value_sql("media_items");
-    let rows_sql = format!(
+    let watched_tag_filter = crate::repo::tag_policy_filter_sql("media_items", "$5", "$6");
+    let candidate_policy_filter = crate::repo::policy_filter_sql("media_items", "$4", "$5", "$6");
+    let series_cte = format!(
         r#"
         WITH latest_watched AS (
             SELECT
@@ -307,9 +308,7 @@ pub async fn get_next_up_for_series(
               AND media_items.series_id = $2
               AND media_items.primary_version_id IS NOT NULL
               AND media_items.library_id = ANY($3)
-              AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
-                   CASE WHEN $6 THEN linlang_normalized_text_array(media_items.tags) ?| $5
-                        ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $5) END)
+              AND {watched_tag_filter}
               AND uid.played = TRUE
               AND uid.last_played_date IS NOT NULL
               AND COALESCE(media_items.parent_index_number, 0) > 0
@@ -319,7 +318,10 @@ pub async fn get_next_up_for_series(
                      media_items.primary_version_id ASC
             LIMIT 1
         )
-        SELECT {SELECT_COLS}
+        "#
+    );
+    let series_from_where = format!(
+        r#"
         FROM media_entities media_items
         JOIN media_versions version ON version.id = media_items.primary_version_id
         CROSS JOIN latest_watched watched
@@ -332,10 +334,14 @@ pub async fn get_next_up_for_series(
               COALESCE(media_items.parent_index_number, 0) * 100000
               + COALESCE(media_items.index_number, 0)
           ) > watched.watched_order
-          AND ($4::INTEGER IS NULL OR ($4::INTEGER >= 0 AND ({rating_expression}) <= $4))
-          AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
-               CASE WHEN $6 THEN linlang_normalized_text_array(media_items.tags) ?| $5
-                    ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $5) END)
+          AND {candidate_policy_filter}
+        "#
+    );
+    let rows_sql = format!(
+        r#"
+        {series_cte}
+        SELECT {SELECT_COLS}
+        {series_from_where}
         ORDER BY COALESCE(media_items.parent_index_number, 0) ASC,
                  COALESCE(media_items.index_number, 0) ASC,
                  media_items.sort_name ASC,
@@ -359,51 +365,7 @@ pub async fn get_next_up_for_series(
     let total = if safe_start == 0 && (rows.len() as i64) < safe_limit {
         rows.len() as i64
     } else {
-        let total_sql = format!(
-            r#"
-            WITH latest_watched AS (
-                SELECT
-                    COALESCE(media_items.parent_index_number, 0) * 100000
-                    + COALESCE(media_items.index_number, 0) AS watched_order
-                FROM media_entities media_items
-                JOIN user_item_data uid
-                  ON uid.data_key = media_items.user_data_key
-                 AND uid.user_id = $1
-                WHERE media_items.type = 'Episode'
-                  AND media_items.series_id = $2
-                  AND media_items.primary_version_id IS NOT NULL
-                  AND media_items.library_id = ANY($3)
-                  AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
-                       CASE WHEN $6 THEN linlang_normalized_text_array(media_items.tags) ?| $5
-                            ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $5) END)
-                  AND uid.played = TRUE
-                  AND uid.last_played_date IS NOT NULL
-                  AND COALESCE(media_items.parent_index_number, 0) > 0
-                ORDER BY uid.last_played_date DESC,
-                         COALESCE(media_items.parent_index_number, 0) * 100000
-                             + COALESCE(media_items.index_number, 0) ASC,
-                         media_items.primary_version_id ASC
-                LIMIT 1
-            )
-            SELECT COUNT(*)
-            FROM media_entities media_items
-            JOIN media_versions version ON version.id = media_items.primary_version_id
-            CROSS JOIN latest_watched watched
-            WHERE media_items.type = 'Episode'
-              AND media_items.series_id = $2
-              AND media_items.primary_version_id IS NOT NULL
-              AND version.library_id = ANY($3)
-              AND COALESCE(media_items.parent_index_number, 0) > 0
-              AND (
-                  COALESCE(media_items.parent_index_number, 0) * 100000
-                  + COALESCE(media_items.index_number, 0)
-              ) > watched.watched_order
-              AND ($4::INTEGER IS NULL OR ($4::INTEGER >= 0 AND ({rating_expression}) <= $4))
-              AND ($5::text[] IS NULL OR cardinality($5) = 0 OR
-                   CASE WHEN $6 THEN linlang_normalized_text_array(media_items.tags) ?| $5
-                        ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $5) END)
-            "#
-        );
+        let total_sql = format!("{series_cte} SELECT COUNT(*) {series_from_where}");
         sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(total_sql))
             .bind(user_id)
             .bind(series_id)
@@ -431,7 +393,8 @@ pub async fn get_next_up_global(
     limit: i64,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let rating_expression = inherited_parental_rating_value_sql("m");
+    let watched_tag_filter = crate::repo::tag_policy_filter_sql("m", "$4", "$5");
+    let candidate_policy_filter = crate::repo::policy_filter_sql("m", "$3", "$4", "$5");
     let candidates_cte = format!(
         r#"
         WITH latest_watched AS (
@@ -450,9 +413,7 @@ pub async fn get_next_up_global(
               AND m.series_id IS NOT NULL
               AND m.primary_version_id IS NOT NULL
               AND m.library_id = ANY($2)
-              AND ($4::text[] IS NULL OR cardinality($4) = 0 OR
-                   CASE WHEN $5 THEN linlang_normalized_text_array(m.tags) ?| $4
-                        ELSE NOT (linlang_normalized_text_array(m.tags) ?| $4) END)
+              AND {watched_tag_filter}
               AND uid.played = TRUE
               AND uid.last_played_date IS NOT NULL
               AND COALESCE(m.parent_index_number, 0) > 0
@@ -480,10 +441,7 @@ pub async fn get_next_up_global(
                   COALESCE(m.parent_index_number, 0) * 100000
                   + COALESCE(m.index_number, 0)
               ) > latest_watched.watched_order
-              AND ($3::INTEGER IS NULL OR ($3::INTEGER >= 0 AND ({rating_expression}) <= $3))
-              AND ($4::text[] IS NULL OR cardinality($4) = 0 OR
-                   CASE WHEN $5 THEN linlang_normalized_text_array(m.tags) ?| $4
-                        ELSE NOT (linlang_normalized_text_array(m.tags) ?| $4) END)
+              AND {candidate_policy_filter}
             ORDER BY latest_watched.series_key,
                      COALESCE(m.parent_index_number, 0) * 100000
                          + COALESCE(m.index_number, 0) ASC,

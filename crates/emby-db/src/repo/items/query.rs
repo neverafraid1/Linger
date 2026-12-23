@@ -16,28 +16,15 @@ use crate::models::MediaItemRow;
 // effectively unbounded allocation while normal Emby clients retain their
 // requested page size.
 pub(super) const MAX_ITEM_QUERY_LIMIT: i64 = 100_000;
-const MAX_INTERNAL_ITEM_QUERY_LIMIT: i64 = 100_000;
 
 pub(super) fn escaped_substring_pattern(value: &str) -> String {
-    let escaped = value
-        .to_lowercase()
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
+    crate::repo::escape_like_substring(&value.to_lowercase())
 }
 
 pub(super) fn effective_item_query_limit(query: &ItemQuery) -> Option<i64> {
-    query.limit.map(|limit| {
-        limit.clamp(
-            0,
-            if query.allow_large_page {
-                MAX_INTERNAL_ITEM_QUERY_LIMIT
-            } else {
-                MAX_ITEM_QUERY_LIMIT
-            },
-        )
-    })
+    query
+        .limit
+        .map(|limit| limit.clamp(0, MAX_ITEM_QUERY_LIMIT))
 }
 
 /// Query parameters for filtering and sorting media items.
@@ -48,10 +35,6 @@ pub struct ItemQuery {
     /// than inferring them from an item's DTO type, so any comparison must
     /// return no rows instead of silently ignoring the query parameter.
     pub force_empty: bool,
-    /// Internal batch jobs page explicitly and can opt into a larger batch.
-    /// API request parsing must leave this false so one client cannot ask the
-    /// database to materialize an unbounded response.
-    pub allow_large_page: bool,
     pub library_id: Option<Uuid>,
     /// Restrict results to a user-visible set of media libraries. `Some([])`
     /// deliberately means no results rather than no restriction.
@@ -262,8 +245,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     // When all filters and ordering live on media_entities, we can page
     // directly over media_entities.primary_version_id without scanning or
     // sorting media_versions at all.
-    let page_before_projection =
-        entity_fast_path || should_page_before_projection(q, collapse_version_groups);
+    let page_before_projection = entity_fast_path || collapse_version_groups;
     let sort_user_id = (sort_spec.needs_user_data() && !entity_fast_path)
         .then_some(q.user_id)
         .flatten();
@@ -488,95 +470,56 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 } else {
                     "search_version.path IS NOT NULL AND "
                 };
-                if entity_fast_path {
-                    $qb.push(" AND media_items.id IN (SELECT search_entity.id FROM media_entities search_entity WHERE ")
-                        .push(entity_scope_clause)
-                        .push("linlang_search_bigrams(")
-                        .push(ENTITY_SEARCH_TEXT_SQL)
-                        .push(") @> linlang_search_bigrams(")
-                        .push_bind(v.clone())
-                        .push(") AND LOWER(")
-                        .push(ENTITY_SEARCH_TEXT_SQL)
-                        .push(") LIKE ")
-                        .push_bind(pattern.clone())
-                        .push(" ESCAPE '\\'");
-                    if let (Some(norm), Some(norm_pattern)) =
-                        (normalized_chinese.clone(), normalized_pattern.clone())
-                    {
-                        $qb.push(" UNION SELECT search_entity.id FROM media_entities search_entity WHERE ")
-                            .push(entity_scope_clause)
-                            .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
-                            .push_bind(norm)
-                            .push(") AND search_entity.search_text LIKE ")
-                            .push_bind(norm_pattern)
-                            .push(" ESCAPE '\\'");
-                    }
-                    if let (Some(compact), Some(compact_pat)) =
-                        (compact_chinese.clone(), compact_pattern.clone())
-                    {
-                        $qb.push(" UNION SELECT search_entity.id FROM media_entities search_entity WHERE ")
-                            .push(entity_scope_clause)
-                            .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
-                            .push_bind(compact)
-                            .push(") AND search_entity.search_text LIKE ")
-                            .push_bind(compact_pat)
-                            .push(" ESCAPE '\\'");
-                    }
-                    if !has_no_file_paths {
-                        $qb.push(" UNION SELECT search_version.entity_id FROM media_versions search_version WHERE ")
-                            .push(version_scope_clause)
-                            .push("linlang_search_bigrams(search_version.path) @> linlang_search_bigrams(")
-                            .push_bind(v.clone())
-                            .push(") AND LOWER(search_version.path) LIKE ")
-                            .push_bind(pattern)
-                            .push(" ESCAPE '\\'");
-                    }
-                    $qb.push(")");
+                let (outer_prefix, entity_union_prefix, version_union_prefix) = if entity_fast_path {
+                    (
+                        " AND media_items.id IN (SELECT search_entity.id FROM media_entities search_entity WHERE ",
+                        " UNION SELECT search_entity.id FROM media_entities search_entity WHERE ",
+                        " UNION SELECT search_version.entity_id FROM media_versions search_version WHERE ",
+                    )
                 } else {
-                    $qb.push(" AND version.id IN (SELECT search_version.id FROM media_entities search_entity JOIN media_versions search_version ON search_version.entity_id = search_entity.id WHERE ")
+                    (
+                        " AND version.id IN (SELECT search_version.id FROM media_entities search_entity JOIN media_versions search_version ON search_version.entity_id = search_entity.id WHERE ",
+                        " UNION SELECT search_version.id FROM media_entities search_entity JOIN media_versions search_version ON search_version.entity_id = search_entity.id WHERE ",
+                        " UNION SELECT search_version.id FROM media_versions search_version WHERE ",
+                    )
+                };
+                $qb.push(outer_prefix)
+                    .push(entity_scope_clause)
+                    .push("linlang_search_bigrams(")
+                    .push(ENTITY_SEARCH_TEXT_SQL)
+                    .push(") @> linlang_search_bigrams(")
+                    .push_bind(v.clone())
+                    .push(") AND LOWER(")
+                    .push(ENTITY_SEARCH_TEXT_SQL)
+                    .push(") LIKE ")
+                    .push_bind(pattern.clone())
+                    .push(" ESCAPE '\\'");
+                for term_pair in [
+                    normalized_chinese.zip(normalized_pattern),
+                    compact_chinese.zip(compact_pattern),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let (term, term_pattern) = term_pair;
+                    $qb.push(entity_union_prefix)
                         .push(entity_scope_clause)
-                        .push("linlang_search_bigrams(")
-                        .push(ENTITY_SEARCH_TEXT_SQL)
-                        .push(") @> linlang_search_bigrams(")
-                        .push_bind(v.clone())
-                        .push(") AND LOWER(")
-                        .push(ENTITY_SEARCH_TEXT_SQL)
-                        .push(") LIKE ")
-                        .push_bind(pattern.clone())
+                        .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
+                        .push_bind(term)
+                        .push(") AND search_entity.search_text LIKE ")
+                        .push_bind(term_pattern)
                         .push(" ESCAPE '\\'");
-                    if let (Some(norm), Some(norm_pattern)) =
-                        (normalized_chinese, normalized_pattern)
-                    {
-                        $qb.push(" UNION SELECT search_version.id FROM media_entities search_entity JOIN media_versions search_version ON search_version.entity_id = search_entity.id WHERE ")
-                            .push(entity_scope_clause)
-                            .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
-                            .push_bind(norm)
-                            .push(") AND search_entity.search_text LIKE ")
-                            .push_bind(norm_pattern)
-                            .push(" ESCAPE '\\'");
-                    }
-                    if let (Some(compact), Some(compact_pat)) =
-                        (compact_chinese, compact_pattern)
-                    {
-                        $qb.push(" UNION SELECT search_version.id FROM media_entities search_entity JOIN media_versions search_version ON search_version.entity_id = search_entity.id WHERE ")
-                            .push(entity_scope_clause)
-                            .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
-                            .push_bind(compact)
-                            .push(") AND search_entity.search_text LIKE ")
-                            .push_bind(compact_pat)
-                            .push(" ESCAPE '\\'");
-                    }
-                    if !has_no_file_paths {
-                        $qb.push(" UNION SELECT search_version.id FROM media_versions search_version WHERE ")
-                            .push(version_scope_clause)
-                            .push("linlang_search_bigrams(search_version.path) @> linlang_search_bigrams(")
-                            .push_bind(v.clone())
-                            .push(") AND LOWER(search_version.path) LIKE ")
-                            .push_bind(pattern)
-                            .push(" ESCAPE '\\'");
-                    }
-                    $qb.push(")");
                 }
+                if !has_no_file_paths {
+                    $qb.push(version_union_prefix)
+                        .push(version_scope_clause)
+                        .push("linlang_search_bigrams(search_version.path) @> linlang_search_bigrams(")
+                        .push_bind(v.clone())
+                        .push(") AND LOWER(search_version.path) LIKE ")
+                        .push_bind(pattern)
+                        .push(" ESCAPE '\\'");
+                }
+                $qb.push(")");
             }
             let effective_sort_key_sql = if q.enable_pinyin_sort {
                 "COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name)))"
@@ -589,12 +532,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                         .push(effective_sort_key_sql)
                         .push(", 1) !~ '^[a-z]$'");
                 } else {
-                    let escaped = prefix
-                        .to_lowercase()
-                        .replace('\\', "\\\\")
-                        .replace('%', "\\%")
-                        .replace('_', "\\_");
-                    let pattern = format!("{escaped}%");
+                    let pattern = format!("{}%", crate::repo::escape_like(&prefix.to_lowercase()));
                     $qb.push(" AND (LOWER(media_items.name) LIKE ")
                         .push_bind(pattern.clone())
                         .push(" ESCAPE '\\' OR LOWER(COALESCE(media_items.sort_name, '')) LIKE ")
@@ -603,10 +541,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                     if q.enable_pinyin_sort && !emby_core::chinese::contains_hanzi(prefix) {
                         let norm_prefix = emby_core::chinese::pinyin_sort_key(prefix, None);
                         if !norm_prefix.is_empty() {
-                            let escaped_norm = norm_prefix
-                                .replace('\\', "\\\\")
-                                .replace('%', "\\%")
-                                .replace('_', "\\_");
+                            let escaped_norm = crate::repo::escape_like(&norm_prefix);
                             $qb.push(" OR ")
                                 .push(effective_sort_key_sql)
                                 .push(" LIKE ")
@@ -847,86 +782,56 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                         .map(|n| n.to_lowercase())
                         .collect::<Vec<String>>()
                 });
-                // Use an uncorrelated top-level IN (SELECT ... [UNION SELECT ...])
-                // semi-join so PostgreSQL starts from the actor's few credits in
-                // `person_credits` rather than scanning every row in `media_entities`.
-                $qb.push(" AND media_items.id IN (SELECT person.entity_id FROM person_credits AS person WHERE (");
-                let mut needs_or = false;
-                if let Some(ref ids) = q.person_ids {
-                    if !ids.is_empty() {
-                        $qb.push("person.identity_key = ANY(")
-                            .push_bind(ids.clone())
-                            .push(")");
-                        needs_or = true;
-                    }
-                }
-                if let Some(ref names) = lowered_names {
-                    if !names.is_empty() {
-                        if needs_or {
-                            $qb.push(" OR ");
-                        }
-                        $qb.push("LOWER(person.name) = ANY(")
-                            .push_bind(names.clone())
-                            .push(")");
-                    }
-                }
-                $qb.push(")");
-                if let Some(v) = q.library_id {
-                    $qb.push(" AND person.library_id = ").push_bind(v);
-                }
-                if let Some(ref lib_ids) = q.library_ids {
-                    if !lib_ids.is_empty() {
-                        $qb.push(" AND person.library_id = ANY(")
-                            .push_bind(lib_ids.clone())
-                            .push(")");
-                    }
-                }
-                if has_person_types {
-                    if let Some(ref types) = q.person_types {
-                        $qb.push(" AND person.person_type = ANY(")
-                            .push_bind(types.clone())
-                            .push(")");
-                    }
-                }
-                if can_include_series {
-                    $qb.push(" UNION SELECT series_version.entity_id FROM person_credits AS child_person JOIN media_entities AS child ON child.id = child_person.entity_id JOIN media_versions AS series_version ON series_version.id = child.series_id WHERE child.series_id IS NOT NULL AND (");
-                    let mut needs_or = false;
-                    if let Some(ref ids) = q.person_ids {
-                        if !ids.is_empty() {
-                            $qb.push("child_person.identity_key = ANY(")
+                macro_rules! push_person_credit_filters {
+                    ($alias:literal) => {
+                        let mut needs_or = false;
+                        if let Some(ref ids) = q.person_ids
+                            && !ids.is_empty()
+                        {
+                            $qb.push(concat!($alias, ".identity_key = ANY("))
                                 .push_bind(ids.clone())
                                 .push(")");
                             needs_or = true;
                         }
-                    }
-                    if let Some(ref names) = lowered_names {
-                        if !names.is_empty() {
+                        if let Some(ref names) = lowered_names
+                            && !names.is_empty()
+                        {
                             if needs_or {
                                 $qb.push(" OR ");
                             }
-                            $qb.push("LOWER(child_person.name) = ANY(")
+                            $qb.push(concat!("LOWER(", $alias, ".name) = ANY("))
                                 .push_bind(names.clone())
                                 .push(")");
                         }
-                    }
-                    $qb.push(")");
-                    if let Some(v) = q.library_id {
-                        $qb.push(" AND child_person.library_id = ").push_bind(v);
-                    }
-                    if let Some(ref lib_ids) = q.library_ids {
-                        if !lib_ids.is_empty() {
-                            $qb.push(" AND child_person.library_id = ANY(")
+                        $qb.push(")");
+                        if let Some(v) = q.library_id {
+                            $qb.push(concat!(" AND ", $alias, ".library_id = "))
+                                .push_bind(v);
+                        }
+                        if let Some(ref lib_ids) = q.library_ids
+                            && !lib_ids.is_empty()
+                        {
+                            $qb.push(concat!(" AND ", $alias, ".library_id = ANY("))
                                 .push_bind(lib_ids.clone())
                                 .push(")");
                         }
-                    }
-                    if has_person_types {
-                        if let Some(ref types) = q.person_types {
-                            $qb.push(" AND child_person.person_type = ANY(")
+                        if has_person_types
+                            && let Some(ref types) = q.person_types
+                        {
+                            $qb.push(concat!(" AND ", $alias, ".person_type = ANY("))
                                 .push_bind(types.clone())
                                 .push(")");
                         }
-                    }
+                    };
+                }
+                // Use an uncorrelated top-level IN (SELECT ... [UNION SELECT ...])
+                // semi-join so PostgreSQL starts from the actor's few credits in
+                // `person_credits` rather than scanning every row in `media_entities`.
+                $qb.push(" AND media_items.id IN (SELECT person.entity_id FROM person_credits AS person WHERE (");
+                push_person_credit_filters!("person");
+                if can_include_series {
+                    $qb.push(" UNION SELECT series_version.entity_id FROM person_credits AS child_person JOIN media_entities AS child ON child.id = child_person.entity_id JOIN media_versions AS series_version ON series_version.id = child.series_id WHERE child.series_id IS NOT NULL AND (");
+                    push_person_credit_filters!("child_person");
                 }
                 $qb.push(")");
             }
@@ -1476,10 +1381,6 @@ pub(super) fn compact_library_total_type(q: &ItemQuery) -> Option<&str> {
     }
 
     matches!(item_type, "Movie" | "Episode").then_some(item_type)
-}
-
-pub(super) fn should_page_before_projection(_q: &ItemQuery, collapse_version_groups: bool) -> bool {
-    collapse_version_groups
 }
 
 async fn count_compact_library_items(

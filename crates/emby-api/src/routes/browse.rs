@@ -19,10 +19,11 @@ use std::{
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::middleware::public_ids::resolve_media_resource_id_cached;
+use crate::middleware::public_ids::{
+    is_well_formed_media_resource_id, resolve_media_resource_id_cached,
+};
 use crate::routes::access::{
-    apply_tag_visibility_policy, parental_rating_limit, parse_emby_query_user_id,
-    require_item_access, require_item_row_access, visible_library_ids,
+    UserAccessContext, parse_emby_query_user_id, require_item_access, require_item_row_access,
 };
 use crate::routes::items::{
     ItemListOptions, ItemProjection, finalize_item_list, find_person_record_for_user,
@@ -56,8 +57,8 @@ pub fn router() -> Router<ApiState> {
         .route("/Items/{id}/Tags/Add", post(add_item_tags))
         .route("/Items/{id}/Tags/Delete", post(delete_item_tags))
         .route("/Items/{id}/ThemeMedia", get(get_theme_media))
-        .route("/Items/{id}/ThemeVideos", get(get_theme_videos))
-        .route("/Items/{id}/ThemeSongs", get(get_theme_songs))
+        .route("/Items/{id}/ThemeVideos", get(get_theme_items))
+        .route("/Items/{id}/ThemeSongs", get(get_theme_items))
         .route("/Items/{id}/ThumbnailSet", get(get_thumbnail_set))
         .route(
             "/Videos/{id}/AdditionalParts",
@@ -146,7 +147,7 @@ async fn get_movie_recommendations(
     let item_limit = parse_recommendation_limit(q.item_limit.as_deref())?
         .filter(|limit| *limit > 0)
         .unwrap_or(20) as i64;
-    let mut access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
+    let mut access = UserAccessContext::load(&state, user_id).await?;
     let rating_limit = access.parental_rating_limit;
 
     if let Some(parent_id) = q.parent_id.as_deref() {
@@ -162,10 +163,7 @@ async fn get_movie_recommendations(
             }
         }
     }
-    let visible_libraries = access.visible_library_ids.clone();
 
-    let mut cache_library_ids = visible_libraries.clone();
-    cache_library_ids.sort_unstable();
     let query_bytes = serde_json::to_vec(&json!({
         "Query": &q,
         "TagPolicy": access
@@ -179,138 +177,125 @@ async fn get_movie_recommendations(
     let cache_key = format!(
         "movie-recommendations:{user_id}:rating={rating_limit:?}:query={}:libraries={}",
         hex::encode(sha2::Sha256::digest(query_bytes)),
-        hex::encode(sha2::Sha256::digest(
-            cache_library_ids
-                .iter()
-                .flat_map(|id| id.as_bytes().iter().copied())
-                .collect::<Vec<u8>>(),
-        )),
+        crate::state::hash_sorted_uuid_list(&access.visible_library_ids),
     );
-    if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
-        return Ok(Json(value));
-    }
-    let cache_lock = state.media_read_cache_lock(cache_key.clone());
-    let _cache_lock_guard = cache_lock.lock().await;
-    if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
-        return Ok(Json(value));
-    }
+    let value = state
+        .get_or_compute_user_media_read_json(
+            user_id,
+            &cache_key,
+            Duration::from_secs(30),
+            || async {
+                let mut source_rows = recommendation_source_rows(&state, user_id, &access).await?;
+                if source_rows.is_empty() {
+                    source_rows = recommendation_fallback_rows(&state, &access).await?;
+                }
 
-    let mut source_rows = recommendation_source_rows(&state, user_id, &access).await?;
-    if source_rows.is_empty() {
-        source_rows = recommendation_fallback_rows(&state, &access).await?;
-    }
+                const MAX_CANDIDATE_PEOPLE: usize = 60;
+                let mut candidate_people: Vec<(RecommendationPerson, Uuid)> = Vec::new();
+                let mut seen_people = std::collections::HashSet::new();
+                'collect_people: for source in &source_rows {
+                    for person in recommendation_people(source) {
+                        let dedupe_key = person
+                            .id
+                            .as_deref()
+                            .map(|id| format!("id:{id}"))
+                            .unwrap_or_else(|| {
+                                format!("name:{}", person.name.to_ascii_lowercase())
+                            });
+                        if !seen_people.insert(dedupe_key) {
+                            continue;
+                        }
+                        candidate_people.push((person, source.id));
+                        if candidate_people.len() >= MAX_CANDIDATE_PEOPLE {
+                            break 'collect_people;
+                        }
+                    }
+                }
 
-    const MAX_CANDIDATE_PEOPLE: usize = 60;
-    let mut candidate_people: Vec<(RecommendationPerson, Uuid)> = Vec::new();
-    let mut seen_people = std::collections::HashSet::new();
-    'collect_people: for source in &source_rows {
-        for person in recommendation_people(source) {
-            let dedupe_key = person
-                .id
-                .as_deref()
-                .map(|id| format!("id:{id}"))
-                .unwrap_or_else(|| format!("name:{}", person.name.to_ascii_lowercase()));
-            if !seen_people.insert(dedupe_key) {
-                continue;
-            }
-            candidate_people.push((person, source.id));
-            if candidate_people.len() >= MAX_CANDIDATE_PEOPLE {
-                break 'collect_people;
-            }
-        }
-    }
+                let mut categories = Vec::new();
+                if !candidate_people.is_empty() {
+                    let mut batch_ids = Vec::new();
+                    let mut batch_names = Vec::new();
+                    for (person, _) in &candidate_people {
+                        if let Some(id) = person.id.as_deref() {
+                            batch_ids.push(id.to_string());
+                        } else {
+                            batch_names.push(person.name.clone());
+                        }
+                    }
+                    let batch_limit = (i64::from(category_limit) * item_limit * 4).clamp(100, 600);
+                    let mut batch_query = ItemQuery {
+                        item_type: Some("Movie".into()),
+                        collapse_media_versions: true,
+                        person_ids: (!batch_ids.is_empty()).then_some(batch_ids),
+                        person_names: (!batch_names.is_empty()).then_some(batch_names),
+                        person_types: Some(vec!["Actor".into(), "Director".into()]),
+                        sort_by: Some("CommunityRating".into()),
+                        sort_order: Some("Descending".into()),
+                        limit: Some(batch_limit),
+                        skip_total_count: true,
+                        ..Default::default()
+                    };
+                    access.apply_to_item_query(&mut batch_query);
+                    let candidate_movies =
+                        emby_db::repo::items::query_items(&state.db, &batch_query)
+                            .await?
+                            .items;
 
-    let mut categories = Vec::new();
-    if !candidate_people.is_empty() {
-        let mut batch_ids = Vec::new();
-        let mut batch_names = Vec::new();
-        for (person, _) in &candidate_people {
-            if let Some(id) = person.id.as_deref() {
-                batch_ids.push(id.to_string());
-            } else {
-                batch_names.push(person.name.clone());
-            }
-        }
-        let batch_limit = (i64::from(category_limit) * item_limit * 4).clamp(100, 600);
-        let mut batch_query = ItemQuery {
-            item_type: Some("Movie".into()),
-            collapse_media_versions: true,
-            person_ids: (!batch_ids.is_empty()).then_some(batch_ids),
-            person_names: (!batch_names.is_empty()).then_some(batch_names),
-            person_types: Some(vec!["Actor".into(), "Director".into()]),
-            sort_by: Some("CommunityRating".into()),
-            sort_order: Some("Descending".into()),
-            limit: Some(batch_limit),
-            skip_total_count: true,
-            ..Default::default()
-        };
-        access.apply_to_item_query(&mut batch_query);
-        let candidate_movies = emby_db::repo::items::query_items(&state.db, &batch_query)
-            .await?
-            .items;
-
-        for (person, source_id) in candidate_people {
-            let rows: Vec<MediaItemRow> = candidate_movies
-                .iter()
-                .filter(|row| {
-                    row.id != source_id && row_matches_recommendation_person(row, &person)
-                })
-                .take(item_limit as usize)
-                .cloned()
-                .collect();
-            let items = rows_to_list_dtos_with_server_id(
-                rows,
-                Some(state.config.server_id.as_str()),
-                ItemProjection::Suggestions,
-                None,
-            );
-            if items.is_empty() {
-                continue;
-            }
-            let items = finalize_item_list(
-                &state,
-                items,
-                user_id,
-                ItemListOptions {
-                    projection: ItemProjection::Suggestions,
-                    fields: None,
-                    enable_images: q.enable_images,
-                    enable_image_types: q.enable_image_types.as_deref(),
-                    image_type_limit: q.image_type_limit,
-                    enable_user_data: q.enable_user_data,
-                    include_tv_counts: false,
-                },
-            )
-            .await?;
-            let recommendation_type = if person.kind.eq_ignore_ascii_case("Director") {
-                "HasDirectorFromRecentlyPlayed"
-            } else {
-                "HasActorFromRecentlyPlayed"
-            };
-            categories.push(json!({
-                "RecommendationType": recommendation_type,
-                "BaselineItemName": person.name,
-                "CategoryId": recommendation_category_id(&person),
-                "Items": items,
-            }));
-            if categories.len() >= category_limit as usize {
-                let value = json!(categories);
-                state
-                    .cache_user_media_read_json(
-                        user_id,
-                        &cache_key,
-                        &value,
-                        Duration::from_secs(30),
-                    )
-                    .await;
-                return Ok(Json(value));
-            }
-        }
-    }
-    let value = json!(categories);
-    state
-        .cache_user_media_read_json(user_id, &cache_key, &value, Duration::from_secs(30))
-        .await;
+                    for (person, source_id) in candidate_people {
+                        let rows: Vec<MediaItemRow> = candidate_movies
+                            .iter()
+                            .filter(|row| {
+                                row.id != source_id
+                                    && row_matches_recommendation_person(row, &person)
+                            })
+                            .take(item_limit as usize)
+                            .cloned()
+                            .collect();
+                        let items = rows_to_list_dtos_with_server_id(
+                            rows,
+                            Some(state.config.server_id.as_str()),
+                            ItemProjection::Suggestions,
+                            None,
+                        );
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let items = finalize_item_list(
+                            &state,
+                            items,
+                            user_id,
+                            ItemListOptions {
+                                projection: ItemProjection::Suggestions,
+                                fields: None,
+                                enable_images: q.enable_images,
+                                enable_image_types: q.enable_image_types.as_deref(),
+                                image_type_limit: q.image_type_limit,
+                                enable_user_data: q.enable_user_data,
+                                include_tv_counts: false,
+                            },
+                        )
+                        .await?;
+                        let recommendation_type = if person.kind.eq_ignore_ascii_case("Director") {
+                            "HasDirectorFromRecentlyPlayed"
+                        } else {
+                            "HasActorFromRecentlyPlayed"
+                        };
+                        categories.push(json!({
+                            "RecommendationType": recommendation_type,
+                            "BaselineItemName": person.name,
+                            "CategoryId": recommendation_category_id(&person),
+                            "Items": items,
+                        }));
+                        if categories.len() >= category_limit as usize {
+                            break;
+                        }
+                    }
+                }
+                Ok(json!(categories))
+            },
+        )
+        .await?;
     Ok(Json(value))
 }
 
@@ -338,7 +323,7 @@ fn parse_recommendation_limit(value: Option<&str>) -> AppResult<Option<i32>> {
 }
 
 fn validate_recommendation_parent_id(value: &str) -> AppResult<()> {
-    if Uuid::parse_str(value).is_ok() || value.parse::<i64>().is_ok() {
+    if is_well_formed_media_resource_id(value) {
         return Ok(());
     }
     Err(AppError::PlainText {
@@ -350,7 +335,7 @@ fn validate_recommendation_parent_id(value: &str) -> AppResult<()> {
 async fn recommendation_source_rows(
     state: &ApiState,
     user_id: Uuid,
-    access: &crate::routes::access::UserAccessContext,
+    access: &UserAccessContext,
 ) -> AppResult<Vec<emby_db::models::MediaItemRow>> {
     let ids = emby_db::repo::playstate::get_recently_played_item_ids_for_user(
         &state.db,
@@ -391,7 +376,7 @@ async fn recommendation_source_rows(
 
 async fn recommendation_fallback_rows(
     state: &ApiState,
-    access: &crate::routes::access::UserAccessContext,
+    access: &UserAccessContext,
 ) -> AppResult<Vec<emby_db::models::MediaItemRow>> {
     let mut query = ItemQuery {
         item_type: Some("Movie".into()),
@@ -534,17 +519,18 @@ async fn get_video_additional_parts(
         })));
     }
 
+    let access = UserAccessContext::load(&state, auth.user_id).await?;
     let mut query = ItemQuery {
         library_id: Some(item.library_id),
         item_type: Some(item.r#type.clone()),
         ids: Some(matching_ids),
-        parental_rating_limit: parental_rating_limit(&state, auth.user_id).await?,
         sort_by: Some("SortName".into()),
         sort_order: Some("Ascending".into()),
         limit: Some(100),
         ..Default::default()
     };
-    apply_tag_visibility_policy(&state, auth.user_id, &mut query).await?;
+    access.apply_to_item_query(&mut query);
+    query.library_ids = None;
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let mut part_rows = result
         .items
@@ -667,14 +653,14 @@ async fn get_next_up(
     Query(q): Query<BrowseQuery>,
 ) -> AppResult<impl IntoResponse> {
     let limit = q.limit.unwrap_or(i64::MAX);
-    let start = q.start_index.unwrap_or(0) as i64;
+    let start = q.start_index.unwrap_or(0);
     let series_id = q
         .series_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty());
     if let Some(series_id) = series_id
-        && !is_well_formed_show_resource_id(series_id)
+        && !is_well_formed_media_resource_id(series_id)
     {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -698,7 +684,7 @@ async fn get_next_up(
         None => None,
     };
 
-    let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(&state, user_id).await?;
     let visible_library_ids = access.visible_library_ids;
     let effective_library_ids = if let Some(parent_id) = q
         .parent_id
@@ -727,12 +713,10 @@ async fn get_next_up(
     // page and its total). The result is invalidated with that user's media
     // cache whenever play state or visibility changes, so short shared Redis
     // caching removes repeated home-screen polls without serving stale state.
-    let mut cache_library_ids = effective_library_ids.clone();
-    cache_library_ids.sort_unstable();
     let cache_key_data = serde_json::to_vec(&json!({
         "Query": &q,
         "SelectedSeriesId": selected_series_id,
-        "Libraries": cache_library_ids,
+        "Libraries": crate::state::hash_sorted_uuid_list(&effective_library_ids),
         "RatingLimit": rating_limit,
         "TagPolicy": tag_policy.as_ref().map(|policy| (policy.inclusive, &policy.tags)),
     }))
@@ -743,74 +727,72 @@ async fn get_next_up(
         "next-up:{user_id}:{}",
         hex::encode(sha2::Sha256::digest(cache_key_data))
     );
-    if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
-        return Ok(Json(value));
-    }
-    let cache_lock = state.media_read_cache_lock(cache_key.clone());
-    let _cache_lock_guard = cache_lock.lock().await;
-    if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
-        return Ok(Json(value));
-    }
-    let (next_up_rows, total) = match selected_series_id {
-        Some(series_id) => {
-            next_up_episode_rows(
-                &state,
-                user_id,
-                &effective_library_ids,
-                tag_policy.as_ref(),
-                series_id,
-                rating_limit,
-                start,
-                limit,
-            )
-            .await?
-        }
-        None => {
-            next_up_global_episode_rows(
-                &state,
-                user_id,
-                &effective_library_ids,
-                tag_policy.as_ref(),
-                rating_limit,
-                start,
-                limit,
-            )
-            .await?
-        }
-    };
-    let items = rows_to_list_dtos_with_server_id(
-        next_up_rows,
-        Some(state.config.server_id.as_str()),
-        ItemProjection::Suggestions,
-        q.fields.as_deref(),
-    );
-    let items = finalize_item_list(
-        &state,
-        items,
-        user_id,
-        ItemListOptions {
-            projection: ItemProjection::Suggestions,
-            fields: q.fields.as_deref(),
-            enable_images: q.enable_images,
-            enable_image_types: q.enable_image_types.as_deref(),
-            image_type_limit: q.image_type_limit,
-            enable_user_data: q.enable_user_data,
-            include_tv_counts: false,
-        },
-    )
-    .await?;
-    let total = if q.enable_total_record_count == Some(false) {
-        0
-    } else {
-        total
-    };
-    let value = json!({
-        "Items": items,
-        "TotalRecordCount": total
-    });
-    state
-        .cache_user_media_read_json(user_id, &cache_key, &value, Duration::from_secs(30))
-        .await;
+    let value = state
+        .get_or_compute_user_media_read_json(
+            user_id,
+            &cache_key,
+            Duration::from_secs(30),
+            || async {
+                let (next_up_rows, total) = match selected_series_id {
+                    Some(series_id) => {
+                        next_up_episode_rows(
+                            &state,
+                            user_id,
+                            &effective_library_ids,
+                            tag_policy.as_ref(),
+                            series_id,
+                            rating_limit,
+                            start,
+                            limit,
+                        )
+                        .await?
+                    }
+                    None => {
+                        next_up_global_episode_rows(
+                            &state,
+                            user_id,
+                            &effective_library_ids,
+                            tag_policy.as_ref(),
+                            rating_limit,
+                            start,
+                            limit,
+                        )
+                        .await?
+                    }
+                };
+                let items = rows_to_list_dtos_with_server_id(
+                    next_up_rows,
+                    Some(state.config.server_id.as_str()),
+                    ItemProjection::Suggestions,
+                    q.fields.as_deref(),
+                );
+                let items = finalize_item_list(
+                    &state,
+                    items,
+                    user_id,
+                    ItemListOptions {
+                        projection: ItemProjection::Suggestions,
+                        fields: q.fields.as_deref(),
+                        enable_images: q.enable_images,
+                        enable_image_types: q.enable_image_types.as_deref(),
+                        image_type_limit: q.image_type_limit,
+                        enable_user_data: q.enable_user_data,
+                        include_tv_counts: false,
+                    },
+                )
+                .await?;
+                let total = if q.enable_total_record_count == Some(false) {
+                    0
+                } else {
+                    total
+                };
+                Ok(json!({
+                    "Items": items,
+                    "TotalRecordCount": total
+                }))
+            },
+        )
+        .await?;
     Ok(Json(value))
 }
 
@@ -877,7 +859,7 @@ async fn virtual_episode_response(
     kind: VirtualEpisodeKind,
 ) -> AppResult<Json<Value>> {
     let user_id = user_id_from_query(auth, q.user_id.as_deref())?;
-    let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
+    let access = UserAccessContext::load(state, user_id).await?;
     let mut series_query = ItemQuery {
         item_type: Some("Series".into()),
         sort_by: Some("SortName".into()),
@@ -892,7 +874,7 @@ async fn virtual_episode_response(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if !is_well_formed_show_resource_id(parent_id) {
+        if !is_well_formed_media_resource_id(parent_id) {
             return Err(AppError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: "Unrecognized Guid format.".into(),
@@ -1048,10 +1030,9 @@ async fn get_seasons(
             rt.enhancements.enable_pinyin_sort,
         )
     };
+    let access = UserAccessContext::load(&state, user_id).await?;
     let mut query = ItemQuery {
         series_id: Some(series_id),
-        library_ids: Some(visible_library_ids(&state, user_id).await?),
-        parental_rating_limit: parental_rating_limit(&state, user_id).await?,
         item_type: Some("Season".into()),
         sort_by: Some(sort_by),
         sort_order: Some(sort_order),
@@ -1065,8 +1046,8 @@ async fn get_seasons(
         collapse_media_versions: true,
         ..Default::default()
     };
+    access.apply_to_item_query(&mut query);
     apply_show_item_filters(&q, &mut query, user_id);
-    apply_tag_visibility_policy(&state, user_id, &mut query).await?;
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let rows = apply_show_id_filter_pagination(result.items, &q, &id_filter);
     let items = rows_to_list_dtos_with_server_id(
@@ -1150,10 +1131,9 @@ async fn get_episodes(
             rt.enhancements.enable_pinyin_sort,
         )
     };
+    let access = UserAccessContext::load(&state, user_id).await?;
     let mut query = ItemQuery {
         item_type: Some("Episode".into()),
-        library_ids: Some(visible_library_ids(&state, user_id).await?),
-        parental_rating_limit: parental_rating_limit(&state, user_id).await?,
         sort_by: Some(sort_by),
         sort_order: Some(sort_order),
         enable_chinese_search,
@@ -1174,8 +1154,8 @@ async fn get_episodes(
         collapse_media_versions: true,
         ..Default::default()
     };
+    access.apply_to_item_query(&mut query);
     apply_show_item_filters(&q, &mut query, user_id);
-    apply_tag_visibility_policy(&state, user_id, &mut query).await?;
     if let Some(parent_id) = q
         .parent_id
         .as_deref()
@@ -1339,7 +1319,7 @@ async fn require_show_series(state: &ApiState, id: &str) -> AppResult<MediaItemR
 }
 
 async fn require_show_season_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
-    if !is_well_formed_show_resource_id(id) {
+    if !is_well_formed_media_resource_id(id) {
         return Err(AppError::PlainText {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "Unrecognized Guid format.".into(),
@@ -1352,10 +1332,6 @@ async fn require_show_season_id(state: &ApiState, id: &str) -> AppResult<Uuid> {
         Some(item) if item.r#type == "Season" => Ok(item_id),
         Some(_) | None => Err(requested_show_item_not_found()),
     }
-}
-
-fn is_well_formed_show_resource_id(id: &str) -> bool {
-    Uuid::parse_str(id).is_ok() || id.parse::<i64>().is_ok()
 }
 
 fn requested_show_item_not_found() -> AppError {
@@ -1517,7 +1493,7 @@ async fn parse_show_item_ids(state: &ApiState, value: Option<&str>) -> AppResult
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if !is_well_formed_show_resource_id(value) {
+        if !is_well_formed_media_resource_id(value) {
             return Err(AppError::PlainText {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: "Unrecognized Guid format.".into(),
@@ -1654,7 +1630,7 @@ async fn get_similar_items(
 
     // 获取当前 item 的类型和 genres
     let item = require_item_access(&state, user_id, uid).await?;
-    let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(&state, user_id).await?;
 
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
 
@@ -1664,14 +1640,8 @@ async fn get_similar_items(
         &item.r#type,
         &access.visible_library_ids,
         access.parental_rating_limit,
-        access
-            .tag_visibility_policy
-            .as_ref()
-            .map(|p| p.tags.as_slice()),
-        access
-            .tag_visibility_policy
-            .as_ref()
-            .is_some_and(|p| p.inclusive),
+        access.policy_tags(),
+        access.policy_inclusive(),
         limit,
     )
     .await?;
@@ -1780,24 +1750,8 @@ async fn get_theme_media(
     Ok(Json(empty_theme_media_result(owner_id)))
 }
 
-/// GET /Items/{id}/ThemeVideos — 主题视频。
-async fn get_theme_videos(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-    Query(q): Query<BrowseQuery>,
-) -> AppResult<impl IntoResponse> {
-    let _user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
-    let owner_id = theme_owner_id(&state, &id, q.inherit_from_parent.unwrap_or(false)).await?;
-    Ok(Json(json!({
-        "Items": [],
-        "TotalRecordCount": 0,
-        "OwnerId": owner_id,
-    })))
-}
-
-/// GET /Items/{id}/ThemeSongs — 主题音乐（video-only: empty result）
-async fn get_theme_songs(
+/// GET /Items/{id}/ThemeVideos & /Items/{id}/ThemeSongs — 主题视频/音乐（video-only: empty result）
+async fn get_theme_items(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
@@ -1974,11 +1928,11 @@ mod tests {
 
     #[test]
     fn show_resource_errors_preserve_emby_literals() {
-        assert!(is_well_formed_show_resource_id("42"));
-        assert!(is_well_formed_show_resource_id(
+        assert!(is_well_formed_media_resource_id("42"));
+        assert!(is_well_formed_media_resource_id(
             "00000000-0000-0000-0000-000000000000"
         ));
-        assert!(!is_well_formed_show_resource_id("not-an-item"));
+        assert!(!is_well_formed_media_resource_id("not-an-item"));
 
         match requested_show_item_not_found() {
             AppError::PlainText { status, message } => {

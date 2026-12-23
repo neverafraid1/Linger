@@ -125,13 +125,7 @@ impl TestApp {
         enable_playback_reporting: bool,
         library_scan_tx: Option<tokio::sync::mpsc::Sender<emby_api::state::LibraryScanRequest>>,
     ) -> Self {
-        let db_url = db_url_override.unwrap_or_else(|| {
-            std::env::var("TEST_DATABASE_URL")
-                .or_else(|_| std::env::var("DATABASE_URL"))
-                .unwrap_or_else(|_| {
-                    "postgres://linlang:password@localhost:5432/linlang_test".into()
-                })
-        });
+        let db_url = db_url_override.unwrap_or_else(test_database_url);
 
         let pool = create_pool(&db_url, 5)
             .await
@@ -286,12 +280,306 @@ impl TestApp {
             .header("X-Emby-Authorization", emby_auth_header(token))
     }
 
+    /// Authenticated POST — injects a valid `X-Emby-Authorization` header.
+    pub fn post_auth(&self, path: &str, token: &str) -> reqwest::RequestBuilder {
+        self.post(path)
+            .header("X-Emby-Authorization", emby_auth_header(token))
+    }
+
+    /// Authenticated DELETE — injects a valid `X-Emby-Authorization` header.
+    pub fn delete_auth(&self, path: &str, token: &str) -> reqwest::RequestBuilder {
+        self.delete(path)
+            .header("X-Emby-Authorization", emby_auth_header(token))
+    }
+
+    /// Authenticate a passwordless test user and return `(access_token, session_id)`.
+    pub async fn authenticate(&self, username: &str, device_id: &str) -> (String, String) {
+        let auth_header = format!(
+            r#"MediaBrowser Client="IntegrationTest", Device="Test", DeviceId="{device_id}", Version="1.0""#
+        );
+        let resp = self
+            .post("/Users/AuthenticateByName")
+            .header("X-Emby-Authorization", auth_header)
+            .json(&serde_json::json!({ "Username": username, "Pw": "" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "auth failed for {username}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        (
+            body["AccessToken"].as_str().unwrap().to_string(),
+            body["SessionInfo"]["Id"].as_str().unwrap().to_string(),
+        )
+    }
+
+    /// Authenticate a passwordless test user and return only the access token.
+    pub async fn authenticate_token(&self, username: &str, device_id: &str) -> String {
+        self.authenticate(username, device_id).await.0
+    }
+
+    /// Insert a passwordless test user with full library/device access and log in.
+    /// Returns `(user_id, access_token, session_id)`.
+    pub async fn create_and_login_user(
+        &self,
+        pool: &sqlx::PgPool,
+        name: &str,
+        is_admin: bool,
+    ) -> (uuid::Uuid, String, String) {
+        let policy = serde_json::json!({
+            "IsAdministrator": is_admin,
+            "IsDisabled": false,
+            "EnableAllFolders": true,
+            "EnableAllDevices": true,
+        });
+        let uid = emby_db::repo::users::insert(pool, name, "", &policy, &serde_json::json!({}))
+            .await
+            .unwrap();
+        let (token, session_id) = self.authenticate(name, &format!("dev-{name}")).await;
+        (uid, token, session_id)
+    }
+
+    /// Perform a raw RFC 6455 WebSocket HTTP upgrade handshake over TCP and return
+    /// `(response_headers, stream)`.
+    pub async fn ws_handshake(&self, path_and_query: &str) -> (String, tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = self
+            .base_url
+            .strip_prefix("http://")
+            .expect("TestApp base_url must start with http://");
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("Cannot open TCP connection to TestApp");
+        let req = format!(
+            "GET {path_and_query} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut b = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut b))
+                .await
+                .expect("Timed out waiting for WebSocket HTTP upgrade headers")
+                .unwrap();
+            assert!(n > 0, "TCP closed before WebSocket handshake completed");
+            buf.push(b[0]);
+        }
+        (String::from_utf8_lossy(&buf).into_owned(), stream)
+    }
+
+    /// Open a raw RFC 6455 WebSocket connection over TCP and assert HTTP 101.
+    pub async fn open_ws(&self, path_and_query: &str) -> tokio::net::TcpStream {
+        let (header, stream) = self.ws_handshake(path_and_query).await;
+        assert!(
+            header.starts_with("HTTP/1.1 101"),
+            "Expected 101 upgrade for {path_and_query}, got: {header}"
+        );
+        stream
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+/// Resolve the integration test PostgreSQL connection string.
+pub fn test_database_url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into())
+}
+
+/// Connect a PostgreSQL pool of the given size and ensure migrations are applied.
+pub async fn test_pool_with_size(max_connections: u32) -> sqlx::PgPool {
+    let pool = create_pool(&test_database_url(), max_connections)
+        .await
+        .expect("Cannot connect to test database");
+    run_migrations(&pool)
+        .await
+        .expect("Test database migration failed");
+    pool
+}
+
+/// Connect a default 5-connection PostgreSQL pool and ensure migrations are applied.
+pub async fn test_pool() -> sqlx::PgPool {
+    test_pool_with_size(5).await
+}
+
+/// Generate a collision-resistant synthetic TMDB numeric ID for integration fixtures.
+pub fn unique_tmdb_id() -> u64 {
+    700_000_000 + (uuid::Uuid::new_v4().as_u128() % 190_000_000) as u64
+}
+
+/// Build a blank `MediaItemInsert` populated with valid empty JSON collections.
+pub fn empty_media_insert(
+    name: String,
+    item_type: &str,
+    library_id: uuid::Uuid,
+) -> emby_db::repo::items::MediaItemInsert {
+    emby_db::repo::items::MediaItemInsert {
+        sort_name: Some(name.to_lowercase()),
+        name,
+        item_type: item_type.into(),
+        library_id,
+        date_created: chrono::Utc::now(),
+        media_sources: serde_json::json!([]),
+        media_streams: serde_json::json!([]),
+        provider_ids: serde_json::json!({}),
+        image_tags: serde_json::json!({}),
+        backdrop_image_tags: serde_json::json!([]),
+        people: serde_json::json!([]),
+        genres: serde_json::json!([]),
+        studios: serde_json::json!([]),
+        tags: serde_json::json!([]),
+        chapters: serde_json::json!([]),
+        external_urls: serde_json::json!([]),
+        remote_trailers: serde_json::json!([]),
+        locked_fields: serde_json::json!([]),
+        extra_data: serde_json::json!({}),
+        ..Default::default()
+    }
+}
+
+/// Insert a minimal library row and return `(library_id, public_id)`.
+pub async fn insert_test_library(
+    pool: &sqlx::PgPool,
+    name: &str,
+    lib_type: &str,
+) -> (uuid::Uuid, i64) {
+    let id = uuid::Uuid::new_v4();
+    let public_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO libraries (id, name, type, paths, options)
+           VALUES ($1, $2, $3, '["/media"]'::jsonb, '{}'::jsonb)
+           RETURNING public_id"#,
+    )
+    .bind(id)
+    .bind(name)
+    .bind(lib_type)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (id, public_id)
+}
+
+/// Insert a Series and its Episodes directly into the canonical media tables and
+/// return `(series_primary_version_id, vec![(episode_version_id, episode_public_id)])`.
+pub async fn insert_test_series_and_episodes(
+    pool: &sqlx::PgPool,
+    library_id: uuid::Uuid,
+    show_name: &str,
+    tmdb: u64,
+    episode_runtime_ticks: i64,
+    episodes: &[(i32, i32, &str)],
+) -> (uuid::Uuid, Vec<(uuid::Uuid, i64)>) {
+    let series_ent = uuid::Uuid::new_v4();
+    let series_ver = uuid::Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO media_entities
+             (id, library_id, name, type, production_year, provider_ids, is_folder, user_data_key)
+           VALUES ($1, $2, $3, 'Series', 2020, $4, TRUE, $5)"#,
+    )
+    .bind(series_ent)
+    .bind(library_id)
+    .bind(show_name)
+    .bind(serde_json::json!({ "Tmdb": tmdb.to_string() }))
+    .bind(format!("series:tmdb:{tmdb}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    let series_pres = uuid::Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO media_presentations (id, entity_id, library_id)
+           VALUES ($1, $2, $3)"#,
+    )
+    .bind(series_pres)
+    .bind(series_ent)
+    .bind(library_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO media_versions (id, entity_id, presentation_id, library_id, path, entity_type)
+           VALUES ($1, $2, $3, $4, $5, 'Series')"#,
+    )
+    .bind(series_ver)
+    .bind(series_ent)
+    .bind(series_pres)
+    .bind(library_id)
+    .bind(format!("/media/{show_name}-{series_ver}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
+        .bind(series_ent)
+        .bind(series_ver)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let mut out = Vec::new();
+    for &(season, number, ep_name) in episodes {
+        let ep_ent = uuid::Uuid::new_v4();
+        let ep_ver = uuid::Uuid::new_v4();
+        sqlx::query(
+            r#"INSERT INTO media_entities
+                 (id, library_id, name, type, parent_id, series_id, parent_index_number, index_number, provider_ids, user_data_key)
+               VALUES ($1, $2, $3, 'Episode', $4, $4, $5, $6, '{}'::jsonb, $7)"#,
+        )
+        .bind(ep_ent)
+        .bind(library_id)
+        .bind(ep_name)
+        .bind(series_ver)
+        .bind(season)
+        .bind(number)
+        .bind(format!("episode:series:tmdb:{tmdb}:s{season}:e{number}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        let ep_pres = uuid::Uuid::new_v4();
+        sqlx::query(
+            r#"INSERT INTO media_presentations (id, entity_id, library_id)
+               VALUES ($1, $2, $3)"#,
+        )
+        .bind(ep_pres)
+        .bind(ep_ent)
+        .bind(library_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let pub_id: i64 = sqlx::query_scalar(
+            r#"INSERT INTO media_versions
+                 (id, entity_id, presentation_id, library_id, path, run_time_ticks,
+                  width, height, video_codec, size, entity_type)
+               VALUES ($1, $2, $3, $4, $5, $6, 1920, 1080, 'h264', 500000000, 'Episode')
+               RETURNING public_id"#,
+        )
+        .bind(ep_ver)
+        .bind(ep_ent)
+        .bind(ep_pres)
+        .bind(library_id)
+        .bind(format!(
+            "/media/{show_name}-s{season}e{number}-{ep_ver}.mkv"
+        ))
+        .bind(episode_runtime_ticks)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
+            .bind(ep_ent)
+            .bind(ep_ver)
+            .execute(pool)
+            .await
+            .unwrap();
+        out.push((ep_ver, pub_id));
+    }
+    (series_ver, out)
+}
 
 /// Build a minimal `X-Emby-Authorization` header value for the given token.
 pub fn emby_auth_header(token: &str) -> String {

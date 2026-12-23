@@ -3,16 +3,11 @@
 //! The public query route remains in `system.rs`, matching Emby's route
 //! placement. This module owns the side effects that make that route useful.
 
-use axum::Router;
 use chrono::{Datelike, FixedOffset, Timelike, Weekday};
 use emby_core::error::AppResult;
 use uuid::Uuid;
 
 use crate::{middleware::auth::AuthenticatedUser, state::ApiState};
-
-pub fn router() -> Router<ApiState> {
-    Router::new()
-}
 
 struct ActivityContext {
     server_name: String,

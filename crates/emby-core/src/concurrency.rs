@@ -228,6 +228,22 @@ impl DynamicGate {
         }
     }
 
+    /// Non-blocking permit acquisition: succeeds immediately when `active < limit`.
+    pub fn try_acquire(self: &Arc<Self>) -> Option<DynamicGatePermit> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.active < state.limit {
+            state.active += 1;
+            Some(DynamicGatePermit {
+                gate: Arc::clone(self),
+            })
+        } else {
+            None
+        }
+    }
+
     /// Acquire one execution permit, waiting until `active < limit`.
     /// Cancel-safe: dropping the future before completion leaves `active` unchanged,
     /// and dropping the returned [`DynamicGatePermit`] immediately releases the slot.
@@ -237,21 +253,20 @@ impl DynamicGate {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.active < state.limit {
-                    state.active += 1;
-                    return DynamicGatePermit {
-                        gate: Arc::clone(self),
-                    };
-                }
+            if let Some(permit) = self.try_acquire() {
+                return permit;
             }
 
             notified.await;
         }
+    }
+
+    /// Acquire one execution permit, returning `None` if `timeout` elapses first.
+    pub async fn acquire_with_timeout(
+        self: &Arc<Self>,
+        timeout: Duration,
+    ) -> Option<DynamicGatePermit> {
+        tokio::time::timeout(timeout, self.acquire()).await.ok()
     }
 }
 

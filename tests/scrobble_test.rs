@@ -23,7 +23,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::common::{TestApp, emby_auth_header};
+use crate::common::{
+    TestApp, emby_auth_header, insert_test_library, insert_test_series_and_episodes, test_pool,
+};
 
 #[derive(Debug, Clone)]
 struct RecordedCall {
@@ -579,60 +581,6 @@ async fn spawn_mock_upstream(
     format!("http://{addr}")
 }
 
-async fn test_pool() -> PgPool {
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    emby_db::pool::create_pool(&db_url, 5).await.unwrap()
-}
-
-async fn create_and_login_user(
-    app: &TestApp,
-    pool: &PgPool,
-    name: &str,
-    is_admin: bool,
-) -> (Uuid, String) {
-    let policy = json!({
-        "IsAdministrator": is_admin,
-        "IsDisabled": false,
-        "EnableAllFolders": true,
-        "EnableAllDevices": true
-    });
-    let uid = emby_db::repo::users::insert(pool, name, "", &policy, &json!({}))
-        .await
-        .unwrap();
-    let resp = app
-        .post("/Users/AuthenticateByName")
-        .header(
-            "X-Emby-Authorization",
-            r#"MediaBrowser Client="ScrobbleTest", Device="Test", DeviceId="scrobble-dev", Version="1.0""#,
-        )
-        .json(&json!({ "Username": name, "Pw": "" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Value = resp.json().await.unwrap();
-    let token = body["AccessToken"].as_str().unwrap().to_string();
-    (uid, token)
-}
-
-async fn insert_test_library(pool: &PgPool, name: &str, lib_type: &str) -> (Uuid, i64) {
-    let id = Uuid::new_v4();
-    let public_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO libraries (id, name, type, paths, options)
-           VALUES ($1, $2, $3, '["/media"]'::jsonb, '{}'::jsonb)
-           RETURNING public_id"#,
-    )
-    .bind(id)
-    .bind(name)
-    .bind(lib_type)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    (id, public_id)
-}
-
 async fn insert_test_movie(
     pool: &PgPool,
     library_id: Uuid,
@@ -698,116 +646,6 @@ async fn insert_test_movie(
     (version_id, public_id)
 }
 
-async fn insert_test_series_and_episodes(
-    pool: &PgPool,
-    library_id: Uuid,
-    show_name: &str,
-    tmdb_show: u64,
-    episodes: &[(i32, i32, &str)],
-) -> (Uuid, Vec<(Uuid, i64)>) {
-    let series_ent_id = Uuid::new_v4();
-    let series_ver_id = Uuid::new_v4();
-    let series_pids = json!({ "Tmdb": tmdb_show.to_string() });
-    sqlx::query(
-        r#"INSERT INTO media_entities
-             (id, library_id, name, type, production_year, provider_ids, is_folder, user_data_key)
-           VALUES ($1, $2, $3, 'Series', 2008, $4, TRUE, $5)"#,
-    )
-    .bind(series_ent_id)
-    .bind(library_id)
-    .bind(show_name)
-    .bind(&series_pids)
-    .bind(format!("series:tmdb:{tmdb_show}"))
-    .execute(pool)
-    .await
-    .unwrap();
-    let series_pres_id = Uuid::new_v4();
-    sqlx::query(
-        r#"INSERT INTO media_presentations (id, entity_id, library_id)
-           VALUES ($1, $2, $3)"#,
-    )
-    .bind(series_pres_id)
-    .bind(series_ent_id)
-    .bind(library_id)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        r#"INSERT INTO media_versions (id, entity_id, presentation_id, library_id, path)
-           VALUES ($1, $2, $3, $4, $5)"#,
-    )
-    .bind(series_ver_id)
-    .bind(series_ent_id)
-    .bind(series_pres_id)
-    .bind(library_id)
-    .bind(format!("/media/{show_name}-{series_ver_id}"))
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
-        .bind(series_ent_id)
-        .bind(series_ver_id)
-        .execute(pool)
-        .await
-        .unwrap();
-
-    let mut ep_out = Vec::new();
-    for &(season, number, ep_name) in episodes {
-        let ep_ent = Uuid::new_v4();
-        let ep_ver = Uuid::new_v4();
-        let data_key = format!("episode:series:tmdb:{tmdb_show}:s{season}:e{number}");
-        sqlx::query(
-            r#"INSERT INTO media_entities
-                 (id, library_id, name, type, parent_id, series_id, parent_index_number, index_number, provider_ids, user_data_key)
-               VALUES ($1, $2, $3, 'Episode', $4, $4, $5, $6, '{}'::jsonb, $7)"#,
-        )
-        .bind(ep_ent)
-        .bind(library_id)
-        .bind(ep_name)
-        .bind(series_ver_id)
-        .bind(season)
-        .bind(number)
-        .bind(&data_key)
-        .execute(pool)
-        .await
-        .unwrap();
-        let ep_pres = Uuid::new_v4();
-        sqlx::query(
-            r#"INSERT INTO media_presentations (id, entity_id, library_id)
-               VALUES ($1, $2, $3)"#,
-        )
-        .bind(ep_pres)
-        .bind(ep_ent)
-        .bind(library_id)
-        .execute(pool)
-        .await
-        .unwrap();
-        let pub_id: i64 = sqlx::query_scalar(
-            r#"INSERT INTO media_versions (id, entity_id, presentation_id, library_id, path, run_time_ticks)
-               VALUES ($1, $2, $3, $4, $5, 30000000000)
-               RETURNING public_id"#,
-        )
-        .bind(ep_ver)
-        .bind(ep_ent)
-        .bind(ep_pres)
-        .bind(library_id)
-        .bind(format!(
-            "/media/{show_name}-s{season}e{number}-{ep_ver}.mkv"
-        ))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
-            .bind(ep_ent)
-            .bind(ep_ver)
-            .execute(pool)
-            .await
-            .unwrap();
-        ep_out.push((ep_ver, pub_id));
-    }
-    (series_ver_id, ep_out)
-}
-
 async fn build_scrobble_test_app() -> (
     TestApp,
     PgPool,
@@ -851,10 +689,12 @@ async fn build_scrobble_test_app() -> (
 async fn test_scrobble_device_oauth_authz_and_disconnect() {
     let (app, pool, _trakt_mock, ducklog_mock) = build_scrobble_test_app().await;
     let suffix = Uuid::new_v4().simple().to_string();
-    let (admin_id, admin_token) =
-        create_and_login_user(&app, &pool, &format!("sc_admin_{suffix}"), true).await;
-    let (_user_id, user_token) =
-        create_and_login_user(&app, &pool, &format!("sc_user_{suffix}"), false).await;
+    let (admin_id, admin_token, _) = app
+        .create_and_login_user(&pool, &format!("sc_admin_{suffix}"), true)
+        .await;
+    let (_user_id, user_token, _) = app
+        .create_and_login_user(&pool, &format!("sc_user_{suffix}"), false)
+        .await;
 
     // 1. API Keys (both unowned and user-owned) MUST be rejected with 403.
     let unowned_key = format!("apikey-unowned-{suffix}");
@@ -1019,8 +859,9 @@ async fn test_scrobble_device_oauth_authz_and_disconnect() {
 async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
     let (app, pool, trakt_mock, ducklog_mock) = build_scrobble_test_app().await;
     let suffix = Uuid::new_v4().simple().to_string();
-    let (user_id, token) =
-        create_and_login_user(&app, &pool, &format!("sc_rt_{suffix}"), false).await;
+    let (user_id, token, _) = app
+        .create_and_login_user(&pool, &format!("sc_rt_{suffix}"), false)
+        .await;
 
     let (lib_main, _lib_main_pub) =
         insert_test_library(&pool, &format!("Movies-{suffix}"), "movies").await;
@@ -1042,6 +883,7 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
         lib_main,
         "Breaking Bad",
         1396,
+        30_000_000_000,
         &[(1, 1, "Pilot"), (1, 2, "Cat's in the Bag")],
     )
     .await;
@@ -1237,8 +1079,9 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
 async fn test_scrobble_sync_pagination_resume_protection_and_token_refresh() {
     let (app, pool, trakt_mock, ducklog_mock) = build_scrobble_test_app().await;
     let suffix = Uuid::new_v4().simple().to_string();
-    let (user_id, token) =
-        create_and_login_user(&app, &pool, &format!("sc_sync_{suffix}"), false).await;
+    let (user_id, token, _) = app
+        .create_and_login_user(&pool, &format!("sc_sync_{suffix}"), false)
+        .await;
 
     let (lib_id, _) = insert_test_library(&pool, &format!("SyncLib-{suffix}"), "movies").await;
     let (rewatch_movie_id, _) =
@@ -1252,6 +1095,7 @@ async fn test_scrobble_sync_pagination_resume_protection_and_token_refresh() {
         lib_id,
         "Sherlock",
         19885,
+        30_000_000_000,
         &[(0, 1, "Special Episode"), (1, 1, "A Study in Pink")],
     )
     .await;
@@ -1614,10 +1458,12 @@ async fn test_scrobble_import_protects_manual_unplayed_advances_force_full_curso
  {
     let (app, pool, trakt_mock, _ducklog_mock) = build_scrobble_test_app().await;
     let suffix = Uuid::new_v4().simple().to_string();
-    let (user_id, token) =
-        create_and_login_user(&app, &pool, &format!("sc_prot_{suffix}"), false).await;
-    let (_other_user_id, other_token) =
-        create_and_login_user(&app, &pool, &format!("sc_other_{suffix}"), false).await;
+    let (user_id, token, _) = app
+        .create_and_login_user(&pool, &format!("sc_prot_{suffix}"), false)
+        .await;
+    let (_other_user_id, other_token, _) = app
+        .create_and_login_user(&pool, &format!("sc_other_{suffix}"), false)
+        .await;
     let (lib_id, _lib_pub) =
         insert_test_library(&pool, &format!("ScrobbleProtectMovies-{suffix}"), "movies").await;
 

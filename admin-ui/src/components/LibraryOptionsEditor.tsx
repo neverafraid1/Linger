@@ -254,25 +254,16 @@ export default function LibraryOptionsEditor({
       .split(',')
       .map(value => value.trim().replace(/^\./, ''))
       .filter(Boolean)
-  const selectedMetadataLanguage = options.PreferredMetadataLanguage ?? ''
   const metadataLanguageOptions = [
     { value: '', label: '跟随服务器默认' },
-    ...(selectedMetadataLanguage && !metadataLanguages.some(language => language.Value === selectedMetadataLanguage)
-      ? [{ value: selectedMetadataLanguage, label: selectedMetadataLanguage }]
-      : []),
     ...metadataLanguages.map(language => ({ value: language.Value, label: language.Name })),
   ]
-  const selectedCountry = options.MetadataCountryCode || ''
-  const rawCountryOptions = countries.map(country => ({
-    value: country.TwoLetterISORegionName || country.Name,
-    label: country.DisplayName || country.EnglishName || country.Name,
-  }))
   const countryOptions = [
     { value: '', label: '跟随服务器默认' },
-    ...(selectedCountry && !rawCountryOptions.some(option => option.value === selectedCountry)
-      ? [{ value: selectedCountry, label: selectedCountry }]
-      : []),
-    ...rawCountryOptions,
+    ...countries.map(country => ({
+      value: country.TwoLetterISORegionName || country.Name,
+      label: country.DisplayName || country.EnglishName || country.Name,
+    })),
   ]
   const disabledLocalReaders = new Set(
     (options.DisabledLocalMetadataReaders || []).map(reader => reader.toLowerCase()),
@@ -362,14 +353,14 @@ export default function LibraryOptionsEditor({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <Field label="首选语言">
                   <Select
-                    value={selectedMetadataLanguage}
+                    value={options.PreferredMetadataLanguage ?? ''}
                     onValueChange={value => set('PreferredMetadataLanguage', value)}
                     options={metadataLanguageOptions}
                   />
                 </Field>
                 <Field label="国家 / 地区" hint="决定内容分级标准（无匹配时自动回退）">
                   <Select
-                    value={selectedCountry}
+                    value={options.MetadataCountryCode || ''}
                     onValueChange={value => set('MetadataCountryCode', value)}
                     options={countryOptions}
                   />

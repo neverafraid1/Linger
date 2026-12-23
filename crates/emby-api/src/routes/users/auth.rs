@@ -20,17 +20,6 @@ pub(super) fn login_query_value(query: &HashMap<String, String>, names: &[&str])
     })
 }
 
-pub(super) fn login_header_value(headers: &HeaderMap, names: &[&str]) -> Option<String> {
-    names.iter().find_map(|name| {
-        headers
-            .get(*name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    })
-}
-
 pub(super) fn stable_login_device_id(parts: &[Option<String>]) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -57,14 +46,17 @@ pub(super) fn login_device_info(
     query: &HashMap<String, String>,
 ) -> LoginDeviceInfo {
     let auth = parse_emby_auth_headers(headers);
-    let header_device_id =
-        login_header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]);
-    let header_device_name = login_header_value(
+    let header_device_id = crate::middleware::auth::header_value(
+        headers,
+        &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"],
+    );
+    let header_device_name = crate::middleware::auth::header_value(
         headers,
         &["X-Emby-Device-Name", "X-MediaBrowser-Device-Name"],
     );
-    let header_client = login_header_value(headers, &["X-Emby-Client", "X-MediaBrowser-Client"]);
-    let header_version = login_header_value(
+    let header_client =
+        crate::middleware::auth::header_value(headers, &["X-Emby-Client", "X-MediaBrowser-Client"]);
+    let header_version = crate::middleware::auth::header_value(
         headers,
         &["X-Emby-Client-Version", "X-MediaBrowser-Client-Version"],
     );
@@ -90,14 +82,7 @@ pub(super) fn login_device_info(
             "Version",
         ],
     );
-    let remote_end_point = headers
-        .get("X-Forwarded-For")
-        .or_else(|| headers.get("X-Real-IP"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string);
+    let remote_end_point = crate::middleware::auth::request_ip_address(headers);
 
     let device_name = auth
         .device

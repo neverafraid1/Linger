@@ -650,10 +650,23 @@ async fn extract_archive(archive: &Path, target: &Path) -> AppResult<()> {
 }
 
 fn extract_archive_verified(archive_path: &Path, target: &Path) -> AppResult<()> {
+    process_archive(archive_path, Some(target))
+}
+
+/// Inspect (and optionally extract) structured tar headers rather than parsing
+/// `tar --verbose` output. That output cannot safely distinguish spaces in a
+/// file name from owner and timestamp columns. Bounds protect the persistent
+/// volume from compressed bombs before the archive is extracted.
+fn process_archive(archive_path: &Path, extract_to: Option<&Path>) -> AppResult<()> {
     use std::io::Read;
 
+    let open_verb = if extract_to.is_some() {
+        "open"
+    } else {
+        "inspect"
+    };
     let file = std::fs::File::open(archive_path).map_err(|error| {
-        AppError::ValidationError(format!("Cannot open backup archive: {error}"))
+        AppError::ValidationError(format!("Cannot {open_verb} backup archive: {error}"))
     })?;
     let decoder = MultiGzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
@@ -679,6 +692,18 @@ fn extract_archive_verified(archive_path: &Path, target: &Path) -> AppResult<()>
             return Err(AppError::ValidationError(
                 "Backup archives may contain only regular files and directories".into(),
             ));
+        }
+        if extract_to.is_none() && entry_type.is_file() {
+            uncompressed_bytes = uncompressed_bytes
+                .checked_add(entry.size())
+                .ok_or_else(|| {
+                    AppError::ValidationError("Backup archive uncompressed size overflows".into())
+                })?;
+            if uncompressed_bytes > MAX_UNCOMPRESSED_BACKUP_BYTES {
+                return Err(AppError::ValidationError(
+                    "Backup archive uncompressed size exceeds the 1 TiB limit".into(),
+                ));
+            }
         }
         let path = entry.path().map_err(|error| {
             AppError::ValidationError(format!("Backup archive path is invalid: {error}"))
@@ -724,24 +749,26 @@ fn extract_archive_verified(archive_path: &Path, target: &Path) -> AppResult<()>
             database = true;
         }
 
-        let dest = target.join(entry_path);
-        if entry_type.is_dir() {
-            std::fs::create_dir_all(&dest)?;
-        } else {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let remaining = MAX_UNCOMPRESSED_BACKUP_BYTES.saturating_sub(uncompressed_bytes);
-            let mut limited = (&mut entry).take(remaining.saturating_add(1));
-            let mut out = std::fs::File::create(&dest)?;
-            let copied = std::io::copy(&mut limited, &mut out)?;
-            uncompressed_bytes = uncompressed_bytes.checked_add(copied).ok_or_else(|| {
-                AppError::ValidationError("Backup archive uncompressed size overflows".into())
-            })?;
-            if uncompressed_bytes > MAX_UNCOMPRESSED_BACKUP_BYTES {
-                return Err(AppError::ValidationError(
-                    "Backup archive uncompressed size exceeds the 1 TiB limit".into(),
-                ));
+        if let Some(target) = extract_to {
+            let dest = target.join(entry_path);
+            if entry_type.is_dir() {
+                std::fs::create_dir_all(&dest)?;
+            } else {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let remaining = MAX_UNCOMPRESSED_BACKUP_BYTES.saturating_sub(uncompressed_bytes);
+                let mut limited = (&mut entry).take(remaining.saturating_add(1));
+                let mut out = std::fs::File::create(&dest)?;
+                let copied = std::io::copy(&mut limited, &mut out)?;
+                uncompressed_bytes = uncompressed_bytes.checked_add(copied).ok_or_else(|| {
+                    AppError::ValidationError("Backup archive uncompressed size overflows".into())
+                })?;
+                if uncompressed_bytes > MAX_UNCOMPRESSED_BACKUP_BYTES {
+                    return Err(AppError::ValidationError(
+                        "Backup archive uncompressed size exceeds the 1 TiB limit".into(),
+                    ));
+                }
             }
         }
     }
@@ -809,100 +836,8 @@ async fn validate_archive(archive: &Path) -> AppResult<()> {
         })?
 }
 
-/// Inspect structured tar headers rather than parsing `tar --verbose` output.
-/// That output cannot safely distinguish spaces in a file name from owner and
-/// timestamp columns. Bounds protect the persistent volume from compressed
-/// bombs before the archive is extracted.
 fn inspect_archive(archive_path: &Path) -> AppResult<()> {
-    let file = std::fs::File::open(archive_path).map_err(|error| {
-        AppError::ValidationError(format!("Cannot inspect backup archive: {error}"))
-    })?;
-    let decoder = MultiGzDecoder::new(file);
-    let mut archive = tar::Archive::new(decoder);
-    let mut manifest = false;
-    let mut database = false;
-    let mut entry_count = 0_usize;
-    let mut uncompressed_bytes = 0_u64;
-    let entries = archive.entries().map_err(|error| {
-        AppError::ValidationError(format!("Backup is not a readable tar.gz archive: {error}"))
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            AppError::ValidationError(format!("Backup archive entry is invalid: {error}"))
-        })?;
-        entry_count += 1;
-        if entry_count > MAX_ARCHIVE_ENTRIES {
-            return Err(AppError::ValidationError(
-                "Backup archive contains too many entries".into(),
-            ));
-        }
-        let entry_type = entry.header().entry_type();
-        if !(entry_type.is_file() || entry_type.is_dir()) {
-            return Err(AppError::ValidationError(
-                "Backup archives may contain only regular files and directories".into(),
-            ));
-        }
-        if entry_type.is_file() {
-            uncompressed_bytes = uncompressed_bytes
-                .checked_add(entry.size())
-                .ok_or_else(|| {
-                    AppError::ValidationError("Backup archive uncompressed size overflows".into())
-                })?;
-            if uncompressed_bytes > MAX_UNCOMPRESSED_BACKUP_BYTES {
-                return Err(AppError::ValidationError(
-                    "Backup archive uncompressed size exceeds the 1 TiB limit".into(),
-                ));
-            }
-        }
-        let path = entry.path().map_err(|error| {
-            AppError::ValidationError(format!("Backup archive path is invalid: {error}"))
-        })?;
-        let path = path.to_str().ok_or_else(|| {
-            AppError::ValidationError("Backup archive contains non-UTF-8 file names".into())
-        })?;
-        validate_archive_entry(path)?;
-        let entry_path = Path::new(path);
-        if entry_path.starts_with("data") {
-            if entry_path.components().count() <= 2 && !entry_type.is_dir() {
-                return Err(AppError::ValidationError(format!(
-                    "Persistent path {path} must be a directory"
-                )));
-            }
-        } else if !entry_type.is_file() || entry_path.components().count() != 1 {
-            return Err(AppError::ValidationError(format!(
-                "Invalid backup entry {path}"
-            )));
-        }
-        if path == "manifest.json" {
-            if manifest {
-                return Err(AppError::ValidationError(
-                    "Backup archive contains duplicate manifest.json entries".into(),
-                ));
-            }
-            if entry.size() > MAX_MANIFEST_BYTES {
-                return Err(AppError::ValidationError(
-                    "Backup manifest exceeds the 64 KiB limit".into(),
-                ));
-            }
-            manifest = true;
-        }
-        if path == "database.dump" {
-            if database {
-                return Err(AppError::ValidationError(
-                    "Backup archive contains duplicate database.dump entries".into(),
-                ));
-            }
-            database = true;
-        }
-    }
-    if manifest && database {
-        ensure_no_trailing_archive_data(archive.into_inner())?;
-        Ok(())
-    } else {
-        Err(AppError::ValidationError(
-            "Backup archive is missing manifest.json or database.dump".into(),
-        ))
-    }
+    process_archive(archive_path, None)
 }
 
 fn validate_archive_entry(value: &str) -> AppResult<()> {

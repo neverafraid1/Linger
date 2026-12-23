@@ -1,6 +1,6 @@
 use super::query::{
     ItemQuery, MAX_ITEM_QUERY_LIMIT, compact_library_total_type, effective_item_query_limit,
-    escaped_substring_pattern, item_query_can_include_series, should_page_before_projection,
+    escaped_substring_pattern, item_query_can_include_series,
 };
 use super::write::normalized_community_rating;
 use super::{
@@ -78,30 +78,6 @@ fn compact_library_total_is_only_used_for_unfiltered_grouped_browses() {
     query.subtitle_codecs = None;
     query.item_type = Some("Video".into());
     assert_eq!(compact_library_total_type(&query), None);
-}
-
-#[test]
-fn pages_before_full_projection_for_collapsed_video_browses_including_random() {
-    let mut query = ItemQuery {
-        item_type: Some("Episode".into()),
-        collapse_media_versions: true,
-        ..Default::default()
-    };
-    assert!(should_page_before_projection(&query, true));
-
-    query.item_type = Some("Movie".into());
-    assert!(should_page_before_projection(&query, true));
-
-    query.sort_by = Some("Random".into());
-    assert!(should_page_before_projection(&query, true));
-
-    query.sort_by = Some("Random,SortName".into());
-    assert!(should_page_before_projection(&query, true));
-
-    query.sort_by = None;
-    query.item_type = Some("Series".into());
-    assert!(should_page_before_projection(&query, true));
-    assert!(!should_page_before_projection(&query, false));
 }
 
 #[test]

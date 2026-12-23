@@ -237,6 +237,21 @@ async fn get_display_preferences(
     )))
 }
 
+fn ensure_object(value: &mut Value) -> &mut Map<String, Value> {
+    if !value.is_object() {
+        *value = json!({});
+    }
+    value
+        .as_object_mut()
+        .expect("value was normalized to an object")
+}
+
+fn ensure_object_entry<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
+    ensure_object(value)
+        .entry(key.to_string())
+        .or_insert_with(|| json!({}))
+}
+
 async fn update_display_preferences(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -266,29 +281,9 @@ async fn update_display_preferences(
     let client_key = canonical_client_key(client).to_string();
     let updated =
         emby_db::repo::users::update_configuration_with(&state.db, user_id, move |configuration| {
-            if !configuration.is_object() {
-                *configuration = json!({});
-            }
-            let preferences = configuration
-                .as_object_mut()
-                .expect("configuration was normalized to an object")
-                .entry(DISPLAY_PREFERENCES_KEY)
-                .or_insert_with(|| json!({}));
-            if !preferences.is_object() {
-                *preferences = json!({});
-            }
-            let by_id = preferences
-                .as_object_mut()
-                .expect("display preferences were normalized to an object")
-                .entry(storage_key)
-                .or_insert_with(|| json!({}));
-            if !by_id.is_object() {
-                *by_id = json!({});
-            }
-            by_id
-                .as_object_mut()
-                .expect("display preference client map was normalized to an object")
-                .insert(client_key, stored);
+            let preferences = ensure_object_entry(configuration, DISPLAY_PREFERENCES_KEY);
+            let by_id = ensure_object_entry(preferences, &storage_key);
+            ensure_object(by_id).insert(client_key, stored);
         })
         .await?;
     if !updated {
@@ -348,44 +343,10 @@ async fn partial_update_user_settings(
     })?;
     let updated =
         emby_db::repo::users::update_configuration_with(&state.db, user_id, |configuration| {
-            if !configuration.is_object() {
-                *configuration = json!({});
-            }
-            let preferences = configuration
-                .as_object_mut()
-                .expect("configuration was normalized to an object")
-                .entry(DISPLAY_PREFERENCES_KEY)
-                .or_insert_with(|| json!({}));
-            if !preferences.is_object() {
-                *preferences = json!({});
-            }
-            let emby_preferences = preferences
-                .as_object_mut()
-                .expect("display preferences were normalized to an object")
-                .entry(EMBY_DISPLAY_PREFERENCES_KEY)
-                .or_insert_with(|| json!({}));
-            if !emby_preferences.is_object() {
-                *emby_preferences = json!({});
-            }
-            let emby_preferences = emby_preferences
-                .as_object_mut()
-                .expect("Emby display preferences were normalized to an object")
-                .entry("emby")
-                .or_insert_with(|| json!({}));
-            if !emby_preferences.is_object() {
-                *emby_preferences = json!({});
-            }
-            let settings = emby_preferences
-                .as_object_mut()
-                .expect("Emby display preference was normalized to an object")
-                .entry("CustomPrefs")
-                .or_insert_with(|| json!({}));
-            if !settings.is_object() {
-                *settings = json!({});
-            }
-            let settings = settings
-                .as_object_mut()
-                .expect("Emby display preference custom prefs were normalized to an object");
+            let preferences = ensure_object_entry(configuration, DISPLAY_PREFERENCES_KEY);
+            let emby_preferences = ensure_object_entry(preferences, EMBY_DISPLAY_PREFERENCES_KEY);
+            let emby_preferences = ensure_object_entry(emby_preferences, "emby");
+            let settings = ensure_object(ensure_object_entry(emby_preferences, "CustomPrefs"));
             for (key, value) in patch {
                 settings.insert(key.clone(), json!(user_setting_value(value)));
             }

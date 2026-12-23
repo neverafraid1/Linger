@@ -8,7 +8,6 @@ use std::sync::{
 use std::time::Duration;
 
 use emby_api::state::LibraryScanRequest;
-use emby_core::config::AppConfig;
 use emby_core::state::{AppState, FsEvent};
 use emby_media::artifacts::{remove_deleted_media_artifacts, remove_version_caches};
 use emby_metadata::scraper::ProviderBundle;
@@ -25,16 +24,6 @@ use crate::workers::{
     flush_deleted_media_events, start_deleted_media_refresher, wait_for_shutdown,
 };
 use crate::{intro_detection, video_previews};
-
-/// Resets an `AtomicBool` flag on drop so even a task panic cannot permanently
-/// lock out subsequent background triggers.
-struct AtomicFlagResetGuard(Arc<AtomicBool>);
-
-impl Drop for AtomicFlagResetGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
 
 fn emit_task_completion_webhook(
     state: &AppState,
@@ -60,9 +49,186 @@ fn emit_task_completion_webhook(
     });
 }
 
-/// Runs a scheduled background task under a panic-catching supervisor so that
-/// even an unexpected panic marks the persisted task row as Failed and wakes
-/// the scheduler instead of stranding the task in `Running` until restart.
+type FolderLocalAssets = (Option<PathBuf>, Vec<PathBuf>);
+type FolderLocalAssetCache = std::collections::HashMap<(PathBuf, &'static str), FolderLocalAssets>;
+
+#[derive(Default)]
+struct TvScanHierarchyCache {
+    series: std::collections::HashMap<SeriesScanKey, HierarchyItem>,
+    seasons: std::collections::HashMap<(uuid::Uuid, Option<i32>), HierarchyItem>,
+    folder_local: FolderLocalAssetCache,
+}
+
+struct ResolvedTvHierarchy {
+    episode: ParsedEpisodeName,
+    series: HierarchyItem,
+    season: HierarchyItem,
+    series_display_name: String,
+    season_display_name: String,
+}
+
+async fn invalidate_version_media_info(
+    state: &AppState,
+    version_id: uuid::Uuid,
+    media_path: &Path,
+) -> anyhow::Result<()> {
+    emby_db::repo::items::invalidate_media_info_for_version(&state.db, version_id).await?;
+    remove_version_caches(&state.config.cache_dir, version_id).await;
+    emby_media::probe::delete_central_mediainfo_sidecar(&state.config.data_dir, media_path).await;
+    Ok(())
+}
+
+async fn cached_tv_folder_local(
+    cache: &mut TvScanHierarchyCache,
+    dir: Option<&PathBuf>,
+    kind: &'static str,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let Some(dir) = dir else {
+        return (None, Vec::new());
+    };
+    let key = (dir.clone(), kind);
+    if let Some(cached) = cache.folder_local.get(&key) {
+        return cached.clone();
+    }
+    let discovered = discover_tv_folder_local_metadata(dir, kind).await;
+    cache.folder_local.insert(key, discovered.clone());
+    discovered
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_tv_episode_hierarchy(
+    state: &AppState,
+    library_id: uuid::Uuid,
+    opts: &serde_json::Value,
+    file_stem: &str,
+    media_path: &Path,
+    library_paths: &[PathBuf],
+    read_series_local_metadata: bool,
+    is_incremental_scan: bool,
+    enqueue_metadata: bool,
+    prefer_parsed_unscraped_name: bool,
+    cache: &mut TvScanHierarchyCache,
+    new_items: &mut MetadataWorkQueue,
+) -> anyhow::Result<ResolvedTvHierarchy> {
+    let episode = parse_episode_name_for_path(file_stem, media_path, library_paths);
+    let (series_nfo, series_images) =
+        cached_tv_folder_local(cache, episode.series_dir.as_ref(), "Series").await;
+    let (season_nfo, season_images) =
+        cached_tv_folder_local(cache, episode.season_dir.as_ref(), "Season").await;
+
+    let series_key = series_scan_key(&episode);
+    let series = if let Some(series) = cache.series.get(&series_key) {
+        series.clone()
+    } else {
+        let resolved = ensure_series_item(
+            &state.db,
+            library_id,
+            &episode.series_name,
+            &episode.series_search_name,
+            episode.year,
+            episode.series_dir.as_deref(),
+            series_nfo.as_deref(),
+            read_series_local_metadata,
+        )
+        .await?;
+        let display_name = if prefer_parsed_unscraped_name {
+            Some(if resolved.has_provider_ids {
+                resolved
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| episode.series_name.clone())
+            } else {
+                episode.series_name.clone()
+            })
+        } else {
+            resolved.display_name.clone()
+        };
+        let series = HierarchyItem {
+            needs_scrape: resolved.needs_metadata_or_artwork(
+                "Series",
+                opts,
+                &series_images,
+                is_incremental_scan,
+            ),
+            display_name,
+            ..resolved
+        };
+        cache.series.insert(series_key, series.clone());
+        series
+    };
+
+    let series_display_name = series
+        .display_name
+        .clone()
+        .unwrap_or_else(|| episode.series_name.clone());
+    let season_key = (series.id, episode.season_number);
+    let season = if let Some(season) = cache.seasons.get(&season_key) {
+        season.clone()
+    } else {
+        let resolved = ensure_season_item(
+            &state.db,
+            library_id,
+            series.id,
+            &series_display_name,
+            episode.season_number,
+            episode.season_dir.as_deref(),
+        )
+        .await?;
+        let season = HierarchyItem {
+            needs_scrape: resolved.needs_metadata_or_artwork(
+                "Season",
+                opts,
+                &season_images,
+                is_incremental_scan,
+            ),
+            ..resolved
+        };
+        cache.seasons.insert(season_key, season.clone());
+        season
+    };
+
+    let season_display_name = season
+        .display_name
+        .clone()
+        .unwrap_or_else(|| season_display_name(episode.season_number));
+    if enqueue_metadata && series.needs_scrape {
+        new_items
+            .push(QueuedMetadataItem {
+                id: series.id,
+                name: episode.series_search_name.clone(),
+                year: episode.year,
+                item_type: "Series".into(),
+                media_path: episode.series_dir.clone(),
+                nfo_path: series_nfo,
+                image_paths: series_images,
+                force_title_search: series.force_title_search,
+                ..Default::default()
+            })
+            .await?;
+    }
+    if enqueue_metadata && season.needs_scrape {
+        new_items
+            .push(QueuedMetadataItem {
+                id: season.id,
+                name: season_display_name.clone(),
+                item_type: "Season".into(),
+                media_path: episode.season_dir.clone(),
+                nfo_path: season_nfo,
+                image_paths: season_images,
+                ..Default::default()
+            })
+            .await?;
+    }
+
+    Ok(ResolvedTvHierarchy {
+        episode,
+        series,
+        season,
+        series_display_name,
+        season_display_name,
+    })
+}
+
 fn spawn_supervised_scheduled_task<F>(state: AppState, key: String, task_fut: F)
 where
     F: std::future::Future<Output = Result<(), String>> + Send + 'static,
@@ -114,7 +280,6 @@ pub(crate) async fn start_fs_watcher(
     mut library_scan_rx: mpsc::Receiver<LibraryScanRequest>,
     app_state: AppState,
     scrobble_state: Arc<emby_api::scrobble::ScrobbleState>,
-    _config: &AppConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     let debounce_secs = emby_core::config::DEFAULT_FS_WATCHER_DEBOUNCE_SECS;
@@ -144,7 +309,6 @@ pub(crate) async fn start_fs_watcher(
     let notify_for_events = Arc::clone(&scan_notify);
     let state_for_events = app_state.clone();
     let scrobble_for_events = Arc::clone(&scrobble_state);
-    let intro_event_running = Arc::new(AtomicBool::new(false));
     tokio::spawn(async move {
         let mut delete_retry_interval = tokio::time::interval(DELETE_RETRY_INTERVAL);
         delete_retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -170,27 +334,6 @@ pub(crate) async fn start_fs_watcher(
                 break;
             };
             debug!("FS event: {:?} at {}", event.kind, event.path.display());
-
-            if matches!(
-                &event.kind,
-                emby_core::state::FsEventKind::DetectIntroMarkers
-            ) {
-                if intro_event_running.swap(true, Ordering::AcqRel) {
-                    debug!("Intro marker detection is already queued or running");
-                    continue;
-                }
-                let state = state_for_events.clone();
-                let guard = AtomicFlagResetGuard(Arc::clone(&intro_event_running));
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    if let Err(error) =
-                        intro_detection::detect_intro_markers(&state, event.library_id).await
-                    {
-                        warn!("Intro marker detection failed: {error:#}");
-                    }
-                });
-                continue;
-            }
 
             if let emby_core::state::FsEventKind::RunScheduledTask { key } = event.kind {
                 if key == emby_db::repo::tasks::INTRO_MARKERS_TASK_KEY {
@@ -244,14 +387,21 @@ pub(crate) async fn start_fs_watcher(
                             .await
                             .map_err(|error| error.to_string())
                     });
-                } else if key == emby_db::repo::tasks::DUCKLOG_IMPORT_TASK_KEY
-                    || key == emby_db::repo::tasks::TRAKT_IMPORT_TASK_KEY
-                {
-                    let provider = if key == emby_db::repo::tasks::DUCKLOG_IMPORT_TASK_KEY {
-                        emby_api::scrobble::ScrobbleProvider::DuckLog
-                    } else {
-                        emby_api::scrobble::ScrobbleProvider::Trakt
-                    };
+                } else if let Some((provider, is_import)) = match key.as_str() {
+                    emby_db::repo::tasks::DUCKLOG_IMPORT_TASK_KEY => {
+                        Some((emby_api::scrobble::ScrobbleProvider::DuckLog, true))
+                    }
+                    emby_db::repo::tasks::TRAKT_IMPORT_TASK_KEY => {
+                        Some((emby_api::scrobble::ScrobbleProvider::Trakt, true))
+                    }
+                    emby_db::repo::tasks::DUCKLOG_EXPORT_TASK_KEY => {
+                        Some((emby_api::scrobble::ScrobbleProvider::DuckLog, false))
+                    }
+                    emby_db::repo::tasks::TRAKT_EXPORT_TASK_KEY => {
+                        Some((emby_api::scrobble::ScrobbleProvider::Trakt, false))
+                    }
+                    _ => None,
+                } {
                     let state = state_for_events.clone();
                     let task_state = state.clone();
                     let task_scrobble = Arc::clone(&scrobble_for_events);
@@ -265,44 +415,25 @@ pub(crate) async fn start_fs_watcher(
                         {
                             return Ok(());
                         }
-                        emby_api::scrobble::run_scheduled_import_provider(
-                            &task_state,
-                            &task_scrobble,
-                            provider,
-                            &task_key,
-                            &mut cancel_rx,
-                        )
-                        .await
-                    });
-                } else if key == emby_db::repo::tasks::DUCKLOG_EXPORT_TASK_KEY
-                    || key == emby_db::repo::tasks::TRAKT_EXPORT_TASK_KEY
-                {
-                    let provider = if key == emby_db::repo::tasks::DUCKLOG_EXPORT_TASK_KEY {
-                        emby_api::scrobble::ScrobbleProvider::DuckLog
-                    } else {
-                        emby_api::scrobble::ScrobbleProvider::Trakt
-                    };
-                    let state = state_for_events.clone();
-                    let task_state = state.clone();
-                    let task_scrobble = Arc::clone(&scrobble_for_events);
-                    let task_key = key.clone();
-                    spawn_supervised_scheduled_task(state, key, async move {
-                        let (mut cancel_rx, _cancel_guard) =
-                            task_state.register_task_cancellation(&task_key);
-                        if emby_db::repo::tasks::is_cancelling(&task_state.db, &task_key)
+                        if is_import {
+                            emby_api::scrobble::run_scheduled_import_provider(
+                                &task_state,
+                                &task_scrobble,
+                                provider,
+                                &task_key,
+                                &mut cancel_rx,
+                            )
                             .await
-                            .unwrap_or(false)
-                        {
-                            return Ok(());
+                        } else {
+                            emby_api::scrobble::run_scheduled_export_provider(
+                                &task_state,
+                                &task_scrobble,
+                                provider,
+                                &task_key,
+                                &mut cancel_rx,
+                            )
+                            .await
                         }
-                        emby_api::scrobble::run_scheduled_export_provider(
-                            &task_state,
-                            &task_scrobble,
-                            provider,
-                            &task_key,
-                            &mut cancel_rx,
-                        )
-                        .await
                     });
                 } else if key == emby_db::repo::tasks::CLEAN_PLAYBACK_REPORTING_TASK_KEY {
                     let state = state_for_events.clone();
@@ -532,9 +663,7 @@ pub(crate) async fn start_fs_watcher(
 
     // ── 注册实际的文件系统监听（事件驱动，库配置变更时立即刷新）──
     let watcher_config = emby_scanner::watcher::WatcherConfig {
-        debounce_secs,
         poll_interval_secs: emby_core::config::DEFAULT_FS_WATCHER_POLL_INTERVAL_SECS,
-        channel_buffer: fs_event_buffer,
     };
     let watcher_state = app_state.clone();
     let watcher_tx = app_state.fs_event_tx.clone();
@@ -2176,18 +2305,9 @@ pub(crate) async fn run_library_scan(
         // same show. Hierarchy rows are stable throughout this scan, so reuse
         // them instead of repeatedly querying/rewriting the same Series and
         // Season records. Metadata itself is still refreshed after the scan.
-        let mut scanned_series: std::collections::HashMap<SeriesScanKey, HierarchyItem> =
-            std::collections::HashMap::new();
+        let mut tv_cache = TvScanHierarchyCache::default();
         let read_series_local_metadata =
             scrape_options_for_item(opts, "Series").read_local_metadata;
-        let mut scanned_seasons: std::collections::HashMap<
-            (uuid::Uuid, Option<i32>),
-            HierarchyItem,
-        > = std::collections::HashMap::new();
-        let mut tv_folder_local_cache: std::collections::HashMap<
-            (PathBuf, &'static str),
-            (Option<PathBuf>, Vec<PathBuf>),
-        > = std::collections::HashMap::new();
         let mut touched_series_ids: std::collections::HashSet<uuid::Uuid> =
             std::collections::HashSet::new();
 
@@ -2239,10 +2359,6 @@ pub(crate) async fn run_library_scan(
                 let resolved_strm_target = resolved_strm_source
                     .as_ref()
                     .map(emby_media::strm::MediaSource::as_ffmpeg_input);
-                let media_read_path = match resolved_strm_source.as_ref() {
-                    Some(emby_media::strm::MediaSource::Local { path }) => path.clone(),
-                    _ => discovered.media_path.clone(),
-                };
 
                 // 已存在：检查是否已刮削（provider_ids 非空说明已刮削过）
                 if let Some(mut existing) = existing_by_path.remove(&path_str) {
@@ -2290,14 +2406,12 @@ pub(crate) async fn run_library_scan(
                                 );
                             }
                             if content_changed {
-                                items::invalidate_media_info_for_version(&state.db, existing.id)
-                                    .await?;
-                                remove_version_caches(&state.config.cache_dir, existing.id).await;
-                                emby_media::probe::delete_central_mediainfo_sidecar(
-                                    &state.config.data_dir,
+                                invalidate_version_media_info(
+                                    state,
+                                    existing.id,
                                     &discovered.media_path,
                                 )
-                                .await;
+                                .await?;
                                 existing.media_streams = json!([]);
                                 existing.size = Some(0);
                                 info!(
@@ -2327,14 +2441,12 @@ pub(crate) async fn run_library_scan(
                                         |disk_size| disk_size > 0 && disk_size != stored_size,
                                     ) =>
                             {
-                                items::invalidate_media_info_for_version(&state.db, existing.id)
-                                    .await?;
-                                remove_version_caches(&state.config.cache_dir, existing.id).await;
-                                emby_media::probe::delete_central_mediainfo_sidecar(
-                                    &state.config.data_dir,
+                                invalidate_version_media_info(
+                                    state,
+                                    existing.id,
                                     &discovered.media_path,
                                 )
-                                .await;
+                                .await?;
                                 existing.media_streams = json!([]);
                                 info!(
                                     item_id = %existing.id,
@@ -2383,175 +2495,84 @@ pub(crate) async fn run_library_scan(
                         );
                         let cleanup = items::delete(&state.db, existing.id).await?;
                         remove_deleted_media_cache(state, &cleanup).await;
-                    } else if lib.r#type == "tvshows" {
-                        let episode = parse_episode_name_for_path(
-                            &file_stem,
-                            &discovered.media_path,
-                            &library_paths,
-                        );
-                        let (series_nfo, series_images) = if let Some(dir) =
-                            episode.series_dir.as_ref()
-                        {
-                            let cache_key = (dir.clone(), "Series");
-                            if let Some(cached) = tv_folder_local_cache.get(&cache_key) {
-                                cached.clone()
-                            } else {
-                                let discovered_local =
-                                    discover_tv_folder_local_metadata(dir, "Series").await;
-                                tv_folder_local_cache.insert(cache_key, discovered_local.clone());
-                                discovered_local
-                            }
-                        } else {
-                            (None, Vec::new())
-                        };
-                        let (season_nfo, season_images) = if let Some(dir) =
-                            episode.season_dir.as_ref()
-                        {
-                            let cache_key = (dir.clone(), "Season");
-                            if let Some(cached) = tv_folder_local_cache.get(&cache_key) {
-                                cached.clone()
-                            } else {
-                                let discovered_local =
-                                    discover_tv_folder_local_metadata(dir, "Season").await;
-                                tv_folder_local_cache.insert(cache_key, discovered_local.clone());
-                                discovered_local
-                            }
-                        } else {
-                            (None, Vec::new())
-                        };
-                        let series_key = series_scan_key(&episode);
-                        let series = if let Some(series) = scanned_series.get(&series_key) {
-                            series.clone()
-                        } else {
+                    } else {
+                        let (
+                            episode_identity_reset,
+                            touched_tv_series,
+                            requeue_name,
+                            requeue_year,
+                            requeue_type,
+                        ) = if lib.r#type == "tvshows" {
                             // Resolve by the freshly parsed directory identity
                             // on every rescan. Reusing `existing.series_id`
                             // blindly preserves historical parser mistakes and
                             // leaves one physical show split across Series rows.
-                            let resolved = ensure_series_item(
-                                &state.db,
+                            let tv = resolve_tv_episode_hierarchy(
+                                state,
                                 lib.id,
-                                &episode.series_name,
-                                &episode.series_search_name,
-                                episode.year,
-                                episode.series_dir.as_deref(),
-                                series_nfo.as_deref(),
+                                opts,
+                                &file_stem,
+                                &discovered.media_path,
+                                &library_paths,
                                 read_series_local_metadata,
-                            )
-                            .await?;
-                            let series = HierarchyItem {
-                                needs_scrape: resolved.needs_metadata_or_artwork(
-                                    "Series",
-                                    opts,
-                                    &series_images,
-                                    is_incremental_scan,
-                                ),
-                                display_name: Some(if resolved.has_provider_ids {
-                                    resolved
-                                        .display_name
-                                        .clone()
-                                        .unwrap_or_else(|| episode.series_name.clone())
-                                } else {
-                                    episode.series_name.clone()
-                                }),
-                                ..resolved
-                            };
-                            scanned_series.insert(series_key, series.clone());
-                            series
-                        };
-                        let series_display_name = series
-                            .display_name
-                            .clone()
-                            .unwrap_or_else(|| episode.series_name.clone());
-                        let season_key = (series.id, episode.season_number);
-                        let season = if let Some(season) = scanned_seasons.get(&season_key) {
-                            season.clone()
-                        } else {
-                            let resolved = ensure_season_item(
-                                &state.db,
-                                lib.id,
-                                series.id,
-                                &series_display_name,
-                                episode.season_number,
-                                episode.season_dir.as_deref(),
-                            )
-                            .await?;
-                            let season = HierarchyItem {
-                                needs_scrape: resolved.needs_metadata_or_artwork(
-                                    "Season",
-                                    opts,
-                                    &season_images,
-                                    is_incremental_scan,
-                                ),
-                                ..resolved
-                            };
-                            scanned_seasons.insert(season_key, season.clone());
-                            season
-                        };
-                        let season_display_name = season
-                            .display_name
-                            .clone()
-                            .unwrap_or_else(|| season_display_name(episode.season_number));
-                        if refresh_metadata && series.needs_scrape {
-                            queue_series_metadata_item(
+                                is_incremental_scan,
+                                refresh_metadata,
+                                true,
+                                &mut tv_cache,
                                 &mut new_items,
-                                series.id,
-                                episode.series_search_name.clone(),
-                                episode.year,
-                                series.force_title_search,
-                                episode.series_dir.clone(),
-                                series_nfo,
-                                series_images,
                             )
                             .await?;
-                        }
-                        if refresh_metadata && season.needs_scrape {
-                            queue_season_metadata_item(
-                                &mut new_items,
-                                season.id,
-                                season_display_name.clone(),
-                                episode.season_dir.clone(),
-                                season_nfo,
-                                season_images,
+                            let parsed_episode_name = tv
+                                .episode
+                                .episode_title
+                                .clone()
+                                .unwrap_or_else(|| file_stem.to_string());
+                            let managed_extra_patch = json!({
+                                "SeriesName": tv.series_display_name,
+                                "SeasonName": tv.season_display_name,
+                            });
+                            let extra_managed_differs = existing.extra_data.get("SeriesName")
+                                != managed_extra_patch.get("SeriesName")
+                                || existing.extra_data.get("SeasonName")
+                                    != managed_extra_patch.get("SeasonName");
+                            let needs_structure_update = existing.r#type != "Episode"
+                                || existing.parent_id != Some(tv.season.id)
+                                || existing.series_id != Some(tv.series.id)
+                                || existing.season_id != Some(tv.season.id)
+                                || existing.index_number != tv.episode.episode_number
+                                || existing.parent_index_number != tv.episode.season_number
+                                || extra_managed_differs;
+                            let structure_update = if needs_structure_update {
+                                items::update_tv_episode_structure(
+                                    &state.db,
+                                    existing.id,
+                                    tv.season.id,
+                                    tv.series.id,
+                                    tv.season.id,
+                                    tv.episode.episode_number,
+                                    tv.episode.season_number,
+                                    &managed_extra_patch,
+                                )
+                                .await?
+                            } else {
+                                items::EpisodeStructureUpdate::Unchanged
+                            };
+                            (
+                                structure_update == items::EpisodeStructureUpdate::IdentityReset,
+                                Some((tv.series.id, needs_structure_update)),
+                                parsed_episode_name,
+                                tv.episode.year,
+                                "Episode".to_string(),
                             )
-                            .await?;
-                        }
-
-                        let parsed_episode_name = episode
-                            .episode_title
-                            .clone()
-                            .unwrap_or_else(|| file_stem.to_string());
-                        let managed_extra_patch = json!({
-                            "SeriesName": series_display_name,
-                            "SeasonName": season_display_name,
-                        });
-                        let extra_managed_differs = existing.extra_data.get("SeriesName")
-                            != managed_extra_patch.get("SeriesName")
-                            || existing.extra_data.get("SeasonName")
-                                != managed_extra_patch.get("SeasonName");
-                        let needs_structure_update = existing.r#type != "Episode"
-                            || existing.parent_id != Some(season.id)
-                            || existing.series_id != Some(series.id)
-                            || existing.season_id != Some(season.id)
-                            || existing.index_number != episode.episode_number
-                            || existing.parent_index_number != episode.season_number
-                            || extra_managed_differs;
-                        let structure_update = if needs_structure_update {
-                            items::update_tv_episode_structure(
-                                &state.db,
-                                existing.id,
-                                season.id,
-                                series.id,
-                                season.id,
-                                episode.episode_number,
-                                episode.season_number,
-                                &managed_extra_patch,
-                            )
-                            .await?
                         } else {
-                            items::EpisodeStructureUpdate::Unchanged
+                            (
+                                false,
+                                None,
+                                existing.name.clone(),
+                                existing.production_year,
+                                existing.r#type.clone(),
+                            )
                         };
-                        let episode_identity_reset =
-                            structure_update == items::EpisodeStructureUpdate::IdentityReset;
 
                         // 未刮削、未探测、集号/父剧变更拆分，或配置要求的封面仍缺失时重新入队。
                         // ProviderIds 只能说明识别成功，不能说明图片下载也已完成。
@@ -2598,92 +2619,34 @@ pub(crate) async fn run_library_scan(
                                 discovered.nfo_path.is_some(),
                                 !discovered.image_paths.is_empty(),
                             );
-                        if needs_structure_update
-                            || strm_content_changed
-                            || local_file_size_changed
-                            || wants_media_info
+                        if let Some((series_id, needs_structure_update)) = touched_tv_series
+                            && (needs_structure_update
+                                || strm_content_changed
+                                || local_file_size_changed
+                                || wants_media_info)
                         {
-                            touched_series_ids.insert(series.id);
+                            touched_series_ids.insert(series_id);
                         }
                         if wants_media_info || (refresh_metadata && needs_metadata) {
                             debug!("Re-queuing incomplete item: {}", existing.name);
-                            queue_metadata_item_with_local(
-                                &mut new_items,
-                                existing.id,
-                                parsed_episode_name,
-                                episode.year,
-                                "Episode",
-                                Some(discovered.media_path.clone()),
-                                Some(media_read_path.clone()),
-                                discovered.nfo_path.clone(),
-                                discovered.image_paths.clone(),
-                                discovered.mediainfo_sidecar_path.clone(),
-                                true,
-                                strm_content_changed || local_file_size_changed,
-                            )
-                            .await?;
-                        }
-                        continue;
-                    } else {
-                        // ProviderIds 非空不代表图片下载完成；缺少配置要求的封面也要重试。
-                        let has_sibling_sidecar = enhancements.prefer_strm_mediainfo_sidecar
-                            && discovered.mediainfo_sidecar_path.is_some();
-                        let has_sidecar_candidate = has_sibling_sidecar
-                            || (extract_media_info
-                                && enhancements.prefer_strm_mediainfo_sidecar
-                                && central_mediainfo_dir_exists);
-                        let not_scraped = existing.provider_ids == serde_json::json!({});
-                        let not_probed = media_info_requires_background_probe(
-                            &existing.media_streams,
-                            existing.strm_target.as_deref(),
-                            enhancements.extract_remote_strm_media_info,
-                            has_sidecar_candidate,
-                        );
-                        let missing_images = item_needs_image_scrape(
-                            &existing.r#type,
-                            &existing.image_tags,
-                            opts,
-                            &discovered.image_paths,
-                        );
-                        let missing_tvdb_crosswalk = item_needs_tvdb_crosswalk(
-                            &existing.r#type,
-                            &existing.provider_ids,
-                            opts,
-                            tvdb_available,
-                        );
-                        let needs_probe =
-                            not_probed || strm_content_changed || local_file_size_changed;
-                        let wants_media_info = (extract_media_info && needs_probe)
-                            || (has_sibling_sidecar
-                                && (media_streams_are_missing(&existing.media_streams)
-                                    || strm_content_changed
-                                    || local_file_size_changed));
-                        let needs_metadata = existing_item_needs_metadata_refresh(
-                            is_incremental_scan,
-                            not_scraped,
-                            missing_images,
-                            missing_tvdb_crosswalk,
-                            discovered.nfo_path.is_some(),
-                            !discovered.image_paths.is_empty(),
-                        );
-                        if wants_media_info || (refresh_metadata && needs_metadata) {
-                            debug!("Re-queuing incomplete item: {}", existing.name);
-                            let existing_type = existing.r#type.clone();
-                            queue_metadata_item_with_local(
-                                &mut new_items,
-                                existing.id,
-                                existing.name,
-                                existing.production_year,
-                                existing_type,
-                                Some(discovered.media_path.clone()),
-                                Some(media_read_path.clone()),
-                                discovered.nfo_path.clone(),
-                                discovered.image_paths.clone(),
-                                discovered.mediainfo_sidecar_path.clone(),
-                                true,
-                                strm_content_changed || local_file_size_changed,
-                            )
-                            .await?;
+                            new_items
+                                .push(QueuedMetadataItem {
+                                    id: existing.id,
+                                    name: requeue_name,
+                                    year: requeue_year,
+                                    item_type: requeue_type,
+                                    media_path: Some(discovered.media_path.clone()),
+                                    nfo_path: discovered.nfo_path.clone(),
+                                    image_paths: discovered.image_paths.clone(),
+                                    mediainfo_sidecar_path: discovered
+                                        .mediainfo_sidecar_path
+                                        .clone(),
+                                    sibling_sidecar_checked: true,
+                                    force_live_probe: strm_content_changed
+                                        || local_file_size_changed,
+                                    ..Default::default()
+                                })
+                                .await?;
                         }
                         continue;
                     }
@@ -2729,143 +2692,34 @@ pub(crate) async fn run_library_scan(
                 let mut series_name_for_dto = None;
                 let mut season_name_for_dto = None;
                 let (name, year, item_type) = if lib.r#type == "tvshows" {
-                    let episode = parse_episode_name_for_path(
+                    let tv = resolve_tv_episode_hierarchy(
+                        state,
+                        lib.id,
+                        opts,
                         &file_stem,
                         &discovered.media_path,
                         &library_paths,
-                    );
-                    let (series_nfo, series_images) = if let Some(dir) = episode.series_dir.as_ref()
-                    {
-                        let cache_key = (dir.clone(), "Series");
-                        if let Some(cached) = tv_folder_local_cache.get(&cache_key) {
-                            cached.clone()
-                        } else {
-                            let discovered_local =
-                                discover_tv_folder_local_metadata(dir, "Series").await;
-                            tv_folder_local_cache.insert(cache_key, discovered_local.clone());
-                            discovered_local
-                        }
-                    } else {
-                        (None, Vec::new())
-                    };
-                    let (season_nfo, season_images) = if let Some(dir) = episode.season_dir.as_ref()
-                    {
-                        let cache_key = (dir.clone(), "Season");
-                        if let Some(cached) = tv_folder_local_cache.get(&cache_key) {
-                            cached.clone()
-                        } else {
-                            let discovered_local =
-                                discover_tv_folder_local_metadata(dir, "Season").await;
-                            tv_folder_local_cache.insert(cache_key, discovered_local.clone());
-                            discovered_local
-                        }
-                    } else {
-                        (None, Vec::new())
-                    };
-                    let series_key = series_scan_key(&episode);
-                    let series = if let Some(series) = scanned_series.get(&series_key) {
-                        series.clone()
-                    } else {
-                        let resolved = ensure_series_item(
-                            &state.db,
-                            lib.id,
-                            &episode.series_name,
-                            &episode.series_search_name,
-                            episode.year,
-                            episode.series_dir.as_deref(),
-                            series_nfo.as_deref(),
-                            read_series_local_metadata,
-                        )
-                        .await?;
-                        let series = HierarchyItem {
-                            needs_scrape: resolved.needs_metadata_or_artwork(
-                                "Series",
-                                opts,
-                                &series_images,
-                                is_incremental_scan,
-                            ),
-                            ..resolved
-                        };
-                        scanned_series.insert(series_key, series.clone());
-                        series
-                    };
-                    let season_key = (series.id, episode.season_number);
-                    let season = if let Some(season) = scanned_seasons.get(&season_key) {
-                        season.clone()
-                    } else {
-                        let resolved_series_name = series
-                            .display_name
-                            .as_deref()
-                            .unwrap_or(&episode.series_name);
-                        let resolved = ensure_season_item(
-                            &state.db,
-                            lib.id,
-                            series.id,
-                            resolved_series_name,
-                            episode.season_number,
-                            episode.season_dir.as_deref(),
-                        )
-                        .await?;
-                        let season = HierarchyItem {
-                            needs_scrape: resolved.needs_metadata_or_artwork(
-                                "Season",
-                                opts,
-                                &season_images,
-                                is_incremental_scan,
-                            ),
-                            ..resolved
-                        };
-                        scanned_seasons.insert(season_key, season.clone());
-                        season
-                    };
-                    if !skip_enrichment && series.needs_scrape {
-                        queue_series_metadata_item(
-                            &mut new_items,
-                            series.id,
-                            episode.series_search_name.clone(),
-                            episode.year,
-                            series.force_title_search,
-                            episode.series_dir.clone(),
-                            series_nfo,
-                            series_images,
-                        )
-                        .await?;
-                    }
-                    if !skip_enrichment && season.needs_scrape {
-                        queue_season_metadata_item(
-                            &mut new_items,
-                            season.id,
-                            season
-                                .display_name
-                                .clone()
-                                .unwrap_or_else(|| season_display_name(episode.season_number)),
-                            episode.season_dir.clone(),
-                            season_nfo,
-                            season_images,
-                        )
-                        .await?;
-                    }
-                    parent_id = Some(season.id);
-                    series_id = Some(series.id);
-                    season_id = Some(season.id);
-                    index_number = episode.episode_number;
-                    parent_index_number = episode.season_number;
-                    series_name_for_dto = Some(
-                        series
-                            .display_name
-                            .clone()
-                            .unwrap_or_else(|| episode.series_name.clone()),
-                    );
-                    season_name_for_dto = season
-                        .display_name
-                        .clone()
-                        .or_else(|| Some(season_display_name(episode.season_number)));
+                        read_series_local_metadata,
+                        is_incremental_scan,
+                        !skip_enrichment,
+                        false,
+                        &mut tv_cache,
+                        &mut new_items,
+                    )
+                    .await?;
+                    parent_id = Some(tv.season.id);
+                    series_id = Some(tv.series.id);
+                    season_id = Some(tv.season.id);
+                    index_number = tv.episode.episode_number;
+                    parent_index_number = tv.episode.season_number;
+                    series_name_for_dto = Some(tv.series_display_name);
+                    season_name_for_dto = Some(tv.season_display_name);
                     (
-                        episode
+                        tv.episode
                             .episode_title
                             .clone()
                             .unwrap_or_else(|| file_stem.to_string()),
-                        episode.year,
+                        tv.episode.year,
                         "Episode".to_string(),
                     )
                 } else {
@@ -2955,22 +2809,21 @@ pub(crate) async fn run_library_scan(
                         skip_enrichment_new_ids.push(id);
                     }
                 } else {
-                    queue_metadata_item_with_local_flag(
-                        &mut new_items,
-                        id,
-                        name,
-                        year,
-                        item_type,
-                        Some(discovered.media_path.clone()),
-                        Some(media_read_path.clone()),
-                        discovered.nfo_path.clone(),
-                        discovered.image_paths.clone(),
-                        discovered.mediainfo_sidecar_path.clone(),
-                        true,
-                        false,
-                        is_playable_media,
-                    )
-                    .await?;
+                    new_items
+                        .push(QueuedMetadataItem {
+                            id,
+                            name,
+                            year,
+                            item_type,
+                            media_path: Some(discovered.media_path.clone()),
+                            nfo_path: discovered.nfo_path.clone(),
+                            image_paths: discovered.image_paths.clone(),
+                            mediainfo_sidecar_path: discovered.mediainfo_sidecar_path.clone(),
+                            sibling_sidecar_checked: true,
+                            is_new: is_playable_media,
+                            ..Default::default()
+                        })
+                        .await?;
                 }
             }
         }

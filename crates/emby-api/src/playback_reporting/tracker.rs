@@ -85,10 +85,6 @@ impl PlaybackReportingState {
         Ok(fresh)
     }
 
-    pub async fn invalidate_library_assets_cache(&self) {
-        *self.library_assets_cache.write().await = None;
-    }
-
     /// Atomically persists settings and ignored user exclusions in a single
     /// PostgreSQL transaction under a write mutex so concurrent saves cannot
     /// diverge between DB and memory. Emits ordered `SetEnabled(bool)` whenever

@@ -1,6 +1,7 @@
 // Linlang API 客户端
 import { buildSubtitleUploadPayload } from './lib/subtitleUpload'
 import { clearViewCache } from './lib/viewCache'
+import type { LibraryOptions } from './types/library'
 
 const BASE = ''  // 相对路径，生产环境和开发代理都能用
 
@@ -434,6 +435,7 @@ export interface Library {
   ItemId?: string
   PrimaryImageItemId?: string | null
   PrimaryImageTag?: string | null
+  LibraryOptions?: LibraryOptions
 }
 
 export interface LibraryDisplayPreferences {
@@ -474,6 +476,21 @@ export interface UserData {
   Played?: boolean
   PlayedPercentage?: number
   LastPlayedDate?: string
+}
+
+export interface MediaStreamInfo {
+  Type?: string
+  Codec?: string
+  Language?: string
+  Width?: number
+  Height?: number
+  Channels?: number
+  SampleRate?: number
+  AverageFrameRate?: number
+  IsDefault?: boolean
+  IsExternal?: boolean
+  Index?: number
+  Title?: string
 }
 
 export interface BaseItem {
@@ -518,7 +535,7 @@ export interface BaseItem {
   People?: Array<{ Name: string; Role?: string; Type?: string }>
   ProviderIds?: Record<string, string>
   MediaSources?: unknown[]
-  MediaStreams?: Array<Record<string, unknown>>
+  MediaStreams?: MediaStreamInfo[]
   Path?: string
   Container?: string
   Width?: number
@@ -526,6 +543,8 @@ export interface BaseItem {
   Size?: number
   ChildCount?: number
   RecursiveItemCount?: number
+  EndDate?: string
+  Status?: string
   PlaylistItemId?: string
 }
 
@@ -656,7 +675,7 @@ export interface RemoteSubtitle {
   IsHearingImpaired?: boolean
 }
 
-export interface ServerConfiguration {
+export interface ServerConfiguration extends MetadataProviderSettings {
   ServerName: string
   EnableUPnP?: boolean
   PublicPort?: number
@@ -696,21 +715,6 @@ export interface ServerConfiguration {
   EnableCaseSensitiveItemIds?: boolean
   DownloadImagesInAdvance?: boolean
   SaveLocalMetadata?: boolean
-  // TMDB/TVDB keys — 写入时传明文，读取时返回脱敏值
-  TmdbApiKey?: string
-  TvdbApiKey?: string
-  FanartApiKey?: string
-  TmdbApiKeyConfigured?: boolean
-  TvdbApiKeyConfigured?: boolean
-  FanartApiKeyConfigured?: boolean
-  OpenSubtitlesApiKey?: string
-  OpenSubtitlesUsername?: string
-  OpenSubtitlesPassword?: string
-  OpenSubtitlesApiKeyConfigured?: boolean
-  OpenSubtitlesUsernameConfigured?: boolean
-  OpenSubtitlesPasswordConfigured?: boolean
-  // HTTP 代理
-  HttpProxy?: string
   [key: string]: unknown
 }
 
@@ -1224,8 +1228,6 @@ export const api = {
     return summary
   },
 
-  getAuthHeader,
-
   async getInitialSetupStatus(): Promise<InitialSetupStatus> {
     return request('GET', '/Setup/Status')
   },
@@ -1357,14 +1359,6 @@ export const api = {
     if (libraryId) params.set('LibraryId', libraryId)
     const query = params.size > 0 ? `?${params.toString()}` : ''
     return request('POST', `/Library/Refresh${query}`)
-  },
-
-  async uploadLibraryImage(id: string, imageType: string, file: File | Blob) {
-    return requestBytes('POST', `/Items/${id}/Images/${imageType}`, file, file.type || 'application/octet-stream')
-  },
-
-  async deleteLibraryImage(id: string, imageType: string) {
-    return request('DELETE', `/Items/${id}/Images/${imageType}`)
   },
 
   async getItemImages(id: string): Promise<Array<{ ImageType: string; ImageIndex?: number; Width?: number; Height?: number }>> {

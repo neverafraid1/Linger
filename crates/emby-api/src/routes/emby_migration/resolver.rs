@@ -59,18 +59,6 @@ impl SourceMediaDescriptor {
             index_number: s.index_number,
         }
     }
-
-    pub(super) fn from_playlist_member(m: &SourcePlaylistMember) -> Self {
-        Self {
-            source_item_id: m.source_item_id.clone(),
-            item_type: m.item_type.clone(),
-            path: m.path.clone(),
-            provider_ids: m.provider_ids.clone(),
-            series_id: m.series_id.clone(),
-            parent_index_number: m.parent_index_number,
-            index_number: m.index_number,
-        }
-    }
 }
 
 /// Batch-populates parent Series `ProviderIds` for any Season/Episode
@@ -144,24 +132,57 @@ fn pick_unambiguous_tv_child(
 }
 
 /// Resolves parent Series trusted provider pairs for a Season/Episode,
-/// preferring the parent Series object in `series_provider_cache` and falling
-/// back to the child's own `TmdbSeries` tag (matching `derive_entity_user_data_keys`).
-fn effective_series_provider_pairs(
-    d: &SourceMediaDescriptor,
-    series_provider_cache: &HashMap<String, Value>,
+/// preferring the parent Series object and falling back to the child's own
+/// `TmdbSeries` tag (matching `derive_entity_user_data_keys`).
+fn series_provider_pairs_from_value(
+    item_provider_ids: &Value,
+    series_pids: Option<&Value>,
 ) -> Vec<(String, String)> {
-    if let Some(sid) = &d.series_id
-        && let Some(series_pids) = series_provider_cache.get(sid)
-    {
+    if let Some(series_pids) = series_pids {
         let pairs = trusted_provider_pairs_from_json(series_pids);
         if !pairs.is_empty() {
             return pairs;
         }
     }
-    if let Some(tmdb_series) = provider_id(&d.provider_ids, "TmdbSeries") {
+    if let Some(tmdb_series) = provider_id(item_provider_ids, "TmdbSeries") {
         return vec![("tmdb".to_owned(), tmdb_series.to_ascii_lowercase())];
     }
     Vec::new()
+}
+
+fn effective_series_provider_pairs(
+    d: &SourceMediaDescriptor,
+    series_provider_cache: &HashMap<String, Value>,
+) -> Vec<(String, String)> {
+    let series_pids = d
+        .series_id
+        .as_ref()
+        .and_then(|sid| series_provider_cache.get(sid));
+    series_provider_pairs_from_value(&d.provider_ids, series_pids)
+}
+
+fn lookup_direct_provider_candidates(
+    d: &SourceMediaDescriptor,
+    item_trusted: &[(String, String)],
+    provider_map: &HashMap<(String, String, String), Vec<MigrationMediaCandidate>>,
+    preferred_libraries: &HashSet<Uuid>,
+) -> (bool, Option<Uuid>) {
+    let mut combined = Vec::new();
+    for (prov, ext) in item_trusted {
+        if let Some(cands) = provider_map.get(&(d.item_type.clone(), prov.clone(), ext.clone())) {
+            combined.extend(cands.iter().cloned());
+        }
+    }
+    if combined.is_empty() {
+        return (false, None);
+    }
+    let matched = pick_unambiguous_candidate(
+        &combined,
+        &d.item_type,
+        &d.provider_ids,
+        preferred_libraries,
+    );
+    (true, matched)
 }
 
 /// Resolves a batch of source Emby items into [`ResolvedMediaRef`] aligned 1:1
@@ -323,23 +344,12 @@ pub(super) async fn resolve_media_batch(
         let mut local_provider_match = None;
         match d.item_type.as_str() {
             "Movie" | "Series" => {
-                let mut combined = Vec::new();
-                for (prov, ext) in &item_trusted {
-                    if let Some(cands) =
-                        provider_map.get(&(d.item_type.clone(), prov.clone(), ext.clone()))
-                    {
-                        combined.extend(cands.iter().cloned());
-                    }
-                }
-                if !combined.is_empty() {
-                    had_provider_candidates = true;
-                    local_provider_match = pick_unambiguous_candidate(
-                        &combined,
-                        &d.item_type,
-                        &d.provider_ids,
-                        &preferred_libraries,
-                    );
-                }
+                (had_provider_candidates, local_provider_match) = lookup_direct_provider_candidates(
+                    d,
+                    &item_trusted,
+                    &provider_map,
+                    &preferred_libraries,
+                );
             }
             "Season" | "Episode" => {
                 let series_pairs = effective_series_provider_pairs(d, series_provider_cache);
@@ -372,23 +382,13 @@ pub(super) async fn resolve_media_batch(
                         );
                     }
                 } else {
-                    let mut combined = Vec::new();
-                    for (prov, ext) in &item_trusted {
-                        if let Some(cands) =
-                            provider_map.get(&(d.item_type.clone(), prov.clone(), ext.clone()))
-                        {
-                            combined.extend(cands.iter().cloned());
-                        }
-                    }
-                    if !combined.is_empty() {
-                        had_provider_candidates = true;
-                        local_provider_match = pick_unambiguous_candidate(
-                            &combined,
-                            &d.item_type,
-                            &d.provider_ids,
+                    (had_provider_candidates, local_provider_match) =
+                        lookup_direct_provider_candidates(
+                            d,
+                            &item_trusted,
+                            &provider_map,
                             &preferred_libraries,
                         );
-                    }
                 }
             }
             _ => {}
@@ -446,18 +446,7 @@ pub(super) fn build_deferred_provider_ref(
     let item_providers = trusted_provider_pairs_from_json(&d.provider_ids);
     let lookup_providers = match d.item_type.as_str() {
         "Movie" | "Series" => item_providers.clone(),
-        "Season" | "Episode" => {
-            let from_series = series_pids
-                .map(trusted_provider_pairs_from_json)
-                .unwrap_or_default();
-            if !from_series.is_empty() {
-                from_series
-            } else if let Some(tmdb_series) = provider_id(&d.provider_ids, "TmdbSeries") {
-                vec![("tmdb".to_owned(), tmdb_series.to_ascii_lowercase())]
-            } else {
-                Vec::new()
-            }
-        }
+        "Season" | "Episode" => series_provider_pairs_from_value(&d.provider_ids, series_pids),
         _ => Vec::new(),
     };
     Some(ResolvedMediaRef::DeferredProviderKey {

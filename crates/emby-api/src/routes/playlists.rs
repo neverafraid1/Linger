@@ -614,17 +614,7 @@ async fn get_add_to_playlist_info(
     Query(query): Query<AddToPlaylistInfoQuery>,
 ) -> AppResult<impl IntoResponse> {
     let playlist_id = parse_playlist_id(&state, &id).await?;
-    let playlist = emby_db::repo::playlists::get_by_id(&state.db, playlist_id)
-        .await?
-        .ok_or_else(|| AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Object reference not set to an instance of an object.".into(),
-        })?;
-    if !auth.is_admin && auth.user_id != playlist.user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's playlist".into(),
-        ));
-    }
+    require_playlist_access(&state, &auth, playlist_id).await?;
 
     let entries = emby_db::repo::playlists::get_items(&state.db, playlist_id).await?;
     let existing_keys: std::collections::HashSet<String> =

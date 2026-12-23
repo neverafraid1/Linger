@@ -49,16 +49,6 @@ impl HardwareAcceleration {
         }
     }
 
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "nvenc" => Some(Self::Nvenc),
-            "qsv" => Some(Self::Qsv),
-            "vaapi" => Some(Self::Vaapi),
-            "videotoolbox" => Some(Self::VideoToolbox),
-            _ => None,
-        }
-    }
-
     pub fn encoder_for(self, codec: &str) -> Option<&'static str> {
         match (self, codec) {
             (Self::Nvenc, "h264") => Some("h264_nvenc"),
@@ -237,10 +227,6 @@ mod tests {
             Some("av1_nvenc")
         );
         assert_eq!(HardwareAcceleration::Qsv.encoder_for("vp9"), None);
-        assert_eq!(
-            HardwareAcceleration::parse("VAAPI"),
-            Some(HardwareAcceleration::Vaapi)
-        );
     }
 
     #[test]

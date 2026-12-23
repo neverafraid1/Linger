@@ -70,6 +70,7 @@ impl ScanTarget {
 }
 
 /// Recursively scan a directory for media files.
+#[cfg(test)]
 pub async fn scan_directory(
     root: &Path,
     semaphore: Arc<Semaphore>,
@@ -89,35 +90,6 @@ pub async fn scan_directory(
     )
     .await;
     Ok(result)
-}
-
-/// Stream discovered entries through a bounded channel instead of retaining an
-/// entire library in memory.  The returned result contains counters and scan
-/// errors only; every media item has been sent to `sender` before it returns.
-pub async fn scan_directories_stream_with_options(
-    paths: &[PathBuf],
-    semaphore: Arc<Semaphore>,
-    options: &ScanOptions,
-    sender: &mpsc::Sender<DiscoveredItem>,
-) -> AppResult<ScanResult> {
-    scan_directories_stream_with_options_cancelable(paths, semaphore, options, sender, None).await
-}
-
-/// Cancel-aware variant of [`scan_directories_stream_with_options`].
-pub async fn scan_directories_stream_with_options_cancelable(
-    paths: &[PathBuf],
-    semaphore: Arc<Semaphore>,
-    options: &ScanOptions,
-    sender: &mpsc::Sender<DiscoveredItem>,
-    cancel_rx: Option<watch::Receiver<bool>>,
-) -> AppResult<ScanResult> {
-    let targets: Vec<ScanTarget> = paths
-        .iter()
-        .cloned()
-        .map(ScanTarget::RecursiveDir)
-        .collect();
-    scan_targets_stream_with_options_cancelable(&targets, semaphore, options, sender, cancel_rx)
-        .await
 }
 
 /// Cancel-aware streaming scan supporting both recursive and shallow directory targets.
@@ -149,32 +121,6 @@ pub async fn scan_targets_stream_with_options_cancelable(
             break;
         }
     }
-    Ok(combined)
-}
-
-/// Scan multiple directories with explicit options.
-pub async fn scan_directories_with_options(
-    paths: &[PathBuf],
-    semaphore: Arc<Semaphore>,
-    options: &ScanOptions,
-) -> AppResult<ScanResult> {
-    let mut combined = ScanResult::default();
-
-    for path in paths {
-        match scan_directory(path, Arc::clone(&semaphore), options).await {
-            Ok(mut r) => {
-                combined.items.append(&mut r.items);
-                combined.total_files_scanned += r.total_files_scanned;
-                combined.errors.append(&mut r.errors);
-            }
-            Err(e) => {
-                combined
-                    .errors
-                    .push(format!("Error scanning {}: {e}", path.display()));
-            }
-        }
-    }
-
     Ok(combined)
 }
 
@@ -725,13 +671,14 @@ mod tests {
         std::fs::write(root.join("Two.mkv"), "").unwrap();
 
         let (sender, mut receiver) = mpsc::channel(1);
-        let paths = vec![root];
+        let targets = vec![ScanTarget::RecursiveDir(root)];
         let task = tokio::spawn(async move {
-            scan_directories_stream_with_options(
-                &paths,
+            scan_targets_stream_with_options_cancelable(
+                &targets,
                 Arc::new(Semaphore::new(2)),
                 &ScanOptions::default(),
                 &sender,
+                None,
             )
             .await
             .unwrap()
@@ -758,11 +705,15 @@ mod tests {
         let (sender, receiver) = mpsc::channel(1);
         drop(receiver);
 
-        let result = scan_directories_stream_with_options(
-            &[root, missing_second_root],
+        let result = scan_targets_stream_with_options_cancelable(
+            &[
+                ScanTarget::RecursiveDir(root),
+                ScanTarget::RecursiveDir(missing_second_root),
+            ],
             Arc::new(Semaphore::new(2)),
             &ScanOptions::default(),
             &sender,
+            None,
         )
         .await
         .unwrap();

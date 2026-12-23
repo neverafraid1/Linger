@@ -197,7 +197,6 @@ fn build_api_routes() -> Router<ApiState> {
         .merge(routes::enhancements::router())
         .merge(routes::clouddrive::router())
         .merge(routes::emby_migration::router())
-        .merge(routes::activity::router())
         .merge(routes::backup::router())
         .merge(routes::playlists::router())
         .merge(routes::collections::router())

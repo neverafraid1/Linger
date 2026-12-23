@@ -185,12 +185,13 @@ fn local_media_source_name_keeps_literal_percent_sequences() {
 
 #[test]
 fn intro_queue_accepts_emby_guid_or_numeric_item_ids() {
-    assert!(intro_queue_item_id_is_valid("13"));
-    assert!(intro_queue_item_id_is_valid("-1"));
-    assert!(intro_queue_item_id_is_valid(
+    use crate::middleware::public_ids::is_well_formed_media_resource_id;
+    assert!(is_well_formed_media_resource_id("13"));
+    assert!(is_well_formed_media_resource_id("-1"));
+    assert!(is_well_formed_media_resource_id(
         "00000000-0000-0000-0000-000000000000"
     ));
-    assert!(!intro_queue_item_id_is_valid("not-an-item"));
+    assert!(!is_well_formed_media_resource_id("not-an-item"));
 }
 
 #[test]

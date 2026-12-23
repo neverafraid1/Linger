@@ -24,7 +24,7 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::state::ApiState;
+use crate::state::{ApiState, WsConnectionGuard};
 use crate::{middleware::auth::AuthenticatedUser, routes::sessions::subscribe_sessions};
 use tokio::sync::broadcast;
 
@@ -40,8 +40,6 @@ pub fn router() -> Router<ApiState> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct WsQuery {
-    #[serde(alias = "api_key", alias = "ApiKey")]
-    api_key: Option<String>,
     #[serde(alias = "DeviceId", alias = "deviceid")]
     device_id: Option<String>,
 }
@@ -52,38 +50,19 @@ async fn ws_handler(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<WsQuery>,
 ) -> impl IntoResponse {
-    let api_key = q.api_key.unwrap_or_default();
     let device_id = q
         .device_id
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| auth.device_id.clone());
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state, auth, api_key, device_id))
-}
-
-/// Atomically unregisters this WebSocket connection only if it is still the
-/// active connection for `session_id`, even when the connection task is aborted.
-/// Deliberately does NOT hold a `broadcast::Sender` clone so external eviction
-/// from `state.ws_connections` immediately closes `session_rx`.
-struct WsConnectionGuard {
-    state: ApiState,
-    session_id: String,
-    connection_id: u64,
-}
-
-impl Drop for WsConnectionGuard {
-    fn drop(&mut self) {
-        self.state
-            .unregister_ws_connection(&self.session_id, self.connection_id);
-    }
+    ws.on_upgrade(move |socket| handle_socket(socket, state, auth, device_id))
 }
 
 async fn handle_socket(
     mut socket: WebSocket,
     state: ApiState,
     auth: AuthenticatedUser,
-    _api_key: String,
     device_id: String,
 ) {
     info!("WebSocket connected: device={device_id}");
@@ -109,11 +88,7 @@ async fn handle_socket(
         device_id.clone(),
         &auth.token,
     );
-    let _connection_guard = WsConnectionGuard {
-        state: state.clone(),
-        session_id,
-        connection_id,
-    };
+    let _connection_guard = WsConnectionGuard::new(state.clone(), session_id, connection_id);
 
     let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
     ping_interval.tick().await; // 跳过第一次立即触发

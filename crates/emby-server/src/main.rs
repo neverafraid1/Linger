@@ -468,7 +468,6 @@ async fn main() {
         library_scan_rx,
         app_state.clone(),
         Arc::clone(&scrobble_state),
-        &config,
         worker_shutdown_rx.clone(),
     )
     .await;

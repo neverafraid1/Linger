@@ -30,11 +30,11 @@ pub fn router() -> Router<ApiState> {
         .route("/Encoding/ToneMapOptions", get(get_tone_map_options))
         .route(
             "/Encoding/FullToneMapOptions",
-            get(get_full_tone_map_options).post(update_full_tone_map_options),
+            get(get_full_tone_map_options).post(update_tone_map_options),
         )
         .route(
             "/Encoding/PublicToneMapOptions",
-            get(get_public_tone_map_options).post(update_public_tone_map_options),
+            get(get_public_tone_map_options).post(update_tone_map_options),
         )
         .route(
             "/Encoding/SubtitleOptions",
@@ -108,22 +108,14 @@ async fn update_ffmpeg_options(
     if body.is_empty() {
         return Err(codec_not_found_error());
     }
-    let body: Value = serde_json::from_slice(&body)
-        .map_err(|_| encoding_type_error("FfmpegConfiguration", &body))?;
-    let Some(_object) = body.as_object() else {
-        let serialized = body.to_string();
-        return Err(encoding_type_error(
-            "FfmpegConfiguration",
-            serialized.as_bytes(),
-        ));
-    };
+    let _object = parse_encoding_json_object(&body, "FfmpegConfiguration")?;
 
     // Paths and process environment are supplied exclusively by the container image.
     // Accept the Emby-compatible payload, but never persist deployment overrides.
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn ffmpeg_caption(caption: &str) -> Value {
+fn encoding_caption(caption: &str) -> Value {
     json!({
         "Caption": caption,
         "IsVisible": true,
@@ -133,16 +125,16 @@ fn ffmpeg_caption(caption: &str) -> Value {
 
 fn ffmpeg_linux_variables_defaults() -> Value {
     json!({
-        "Caption1": ffmpeg_caption("LD_LIBRARY_PATH"),
+        "Caption1": encoding_caption("LD_LIBRARY_PATH"),
         "UseCustomLdLibraryPath": false,
         "OriginalLdLibraryPath": std::env::var("LD_LIBRARY_PATH").unwrap_or_default(),
-        "Caption2": ffmpeg_caption("LIBVA_DRIVERS_PATH"),
+        "Caption2": encoding_caption("LIBVA_DRIVERS_PATH"),
         "UseCustomLibVaDriversPath": false,
         "OriginalLibVaDriversPath": std::env::var("LIBVA_DRIVERS_PATH").unwrap_or_default(),
-        "Caption3": ffmpeg_caption("LIBVA_DRIVER_NAME"),
+        "Caption3": encoding_caption("LIBVA_DRIVER_NAME"),
         "UseCustomLibVaDriverName": false,
         "CustomLibVaDriverName": "iHD",
-        "Caption4": ffmpeg_caption("OCL_ICD_VENDORS"),
+        "Caption4": encoding_caption("OCL_ICD_VENDORS"),
         "UseCustomOclIcdVendors": false,
         "OriginalOclIcdVendors": std::env::var("OCL_ICD_VENDORS").unwrap_or_default(),
         "EditorTitle": "Linux Variables",
@@ -161,14 +153,14 @@ fn ffmpeg_options_defaults() -> Value {
             "StatusText": "",
             "CanHideInCompactView": false
         },
-        "Caption1": ffmpeg_caption("FFMPEG"),
+        "Caption1": encoding_caption("FFMPEG"),
         "UseCustomEncoderPath": false,
-        "Caption2": ffmpeg_caption("FFPROBE"),
+        "Caption2": encoding_caption("FFPROBE"),
         "UseCustomProbePath": false,
-        "Caption3": ffmpeg_caption("FFDETECT"),
+        "Caption3": encoding_caption("FFDETECT"),
         "UseCustomDetectPath": false,
         "EnvironmentVariables": [],
-        "CodecsCaption": ffmpeg_caption("Codec Visibility"),
+        "CodecsCaption": encoding_caption("Codec Visibility"),
         "ShowD3D9CodecVariants": false,
         "EditorTitle": "FFmpeg Options",
         "LinuxVariables": ffmpeg_linux_variables_defaults(),
@@ -202,19 +194,19 @@ fn ffmpeg_editor_root() -> Value {
         "EditorItems": [
             ffmpeg_status_editor_item(),
             ffmpeg_caption_editor_item("Caption1", "Caption1"),
-            ffmpeg_boolean_editor_item("UseCustomEncoderPath", "Use custom ffmpeg path", false),
-            ffmpeg_path_editor_item("CustomEncoderPath", "Custom ffmpeg path", false),
+            ffmpeg_boolean_editor_item("UseCustomEncoderPath", "Use custom ffmpeg path"),
+            ffmpeg_path_editor_item("CustomEncoderPath", "Custom ffmpeg path"),
             ffmpeg_readonly_editor_item("OriginalEncoderPath", "ffmpeg path"),
             ffmpeg_caption_editor_item("Caption2", "Caption2"),
-            ffmpeg_boolean_editor_item("UseCustomProbePath", "Use custom ffprobe path", false),
-            ffmpeg_path_editor_item("CustomProbePath", "Custom ffprobe path", false),
+            ffmpeg_boolean_editor_item("UseCustomProbePath", "Use custom ffprobe path"),
+            ffmpeg_path_editor_item("CustomProbePath", "Custom ffprobe path"),
             ffmpeg_readonly_editor_item("OriginalProbePath", "ffprobe path"),
             ffmpeg_caption_editor_item("Caption3", "Caption3"),
-            ffmpeg_boolean_editor_item("UseCustomDetectPath", "Use custom ffdetect path", false),
-            ffmpeg_path_editor_item("CustomDetectPath", "Custom ffdetect path", false),
+            ffmpeg_boolean_editor_item("UseCustomDetectPath", "Use custom ffdetect path"),
+            ffmpeg_path_editor_item("CustomDetectPath", "Custom ffdetect path"),
             ffmpeg_readonly_editor_item("OriginalDetectPath", "ffdetect path"),
             ffmpeg_caption_editor_item("CodecsCaption", "Codecs Caption"),
-            ffmpeg_editor_item("Boolean", "ShowD3D9CodecVariants", "Show D3D9 Codec Variants", false, false, "Some codec variants are not shown by default. If you have an old CPU or GPU which doesn't support D3D11, you could try to activate this to show those older codec versions."),
+            ffmpeg_editor_item("Boolean", "ShowD3D9CodecVariants", "Show D3D9 Codec Variants", false, "Some codec variants are not shown by default. If you have an old CPU or GPU which doesn't support D3D11, you could try to activate this to show those older codec versions."),
             ffmpeg_linux_variables_editor_item()
         ],
         "EditorType": "Group",
@@ -229,19 +221,19 @@ fn ffmpeg_editor_root() -> Value {
 }
 
 fn ffmpeg_status_editor_item() -> Value {
-    ffmpeg_editor_item("StatusItem", "Warning", "Warning", false, true, "")
+    ffmpeg_editor_item("StatusItem", "Warning", "Warning", true, "")
 }
 
 fn ffmpeg_caption_editor_item(name: &str, display_name: &str) -> Value {
-    ffmpeg_editor_item("CaptionItem", name, display_name, false, true, "")
+    ffmpeg_editor_item("CaptionItem", name, display_name, true, "")
 }
 
-fn ffmpeg_boolean_editor_item(name: &str, display_name: &str, advanced: bool) -> Value {
-    ffmpeg_editor_item("Boolean", name, display_name, advanced, false, "")
+fn ffmpeg_boolean_editor_item(name: &str, display_name: &str) -> Value {
+    ffmpeg_editor_item("Boolean", name, display_name, false, "")
 }
 
-fn ffmpeg_path_editor_item(name: &str, display_name: &str, advanced: bool) -> Value {
-    ffmpeg_editor_item("FilePath", name, display_name, advanced, true, "")
+fn ffmpeg_path_editor_item(name: &str, display_name: &str) -> Value {
+    ffmpeg_editor_item("FilePath", name, display_name, true, "")
 }
 
 fn ffmpeg_readonly_editor_item(name: &str, display_name: &str) -> Value {
@@ -264,7 +256,6 @@ fn ffmpeg_editor_item(
     editor_type: &str,
     name: &str,
     display_name: &str,
-    advanced: bool,
     allow_empty: bool,
     description: &str,
 ) -> Value {
@@ -274,7 +265,7 @@ fn ffmpeg_editor_item(
         "Id": name,
         "AllowEmpty": allow_empty,
         "IsReadOnly": false,
-        "IsAdvanced": advanced,
+        "IsAdvanced": false,
         "DisplayName": display_name,
         "Description": description,
         "FeatureRequiresPremiere": false
@@ -366,25 +357,6 @@ async fn get_full_tone_map_options(
     Ok(tone_map_options_container(&state).await?)
 }
 
-async fn update_full_tone_map_options(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    body: Bytes,
-) -> AppResult<impl IntoResponse> {
-    let defaults = tone_map_options_defaults();
-    save_encoding_options(
-        &state,
-        &auth,
-        "encoding_tone_map_options",
-        &defaults,
-        "ToneMapOptions",
-        "toneMapOptions",
-        &body,
-    )
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 async fn get_public_tone_map_options(
     State(state): State<ApiState>,
     Extension(_auth): Extension<AuthenticatedUser>,
@@ -392,7 +364,7 @@ async fn get_public_tone_map_options(
     Ok(tone_map_options_container(&state).await?)
 }
 
-async fn update_public_tone_map_options(
+async fn update_tone_map_options(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     body: Bytes,
@@ -423,7 +395,7 @@ async fn get_subtitle_options(
         "SubtitleOptions",
         options,
         defaults,
-        editor_root("SubtitleOptions", "Subtitles", Some("")),
+        editor_root("SubtitleOptions", "Subtitles"),
     )))
 }
 
@@ -471,10 +443,10 @@ fn subtitle_options_defaults() -> Value {
             "EnableTextMod2": false,
             "FeatureRequiresPremiere": false,
             "IsNewItem": false,
-            "LabelCensor": subtitle_caption("Profanity filter"),
-            "LabelSpeakerName": subtitle_caption("Display speaker names"),
-            "LabelTextMod1": subtitle_caption("Text modification"),
-            "LabelTextMod2": subtitle_caption(" "),
+            "LabelCensor": encoding_caption("Profanity filter"),
+            "LabelSpeakerName": encoding_caption("Display speaker names"),
+            "LabelTextMod1": encoding_caption("Text modification"),
+            "LabelTextMod2": encoding_caption(" "),
             "OptionsCensor": {
                 "CensorChar": "*",
                 "CensorMode": "KeepFirstLast",
@@ -504,14 +476,6 @@ fn subtitle_options_defaults() -> Value {
             "OcrMode": "Default",
             "SelectedOcrFeatures": "Halign,Valign,Bold,Italic,Underline,Font,Fontsize,Color,Outlinecolor"
         }
-    })
-}
-
-fn subtitle_caption(caption: &str) -> Value {
-    json!({
-        "CanHideInCompactView": false,
-        "Caption": caption,
-        "IsVisible": true
     })
 }
 
@@ -617,9 +581,10 @@ fn edit_object_container(
     })
 }
 
-fn editor_root(id: &str, display_name: &str, description: Option<&str>) -> Value {
-    let mut root = json!({
+fn editor_root(id: &str, display_name: &str) -> Value {
+    json!({
         "AllowEmpty": false,
+        "Description": "",
         "DisplayName": display_name,
         "EditorItems": [],
         "EditorType": "Group",
@@ -630,11 +595,7 @@ fn editor_root(id: &str, display_name: &str, description: Option<&str>) -> Value
         "Name": id,
         "PostbackActions": [],
         "PropertyConditions": []
-    });
-    if let Some(description) = description {
-        root["Description"] = json!(description);
-    }
-    root
+    })
 }
 
 fn tone_map_visibility() -> Value {
@@ -678,7 +639,7 @@ async fn tone_map_options_container(state: &ApiState) -> AppResult<Json<Value>> 
         "ToneMapOptions",
         options,
         defaults,
-        editor_root("ToneMapOptions", "Tone Mapping", Some("")),
+        editor_root("ToneMapOptions", "Tone Mapping"),
     )))
 }
 
@@ -830,6 +791,21 @@ fn json_value_kind(value: &Value) -> &'static str {
     }
 }
 
+fn parse_encoding_json_object(
+    body: &[u8],
+    type_name: &str,
+) -> AppResult<serde_json::Map<String, Value>> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| encoding_type_error(type_name, body))?;
+    match value {
+        Value::Object(object) => Ok(object),
+        other => {
+            let serialized = other.to_string();
+            Err(encoding_type_error(type_name, serialized.as_bytes()))
+        }
+    }
+}
+
 async fn save_encoding_options(
     state: &ApiState,
     auth: &AuthenticatedUser,
@@ -846,29 +822,14 @@ async fn save_encoding_options(
             message: format!("SetOptions (Parameter '{parameter_name}')"),
         });
     }
-    let body: Value =
-        serde_json::from_slice(body).map_err(|_| encoding_type_error(type_name, body))?;
-    let Some(object) = body.as_object() else {
-        let serialized = body.to_string();
-        return Err(encoding_type_error(type_name, serialized.as_bytes()));
-    };
-    let encoded = serde_json::to_string(&filtered_encoding_options(defaults, object))
-        .map_err(|error| AppError::InternalError(error.to_string()))?;
-    emby_db::repo::settings::set(&state.db, setting_key, &encoded).await
-}
-
-fn filtered_encoding_options(defaults: &Value, supplied: &serde_json::Map<String, Value>) -> Value {
-    let mut stored = serde_json::Map::new();
-    for key in defaults
+    let object = parse_encoding_json_object(body, type_name)?;
+    let allowed_keys = defaults
         .as_object()
         .into_iter()
-        .flat_map(|fields| fields.keys())
-    {
-        if let Some(value) = supplied.get(key) {
-            stored.insert(key.clone(), value.clone());
-        }
-    }
-    Value::Object(stored)
+        .flat_map(|fields| fields.keys().map(String::as_str));
+    let encoded = serde_json::to_string(&filtered_encoding_fields(allowed_keys, &object))
+        .map_err(|error| AppError::InternalError(error.to_string()))?;
+    emby_db::repo::settings::set(&state.db, setting_key, &encoded).await
 }
 
 fn encoding_type_error(type_name: &str, body: &[u8]) -> AppError {
@@ -1046,31 +1007,23 @@ async fn save_codec_parameters(
             message: "Value cannot be null. (Parameter 'encoderParameters')".into(),
         });
     }
-    let body: Value = serde_json::from_slice(body)
-        .map_err(|_| encoding_type_error(definition.type_name, body))?;
-    let Some(object) = body.as_object() else {
-        let serialized = body.to_string();
-        return Err(encoding_type_error(
-            definition.type_name,
-            serialized.as_bytes(),
-        ));
-    };
+    let object = parse_encoding_json_object(body, definition.type_name)?;
     let encoded = serde_json::to_string(&filtered_encoding_fields(
-        definition.persisted_fields,
-        object,
+        definition.persisted_fields.iter().copied(),
+        &object,
     ))
     .map_err(|error| AppError::InternalError(error.to_string()))?;
     emby_db::repo::settings::set(&state.db, definition.setting_key, &encoded).await
 }
 
-fn filtered_encoding_fields(
-    allowed_fields: &[&str],
+fn filtered_encoding_fields<'a>(
+    allowed_fields: impl IntoIterator<Item = &'a str>,
     supplied: &serde_json::Map<String, Value>,
 ) -> Value {
     let mut stored = serde_json::Map::new();
     for field in allowed_fields {
-        if let Some(value) = supplied.get(*field) {
-            stored.insert((*field).into(), value.clone());
+        if let Some(value) = supplied.get(field) {
+            stored.insert(field.into(), value.clone());
         }
     }
     Value::Object(stored)
@@ -1700,10 +1653,16 @@ mod tests {
     #[test]
     fn encoding_updates_only_keep_root_known_fields() {
         let defaults = tone_map_options_defaults();
+        let allowed_keys: Vec<&str> = defaults
+            .as_object()
+            .expect("defaults object")
+            .keys()
+            .map(String::as_str)
+            .collect();
         let partial = json!({"EnableSoftwareToneMapping": true});
         let partial_fields = partial.as_object().expect("partial object");
         assert_eq!(
-            filtered_encoding_options(&defaults, partial_fields),
+            filtered_encoding_fields(allowed_keys.iter().copied(), partial_fields),
             json!({"EnableSoftwareToneMapping": true})
         );
 
@@ -1713,7 +1672,7 @@ mod tests {
         });
         let editor_fields = editor_container.as_object().expect("editor container");
         assert_eq!(
-            filtered_encoding_options(&defaults, editor_fields),
+            filtered_encoding_fields(allowed_keys.iter().copied(), editor_fields),
             json!({})
         );
     }

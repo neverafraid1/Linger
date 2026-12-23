@@ -10,7 +10,6 @@ use emby_core::error::{AppError, AppResult};
 use emby_db::repo::items::ItemQuery;
 use emby_dto::base_item::{BaseItemDto, BaseItemPerson};
 use serde_json::{Map, Value, json};
-use sha2::Digest;
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
@@ -28,7 +27,7 @@ use super::query::{
     root_total_record_count,
 };
 use super::user_data::{
-    apply_user_download_policy_to_items, attach_user_data_to_items, collection_user_data,
+    apply_user_download_policy_to_items, attach_user_data_to_items, default_user_data_with_favorite,
 };
 use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::access::{parse_emby_path_user_id, visible_library_ids};
@@ -459,6 +458,33 @@ pub(super) fn looks_like_season_folder(name: &str) -> bool {
                 .is_some_and(|c| c.is_ascii_digit()))
 }
 
+async fn resolve_tv_folder_ids(
+    state: &ApiState,
+    candidates: &[(i64, &str)],
+) -> AppResult<(HashMap<i64, Uuid>, Vec<Uuid>, Vec<Uuid>)> {
+    let mut public_ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
+    public_ids.sort_unstable();
+    public_ids.dedup();
+    let item_ids =
+        emby_db::repo::public_ids::resolve_media_versions(&state.db, &public_ids).await?;
+    let mut series_ids: Vec<Uuid> = Vec::new();
+    let mut season_ids: Vec<Uuid> = Vec::new();
+    for (id, item_type) in candidates {
+        if let Some(&item_id) = item_ids.get(id) {
+            if *item_type == "Series" {
+                series_ids.push(item_id);
+            } else {
+                season_ids.push(item_id);
+            }
+        }
+    }
+    series_ids.sort_unstable();
+    series_ids.dedup();
+    season_ids.sort_unstable();
+    season_ids.dedup();
+    Ok((item_ids, series_ids, season_ids))
+}
+
 pub(super) async fn attach_folder_runtime_ticks(
     state: &ApiState,
     items: &mut [BaseItemDto],
@@ -475,24 +501,7 @@ pub(super) async fn attach_folder_runtime_ticks(
     if candidates.is_empty() {
         return Ok(());
     }
-    let public_ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
-    let item_ids =
-        emby_db::repo::public_ids::resolve_media_versions(&state.db, &public_ids).await?;
-    let mut series_ids: Vec<Uuid> = Vec::new();
-    let mut season_ids: Vec<Uuid> = Vec::new();
-    for (id, item_type) in &candidates {
-        if let Some(&item_id) = item_ids.get(id) {
-            if *item_type == "Series" {
-                series_ids.push(item_id);
-            } else {
-                season_ids.push(item_id);
-            }
-        }
-    }
-    series_ids.sort_unstable();
-    series_ids.dedup();
-    season_ids.sort_unstable();
-    season_ids.dedup();
+    let (item_ids, series_ids, season_ids) = resolve_tv_folder_ids(state, &candidates).await?;
     if series_ids.is_empty() && season_ids.is_empty() {
         return Ok(());
     }
@@ -534,26 +543,7 @@ pub(crate) async fn attach_tv_folder_counts(
     if candidates.is_empty() {
         return Ok(());
     }
-    let mut public_ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
-    public_ids.sort_unstable();
-    public_ids.dedup();
-    let item_ids =
-        emby_db::repo::public_ids::resolve_media_versions(&state.db, &public_ids).await?;
-    let mut series_ids: Vec<Uuid> = Vec::new();
-    let mut season_ids: Vec<Uuid> = Vec::new();
-    for (id, item_type) in &candidates {
-        if let Some(&item_id) = item_ids.get(id) {
-            if *item_type == "Series" {
-                series_ids.push(item_id);
-            } else {
-                season_ids.push(item_id);
-            }
-        }
-    }
-    series_ids.sort_unstable();
-    series_ids.dedup();
-    season_ids.sort_unstable();
-    season_ids.dedup();
+    let (item_ids, series_ids, season_ids) = resolve_tv_folder_ids(state, &candidates).await?;
     if series_ids.is_empty() && season_ids.is_empty() {
         return Ok(());
     }
@@ -1122,69 +1112,49 @@ pub(super) async fn library_root_child_counts(
         .map(crate::routes::access::UserAccessContext::visibility_policy)
         .unwrap_or_default();
     let library_ids: Vec<_> = libraries.iter().map(|library| library.id).collect();
-    let mut cache_library_ids = library_ids.clone();
-    cache_library_ids.sort_unstable();
     let mut cache_tags = policy.blocked_tags.unwrap_or_default().to_vec();
     cache_tags.sort();
     let cache_key = format!(
         "library-root-child-counts:{}:rating={:?}:tags={}:inc={}",
-        hex::encode(sha2::Sha256::digest(
-            cache_library_ids
-                .iter()
-                .flat_map(|id| id.as_bytes().iter().copied())
-                .collect::<Vec<u8>>(),
-        )),
+        crate::state::hash_sorted_uuid_list(&library_ids),
         policy.parental_rating_limit,
         cache_tags.join(","),
         policy.tag_blocking_mode_inclusive,
     );
-    if let Some(counts) = cached_library_root_child_counts(state, &cache_key).await {
-        return Ok(counts);
-    }
-    let cache_lock = state.media_read_cache_lock(cache_key.clone());
-    let _cache_lock_guard = cache_lock.lock().await;
-    if let Some(counts) = cached_library_root_child_counts(state, &cache_key).await {
-        return Ok(counts);
-    }
-    let counts =
-        emby_db::repo::items::get_library_root_entity_counts(&state.db, &library_ids, policy)
+    let cached = state
+        .get_or_compute_media_read_json(&cache_key, Duration::from_secs(60), || async {
+            let counts = emby_db::repo::items::get_library_root_entity_counts(
+                &state.db,
+                &library_ids,
+                policy,
+            )
             .await?;
-    let counts = libraries
-        .iter()
-        .map(|library| {
-            let (movies, series, roots) = counts.get(&library.id).copied().unwrap_or_default();
-            let count = match library.r#type.as_str() {
-                "movies" => movies,
-                "tvshows" => series,
-                _ => roots,
-            };
-            (library.id, count)
+            Ok(Value::Object(
+                libraries
+                    .iter()
+                    .map(|library| {
+                        let (movies, series, roots) =
+                            counts.get(&library.id).copied().unwrap_or_default();
+                        let count = match library.r#type.as_str() {
+                            "movies" => movies,
+                            "tvshows" => series,
+                            _ => roots,
+                        };
+                        (library.id.to_string(), json!(count))
+                    })
+                    .collect(),
+            ))
         })
-        .collect::<HashMap<_, _>>();
-    let cached = Value::Object(
-        counts
-            .iter()
-            .map(|(id, count)| (id.to_string(), json!(count)))
-            .collect(),
-    );
-    state
-        .cache_media_read_json(&cache_key, &cached, Duration::from_secs(60))
-        .await;
-    Ok(counts)
-}
-
-pub(super) async fn cached_library_root_child_counts(
-    state: &ApiState,
-    cache_key: &str,
-) -> Option<HashMap<Uuid, i64>> {
-    let value = state.cached_media_read_json(cache_key).await?;
-    let object = value.as_object()?;
-    Some(
-        object
-            .iter()
-            .filter_map(|(id, count)| Some((Uuid::parse_str(id).ok()?, count.as_i64()?)))
-            .collect(),
-    )
+        .await?;
+    Ok(cached
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(id, count)| Some((Uuid::parse_str(id).ok()?, count.as_i64()?)))
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 pub(super) async fn visible_library_count(
@@ -1364,26 +1334,6 @@ pub(super) async fn collections_requested_by_id(
         .collect())
 }
 
-pub(super) fn requested_item_positions(
-    requested_ids: &[Uuid],
-    collections: &[emby_db::models::CollectionRow],
-    media_items: &[emby_db::models::MediaItemRow],
-) -> HashMap<String, usize> {
-    let requested_positions = requested_resource_positions(requested_ids);
-    let mut positions = HashMap::new();
-    for collection in collections {
-        if let Some(position) = requested_positions.get(&collection.id) {
-            positions.insert(collection.public_id.to_string(), *position);
-        }
-    }
-    for item in media_items {
-        if let Some(position) = requested_positions.get(&item.id) {
-            positions.insert(item.public_id.to_string(), *position);
-        }
-    }
-    positions
-}
-
 pub(super) fn requested_resource_positions(requested_ids: &[Uuid]) -> HashMap<Uuid, usize> {
     let mut positions = HashMap::with_capacity(requested_ids.len());
     for (position, id) in requested_ids.iter().enumerate() {
@@ -1436,24 +1386,6 @@ pub(super) fn requested_item_positions_with_virtual_entries(
         }
     }
     positions
-}
-
-pub(super) fn merge_requested_collection_items(
-    mut media_items: Vec<Value>,
-    mut collections: Vec<Value>,
-    positions: &HashMap<String, usize>,
-    start_index: i64,
-    limit: Option<i64>,
-) -> (Vec<Value>, i32) {
-    media_items.append(&mut collections);
-    media_items.sort_by_key(|item| {
-        item.get("Id")
-            .and_then(Value::as_str)
-            .and_then(|id| positions.get(id))
-            .copied()
-            .unwrap_or(usize::MAX)
-    });
-    paginate_projected_items(media_items, start_index, limit)
 }
 
 pub(super) fn merge_requested_items_with_virtual_entries(
@@ -1648,7 +1580,7 @@ pub(super) async fn playlist_detail_item(
         presentation_unique_key: Some(playlist.public_id.to_string()),
         item_type: Some("Playlist".into()),
         is_folder: Some(true),
-        user_data: Some(collection_user_data(false)),
+        user_data: Some(default_user_data_with_favorite(false)),
         ..Default::default()
     };
     Ok(Some(project_item_dto_with_image_options(
@@ -1920,7 +1852,9 @@ async fn collection_box_sets_with_projection(
             ..Default::default()
         };
         if include_user_data {
-            item.user_data = Some(collection_user_data(favorite_ids.contains(&collection.id)));
+            item.user_data = Some(default_user_data_with_favorite(
+                favorite_ids.contains(&collection.id),
+            ));
         }
         let mut item = project_item_dto_with_image_options(
             item,
@@ -2148,34 +2082,42 @@ pub(super) async fn root_library_summary(
     Ok((libs.len(), date_created))
 }
 
-pub(super) async fn user_root_item_value(state: &ApiState, user_id: Uuid) -> AppResult<Value> {
+async fn system_root_item_value(
+    state: &ApiState,
+    user_id: Uuid,
+    id: &str,
+    name: &str,
+    item_type: &str,
+    presentation_seed: &str,
+    display_seed: &str,
+) -> AppResult<Value> {
     let (child_count, date_created) = root_library_summary(state, user_id).await?;
 
     Ok(json!({
-        "Name": "Media Folders",
+        "Name": name,
         "ServerId": state.config.server_id,
-        "Id": "2",
+        "Id": id,
         "Etag": stable_tag("root:etag"),
         "DateCreated": date_created,
         "DateModified": "0001-01-01T00:00:00.0000000Z",
         "CanDelete": false,
         "CanDownload": false,
-        "PresentationUniqueKey": stable_tag("root:presentation"),
-        "SortName": "Media Folders",
-        "ForcedSortName": "Media Folders",
+        "PresentationUniqueKey": stable_tag(presentation_seed),
+        "SortName": name,
+        "ForcedSortName": name,
         "ExternalUrls": [],
         "Taglines": [],
         "RemoteTrailers": [],
         "ProviderIds": {},
         "IsFolder": true,
-        "Type": "UserRootFolder",
+        "Type": item_type,
         "UserData": {
             "PlaybackPositionTicks": 0,
             "IsFavorite": false,
             "Played": false,
         },
         "ChildCount": child_count,
-        "DisplayPreferencesId": stable_tag("root:display"),
+        "DisplayPreferencesId": stable_tag(display_seed),
         "ImageTags": {},
         "BackdropImageTags": [],
         "LockedFields": [],
@@ -2183,37 +2125,28 @@ pub(super) async fn user_root_item_value(state: &ApiState, user_id: Uuid) -> App
     }))
 }
 
-pub(super) async fn aggregate_root_item_value(state: &ApiState, user_id: Uuid) -> AppResult<Value> {
-    let (child_count, date_created) = root_library_summary(state, user_id).await?;
+pub(super) async fn user_root_item_value(state: &ApiState, user_id: Uuid) -> AppResult<Value> {
+    system_root_item_value(
+        state,
+        user_id,
+        "2",
+        "Media Folders",
+        "UserRootFolder",
+        "root:presentation",
+        "root:display",
+    )
+    .await
+}
 
-    Ok(json!({
-        "Name": "root",
-        "ServerId": state.config.server_id,
-        "Id": "1",
-        "Etag": stable_tag("root:etag"),
-        "DateCreated": date_created,
-        "DateModified": "0001-01-01T00:00:00.0000000Z",
-        "CanDelete": false,
-        "CanDownload": false,
-        "PresentationUniqueKey": stable_tag("aggregate-root:presentation"),
-        "SortName": "root",
-        "ForcedSortName": "root",
-        "ExternalUrls": [],
-        "Taglines": [],
-        "RemoteTrailers": [],
-        "ProviderIds": {},
-        "IsFolder": true,
-        "Type": "AggregateFolder",
-        "UserData": {
-            "PlaybackPositionTicks": 0,
-            "IsFavorite": false,
-            "Played": false,
-        },
-        "ChildCount": child_count,
-        "DisplayPreferencesId": stable_tag("aggregate-root:display"),
-        "ImageTags": {},
-        "BackdropImageTags": [],
-        "LockedFields": [],
-        "LockData": false,
-    }))
+pub(super) async fn aggregate_root_item_value(state: &ApiState, user_id: Uuid) -> AppResult<Value> {
+    system_root_item_value(
+        state,
+        user_id,
+        "1",
+        "root",
+        "AggregateFolder",
+        "aggregate-root:presentation",
+        "aggregate-root:display",
+    )
+    .await
 }

@@ -8,7 +8,6 @@ use axum::{
     routing::get,
 };
 use chrono::{Duration as ChronoDuration, Local, Utc};
-use emby_db::pool::create_pool;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{
@@ -18,54 +17,15 @@ use std::sync::{
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::common::TestApp;
-
-async fn test_pool() -> emby_db::PgPool {
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    create_pool(&db_url, 5)
-        .await
-        .expect("Cannot connect to test database")
-}
-
-fn emby_auth_header(token: &str) -> String {
-    format!(
-        r#"MediaBrowser Client="TestClient", Device="TestDev", DeviceId="dev-mig", Version="1.0", Token="{token}""#
-    )
-}
-
-fn unique_tmdb() -> u64 {
-    700_000_000 + (Uuid::new_v4().as_u128() % 90_000_000) as u64
-}
+use crate::common::{TestApp, emby_auth_header, test_pool, unique_tmdb_id as unique_tmdb};
 
 async fn create_and_login_admin(
     app: &TestApp,
     pool: &emby_db::PgPool,
     name: &str,
 ) -> (Uuid, String) {
-    let policy = json!({
-        "IsAdministrator": true,
-        "IsDisabled": false,
-        "EnableAllFolders": true,
-        "EnabledFolders": [],
-    });
-    let uid = emby_db::repo::users::insert(pool, name, "", &policy, &json!({}))
-        .await
-        .unwrap();
-    let resp = app
-        .post("/Users/AuthenticateByName")
-        .header(
-            "X-Emby-Authorization",
-            r#"MediaBrowser Client="AdminUI", Device="Browser", DeviceId="mig-admin-dev", Version="1.0""#,
-        )
-        .json(&json!({ "Username": name, "Pw": "" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = resp.json().await.unwrap();
-    (uid, body["AccessToken"].as_str().unwrap().to_string())
+    let (uid, token, _) = app.create_and_login_user(pool, name, true).await;
+    (uid, token)
 }
 
 async fn wait_for_job_done(app: &TestApp, token: &str, job_id: &str) -> Value {

@@ -3,7 +3,7 @@
 //! Constructs FFmpeg CLI arguments from high-level transcode parameters.
 //! All hardware acceleration and codec selection logic lives here.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::hardware::HardwareAcceleration;
 
@@ -57,8 +57,6 @@ pub struct TranscodeParams {
     pub video_x264_options: Option<String>,
     /// HLS segment duration in seconds
     pub hls_segment_duration: Option<u32>,
-    /// HLS output directory (for segmented HLS)
-    pub hls_output_dir: Option<PathBuf>,
     /// Play session ID (used for HLS segment naming)
     pub play_session_id: Option<String>,
     /// Whether to copy timestamps from input

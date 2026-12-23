@@ -1,9 +1,5 @@
 use super::*;
 
-pub(crate) async fn image_http_client(state: &ApiState) -> AppResult<reqwest::Client> {
-    state.image_http_client().await
-}
-
 pub(super) async fn validate_and_measure_image(
     state: &ApiState,
     body: &[u8],
@@ -218,13 +214,7 @@ pub(super) fn format_from_content_type(content_type: &str) -> Option<&'static st
     }
 }
 
-pub(super) fn stable_tag(value: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    value.hash(&mut h);
-    format!("{:016x}", h.finish())
-}
+pub(super) use crate::routes::library::stable_tag;
 
 pub(super) fn infer_image_format(body: &[u8]) -> &'static str {
     if body.starts_with(&[0x89, b'P', b'N', b'G']) {

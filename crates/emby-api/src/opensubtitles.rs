@@ -295,7 +295,7 @@ impl OpenSubtitlesClient {
         })
     }
 
-    async fn download_xmlrpc(&self, subtitle_id: &str) -> AppResult<DownloadedSubtitle> {
+    async fn xmlrpc_login(&self) -> AppResult<String> {
         let Some(username) = self.config.username.as_deref().filter(|v| !v.is_empty()) else {
             return Err(AppError::ValidationError(
                 "OpenSubtitles username is not configured".into(),
@@ -306,9 +306,6 @@ impl OpenSubtitlesClient {
                 "OpenSubtitles password is not configured".into(),
             ));
         };
-        let file_id = subtitle_id
-            .strip_prefix("opensubtitles-xmlrpc:")
-            .unwrap_or(subtitle_id);
 
         let login_body = xmlrpc_call(
             "LogIn",
@@ -344,6 +341,14 @@ impl OpenSubtitlesClient {
                 "OpenSubtitles XML-RPC login returned {status}"
             )));
         }
+        Ok(token)
+    }
+
+    async fn download_xmlrpc(&self, subtitle_id: &str) -> AppResult<DownloadedSubtitle> {
+        let file_id = subtitle_id
+            .strip_prefix("opensubtitles-xmlrpc:")
+            .unwrap_or(subtitle_id);
+        let token = self.xmlrpc_login().await?;
 
         let download_body = xmlrpc_download_call(&token, file_id);
         let download_resp = self
@@ -378,51 +383,7 @@ impl OpenSubtitlesClient {
     }
 
     async fn search_xmlrpc(&self, search: OpenSubtitlesSearch) -> AppResult<Vec<Value>> {
-        let Some(username) = self.config.username.as_deref().filter(|v| !v.is_empty()) else {
-            return Err(AppError::ValidationError(
-                "OpenSubtitles username is not configured".into(),
-            ));
-        };
-        let Some(password) = self.config.password.as_deref().filter(|v| !v.is_empty()) else {
-            return Err(AppError::ValidationError(
-                "OpenSubtitles password is not configured".into(),
-            ));
-        };
-
-        let login_body = xmlrpc_call(
-            "LogIn",
-            &[
-                username.to_string(),
-                password.to_string(),
-                "eng".to_string(),
-                opensubtitles_user_agent(),
-            ],
-        );
-        let login_resp = self
-            .http
-            .post(XMLRPC_API)
-            .header(reqwest::header::CONTENT_TYPE, "text/xml")
-            .body(login_body)
-            .send()
-            .await
-            .map_err(|e| opensubtitles_error(format!("OpenSubtitles XML-RPC login failed: {e}")))?;
-        let login_text = response_text_limited(login_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
-        let login_values = parse_xmlrpc_fields(login_text, &["token", "status"]).await?;
-        let token = login_values.get("token").cloned().ok_or_else(|| {
-            opensubtitles_error(format!(
-                "OpenSubtitles XML-RPC login response invalid: {}",
-                login_values
-                    .get("status")
-                    .cloned()
-                    .unwrap_or_else(|| "missing token".into())
-            ))
-        })?;
-        let status = login_values.get("status").cloned().unwrap_or_default();
-        if !status.starts_with("200") {
-            return Err(opensubtitles_error(format!(
-                "OpenSubtitles XML-RPC login returned {status}"
-            )));
-        }
+        let token = self.xmlrpc_login().await?;
 
         let mut criteria = Vec::new();
         if let Some(language) = search.languages.filter(|v| !v.is_empty()) {

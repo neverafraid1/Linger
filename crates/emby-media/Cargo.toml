@@ -28,5 +28,3 @@ ffmpeg-next = { version = "9", default-features = false, features = ["codec", "f
 # Enable for production Docker builds: cargo build --features ffmpeg-static
 ffmpeg-static = ["ffmpeg-next/static"]
 
-[dev-dependencies]
-tokio = { workspace = true }

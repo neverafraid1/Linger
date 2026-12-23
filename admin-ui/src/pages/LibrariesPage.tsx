@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, isAdminEventsConnected, subscribeAdminEvents } from '../api'
-import type { EmbyImportJob, MediaPathInfo } from '../api'
+import type { EmbyImportJob, Library, MediaPathInfo } from '../api'
 import { itemImageUrl } from '../lib/format'
 import {
   COLLECTION_TYPES,
@@ -53,17 +53,6 @@ import {
   getMigrationJobBadge,
   isLibraryMigrationJob,
 } from './embyMigrationLogic'
-
-interface Library {
-  Id: string
-  Name: string
-  CollectionType: string
-  Locations: string[]
-  ItemId?: string
-  PrimaryImageItemId?: string | null
-  PrimaryImageTag?: string | null
-  LibraryOptions?: LibraryOptions
-}
 
 interface DirectoryItem {
   Name: string
@@ -856,7 +845,7 @@ export default function LibrariesPage() {
 
   async function handleUploadCover(lib: Library, file: File) {
     try {
-      await api.uploadLibraryImage(lib.Id, 'Primary', file)
+      await api.uploadItemImage(lib.Id, 'Primary', file)
       invalidateLibraryRelatedCaches()
       toast.success('封面已更新')
       loadLibraries()
@@ -873,7 +862,7 @@ export default function LibrariesPage() {
     })
     if (!ok) return
     try {
-      await api.deleteLibraryImage(lib.Id, 'Primary')
+      await api.deleteItemImage(lib.Id, 'Primary')
       invalidateLibraryRelatedCaches()
       toast.success('封面已删除')
       loadLibraries()

@@ -231,7 +231,7 @@ pub async fn import_user(
 
     // 1. Movies watched
     if movies_watched_changed {
-        match scrobble_state
+        let fetched = scrobble_state
             .client
             .get_watched_movies(
                 app_state,
@@ -242,72 +242,58 @@ pub async fn import_user(
                 SYNC_RATE_WAIT_BUDGET,
                 cancel_rx.as_deref_mut(),
             )
-            .await
+            .await;
+        let remote_ts = remote_activities
+            .as_ref()
+            .and_then(|a| a.movies_watched_at.as_deref());
+        if let Some((items, etags)) = resolve_import_fetch(
+            fetched,
+            scrobble_state,
+            user_id,
+            provider,
+            cancel_rx.as_deref(),
+            &mut next_activities,
+            "movies",
+            "watched_at",
+            remote_ts,
+            &mut first_error,
+        )
+        .await
         {
-            Ok(ConditionalFetch::NotModified) => {
-                set_saved_activity(
-                    &mut next_activities,
-                    "movies",
-                    "watched_at",
-                    remote_activities
-                        .as_ref()
-                        .and_then(|a| a.movies_watched_at.as_deref()),
-                );
-            }
-            Ok(ConditionalFetch::Data { items, etags }) => {
-                if is_cancelled(cancel_rx.as_deref()) {
-                    first_error = Some(ScrobbleClientError::Cancelled);
-                } else {
-                    any_category_fetched_data = true;
-                    let (watched_updates, matched_data_keys) =
-                        match_watched_movies(&local_movies, &items, &mut watched_at_by_data_key);
-                    if !watched_updates.is_empty() {
-                        let affected = emby_db::repo::scrobble::apply_remote_watched_batch(
-                            &app_state.db,
-                            user_id,
-                            &watched_updates,
-                        )
-                        .await?;
-                        report.movies_marked += affected;
-                        if affected > 0 {
-                            any_db_write = true;
-                        }
-                    }
-                    if !account.skip_unwatched_import {
-                        pending_unmark_movies = local_movies
-                            .iter()
-                            .filter(|m| {
-                                m.played
-                                    && !ExternalMediaIds::from_provider_ids_json(&m.provider_ids)
-                                        .is_empty()
-                                    && !matched_data_keys.contains(&m.data_key)
-                            })
-                            .map(|m| m.version_id)
-                            .collect();
-                    }
-                    replace_etags_for_prefix(&mut next_etags, "/sync/watched/movies?", etags);
-                    set_saved_activity(
-                        &mut next_activities,
-                        "movies",
-                        "watched_at",
-                        remote_activities
-                            .as_ref()
-                            .and_then(|a| a.movies_watched_at.as_deref()),
-                    );
+            any_category_fetched_data = true;
+            let (watched_updates, matched_data_keys) =
+                match_watched_movies(&local_movies, &items, &mut watched_at_by_data_key);
+            if !watched_updates.is_empty() {
+                let affected = emby_db::repo::scrobble::apply_remote_watched_batch(
+                    &app_state.db,
+                    user_id,
+                    &watched_updates,
+                )
+                .await?;
+                report.movies_marked += affected;
+                if affected > 0 {
+                    any_db_write = true;
                 }
             }
-            Err(err) => {
-                if matches!(err, ScrobbleClientError::ReauthRequired(_)) {
-                    scrobble_state.evict_account(user_id, provider).await;
-                }
-                first_error = Some(err);
+            if !account.skip_unwatched_import {
+                pending_unmark_movies = local_movies
+                    .iter()
+                    .filter(|m| {
+                        m.played
+                            && !ExternalMediaIds::from_provider_ids_json(&m.provider_ids).is_empty()
+                            && !matched_data_keys.contains(&m.data_key)
+                    })
+                    .map(|m| m.version_id)
+                    .collect();
             }
+            replace_etags_for_prefix(&mut next_etags, "/sync/watched/movies?", etags);
+            set_saved_activity(&mut next_activities, "movies", "watched_at", remote_ts);
         }
     }
 
     // 2. Episodes watched
     if first_error.is_none() && episodes_watched_changed {
-        match scrobble_state
+        let fetched = scrobble_state
             .client
             .get_watched_shows(
                 app_state,
@@ -318,74 +304,58 @@ pub async fn import_user(
                 SYNC_RATE_WAIT_BUDGET,
                 cancel_rx.as_deref_mut(),
             )
-            .await
+            .await;
+        let remote_ts = remote_activities
+            .as_ref()
+            .and_then(|a| a.episodes_watched_at.as_deref());
+        if let Some((items, etags)) = resolve_import_fetch(
+            fetched,
+            scrobble_state,
+            user_id,
+            provider,
+            cancel_rx.as_deref(),
+            &mut next_activities,
+            "episodes",
+            "watched_at",
+            remote_ts,
+            &mut first_error,
+        )
+        .await
         {
-            Ok(ConditionalFetch::NotModified) => {
-                set_saved_activity(
-                    &mut next_activities,
-                    "episodes",
-                    "watched_at",
-                    remote_activities
-                        .as_ref()
-                        .and_then(|a| a.episodes_watched_at.as_deref()),
-                );
-            }
-            Ok(ConditionalFetch::Data { items, etags }) => {
-                if is_cancelled(cancel_rx.as_deref()) {
-                    first_error = Some(ScrobbleClientError::Cancelled);
-                } else {
-                    any_category_fetched_data = true;
-                    let (watched_updates, matched_data_keys) = match_watched_episodes(
-                        &local_episodes,
-                        &items,
-                        &mut watched_at_by_data_key,
-                    );
-                    if !watched_updates.is_empty() {
-                        let affected = emby_db::repo::scrobble::apply_remote_watched_batch(
-                            &app_state.db,
-                            user_id,
-                            &watched_updates,
-                        )
-                        .await?;
-                        report.episodes_marked += affected;
-                        if affected > 0 {
-                            any_db_write = true;
-                        }
-                    }
-                    if !account.skip_unwatched_import {
-                        pending_unmark_episodes = local_episodes
-                            .iter()
-                            .filter(|ep| {
-                                ep.played
-                                    && ep.season_number.is_some()
-                                    && ep.episode_number.is_some()
-                                    && !resolve_episode_series_ids(
-                                        ep.series_provider_ids.as_ref(),
-                                        &ep.episode_provider_ids,
-                                    )
-                                    .is_empty()
-                                    && !matched_data_keys.contains(&ep.data_key)
-                            })
-                            .map(|ep| ep.version_id)
-                            .collect();
-                    }
-                    replace_etags_for_prefix(&mut next_etags, "/sync/watched/shows?", etags);
-                    set_saved_activity(
-                        &mut next_activities,
-                        "episodes",
-                        "watched_at",
-                        remote_activities
-                            .as_ref()
-                            .and_then(|a| a.episodes_watched_at.as_deref()),
-                    );
+            any_category_fetched_data = true;
+            let (watched_updates, matched_data_keys) =
+                match_watched_episodes(&local_episodes, &items, &mut watched_at_by_data_key);
+            if !watched_updates.is_empty() {
+                let affected = emby_db::repo::scrobble::apply_remote_watched_batch(
+                    &app_state.db,
+                    user_id,
+                    &watched_updates,
+                )
+                .await?;
+                report.episodes_marked += affected;
+                if affected > 0 {
+                    any_db_write = true;
                 }
             }
-            Err(err) => {
-                if matches!(err, ScrobbleClientError::ReauthRequired(_)) {
-                    scrobble_state.evict_account(user_id, provider).await;
-                }
-                first_error = Some(err);
+            if !account.skip_unwatched_import {
+                pending_unmark_episodes = local_episodes
+                    .iter()
+                    .filter(|ep| {
+                        ep.played
+                            && ep.season_number.is_some()
+                            && ep.episode_number.is_some()
+                            && !resolve_episode_series_ids(
+                                ep.series_provider_ids.as_ref(),
+                                &ep.episode_provider_ids,
+                            )
+                            .is_empty()
+                            && !matched_data_keys.contains(&ep.data_key)
+                    })
+                    .map(|ep| ep.version_id)
+                    .collect();
             }
+            replace_etags_for_prefix(&mut next_etags, "/sync/watched/shows?", etags);
+            set_saved_activity(&mut next_activities, "episodes", "watched_at", remote_ts);
         }
     }
 
@@ -414,7 +384,7 @@ pub async fn import_user(
 
     // 3. Movie playback resume progress
     if first_error.is_none() && movies_paused_changed {
-        match scrobble_state
+        let fetched = scrobble_state
             .client
             .get_playback_items(
                 app_state,
@@ -426,60 +396,47 @@ pub async fn import_user(
                 SYNC_RATE_WAIT_BUDGET,
                 cancel_rx.as_deref_mut(),
             )
-            .await
+            .await;
+        let remote_ts = remote_activities
+            .as_ref()
+            .and_then(|a| a.movies_paused_at.as_deref());
+        if let Some((items, etags)) = resolve_import_fetch(
+            fetched,
+            scrobble_state,
+            user_id,
+            provider,
+            cancel_rx.as_deref(),
+            &mut next_activities,
+            "movies",
+            "paused_at",
+            remote_ts,
+            &mut first_error,
+        )
+        .await
         {
-            Ok(ConditionalFetch::NotModified) => {
-                set_saved_activity(
-                    &mut next_activities,
-                    "movies",
-                    "paused_at",
-                    remote_activities
-                        .as_ref()
-                        .and_then(|a| a.movies_paused_at.as_deref()),
-                );
-            }
-            Ok(ConditionalFetch::Data { items, etags }) => {
-                if is_cancelled(cancel_rx.as_deref()) {
-                    first_error = Some(ScrobbleClientError::Cancelled);
-                } else {
-                    any_category_fetched_data = true;
-                    let resume_updates =
-                        match_resume_movies(&local_movies, &items, &watched_at_by_data_key);
-                    if !resume_updates.is_empty() {
-                        let updated = emby_db::repo::scrobble::apply_remote_resume_batch(
-                            &app_state.db,
-                            user_id,
-                            &resume_updates,
-                        )
-                        .await?;
-                        report.progress_updated += updated;
-                        if updated > 0 {
-                            any_db_write = true;
-                        }
-                    }
-                    replace_etags_for_prefix(&mut next_etags, "/sync/playback/movies?", etags);
-                    set_saved_activity(
-                        &mut next_activities,
-                        "movies",
-                        "paused_at",
-                        remote_activities
-                            .as_ref()
-                            .and_then(|a| a.movies_paused_at.as_deref()),
-                    );
+            any_category_fetched_data = true;
+            let resume_updates =
+                match_resume_movies(&local_movies, &items, &watched_at_by_data_key);
+            if !resume_updates.is_empty() {
+                let updated = emby_db::repo::scrobble::apply_remote_resume_batch(
+                    &app_state.db,
+                    user_id,
+                    &resume_updates,
+                )
+                .await?;
+                report.progress_updated += updated;
+                if updated > 0 {
+                    any_db_write = true;
                 }
             }
-            Err(err) => {
-                if matches!(err, ScrobbleClientError::ReauthRequired(_)) {
-                    scrobble_state.evict_account(user_id, provider).await;
-                }
-                first_error = Some(err);
-            }
+            replace_etags_for_prefix(&mut next_etags, "/sync/playback/movies?", etags);
+            set_saved_activity(&mut next_activities, "movies", "paused_at", remote_ts);
         }
     }
 
     // 4. Episode playback resume progress
     if first_error.is_none() && episodes_paused_changed {
-        match scrobble_state
+        let fetched = scrobble_state
             .client
             .get_playback_items(
                 app_state,
@@ -491,54 +448,41 @@ pub async fn import_user(
                 SYNC_RATE_WAIT_BUDGET,
                 cancel_rx.as_deref_mut(),
             )
-            .await
+            .await;
+        let remote_ts = remote_activities
+            .as_ref()
+            .and_then(|a| a.episodes_paused_at.as_deref());
+        if let Some((items, etags)) = resolve_import_fetch(
+            fetched,
+            scrobble_state,
+            user_id,
+            provider,
+            cancel_rx.as_deref(),
+            &mut next_activities,
+            "episodes",
+            "paused_at",
+            remote_ts,
+            &mut first_error,
+        )
+        .await
         {
-            Ok(ConditionalFetch::NotModified) => {
-                set_saved_activity(
-                    &mut next_activities,
-                    "episodes",
-                    "paused_at",
-                    remote_activities
-                        .as_ref()
-                        .and_then(|a| a.episodes_paused_at.as_deref()),
-                );
-            }
-            Ok(ConditionalFetch::Data { items, etags }) => {
-                if is_cancelled(cancel_rx.as_deref()) {
-                    first_error = Some(ScrobbleClientError::Cancelled);
-                } else {
-                    any_category_fetched_data = true;
-                    let resume_updates =
-                        match_resume_episodes(&local_episodes, &items, &watched_at_by_data_key);
-                    if !resume_updates.is_empty() {
-                        let updated = emby_db::repo::scrobble::apply_remote_resume_batch(
-                            &app_state.db,
-                            user_id,
-                            &resume_updates,
-                        )
-                        .await?;
-                        report.progress_updated += updated;
-                        if updated > 0 {
-                            any_db_write = true;
-                        }
-                    }
-                    replace_etags_for_prefix(&mut next_etags, "/sync/playback/episodes?", etags);
-                    set_saved_activity(
-                        &mut next_activities,
-                        "episodes",
-                        "paused_at",
-                        remote_activities
-                            .as_ref()
-                            .and_then(|a| a.episodes_paused_at.as_deref()),
-                    );
+            any_category_fetched_data = true;
+            let resume_updates =
+                match_resume_episodes(&local_episodes, &items, &watched_at_by_data_key);
+            if !resume_updates.is_empty() {
+                let updated = emby_db::repo::scrobble::apply_remote_resume_batch(
+                    &app_state.db,
+                    user_id,
+                    &resume_updates,
+                )
+                .await?;
+                report.progress_updated += updated;
+                if updated > 0 {
+                    any_db_write = true;
                 }
             }
-            Err(err) => {
-                if matches!(err, ScrobbleClientError::ReauthRequired(_)) {
-                    scrobble_state.evict_account(user_id, provider).await;
-                }
-                first_error = Some(err);
-            }
+            replace_etags_for_prefix(&mut next_etags, "/sync/playback/episodes?", etags);
+            set_saved_activity(&mut next_activities, "episodes", "paused_at", remote_ts);
         }
     }
 
@@ -648,59 +592,43 @@ pub async fn export_user(
 
     // Fetch complete remote watched snapshots WITHOUT ETag so Diff is always
     // computed against full authoritative remote state.
-    let remote_movies = match scrobble_state
-        .client
-        .get_watched_movies(
-            app_state,
-            user_id,
-            provider,
-            None,
-            Some(binding_version),
-            SYNC_RATE_WAIT_BUDGET,
-            cancel_rx.as_deref_mut(),
-        )
-        .await
-    {
-        Ok(ConditionalFetch::Data { items, .. }) => items,
-        Ok(ConditionalFetch::NotModified) => {
-            return Err(ScrobbleClientError::IncompleteSnapshot(
-                "Push Diff 收到意外的 304 响应".into(),
-            ));
-        }
-        Err(err) => {
-            if matches!(err, ScrobbleClientError::ReauthRequired(_)) {
-                scrobble_state.evict_account(user_id, provider).await;
-            }
-            return Err(err);
-        }
-    };
+    let remote_movies = unwrap_full_snapshot(
+        scrobble_state
+            .client
+            .get_watched_movies(
+                app_state,
+                user_id,
+                provider,
+                None,
+                Some(binding_version),
+                SYNC_RATE_WAIT_BUDGET,
+                cancel_rx.as_deref_mut(),
+            )
+            .await,
+        scrobble_state,
+        user_id,
+        provider,
+    )
+    .await?;
 
-    let remote_episodes = match scrobble_state
-        .client
-        .get_watched_shows(
-            app_state,
-            user_id,
-            provider,
-            None,
-            Some(binding_version),
-            SYNC_RATE_WAIT_BUDGET,
-            cancel_rx.as_deref_mut(),
-        )
-        .await
-    {
-        Ok(ConditionalFetch::Data { items, .. }) => items,
-        Ok(ConditionalFetch::NotModified) => {
-            return Err(ScrobbleClientError::IncompleteSnapshot(
-                "Push Diff 收到意外的 304 响应".into(),
-            ));
-        }
-        Err(err) => {
-            if matches!(err, ScrobbleClientError::ReauthRequired(_)) {
-                scrobble_state.evict_account(user_id, provider).await;
-            }
-            return Err(err);
-        }
-    };
+    let remote_episodes = unwrap_full_snapshot(
+        scrobble_state
+            .client
+            .get_watched_shows(
+                app_state,
+                user_id,
+                provider,
+                None,
+                Some(binding_version),
+                SYNC_RATE_WAIT_BUDGET,
+                cancel_rx.as_deref_mut(),
+            )
+            .await,
+        scrobble_state,
+        user_id,
+        provider,
+    )
+    .await?;
 
     let mut missing_movies = Vec::new();
     for movie in &local_movies {
@@ -922,6 +850,45 @@ pub async fn run_scheduled_import_provider(
     task_key: &str,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
+    run_scheduled_provider_sync(
+        app_state,
+        scrobble_state,
+        provider,
+        task_key,
+        false,
+        cancel_rx,
+    )
+    .await
+}
+
+/// Scheduled-task entrypoint: exports playstates for all enabled active accounts
+/// on a single provider (`Trakt` or `DuckLog`).
+pub async fn run_scheduled_export_provider(
+    app_state: &AppState,
+    scrobble_state: &ScrobbleState,
+    provider: ScrobbleProvider,
+    task_key: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    run_scheduled_provider_sync(
+        app_state,
+        scrobble_state,
+        provider,
+        task_key,
+        true,
+        cancel_rx,
+    )
+    .await
+}
+
+async fn run_scheduled_provider_sync(
+    app_state: &AppState,
+    scrobble_state: &ScrobbleState,
+    provider: ScrobbleProvider,
+    task_key: &str,
+    is_export: bool,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
     let accounts =
         emby_db::repo::scrobble::list_enabled_active_by_provider(&app_state.db, provider.as_str())
             .await
@@ -930,22 +897,42 @@ pub async fn run_scheduled_import_provider(
     if total == 0 {
         return Ok(());
     }
+    let direction = if is_export { "export" } else { "import" };
     let mut failures = Vec::new();
     for (idx, account) in accounts.into_iter().enumerate() {
         if *cancel_rx.borrow() {
             return Err("Cancelled".into());
         }
-        let res = import_user(
-            app_state,
-            scrobble_state,
-            account.user_id,
-            provider,
-            false,
-            Some(cancel_rx),
-        )
-        .await;
-        match res {
-            Ok(report) => {
+        let outcome = if is_export {
+            export_user(
+                app_state,
+                scrobble_state,
+                account.user_id,
+                provider,
+                Some(cancel_rx),
+            )
+            .await
+            .map(|report| {
+                info!(
+                    user_id = %account.user_id,
+                    %provider,
+                    movies = report.movies_exported,
+                    episodes = report.episodes_exported,
+                    collection = report.collection_exported,
+                    "Scheduled scrobble export completed for account"
+                );
+            })
+        } else {
+            import_user(
+                app_state,
+                scrobble_state,
+                account.user_id,
+                provider,
+                false,
+                Some(cancel_rx),
+            )
+            .await
+            .map(|report| {
                 info!(
                     user_id = %account.user_id,
                     %provider,
@@ -955,14 +942,18 @@ pub async fn run_scheduled_import_provider(
                     skipped = report.skipped_unchanged,
                     "Scheduled scrobble import completed for account"
                 );
-            }
+            })
+        };
+        match outcome {
+            Ok(()) => {}
             Err(ScrobbleClientError::Cancelled) => return Err("Cancelled".into()),
             Err(err) => {
                 warn!(
                     user_id = %account.user_id,
                     %provider,
+                    direction,
                     error = %err,
-                    "Scheduled scrobble import failed for account"
+                    "Scheduled scrobble {direction} failed for account"
                 );
                 failures.push(format!("{}({}): {}", account.user_id, provider, err));
             }
@@ -977,65 +968,59 @@ pub async fn run_scheduled_import_provider(
     }
 }
 
-/// Scheduled-task entrypoint: exports playstates for all enabled active accounts
-/// on a single provider (`Trakt` or `DuckLog`).
-pub async fn run_scheduled_export_provider(
-    app_state: &AppState,
+#[allow(clippy::too_many_arguments)]
+async fn resolve_import_fetch<T>(
+    fetched: Result<ConditionalFetch<T>, ScrobbleClientError>,
     scrobble_state: &ScrobbleState,
+    user_id: Uuid,
     provider: ScrobbleProvider,
-    task_key: &str,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), String> {
-    let accounts =
-        emby_db::repo::scrobble::list_enabled_active_by_provider(&app_state.db, provider.as_str())
-            .await
-            .map_err(|e| e.to_string())?;
-    let total = accounts.len();
-    if total == 0 {
-        return Ok(());
-    }
-    let mut failures = Vec::new();
-    for (idx, account) in accounts.into_iter().enumerate() {
-        if *cancel_rx.borrow() {
-            return Err("Cancelled".into());
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    next_activities: &mut Map<String, Value>,
+    section: &str,
+    field: &str,
+    remote_ts: Option<&str>,
+    first_error: &mut Option<ScrobbleClientError>,
+) -> Option<(T, Vec<(String, String)>)> {
+    match fetched {
+        Ok(ConditionalFetch::NotModified) => {
+            set_saved_activity(next_activities, section, field, remote_ts);
+            None
         }
-        let res = export_user(
-            app_state,
-            scrobble_state,
-            account.user_id,
-            provider,
-            Some(cancel_rx),
-        )
-        .await;
-        match res {
-            Ok(report) => {
-                info!(
-                    user_id = %account.user_id,
-                    %provider,
-                    movies = report.movies_exported,
-                    episodes = report.episodes_exported,
-                    collection = report.collection_exported,
-                    "Scheduled scrobble export completed for account"
-                );
-            }
-            Err(ScrobbleClientError::Cancelled) => return Err("Cancelled".into()),
-            Err(err) => {
-                warn!(
-                    user_id = %account.user_id,
-                    %provider,
-                    error = %err,
-                    "Scheduled scrobble export failed for account"
-                );
-                failures.push(format!("{}({}): {}", account.user_id, provider, err));
+        Ok(ConditionalFetch::Data { items, etags }) => {
+            if is_cancelled(cancel_rx) {
+                *first_error = Some(ScrobbleClientError::Cancelled);
+                None
+            } else {
+                Some((items, etags))
             }
         }
-        let progress = (((idx + 1) as f32) / (total as f32)) * 100.0;
-        let _ = emby_db::repo::tasks::set_progress_by_key(&app_state.db, task_key, progress).await;
+        Err(err) => {
+            if matches!(err, ScrobbleClientError::ReauthRequired(_)) {
+                scrobble_state.evict_account(user_id, provider).await;
+            }
+            *first_error = Some(err);
+            None
+        }
     }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
+}
+
+async fn unwrap_full_snapshot<T>(
+    fetched: Result<ConditionalFetch<T>, ScrobbleClientError>,
+    scrobble_state: &ScrobbleState,
+    user_id: Uuid,
+    provider: ScrobbleProvider,
+) -> Result<T, ScrobbleClientError> {
+    match fetched {
+        Ok(ConditionalFetch::Data { items, .. }) => Ok(items),
+        Ok(ConditionalFetch::NotModified) => Err(ScrobbleClientError::IncompleteSnapshot(
+            "Push Diff 收到意外的 304 响应".into(),
+        )),
+        Err(err) => {
+            if matches!(err, ScrobbleClientError::ReauthRequired(_)) {
+                scrobble_state.evict_account(user_id, provider).await;
+            }
+            Err(err)
+        }
     }
 }
 

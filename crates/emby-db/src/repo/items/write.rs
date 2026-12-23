@@ -2284,65 +2284,9 @@ pub async fn delete_orphaned_synthetic_tv_containers(
     container_type: &str,
     candidate_ids: Option<&[Uuid]>,
 ) -> AppResult<DeletedMediaCleanup> {
-    let (select_sql, recheck_sql): (&'static str, &'static str) = match container_type {
-        "Season" => (
-            r#"SELECT version.id, version.presentation_id, version.entity_id,
-                      version.run_time_ticks, version.public_id
-               FROM media_versions version
-               JOIN media_entities entity ON entity.id = version.entity_id
-               WHERE entity.library_id = $1
-                 AND entity.type = $2
-                 AND version.is_synthetic = TRUE
-                 AND ($3::uuid[] IS NULL OR version.id = ANY($3))
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM media_entities child
-                     WHERE child.library_id = $1
-                       AND (child.parent_id = version.id OR child.season_id = version.id)
-                 )
-               ORDER BY version.id
-               FOR UPDATE OF version"#,
-            r#"SELECT version.id
-               FROM media_versions version
-               WHERE version.id = ANY($1)
-                 AND version.is_synthetic = TRUE
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM media_entities child
-                     WHERE child.library_id = $2
-                       AND (child.parent_id = version.id OR child.season_id = version.id)
-                 )
-               ORDER BY version.id"#,
-        ),
-        "Series" => (
-            r#"SELECT version.id, version.presentation_id, version.entity_id,
-                      version.run_time_ticks, version.public_id
-               FROM media_versions version
-               JOIN media_entities entity ON entity.id = version.entity_id
-               WHERE entity.library_id = $1
-                 AND entity.type = $2
-                 AND version.is_synthetic = TRUE
-                 AND ($3::uuid[] IS NULL OR version.id = ANY($3))
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM media_entities child
-                     WHERE child.library_id = $1
-                       AND (child.parent_id = version.id OR child.series_id = version.id)
-                 )
-               ORDER BY version.id
-               FOR UPDATE OF version"#,
-            r#"SELECT version.id
-               FROM media_versions version
-               WHERE version.id = ANY($1)
-                 AND version.is_synthetic = TRUE
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM media_entities child
-                     WHERE child.library_id = $2
-                       AND (child.parent_id = version.id OR child.series_id = version.id)
-                 )
-               ORDER BY version.id"#,
-        ),
+    let child_link_col = match container_type {
+        "Season" => "season_id",
+        "Series" => "series_id",
         _ => return Ok(DeletedMediaCleanup::default()),
     };
     if let Some(ids) = candidate_ids
@@ -2352,12 +2296,29 @@ pub async fn delete_orphaned_synthetic_tv_containers(
     }
 
     let mut tx = pool.begin().await?;
-    let locked: Vec<(Uuid, Uuid, Uuid, Option<i64>, i64)> = sqlx::query_as(select_sql)
-        .bind(library_id)
-        .bind(container_type)
-        .bind(candidate_ids)
-        .fetch_all(&mut *tx)
-        .await?;
+    let locked: Vec<(Uuid, Uuid, Uuid, Option<i64>, i64)> = sqlx::query_as(trusted_sql!(
+        r#"SELECT version.id, version.presentation_id, version.entity_id,
+                  version.run_time_ticks, version.public_id
+           FROM media_versions version
+           JOIN media_entities entity ON entity.id = version.entity_id
+           WHERE entity.library_id = $1
+             AND entity.type = $2
+             AND version.is_synthetic = TRUE
+             AND ($3::uuid[] IS NULL OR version.id = ANY($3))
+             AND NOT EXISTS (
+                 SELECT 1
+                 FROM media_entities child
+                 WHERE child.library_id = $1
+                   AND (child.parent_id = version.id OR child.{child_link_col} = version.id)
+             )
+           ORDER BY version.id
+           FOR UPDATE OF version"#
+    ))
+    .bind(library_id)
+    .bind(container_type)
+    .bind(candidate_ids)
+    .fetch_all(&mut *tx)
+    .await?;
     if locked.is_empty() {
         tx.commit().await?;
         return Ok(DeletedMediaCleanup::default());
@@ -2371,11 +2332,23 @@ pub async fn delete_orphaned_synthetic_tv_containers(
     // Re-check orphan condition AFTER locking entities so any concurrent episode
     // insert that committed while waiting for locks prevents deletion.
     let locked_ids: Vec<Uuid> = locked.iter().map(|r| r.0).collect();
-    let verified_ids: Vec<Uuid> = sqlx::query_scalar(recheck_sql)
-        .bind(&locked_ids)
-        .bind(library_id)
-        .fetch_all(&mut *tx)
-        .await?;
+    let verified_ids: Vec<Uuid> = sqlx::query_scalar(trusted_sql!(
+        r#"SELECT version.id
+           FROM media_versions version
+           WHERE version.id = ANY($1)
+             AND version.is_synthetic = TRUE
+             AND NOT EXISTS (
+                 SELECT 1
+                 FROM media_entities child
+                 WHERE child.library_id = $2
+                   AND (child.parent_id = version.id OR child.{child_link_col} = version.id)
+             )
+           ORDER BY version.id"#
+    ))
+    .bind(&locked_ids)
+    .bind(library_id)
+    .fetch_all(&mut *tx)
+    .await?;
     if verified_ids.is_empty() {
         tx.commit().await?;
         return Ok(DeletedMediaCleanup::default());

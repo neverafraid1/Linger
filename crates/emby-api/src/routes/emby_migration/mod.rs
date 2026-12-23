@@ -196,6 +196,16 @@ pub(super) struct ModuleSummary {
     pub(super) failed: usize,
 }
 
+impl ModuleSummary {
+    pub(super) fn merge_from(&mut self, other: &Self) {
+        self.imported += other.imported;
+        self.linked += other.linked;
+        self.deferred += other.deferred;
+        self.skipped += other.skipped;
+        self.failed += other.failed;
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct MigrationSummary {
@@ -423,21 +433,7 @@ pub(super) async fn import(
                 "后台导入任务被取消"
             };
             tracing::error!(%job_id, %join_err, "Emby import worker terminated abnormally");
-            if let Err(update_error) =
-                import_jobs::mark_failed(&supervisor_state.db, job_id, reason).await
-            {
-                tracing::error!(%job_id, %update_error, "Cannot mark panicked Emby import job as failed");
-            }
-            supervisor_state.broadcast_admin_ws(emby_core::state::WsMessage {
-                message_type: "EmbyMigrationProgress".into(),
-                data: json!({
-                    "JobId": job_id,
-                    "State": "Failed",
-                    "Done": true,
-                    "Error": reason,
-                }),
-                message_id: Uuid::new_v4().to_string(),
-            });
+            fail_job_and_broadcast(&supervisor_state, job_id, reason).await;
         }
     });
     Ok((

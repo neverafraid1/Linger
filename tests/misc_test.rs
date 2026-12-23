@@ -1,6 +1,6 @@
 //! 公开端点、Branding、Localization、Encoding、Environment、Taxonomy 集成测试
 
-use crate::common::TestApp;
+use crate::common::{TestApp, test_pool};
 
 // ── 公开端点（无需认证，期望 200）────────────────────────────────────────────
 
@@ -621,15 +621,7 @@ async fn test_item_refresh_requires_auth() {
 async fn test_encoding_admin_boundaries_streaming_head_playback_policy_and_subtitle_download_policy()
  {
     let app = TestApp::spawn().await;
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&database_url, 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let admin_name = format!("m7-adm-{suffix}");

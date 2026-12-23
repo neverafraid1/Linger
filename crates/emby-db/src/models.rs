@@ -279,8 +279,6 @@ pub struct CollectionRow {
     pub provider_ids: JsonValue,
     pub is_locked: bool,
     pub date_modified: DateTime<Utc>,
-    pub default_name: String,
-    pub default_is_locked: bool,
     #[sqlx(default)]
     pub pinyin_sort_name: String,
 }

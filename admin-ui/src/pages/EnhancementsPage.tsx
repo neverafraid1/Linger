@@ -20,7 +20,7 @@ import {
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
 import { Field, NumericInput } from '../components/ui/input'
-import { AlertBanner, Badge, EmptyState, LoadingState, PageHeader, SectionCard } from '../components/ui/primitives'
+import { AlertBanner, Badge, EmptyState, LoadingState, PageHeader, SectionCard, SectionNav } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { Switch, SwitchRow } from '../components/ui/switch'
 import { getCachedView, invalidateViewCache, setCachedView } from '../lib/viewCache'
@@ -264,28 +264,7 @@ export default function EnhancementsPage() {
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
       <div className="grid grid-cols-1 lg:grid-cols-[200px_minmax(0,780px)] gap-6 items-start">
-        <nav className="flex lg:flex-col gap-1 overflow-x-auto pb-2 lg:pb-0 lg:sticky lg:top-0 border-b lg:border-b-0 border-line">
-          {SECTIONS.map(item => {
-            const Icon = item.icon
-            const active = section === item.id
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSection(item.id)}
-                className={cn(
-                  'flex h-9 shrink-0 items-center gap-2.5 rounded-lg px-3 text-[13.5px] font-medium transition-colors',
-                  active
-                    ? 'bg-accent-soft text-accent font-semibold'
-                    : 'text-ink-muted hover:bg-subtle hover:text-ink',
-                )}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </button>
-            )
-          })}
-        </nav>
+        <SectionNav items={SECTIONS} value={section} onChange={setSection} />
 
         <form onSubmit={handleSave} className="space-y-4">
           <fieldset disabled={saving} className="space-y-4 min-w-0">

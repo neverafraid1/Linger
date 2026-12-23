@@ -60,17 +60,6 @@ pub(super) struct SourcePlaylistSummary {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct SourcePlaylistMember {
-    pub(super) source_item_id: String,
-    pub(super) item_type: String,
-    pub(super) path: Option<String>,
-    pub(super) provider_ids: Value,
-    pub(super) series_id: Option<String>,
-    pub(super) parent_index_number: Option<i32>,
-    pub(super) index_number: Option<i32>,
-}
-
-#[derive(Debug, Clone)]
 pub(super) struct SourcePlaybackHistoryRow {
     pub(super) date: String,
     pub(super) time: String,
@@ -625,7 +614,7 @@ impl SourceEmby {
         &self,
         source_user_id: &str,
         playlist_id: &str,
-    ) -> AppResult<(Vec<SourcePlaylistMember>, usize)> {
+    ) -> AppResult<(Vec<SourceMediaDescriptor>, usize)> {
         let parsed = self
             .fetch_paginated_mapped(
                 "playlist items",
@@ -640,22 +629,7 @@ impl SourceEmby {
                         .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
                     Ok(url)
                 },
-                |item| {
-                    Ok(
-                        string_field(item, "Id").map(|source_item_id| SourcePlaylistMember {
-                            source_item_id,
-                            item_type: string_field(item, "Type").unwrap_or_else(|| "Video".into()),
-                            path: string_field(item, "Path"),
-                            provider_ids: item
-                                .get("ProviderIds")
-                                .cloned()
-                                .unwrap_or_else(|| json!({})),
-                            series_id: string_field(item, "SeriesId"),
-                            parent_index_number: i32_field(item, "ParentIndexNumber"),
-                            index_number: i32_field(item, "IndexNumber"),
-                        }),
-                    )
-                },
+                |item| Ok(SourceMediaDescriptor::from_value(item)),
             )
             .await?;
         let mut members = Vec::with_capacity(parsed.len());

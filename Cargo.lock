@@ -984,12 +984,9 @@ dependencies = [
 name = "emby-scanner"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "emby-core",
  "notify",
  "quick-xml",
- "serde",
- "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -1924,7 +1921,6 @@ dependencies = [
  "emby-clouddrive",
  "emby-core",
  "emby-db",
- "emby-dto",
  "emby-media",
  "emby-metadata",
  "emby-scanner",

@@ -29,29 +29,6 @@ pub(super) struct ResolvedMigrationUser {
     pub(super) target_name: String,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct UserDataSyncStats {
-    pub(super) imported: usize,
-    pub(super) deferred: usize,
-    pub(super) skipped: usize,
-    pub(super) failed: usize,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct PlaylistSyncStats {
-    pub(super) imported: usize,
-    pub(super) deferred: usize,
-    pub(super) skipped: usize,
-    pub(super) failed: usize,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct PlaybackHistorySyncStats {
-    pub(super) imported: usize,
-    pub(super) skipped: usize,
-    pub(super) failed: usize,
-}
-
 fn merge_source_user_item_states(
     existing: &mut SourceUserItemState,
     incoming: SourceUserItemState,
@@ -118,7 +95,7 @@ pub(super) async fn sync_user_data_for_user(
     mappings: &[PathMapping],
     source_library_targets: &HashMap<String, Uuid>,
     import_cache: &mut MigrationImportCache,
-    stats: &mut UserDataSyncStats,
+    stats: &mut ModuleSummary,
 ) -> AppResult<()> {
     let mut by_source_id: HashMap<String, SourceUserItemState> = HashMap::new();
 
@@ -288,7 +265,7 @@ pub(super) async fn sync_playlists_for_user(
     source_library_targets: &HashMap<String, Uuid>,
     replace_existing_playlists: bool,
     import_cache: &mut MigrationImportCache,
-    stats: &mut PlaylistSyncStats,
+    stats: &mut ModuleSummary,
 ) -> AppResult<()> {
     let source_playlists = source.user_playlists(&user.source_user_id).await?;
 
@@ -332,20 +309,16 @@ pub(super) async fn sync_playlists_for_user(
         };
 
         // Keep only playable video items (Movie / Episode / Video).
-        let video_members: Vec<&SourcePlaylistMember> = members
-            .iter()
+        let had_members = !members.is_empty();
+        let descriptors: Vec<SourceMediaDescriptor> = members
+            .into_iter()
             .filter(|m| matches!(m.item_type.as_str(), "Movie" | "Episode" | "Video"))
             .collect();
-        if video_members.is_empty() && malformed_members == 0 && !members.is_empty() {
+        if descriptors.is_empty() && malformed_members == 0 && had_members {
             // Non-video (e.g., music/photo) playlist without explicit MediaType="Audio".
             stats.skipped += 1;
             continue;
         }
-
-        let descriptors: Vec<SourceMediaDescriptor> = video_members
-            .iter()
-            .map(|m| SourceMediaDescriptor::from_playlist_member(m))
-            .collect();
         if let Err(error) =
             ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids)
                 .await
@@ -394,7 +367,7 @@ pub(super) async fn sync_playlists_for_user(
 
         // Avoid creating a brand-new empty playlist when every source item failed resolution.
         if existing.is_none()
-            && (!video_members.is_empty() || malformed_members > 0)
+            && (!descriptors.is_empty() || malformed_members > 0)
             && refs.is_empty()
         {
             stats.skipped += 1;
@@ -538,7 +511,7 @@ pub(super) async fn sync_playback_history_for_user(
     history_days: i32,
     source_tz_offset_minutes: Option<i32>,
     import_cache: &MigrationImportCache,
-    stats: &mut PlaybackHistorySyncStats,
+    stats: &mut ModuleSummary,
 ) -> AppResult<()> {
     let tz_mins = source_tz_offset_minutes
         .unwrap_or_else(|| Local::now().offset().local_minus_utc() / 60)

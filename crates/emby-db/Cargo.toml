@@ -15,5 +15,3 @@ chrono = { workspace = true }
 tracing = { workspace = true }
 futures-util = { workspace = true }
 
-[dev-dependencies]
-tokio = { workspace = true }

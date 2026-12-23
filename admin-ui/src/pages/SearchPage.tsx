@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Film, Search, Star, Tv, UserRound, X } from 'lucide-react'
-import { api } from '../api'
+import { api, type BaseItem } from '../api'
 import { formatRuntime, itemImageUrl } from '../lib/format'
 import ItemDetailModal from '../components/ItemDetailModal'
 import SafeImage from '../components/SafeImage'
@@ -11,19 +11,6 @@ import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Paginat
 import { cn } from '../lib/utils'
 
 const PAGE_SIZE = 50
-
-interface SearchResult {
-  Id: string
-  Name: string
-  Type: string
-  ProductionYear?: number
-  CommunityRating?: number
-  Overview?: string
-  ImageTags?: Record<string, string>
-  BackdropImageTags?: string[]
-  SeriesName?: string
-  RunTimeTicks?: number
-}
 
 const TYPE_LABELS: Record<string, string> = {
   Movie: '电影',
@@ -49,14 +36,14 @@ export default function SearchPage() {
   const initialQuery = searchParams.get('q') || ''
   const [query, setQuery] = useState(initialQuery)
   const [committedQuery, setCommittedQuery] = useState(initialQuery.trim())
-  const [results, setResults] = useState<SearchResult[]>([])
+  const [results, setResults] = useState<BaseItem[]>([])
   const [loading, setLoading] = useState(false)
   const [searched, setSearched] = useState(false)
   const [typeFilter, setTypeFilter] = useState('all')
   const [error, setError] = useState('')
   const [page, setPage] = useState(0)
   const [total, setTotal] = useState(0)
-  const [detailItem, setDetailItem] = useState<SearchResult | null>(null)
+  const [detailItem, setDetailItem] = useState<BaseItem | null>(null)
   const requestSequence = useRef(0)
 
   const search = useCallback(async (q: string, pageNumber = 0, nextType = 'all') => {
@@ -113,7 +100,7 @@ export default function SearchPage() {
     }
   }
 
-  function openResult(item: SearchResult) {
+  function openResult(item: BaseItem) {
     if (item.Type === 'Series' || item.Type === 'Season') {
       navigate(`/media?parent=${encodeURIComponent(item.Id)}`, {
         state: { parentPreview: item },

@@ -30,37 +30,33 @@ pub use hierarchy::{
     next_up_global_episode_rows,
 };
 pub use people::{
-    PersonRecord, find_person_item_dto, find_person_item_dto_for_user, find_person_record,
-    find_person_record_for_user, public_person_id,
+    PersonRecord, find_person_item_dto_for_user, find_person_record_for_user, public_person_id,
 };
 pub(crate) use people::{person_record_from_stored, person_record_to_dto};
 pub use projection::{
     ItemProjection, apply_image_options_to_values, project_item_dto,
-    project_item_dto_with_image_options, project_items, project_items_with_image_options,
+    project_item_dto_with_image_options, project_items_with_image_options,
 };
-pub(crate) use query::latest_item_types;
+pub(crate) use query::{intersect_media_types, latest_item_types};
 pub use user_data::{
     apply_user_download_policy_to_items, attach_user_data, attach_user_data_to_items,
-    default_user_data_json, played_percentage, user_data_json,
+    default_user_data_json, default_user_data_with_favorite, played_percentage, user_data_json,
 };
 
 use delete::{
-    bulk_delete_items, bulk_delete_items_post, delete_item, delete_item_post, delete_item_version,
-    get_delete_info,
+    bulk_delete_items, bulk_delete_items_post, delete_item, delete_item_version, get_delete_info,
 };
 use download::{download_item, file_item};
 use hierarchy::get_user_root;
 use query::{
     get_critic_reviews, get_instant_mix, get_intros, get_item_counts, get_item_prefixes,
-    get_item_without_user, get_item_without_user_head, get_items_intros, get_latest_items,
-    get_local_trailers, get_resume_items, get_search_hints, get_special_features, get_user_item,
-    get_user_items, leave_shared_item, make_item_private, make_item_public, query_items,
-    update_items_access,
+    get_item_without_user, get_items_intros, get_latest_items, get_local_trailers,
+    get_resume_items, get_search_hints, get_special_features, get_user_item, get_user_items,
+    leave_shared_item, make_item_private, make_item_public, query_items, update_items_access,
 };
 use update::update_item_handler;
 use user_data::{
-    delete_item_rating, favorite_get_not_found, hide_from_resume, mark_favorite, unmark_favorite,
-    unmark_favorite_post, update_item_rating,
+    favorite_get_not_found, hide_from_resume, item_rating, mark_favorite, unmark_favorite,
 };
 
 pub fn router() -> Router<ApiState> {
@@ -76,12 +72,12 @@ pub fn router() -> Router<ApiState> {
         .route(
             "/Items/{id}",
             get(get_item_without_user)
-                .head(get_item_without_user_head)
+                .head(get_item_without_user)
                 .post(update_item_handler)
                 .delete(delete_item),
         )
         .route("/Items/{id}/CriticReviews", get(get_critic_reviews))
-        .route("/Items/{id}/Delete", post(delete_item_post))
+        .route("/Items/{id}/Delete", post(delete_item))
         .route("/Items/{id}/DeleteVersion", post(delete_item_version))
         .route("/Items/{id}/DeleteInfo", get(get_delete_info))
         .route("/Items/{id}/InstantMix", get(get_instant_mix))
@@ -103,7 +99,7 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Users/{user_id}/FavoriteItems/{id}/Delete",
-            post(unmark_favorite_post),
+            post(unmark_favorite),
         )
         .route(
             "/Users/{user_id}/Items/{id}/LocalTrailers",
@@ -120,10 +116,10 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Users/{user_id}/Items/{id}/Rating",
-            post(update_item_rating).delete(delete_item_rating),
+            post(item_rating).delete(item_rating),
         )
         .route(
             "/Users/{user_id}/Items/{id}/Rating/Delete",
-            post(delete_item_rating),
+            post(item_rating),
         )
 }

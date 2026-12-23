@@ -10,7 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 emby-core = { path = "../emby-core" }
-emby-dto = { path = "../emby-dto" }
 emby-db = { path = "../emby-db" }
 emby-media = { path = "../emby-media" }
 emby-scanner = { path = "../emby-scanner" }

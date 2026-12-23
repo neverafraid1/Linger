@@ -51,7 +51,6 @@ pub fn merge(sources: &[(u32, MetadataResult)]) -> MetadataResult {
         merge_opt!(end_date);
         merge_opt!(status);
         merge_opt!(official_rating);
-        merge_opt!(series_name);
         merge_opt!(primary_image_url);
         merge_opt!(collection_id);
         merge_opt!(collection_name);
@@ -68,9 +67,6 @@ pub fn merge(sources: &[(u32, MetadataResult)]) -> MetadataResult {
         merge_num!(year);
         merge_num!(runtime_minutes);
         merge_num!(community_rating);
-        merge_num!(critic_rating);
-        merge_num!(season_count);
-        merge_num!(episode_count);
         merge_num!(season_number);
         merge_num!(episode_number);
 

@@ -84,6 +84,22 @@ impl<'a> ProgressReporter<'a> {
     }
 }
 
+pub(super) async fn fail_job_and_broadcast(state: &ApiState, job_id: Uuid, reason: &str) {
+    if let Err(update_error) = import_jobs::mark_failed(&state.db, job_id, reason).await {
+        tracing::error!(%job_id, %update_error, "Cannot mark Emby import job as failed");
+    }
+    state.broadcast_admin_ws(emby_core::state::WsMessage {
+        message_type: "EmbyMigrationProgress".into(),
+        data: json!({
+            "JobId": job_id,
+            "State": "Failed",
+            "Done": true,
+            "Error": reason,
+        }),
+        message_id: Uuid::new_v4().to_string(),
+    });
+}
+
 pub(super) async fn run_import_job(
     state: ApiState,
     source: SourceEmby,
@@ -95,21 +111,7 @@ pub(super) async fn run_import_job(
     let _permit = permit;
     if let Err(error) = import_jobs::mark_running(&state.db, job_id).await {
         tracing::error!(%job_id, %error, "Cannot mark Emby import job as running");
-        if let Err(record_error) =
-            import_jobs::mark_failed(&state.db, job_id, "无法启动后台导入任务").await
-        {
-            tracing::warn!(%job_id, %record_error, "Cannot mark Emby import job as failed");
-        }
-        state.broadcast_admin_ws(emby_core::state::WsMessage {
-            message_type: "EmbyMigrationProgress".into(),
-            data: json!({
-                "JobId": job_id,
-                "State": "Failed",
-                "Done": true,
-                "Error": "无法启动后台导入任务",
-            }),
-            message_id: Uuid::new_v4().to_string(),
-        });
+        fail_job_and_broadcast(&state, job_id, "无法启动后台导入任务").await;
         return;
     }
     state.broadcast_admin_ws(emby_core::state::WsMessage {
@@ -128,19 +130,7 @@ pub(super) async fn run_import_job(
     if !reporter.completed {
         let error = "后台导入任务意外结束";
         tracing::error!(%job_id, error, "Emby import job ended without completion progress");
-        if let Err(update_error) = import_jobs::mark_failed(&state.db, job_id, error).await {
-            tracing::error!(%job_id, %update_error, "Cannot mark unfinished Emby import as failed");
-        }
-        state.broadcast_admin_ws(emby_core::state::WsMessage {
-            message_type: "EmbyMigrationProgress".into(),
-            data: json!({
-                "JobId": job_id,
-                "State": "Failed",
-                "Done": true,
-                "Error": error,
-            }),
-            message_id: Uuid::new_v4().to_string(),
-        });
+        fail_job_and_broadcast(&state, job_id, error).await;
     }
 }
 
@@ -1018,10 +1008,12 @@ async fn import_collection_library(
                 let name =
                     string_field(&source_collection, "Name").unwrap_or_else(|| "未命名合集".into());
                 async move {
-                    let result = import_owner_artwork(
+                    let result = import_artwork(
                         &state,
                         &source,
                         &source_collection,
+                        "Collection",
+                        collection_id,
                         "Collection",
                         collection_id,
                         &imported_images,
@@ -1170,6 +1162,47 @@ async fn import_users_stage(
     resolved_users
 }
 
+async fn begin_user_sync_step(
+    reporter: &mut ProgressReporter<'_>,
+    phase: &str,
+    current_type: &str,
+    user_name: &str,
+    message: String,
+) {
+    reporter.progress.phase = phase.into();
+    reporter.progress.current_name = Some(user_name.to_owned());
+    reporter.progress.current_type = Some(current_type.into());
+    reporter.progress.message = message;
+    reporter.emit().await;
+}
+
+async fn finish_user_sync_step(
+    reporter: &mut ProgressReporter<'_>,
+    select_summary: impl FnOnce(&mut MigrationSummary) -> &mut ModuleSummary,
+    user_name: &str,
+    stats: &ModuleSummary,
+    result: AppResult<String>,
+    err_label: &str,
+    warn_msg: &str,
+) {
+    reporter.progress.imported += stats.imported;
+    reporter.progress.skipped += stats.skipped;
+    reporter.progress.failed += stats.failed;
+    let summary = select_summary(&mut reporter.progress.summary);
+    summary.merge_from(stats);
+    match result {
+        Ok(ok_message) => reporter.progress.message = ok_message,
+        Err(error) => {
+            reporter.progress.failed += 1;
+            summary.failed += 1;
+            reporter.progress.message = format!("用户 {user_name} {err_label}：{error}");
+            tracing::warn!(user = %user_name, %error, "{warn_msg}");
+        }
+    }
+    reporter.progress.processed += 1;
+    reporter.emit().await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_user_sync_stages(
     state: &ApiState,
@@ -1184,13 +1217,15 @@ async fn run_user_sync_stages(
 ) {
     if request.import_user_data {
         for user in resolved_users {
-            reporter.progress.phase = "user_data".into();
-            reporter.progress.current_name = Some(user.target_name.clone());
-            reporter.progress.current_type = Some("UserData".into());
-            reporter.progress.message = format!("正在同步观影记录与收藏：{}", user.target_name);
-            reporter.emit().await;
-
-            let mut stats = UserDataSyncStats::default();
+            begin_user_sync_step(
+                reporter,
+                "user_data",
+                "UserData",
+                &user.target_name,
+                format!("正在同步观影记录与收藏：{}", user.target_name),
+            )
+            .await;
+            let mut stats = ModuleSummary::default();
             let sync_res = sync_user_data_for_user(
                 state,
                 source,
@@ -1202,42 +1237,35 @@ async fn run_user_sync_stages(
                 &mut stats,
             )
             .await;
-            reporter.progress.imported += stats.imported;
-            reporter.progress.skipped += stats.skipped;
-            reporter.progress.failed += stats.failed;
-            reporter.progress.summary.user_data.imported += stats.imported;
-            reporter.progress.summary.user_data.deferred += stats.deferred;
-            reporter.progress.summary.user_data.skipped += stats.skipped;
-            reporter.progress.summary.user_data.failed += stats.failed;
-            match sync_res {
-                Ok(()) => {
-                    reporter.progress.message = format!(
+            finish_user_sync_step(
+                reporter,
+                |s| &mut s.user_data,
+                &user.target_name,
+                &stats,
+                sync_res.map(|()| {
+                    format!(
                         "观影状态已同步（{}）：合并 {}，待后续匹配 {}，跳过 {}",
                         user.target_name, stats.imported, stats.deferred, stats.skipped
-                    );
-                }
-                Err(error) => {
-                    reporter.progress.failed += 1;
-                    reporter.progress.summary.user_data.failed += 1;
-                    reporter.progress.message =
-                        format!("用户 {} 观影状态同步失败：{}", user.target_name, error);
-                    tracing::warn!(user = %user.target_name, %error, "Emby migration user data sync failed");
-                }
-            }
-            reporter.progress.processed += 1;
-            reporter.emit().await;
+                    )
+                }),
+                "观影状态同步失败",
+                "Emby migration user data sync failed",
+            )
+            .await;
         }
     }
 
     if request.import_playlists {
         for user in resolved_users {
-            reporter.progress.phase = "playlist".into();
-            reporter.progress.current_name = Some(user.target_name.clone());
-            reporter.progress.current_type = Some("Playlist".into());
-            reporter.progress.message = format!("正在同步播放列表：{}", user.target_name);
-            reporter.emit().await;
-
-            let mut stats = PlaylistSyncStats::default();
+            begin_user_sync_step(
+                reporter,
+                "playlist",
+                "Playlist",
+                &user.target_name,
+                format!("正在同步播放列表：{}", user.target_name),
+            )
+            .await;
+            let mut stats = ModuleSummary::default();
             let sync_res = sync_playlists_for_user(
                 state,
                 source,
@@ -1250,43 +1278,36 @@ async fn run_user_sync_stages(
                 &mut stats,
             )
             .await;
-            reporter.progress.imported += stats.imported;
-            reporter.progress.skipped += stats.skipped;
-            reporter.progress.failed += stats.failed;
-            reporter.progress.summary.playlists.imported += stats.imported;
-            reporter.progress.summary.playlists.deferred += stats.deferred;
-            reporter.progress.summary.playlists.skipped += stats.skipped;
-            reporter.progress.summary.playlists.failed += stats.failed;
-            match sync_res {
-                Ok(()) => {
-                    reporter.progress.message = format!(
+            finish_user_sync_step(
+                reporter,
+                |s| &mut s.playlists,
+                &user.target_name,
+                &stats,
+                sync_res.map(|()| {
+                    format!(
                         "播放列表已同步（{}）：成功 {}，跳过 {}，失败 {}",
                         user.target_name, stats.imported, stats.skipped, stats.failed
-                    );
-                }
-                Err(error) => {
-                    reporter.progress.failed += 1;
-                    reporter.progress.summary.playlists.failed += 1;
-                    reporter.progress.message =
-                        format!("用户 {} 播放列表同步失败：{}", user.target_name, error);
-                    tracing::warn!(user = %user.target_name, %error, "Emby migration playlist sync failed");
-                }
-            }
-            reporter.progress.processed += 1;
-            reporter.emit().await;
+                    )
+                }),
+                "播放列表同步失败",
+                "Emby migration playlist sync failed",
+            )
+            .await;
         }
     }
 
     if request.import_playback_history {
         let history_days = request.playback_history_days.unwrap_or(90);
         for user in resolved_users {
-            reporter.progress.phase = "playback_history".into();
-            reporter.progress.current_name = Some(user.target_name.clone());
-            reporter.progress.current_type = Some("PlaybackHistory".into());
-            reporter.progress.message = format!("正在导入播放统计历史：{}", user.target_name);
-            reporter.emit().await;
-
-            let mut stats = PlaybackHistorySyncStats::default();
+            begin_user_sync_step(
+                reporter,
+                "playback_history",
+                "PlaybackHistory",
+                &user.target_name,
+                format!("正在导入播放统计历史：{}", user.target_name),
+            )
+            .await;
+            let mut stats = ModuleSummary::default();
             let sync_res = sync_playback_history_for_user(
                 state,
                 source,
@@ -1298,29 +1319,21 @@ async fn run_user_sync_stages(
                 &mut stats,
             )
             .await;
-            reporter.progress.imported += stats.imported;
-            reporter.progress.skipped += stats.skipped;
-            reporter.progress.failed += stats.failed;
-            reporter.progress.summary.playback_history.imported += stats.imported;
-            reporter.progress.summary.playback_history.skipped += stats.skipped;
-            reporter.progress.summary.playback_history.failed += stats.failed;
-            match sync_res {
-                Ok(()) => {
-                    reporter.progress.message = format!(
+            finish_user_sync_step(
+                reporter,
+                |s| &mut s.playback_history,
+                &user.target_name,
+                &stats,
+                sync_res.map(|()| {
+                    format!(
                         "播放统计历史已导入（{}）：写入/更新 {}，跳过 {}",
                         user.target_name, stats.imported, stats.skipped
-                    );
-                }
-                Err(error) => {
-                    reporter.progress.failed += 1;
-                    reporter.progress.summary.playback_history.failed += 1;
-                    reporter.progress.message =
-                        format!("用户 {} 播放统计历史导入失败：{}", user.target_name, error);
-                    tracing::warn!(user = %user.target_name, %error, "Emby migration playback history sync failed");
-                }
-            }
-            reporter.progress.processed += 1;
-            reporter.emit().await;
+                    )
+                }),
+                "播放统计历史导入失败",
+                "Emby migration playback history sync failed",
+            )
+            .await;
         }
     }
 }

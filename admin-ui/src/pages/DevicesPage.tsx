@@ -6,7 +6,7 @@ import { Button } from '../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
 import { Field, Input } from '../components/ui/input'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
-import { formatRelativeTime } from '../lib/format'
+import { formatDateTime, formatRelativeTime } from '../lib/format'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 
@@ -261,7 +261,7 @@ export default function DevicesPage() {
                   ['版本', detail.AppVersion || '-'],
                   ['用户', detail.LastUserName || '-'],
                   ['IP', detail.IpAddress || '-'],
-                  ['最后活跃', detail.DateLastActivity ? new Date(detail.DateLastActivity).toLocaleString('zh-CN') : '-'],
+                  ['最后活跃', formatDateTime(detail.DateLastActivity, { includeSeconds: true })],
                 ].map(([label, value]) => (
                   <Fragment key={label}>
                     <dt className="text-ink-faint">{label}</dt>

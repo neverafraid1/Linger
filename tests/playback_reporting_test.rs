@@ -13,71 +13,12 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::common::{TestApp, emby_auth_header};
-
-async fn test_pool() -> PgPool {
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    emby_db::pool::create_pool(&db_url, 5).await.unwrap()
-}
-
-async fn create_and_login_user(
-    app: &TestApp,
-    pool: &PgPool,
-    name: &str,
-    is_admin: bool,
-) -> (Uuid, String, String) {
-    let policy = json!({
-        "IsAdministrator": is_admin,
-        "IsDisabled": false,
-        "EnableAllFolders": true,
-        "EnableAllDevices": true
-    });
-    let uid = emby_db::repo::users::insert(pool, name, "", &policy, &json!({}))
-        .await
-        .unwrap();
-    let resp = app
-        .post("/Users/AuthenticateByName")
-        .header(
-            "X-Emby-Authorization",
-            format!(
-                r#"MediaBrowser Client="StatsClient", Device="StatsDevice", DeviceId="dev-{name}", Version="1.0""#
-            ),
-        )
-        .header("X-Forwarded-For", "198.51.100.42")
-        .json(&json!({ "Username": name, "Pw": "" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Value = resp.json().await.unwrap();
-    let token = body["AccessToken"].as_str().unwrap().to_string();
-    let session_id = body["SessionInfo"]["Id"].as_str().unwrap().to_string();
-    (uid, token, session_id)
-}
-
-async fn insert_test_library(pool: &PgPool, name: &str, lib_type: &str) -> (Uuid, i64) {
-    let id = Uuid::new_v4();
-    let public_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO libraries (id, name, type, paths, options)
-           VALUES ($1, $2, $3, '["/media"]'::jsonb, '{}'::jsonb)
-           RETURNING public_id"#,
-    )
-    .bind(id)
-    .bind(name)
-    .bind(lib_type)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    (id, public_id)
-}
+use crate::common::{
+    TestApp, emby_auth_header, insert_test_library, insert_test_series_and_episodes, test_pool,
+    unique_tmdb_id,
+};
 
 static GLOBAL_PLAYBACK_STATS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn unique_tmdb_id() -> u64 {
-    800_000_000 + (Uuid::new_v4().as_u128() % 90_000_000) as u64
-}
 
 async fn insert_movie_with_versions(
     pool: &PgPool,
@@ -153,116 +94,6 @@ async fn insert_movie_with_versions(
     (entity_id, out)
 }
 
-async fn insert_series_and_episodes(
-    pool: &PgPool,
-    library_id: Uuid,
-    show_name: &str,
-    tmdb: u64,
-    episodes: &[(i32, i32, &str)],
-) -> (Uuid, Vec<(Uuid, i64)>) {
-    let series_ent = Uuid::new_v4();
-    let series_ver = Uuid::new_v4();
-    sqlx::query(
-        r#"INSERT INTO media_entities
-             (id, library_id, name, type, production_year, provider_ids, is_folder, user_data_key)
-           VALUES ($1, $2, $3, 'Series', 2020, $4, TRUE, $5)"#,
-    )
-    .bind(series_ent)
-    .bind(library_id)
-    .bind(show_name)
-    .bind(json!({ "Tmdb": tmdb.to_string() }))
-    .bind(format!("series:tmdb:{tmdb}"))
-    .execute(pool)
-    .await
-    .unwrap();
-    let series_pres = Uuid::new_v4();
-    sqlx::query(
-        r#"INSERT INTO media_presentations (id, entity_id, library_id)
-           VALUES ($1, $2, $3)"#,
-    )
-    .bind(series_pres)
-    .bind(series_ent)
-    .bind(library_id)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        r#"INSERT INTO media_versions (id, entity_id, presentation_id, library_id, path, entity_type)
-           VALUES ($1, $2, $3, $4, $5, 'Series')"#,
-    )
-    .bind(series_ver)
-    .bind(series_ent)
-    .bind(series_pres)
-    .bind(library_id)
-    .bind(format!("/media/{show_name}-{series_ver}"))
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
-        .bind(series_ent)
-        .bind(series_ver)
-        .execute(pool)
-        .await
-        .unwrap();
-
-    let mut out = Vec::new();
-    for &(season, number, ep_name) in episodes {
-        let ep_ent = Uuid::new_v4();
-        let ep_ver = Uuid::new_v4();
-        sqlx::query(
-            r#"INSERT INTO media_entities
-                 (id, library_id, name, type, parent_id, series_id, parent_index_number, index_number, user_data_key)
-               VALUES ($1, $2, $3, 'Episode', $4, $4, $5, $6, $7)"#,
-        )
-        .bind(ep_ent)
-        .bind(library_id)
-        .bind(ep_name)
-        .bind(series_ver)
-        .bind(season)
-        .bind(number)
-        .bind(format!("episode:series:tmdb:{tmdb}:s{season}:e{number}"))
-        .execute(pool)
-        .await
-        .unwrap();
-        let ep_pres = Uuid::new_v4();
-        sqlx::query(
-            r#"INSERT INTO media_presentations (id, entity_id, library_id)
-               VALUES ($1, $2, $3)"#,
-        )
-        .bind(ep_pres)
-        .bind(ep_ent)
-        .bind(library_id)
-        .execute(pool)
-        .await
-        .unwrap();
-        let pub_id: i64 = sqlx::query_scalar(
-            r#"INSERT INTO media_versions
-                 (id, entity_id, presentation_id, library_id, path, run_time_ticks,
-                  width, height, video_codec, size, entity_type)
-               VALUES ($1, $2, $3, $4, $5, 24000000000, 1920, 1080, 'h264', 500000000, 'Episode')
-               RETURNING public_id"#,
-        )
-        .bind(ep_ver)
-        .bind(ep_ent)
-        .bind(ep_pres)
-        .bind(library_id)
-        .bind(format!(
-            "/media/{show_name}-s{season}e{number}-{ep_ver}.mkv"
-        ))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
-            .bind(ep_ent)
-            .bind(ep_ver)
-            .execute(pool)
-            .await
-            .unwrap();
-        out.push((ep_ver, pub_id));
-    }
-    (series_ver, out)
-}
-
 #[tokio::test]
 #[ignore]
 async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
@@ -273,10 +104,12 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
 
     // Disable short-play filter for live quick-elapsed HTTP playback assertions,
     // and ensure clean baseline for our isolated test users.
-    let (admin_id, admin_token, _admin_sess) =
-        create_and_login_user(&app, &pool, &format!("pr_admin_{suffix}"), true).await;
-    let (user_id, user_token, _user_sess) =
-        create_and_login_user(&app, &pool, &format!("pr_user_{suffix}"), false).await;
+    let (admin_id, admin_token, _admin_sess) = app
+        .create_and_login_user(&pool, &format!("pr_admin_{suffix}"), true)
+        .await;
+    let (user_id, user_token, _user_sess) = app
+        .create_and_login_user(&pool, &format!("pr_user_{suffix}"), false)
+        .await;
     let api_key = format!("pr-apikey-{suffix}");
     emby_db::repo::api_keys::insert(&pool, &api_key, "EmbyStatKey", "1.0", "", 0, "", "")
         .await
@@ -331,11 +164,12 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
     )
     .await;
     let show_title = format!("Star Wars - The Clone Wars {suffix}");
-    let (series_ver_id, eps) = insert_series_and_episodes(
+    let (series_ver_id, eps) = insert_test_series_and_episodes(
         &pool,
         lib_id,
         &show_title,
         unique_tmdb_id(),
+        24_000_000_000,
         &[(1, 1, "Ambush"), (1, 2, "Rising Malevolence")],
     )
     .await;
@@ -344,8 +178,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
     //    switch to Episode 2, delayed Stop for Movie (must NOT stop Episode 2!), then Flush.
     for _ in 0..2 {
         let r = app
-            .post("/Sessions/Playing")
-            .header("X-Emby-Authorization", emby_auth_header(&user_token))
+            .post_auth("/Sessions/Playing", &user_token)
             .header("X-Forwarded-For", "203.0.113.10")
             .json(&json!({
                 "ItemId": movie_versions[0].1.to_string(),
@@ -889,8 +722,9 @@ async fn test_playback_stats_admin_api_settings_assets_and_cleanup() {
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
 
-    let (admin_id, admin_token, _) =
-        create_and_login_user(&app, &pool, &format!("ps_admin_{suffix}"), true).await;
+    let (admin_id, admin_token, _) = app
+        .create_and_login_user(&pool, &format!("ps_admin_{suffix}"), true)
+        .await;
     let admin_raw = uuid_to_raw(admin_id);
     let (lib_id, _) = insert_test_library(&pool, &format!("AssetLib-{suffix}"), "movies").await;
     let (movie_ent, movie_vers) = insert_movie_with_versions(
@@ -1387,12 +1221,15 @@ async fn test_playback_reporting_percent_filter_hyphenated_tv_fallback_and_inval
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
-    let (_admin_id, _admin_token, _) =
-        create_and_login_user(&app, &pool, &format!("pr_edge_admin_{suffix}"), true).await;
-    let (user_a_id, user_a_token, _) =
-        create_and_login_user(&app, &pool, &format!("pr_edge_a_{suffix}"), false).await;
-    let (user_b_id, _user_b_token, _) =
-        create_and_login_user(&app, &pool, &format!("pr_edge_b_{suffix}"), false).await;
+    let (_admin_id, _admin_token, _) = app
+        .create_and_login_user(&pool, &format!("pr_edge_admin_{suffix}"), true)
+        .await;
+    let (user_a_id, user_a_token, _) = app
+        .create_and_login_user(&pool, &format!("pr_edge_a_{suffix}"), false)
+        .await;
+    let (user_b_id, _user_b_token, _) = app
+        .create_and_login_user(&pool, &format!("pr_edge_b_{suffix}"), false)
+        .await;
     let api_key = format!("pr-edge-{suffix}");
     emby_db::repo::api_keys::insert(&pool, &api_key, "PrEdgeKey", "1.0", "", 0, "", "")
         .await

@@ -29,6 +29,35 @@ pub(crate) fn normalize_policy_tags(policy_tags: Option<&[String]>) -> Option<Ve
     (!tags.is_empty()).then_some(tags)
 }
 
+/// Escapes SQL `LIKE` / `ILIKE` wildcard characters (`\`, `%`, `_`) using `\`
+/// as the escape character (`ESCAPE '\'`).
+pub(crate) fn escape_like(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+/// Escapes `value` for a case-insensitive or exact substring `LIKE`/`ILIKE`
+/// match (`%escaped%` with `ESCAPE '\'`).
+pub(crate) fn escape_like_substring(value: &str) -> String {
+    format!("%{}%", escape_like(value))
+}
+
+/// Builds a parameterized SQL predicate enforcing `BlockedTags` (inclusive or
+/// exclusive) on a `media_entities` table alias.
+pub(crate) fn tag_policy_filter_sql(
+    alias: &str,
+    tags_param: &str,
+    inclusive_param: &str,
+) -> String {
+    format!(
+        "({tags_param}::TEXT[] IS NULL OR cardinality({tags_param}) = 0 OR \
+          CASE WHEN {inclusive_param} THEN linlang_normalized_text_array({alias}.tags) ?| {tags_param} \
+               ELSE NOT (linlang_normalized_text_array({alias}.tags) ?| {tags_param}) END)"
+    )
+}
+
 /// Builds a parameterized SQL visibility predicate enforcing `MaxParentalRating`
 /// and `BlockedTags` (inclusive or exclusive) on a `media_entities` table alias.
 pub(crate) fn policy_filter_sql(
@@ -38,11 +67,10 @@ pub(crate) fn policy_filter_sql(
     inclusive_param: &str,
 ) -> String {
     let rating_expression = crate::repo::items::inherited_parental_rating_value_sql(alias);
+    let tag_filter = tag_policy_filter_sql(alias, tags_param, inclusive_param);
     format!(
         "({rating_param}::INTEGER IS NULL OR ({rating_param}::INTEGER >= 0 AND ({rating_expression}) <= {rating_param})) \
-         AND ({tags_param}::TEXT[] IS NULL OR cardinality({tags_param}) = 0 OR \
-              CASE WHEN {inclusive_param} THEN linlang_normalized_text_array({alias}.tags) ?| {tags_param} \
-                   ELSE NOT (linlang_normalized_text_array({alias}.tags) ?| {tags_param}) END)"
+         AND {tag_filter}"
     )
 }
 

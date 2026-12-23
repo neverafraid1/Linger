@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Extension, Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -64,12 +64,12 @@ pub(crate) use remote::{
     proxy_remote_image_response, read_remote_image_bytes, save_remote_image,
     send_remote_image_request,
 };
-pub use render::{LibraryImageInfo, library_image_metadata, library_primary_image_tags};
+pub use render::library_primary_image_tags;
 pub(crate) use render::{
     format_to_mime, not_modified_image_response, quoted_etag, read_image_source_for_render,
     render_cached_stored_image,
 };
-pub(crate) use store::{image_http_client, remove_unreferenced_image_paths, save_image_bytes};
+pub(crate) use store::{remove_unreferenced_image_paths, save_image_bytes};
 
 /// Normalize standard Emby image type names to canonical PascalCase so
 /// case-insensitive URL/query parameters (e.g. `primary`, `LOGO`) never
@@ -114,8 +114,8 @@ pub fn router() -> Router<ApiState> {
         .route("/Items/{id}/Images", get(list_item_images))
         .route(
             "/Items/{id}/Images/{image_type}",
-            get(get_item_image)
-                .head(head_item_image)
+            get(serve_item_image)
+                .head(serve_item_image)
                 .delete(delete_image),
         )
         .route(
@@ -124,13 +124,13 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Items/{id}/Images/{image_type}/{index}",
-            get(get_item_image_by_index)
-                .head(head_item_image_by_index)
+            get(serve_item_image_by_index)
+                .head(serve_item_image_by_index)
                 .delete(delete_image_by_index),
         )
         .route(
             "/Items/{id}/Images/{image_type}/{index}/Delete",
-            post(delete_image_by_index_post),
+            post(delete_image_by_index),
         )
         .route(
             "/Items/{id}/Images/{image_type}/{index}/Index",
@@ -142,11 +142,11 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Items/{id}/Images/{image_type}/{index}/{tag}/{format}/{max_width}/{max_height}/{percent_played}/{unplayed_count}",
-            get(get_item_image_with_params).head(head_item_image_with_params),
+            get(serve_item_image_with_params).head(serve_item_image_with_params),
         )
         .route(
             "/Items/{id}/Images/{image_type}/{index}/{tag}/{format}/{max_width}/{max_height}/{percent_played}/{unplayed_count}/{played_percentage}",
-            get(get_item_image_with_played_percentage).head(head_item_image_with_played_percentage),
+            get(serve_item_image_with_played_percentage).head(serve_item_image_with_played_percentage),
         )
         // 用户图片由 users.rs 处理，这里不重复注册
         .route("/Images/Remote", get(get_remote_image))

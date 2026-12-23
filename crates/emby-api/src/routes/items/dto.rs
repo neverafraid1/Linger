@@ -572,6 +572,30 @@ pub(super) fn supports_shared_item_detail_cache(item_type: &str) -> bool {
     matches!(item_type, "Movie" | "Episode" | "Video" | "Trailer")
 }
 
+async fn cached_shared_item_detail(
+    state: &ApiState,
+    cache_key: &str,
+    row: &emby_db::models::MediaItemRow,
+) -> Option<Value> {
+    let value = if let Some(value) = state.cached_item_detail_locally(cache_key) {
+        value
+    } else {
+        let value = state.cached_media_read_json(cache_key).await?;
+        state.cache_item_detail_locally(
+            cache_key.to_owned(),
+            value.clone(),
+            ITEM_DETAIL_USER_CACHE_TTL,
+        );
+        value
+    };
+    // A cached metadata projection must not suppress a later retry of an
+    // incomplete technical probe. The queue is single-flight, so this is only
+    // bookkeeping while another probe is already active.
+    crate::routes::media_info::queue_missing_playback_media_info(state, std::slice::from_ref(row))
+        .await;
+    Some(value)
+}
+
 pub(super) async fn item_detail_payload(
     state: &ApiState,
     row: emby_db::models::MediaItemRow,
@@ -579,51 +603,12 @@ pub(super) async fn item_detail_payload(
     let cacheable = supports_shared_item_detail_cache(&row.r#type);
     let cache_key = shared_item_detail_cache_key(row.id);
     if cacheable {
-        if let Some(value) = state.cached_item_detail_locally(&cache_key) {
-            crate::routes::media_info::queue_missing_playback_media_info(
-                state,
-                std::slice::from_ref(&row),
-            )
-            .await;
-            return Ok(value);
-        }
-        if let Some(value) = state.cached_media_read_json(&cache_key).await {
-            state.cache_item_detail_locally(
-                cache_key.clone(),
-                value.clone(),
-                ITEM_DETAIL_USER_CACHE_TTL,
-            );
-            // A cached metadata projection must not suppress a later retry of
-            // an incomplete technical probe. The queue is single-flight, so
-            // this is only bookkeeping while another probe is already active.
-            crate::routes::media_info::queue_missing_playback_media_info(
-                state,
-                std::slice::from_ref(&row),
-            )
-            .await;
+        if let Some(value) = cached_shared_item_detail(state, &cache_key, &row).await {
             return Ok(value);
         }
         let cache_lock = state.media_read_cache_lock(cache_key.clone());
         let _cache_lock_guard = cache_lock.lock().await;
-        if let Some(value) = state.cached_item_detail_locally(&cache_key) {
-            crate::routes::media_info::queue_missing_playback_media_info(
-                state,
-                std::slice::from_ref(&row),
-            )
-            .await;
-            return Ok(value);
-        }
-        if let Some(value) = state.cached_media_read_json(&cache_key).await {
-            state.cache_item_detail_locally(
-                cache_key.clone(),
-                value.clone(),
-                ITEM_DETAIL_USER_CACHE_TTL,
-            );
-            crate::routes::media_info::queue_missing_playback_media_info(
-                state,
-                std::slice::from_ref(&row),
-            )
-            .await;
+        if let Some(value) = cached_shared_item_detail(state, &cache_key, &row).await {
             return Ok(value);
         }
         let row_id = row.id;
@@ -1159,10 +1144,4 @@ pub(super) fn display_language(code: &str) -> String {
     .to_string()
 }
 
-pub(super) fn stable_tag(value: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    value.hash(&mut h);
-    format!("{:016x}", h.finish())
-}
+pub(super) use crate::routes::library::stable_tag;

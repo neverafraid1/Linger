@@ -1,6 +1,6 @@
 //! Sessions、PlaystateService、Auth/Keys 端点集成测试
 
-use crate::common::{TestApp, emby_auth_header};
+use crate::common::{TestApp, emby_auth_header, test_pool};
 use emby_db::repo::items::{self, MediaItemInsert};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -115,12 +115,7 @@ async fn test_report_playback_stopped_requires_auth() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn hills_numeric_playback_stop_persists_resume_position() {
     let app = TestApp::spawn().await;
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&database_url, 4)
-        .await
-        .expect("Cannot connect to test database");
+    let pool = test_pool().await;
 
     let user_id = Uuid::new_v4();
     let library_id = Uuid::new_v4();
@@ -478,10 +473,7 @@ async fn test_update_user_data_requires_auth() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_omitted_itemid_stop_persists_playstate_and_userdata_clamps_negatives_and_isolation() {
     let app = TestApp::spawn().await;
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&db_url, 5).await.unwrap();
+    let pool = test_pool().await;
     let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
 
     let lib_a = emby_db::repo::libraries::insert(

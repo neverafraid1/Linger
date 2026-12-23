@@ -16,7 +16,6 @@ use emby_core::{
     error::{AppError, AppResult},
     state::WsMessage,
 };
-use emby_media::strm::{MediaSource, read_strm_file};
 use emby_metadata::provider::{MediaType, MetadataProvider, MetadataSearchResult};
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
@@ -55,16 +54,28 @@ pub fn router() -> Router<ApiState> {
         )
         .route("/Items/{id}/Refresh", post(refresh_item_metadata))
         .route("/Items/Metadata/Reset", post(reset_item_metadata))
-        .route("/Items/RemoteSearch/Movie", post(search_movie))
-        .route("/Items/RemoteSearch/Series", post(search_series))
+        .route(
+            "/Items/RemoteSearch/Movie",
+            post(|s, a, b| search_remote_handler(s, a, b, "Movie")),
+        )
+        .route(
+            "/Items/RemoteSearch/Series",
+            post(|s, a, b| search_remote_handler(s, a, b, "Series")),
+        )
         .route("/Items/RemoteSearch/Trailer", post(search_empty))
         .route("/Items/RemoteSearch/Book", post(search_empty))
         .route("/Items/RemoteSearch/Game", post(search_empty))
-        .route("/Items/RemoteSearch/BoxSet", post(search_box_set))
+        .route(
+            "/Items/RemoteSearch/BoxSet",
+            post(|s, a, b| search_remote_handler(s, a, b, "BoxSet")),
+        )
         .route("/Items/RemoteSearch/MusicVideo", post(search_empty))
         .route("/Items/RemoteSearch/MusicAlbum", post(search_empty))
         .route("/Items/RemoteSearch/MusicArtist", post(search_empty))
-        .route("/Items/RemoteSearch/Person", post(search_person))
+        .route(
+            "/Items/RemoteSearch/Person",
+            post(|s, a, b| search_remote_handler(s, a, b, "Person")),
+        )
         .route("/Items/RemoteSearch/Image", get(get_remote_search_image))
         .route("/Items/RemoteSearch/Apply/{id}", post(apply_search_result))
     // NOTE: POST /Items/{id} (update_item) is merged into items.rs to avoid route conflict

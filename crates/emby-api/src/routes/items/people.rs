@@ -245,29 +245,6 @@ pub(super) async fn person_records_for_user(
     .await
 }
 
-pub async fn find_person_record(
-    state: &ApiState,
-    id_or_name: &str,
-) -> AppResult<Option<PersonRecord>> {
-    let needle = id_or_name.trim();
-    if needle.is_empty() {
-        return Ok(None);
-    }
-    if let Ok(public_id) = needle.parse::<i64>() {
-        return Ok(
-            emby_db::repo::people::get_by_public_id(&state.db, public_id)
-                .await?
-                .map(person_record_from_stored),
-        );
-    }
-    if let Some(person) = emby_db::repo::people::get_by_identity(&state.db, needle).await? {
-        return Ok(Some(person_record_from_stored(person)));
-    }
-    Ok(emby_db::repo::people::get_by_name(&state.db, needle)
-        .await?
-        .map(person_record_from_stored))
-}
-
 pub async fn find_person_record_for_user(
     state: &ApiState,
     user_id: Uuid,
@@ -301,19 +278,6 @@ pub async fn find_person_record_for_user(
             .await?
             .map(person_record_from_stored),
     )
-}
-
-pub async fn find_person_item_dto(
-    state: &ApiState,
-    id_or_name: &str,
-) -> AppResult<Option<BaseItemDto>> {
-    let Some(record) = find_person_record(state, id_or_name).await? else {
-        return Ok(None);
-    };
-    Ok(Some(person_record_to_dto(
-        record,
-        Some(state.config.server_id.as_str()),
-    )))
 }
 
 pub async fn find_person_item_dto_for_user(

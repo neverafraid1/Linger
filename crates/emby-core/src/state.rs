@@ -261,8 +261,6 @@ pub enum FsEventKind {
         from: std::path::PathBuf,
     },
     ManualRefresh,
-    /// Run cross-episode intro/outro marker detection for enabled TV libraries.
-    DetectIntroMarkers,
     /// Execute a persisted ScheduledTaskService task. This bypasses filesystem
     /// debounce so manual task runs keep their own completion state.
     RunScheduledTask {

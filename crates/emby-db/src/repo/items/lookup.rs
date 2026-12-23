@@ -789,7 +789,7 @@ pub async fn get_similar_items(
         return Ok(Vec::new());
     }
     let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let rating_expression = super::inherited_parental_rating_value_sql("media_items");
+    let policy_filter = crate::repo::policy_filter_sql("media_items", "$5", "$6", "$7");
     let similar_sql = format!(
         r#"SELECT * FROM (
                SELECT DISTINCT ON (CASE WHEN media_items.type = 'Movie' THEN media_items.id ELSE version.id END)
@@ -806,10 +806,7 @@ pub async fn get_similar_items(
                   AND media_items.genres ?| (SELECT array_agg(g) FROM jsonb_array_elements_text(
                       (SELECT entity.genres FROM media_versions selected JOIN media_entities entity ON entity.id = selected.entity_id WHERE selected.id = $1)
                   ) g)
-                  AND ($5::INTEGER IS NULL OR ($5::INTEGER >= 0 AND ({rating_expression}) <= $5))
-                  AND ($6::TEXT[] IS NULL OR cardinality($6) = 0 OR
-                       CASE WHEN $7 THEN linlang_normalized_text_array(media_items.tags) ?| $6
-                            ELSE NOT (linlang_normalized_text_array(media_items.tags) ?| $6) END)
+                  AND {policy_filter}
                 ORDER BY CASE WHEN media_items.type = 'Movie' THEN media_items.id ELSE version.id END,
                          media_items.community_rating DESC NULLS LAST,
                          media_items.date_created DESC,
@@ -1233,56 +1230,6 @@ pub async fn list_marker_episodes(
     .fetch_all(pool)
     .await?;
     Ok(rows)
-}
-
-pub async fn list_orphaned_synthetic_seasons(
-    pool: &PgPool,
-    library_id: Uuid,
-) -> AppResult<Vec<Uuid>> {
-    let ids = sqlx::query_scalar::<_, Uuid>(
-        r#"SELECT version.id
-           FROM media_versions version
-           JOIN media_entities entity ON entity.id = version.entity_id
-           WHERE entity.library_id = $1
-             AND entity.type = 'Season'
-             AND version.is_synthetic = TRUE
-             AND NOT EXISTS (
-                 SELECT 1
-                 FROM media_entities child
-                 WHERE child.library_id = $1
-                   AND (child.parent_id = version.id OR child.season_id = version.id)
-             )
-           ORDER BY version.id"#,
-    )
-    .bind(library_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(ids)
-}
-
-pub async fn list_orphaned_synthetic_series(
-    pool: &PgPool,
-    library_id: Uuid,
-) -> AppResult<Vec<Uuid>> {
-    let ids = sqlx::query_scalar::<_, Uuid>(
-        r#"SELECT version.id
-           FROM media_versions version
-           JOIN media_entities entity ON entity.id = version.entity_id
-           WHERE entity.library_id = $1
-             AND entity.type = 'Series'
-             AND version.is_synthetic = TRUE
-             AND NOT EXISTS (
-                 SELECT 1
-                 FROM media_entities child
-                 WHERE child.library_id = $1
-                   AND (child.parent_id = version.id OR child.series_id = version.id)
-             )
-           ORDER BY version.id"#,
-    )
-    .bind(library_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(ids)
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]

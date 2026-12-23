@@ -21,7 +21,7 @@ use emby_db::repo::items::{self, MediaItemInsert};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::common::{TestApp, emby_auth_header};
+use crate::common::{TestApp, emby_auth_header, test_pool};
 
 #[derive(Default)]
 struct IntegrationMockCd2State {
@@ -293,15 +293,6 @@ async fn spawn_mock_cd2() -> (
         let _ = axum::serve(listener, router).await;
     });
     (format!("http://{addr}"), state, handle)
-}
-
-async fn test_pool() -> sqlx::PgPool {
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    emby_db::pool::create_pool(&db_url, 4)
-        .await
-        .expect("Cannot connect to test database")
 }
 
 async fn create_test_user_key(pool: &sqlx::PgPool, is_admin: bool) -> (Uuid, String) {

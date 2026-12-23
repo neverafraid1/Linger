@@ -369,7 +369,6 @@ async fn extract_chapter_marker_images(
         &state.config.ffprobe_path,
         &state.config.cache_dir,
         row.id,
-        None,
         cancel_rx,
     )
     .await?;

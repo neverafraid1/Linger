@@ -137,10 +137,6 @@ impl CloudDriveService {
         }
     }
 
-    pub fn client(&self) -> Result<Arc<CloudDriveClient>, String> {
-        self.snapshot().client.clone()
-    }
-
     pub fn start_monitor(
         self: &Arc<Self>,
         tx: mpsc::Sender<CloudFsChange>,
@@ -336,67 +332,6 @@ impl CloudDriveService {
         });
     }
 
-    pub async fn on_playback_start(
-        &self,
-        auth_session_id: String,
-        play_session_id: Option<String>,
-        server_path: String,
-    ) {
-        let snap = self.snapshot();
-        if !snap.config.enable_playback_prefetch || !snap.config.is_configured() {
-            return;
-        }
-        let Ok(client) = snap.client.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let key = PlaybackInstanceKey::new(auth_session_id, play_session_id.as_deref());
-        snap.prefetch
-            .on_playback_start(&client, &snap.config, key, &server_path)
-            .await;
-    }
-
-    pub async fn on_playback_progress(
-        &self,
-        auth_session_id: String,
-        play_session_id: Option<String>,
-        server_path: String,
-        position_ticks: i64,
-        run_time_ticks: Option<i64>,
-    ) {
-        let snap = self.snapshot();
-        if !snap.config.enable_playback_prefetch || !snap.config.is_configured() {
-            return;
-        }
-        let Ok(client) = snap.client.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let key = PlaybackInstanceKey::new(auth_session_id, play_session_id.as_deref());
-        snap.prefetch
-            .on_playback_progress(
-                &client,
-                &snap.config,
-                key,
-                &server_path,
-                position_ticks,
-                run_time_ticks,
-            )
-            .await;
-    }
-
-    pub async fn on_playback_stopped(
-        &self,
-        auth_session_id: String,
-        play_session_id: Option<String>,
-        server_path: Option<String>,
-    ) {
-        let snap = self.snapshot();
-        let client = snap.client.as_deref().ok();
-        let key = PlaybackInstanceKey::new(auth_session_id, play_session_id.as_deref());
-        snap.prefetch
-            .on_playback_stopped(client, &key, server_path.as_deref())
-            .await;
-    }
-
     pub async fn sweep_stale_prefetch_sessions(&self) {
         let snap = self.snapshot();
         let client = snap.client.as_deref().ok();
@@ -556,13 +491,19 @@ mod tests {
             ..Default::default()
         });
 
-        service
-            .on_playback_start(
-                "sess-1".into(),
-                Some("play-1".into()),
-                "/CloudNAS/115/Movies/A.mkv".into(),
-            )
-            .await;
+        service.spawn_playback_start(
+            "sess-1".into(),
+            Some("play-1".into()),
+            "/CloudNAS/115/Movies/A.mkv".into(),
+        );
+        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state_a.prefetches.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < start_deadline,
+                "expected Server A prefetch start to complete"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(state_a.prefetches.lock().unwrap().len(), 1);
 
         // Switch service from Server A to Server B!
@@ -588,13 +529,12 @@ mod tests {
         );
 
         // Stopping the old session after switch MUST NOT send Server A's path to Server B!
-        service
-            .on_playback_stopped(
-                "sess-1".into(),
-                Some("play-1".into()),
-                Some("/CloudNAS/115/Movies/A.mkv".into()),
-            )
-            .await;
+        service.spawn_playback_stopped(
+            "sess-1".into(),
+            Some("play-1".into()),
+            Some("/CloudNAS/115/Movies/A.mkv".into()),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
             state_b.cancelled_prefetches.lock().unwrap().is_empty()
                 && state_b.closed_readers.lock().unwrap().is_empty(),

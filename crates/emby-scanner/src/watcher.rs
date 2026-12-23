@@ -37,20 +37,14 @@ const POLL_MASS_DELETE_MAX_RATIO_PERCENT: usize = 20;
 /// Configuration for the filesystem watcher.
 #[derive(Debug, Clone)]
 pub struct WatcherConfig {
-    /// Debounce window in seconds (events within this window are merged)
-    pub debounce_secs: u64,
     /// Polling interval for network filesystems (seconds)
     pub poll_interval_secs: u64,
-    /// Bounded channel buffer size (prevents memory growth during event storms)
-    pub channel_buffer: usize,
 }
 
 impl Default for WatcherConfig {
     fn default() -> Self {
         Self {
-            debounce_secs: 5,
             poll_interval_secs: 300,
-            channel_buffer: 1000,
         }
     }
 }
@@ -81,81 +75,10 @@ impl FsWatcherManager {
         }
     }
 
-    /// Register a library path for watching.
-    /// Falls back to polling if native watching fails (e.g., NFS mount).
-    pub fn watch_library(&mut self, library_id: Uuid, paths: &[PathBuf]) {
-        self.stop_library_watchers(library_id);
-        let tx = self.event_tx.clone();
-        let lib_id = library_id;
-        let overflowed_libraries = Arc::clone(&self.overflowed_libraries);
-        let runtime = tokio::runtime::Handle::current();
-
-        let mut watcher =
-            match notify::recommended_watcher(move |res: notify::Result<NotifyEvent>| match res {
-                Ok(event) => {
-                    for (path, kind) in map_notify_event(&event) {
-                        let fs_event = FsEvent {
-                            library_id: Some(lib_id),
-                            path,
-                            kind,
-                        };
-                        enqueue_event_with_overflow_refresh(
-                            &tx,
-                            &overflowed_libraries,
-                            &runtime,
-                            lib_id,
-                            fs_event,
-                        );
-                    }
-                }
-                Err(e) => {
-                    error!("FS watcher error for library {lib_id}: {e}");
-                }
-            }) {
-                Ok(w) => w,
-                Err(e) => {
-                    warn!(
-                        "Cannot create native watcher for library {library_id}: {e}. \
-                     Falling back to polling."
-                    );
-                    self.start_polling(library_id, paths);
-                    return;
-                }
-            };
-
-        let mut registered = false;
-        for path in paths {
-            if !path.exists() {
-                warn!("Library path does not exist: {}", path.display());
-                // Keep watching for the mount or directory to appear later.
-                // Without this fallback a path missing during startup remains
-                // invisible until the server or library configuration changes.
-                self.start_polling_path(library_id, path);
-                continue;
-            }
-            match watcher.watch(path, RecursiveMode::Recursive) {
-                Ok(_) => {
-                    info!("Watching library {library_id} path: {}", path.display());
-                    registered = true;
-                }
-                Err(e) => {
-                    warn!(
-                        "Cannot watch {} for library {library_id}: {e}. Falling back to polling.",
-                        path.display()
-                    );
-                    self.start_polling_path(library_id, path);
-                }
-            }
-        }
-
-        if registered {
-            self.watchers.insert(library_id, watcher);
-        }
-    }
-
-    /// Async wrapper around [`Self::watch_library`] that offloads recursive OS
-    /// watch registration (which walks every subdirectory synchronously under
-    /// Linux inotify) onto Tokio's blocking thread pool.
+    /// Register a library path for watching, offloading recursive OS watch
+    /// registration (which walks every subdirectory synchronously under Linux
+    /// inotify) onto Tokio's blocking thread pool. Falls back to polling if
+    /// native watching fails (e.g., NFS mount).
     pub async fn watch_library_async(&mut self, library_id: Uuid, paths: Vec<PathBuf>) {
         self.stop_library_watchers(library_id);
         let tx = self.event_tx.clone();
@@ -1101,14 +1024,13 @@ mod tests {
         let mut manager = FsWatcherManager::new(
             WatcherConfig {
                 poll_interval_secs: 60,
-                ..WatcherConfig::default()
             },
             event_tx,
         );
         let library_id = Uuid::new_v4();
         let missing = std::env::temp_dir().join(format!("linlang-watcher-late-{library_id}"));
 
-        manager.watch_library(library_id, &[missing]);
+        manager.watch_library_async(library_id, vec![missing]).await;
 
         assert_eq!(
             manager.polling_tasks.get(&library_id).map(Vec::len),
@@ -1123,14 +1045,13 @@ mod tests {
         let mut manager = FsWatcherManager::new(
             WatcherConfig {
                 poll_interval_secs: 0,
-                ..WatcherConfig::default()
             },
             event_tx,
         );
         let library_id = Uuid::new_v4();
         let missing = std::env::temp_dir().join(format!("linlang-watcher-nopoll-{library_id}"));
 
-        manager.watch_library(library_id, &[missing]);
+        manager.watch_library_async(library_id, vec![missing]).await;
 
         assert!(manager.polling_tasks.get(&library_id).is_none());
     }

@@ -68,7 +68,7 @@ pub fn router() -> Router<ApiState> {
         .route("/Sessions/{id}/Playing/{command}", post(playstate_command))
         .route("/Sessions/{id}/Message", post(send_message))
         .route("/Sessions/{id}/Viewing", post(instruct_viewing))
-        .route("/Sessions/{id}/System/{command}", post(send_system_command))
+        .route("/Sessions/{id}/System/{command}", post(send_named_command))
         .route(
             "/Sessions/{id}/Users/{user_id}",
             post(add_session_user).delete(remove_session_user),
@@ -80,7 +80,7 @@ pub fn router() -> Router<ApiState> {
         // Auth/Keys
         .route("/Auth/Keys", get(list_api_keys).post(create_api_key))
         .route("/Auth/Keys/{key}", delete(delete_api_key))
-        .route("/Auth/Keys/{key}/Delete", post(delete_api_key_post))
+        .route("/Auth/Keys/{key}/Delete", post(delete_api_key))
         .route("/Auth/Providers", get(list_auth_providers))
         // PlaystateService
         .route("/Sessions/Playing", post(report_playback_started))

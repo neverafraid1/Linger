@@ -27,27 +27,6 @@ pub(super) async fn import_item_artwork(
     .await
 }
 
-pub(super) async fn import_owner_artwork(
-    state: &ApiState,
-    source: &SourceEmby,
-    source_item: &Value,
-    owner_type: &'static str,
-    owner_id: Uuid,
-    imported_images: &Arc<ImportedImageCache>,
-) -> AppResult<()> {
-    import_artwork(
-        state,
-        source,
-        source_item,
-        owner_type,
-        owner_id,
-        owner_type,
-        owner_id,
-        imported_images,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn import_artwork(
     state: &ApiState,
@@ -317,21 +296,19 @@ pub(super) async fn prepare_people(
                         // the same actor image for every migration run.
                         image_path = Some(path);
                         image_tag = Some(tag);
-                    } else if has_primary_image && let Some(row) = &row {
+                    } else if has_primary_image && row.is_some() {
                         match source.image("Items", &source_id, "Primary", 0).await {
-                            Ok(Some(image)) => {
-                                match save_person_image(&state, row.id, &image).await {
-                                    Ok(saved) => {
-                                        image_path = Some(saved.0);
-                                        image_tag = Some(saved.1);
-                                    }
-                                    Err(error) => tracing::warn!(
-                                        person = %name,
-                                        %error,
-                                        "Cannot store imported person image"
-                                    ),
+                            Ok(Some(image)) => match save_person_image(&state, &image).await {
+                                Ok(saved) => {
+                                    image_path = Some(saved.0);
+                                    image_tag = Some(saved.1);
                                 }
-                            }
+                                Err(error) => tracing::warn!(
+                                    person = %name,
+                                    %error,
+                                    "Cannot store imported person image"
+                                ),
+                            },
                             Ok(None) => {}
                             // Older Emby databases can advertise a person
                             // image in one query while the image route itself
@@ -482,7 +459,6 @@ pub(super) fn provider_id<'a>(provider_ids: &'a Value, provider: &str) -> Option
 
 pub(super) async fn save_person_image(
     state: &ApiState,
-    _person_id: Uuid,
     image: &DownloadedImage,
 ) -> AppResult<(String, String)> {
     let stored = emby_metadata::images::store_image_blob(

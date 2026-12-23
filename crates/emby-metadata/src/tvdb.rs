@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use emby_core::error::{AppError, AppResult};
@@ -16,7 +15,7 @@ use tracing::debug;
 
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
-    MetadataSearchResult, PersonInfo, RemoteImageResult, shared_http_client,
+    MetadataSearchResult, PersonInfo, RemoteImageResult, metadata_http_client, score_search_result,
     validate_numeric_external_id,
 };
 
@@ -61,20 +60,37 @@ impl TvdbTranslationSet {
     }
 }
 
-impl TvdbProvider {
-    pub fn new(api_key: String, max_concurrent: usize) -> Self {
-        Self::with_proxy(api_key, max_concurrent, None)
+#[derive(Debug, Deserialize)]
+struct TvdbRemoteId {
+    id: Option<String>,
+    #[serde(rename = "sourceName")]
+    source_name: Option<String>,
+}
+
+fn merge_tvdb_remote_ids(
+    provider_ids: &mut HashMap<String, String>,
+    remote_ids: impl IntoIterator<Item = TvdbRemoteId>,
+) {
+    for remote_id in remote_ids {
+        let Some(id) = remote_id.id.filter(|id| !id.trim().is_empty()) else {
+            continue;
+        };
+        match remote_id.source_name.as_deref() {
+            Some(source) if source.eq_ignore_ascii_case("IMDB") => {
+                provider_ids.insert("Imdb".into(), id);
+            }
+            Some(source) if source.eq_ignore_ascii_case("TheMovieDB.com") => {
+                provider_ids.insert("Tmdb".into(), id);
+            }
+            _ => {}
+        }
     }
+}
 
+impl TvdbProvider {
     pub fn with_proxy(api_key: String, max_concurrent: usize, proxy_url: Option<&str>) -> Self {
-        let client =
-            shared_http_client(proxy_url, Duration::from_secs(30)).unwrap_or_else(|error| {
-                tracing::warn!(%error, "Invalid metadata proxy; TVDB will connect directly");
-                shared_http_client(None, Duration::from_secs(30)).unwrap_or_else(|_| Client::new())
-            });
-
         Self {
-            client,
+            client: metadata_http_client(proxy_url, "TVDB"),
             api_key,
             token: Arc::new(RwLock::new(None)),
             rate_limiter: Arc::new(Semaphore::new(max_concurrent.max(1))),
@@ -449,13 +465,7 @@ impl TvdbProvider {
             season_number: Option<i32>,
             translations: Option<TvdbTranslationSet>,
             #[serde(rename = "remoteIds", default)]
-            remote_ids: Vec<RemoteId>,
-        }
-        #[derive(Deserialize)]
-        struct RemoteId {
-            id: Option<String>,
-            #[serde(rename = "sourceName")]
-            source_name: Option<String>,
+            remote_ids: Vec<TvdbRemoteId>,
         }
 
         let response: Response = self
@@ -478,20 +488,7 @@ impl TvdbProvider {
             .and_then(|date| date.split('-').next())
             .and_then(|year| year.parse().ok());
         let mut provider_ids = HashMap::from([("Tvdb".into(), episode_id.to_string())]);
-        for remote_id in episode.remote_ids {
-            let Some(id) = remote_id.id.filter(|id| !id.trim().is_empty()) else {
-                continue;
-            };
-            match remote_id.source_name.as_deref() {
-                Some(source) if source.eq_ignore_ascii_case("IMDB") => {
-                    provider_ids.insert("Imdb".into(), id);
-                }
-                Some(source) if source.eq_ignore_ascii_case("TheMovieDB.com") => {
-                    provider_ids.insert("Tmdb".into(), id);
-                }
-                _ => {}
-            }
-        }
+        merge_tvdb_remote_ids(&mut provider_ids, episode.remote_ids);
 
         Ok(MetadataResult {
             provider_name: self.name().into(),
@@ -506,44 +503,6 @@ impl TvdbProvider {
             provider_ids,
             ..Default::default()
         })
-    }
-
-    fn search_score(query: &MetadataSearchQuery, result: &MetadataSearchResult) -> i32 {
-        let query_key = normalized_search_key(&query.name);
-        let name_key = normalized_search_key(&result.name);
-        let original_key = result
-            .original_name
-            .as_deref()
-            .map(normalized_search_key)
-            .unwrap_or_default();
-
-        let mut score = 0;
-        if name_key == query_key || original_key == query_key {
-            score += 1_000;
-        } else if name_key.contains(&query_key) || original_key.contains(&query_key) {
-            score += 450;
-        } else if query_key.contains(&name_key) && !name_key.is_empty() {
-            score += 250;
-        }
-
-        let query_tokens = search_tokens(&query_key);
-        let result_key = format!("{name_key} {original_key}");
-        let result_tokens = search_tokens(&result_key);
-        for token in &query_tokens {
-            if result_tokens.iter().any(|candidate| candidate == token) {
-                score += 50;
-            }
-        }
-
-        if let (Some(query_year), Some(result_year)) = (query.year, result.year) {
-            if query_year == result_year {
-                score += 300;
-            } else {
-                score -= (query_year - result_year).abs().min(25) * 10;
-            }
-        }
-
-        score
     }
 
     fn search_path(query: &MetadataSearchQuery) -> String {
@@ -586,7 +545,7 @@ impl TvdbProvider {
             #[serde(rename = "first_release")]
             first_release: Option<Release>,
             #[serde(rename = "remoteIds")]
-            remote_ids: Option<Vec<RemoteId>>,
+            remote_ids: Option<Vec<TvdbRemoteId>>,
         }
         #[derive(Deserialize)]
         struct NamedValue {
@@ -595,12 +554,6 @@ impl TvdbProvider {
         #[derive(Deserialize)]
         struct Release {
             date: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct RemoteId {
-            id: Option<String>,
-            #[serde(rename = "sourceName")]
-            source_name: Option<String>,
         }
 
         let external_id = validate_numeric_external_id(external_id, "TVDB movie")?;
@@ -620,20 +573,7 @@ impl TvdbProvider {
                     .and_then(|year| year.parse().ok())
             });
         let mut provider_ids = HashMap::from([("Tvdb".into(), external_id.to_string())]);
-        for remote_id in movie.remote_ids.unwrap_or_default() {
-            let Some(id) = remote_id.id.filter(|id| !id.trim().is_empty()) else {
-                continue;
-            };
-            match remote_id.source_name.as_deref() {
-                Some(source) if source.eq_ignore_ascii_case("IMDB") => {
-                    provider_ids.insert("Imdb".into(), id);
-                }
-                Some(source) if source.eq_ignore_ascii_case("TheMovieDB.com") => {
-                    provider_ids.insert("Tmdb".into(), id);
-                }
-                _ => {}
-            }
-        }
+        merge_tvdb_remote_ids(&mut provider_ids, movie.remote_ids.unwrap_or_default());
 
         Ok(MetadataResult {
             provider_name: self.name().into(),
@@ -744,30 +684,6 @@ mod tests {
     }
 }
 
-fn normalized_search_key(value: &str) -> String {
-    value
-        .replace('：', ":")
-        .chars()
-        .map(|ch| {
-            if ch.is_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn search_tokens(value: &str) -> Vec<&str> {
-    value
-        .split_whitespace()
-        .filter(|token| token.len() > 1)
-        .collect()
-}
-
 fn emby_community_rating(score: Option<f32>) -> Option<f32> {
     score.filter(|value| value.is_finite() && (0.0..=10.0).contains(value))
 }
@@ -843,8 +759,8 @@ impl MetadataProvider for TvdbProvider {
             })
             .collect();
         results.sort_by(|left, right| {
-            Self::search_score(query, right)
-                .cmp(&Self::search_score(query, left))
+            score_search_result(query, right)
+                .cmp(&score_search_result(query, left))
                 .then_with(|| left.name.cmp(&right.name))
         });
         Ok(results)
@@ -886,8 +802,6 @@ impl MetadataProvider for TvdbProvider {
         }
         #[derive(Deserialize, Default)]
         struct TvdbSeries {
-            #[allow(dead_code)]
-            id: i64,
             name: Option<String>,
             overview: Option<String>,
             #[serde(rename = "firstAired")]
@@ -904,7 +818,6 @@ impl MetadataProvider for TvdbProvider {
             companies: Vec<TvdbCompany>,
             #[serde(default)]
             characters: Vec<TvdbCharacter>,
-            seasons: Option<Vec<TvdbSeason>>,
             translations: Option<TvdbTranslationSet>,
         }
         #[derive(Deserialize)]
@@ -918,10 +831,6 @@ impl MetadataProvider for TvdbProvider {
         #[derive(Deserialize)]
         struct TvdbCompany {
             name: String,
-        }
-        #[derive(Deserialize)]
-        struct TvdbSeason {
-            number: i32,
         }
 
         let resp: SeriesResponse = self.get(&format!("{path}?meta=translations")).await?;
@@ -946,11 +855,6 @@ impl MetadataProvider for TvdbProvider {
 
         let (actors, directors) = parse_tvdb_characters(&series.characters);
 
-        let season_count = series
-            .seasons
-            .as_ref()
-            .map(|s| s.iter().filter(|s| s.number > 0).count() as i32);
-
         Ok(MetadataResult {
             provider_name: self.name().into(),
             priority: self.priority(),
@@ -966,7 +870,6 @@ impl MetadataProvider for TvdbProvider {
             studios: series.companies.into_iter().map(|c| c.name).collect(),
             directors,
             actors,
-            season_count,
             provider_ids,
             ..Default::default()
         })
@@ -1243,7 +1146,8 @@ mod shared_limiter_tests {
     #[test]
     fn can_replace_the_instance_rate_limiter() {
         let limiter = Arc::new(Semaphore::new(2));
-        let provider = TvdbProvider::new("key".into(), 1).with_shared_rate_limiter(limiter.clone());
+        let provider = TvdbProvider::with_proxy("key".into(), 1, None)
+            .with_shared_rate_limiter(limiter.clone());
 
         assert!(Arc::ptr_eq(&provider.rate_limiter, &limiter));
     }
@@ -1251,7 +1155,8 @@ mod shared_limiter_tests {
     #[test]
     fn can_share_authentication_across_provider_instances() {
         let token = Arc::new(tokio::sync::RwLock::new(None));
-        let provider = TvdbProvider::new("key".into(), 1).with_shared_token(token.clone());
+        let provider =
+            TvdbProvider::with_proxy("key".into(), 1, None).with_shared_token(token.clone());
 
         assert!(Arc::ptr_eq(&provider.token, &token));
     }

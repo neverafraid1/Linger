@@ -8,13 +8,13 @@
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use emby_core::concurrency::KeyedAsyncLocks;
+use emby_core::concurrency::{DynamicGate, DynamicGatePermit, KeyedAsyncLocks};
 use emby_core::error::{AppError, AppResult};
 use futures_util::Stream;
 use tokio::io::AsyncReadExt;
@@ -28,90 +28,6 @@ use crate::command::{TranscodeParams, build_hls_args, build_stream_args};
 use crate::hardware::HardwareAccelerationCapabilities;
 use crate::process::force_direct_media_network;
 use crate::strm::{redact_media_url, redact_media_urls_in_text};
-
-/// Lock-free dynamic concurrency limiter for FFmpeg transcode slots.
-/// Supports hot-reloading `MaxConcurrentTranscodes` without restarting the
-/// server or killing already-running streams.
-struct DynamicSlotLimiter {
-    max: AtomicUsize,
-    active: AtomicUsize,
-    notify: Notify,
-}
-
-struct TranscodeSlotPermit {
-    limiter: Arc<DynamicSlotLimiter>,
-}
-
-impl Drop for TranscodeSlotPermit {
-    fn drop(&mut self) {
-        self.limiter.active.fetch_sub(1, Ordering::AcqRel);
-        self.limiter.notify.notify_waiters();
-    }
-}
-
-impl DynamicSlotLimiter {
-    fn new(max: usize) -> Self {
-        Self {
-            max: AtomicUsize::new(max.max(1)),
-            active: AtomicUsize::new(0),
-            notify: Notify::new(),
-        }
-    }
-
-    fn set_max(&self, max: usize) {
-        let clamped = max.max(1);
-        let prev = self.max.swap(clamped, Ordering::AcqRel);
-        if clamped > prev {
-            self.notify.notify_waiters();
-        }
-    }
-
-    fn max(&self) -> usize {
-        self.max.load(Ordering::Acquire)
-    }
-
-    fn try_acquire(self: &Arc<Self>) -> Option<TranscodeSlotPermit> {
-        let mut current = self.active.load(Ordering::Acquire);
-        loop {
-            let limit = self.max.load(Ordering::Acquire);
-            if current >= limit {
-                return None;
-            }
-            match self.active.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(TranscodeSlotPermit {
-                        limiter: Arc::clone(self),
-                    });
-                }
-                Err(observed) => current = observed,
-            }
-        }
-    }
-
-    async fn acquire_with_timeout(
-        self: &Arc<Self>,
-        timeout: Duration,
-    ) -> Option<TranscodeSlotPermit> {
-        tokio::time::timeout(timeout, async {
-            loop {
-                let notified = self.notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if let Some(permit) = self.try_acquire() {
-                    return permit;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .ok()
-    }
-}
 
 fn is_remux_only_params(params: &TranscodeParams) -> bool {
     // Must mirror `command.rs`: `video_codec` `None | Some("copy")` emits
@@ -234,7 +150,7 @@ pub struct TranscodeManager {
     /// the reaper sleeps completely with zero wakeups while no HLS outputs exist.
     hls_reaper_notify: Arc<Notify>,
     /// Shared dynamic capacity across direct-stream and HLS FFmpeg processes.
-    transcode_slots: Arc<DynamicSlotLimiter>,
+    transcode_slots: Arc<DynamicGate>,
     /// Path to the ffmpeg binary fixed at startup.
     ffmpeg_path: PathBuf,
     /// One backend selected by the startup/runtime self-test. `None` keeps the
@@ -262,20 +178,20 @@ impl TranscodeManager {
             hls_start_locks: Arc::new(KeyedAsyncLocks::default()),
             hls_reaper_started: Arc::new(AtomicBool::new(false)),
             hls_reaper_notify: Arc::new(Notify::new()),
-            transcode_slots: Arc::new(DynamicSlotLimiter::new(max_concurrent_transcodes)),
+            transcode_slots: Arc::new(DynamicGate::new(max_concurrent_transcodes)),
             ffmpeg_path: ffmpeg_path.into(),
             hardware_acceleration: Arc::new(RwLock::new(None)),
             transcode_dir: transcode_dir.into(),
         }
     }
 
-    fn acquire_transcode_slot(&self) -> AppResult<TranscodeSlotPermit> {
+    fn acquire_transcode_slot(&self) -> AppResult<DynamicGatePermit> {
         self.transcode_slots
             .try_acquire()
             .ok_or_else(transcode_capacity_error)
     }
 
-    async fn acquire_replacement_transcode_slot(&self) -> AppResult<TranscodeSlotPermit> {
+    async fn acquire_replacement_transcode_slot(&self) -> AppResult<DynamicGatePermit> {
         self.transcode_slots
             .acquire_with_timeout(Duration::from_secs(2))
             .await
@@ -285,11 +201,11 @@ impl TranscodeManager {
     /// Hot-updates the maximum concurrent transcode slots without restarting
     /// or interrupting active streams.
     pub fn set_max_concurrent(&self, max_concurrent_transcodes: usize) {
-        self.transcode_slots.set_max(max_concurrent_transcodes);
+        self.transcode_slots.set_limit(max_concurrent_transcodes);
     }
 
     pub fn max_concurrent(&self) -> usize {
-        self.transcode_slots.max()
+        self.transcode_slots.limit()
     }
 
     /// Infers the active playback method (`"DirectStream"` for remux-only copy
@@ -638,7 +554,7 @@ impl TranscodeManager {
         task: TranscodeTaskInfo,
         hls_storage_id: Option<String>,
         exit_tx: Option<watch::Sender<bool>>,
-        permit: TranscodeSlotPermit,
+        permit: DynamicGatePermit,
     ) -> watch::Sender<bool> {
         let session_id = task.session_id.clone();
         let generation = task.generation;

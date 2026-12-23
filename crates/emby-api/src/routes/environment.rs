@@ -179,7 +179,6 @@ async fn list_directory(
         return Ok(missing_path_response());
     };
     list_directory_entries(
-        auth,
         path,
         q.include_files.unwrap_or(true),
         q.include_directories.unwrap_or(true),
@@ -187,18 +186,10 @@ async fn list_directory(
     .await
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct DirectoryRequestBody {
-    path: Option<String>,
-    include_files: Option<bool>,
-    include_directories: Option<bool>,
-}
-
 async fn list_directory_post(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DirectoryQuery>,
-    Json(body): Json<DirectoryRequestBody>,
+    Json(body): Json<DirectoryQuery>,
 ) -> AppResult<impl IntoResponse> {
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
@@ -207,7 +198,6 @@ async fn list_directory_post(
         return Ok(missing_path_response());
     };
     list_directory_entries(
-        auth,
         path,
         q.include_files.or(body.include_files).unwrap_or(false),
         q.include_directories
@@ -218,15 +208,10 @@ async fn list_directory_post(
 }
 
 async fn list_directory_entries(
-    auth: AuthenticatedUser,
     path: &str,
     include_files: bool,
     include_dirs: bool,
 ) -> AppResult<Response> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-
     let mut entries = Vec::new();
     let mut dir = match tokio::fs::read_dir(path).await {
         Ok(directory) => directory,
@@ -304,12 +289,7 @@ async fn list_network_shares(
         return Err(AppError::Forbidden("Admin access required".into()));
     }
     let Some(path) = q.path.as_deref() else {
-        return Ok((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(axum::http::header::CONTENT_TYPE, "text/plain")],
-            "Object reference not set to an instance of an object.",
-        )
-            .into_response());
+        return Ok(object_reference_not_set_response());
     };
     if path == "/" {
         return Ok((

@@ -1,25 +1,15 @@
 use super::*;
 
-pub(super) async fn search_movie(
+pub(super) async fn search_remote_handler(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
+    item_type: &str,
 ) -> AppResult<impl IntoResponse> {
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    search_remote(state, body, "Movie").await
-}
-
-pub(super) async fn search_series(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    search_remote(state, body, "Series").await
+    search_remote(state, body, item_type).await
 }
 
 pub(super) async fn search_empty(
@@ -30,28 +20,6 @@ pub(super) async fn search_empty(
         return Err(AppError::Forbidden("Admin access required".into()));
     }
     Ok(Json(json!([])))
-}
-
-pub(super) async fn search_person(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    search_remote(state, body, "Person").await
-}
-
-pub(super) async fn search_box_set(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<Value>,
-) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    search_remote(state, body, "BoxSet").await
 }
 
 #[derive(Deserialize, Default)]
@@ -173,7 +141,6 @@ pub(super) async fn search_remote(
         language: Some(provider_cfg.language.clone()),
         include_adult: scrape_opts.enable_adult_metadata,
         provider_ids,
-        ..Default::default()
     };
 
     let mut items = Vec::new();

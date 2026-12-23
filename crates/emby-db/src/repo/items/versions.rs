@@ -406,7 +406,8 @@ impl LockedEntitySnapshot {
 
     fn trusted_identities(&self) -> Vec<(String, String)> {
         let mut combined = self.normalized_identities.clone();
-        for pair in trusted_provider_ids(&self.provider_ids) {
+        for pair in crate::repo::user_data_key::trusted_provider_pairs_from_json(&self.provider_ids)
+        {
             if !combined.contains(&pair) {
                 combined.push(pair);
             }
@@ -843,7 +844,9 @@ pub(super) async fn canonical_entity_for_version_with_options(
         abort_if_source_locked,
         reset_before_identify,
     } = options;
-    let identities = provider_ids.map(trusted_provider_ids).unwrap_or_default();
+    let identities = provider_ids
+        .map(crate::repo::user_data_key::trusted_provider_pairs_from_json)
+        .unwrap_or_default();
     if identities.is_empty() && !replace_provider_ids {
         // When updating Episode/Season coordinates (`index_number` /
         // `parent_index_number`) or `TmdbSeries` without changing normalized
@@ -1409,7 +1412,8 @@ pub async fn attach_version_to_existing_entity(
     incoming_provider_ids: &JsonValue,
     expected_episode_coords: Option<(Uuid, i32, i32)>,
 ) -> AppResult<AttachCanonicalOutcome> {
-    let incoming_identities = trusted_provider_ids(incoming_provider_ids);
+    let incoming_identities =
+        crate::repo::user_data_key::trusted_provider_pairs_from_json(incoming_provider_ids);
     if incoming_identities.is_empty() {
         return Ok(AttachCanonicalOutcome::TargetChanged);
     }
@@ -1612,31 +1616,6 @@ async fn remove_redundant_synthetic_hierarchy_version(
         .execute(&mut **transaction)
         .await?;
     Ok(source_entity_key)
-}
-
-pub(super) fn trusted_provider_ids(provider_ids: &JsonValue) -> Vec<(String, String)> {
-    let Some(ids) = provider_ids.as_object() else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::new();
-    let mut identities = Vec::new();
-    for provider in ["Tmdb", "Tvdb", "Imdb"] {
-        if let Some(value) = ids.iter().find_map(|(key, value)| {
-            key.eq_ignore_ascii_case(provider)
-                .then(|| value.as_str())
-                .flatten()
-        }) {
-            let value = value.trim();
-            if !value.is_empty() {
-                let provider = provider.to_ascii_lowercase();
-                let external_id = value.to_ascii_lowercase();
-                if seen.insert((provider.clone(), external_id.clone())) {
-                    identities.push((provider, external_id));
-                }
-            }
-        }
-    }
-    identities
 }
 
 pub enum MergeVersionsResult {

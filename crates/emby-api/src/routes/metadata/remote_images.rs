@@ -133,13 +133,7 @@ pub(super) async fn get_remote_images(
 
     let provider_ids: std::collections::HashMap<String, String> =
         serde_json::from_value(row.provider_ids.clone()).unwrap_or_default();
-    let media_type = match row.r#type.as_str() {
-        "Movie" => emby_metadata::provider::MediaType::Movie,
-        "Series" => emby_metadata::provider::MediaType::Series,
-        "Season" => emby_metadata::provider::MediaType::Season,
-        "Episode" => emby_metadata::provider::MediaType::Episode,
-        _ => emby_metadata::provider::MediaType::Movie,
-    };
+    let media_type = media_type_from_item_type(&row.r#type);
     let series_provider_ids: std::collections::HashMap<String, String> = if matches!(
         media_type,
         emby_metadata::provider::MediaType::Season | emby_metadata::provider::MediaType::Episode
@@ -181,47 +175,43 @@ pub(super) async fn get_remote_images(
         }
         match provider_kind {
             RemoteImageProvider::TheMovieDb => {
-                let (Some(provider), Some(id)) = (providers.tmdb.as_ref(), tmdb_id.as_ref()) else {
-                    if providers.tmdb.is_none() {
-                        provider_errors.push("TheMovieDb API key is not configured".to_owned());
-                    } else {
-                        tracing::debug!(item_id = %item_id, "Skipping TheMovieDb remote images because the item has no TMDB identifier");
-                    }
-                    continue;
-                };
-                match provider.get_images(id, media_type).await {
-                    Ok(found) => images.extend(found),
-                    Err(error) => provider_errors.push(format!("TheMovieDb: {error}")),
-                }
+                fetch_provider_images(
+                    providers.tmdb.as_deref(),
+                    tmdb_id.as_deref(),
+                    media_type,
+                    "TheMovieDb",
+                    "Skipping TheMovieDb remote images because the item has no TMDB identifier",
+                    item_id,
+                    &mut images,
+                    &mut provider_errors,
+                )
+                .await;
             }
             RemoteImageProvider::TheTvDb => {
-                let (Some(provider), Some(id)) = (providers.tvdb.as_ref(), tvdb_id.as_ref()) else {
-                    if providers.tvdb.is_none() {
-                        provider_errors.push("TheTVDB API key is not configured".to_owned());
-                    } else {
-                        tracing::debug!(item_id = %item_id, "Skipping TheTVDB remote images because the item has no TVDB identifier");
-                    }
-                    continue;
-                };
-                match provider.get_images(id, media_type).await {
-                    Ok(found) => images.extend(found),
-                    Err(error) => provider_errors.push(format!("TheTVDB: {error}")),
-                }
+                fetch_provider_images(
+                    providers.tvdb.as_deref(),
+                    tvdb_id.as_deref(),
+                    media_type,
+                    "TheTVDB",
+                    "Skipping TheTVDB remote images because the item has no TVDB identifier",
+                    item_id,
+                    &mut images,
+                    &mut provider_errors,
+                )
+                .await;
             }
             RemoteImageProvider::FanArt => {
-                let (Some(provider), Some(id)) = (providers.fanart.as_ref(), fanart_id.as_ref())
-                else {
-                    if providers.fanart.is_none() {
-                        provider_errors.push("FanArt API key is not configured".to_owned());
-                    } else {
-                        tracing::debug!(item_id = %item_id, "Skipping FanArt remote images because the item has no compatible provider identifier");
-                    }
-                    continue;
-                };
-                match provider.get_images(id, media_type).await {
-                    Ok(found) => images.extend(found),
-                    Err(error) => provider_errors.push(format!("FanArt: {error}")),
-                }
+                fetch_provider_images(
+                    providers.fanart.as_deref(),
+                    fanart_id.as_deref(),
+                    media_type,
+                    "FanArt",
+                    "Skipping FanArt remote images because the item has no compatible provider identifier",
+                    item_id,
+                    &mut images,
+                    &mut provider_errors,
+                )
+                .await;
             }
         }
     }
@@ -242,6 +232,31 @@ pub(super) async fn get_remote_images(
             .map(|provider| provider.name())
             .collect(),
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_provider_images<P: emby_metadata::provider::MetadataProvider>(
+    provider: Option<&P>,
+    provider_id: Option<&str>,
+    media_type: emby_metadata::provider::MediaType,
+    provider_name: &str,
+    missing_id_msg: &str,
+    item_id: Uuid,
+    images: &mut Vec<emby_metadata::provider::RemoteImageResult>,
+    provider_errors: &mut Vec<String>,
+) {
+    let (Some(provider), Some(id)) = (provider, provider_id) else {
+        if provider.is_none() {
+            provider_errors.push(format!("{provider_name} API key is not configured"));
+        } else {
+            tracing::debug!(item_id = %item_id, "{missing_id_msg}");
+        }
+        return;
+    };
+    match provider.get_images(id, media_type).await {
+        Ok(found) => images.extend(found),
+        Err(error) => provider_errors.push(format!("{provider_name}: {error}")),
+    }
 }
 
 pub(super) async fn get_collection_remote_images(
@@ -279,7 +294,7 @@ pub(super) fn remote_images_payload(
     let image_type_filter = query.image_type.as_deref();
     let matching: Vec<_> = images
         .iter()
-        .filter(|img| image_type_filter.map_or(true, |t| img.image_type.eq_ignore_ascii_case(t)))
+        .filter(|img| image_type_filter.is_none_or(|t| img.image_type.eq_ignore_ascii_case(t)))
         .collect();
     let total = matching.len() as i32;
     let filtered: Vec<Value> = matching

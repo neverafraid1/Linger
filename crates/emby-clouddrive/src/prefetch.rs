@@ -613,6 +613,7 @@ impl PlaybackPrefetchService {
         }
     }
 
+    #[cfg(test)]
     pub async fn on_playback_start(
         &self,
         client: &CloudDriveClient,
@@ -861,6 +862,7 @@ impl PlaybackPrefetchService {
         }
     }
 
+    #[cfg(test)]
     pub async fn on_playback_progress(
         &self,
         client: &CloudDriveClient,
@@ -901,6 +903,7 @@ impl PlaybackPrefetchService {
         }
     }
 
+    #[cfg(test)]
     pub async fn on_playback_stopped(
         &self,
         client: Option<&CloudDriveClient>,

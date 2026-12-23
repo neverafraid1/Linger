@@ -160,16 +160,8 @@ pub(super) async fn delete_api_key_by_numeric_id(state: &ApiState, id: &str) -> 
 }
 
 pub(super) fn request_ip_address(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> String {
-    for header_name in ["X-Forwarded-For", "X-Real-IP", "X-Client-IP"] {
-        if let Some(ip) = headers
-            .get(header_name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            return ip.to_string();
-        }
+    if let Some(ip) = crate::middleware::auth::request_ip_address(headers) {
+        return ip;
     }
 
     if let Some(forwarded) = headers.get("Forwarded").and_then(|v| v.to_str().ok()) {
@@ -193,14 +185,6 @@ pub(super) fn request_ip_address(headers: &HeaderMap, peer_addr: Option<SocketAd
     peer_addr
         .map(|addr| addr.ip().to_string())
         .unwrap_or_default()
-}
-
-pub(super) async fn delete_api_key_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(key): Path<String>,
-) -> AppResult<impl IntoResponse> {
-    delete_api_key(State(state), Extension(auth), Path(key)).await
 }
 
 pub(super) async fn list_auth_providers(

@@ -54,16 +54,28 @@ export function formatRelativeTime(
   return date.toLocaleDateString('zh-CN')
 }
 
-export function formatDateTime(dateStr?: string, empty = '-'): string {
+export function formatDateTime(
+  dateStr?: string | null,
+  opts?: string | { empty?: string; includeSeconds?: boolean; hour12?: boolean; rawOnInvalid?: boolean },
+): string {
+  const empty = typeof opts === 'string' ? opts : (opts?.empty ?? '-')
   if (!dateStr) return empty
   const date = new Date(dateStr)
-  if (!Number.isFinite(date.getTime())) return empty
+  if (!Number.isFinite(date.getTime())) {
+    return typeof opts === 'object' && opts?.rawOnInvalid ? dateStr : empty
+  }
+  const includeSeconds = typeof opts === 'object' && opts?.includeSeconds
+  const hour12 = typeof opts === 'object' ? opts?.hour12 : undefined
+  if (includeSeconds) {
+    return date.toLocaleString('zh-CN', { hour12: hour12 ?? false })
+  }
   return date.toLocaleString('zh-CN', {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
+    ...(hour12 !== undefined ? { hour12 } : {}),
   })
 }
 

@@ -15,10 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
-use super::access::{
-    apply_tag_visibility_policy, parental_rating_limit, parse_emby_path_user_id,
-    visible_library_ids,
-};
+use super::access::{UserAccessContext, parse_emby_path_user_id, visible_library_ids};
 use super::images::library_primary_image_tags;
 use super::library::collection_folder_base_item;
 use crate::middleware::auth::AuthenticatedUser;
@@ -62,50 +59,42 @@ async fn get_user_views(
     let (libs, displayed_view_ids) = ordered_visible_libraries(&state, user_id).await?;
     let cache_key = format!(
         "user-views:{user_id}:libraries={}",
-        hex::encode(sha2::Sha256::digest(
-            displayed_view_ids
-                .iter()
-                .flat_map(|id| id.as_bytes().iter().copied())
-                .collect::<Vec<u8>>(),
-        ))
+        crate::state::hash_uuid_list(&displayed_view_ids)
     );
-    if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
-        return Ok(Json(value));
-    }
-    // A client often asks for views from several startup components.  Keep a
+    // A client often asks for views from several startup components. Keep a
     // cache miss to one libraries/images query per visible-library set.
-    let cache_lock = state.media_read_cache_lock(cache_key.clone());
-    let _cache_lock_guard = cache_lock.lock().await;
-    if let Some(value) = state.cached_user_media_read_json(user_id, &cache_key).await {
-        return Ok(Json(value));
-    }
+    let value = state
+        .get_or_compute_user_media_read_json(
+            user_id,
+            &cache_key,
+            Duration::from_secs(60),
+            || async {
+                let server_id = &state.config.server_id;
+                let primary_image_tags = library_primary_image_tags(
+                    &state,
+                    &libs.iter().map(|library| library.id).collect::<Vec<_>>(),
+                )
+                .await?;
 
-    let server_id = &state.config.server_id;
-    let primary_image_tags = library_primary_image_tags(
-        &state,
-        &libs.iter().map(|library| library.id).collect::<Vec<_>>(),
-    )
-    .await?;
+                let mut items = Vec::with_capacity(libs.len());
+                for lib in &libs {
+                    let primary_tag = primary_image_tags.get(&lib.id).cloned();
+                    items.push(collection_folder_base_item(
+                        server_id,
+                        lib,
+                        primary_tag,
+                        true,
+                    ));
+                }
 
-    let mut items = Vec::with_capacity(libs.len());
-    for lib in &libs {
-        let primary_tag = primary_image_tags.get(&lib.id).cloned();
-        items.push(collection_folder_base_item(
-            server_id,
-            lib,
-            primary_tag,
-            true,
-        ));
-    }
-
-    let total = items.len() as i32;
-    let value = json!({
-        "Items": items,
-        "TotalRecordCount": total
-    });
-    state
-        .cache_user_media_read_json(user_id, &cache_key, &value, Duration::from_secs(60))
-        .await;
+                let total = items.len() as i32;
+                Ok(json!({
+                    "Items": items,
+                    "TotalRecordCount": total
+                }))
+            },
+        )
+        .await?;
     Ok(Json(value))
 }
 
@@ -561,16 +550,10 @@ async fn get_section_items(
         })));
     }
 
-    let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
+    let access = UserAccessContext::load(&state, user_id).await?;
     let rating_limit = access.parental_rating_limit;
-    let policy_tags = access
-        .tag_visibility_policy
-        .as_ref()
-        .map(|p| p.tags.as_slice());
-    let policy_inclusive = access
-        .tag_visibility_policy
-        .as_ref()
-        .is_some_and(|p| p.inclusive);
+    let policy_tags = access.policy_tags();
+    let policy_inclusive = access.policy_inclusive();
 
     if section_id.eq_ignore_ascii_case(&home_section_id("resume")) {
         let total = if q.enable_total_record_count == Some(false) {
@@ -650,12 +633,12 @@ async fn get_section_items(
             sort_order: Some("Descending".into()),
             start_index: start,
             limit: Some(limit),
-            parental_rating_limit: rating_limit,
             skip_total_count: q.enable_total_record_count == Some(false),
             collapse_media_versions: true,
             ..Default::default()
         };
-        apply_tag_visibility_policy(&state, user_id, &mut query).await?;
+        access.apply_to_item_query(&mut query);
+        query.library_ids = None;
         let result = emby_db::repo::items::query_items(&state.db, &query).await?;
         let items = rows_to_list_dtos_with_server_id(
             result.items,
@@ -720,36 +703,11 @@ async fn get_user_suggestions(
         .filter(|value| !value.is_empty())
         .map(emby_db::repo::items::canonical_item_type)
         .collect();
-    let media_types: Vec<String> = q
-        .media_types
-        .as_deref()
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .collect();
-    let mut force_empty = false;
-    if !media_types.is_empty() {
-        if media_types
-            .iter()
-            .any(|mt| mt.eq_ignore_ascii_case("Video"))
-        {
-            let allowed = ["Movie", "Episode", "Video", "Trailer"];
-            if include_types.is_empty() {
-                include_types = allowed.into_iter().map(str::to_string).collect();
-            } else {
-                include_types.retain(|item_type| {
-                    allowed
-                        .iter()
-                        .any(|candidate| candidate.eq_ignore_ascii_case(item_type))
-                });
-                force_empty = include_types.is_empty();
-            }
-        } else {
-            force_empty = true;
-        }
-    }
+    let force_empty = crate::routes::items::intersect_media_types(
+        &mut include_types,
+        q.media_types.as_deref(),
+        false,
+    );
     let exclude_types: Vec<String> = q
         .exclude_item_types
         .as_deref()
@@ -794,6 +752,7 @@ async fn get_user_suggestions(
     } else {
         (None, Some(include_types), None)
     };
+    let access = UserAccessContext::load(&state, user_id).await?;
     let mut query = ItemQuery {
         force_empty,
         user_id: Some(user_id),
@@ -809,16 +768,14 @@ async fn get_user_suggestions(
         is_favorite,
         is_resumable,
         collapse_media_versions: true,
-        library_ids: Some(visible_library_ids(&state, user_id).await?),
-        parental_rating_limit: parental_rating_limit(&state, user_id).await?,
         skip_total_count: q.enable_total_record_count == Some(false),
         ..Default::default()
     };
+    access.apply_to_item_query(&mut query);
     if let Some(pid) = q.parent_id.as_deref() {
         let _ = crate::routes::items::apply_parent_or_library_filter(&state, &mut query, pid, true)
             .await?;
     }
-    apply_tag_visibility_policy(&state, user_id, &mut query).await?;
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let items = rows_to_list_dtos_with_server_id(
         result.items,

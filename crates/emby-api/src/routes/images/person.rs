@@ -75,7 +75,7 @@ pub(crate) async fn serve_person_image(
     // downloading the upstream original again on every client cache miss.
     if let Some((data, mime)) = read_cached_rendered_image_for_unknown_remote(state, &tag, q).await
     {
-        return remote_person_image_response(data, mime, &tag, include_body);
+        return image_bytes_response(data, &mime, &tag, include_body);
     }
 
     // Coalesce a cold miss for the same representation. The rendered-image
@@ -89,7 +89,7 @@ pub(crate) async fn serve_person_image(
     };
     if let Some((data, mime)) = read_cached_rendered_image_for_unknown_remote(state, &tag, q).await
     {
-        return remote_person_image_response(data, mime, &tag, include_body);
+        return image_bytes_response(data, &mime, &tag, include_body);
     }
 
     let download_permit = match state.acquire_remote_image_download_permit().await {
@@ -198,27 +198,14 @@ pub(crate) async fn serve_person_image(
             } else {
                 None
             };
-            let (content_type, content_length) = match &data {
-                Some((data, mime)) => (mime.clone(), Some(data.len().to_string())),
-                None => (source_mime, content_length),
-            };
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::ETAG, quoted_etag(&tag))
-                .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL)
-                .header(header::ACCEPT_RANGES, "bytes");
-            if let Some(len) = content_length {
-                builder = builder.header(header::CONTENT_LENGTH, len);
-            }
-            if include_body {
-                builder
-                    .body(Body::from(data.map(|(data, _)| data).unwrap_or_default()))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-            } else {
-                builder
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            match data {
+                Some((data, mime)) => image_bytes_response(data, &mime, &tag, include_body),
+                None => {
+                    let parsed_len = content_length.and_then(|s| s.parse::<u64>().ok());
+                    image_response_builder(&source_mime, &tag, parsed_len)
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                }
             }
         }
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
@@ -246,30 +233,6 @@ pub(super) fn remote_person_download_key(tag: &str, q: &ImageQuery) -> String {
         q.quality.unwrap_or(0),
         q.format.as_deref().unwrap_or_default(),
     ))
-}
-
-pub(super) fn remote_person_image_response(
-    data: Vec<u8>,
-    mime: String,
-    tag: &str,
-    include_body: bool,
-) -> Response {
-    let builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ETAG, quoted_etag(tag))
-        .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, data.len().to_string());
-    if include_body {
-        builder
-            .body(Body::from(data))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    } else {
-        builder
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    }
 }
 
 pub(super) enum PersonImageSource {
@@ -364,120 +327,24 @@ pub(super) async fn serve_local_person_image(
     q: &ImageQuery,
     request_headers: &HeaderMap,
 ) -> Response {
-    if let Some(response) = not_modified_image_response(request_headers, tag) {
-        return response;
-    }
-    let source_mime = FsPath::new(path)
+    let fs_path = FsPath::new(path);
+    let source_mime = fs_path
         .extension()
         .and_then(|extension| extension.to_str())
         .map(format_to_mime)
         .unwrap_or("image/jpeg");
-    if !q.needs_render() {
-        if !include_body {
-            let size = match crate::media_io::probe_local_file(FsPath::new(path)).await {
-                crate::media_io::LocalFileProbe::File(metadata) => metadata.len(),
-                crate::media_io::LocalFileProbe::Missing => {
-                    return (StatusCode::NOT_FOUND, "Image not found").into_response();
-                }
-                crate::media_io::LocalFileProbe::Unavailable(error) => {
-                    return crate::media_io::image_unavailable_response(path, "metadata", &error);
-                }
-            };
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, source_mime)
-                .header(header::ETAG, quoted_etag(tag))
-                .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL)
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_LENGTH, size.to_string())
-                .body(Body::empty())
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        }
-        let file = match tokio::fs::File::open(path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return (StatusCode::NOT_FOUND, "Image not found").into_response();
-            }
-            Err(error) => {
-                tracing::warn!(path, kind = ?error.kind(), %error, "Person image open I/O error");
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Image temporarily unavailable",
-                )
-                    .into_response();
-            }
-        };
-        let size = match file.metadata().await {
-            Ok(metadata) if metadata.is_file() => metadata.len(),
-            Ok(_) => return (StatusCode::NOT_FOUND, "Image not found").into_response(),
-            Err(error) => {
-                tracing::warn!(path, kind = ?error.kind(), %error, "Person image fstat I/O error");
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Image temporarily unavailable",
-                )
-                    .into_response();
-            }
-        };
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, source_mime)
-            .header(header::ETAG, quoted_etag(tag))
-            .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, size.to_string())
-            .body(Body::from_stream(ReaderStream::new(file)))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    }
-    if let Some((data, mime)) =
-        read_cached_rendered_image_for_source(state, tag, source_mime, q).await
-    {
-        let builder = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::ETAG, quoted_etag(tag))
-            .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, data.len().to_string());
-        return if include_body {
-            builder
-                .body(Body::from(data))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        } else {
-            builder
-                .body(Body::empty())
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        };
-    }
-    let (data, mime) = match render_cached_stored_image_from_path(
+    serve_local_image_file(
         state,
         user_id,
+        fs_path,
         tag,
-        FsPath::new(path),
         source_mime,
+        include_body,
         q,
+        request_headers,
     )
     .await
-    {
-        Ok(rendered) => rendered,
-        Err(error) => return crate::media_io::image_render_error_response(path, error),
-    };
-    let builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ETAG, quoted_etag(tag))
-        .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, data.len().to_string());
-    if include_body {
-        builder
-            .body(Body::from(data))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    } else {
-        builder
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    }
+    .unwrap_or_else(|| (StatusCode::NOT_FOUND, "Image not found").into_response())
 }
 
 pub(super) async fn person_placeholder_image_response(
@@ -505,22 +372,7 @@ pub(super) async fn person_placeholder_image_response(
             return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image").into_response();
         }
     };
-    let builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ETAG, quoted_etag(tag))
-        .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, data.len().to_string());
-    if include_body {
-        builder
-            .body(Body::from(data))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    } else {
-        builder
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    }
+    image_bytes_response(data, &mime, tag, include_body)
 }
 
 pub(super) fn build_person_placeholder_png(seed: &str) -> Vec<u8> {

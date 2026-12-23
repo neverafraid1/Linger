@@ -42,10 +42,6 @@ impl Drop for CancellationMonitor {
 /// Detect recurring audio openings and credits across each eligible TV season.
 /// This runs entirely locally: FFmpeg decodes audio and Rust Chromaprint creates
 /// the fingerprints, so no external marker service receives library paths.
-pub async fn detect_intro_markers(state: &AppState, library_scope: Option<Uuid>) -> Result<()> {
-    detect_intro_markers_scoped(state, library_scope, None, None, None).await
-}
-
 pub async fn detect_intro_markers_for_task(
     state: &AppState,
     library_scope: Option<Uuid>,

@@ -444,14 +444,6 @@ pub(super) async fn delete_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn delete_item_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
-    delete_item(State(state), Extension(auth), Path(id)).await
-}
-
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 pub(super) struct DeleteVersionQuery {

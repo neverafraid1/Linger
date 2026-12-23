@@ -20,15 +20,10 @@ use crate::routes::library::emby_date;
 use crate::state::ApiState;
 
 pub fn default_user_data_json() -> serde_json::Value {
-    json!({
-        "PlaybackPositionTicks": 0,
-        "PlayCount": 0,
-        "IsFavorite": false,
-        "Played": false,
-    })
+    default_user_data_with_favorite(false)
 }
 
-pub(super) fn collection_user_data(is_favorite: bool) -> serde_json::Value {
+pub fn default_user_data_with_favorite(is_favorite: bool) -> serde_json::Value {
     json!({
         "PlaybackPositionTicks": 0,
         "PlayCount": 0,
@@ -94,12 +89,9 @@ pub(super) async fn attach_user_data_with_capabilities(
             && let Some(person) =
                 emby_db::repo::people::get_by_public_id(&state.db, person_public_id).await?
         {
-            dto.user_data = Some(json!({
-                "PlaybackPositionTicks": 0,
-                "PlayCount": 0,
-                "IsFavorite": emby_db::repo::people::is_favorite(&state.db, user_id, person.id).await?,
-                "Played": false,
-            }));
+            let is_favorite =
+                emby_db::repo::people::is_favorite(&state.db, user_id, person.id).await?;
+            dto.user_data = Some(default_user_data_with_favorite(is_favorite));
         }
         return Ok(());
     }
@@ -162,18 +154,19 @@ pub async fn attach_user_data_to_items(
             .and_then(|id| id.parse::<i64>().ok())
             .and_then(|id| user_data.get(&id));
         let is_person = item.item_type.as_deref() == Some("Person");
-        item.user_data = Some(item_user_data.map(|data| user_data_json(data, item.run_time_ticks)).unwrap_or_else(|| {
-            if is_person {
-                json!({
-                    "PlaybackPositionTicks": 0,
-                    "PlayCount": 0,
-                    "IsFavorite": item.id.as_deref().and_then(|id| id.parse::<i64>().ok()).is_some_and(|id| person_favorites.contains(&id)),
-                    "Played": false,
-                })
-            } else {
-                default_user_data_json()
-            }
-        }));
+        item.user_data = Some(
+            item_user_data
+                .map(|data| user_data_json(data, item.run_time_ticks))
+                .unwrap_or_else(|| {
+                    let is_favorite = is_person
+                        && item
+                            .id
+                            .as_deref()
+                            .and_then(|id| id.parse::<i64>().ok())
+                            .is_some_and(|id| person_favorites.contains(&id));
+                    default_user_data_with_favorite(is_favorite)
+                }),
+        );
         apply_download_capability(item, downloads_allowed);
     }
     Ok(())
@@ -258,13 +251,62 @@ pub(super) async fn resolve_favorite_resource(
     Ok(FavoriteResource::Media(item_id))
 }
 
-pub(super) fn person_favorite_user_data(is_favorite: bool) -> Value {
-    json!({
-        "PlaybackPositionTicks": 0,
-        "PlayCount": 0,
-        "IsFavorite": is_favorite,
-        "Played": false,
-    })
+async fn set_favorite_item(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    user_id_str: &str,
+    id_str: &str,
+    is_favorite: bool,
+) -> AppResult<Json<Value>> {
+    let user_id = Uuid::parse_str(user_id_str)
+        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    if !auth.is_admin && auth.user_id != user_id {
+        return Err(AppError::Forbidden(
+            "Cannot update another user's data".into(),
+        ));
+    }
+    let resource = resolve_favorite_resource(state, user_id, auth.is_admin, id_str).await?;
+    let result = match resource {
+        FavoriteResource::Media(item_id) => {
+            emby_db::repo::playstate::set_favorite(&state.db, user_id, item_id, is_favorite)
+                .await?;
+            state
+                .inner
+                .emit_webhook(emby_core::webhook::WebhookEvent::ItemUserData {
+                    kind: emby_core::webhook::ItemUserDataWebhookKind::Rate,
+                    user_id,
+                    item_id,
+                    library_id: None,
+                    device_id: auth.device_id.clone(),
+                    is_favorite: Some(is_favorite),
+                });
+            state
+                .inner
+                .emit_scrobble(emby_core::scrobble::ScrobbleEvent::FavoriteChanged {
+                    user_id,
+                    item_id,
+                    library_id: None,
+                    is_favorite,
+                });
+            Json(crate::routes::sessions::build_user_item_data_json(state, user_id, item_id).await?)
+        }
+        FavoriteResource::Person(person) => {
+            emby_db::repo::people::set_favorite(&state.db, user_id, person.id, is_favorite).await?;
+            Json(default_user_data_with_favorite(is_favorite))
+        }
+        FavoriteResource::Collection(collection) => {
+            emby_db::repo::collections::set_favorite(
+                &state.db,
+                user_id,
+                collection.id,
+                is_favorite,
+            )
+            .await?;
+            Json(default_user_data_with_favorite(is_favorite))
+        }
+    };
+    state.invalidate_user_media_read_cache(user_id).await;
+    Ok(result)
 }
 
 pub(super) async fn mark_favorite(
@@ -272,52 +314,7 @@ pub(super) async fn mark_favorite(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
-    let user_id = Uuid::parse_str(&user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot update another user's data".into(),
-        ));
-    }
-    let resource = resolve_favorite_resource(&state, user_id, auth.is_admin, &id_str).await?;
-    let result = match resource {
-        FavoriteResource::Media(item_id) => {
-            emby_db::repo::playstate::set_favorite(&state.db, user_id, item_id, true).await?;
-            state
-                .inner
-                .emit_webhook(emby_core::webhook::WebhookEvent::ItemUserData {
-                    kind: emby_core::webhook::ItemUserDataWebhookKind::Rate,
-                    user_id,
-                    item_id,
-                    library_id: None,
-                    device_id: auth.device_id.clone(),
-                    is_favorite: Some(true),
-                });
-            state
-                .inner
-                .emit_scrobble(emby_core::scrobble::ScrobbleEvent::FavoriteChanged {
-                    user_id,
-                    item_id,
-                    library_id: None,
-                    is_favorite: true,
-                });
-            Json(
-                crate::routes::sessions::build_user_item_data_json(&state, user_id, item_id)
-                    .await?,
-            )
-        }
-        FavoriteResource::Person(person) => {
-            emby_db::repo::people::set_favorite(&state.db, user_id, person.id, true).await?;
-            Json(person_favorite_user_data(true))
-        }
-        FavoriteResource::Collection(collection) => {
-            emby_db::repo::collections::set_favorite(&state.db, user_id, collection.id, true)
-                .await?;
-            Json(collection_user_data(true))
-        }
-    };
-    state.invalidate_user_media_read_cache(user_id).await;
-    Ok(result)
+    set_favorite_item(&state, &auth, &user_id_str, &id_str, true).await
 }
 
 pub(super) async fn unmark_favorite(
@@ -325,60 +322,7 @@ pub(super) async fn unmark_favorite(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
-    let user_id = Uuid::parse_str(&user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot update another user's data".into(),
-        ));
-    }
-    let resource = resolve_favorite_resource(&state, user_id, auth.is_admin, &id_str).await?;
-    let result = match resource {
-        FavoriteResource::Media(item_id) => {
-            emby_db::repo::playstate::set_favorite(&state.db, user_id, item_id, false).await?;
-            state
-                .inner
-                .emit_webhook(emby_core::webhook::WebhookEvent::ItemUserData {
-                    kind: emby_core::webhook::ItemUserDataWebhookKind::Rate,
-                    user_id,
-                    item_id,
-                    library_id: None,
-                    device_id: auth.device_id.clone(),
-                    is_favorite: Some(false),
-                });
-            state
-                .inner
-                .emit_scrobble(emby_core::scrobble::ScrobbleEvent::FavoriteChanged {
-                    user_id,
-                    item_id,
-                    library_id: None,
-                    is_favorite: false,
-                });
-            Json(
-                crate::routes::sessions::build_user_item_data_json(&state, user_id, item_id)
-                    .await?,
-            )
-        }
-        FavoriteResource::Person(person) => {
-            emby_db::repo::people::set_favorite(&state.db, user_id, person.id, false).await?;
-            Json(person_favorite_user_data(false))
-        }
-        FavoriteResource::Collection(collection) => {
-            emby_db::repo::collections::set_favorite(&state.db, user_id, collection.id, false)
-                .await?;
-            Json(collection_user_data(false))
-        }
-    };
-    state.invalidate_user_media_read_cache(user_id).await;
-    Ok(result)
-}
-
-pub(super) async fn unmark_favorite_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((user_id_str, id_str)): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
-    unmark_favorite(State(state), Extension(auth), Path((user_id_str, id_str))).await
+    set_favorite_item(&state, &auth, &user_id_str, &id_str, false).await
 }
 
 // ── 隐藏/评分 ─────────────────────────────────────────────────
@@ -453,30 +397,9 @@ pub(super) async fn hide_from_resume(
     ))
 }
 
-pub(super) async fn update_item_rating(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((user_id_str, id_str)): Path<(String, String)>,
-    Query(q): Query<serde_json::Value>,
-) -> AppResult<impl IntoResponse> {
-    let user_id = Uuid::parse_str(&user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
-    let item_id = parse_item_resource_id(&state, &id_str).await?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot update another user's data".into(),
-        ));
-    }
-    require_item_access(&state, user_id, item_id).await?;
-    // The stock server accepts `Likes` but does not map it to favorites or
-    // persist an exposed UserData rating in this endpoint.
-    let _ = q;
-    Ok(Json(
-        crate::routes::sessions::build_user_item_data_json(&state, user_id, item_id).await?,
-    ))
-}
-
-pub(super) async fn delete_item_rating(
+/// The stock server accepts `Likes` on POST `/Rating` and DELETE `/Rating`
+/// without mapping it to favorites or persisting an exposed UserData rating.
+pub(super) async fn item_rating(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,

@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::repo::escape_like;
+
 pub const MIN_TZ_OFFSET_MINS: i32 = -720;
 pub const MAX_TZ_OFFSET_MINS: i32 = 840;
 
@@ -629,58 +631,47 @@ pub struct ActivityDurationUpdate {
     pub updated_at: DateTime<Utc>,
 }
 
+async fn update_activity_one<'e, E>(executor: E, u: &ActivityDurationUpdate) -> AppResult<()>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let play = u.play_duration_secs.max(0);
+    let pause = u.pause_duration_secs.clamp(0, play);
+    sqlx::query(
+        r#"UPDATE playback_activity
+           SET play_duration_secs = $2,
+               pause_duration_secs = $3,
+               playback_method = COALESCE($4, playback_method),
+               updated_at = $5
+           WHERE id = $1"#,
+    )
+    .bind(u.id)
+    .bind(play)
+    .bind(pause)
+    .bind(&u.playback_method)
+    .bind(u.updated_at)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 /// Updates one or more playback activity rows in a single transaction.
 pub async fn update_activity_batch(
     pool: &PgPool,
     updates: &[ActivityDurationUpdate],
 ) -> AppResult<()> {
-    if updates.is_empty() {
-        return Ok(());
+    match updates {
+        [] => Ok(()),
+        [only] => update_activity_one(pool, only).await,
+        many => {
+            let mut tx = pool.begin().await?;
+            for u in many {
+                update_activity_one(&mut *tx, u).await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        }
     }
-    if updates.len() == 1 {
-        let u = &updates[0];
-        let play = u.play_duration_secs.max(0);
-        let pause = u.pause_duration_secs.clamp(0, play);
-        sqlx::query(
-            r#"UPDATE playback_activity
-               SET play_duration_secs = $2,
-                   pause_duration_secs = $3,
-                   playback_method = COALESCE($4, playback_method),
-                   updated_at = $5
-               WHERE id = $1"#,
-        )
-        .bind(u.id)
-        .bind(play)
-        .bind(pause)
-        .bind(&u.playback_method)
-        .bind(u.updated_at)
-        .execute(pool)
-        .await?;
-        return Ok(());
-    }
-
-    let mut tx = pool.begin().await?;
-    for u in updates {
-        let play = u.play_duration_secs.max(0);
-        let pause = u.pause_duration_secs.clamp(0, play);
-        sqlx::query(
-            r#"UPDATE playback_activity
-               SET play_duration_secs = $2,
-                   pause_duration_secs = $3,
-                   playback_method = COALESCE($4, playback_method),
-                   updated_at = $5
-               WHERE id = $1"#,
-        )
-        .bind(u.id)
-        .bind(play)
-        .bind(pause)
-        .bind(&u.playback_method)
-        .bind(u.updated_at)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(())
 }
 
 pub async fn delete_activity(pool: &PgPool, id: i64) -> AppResult<bool> {
@@ -1005,25 +996,53 @@ pub async fn query_breakdown(
     Ok(rows)
 }
 
-pub async fn query_top_movies(
+const PLAYBACK_ACTIVITY_SELECT: &str = r#"SELECT pa.id,
+                  pa.started_at,
+                  pa.updated_at,
+                  pa.user_id,
+                  pa.user_id_raw,
+                  COALESCE(NULLIF(u.name, ''), NULLIF(pa.user_name_snapshot, ''), 'Not Known') AS user_name,
+                  pa.item_id,
+                  pa.item_public_id,
+                  pa.entity_id,
+                  pa.series_id,
+                  pa.series_name,
+                  pa.item_type,
+                  pa.item_name,
+                  pa.playback_method,
+                  pa.transcode_reasons,
+                  pa.client_name,
+                  pa.device_id,
+                  pa.device_name,
+                  pa.remote_address,
+                  pa.play_duration_secs,
+                  pa.pause_duration_secs,
+                  GREATEST(pa.play_duration_secs - pa.pause_duration_secs, 0)::INTEGER AS net_duration_secs
+           FROM playback_activity pa
+           LEFT JOIN users u ON u.id = pa.user_id"#;
+
+async fn query_top_media_ranking(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
     limit: Option<i64>,
+    item_type: &str,
+    group_key_expr: &str,
+    label_expr: &str,
 ) -> AppResult<Vec<MediaRankingRow>> {
-    let mut qb = QueryBuilder::<Postgres>::new(
+    let mut qb = QueryBuilder::<Postgres>::new(format!(
         r#"WITH filtered AS (
-               SELECT COALESCE(pa.entity_id::text, pa.item_name) AS group_key,
-                      pa.item_name,
+               SELECT {group_key_expr} AS group_key,
+                      {label_expr} AS media_label,
                       pa.item_public_id,
                       pa.started_at,
                       pa.id,
                       GREATEST(pa.play_duration_secs - pa.pause_duration_secs, 0)::BIGINT AS net_secs
-               FROM playback_activity pa"#,
-    );
+               FROM playback_activity pa"#
+    ));
     push_stats_where(&mut qb, filter);
+    qb.push(" AND pa.item_type = ").push_bind(item_type);
     qb.push(
-        r#" AND pa.item_type = 'Movie'
-           ),
+        r#" ),
            grouped AS (
                SELECT group_key,
                       COUNT(*)::BIGINT AS count,
@@ -1034,18 +1053,18 @@ pub async fn query_top_movies(
            latest_meta AS (
                SELECT DISTINCT ON (group_key)
                       group_key,
-                      item_name,
+                      media_label,
                       item_public_id
                FROM filtered
                ORDER BY group_key, started_at DESC, id DESC
            )
-           SELECT m.item_name AS label,
+           SELECT m.media_label AS label,
                   m.item_public_id,
                   g.count,
                   g.time_secs
            FROM grouped g
            JOIN latest_meta m ON m.group_key = g.group_key
-           ORDER BY g.time_secs DESC, g.count DESC, m.item_name ASC"#,
+           ORDER BY g.time_secs DESC, g.count DESC, m.media_label ASC"#,
     );
     if let Some(lim) = limit {
         qb.push(" LIMIT ").push_bind(lim.max(1));
@@ -1055,6 +1074,22 @@ pub async fn query_top_movies(
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+pub async fn query_top_movies(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    limit: Option<i64>,
+) -> AppResult<Vec<MediaRankingRow>> {
+    query_top_media_ranking(
+        pool,
+        filter,
+        limit,
+        "Movie",
+        "COALESCE(pa.entity_id::text, pa.item_name)",
+        "pa.item_name",
+    )
+    .await
 }
 
 pub async fn query_top_tv_shows(
@@ -1080,51 +1115,16 @@ pub async fn query_top_tv_shows(
         NULLIF(SPLIT_PART(pa.item_name, ' - ', 1), ''),
         pa.item_name
     )"#;
-    let mut qb = QueryBuilder::<Postgres>::new(format!(
-        r#"WITH filtered AS (
-               SELECT COALESCE(pa.series_id::text, {SHOW_LABEL_EXPR}) AS group_key,
-                      {SHOW_LABEL_EXPR} AS show_label,
-                      pa.item_public_id,
-                      pa.started_at,
-                      pa.id,
-                      GREATEST(pa.play_duration_secs - pa.pause_duration_secs, 0)::BIGINT AS net_secs
-               FROM playback_activity pa"#
-    ));
-    push_stats_where(&mut qb, filter);
-    qb.push(
-        r#" AND pa.item_type = 'Episode'
-           ),
-           grouped AS (
-               SELECT group_key,
-                      COUNT(*)::BIGINT AS count,
-                      COALESCE(SUM(net_secs), 0)::BIGINT AS time_secs
-               FROM filtered
-               GROUP BY group_key
-           ),
-           latest_meta AS (
-               SELECT DISTINCT ON (group_key)
-                      group_key,
-                      show_label,
-                      item_public_id
-               FROM filtered
-               ORDER BY group_key, started_at DESC, id DESC
-           )
-           SELECT m.show_label AS label,
-                  m.item_public_id,
-                  g.count,
-                  g.time_secs
-           FROM grouped g
-           JOIN latest_meta m ON m.group_key = g.group_key
-           ORDER BY g.time_secs DESC, g.count DESC, m.show_label ASC"#,
-    );
-    if let Some(lim) = limit {
-        qb.push(" LIMIT ").push_bind(lim.max(1));
-    }
-    let rows = qb
-        .build_query_as::<MediaRankingRow>()
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
+    let group_key_expr = format!("COALESCE(pa.series_id::text, {SHOW_LABEL_EXPR})");
+    query_top_media_ranking(
+        pool,
+        filter,
+        limit,
+        "Episode",
+        &group_key_expr,
+        SHOW_LABEL_EXPR,
+    )
+    .await
 }
 
 pub async fn query_user_activity_summary(
@@ -1266,32 +1266,7 @@ pub async fn query_user_day_items(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
 ) -> AppResult<Vec<PlaybackActivityRow>> {
-    let mut qb = QueryBuilder::<Postgres>::new(
-        r#"SELECT pa.id,
-                  pa.started_at,
-                  pa.updated_at,
-                  pa.user_id,
-                  pa.user_id_raw,
-                  COALESCE(NULLIF(u.name, ''), NULLIF(pa.user_name_snapshot, ''), 'Not Known') AS user_name,
-                  pa.item_id,
-                  pa.item_public_id,
-                  pa.entity_id,
-                  pa.series_id,
-                  pa.series_name,
-                  pa.item_type,
-                  pa.item_name,
-                  pa.playback_method,
-                  pa.transcode_reasons,
-                  pa.client_name,
-                  pa.device_id,
-                  pa.device_name,
-                  pa.remote_address,
-                  pa.play_duration_secs,
-                  pa.pause_duration_secs,
-                  GREATEST(pa.play_duration_secs - pa.pause_duration_secs, 0)::INTEGER AS net_duration_secs
-           FROM playback_activity pa
-           LEFT JOIN users u ON u.id = pa.user_id"#,
-    );
+    let mut qb = QueryBuilder::<Postgres>::new(PLAYBACK_ACTIVITY_SELECT);
     push_stats_where(&mut qb, filter);
     qb.push(" ORDER BY pa.started_at ASC, pa.id ASC");
     let rows = qb
@@ -1361,12 +1336,6 @@ fn push_history_extra_where(qb: &mut QueryBuilder<Postgres>, filter: &PlaybackHi
     }
 }
 
-fn escape_like(raw: &str) -> String {
-    raw.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
 pub async fn query_history_page(
     pool: &PgPool,
     filter: &PlaybackHistoryFilter,
@@ -1380,32 +1349,7 @@ pub async fn query_history_page(
 
     let limit = filter.limit.clamp(1, 200);
     let offset = filter.start_index.max(0);
-    let mut rows_qb = QueryBuilder::<Postgres>::new(
-        r#"SELECT pa.id,
-                  pa.started_at,
-                  pa.updated_at,
-                  pa.user_id,
-                  pa.user_id_raw,
-                  COALESCE(NULLIF(u.name, ''), NULLIF(pa.user_name_snapshot, ''), 'Not Known') AS user_name,
-                  pa.item_id,
-                  pa.item_public_id,
-                  pa.entity_id,
-                  pa.series_id,
-                  pa.series_name,
-                  pa.item_type,
-                  pa.item_name,
-                  pa.playback_method,
-                  pa.transcode_reasons,
-                  pa.client_name,
-                  pa.device_id,
-                  pa.device_name,
-                  pa.remote_address,
-                  pa.play_duration_secs,
-                  pa.pause_duration_secs,
-                  GREATEST(pa.play_duration_secs - pa.pause_duration_secs, 0)::INTEGER AS net_duration_secs
-           FROM playback_activity pa
-           LEFT JOIN users u ON u.id = pa.user_id"#,
-    );
+    let mut rows_qb = QueryBuilder::<Postgres>::new(PLAYBACK_ACTIVITY_SELECT);
     push_stats_where(&mut rows_qb, &filter.stats);
     push_history_extra_where(&mut rows_qb, filter);
     rows_qb

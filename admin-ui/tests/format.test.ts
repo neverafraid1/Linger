@@ -60,6 +60,14 @@ test('formatElapsedDuration, formatRelativeTime, and formatDateTime reject inval
 
   assert.equal(formatDateTime('invalid-date', '-'), '-')
   assert.equal(formatDateTime(undefined, '无'), '无')
+  assert.equal(formatDateTime(null, { empty: '从未同步', includeSeconds: true }), '从未同步')
+  assert.equal(
+    formatDateTime('raw-invalid', { empty: '—', includeSeconds: true, rawOnInvalid: true }),
+    'raw-invalid',
+  )
+  assert.ok(
+    /:\d{2}:\d{2}$/.test(formatDateTime('2026-01-02T03:04:05Z', { includeSeconds: true })),
+  )
 })
 
 test('formatRuntime and formatDuration reject negative, zero, and non-finite ticks', () => {

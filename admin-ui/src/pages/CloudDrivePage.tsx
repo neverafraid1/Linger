@@ -31,8 +31,10 @@ import {
   LoadingState,
   PageHeader,
   SectionCard,
+  SectionNav,
 } from '../components/ui/primitives'
 import { SwitchRow } from '../components/ui/switch'
+import { formatDateTime } from '../lib/format'
 import { getCachedView, invalidateViewCache, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 
@@ -82,13 +84,6 @@ function RecentLogPanel({ entries }: { entries: string[] }) {
       )}
     </div>
   )
-}
-
-function formatUtcTimestamp(iso?: string): string {
-  if (!iso) return '—'
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  return date.toLocaleString('zh-CN', { hour12: false })
 }
 
 function parseUrlOrigin(raw: string): string | null {
@@ -289,28 +284,7 @@ export default function CloudDrivePage() {
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
       <div className="grid grid-cols-1 lg:grid-cols-[200px_minmax(0,780px)] gap-6 items-start">
-        <nav className="flex lg:flex-col gap-1 overflow-x-auto pb-2 lg:pb-0 lg:sticky lg:top-0 border-b lg:border-b-0 border-line">
-          {SECTIONS.map(item => {
-            const Icon = item.icon
-            const active = section === item.id
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSection(item.id)}
-                className={cn(
-                  'flex h-9 shrink-0 items-center gap-2.5 rounded-lg px-3 text-[13.5px] font-medium transition-colors',
-                  active
-                    ? 'bg-accent-soft text-accent font-semibold'
-                    : 'text-ink-muted hover:bg-subtle hover:text-ink',
-                )}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </button>
-            )
-          })}
-        </nav>
+        <SectionNav items={SECTIONS} value={section} onChange={setSection} />
 
         {section === 'config' ? (
           <form onSubmit={handleSave} className="space-y-4">
@@ -524,7 +498,10 @@ export default function CloudDrivePage() {
                 <StatTile label="CD2 账号" value={info?.AccountName || '—'} />
                 <StatTile label="收到变更" value={monitor?.ChangesReceived ?? 0} />
                 <StatTile label="上报路径" value={monitor?.PathsReported ?? 0} />
-                <StatTile label="最近变更" value={formatUtcTimestamp(monitor?.LastChangeUtc)} />
+                <StatTile
+                  label="最近变更"
+                  value={formatDateTime(monitor?.LastChangeUtc, { empty: '—', includeSeconds: true, rawOnInvalid: true })}
+                />
               </div>
               <RecentLogPanel entries={monitor?.Recent || []} />
             </SectionCard>

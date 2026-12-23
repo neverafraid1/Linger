@@ -43,7 +43,7 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Library/VirtualFolders/Delete",
-            post(delete_virtual_folder_post),
+            post(delete_virtual_folder),
         )
         .route("/Library/VirtualFolders/Name", post(rename_virtual_folder))
         .route(
@@ -780,14 +780,6 @@ async fn delete_virtual_folder(
     state.invalidate_all_visible_library_ids().await;
     state.notify_library_watchers();
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn delete_virtual_folder_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<DeleteVirtualFolderQuery>,
-) -> AppResult<impl IntoResponse> {
-    delete_virtual_folder(State(state), Extension(auth), Query(q)).await
 }
 
 async fn rename_virtual_folder(

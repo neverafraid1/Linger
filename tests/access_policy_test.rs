@@ -4,80 +4,10 @@
 
 use chrono::Utc;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
-use crate::common::TestApp;
-
-fn test_database_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into())
-}
-
-async fn test_pool() -> sqlx::PgPool {
-    let pool = emby_db::pool::create_pool(&test_database_url(), 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
-    pool
-}
-
-async fn authenticate(app: &TestApp, username: &str, device_id: &str) -> String {
-    let auth_header = format!(
-        r#"MediaBrowser Client="PolicyContractTest", Device="Test", DeviceId="{device_id}", Version="1.0""#
-    );
-    let resp = app
-        .post("/Users/AuthenticateByName")
-        .header("X-Emby-Authorization", auth_header)
-        .json(&json!({ "Username": username, "Pw": "" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200, "auth failed for {username}");
-    let body: Value = resp.json().await.unwrap();
-    body["AccessToken"].as_str().unwrap().to_string()
-}
-
-/// Open a real RFC 6455 WebSocket connection over TCP to `app` and assert HTTP 101.
-async fn open_raw_websocket(app: &TestApp, path_and_query: &str) -> TcpStream {
-    let addr = app
-        .base_url
-        .strip_prefix("http://")
-        .expect("TestApp base_url must start with http://");
-    let mut stream = TcpStream::connect(addr)
-        .await
-        .expect("Cannot open TCP connection to TestApp");
-    let handshake = format!(
-        "GET {path_and_query} HTTP/1.1\r\n\
-         Host: {addr}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-         Sec-WebSocket-Version: 13\r\n\r\n"
-    );
-    stream.write_all(handshake.as_bytes()).await.unwrap();
-
-    let mut header_buf = Vec::new();
-    let mut byte = [0u8; 1];
-    while !header_buf.ends_with(b"\r\n\r\n") {
-        let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut byte))
-            .await
-            .expect("Timed out waiting for WebSocket HTTP upgrade headers")
-            .unwrap();
-        assert!(n > 0, "TCP closed before WebSocket handshake completed");
-        header_buf.push(byte[0]);
-    }
-    let response = String::from_utf8_lossy(&header_buf);
-    assert!(
-        response.starts_with("HTTP/1.1 101"),
-        "Expected 101 Switching Protocols, got: {response}"
-    );
-    stream
-}
+use crate::common::{TestApp, test_pool};
 
 /// Contract 1: A non-admin whose stored `users.policy` is a partial JSON omitting
 /// `EnableContentDeletion` (e.g. after a partial `POST /Users/{id}/Policy`) must
@@ -112,7 +42,9 @@ async fn non_admin_with_partial_policy_cannot_delete_items() {
     .await
     .unwrap();
 
-    let admin_token = authenticate(&app, &admin_name, &format!("adm-{suffix}")).await;
+    let admin_token = app
+        .authenticate_token(&admin_name, &format!("adm-{suffix}"))
+        .await;
 
     // Simulate a partial policy update omitting EnableContentDeletion (e.g. setting BlockedTags)
     let update_resp = app
@@ -128,7 +60,9 @@ async fn non_admin_with_partial_policy_cannot_delete_items() {
         .unwrap();
     assert_eq!(update_resp.status(), 204);
 
-    let user_token = authenticate(&app, &user_name, &format!("usr-{suffix}")).await;
+    let user_token = app
+        .authenticate_token(&user_name, &format!("usr-{suffix}"))
+        .await;
 
     // Confirm GET /Users/{id} advertises EnableContentDeletion = false
     let user_dto: Value = app
@@ -292,9 +226,10 @@ async fn revoked_or_disabled_session_closes_active_websocket() {
 
     // Case A: Logout closes active WebSocket immediately
     let dev_a = format!("ws-logout-{suffix}");
-    let token_a = authenticate(&app, &user_name, &dev_a).await;
-    let mut ws_a =
-        open_raw_websocket(&app, &format!("/socket?api_key={token_a}&deviceId={dev_a}")).await;
+    let token_a = app.authenticate_token(&user_name, &dev_a).await;
+    let mut ws_a = app
+        .open_ws(&format!("/socket?api_key={token_a}&deviceId={dev_a}"))
+        .await;
 
     let logout_resp = app
         .post("/Sessions/Logout")
@@ -324,11 +259,14 @@ async fn revoked_or_disabled_session_closes_active_websocket() {
     );
 
     // Case B: Admin disabling user closes active WebSocket immediately
-    let admin_token = authenticate(&app, &admin_name, &format!("ws-adm-{suffix}")).await;
+    let admin_token = app
+        .authenticate_token(&admin_name, &format!("ws-adm-{suffix}"))
+        .await;
     let dev_b = format!("ws-disable-{suffix}");
-    let token_b = authenticate(&app, &user_name, &dev_b).await;
-    let mut ws_b =
-        open_raw_websocket(&app, &format!("/socket?api_key={token_b}&deviceId={dev_b}")).await;
+    let token_b = app.authenticate_token(&user_name, &dev_b).await;
+    let mut ws_b = app
+        .open_ws(&format!("/socket?api_key={token_b}&deviceId={dev_b}"))
+        .await;
 
     let disable_resp = app
         .post(&format!("/Users/{user_id}/Policy"))
@@ -406,8 +344,12 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
     .await
     .unwrap();
 
-    let excl_token = authenticate(&app, &excl_name, &format!("nu-e-{suffix}")).await;
-    let incl_token = authenticate(&app, &incl_name, &format!("nu-i-{suffix}")).await;
+    let excl_token = app
+        .authenticate_token(&excl_name, &format!("nu-e-{suffix}"))
+        .await;
+    let incl_token = app
+        .authenticate_token(&incl_name, &format!("nu-i-{suffix}"))
+        .await;
 
     let tv_lib_id = emby_db::repo::libraries::insert(
         &pool,
@@ -683,7 +625,9 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
     )
     .await
     .unwrap();
-    let restricted_token = authenticate(&app, &restricted_name, &format!("rest-{suffix}")).await;
+    let restricted_token = app
+        .authenticate_token(&restricted_name, &format!("rest-{suffix}"))
+        .await;
 
     let actor_safe = format!("Safe Actor {suffix}");
     let actor_blocked = format!("Blocked Actor {suffix}");
@@ -1018,7 +962,9 @@ async fn private_collection_owner_can_delete_own_collection_but_not_shared_or_ot
     )
     .await
     .unwrap();
-    let owner_token = authenticate(&app, &owner_name, &format!("col-own-{suffix}")).await;
+    let owner_token = app
+        .authenticate_token(&owner_name, &format!("col-own-{suffix}"))
+        .await;
 
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
@@ -1209,9 +1155,12 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
     .await
     .unwrap();
 
-    let admin_token = authenticate(&app, &admin_name, &format!("dev-m10-adm-{suffix}")).await;
-    let restricted_token =
-        authenticate(&app, &restricted_name, &format!("dev-m10-rst-{suffix}")).await;
+    let admin_token = app
+        .authenticate_token(&admin_name, &format!("dev-m10-adm-{suffix}"))
+        .await;
+    let restricted_token = app
+        .authenticate_token(&restricted_name, &format!("dev-m10-rst-{suffix}"))
+        .await;
 
     let safe_actor_key = format!("tmdb-m10-safe-{suffix}");
     let blocked_actor_key = format!("tmdb-m10-blocked-{suffix}");

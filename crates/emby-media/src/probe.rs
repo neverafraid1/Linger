@@ -229,39 +229,6 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
     }))
 }
 
-/// Media probe engine with concurrency limiting.
-pub struct MediaProbeEngine {
-    semaphore: Arc<Semaphore>,
-}
-
-impl MediaProbeEngine {
-    pub fn new(max_concurrent: usize) -> Self {
-        Self {
-            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
-        }
-    }
-
-    /// Reuse a process-wide probe budget when several callers can issue
-    /// probes concurrently (library scans, metadata refreshes, and playback
-    /// preparation).  Creating a separate engine per workflow would make
-    /// each workflow's limit independent and allow their combined FFmpeg FFI
-    /// work to exceed the configured capacity.
-    pub fn with_semaphore(semaphore: Arc<Semaphore>) -> Self {
-        Self { semaphore }
-    }
-
-    /// Probe a media source and return its technical metadata.
-    /// FFI calls run in a blocking thread pool via spawn_blocking.
-    pub async fn probe(&self, source: &MediaSource) -> AppResult<ProbeResult> {
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| AppError::InternalError("Probe semaphore closed".into()))?;
-        probe_without_semaphore(source).await
-    }
-}
-
 async fn probe_without_semaphore(source: &MediaSource) -> AppResult<ProbeResult> {
     let input = source.as_ffmpeg_input();
     let is_remote = source.is_remote();
@@ -750,14 +717,6 @@ pub fn mediainfo_sidecar_candidates(media_path: &Path) -> Vec<PathBuf> {
     candidates
 }
 
-/// Return candidate sibling `-mediainfo.json` sidecar paths for a `.strm` file.
-pub fn strm_mediainfo_sidecar_candidates(strm_path: &Path) -> Vec<PathBuf> {
-    if !is_strm_path(strm_path) {
-        return Vec::new();
-    }
-    mediainfo_sidecar_candidates(strm_path)
-}
-
 fn is_strm_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -899,19 +858,6 @@ pub async fn probe_mediainfo_sidecar_with_hints(
         }
     }
     None
-}
-
-/// Attempt to load pre-computed technical media info from a sibling
-/// `-mediainfo.json` sidecar next to a `.strm` file without opening or probing
-/// the remote video target.
-pub async fn probe_strm_mediainfo_sidecar(
-    strm_path: &Path,
-    resolved_target: &str,
-) -> Option<ProbeResult> {
-    if !is_strm_path(strm_path) {
-        return None;
-    }
-    probe_mediainfo_sidecar(strm_path, resolved_target, None).await
 }
 
 /// Remove any centrally mirrored `-mediainfo.json` sidecar for `media_path`
@@ -1413,11 +1359,8 @@ mod tests {
     }
 
     #[test]
-    fn strm_sidecar_candidates_only_match_strm_files() {
-        let mkv = strm_mediainfo_sidecar_candidates(Path::new("/media/Movie.mkv"));
-        assert!(mkv.is_empty());
-
-        let strm = strm_mediainfo_sidecar_candidates(Path::new("/media/三体.strm"));
+    fn sidecar_candidates_include_stem_and_full_filename_variants() {
+        let strm = mediainfo_sidecar_candidates(Path::new("/media/三体.strm"));
         assert_eq!(
             strm,
             vec![
@@ -1519,7 +1462,7 @@ mod tests {
 
         std::fs::write(&sidecar_path, "{broken json").unwrap();
         assert!(
-            probe_strm_mediainfo_sidecar(&strm_path, "https://cdn.example.invalid/demo.mkv")
+            probe_mediainfo_sidecar(&strm_path, "https://cdn.example.invalid/demo.mkv", None)
                 .await
                 .is_none()
         );
@@ -1530,7 +1473,7 @@ mod tests {
         )
         .unwrap();
         let loaded =
-            probe_strm_mediainfo_sidecar(&strm_path, "https://cdn.example.invalid/demo.mkv")
+            probe_mediainfo_sidecar(&strm_path, "https://cdn.example.invalid/demo.mkv", None)
                 .await
                 .expect("valid sidecar should parse");
         assert_eq!(loaded.run_time_ticks, Some(1_200_000_000));

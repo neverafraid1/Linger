@@ -222,7 +222,7 @@ pub async fn get_genre_names_by_ids(pool: &PgPool, ids: &[Uuid]) -> AppResult<Ve
 
 pub async fn clear_genre_auto_primary(pool: &PgPool, id: Uuid) -> AppResult<()> {
     sqlx::query(
-        "UPDATE taxonomy_items SET auto_primary_source_key = NULL, date_modified = NOW() WHERE item_type = 'Genre' AND id = $1",
+        "UPDATE taxonomy_items SET date_modified = NOW() WHERE item_type = 'Genre' AND id = $1",
     )
     .bind(id)
     .execute(pool)
@@ -230,13 +230,7 @@ pub async fn clear_genre_auto_primary(pool: &PgPool, id: Uuid) -> AppResult<()> 
     Ok(())
 }
 
-fn escape_like_substring(value: &str) -> String {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
-}
+use crate::repo::escape_like_substring;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn list_person_page(

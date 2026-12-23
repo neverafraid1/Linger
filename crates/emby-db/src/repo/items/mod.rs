@@ -35,10 +35,9 @@ pub use lookup::{
     get_provider_ids_for_version, get_recursive_refresh_version_ids, get_scanner_items_by_paths,
     get_similar_items, is_version_locked, list_episode_intros, list_library_paths_under_prefix,
     list_library_physical_paths_after, list_library_video_items_after, list_marker_episodes,
-    list_marker_series, list_orphaned_synthetic_seasons, list_orphaned_synthetic_series,
-    list_recent_episodes_for_catch_up_page, playback_history_item_meta_by_versions,
-    tv_child_candidates_by_series_providers, user_data_keys_for_versions,
-    version_candidates_by_emby_import, version_candidates_by_paths,
+    list_marker_series, list_recent_episodes_for_catch_up_page,
+    playback_history_item_meta_by_versions, tv_child_candidates_by_series_providers,
+    user_data_keys_for_versions, version_candidates_by_emby_import, version_candidates_by_paths,
 };
 pub use query::{ItemQuery, PagedResult, canonical_item_type, query_items};
 pub use sort::{SortClause, SortDirection, SortKey, SortSpec};

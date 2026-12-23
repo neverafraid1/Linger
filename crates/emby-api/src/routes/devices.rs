@@ -57,13 +57,6 @@ fn empty_camera_upload_history(device_id: &str) -> Value {
     })
 }
 
-async fn find_device_by_identifier(
-    state: &ApiState,
-    identifier: &str,
-) -> AppResult<Option<emby_db::models::DeviceRow>> {
-    emby_db::repo::devices::find_by_identifier(&state.db, identifier).await
-}
-
 fn is_unknown_internal_device_id(identifier: &str) -> bool {
     identifier
         .trim()
@@ -71,7 +64,7 @@ fn is_unknown_internal_device_id(identifier: &str) -> bool {
         .is_ok_and(|internal_id| internal_id != 0)
 }
 
-fn device_row_json(r: &emby_db::models::DeviceRow, include_last_user: bool) -> Value {
+fn device_row_json(r: &emby_db::models::DeviceRow) -> Value {
     let mut item = json!({
         "Id": r.internal_id.to_string(),
         "ReportedDeviceId": r.id,
@@ -89,13 +82,11 @@ fn device_row_json(r: &emby_db::models::DeviceRow, include_last_user: bool) -> V
         if let Some(date) = r.date_last_activity {
             obj.insert("DateLastActivity".into(), Value::String(emby_date(date)));
         }
-        if include_last_user {
-            if let Some(user_id) = r.last_user_id {
-                obj.insert("LastUserId".into(), Value::String(user_id.to_string()));
-            }
-            if let Some(user_name) = r.last_user_name.as_deref() {
-                obj.insert("LastUserName".into(), Value::String(user_name.into()));
-            }
+        if let Some(user_id) = r.last_user_id {
+            obj.insert("LastUserId".into(), Value::String(user_id.to_string()));
+        }
+        if let Some(user_name) = r.last_user_name.as_deref() {
+            obj.insert("LastUserName".into(), Value::String(user_name.into()));
         }
         if let Some(icon) = device_icon_url(r.app_name.as_deref()) {
             obj.insert("IconUrl".into(), Value::String(icon.into()));
@@ -138,7 +129,7 @@ async fn session_device_info(state: &ApiState, device_id: &str) -> AppResult<Opt
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/Devices", get(list_devices).delete(delete_device))
-        .route("/Devices/Delete", post(delete_device_post))
+        .route("/Devices/Delete", post(delete_device))
         .route(
             "/Devices/Options",
             get(get_device_options).post(update_device_options),
@@ -261,7 +252,7 @@ async fn list_devices(
     let rows =
         emby_db::repo::devices::list_page(&state.db, start as i64, page_limit as i64).await?;
 
-    let items: Vec<Value> = rows.iter().map(|row| device_row_json(row, true)).collect();
+    let items: Vec<Value> = rows.iter().map(device_row_json).collect();
     let total_record_count = (reports_total && start < total_count)
         .then_some(total_count)
         .unwrap_or(0);
@@ -272,20 +263,20 @@ async fn list_devices(
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
-struct DeleteDeviceQuery {
+struct DeviceIdQuery {
     id: Option<String>,
 }
 
 async fn delete_device(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<DeleteDeviceQuery>,
+    Query(q): Query<DeviceIdQuery>,
 ) -> AppResult<impl IntoResponse> {
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
     if let Some(id) = q.id.as_deref() {
-        let Some(device) = find_device_by_identifier(&state, id).await? else {
+        let Some(device) = emby_db::repo::devices::find_by_identifier(&state.db, id).await? else {
             return Ok(StatusCode::NO_CONTENT);
         };
         let reported_id = device.id;
@@ -299,20 +290,6 @@ async fn delete_device(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn delete_device_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<DeleteDeviceQuery>,
-) -> AppResult<impl IntoResponse> {
-    delete_device(State(state), Extension(auth), Query(q)).await
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct DeviceOptionsQuery {
-    id: Option<String>,
-}
-
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 struct DeviceOptions {
@@ -322,7 +299,7 @@ struct DeviceOptions {
 async fn get_device_options(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<DeviceOptionsQuery>,
+    Query(q): Query<DeviceIdQuery>,
 ) -> AppResult<Response> {
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
@@ -330,7 +307,7 @@ async fn get_device_options(
     let Some(id) = q.id.as_deref().filter(|id| !id.trim().is_empty()) else {
         return Ok(device_not_found_response());
     };
-    let row = find_device_by_identifier(&state, id).await?;
+    let row = emby_db::repo::devices::find_by_identifier(&state.db, id).await?;
 
     match row {
         Some(r) => Ok(Json(device_options_json(r.custom_name.as_deref())).into_response()),
@@ -342,7 +319,7 @@ async fn get_device_options(
 async fn update_device_options(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<DeviceOptionsQuery>,
+    Query(q): Query<DeviceIdQuery>,
     Json(body): Json<DeviceOptions>,
 ) -> AppResult<Response> {
     if !auth.is_admin {
@@ -351,7 +328,7 @@ async fn update_device_options(
     let Some(id) = q.id.as_deref().filter(|id| !id.trim().is_empty()) else {
         return Ok(device_not_found_response());
     };
-    let Some(device) = find_device_by_identifier(&state, id).await? else {
+    let Some(device) = emby_db::repo::devices::find_by_identifier(&state.db, id).await? else {
         return if is_unknown_internal_device_id(id) {
             Ok(StatusCode::NO_CONTENT.into_response())
         } else {
@@ -367,7 +344,7 @@ async fn update_device_options(
 async fn get_device_info(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<DeviceOptionsQuery>,
+    Query(q): Query<DeviceIdQuery>,
 ) -> AppResult<Response> {
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
@@ -375,10 +352,10 @@ async fn get_device_info(
     let Some(id) = q.id.as_deref() else {
         return Ok(device_not_found_response());
     };
-    let row = find_device_by_identifier(&state, id).await?;
+    let row = emby_db::repo::devices::find_by_identifier(&state.db, id).await?;
 
     match row {
-        Some(r) => Ok(Json(device_row_json(&r, true)).into_response()),
+        Some(r) => Ok(Json(device_row_json(&r)).into_response()),
         None => match session_device_info(&state, id).await? {
             Some(value) => Ok(Json(value).into_response()),
             None if is_unknown_internal_device_id(id) => Ok(StatusCode::NO_CONTENT.into_response()),

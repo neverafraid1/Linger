@@ -74,7 +74,7 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Users/{user_id}/Connect/Link/Delete",
-            post(connect_unlink_user_post),
+            post(connect_unlink_user),
         )
         .route("/Users/{user_id}/Password", post(change_password))
         .route(
@@ -83,7 +83,7 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Users/{user_id}/TrackSelections/{track_type}/Delete",
-            post(clear_track_selections_post),
+            post(clear_track_selections),
         )
         .route(
             "/Users/{user_id}/TypedSettings/{key}",
@@ -105,7 +105,7 @@ pub fn router() -> Router<ApiState> {
         .route(
             "/Users/{user_id}/Images/{image_type}",
             get(get_user_image)
-                .head(head_user_image)
+                .head(get_user_image)
                 .post(upload_user_image)
                 .delete(delete_user_image),
         )
@@ -116,13 +116,13 @@ pub fn router() -> Router<ApiState> {
         .route(
             "/Users/{user_id}/Images/{image_type}/{index}",
             get(get_user_image_by_index)
-                .head(head_user_image_by_index)
+                .head(get_user_image_by_index)
                 .post(upload_user_image_by_index)
                 .delete(delete_user_image_by_index),
         )
         .route(
             "/Users/{user_id}/Images/{image_type}/{index}/Delete",
-            post(delete_user_image_by_index_post),
+            post(delete_user_image_by_index),
         )
         .route("/Sessions/Logout", post(logout))
 }

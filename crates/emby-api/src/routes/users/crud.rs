@@ -39,14 +39,7 @@ pub(super) fn user_hidden(row: &emby_db::models::UserRow) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn user_disabled(row: &emby_db::models::UserRow) -> bool {
-    row.is_disabled
-        || row
-            .policy
-            .get("IsDisabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-}
+pub(super) use crate::middleware::auth::user_is_disabled as user_disabled;
 
 pub(super) async fn require_manage_server(
     state: &ApiState,
@@ -909,14 +902,6 @@ pub(super) async fn connect_unlink_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn connect_unlink_user_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(user_id): Path<String>,
-) -> AppResult<impl IntoResponse> {
-    connect_unlink_user(State(state), Extension(auth), Path(user_id)).await
-}
-
 pub(super) async fn clear_track_selections(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -958,14 +943,6 @@ pub(super) async fn clear_track_selections(
         return Err(AppError::NotFound(format!("User {uid} not found")));
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-pub(super) async fn clear_track_selections_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(path): Path<(String, String)>,
-) -> AppResult<impl IntoResponse> {
-    clear_track_selections(State(state), Extension(auth), Path(path)).await
 }
 
 pub(super) async fn get_typed_setting(

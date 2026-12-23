@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import type { ComponentType, ReactNode } from 'react'
 import { AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, Info, LoaderCircle } from 'lucide-react'
 import { cn } from '../../lib/utils'
 import { Button } from './button'
@@ -156,6 +156,47 @@ export function LoadingState({ label = '加载中...' }: { label?: string }) {
       <LoaderCircle className="h-4 w-4 animate-spin text-accent" />
       <span>{label}</span>
     </div>
+  )
+}
+
+export interface SectionNavItem<T extends string> {
+  id: T
+  label: string
+  icon: ComponentType<{ className?: string }>
+}
+
+export function SectionNav<T extends string>({
+  items,
+  value,
+  onChange,
+}: {
+  items: ReadonlyArray<SectionNavItem<T>>
+  value: T
+  onChange: (next: T) => void
+}) {
+  return (
+    <nav className="flex lg:flex-col gap-1 overflow-x-auto pb-2 lg:pb-0 lg:sticky lg:top-0 border-b lg:border-b-0 border-line">
+      {items.map(item => {
+        const Icon = item.icon
+        const active = value === item.id
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => onChange(item.id)}
+            className={cn(
+              'flex h-9 shrink-0 items-center gap-2.5 rounded-lg px-3 text-[13.5px] font-medium transition-colors',
+              active
+                ? 'bg-accent-soft text-accent font-semibold'
+                : 'text-ink-muted hover:bg-subtle hover:text-ink',
+            )}
+          >
+            <Icon className="h-4 w-4 shrink-0" />
+            <span>{item.label}</span>
+          </button>
+        )
+      })}
+    </nav>
   )
 }
 

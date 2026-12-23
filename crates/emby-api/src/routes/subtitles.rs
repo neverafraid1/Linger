@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Extension, Path, Query, State},
-    http::{StatusCode, header},
+    http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
@@ -30,19 +30,19 @@ pub fn router() -> Router<ApiState> {
     Router::new()
         .route(
             "/Videos/{id}/{media_source_id}/Subtitles/{index}/Stream.{format}",
-            get(get_subtitle_stream).head(get_subtitle_stream_head),
+            get(get_subtitle_stream).head(get_subtitle_stream),
         )
         .route(
             "/Items/{id}/{media_source_id}/Subtitles/{index}/Stream.{format}",
-            get(get_subtitle_stream).head(get_subtitle_stream_head),
+            get(get_subtitle_stream).head(get_subtitle_stream),
         )
         .route(
             "/Videos/{id}/{media_source_id}/Subtitles/{index}/{start_ticks}/Stream.{format}",
-            get(get_subtitle_stream_with_offset).head(get_subtitle_stream_with_offset_head),
+            get(get_subtitle_stream_with_offset).head(get_subtitle_stream_with_offset),
         )
         .route(
             "/Items/{id}/{media_source_id}/Subtitles/{index}/{start_ticks}/Stream.{format}",
-            get(get_subtitle_stream_with_offset).head(get_subtitle_stream_with_offset_head),
+            get(get_subtitle_stream_with_offset).head(get_subtitle_stream_with_offset),
         )
         .route(
             "/Videos/{id}/{media_source_id}/Attachments/{index}/Stream",
@@ -68,11 +68,11 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Items/{id}/Subtitles/{index}/Delete",
-            post(delete_subtitle_by_index_post),
+            post(delete_subtitle_by_index),
         )
         .route(
             "/Videos/{id}/Subtitles/{index}/Delete",
-            post(delete_subtitle_by_index_post),
+            post(delete_subtitle_by_index),
         )
         .route(
             "/Items/{id}/RemoteSearch/Subtitles/{subtitle_id}",
@@ -112,6 +112,7 @@ impl SubtitleStreamQuery {
 }
 
 async fn get_subtitle_stream(
+    method: Method,
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, media_source_id, index, format)): Path<(String, String, i32, String)>,
@@ -125,29 +126,13 @@ async fn get_subtitle_stream(
         index,
         &format,
         q.window(None),
-    )
-    .await
-}
-
-async fn get_subtitle_stream_head(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((id, media_source_id, index, format)): Path<(String, String, i32, String)>,
-    Query(q): Query<SubtitleStreamQuery>,
-) -> Response {
-    serve_subtitle_head(
-        &state,
-        auth.user_id,
-        &id,
-        &media_source_id,
-        index,
-        &format,
-        q.window(None),
+        method != Method::HEAD,
     )
     .await
 }
 
 async fn get_subtitle_stream_with_offset(
+    method: Method,
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, media_source_id, index, start_ticks, format)): Path<(
@@ -167,34 +152,12 @@ async fn get_subtitle_stream_with_offset(
         index,
         &format,
         q.window(Some(start_ticks)),
+        method != Method::HEAD,
     )
     .await
 }
 
-async fn get_subtitle_stream_with_offset_head(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((id, media_source_id, index, start_ticks, format)): Path<(
-        String,
-        String,
-        i32,
-        i64,
-        String,
-    )>,
-    Query(q): Query<SubtitleStreamQuery>,
-) -> Response {
-    serve_subtitle_head(
-        &state,
-        auth.user_id,
-        &id,
-        &media_source_id,
-        index,
-        &format,
-        q.window(Some(start_ticks)),
-    )
-    .await
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn serve_subtitle(
     state: &ApiState,
     user_id: Uuid,
@@ -203,6 +166,7 @@ async fn serve_subtitle(
     index: i32,
     format: &str,
     window: SubtitleWindow,
+    include_body: bool,
 ) -> Response {
     let item_id = match resolve_media_resource_id_cached(state, id).await {
         Ok(Some(item_id)) => item_id,
@@ -223,58 +187,22 @@ async fn serve_subtitle(
 
     match resolve_subtitle_path(state, &row, index, format).await {
         Ok(Some(path)) => match read_subtitle_payload(&path, format, window).await {
-            Ok((data, mime)) => Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime)
-                .body(Body::from(data))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            Ok((data, mime)) => {
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, mime);
+                let body = if include_body {
+                    Body::from(data)
+                } else {
+                    builder = builder.header(header::CONTENT_LENGTH, data.len().to_string());
+                    Body::empty()
+                };
+                builder
+                    .body(body)
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }
             Err(error) => subtitle_io_error_response(&path, "Subtitle file not found", error),
         },
-        Ok(None) => (StatusCode::NOT_FOUND, "Subtitle stream not found").into_response(),
-        Err(error) => error.into_response(),
-    }
-}
-
-async fn serve_subtitle_head(
-    state: &ApiState,
-    user_id: Uuid,
-    id: &str,
-    media_source_id: &str,
-    index: i32,
-    format: &str,
-    window: SubtitleWindow,
-) -> Response {
-    let item_id = match resolve_media_resource_id_cached(state, id).await {
-        Ok(Some(item_id)) => item_id,
-        Ok(None) => return (StatusCode::BAD_REQUEST, "Invalid item ID").into_response(),
-        Err(error) => return error.into_response(),
-    };
-
-    let row = match require_item_media_source_access(state, user_id, item_id, Some(media_source_id))
-        .await
-    {
-        Ok(row) => row,
-        Err(e) => return e.into_response(),
-    };
-    if !media_source_id_matches(&row.media_sources, row.public_id, media_source_id) {
-        return empty_subtitle_response(format);
-    }
-
-    match resolve_subtitle_path(state, &row, index, format).await {
-        Ok(Some(path)) => {
-            let (data, mime) = match read_subtitle_payload(&path, format, window).await {
-                Ok(payload) => payload,
-                Err(error) => {
-                    return subtitle_io_error_response(&path, "Subtitle file not found", error);
-                }
-            };
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime)
-                .header(header::CONTENT_LENGTH, data.len().to_string())
-                .body(Body::empty())
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
         Ok(None) => (StatusCode::NOT_FOUND, "Subtitle stream not found").into_response(),
         Err(error) => error.into_response(),
     }
@@ -1057,26 +985,6 @@ async fn delete_subtitle(
 }
 
 async fn delete_subtitle_by_index(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((id, index)): Path<(String, i32)>,
-    Query(q): Query<SubtitleDeleteQuery>,
-) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    delete_subtitle_stream(
-        &state,
-        auth.user_id,
-        &id,
-        q.media_source_id.as_deref(),
-        index,
-    )
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn delete_subtitle_by_index_post(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, index)): Path<(String, i32)>,

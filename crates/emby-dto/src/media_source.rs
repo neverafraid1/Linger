@@ -158,14 +158,6 @@ pub struct MediaUrl {
     pub name: Option<String>,
 }
 
-/// A simple name/string-id pair.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct NameIdPair {
-    pub name: Option<String>,
-    pub id: Option<String>,
-}
-
 /// A simple name/int64-id pair.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]

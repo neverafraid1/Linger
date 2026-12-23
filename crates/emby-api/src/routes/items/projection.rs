@@ -18,15 +18,6 @@ pub enum ItemProjection {
     Person,
 }
 
-pub fn project_items(
-    items: Vec<BaseItemDto>,
-    projection: ItemProjection,
-    fields: Option<&str>,
-    enable_images: Option<bool>,
-) -> Vec<Value> {
-    project_items_with_image_options(items, projection, fields, enable_images, None, None)
-}
-
 pub fn project_items_with_image_options(
     items: Vec<BaseItemDto>,
     projection: ItemProjection,

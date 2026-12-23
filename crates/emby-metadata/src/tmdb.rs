@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use emby_core::error::{AppError, AppResult};
@@ -14,16 +13,191 @@ use reqwest::Client;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tracing::debug;
-use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
-    MetadataSearchResult, PersonInfo, RemoteImageResult, shared_http_client,
+    MetadataSearchResult, PersonInfo, RemoteImageResult, metadata_http_client, score_search_result,
     validate_numeric_external_id,
 };
 
 const TMDB_BASE: &str = "https://api.themoviedb.org/3";
 const TMDB_IMAGE_BASE: &str = "https://image.tmdb.org/t/p";
+
+#[derive(Deserialize)]
+struct TmdbImage {
+    file_path: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    iso_639_1: Option<String>,
+    vote_average: Option<f64>,
+    vote_count: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct TmdbSearchItem {
+    id: i64,
+    title: Option<String>,
+    name: Option<String>,
+    original_title: Option<String>,
+    original_name: Option<String>,
+    overview: Option<String>,
+    release_date: Option<String>,
+    first_air_date: Option<String>,
+    poster_path: Option<String>,
+    profile_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TmdbCastMember {
+    name: String,
+    character: Option<String>,
+    order: Option<i32>,
+    profile_path: Option<String>,
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct TmdbCrewMember {
+    name: String,
+    job: Option<String>,
+    profile_path: Option<String>,
+    id: i64,
+}
+
+#[derive(Deserialize, Default)]
+struct TmdbFallbackText {
+    title: Option<String>,
+    name: Option<String>,
+    overview: Option<String>,
+    tagline: Option<String>,
+}
+
+fn tmdb_image_url(path: &str, size: &str) -> String {
+    format!("{TMDB_IMAGE_BASE}/{size}{path}")
+}
+
+fn push_tmdb_images(
+    out: &mut Vec<RemoteImageResult>,
+    images: Vec<TmdbImage>,
+    image_type: &str,
+    thumb_size: &str,
+    provider_name: &str,
+) {
+    for img in images {
+        out.push(RemoteImageResult {
+            url: tmdb_image_url(&img.file_path, "original"),
+            thumbnail_url: Some(tmdb_image_url(&img.file_path, thumb_size)),
+            image_type: image_type.into(),
+            width: img.width,
+            height: img.height,
+            language: img.iso_639_1,
+            provider_name: provider_name.into(),
+            rating: img.vote_average,
+            vote_count: img.vote_count,
+        });
+    }
+}
+
+fn tmdb_person_info(
+    id: i64,
+    name: String,
+    role: Option<String>,
+    order: Option<i32>,
+    profile_path: Option<&str>,
+) -> PersonInfo {
+    PersonInfo {
+        name,
+        role,
+        order,
+        image_url: profile_path.map(|p| tmdb_image_url(p, "w185")),
+        provider_ids: HashMap::from([("Tmdb".into(), id.to_string())]),
+    }
+}
+
+fn map_tmdb_credits(
+    cast: Vec<TmdbCastMember>,
+    crew: Vec<TmdbCrewMember>,
+) -> (Vec<PersonInfo>, Vec<PersonInfo>, Vec<PersonInfo>) {
+    let actors = cast
+        .into_iter()
+        .take(20)
+        .map(|c| {
+            tmdb_person_info(
+                c.id,
+                c.name,
+                c.character,
+                c.order,
+                c.profile_path.as_deref(),
+            )
+        })
+        .collect();
+    let directors = crew
+        .iter()
+        .filter(|c| c.job.as_deref() == Some("Director"))
+        .map(|c| {
+            tmdb_person_info(
+                c.id,
+                c.name.clone(),
+                Some("Director".into()),
+                None,
+                c.profile_path.as_deref(),
+            )
+        })
+        .collect();
+    let writers = crew
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.job.as_deref(),
+                Some("Writer") | Some("Screenplay") | Some("Story")
+            )
+        })
+        .map(|c| {
+            tmdb_person_info(
+                c.id,
+                c.name.clone(),
+                c.job.clone(),
+                None,
+                c.profile_path.as_deref(),
+            )
+        })
+        .collect();
+    (actors, directors, writers)
+}
+
+fn into_search_result(
+    item: TmdbSearchItem,
+    provider_name: &str,
+    extra_imdb_id: Option<&str>,
+) -> MetadataSearchResult {
+    let name = item.title.or(item.name).unwrap_or_default();
+    let original_name = item.original_title.or(item.original_name);
+    let premiere_date = item.release_date.or(item.first_air_date);
+    let year = premiere_date
+        .as_deref()
+        .and_then(|d| d.split('-').next())
+        .and_then(|y| y.parse().ok());
+    let image_url = item
+        .poster_path
+        .as_deref()
+        .or(item.profile_path.as_deref())
+        .map(|p| tmdb_image_url(p, "original"));
+    let mut provider_ids = HashMap::from([("Tmdb".into(), item.id.to_string())]);
+    if let Some(imdb_id) = extra_imdb_id {
+        provider_ids.insert("Imdb".into(), imdb_id.to_string());
+    }
+    MetadataSearchResult {
+        provider_name: provider_name.into(),
+        external_id: item.id.to_string(),
+        name,
+        original_name,
+        year,
+        premiere_date,
+        overview: item.overview,
+        image_url,
+        provider_ids,
+    }
+}
 
 pub struct TmdbProvider {
     client: Client,
@@ -37,16 +211,8 @@ pub struct TmdbProvider {
 }
 
 impl TmdbProvider {
-    pub fn new(api_key: String, max_concurrent: usize) -> Self {
-        Self::with_proxy(api_key, max_concurrent, None)
-    }
-
     pub fn with_proxy(api_key: String, max_concurrent: usize, proxy_url: Option<&str>) -> Self {
-        let client =
-            shared_http_client(proxy_url, Duration::from_secs(30)).unwrap_or_else(|error| {
-                tracing::warn!(%error, "Invalid metadata proxy; TMDB will connect directly");
-                shared_http_client(None, Duration::from_secs(30)).unwrap_or_else(|_| Client::new())
-            });
+        let client = metadata_http_client(proxy_url, "TMDB");
 
         // JWT tokens start with "eyJ" (base64 of `{"`)
         let use_bearer = api_key.starts_with("eyJ");
@@ -130,7 +296,58 @@ impl TmdbProvider {
     }
 
     fn image_url(path: &str, size: &str) -> String {
-        format!("{TMDB_IMAGE_BASE}/{size}{path}")
+        tmdb_image_url(path, size)
+    }
+
+    async fn backfill_fallback_text(
+        &self,
+        endpoint: &str,
+        language: &str,
+        title: Option<&mut Option<String>>,
+        name: &mut Option<String>,
+        overview: &mut Option<String>,
+        mut tagline: Option<&mut Option<String>>,
+    ) {
+        let mut title = title;
+        for fallback_lang in fallback_languages(language) {
+            let current_title = title
+                .as_deref()
+                .and_then(Option::as_deref)
+                .or(name.as_deref());
+            let needs_title = current_title.is_none_or(|v| v.trim().is_empty());
+            let needs_overview = overview.as_deref().is_none_or(|v| v.trim().is_empty());
+            let needs_tagline = tagline
+                .as_deref()
+                .is_some_and(|t| t.as_deref().is_none_or(|v| v.trim().is_empty()));
+            if !needs_title && !needs_overview {
+                break;
+            }
+            if let Ok(fallback) = self
+                .get::<TmdbFallbackText>(endpoint, &[("language", fallback_lang)])
+                .await
+            {
+                if needs_title {
+                    if let Some(slot) = title.as_deref_mut()
+                        && let Some(t) = fallback.title.filter(|v| !v.trim().is_empty())
+                    {
+                        *slot = Some(t);
+                    } else if let Some(n) = fallback.name.filter(|v| !v.trim().is_empty()) {
+                        *name = Some(n);
+                    }
+                }
+                if needs_overview
+                    && let Some(ov) = fallback.overview.filter(|v| !v.trim().is_empty())
+                {
+                    *overview = Some(ov);
+                }
+                if needs_tagline
+                    && let Some(slot) = tagline.as_deref_mut()
+                    && let Some(tl) = fallback.tagline.filter(|v| !v.trim().is_empty())
+                {
+                    *slot = Some(tl);
+                }
+            }
+        }
     }
 
     /// TMDB exposes movie collections through a separate API family. They are
@@ -224,45 +441,24 @@ impl TmdbProvider {
             #[serde(default)]
             backdrops: Vec<TmdbImage>,
         }
-        #[derive(Deserialize)]
-        struct TmdbImage {
-            file_path: String,
-            width: Option<u32>,
-            height: Option<u32>,
-            iso_639_1: Option<String>,
-            vote_average: Option<f64>,
-            vote_count: Option<u32>,
-        }
 
         let endpoint = format!("/collection/{external_id}/images");
         let response: ImagesResponse = self.get(&endpoint, &[]).await?;
         let mut images = Vec::with_capacity(response.posters.len() + response.backdrops.len());
-        for image in response.posters {
-            images.push(RemoteImageResult {
-                url: Self::image_url(&image.file_path, "original"),
-                thumbnail_url: Some(Self::image_url(&image.file_path, "w500")),
-                image_type: "Primary".into(),
-                width: image.width,
-                height: image.height,
-                language: image.iso_639_1,
-                provider_name: self.name().into(),
-                rating: image.vote_average,
-                vote_count: image.vote_count,
-            });
-        }
-        for image in response.backdrops {
-            images.push(RemoteImageResult {
-                url: Self::image_url(&image.file_path, "original"),
-                thumbnail_url: Some(Self::image_url(&image.file_path, "w1280")),
-                image_type: "Backdrop".into(),
-                width: image.width,
-                height: image.height,
-                language: image.iso_639_1,
-                provider_name: self.name().into(),
-                rating: image.vote_average,
-                vote_count: image.vote_count,
-            });
-        }
+        push_tmdb_images(
+            &mut images,
+            response.posters,
+            "Primary",
+            "w500",
+            self.name(),
+        );
+        push_tmdb_images(
+            &mut images,
+            response.backdrops,
+            "Backdrop",
+            "w1280",
+            self.name(),
+        );
         Ok(images)
     }
 
@@ -328,37 +524,15 @@ impl TmdbProvider {
         }
 
         let mut detail: TmdbSeasonDetail = self.get(&endpoint, &params).await?;
-        for fallback_lang in fallback_languages(language) {
-            let needs_title = detail.name.as_deref().is_none_or(|v| v.trim().is_empty());
-            let needs_overview = detail
-                .overview
-                .as_deref()
-                .is_none_or(|v| v.trim().is_empty());
-            if !needs_title && !needs_overview {
-                break;
-            }
-            if let Ok(fallback) = self
-                .get::<TmdbSeasonDetail>(&endpoint, &[("language", fallback_lang)])
-                .await
-            {
-                if needs_title
-                    && fallback
-                        .name
-                        .as_deref()
-                        .is_some_and(|v| !v.trim().is_empty())
-                {
-                    detail.name = fallback.name;
-                }
-                if needs_overview
-                    && fallback
-                        .overview
-                        .as_deref()
-                        .is_some_and(|v| !v.trim().is_empty())
-                {
-                    detail.overview = fallback.overview;
-                }
-            }
-        }
+        self.backfill_fallback_text(
+            &endpoint,
+            language,
+            None,
+            &mut detail.name,
+            &mut detail.overview,
+            None,
+        )
+        .await;
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tmdb".into(), detail.id.to_string());
         provider_ids.insert("TmdbSeries".into(), series_id.to_string());
@@ -409,24 +583,9 @@ impl TmdbProvider {
         #[derive(Deserialize, Default)]
         struct TmdbEpisodeCredits {
             #[serde(default)]
-            guest_stars: Vec<TmdbGuestStar>,
+            guest_stars: Vec<TmdbCastMember>,
             #[serde(default)]
             crew: Vec<TmdbCrewMember>,
-        }
-        #[derive(Deserialize)]
-        struct TmdbGuestStar {
-            name: String,
-            character: Option<String>,
-            order: Option<i32>,
-            profile_path: Option<String>,
-            id: i64,
-        }
-        #[derive(Deserialize)]
-        struct TmdbCrewMember {
-            name: String,
-            job: Option<String>,
-            profile_path: Option<String>,
-            id: i64,
         }
         #[derive(Deserialize, Default)]
         struct TmdbEpisodeExternalIds {
@@ -435,42 +594,15 @@ impl TmdbProvider {
         }
 
         let mut detail: TmdbEpisodeDetail = self.get(&endpoint, &params).await?;
-        for fallback_lang in fallback_languages(language) {
-            let needs_title = detail.name.as_deref().is_none_or(|v| v.trim().is_empty());
-            let needs_overview = detail
-                .overview
-                .as_deref()
-                .is_none_or(|v| v.trim().is_empty());
-            if !needs_title && !needs_overview {
-                break;
-            }
-            #[derive(Deserialize, Default)]
-            struct FallbackEpisodeText {
-                name: Option<String>,
-                overview: Option<String>,
-            }
-            if let Ok(fallback) = self
-                .get::<FallbackEpisodeText>(&endpoint, &[("language", fallback_lang)])
-                .await
-            {
-                if needs_title
-                    && fallback
-                        .name
-                        .as_deref()
-                        .is_some_and(|v| !v.trim().is_empty())
-                {
-                    detail.name = fallback.name;
-                }
-                if needs_overview
-                    && fallback
-                        .overview
-                        .as_deref()
-                        .is_some_and(|v| !v.trim().is_empty())
-                {
-                    detail.overview = fallback.overview;
-                }
-            }
-        }
+        self.backfill_fallback_text(
+            &endpoint,
+            language,
+            None,
+            &mut detail.name,
+            &mut detail.overview,
+            None,
+        )
+        .await;
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tmdb".into(), detail.id.to_string());
         provider_ids.insert("TmdbSeries".into(), series_id.to_string());
@@ -484,68 +616,7 @@ impl TmdbProvider {
         }
 
         let credits = detail.credits.unwrap_or_default();
-        let actors = credits
-            .guest_stars
-            .into_iter()
-            .take(20)
-            .map(|c| PersonInfo {
-                name: c.name,
-                role: c.character,
-                order: c.order,
-                image_url: c
-                    .profile_path
-                    .as_deref()
-                    .map(|p| Self::image_url(p, "w185")),
-                provider_ids: {
-                    let mut m = HashMap::new();
-                    m.insert("Tmdb".into(), c.id.to_string());
-                    m
-                },
-            })
-            .collect();
-        let directors = credits
-            .crew
-            .iter()
-            .filter(|c| c.job.as_deref() == Some("Director"))
-            .map(|c| PersonInfo {
-                name: c.name.clone(),
-                role: Some("Director".into()),
-                order: None,
-                image_url: c
-                    .profile_path
-                    .as_deref()
-                    .map(|p| Self::image_url(p, "w185")),
-                provider_ids: {
-                    let mut m = HashMap::new();
-                    m.insert("Tmdb".into(), c.id.to_string());
-                    m
-                },
-            })
-            .collect();
-        let writers = credits
-            .crew
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.job.as_deref(),
-                    Some("Writer") | Some("Screenplay") | Some("Story")
-                )
-            })
-            .map(|c| PersonInfo {
-                name: c.name.clone(),
-                role: c.job.clone(),
-                order: None,
-                image_url: c
-                    .profile_path
-                    .as_deref()
-                    .map(|p| Self::image_url(p, "w185")),
-                provider_ids: {
-                    let mut m = HashMap::new();
-                    m.insert("Tmdb".into(), c.id.to_string());
-                    m
-                },
-            })
-            .collect();
+        let (actors, directors, writers) = map_tmdb_credits(credits.guest_stars, credits.crew);
 
         Ok(MetadataResult {
             provider_name: self.name().into(),
@@ -564,69 +635,6 @@ impl TmdbProvider {
             ..Default::default()
         })
     }
-
-    fn search_score(query: &MetadataSearchQuery, result: &MetadataSearchResult) -> i32 {
-        let query_key = normalized_search_key(&query.name);
-        let name_key = normalized_search_key(&result.name);
-        let original_key = result
-            .original_name
-            .as_deref()
-            .map(normalized_search_key)
-            .unwrap_or_default();
-
-        let mut score = 0;
-        if name_key == query_key || original_key == query_key {
-            score += 1_000;
-        } else if name_key.contains(&query_key) || original_key.contains(&query_key) {
-            score += 450;
-        } else if query_key.contains(&name_key) && !name_key.is_empty() {
-            score += 250;
-        }
-
-        let query_tokens = search_tokens(&query_key);
-        let result_key = format!("{name_key} {original_key}");
-        let result_tokens = search_tokens(&result_key);
-        for token in &query_tokens {
-            if result_tokens.iter().any(|candidate| candidate == token) {
-                score += 50;
-            }
-        }
-
-        if let (Some(query_year), Some(result_year)) = (query.year, result.year) {
-            if query_year == result_year {
-                score += 300;
-            } else {
-                score -= (query_year - result_year).abs().min(25) * 10;
-            }
-        }
-
-        score
-    }
-}
-
-fn normalized_search_key(value: &str) -> String {
-    value
-        .replace('：', ":")
-        .nfd()
-        .filter(|ch| !is_combining_mark(*ch))
-        .map(|ch| {
-            if ch.is_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn search_tokens(value: &str) -> Vec<&str> {
-    value
-        .split_whitespace()
-        .filter(|token| token.len() > 1)
-        .collect()
 }
 
 fn localize_tmdb_genre(id: i64, fallback: &str, language: &str) -> String {
@@ -740,24 +748,11 @@ impl MetadataProvider for TmdbProvider {
             #[derive(Deserialize)]
             struct FindResponse {
                 #[serde(default)]
-                movie_results: Vec<TmdbFindItem>,
+                movie_results: Vec<TmdbSearchItem>,
                 #[serde(default)]
-                tv_results: Vec<TmdbFindItem>,
+                tv_results: Vec<TmdbSearchItem>,
                 #[serde(default)]
-                person_results: Vec<TmdbFindItem>,
-            }
-            #[derive(Deserialize)]
-            struct TmdbFindItem {
-                id: i64,
-                title: Option<String>,
-                name: Option<String>,
-                original_title: Option<String>,
-                original_name: Option<String>,
-                overview: Option<String>,
-                release_date: Option<String>,
-                first_air_date: Option<String>,
-                poster_path: Option<String>,
-                profile_path: Option<String>,
+                person_results: Vec<TmdbSearchItem>,
             }
             let path = format!("/find/{}", urlencoding::encode(imdb_id));
             match self
@@ -780,34 +775,7 @@ impl MetadataProvider for TmdbProvider {
                     if !list.is_empty() || query.name.trim().is_empty() {
                         return Ok(list
                             .into_iter()
-                            .map(|item| {
-                                let name = item.title.or(item.name).unwrap_or_default();
-                                let original_name = item.original_title.or(item.original_name);
-                                let premiere_date = item.release_date.or(item.first_air_date);
-                                let year = premiere_date
-                                    .as_deref()
-                                    .and_then(|d| d.split('-').next())
-                                    .and_then(|y| y.parse().ok());
-                                let image_url = item
-                                    .poster_path
-                                    .as_deref()
-                                    .or(item.profile_path.as_deref())
-                                    .map(|p| Self::image_url(p, "original"));
-                                let mut provider_ids = HashMap::new();
-                                provider_ids.insert("Tmdb".into(), item.id.to_string());
-                                provider_ids.insert("Imdb".into(), imdb_id.to_string());
-                                MetadataSearchResult {
-                                    provider_name: self.name().into(),
-                                    external_id: item.id.to_string(),
-                                    name,
-                                    original_name,
-                                    year,
-                                    premiere_date,
-                                    overview: item.overview,
-                                    image_url,
-                                    provider_ids,
-                                }
-                            })
+                            .map(|item| into_search_result(item, self.name(), Some(imdb_id)))
                             .collect());
                     }
                 }
@@ -847,58 +815,17 @@ impl MetadataProvider for TmdbProvider {
         struct SearchResponse {
             results: Vec<TmdbSearchItem>,
         }
-        #[derive(Deserialize)]
-        struct TmdbSearchItem {
-            id: i64,
-            title: Option<String>,
-            name: Option<String>,
-            original_title: Option<String>,
-            original_name: Option<String>,
-            overview: Option<String>,
-            release_date: Option<String>,
-            first_air_date: Option<String>,
-            poster_path: Option<String>,
-            profile_path: Option<String>,
-        }
 
         let resp: SearchResponse = self.get(endpoint, &params).await?;
 
         let mut results: Vec<MetadataSearchResult> = resp
             .results
             .into_iter()
-            .map(|item| {
-                let name = item.title.or(item.name).unwrap_or_default();
-                let original_name = item.original_title.or(item.original_name);
-                let premiere_date = item.release_date.or(item.first_air_date);
-                let year = premiere_date
-                    .as_deref()
-                    .and_then(|d| d.split('-').next())
-                    .and_then(|y| y.parse().ok());
-                let image_url = item
-                    .poster_path
-                    .as_deref()
-                    .or(item.profile_path.as_deref())
-                    .map(|p| Self::image_url(p, "original"));
-
-                let mut provider_ids = HashMap::new();
-                provider_ids.insert("Tmdb".into(), item.id.to_string());
-
-                MetadataSearchResult {
-                    provider_name: self.name().into(),
-                    external_id: item.id.to_string(),
-                    name,
-                    original_name,
-                    year,
-                    premiere_date,
-                    overview: item.overview,
-                    image_url,
-                    provider_ids,
-                }
-            })
+            .map(|item| into_search_result(item, self.name(), None))
             .collect();
         results.sort_by(|left, right| {
-            Self::search_score(query, right)
-                .cmp(&Self::search_score(query, left))
+            score_search_result(query, right)
+                .cmp(&score_search_result(query, left))
                 .then_with(|| left.name.cmp(&right.name))
         });
         Ok(results)
@@ -945,8 +872,6 @@ impl MetadataProvider for TmdbProvider {
 
         #[derive(Deserialize, Default)]
         struct TmdbDetail {
-            #[allow(dead_code)]
-            id: i64,
             title: Option<String>,
             name: Option<String>,
             original_title: Option<String>,
@@ -967,8 +892,6 @@ impl MetadataProvider for TmdbProvider {
             #[serde(default)]
             episode_run_time: Vec<i32>,
             vote_average: Option<f32>,
-            #[allow(dead_code)]
-            vote_count: Option<i32>,
             #[serde(default)]
             genres: Vec<TmdbGenre>,
             #[serde(default)]
@@ -977,8 +900,6 @@ impl MetadataProvider for TmdbProvider {
             networks: Vec<TmdbCompany>,
             #[serde(default)]
             production_countries: Vec<TmdbCountry>,
-            number_of_seasons: Option<i32>,
-            number_of_episodes: Option<i32>,
             credits: Option<TmdbCredits>,
             external_ids: Option<TmdbExternalIds>,
             content_ratings: Option<TmdbContentRatings>,
@@ -1009,21 +930,6 @@ impl MetadataProvider for TmdbProvider {
             cast: Vec<TmdbCastMember>,
             #[serde(default)]
             crew: Vec<TmdbCrewMember>,
-        }
-        #[derive(Deserialize)]
-        struct TmdbCastMember {
-            name: String,
-            character: Option<String>,
-            order: Option<i32>,
-            profile_path: Option<String>,
-            id: i64,
-        }
-        #[derive(Deserialize)]
-        struct TmdbCrewMember {
-            name: String,
-            job: Option<String>,
-            profile_path: Option<String>,
-            id: i64,
         }
         #[derive(Deserialize, Default)]
         struct TmdbExternalIds {
@@ -1056,50 +962,15 @@ impl MetadataProvider for TmdbProvider {
         let mut detail: TmdbDetail = self.get(&endpoint, &params).await?;
 
         if matches!(media_type, MediaType::Movie | MediaType::Series) {
-            #[derive(Deserialize, Default)]
-            struct FallbackDetailText {
-                title: Option<String>,
-                name: Option<String>,
-                overview: Option<String>,
-                tagline: Option<String>,
-            }
-            for fallback_lang in fallback_languages(lang) {
-                let current_title = detail.title.as_deref().or(detail.name.as_deref());
-                let needs_title = current_title.is_none_or(|v| v.trim().is_empty());
-                let needs_overview = detail
-                    .overview
-                    .as_deref()
-                    .is_none_or(|v| v.trim().is_empty());
-                let needs_tagline = detail
-                    .tagline
-                    .as_deref()
-                    .is_none_or(|v| v.trim().is_empty());
-                if !needs_title && !needs_overview {
-                    break;
-                }
-                if let Ok(fallback) = self
-                    .get::<FallbackDetailText>(&endpoint, &[("language", fallback_lang)])
-                    .await
-                {
-                    if needs_title {
-                        if let Some(t) = fallback.title.filter(|v| !v.trim().is_empty()) {
-                            detail.title = Some(t);
-                        } else if let Some(n) = fallback.name.filter(|v| !v.trim().is_empty()) {
-                            detail.name = Some(n);
-                        }
-                    }
-                    if needs_overview
-                        && let Some(ov) = fallback.overview.filter(|v| !v.trim().is_empty())
-                    {
-                        detail.overview = Some(ov);
-                    }
-                    if needs_tagline
-                        && let Some(tl) = fallback.tagline.filter(|v| !v.trim().is_empty())
-                    {
-                        detail.tagline = Some(tl);
-                    }
-                }
-            }
+            self.backfill_fallback_text(
+                &endpoint,
+                lang,
+                Some(&mut detail.title),
+                &mut detail.name,
+                &mut detail.overview,
+                Some(&mut detail.tagline),
+            )
+            .await;
         }
 
         let title = detail.title.or(detail.name);
@@ -1130,70 +1001,7 @@ impl MetadataProvider for TmdbProvider {
         }
 
         let credits = detail.credits.unwrap_or_default();
-        let actors: Vec<PersonInfo> = credits
-            .cast
-            .into_iter()
-            .take(20)
-            .map(|c| PersonInfo {
-                name: c.name,
-                role: c.character,
-                order: c.order,
-                image_url: c
-                    .profile_path
-                    .as_deref()
-                    .map(|p| Self::image_url(p, "w185")),
-                provider_ids: {
-                    let mut m = HashMap::new();
-                    m.insert("Tmdb".into(), c.id.to_string());
-                    m
-                },
-            })
-            .collect();
-
-        let directors: Vec<PersonInfo> = credits
-            .crew
-            .iter()
-            .filter(|c| c.job.as_deref() == Some("Director"))
-            .map(|c| PersonInfo {
-                name: c.name.clone(),
-                role: Some("Director".into()),
-                order: None,
-                image_url: c
-                    .profile_path
-                    .as_deref()
-                    .map(|p| Self::image_url(p, "w185")),
-                provider_ids: {
-                    let mut m = HashMap::new();
-                    m.insert("Tmdb".into(), c.id.to_string());
-                    m
-                },
-            })
-            .collect();
-
-        let writers: Vec<PersonInfo> = credits
-            .crew
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.job.as_deref(),
-                    Some("Writer") | Some("Screenplay") | Some("Story")
-                )
-            })
-            .map(|c| PersonInfo {
-                name: c.name.clone(),
-                role: c.job.clone(),
-                order: None,
-                image_url: c
-                    .profile_path
-                    .as_deref()
-                    .map(|p| Self::image_url(p, "w185")),
-                provider_ids: {
-                    let mut m = HashMap::new();
-                    m.insert("Tmdb".into(), c.id.to_string());
-                    m
-                },
-            })
-            .collect();
+        let (actors, directors, writers) = map_tmdb_credits(credits.cast, credits.crew);
 
         // Official rating respecting preferred MetadataCountryCode with clean fallback chain.
         let country_priority = certification_country_chain(&self.country_code);
@@ -1300,8 +1108,6 @@ impl MetadataProvider for TmdbProvider {
                     .map(|c| c.name)
                     .collect()
             },
-            season_count: detail.number_of_seasons,
-            episode_count: detail.number_of_episodes,
             directors,
             writers,
             actors,
@@ -1363,73 +1169,19 @@ impl MetadataProvider for TmdbProvider {
             #[serde(default)]
             stills: Vec<TmdbImage>,
         }
-        #[derive(Deserialize)]
-        struct TmdbImage {
-            file_path: String,
-            width: Option<u32>,
-            height: Option<u32>,
-            iso_639_1: Option<String>,
-            vote_average: Option<f64>,
-            vote_count: Option<u32>,
-        }
 
         let resp: ImagesResponse = self.get(&endpoint, &[]).await?;
-
         let mut images = Vec::new();
-
-        for img in resp.posters {
-            images.push(RemoteImageResult {
-                url: Self::image_url(&img.file_path, "original"),
-                thumbnail_url: Some(Self::image_url(&img.file_path, "w500")),
-                image_type: "Primary".into(),
-                width: img.width,
-                height: img.height,
-                language: img.iso_639_1,
-                provider_name: self.name().into(),
-                rating: img.vote_average,
-                vote_count: img.vote_count,
-            });
-        }
-        for img in resp.backdrops {
-            images.push(RemoteImageResult {
-                url: Self::image_url(&img.file_path, "original"),
-                thumbnail_url: Some(Self::image_url(&img.file_path, "w1280")),
-                image_type: "Backdrop".into(),
-                width: img.width,
-                height: img.height,
-                language: img.iso_639_1,
-                provider_name: self.name().into(),
-                rating: img.vote_average,
-                vote_count: img.vote_count,
-            });
-        }
-        for img in resp.logos {
-            images.push(RemoteImageResult {
-                url: Self::image_url(&img.file_path, "original"),
-                thumbnail_url: Some(Self::image_url(&img.file_path, "w500")),
-                image_type: "Logo".into(),
-                width: img.width,
-                height: img.height,
-                language: img.iso_639_1,
-                provider_name: self.name().into(),
-                rating: img.vote_average,
-                vote_count: img.vote_count,
-            });
-        }
-        for img in resp.stills {
-            images.push(RemoteImageResult {
-                url: Self::image_url(&img.file_path, "original"),
-                thumbnail_url: Some(Self::image_url(&img.file_path, "w500")),
-                image_type: "Primary".into(),
-                width: img.width,
-                height: img.height,
-                language: img.iso_639_1,
-                provider_name: self.name().into(),
-                rating: img.vote_average,
-                vote_count: img.vote_count,
-            });
-        }
-
+        push_tmdb_images(&mut images, resp.posters, "Primary", "w500", self.name());
+        push_tmdb_images(
+            &mut images,
+            resp.backdrops,
+            "Backdrop",
+            "w1280",
+            self.name(),
+        );
+        push_tmdb_images(&mut images, resp.logos, "Logo", "w500", self.name());
+        push_tmdb_images(&mut images, resp.stills, "Primary", "w500", self.name());
         Ok(images)
     }
 
@@ -1587,11 +1339,13 @@ mod tests {
     use emby_core::error::AppError;
     use tokio::sync::Semaphore;
 
-    use crate::provider::{MediaType, MetadataProvider, MetadataSearchQuery, MetadataSearchResult};
+    use crate::provider::{
+        MediaType, MetadataProvider, MetadataSearchQuery, MetadataSearchResult,
+        normalized_search_key, score_search_result,
+    };
 
     use super::{
-        TmdbProvider, certification_country_chain, fallback_languages, normalized_search_key,
-        pick_rating_for_countries,
+        TmdbProvider, certification_country_chain, fallback_languages, pick_rating_for_countries,
     };
 
     #[test]
@@ -1626,7 +1380,8 @@ mod tests {
     #[test]
     fn can_replace_the_instance_rate_limiter() {
         let limiter = Arc::new(Semaphore::new(2));
-        let provider = TmdbProvider::new("key".into(), 1).with_shared_rate_limiter(limiter.clone());
+        let provider = TmdbProvider::with_proxy("key".into(), 1, None)
+            .with_shared_rate_limiter(limiter.clone());
 
         assert!(Arc::ptr_eq(&provider.rate_limiter, &limiter));
     }
@@ -1652,8 +1407,8 @@ mod tests {
 
         assert_eq!(normalized_search_key("Berlín"), "berlin");
         assert!(
-            TmdbProvider::search_score(&query, &result("柏林", Some("Berlín")))
-                > TmdbProvider::search_score(
+            score_search_result(&query, &result("柏林", Some("Berlín")))
+                > score_search_result(
                     &query,
                     &result("Berlin 1933 - Tagebuch einer Großstadt", None),
                 )

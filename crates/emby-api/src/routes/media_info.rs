@@ -1,7 +1,5 @@
 //! MediaInfoService + LiveStreamsService route handlers.
 
-use std::path::PathBuf;
-
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -15,13 +13,13 @@ use emby_dto::{
     enums::{MediaProtocol, MediaSourceType, MediaStreamType},
     media_source::{MediaSourceInfo, MediaStream},
 };
-use emby_media::strm::{MediaSource, read_strm_file};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+use crate::media_io::media_source_for_probe;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::middleware::public_ids::resolve_media_resource_id_cached;
 use crate::routes::access::{parse_emby_query_user_id, require_item_access};
@@ -33,8 +31,8 @@ use crate::state::ApiState;
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/LiveStreams/Open", post(open_live_stream))
-        .route("/LiveStreams/Close", post(close_live_stream))
-        .route("/LiveStreams/MediaInfo", post(get_live_stream_media_info))
+        .route("/LiveStreams/Close", post(live_stream_noop))
+        .route("/LiveStreams/MediaInfo", post(live_stream_noop))
         .route("/Playback/BitrateTest", get(bitrate_test))
         .route(
             "/MediaInfo/PlaybackInfo/{id}",
@@ -95,22 +93,13 @@ async fn open_live_stream(
     })
 }
 
-async fn close_live_stream(
+/// Closing or querying a non-existent live source returns 204 No Content on Emby
+/// after validating that `LiveStreamId` was supplied.
+async fn live_stream_noop(
     Extension(_auth): Extension<AuthenticatedUser>,
     RawQuery(query): RawQuery,
 ) -> AppResult<impl IntoResponse> {
     require_live_stream_id(query.as_deref())?;
-    // Closing a non-existent live source is idempotent on Emby.
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_live_stream_media_info(
-    Extension(_auth): Extension<AuthenticatedUser>,
-    RawQuery(query): RawQuery,
-) -> AppResult<impl IntoResponse> {
-    require_live_stream_id(query.as_deref())?;
-    // Emby returns no content for an unknown stream rather than inventing an
-    // empty media-source response.
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -173,7 +162,6 @@ fn query_parameter_values(query: Option<&str>, parameter: &str) -> Vec<String> {
 struct PlaybackInfoGetQuery {
     user_id: Option<String>,
     media_source_id: Option<String>,
-    live_stream_id: Option<String>,
     #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
     start_time_ticks: Option<i64>,
     #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
@@ -199,7 +187,6 @@ struct PlaybackInfoQuery {
     user_id: Option<String>,
     media_source_id: Option<String>,
     media_source_id_from_body: bool,
-    live_stream_id: Option<String>,
     start_time_ticks: Option<i64>,
     audio_stream_index: Option<i32>,
     subtitle_stream_index: Option<i32>,
@@ -214,7 +201,6 @@ impl From<PlaybackInfoGetQuery> for PlaybackInfoQuery {
         Self {
             user_id: query.user_id,
             media_source_id: query.media_source_id,
-            live_stream_id: query.live_stream_id,
             start_time_ticks: query.start_time_ticks,
             audio_stream_index: query.audio_stream_index,
             subtitle_stream_index: query.subtitle_stream_index,
@@ -246,7 +232,6 @@ struct PlaybackDeviceProfile {
 struct PlaybackInfoRequestBody {
     user_id: Option<String>,
     media_source_id: Option<String>,
-    live_stream_id: Option<String>,
     #[serde(default, deserialize_with = "json_i64_or_string")]
     start_time_ticks: Option<i64>,
     #[serde(default, deserialize_with = "json_i32_or_string")]
@@ -303,9 +288,6 @@ impl PlaybackInfoQuery {
         if request.media_source_id.is_some() {
             self.media_source_id = request.media_source_id;
             self.media_source_id_from_body = true;
-        }
-        if request.live_stream_id.is_some() {
-            self.live_stream_id = request.live_stream_id;
         }
         if request.start_time_ticks.is_some() {
             self.start_time_ticks = request.start_time_ticks;
@@ -873,16 +855,6 @@ fn media_info_is_missing(row: &emby_db::models::MediaItemRow) -> bool {
         .chain(row.size)
         .max()
         .unwrap_or(0);
-    let bitrate = sources
-        .iter()
-        .filter_map(|source| {
-            source
-                .get("Bitrate")
-                .and_then(Value::as_i64)
-                .and_then(|v| i32::try_from(v).ok())
-        })
-        .max()
-        .unwrap_or(0);
     let is_audio_or_video = |stream: &Value| {
         stream
             .get("Type")
@@ -901,15 +873,10 @@ fn media_info_is_missing(row: &emby_db::models::MediaItemRow) -> bool {
     let is_remote = row
         .play_path()
         .is_some_and(|p| p.trim_start().contains("://"));
-    !media_info_facts_are_complete(is_remote, size, bitrate, has_audio_or_video)
+    !media_info_facts_are_complete(is_remote, size, has_audio_or_video)
 }
 
-fn media_info_facts_are_complete(
-    is_remote: bool,
-    size: i64,
-    _bitrate: i32,
-    has_audio_or_video: bool,
-) -> bool {
+fn media_info_facts_are_complete(is_remote: bool, size: i64, has_audio_or_video: bool) -> bool {
     if !has_audio_or_video {
         return false;
     }
@@ -991,16 +958,6 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
     }
 }
 
-/// Persist a [`emby_media::probe::ProbeResult`] into `media_versions` via the
-/// repository layer.
-pub async fn persist_probe_result_to_db(
-    pool: &emby_db::PgPool,
-    item_id: Uuid,
-    probe_result: &emby_media::probe::ProbeResult,
-) -> AppResult<()> {
-    emby_db::repo::items::persist_probed_media(pool, item_id, &probe_result.to_db_fields()).await
-}
-
 async fn persist_probe_result(
     state: &ApiState,
     current: &emby_db::models::MediaItemRow,
@@ -1011,7 +968,6 @@ async fn persist_probe_result(
     if !media_info_facts_are_complete(
         source_info.is_remote,
         source_info.size.unwrap_or(0),
-        source_info.bitrate.unwrap_or(0),
         has_audio_or_video,
     ) {
         tracing::warn!(
@@ -1021,7 +977,8 @@ async fn persist_probe_result(
         );
         return Ok((Some(current.clone()), false));
     }
-    persist_probe_result_to_db(&state.db, current.id, probe_result).await?;
+    emby_db::repo::items::persist_probed_media(&state.db, current.id, &probe_result.to_db_fields())
+        .await?;
     tracing::info!(item_id = %current.public_id, name = %current.name, "Probed missing media info on demand");
 
     Ok((
@@ -1048,7 +1005,7 @@ async fn probe_media_info_on_demand(
         return Ok(Some(current));
     }
 
-    let Some(source) = media_source_for_probe(&current).await? else {
+    let Some(source) = crate::media_io::media_source_for_probe(&current).await? else {
         return Ok(Some(current));
     };
     let (prefer_sidecar, persist_mode) = {
@@ -1082,50 +1039,6 @@ async fn probe_media_info_on_demand(
     };
     let (updated, _) = persist_probe_result(state, &current, &resolved.result).await?;
     Ok(updated)
-}
-
-async fn media_source_for_probe(
-    row: &emby_db::models::MediaItemRow,
-) -> AppResult<Option<MediaSource>> {
-    if let Some(target) = row.strm_target() {
-        return Ok(Some(media_source_from_path_or_url(target)));
-    }
-
-    let Some(path) = row
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-    else {
-        return Ok(None);
-    };
-    if path.to_ascii_lowercase().ends_with(".strm") {
-        let content = read_strm_file(std::path::Path::new(path))
-            .await
-            .map_err(|error| {
-                AppError::InternalError(format!("Failed to read STRM file '{path}': {error}"))
-            })?;
-        return Ok(Some(MediaSource::from_strm_content(&content)?));
-    }
-    Ok(Some(media_source_from_path_or_url(path)))
-}
-
-fn media_source_from_path_or_url(path: &str) -> MediaSource {
-    if is_remote_media_target(path) {
-        MediaSource::Remote {
-            url: path.to_string(),
-        }
-    } else {
-        MediaSource::local(PathBuf::from(path))
-    }
-}
-
-fn is_remote_media_target(path: &str) -> bool {
-    let path = path.to_ascii_lowercase();
-    path.starts_with("http://")
-        || path.starts_with("https://")
-        || path.starts_with("rtmp://")
-        || path.starts_with("rtsp://")
 }
 
 fn is_strm_item_row(row: &emby_db::models::MediaItemRow) -> bool {
@@ -1291,15 +1204,12 @@ mod tests {
     }
 
     #[test]
-    fn media_info_completeness_allows_remote_av_without_size_or_bitrate() {
-        assert!(media_info_facts_are_complete(false, 1024, 8_000_000, true));
-        assert!(!media_info_facts_are_complete(false, 0, 8_000_000, true));
-        assert!(media_info_facts_are_complete(false, 1024, 0, true));
-        assert!(!media_info_facts_are_complete(
-            false, 1024, 8_000_000, false
-        ));
-        assert!(media_info_facts_are_complete(true, 0, 0, true));
-        assert!(!media_info_facts_are_complete(true, 0, 0, false));
+    fn media_info_completeness_allows_remote_av_without_size() {
+        assert!(media_info_facts_are_complete(false, 1024, true));
+        assert!(!media_info_facts_are_complete(false, 0, true));
+        assert!(!media_info_facts_are_complete(false, 1024, false));
+        assert!(media_info_facts_are_complete(true, 0, true));
+        assert!(!media_info_facts_are_complete(true, 0, false));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use axum::{
     Router,
     body::Body,
     extract::{Extension, OriginalUri, Path, Query, RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -118,8 +118,8 @@ pub fn router() -> Router<ApiState> {
             "/Videos/{id}/master.m3u8",
             get(hls_master).head(hls_master_head),
         )
-        .route("/Videos/{id}/main.m3u8", get(hls_main))
-        .route("/Videos/{id}/live.m3u8", get(hls_live))
+        .route("/Videos/{id}/main.m3u8", get(hls_media_playlist))
+        .route("/Videos/{id}/live.m3u8", get(hls_media_playlist))
         .route("/Videos/{id}/subtitles.m3u8", get(hls_subtitles_playlist))
         .route(
             "/Videos/{id}/live_subtitles.m3u8",
@@ -130,11 +130,11 @@ pub fn router() -> Router<ApiState> {
         .route("/Videos/{id}/{segment_id}/stream.aac", get(hls_segment_aac))
         .route(
             "/Videos/{id}/hls1/{playlist_id}/{*segment_file}",
-            get(hls_segment_dynamic).head(hls_segment_dynamic_head),
+            get(hls_segment_dynamic).head(hls_segment_dynamic),
         )
         .route(
             "/Videos/{id}/hls/{playlist_id}/{*segment_file}",
-            get(hls_segment_dynamic).head(hls_segment_dynamic_head),
+            get(hls_segment_dynamic).head(hls_segment_dynamic),
         )
         // Audio streams
         .route("/Audio/{id}/stream", get(audio_stream))
@@ -146,8 +146,8 @@ pub fn router() -> Router<ApiState> {
         .route(
             "/Videos/ActiveEncodings",
             get(list_active_encodings)
-                .head(list_active_encodings_head)
-                .delete(cancel_active_encodings_inline),
+                .head(list_active_encodings)
+                .delete(cancel_active_encodings_handler),
         )
 }
 
@@ -165,8 +165,6 @@ struct StreamQuery {
     video_stream_index: Option<i32>,
     #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
     subtitle_stream_index: Option<i32>,
-    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
-    subtitle_segment_length: Option<i32>,
     #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
     max_width: Option<u32>,
     #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
@@ -334,20 +332,101 @@ async fn audio_stream_container(
     .await
 }
 
-async fn media_playback_denial(state: &ApiState, user_id: uuid::Uuid) -> Option<Response> {
-    match crate::routes::access::policy_denied_user_name(state, user_id, "EnableMediaPlayback")
-        .await
-    {
+async fn feature_policy_denial(
+    state: &ApiState,
+    user_id: uuid::Uuid,
+    policy_field: &str,
+    feature_name: &str,
+) -> Option<Response> {
+    match crate::routes::access::policy_denied_user_name(state, user_id, policy_field).await {
         Ok(Some(user_name)) => Some(
             (
                 StatusCode::FORBIDDEN,
                 [(header::CONTENT_TYPE, "text/plain")],
-                format!("User {user_name} does not have access to MediaPlayback feature."),
+                format!("User {user_name} does not have access to {feature_name} feature."),
             )
                 .into_response(),
         ),
         Ok(None) => None,
         Err(error) => Some(error.into_response()),
+    }
+}
+
+async fn media_playback_denial(state: &ApiState, user_id: uuid::Uuid) -> Option<Response> {
+    feature_policy_denial(state, user_id, "EnableMediaPlayback", "MediaPlayback").await
+}
+
+async fn transcode_policy_denial(
+    state: &ApiState,
+    user_id: uuid::Uuid,
+    video_codec: &str,
+    audio_codec: &str,
+) -> Option<Response> {
+    if !video_codec.eq_ignore_ascii_case("copy")
+        && let Some(response) = feature_policy_denial(
+            state,
+            user_id,
+            "EnableVideoPlaybackTranscoding",
+            "VideoPlaybackTranscoding",
+        )
+        .await
+    {
+        return Some(response);
+    }
+    if !audio_codec.eq_ignore_ascii_case("copy")
+        && let Some(response) = feature_policy_denial(
+            state,
+            user_id,
+            "EnableAudioPlaybackTranscoding",
+            "AudioPlaybackTranscoding",
+        )
+        .await
+    {
+        return Some(response);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_transcode_params(
+    state: &ApiState,
+    row: &emby_db::models::MediaItemRow,
+    input: String,
+    q: &StreamQuery,
+    video_codec: String,
+    audio_codec: String,
+    container: String,
+    hls_segment_duration: Option<u32>,
+    play_session_id: Option<String>,
+) -> TranscodeParams {
+    let encoder_settings = configured_software_encoder_settings(state, &video_codec).await;
+    let hw_accel = configured_hardware_acceleration(state, &video_codec).await;
+    TranscodeParams {
+        input,
+        video_codec: Some(video_codec),
+        audio_codec: Some(audio_codec),
+        max_width: q.max_width,
+        max_height: q.max_height,
+        video_bitrate: bitrate_kbps(q.video_bit_rate),
+        audio_bitrate: bitrate_kbps(q.audio_bit_rate),
+        audio_channels: q.audio_channels,
+        audio_sample_rate: q.audio_sample_rate,
+        container,
+        start_time_secs: q.start_time_ticks.map(|t| t as f64 / 10_000_000.0),
+        video_stream_index: q.video_stream_index,
+        audio_stream_index: q.audio_stream_index,
+        subtitle_stream_index: q.subtitle_stream_index,
+        hls_segment_duration,
+        play_session_id,
+        video_preset: encoder_settings.preset,
+        video_constant_rate_factor: encoder_settings.constant_rate_factor,
+        video_use_abr_mode: encoder_settings.use_abr_mode,
+        video_thread_count: encoder_settings.thread_count,
+        video_profile_limit: encoder_settings.profile_limit,
+        video_x264_options: encoder_settings.x264_options,
+        source_video_codec: row.video_codec.clone(),
+        hw_accel,
+        ..Default::default()
     }
 }
 
@@ -488,54 +567,12 @@ async fn stream_item(
 
     let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "copy");
     let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "copy");
-    let needs_video_transcode = !video_codec.eq_ignore_ascii_case("copy");
-    let needs_audio_transcode = !audio_codec.eq_ignore_ascii_case("copy");
-    if needs_video_transcode {
-        match crate::routes::access::policy_denied_user_name(
-            state,
-            auth.user_id,
-            "EnableVideoPlaybackTranscoding",
-        )
-        .await
-        {
-            Ok(Some(user_name)) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    [(header::CONTENT_TYPE, "text/plain")],
-                    format!(
-                        "User {user_name} does not have access to VideoPlaybackTranscoding feature."
-                    ),
-                )
-                    .into_response();
-            }
-            Ok(None) => {}
-            Err(error) => return error.into_response(),
-        }
-    }
-    if needs_audio_transcode {
-        match crate::routes::access::policy_denied_user_name(
-            state,
-            auth.user_id,
-            "EnableAudioPlaybackTranscoding",
-        )
-        .await
-        {
-            Ok(Some(user_name)) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    [(header::CONTENT_TYPE, "text/plain")],
-                    format!(
-                        "User {user_name} does not have access to AudioPlaybackTranscoding feature."
-                    ),
-                )
-                    .into_response();
-            }
-            Ok(None) => {}
-            Err(error) => return error.into_response(),
-        }
+    if let Some(response) =
+        transcode_policy_denial(state, auth.user_id, &video_codec, &audio_codec).await
+    {
+        return response;
     }
 
-    let start_secs = q.start_time_ticks.map(|t| t as f64 / 10_000_000.0);
     let session_id = q
         .play_session_id
         .clone()
@@ -545,33 +582,18 @@ async fn stream_item(
         .clone()
         .unwrap_or_else(|| auth.device_id.clone());
 
-    let encoder_settings = configured_software_encoder_settings(state, &video_codec).await;
-    let hw_accel = configured_hardware_acceleration(state, &video_codec).await;
-    let params = TranscodeParams {
-        input: path,
-        video_codec: Some(video_codec),
-        audio_codec: Some(audio_codec),
-        max_width: q.max_width,
-        max_height: q.max_height,
-        video_bitrate: bitrate_kbps(q.video_bit_rate),
-        audio_bitrate: bitrate_kbps(q.audio_bit_rate),
-        audio_channels: q.audio_channels,
-        audio_sample_rate: q.audio_sample_rate,
-        container: container.to_string(),
-        start_time_secs: start_secs,
-        video_stream_index: q.video_stream_index,
-        audio_stream_index: q.audio_stream_index,
-        subtitle_stream_index: q.subtitle_stream_index,
-        video_preset: encoder_settings.preset,
-        video_constant_rate_factor: encoder_settings.constant_rate_factor,
-        video_use_abr_mode: encoder_settings.use_abr_mode,
-        video_thread_count: encoder_settings.thread_count,
-        video_profile_limit: encoder_settings.profile_limit,
-        video_x264_options: encoder_settings.x264_options,
-        source_video_codec: row.video_codec.clone(),
-        hw_accel,
-        ..Default::default()
-    };
+    let params = build_transcode_params(
+        state,
+        &row,
+        path,
+        &q,
+        video_codec,
+        audio_codec,
+        container.to_string(),
+        None,
+        None,
+    )
+    .await;
 
     // Clone Arc to avoid lifetime issues with the stream
     let tm = std::sync::Arc::clone(&state.transcode_manager);
@@ -943,10 +965,10 @@ async fn hls_master(
 }
 
 async fn hls_media_playlist(
-    state: ApiState,
-    auth: AuthenticatedUser,
-    id: String,
-    q: StreamQuery,
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Path(id): Path<String>,
+    Query(q): Query<StreamQuery>,
 ) -> Response {
     let (item_id, row) =
         match resolve_streaming_item(&state, &auth, &id, q.media_source_id.as_deref()).await {
@@ -973,80 +995,24 @@ async fn hls_media_playlist(
 
     let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "h264");
     let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac");
-    if !video_codec.eq_ignore_ascii_case("copy") {
-        match crate::routes::access::policy_denied_user_name(
-            &state,
-            auth.user_id,
-            "EnableVideoPlaybackTranscoding",
-        )
-        .await
-        {
-            Ok(Some(user_name)) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    [(header::CONTENT_TYPE, "text/plain")],
-                    format!(
-                        "User {user_name} does not have access to VideoPlaybackTranscoding feature."
-                    ),
-                )
-                    .into_response();
-            }
-            Ok(None) => {}
-            Err(error) => return error.into_response(),
-        }
-    }
-    if !audio_codec.eq_ignore_ascii_case("copy") {
-        match crate::routes::access::policy_denied_user_name(
-            &state,
-            auth.user_id,
-            "EnableAudioPlaybackTranscoding",
-        )
-        .await
-        {
-            Ok(Some(user_name)) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    [(header::CONTENT_TYPE, "text/plain")],
-                    format!(
-                        "User {user_name} does not have access to AudioPlaybackTranscoding feature."
-                    ),
-                )
-                    .into_response();
-            }
-            Ok(None) => {}
-            Err(error) => return error.into_response(),
-        }
+    if let Some(response) =
+        transcode_policy_denial(&state, auth.user_id, &video_codec, &audio_codec).await
+    {
+        return response;
     }
 
-    let encoder_settings = configured_software_encoder_settings(&state, &video_codec).await;
-    let hw_accel = configured_hardware_acceleration(&state, &video_codec).await;
-    let params = TranscodeParams {
-        input: path,
-        video_codec: Some(video_codec),
-        audio_codec: Some(audio_codec),
-        max_width: q.max_width,
-        max_height: q.max_height,
-        video_bitrate: bitrate_kbps(q.video_bit_rate),
-        audio_bitrate: bitrate_kbps(q.audio_bit_rate),
-        audio_channels: q.audio_channels,
-        audio_sample_rate: q.audio_sample_rate,
-        container: "hls".into(),
-        start_time_secs: q.start_time_ticks.map(|ticks| ticks as f64 / 10_000_000.0),
-        video_stream_index: q.video_stream_index,
-        audio_stream_index: q.audio_stream_index,
-        subtitle_stream_index: q.subtitle_stream_index,
-        hls_segment_duration: Some(3),
-        play_session_id: Some(session_id.clone()),
-        video_preset: encoder_settings.preset,
-        video_constant_rate_factor: encoder_settings.constant_rate_factor,
-        video_use_abr_mode: encoder_settings.use_abr_mode,
-        video_thread_count: encoder_settings.thread_count,
-        video_profile_limit: encoder_settings.profile_limit,
-        video_x264_options: encoder_settings.x264_options,
-        source_video_codec: row.video_codec.clone(),
-        hw_accel,
-        ..Default::default()
-    };
+    let params = build_transcode_params(
+        &state,
+        &row,
+        path,
+        &q,
+        video_codec,
+        audio_codec,
+        "hls".into(),
+        Some(3),
+        Some(session_id.clone()),
+    )
+    .await;
 
     match state
         .transcode_manager
@@ -1509,24 +1475,6 @@ fn append_hls_api_key(url: &str, token: &str) -> String {
     }
 }
 
-async fn hls_main(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-    Query(q): Query<StreamQuery>,
-) -> Response {
-    hls_media_playlist(state, auth, id, q).await
-}
-
-async fn hls_live(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-    Query(q): Query<StreamQuery>,
-) -> Response {
-    hls_media_playlist(state, auth, id, q).await
-}
-
 async fn hls_subtitles_playlist(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -1551,7 +1499,7 @@ async fn hls_subtitles_playlist(
         crate::query::parse_emby_string_query_parameter(raw_query.as_deref(), "MediaSourceId")
             .filter(|value| !value.is_empty())
     else {
-        return hls_subtitle_object_reference_response();
+        return plain_streaming_error(OBJECT_REFERENCE_NOT_SET);
     };
     let (_, row) =
         match resolve_streaming_item(&state, &auth, &id, Some(media_source_id.as_str())).await {
@@ -1563,7 +1511,7 @@ async fn hls_subtitles_playlist(
         row.public_id,
         &media_source_id,
     ) {
-        return hls_subtitle_object_reference_response();
+        return plain_streaming_error(OBJECT_REFERENCE_NOT_SET);
     }
     let manifest_subtitles =
         crate::query::parse_emby_string_query_parameter(raw_query.as_deref(), "ManifestSubtitles")
@@ -1682,15 +1630,6 @@ fn selected_media_source_runtime_ticks(
         .filter(|ticks| *ticks >= 0)
 }
 
-fn hls_subtitle_object_reference_response() -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        [(header::CONTENT_TYPE, "text/plain")],
-        OBJECT_REFERENCE_NOT_SET,
-    )
-        .into_response()
-}
-
 async fn video_index_bif(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -1758,6 +1697,7 @@ async fn hls_segment_ts(
         ".ts",
         "video/mp2t",
         false,
+        true,
     )
     .await
 }
@@ -1781,30 +1721,39 @@ async fn hls_segment_aac(
         ".aac",
         "audio/aac",
         false,
+        true,
     )
     .await
 }
 
 async fn hls_segment_dynamic(
+    method: Method,
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     OriginalUri(uri): OriginalUri,
     Path((id, playlist_id, segment_file)): Path<(String, String, String)>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
+    let include_body = method != Method::HEAD;
     let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
         Ok(Some(item_id)) => item_id,
-        Ok(None) => return missing_dynamic_hls_segment_response(),
+        Ok(None) => return missing_dynamic_hls_segment_response(include_body),
         Err(response) => return response,
     };
     // A subtitle manifest alone never materializes a dynamic HLS subtitle
     // stream. Emby reports this distinct missing-resource shape for `subs`.
     if playlist_id.eq_ignore_ascii_case("subs") {
-        return missing_hls_subtitle_segment_response();
+        return missing_hls_subtitle_segment_response(include_body);
     }
     let (segment_id, segment_container) = match split_hls_segment_file(&segment_file) {
         Some(parts) => parts,
-        None => return crate::router::emby_file_not_found_response(uri.path()),
+        None => {
+            return if include_body {
+                crate::router::emby_file_not_found_response(uri.path())
+            } else {
+                crate::router::emby_file_not_found_head_response(uri.path())
+            };
+        }
     };
     let ext = format!(".{}", segment_container.trim_start_matches('.'));
     let content_type = container_to_mime(segment_container);
@@ -1816,39 +1765,7 @@ async fn hls_segment_dynamic(
         &ext,
         content_type,
         true,
-    )
-    .await
-}
-
-async fn hls_segment_dynamic_head(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    OriginalUri(uri): OriginalUri,
-    Path((id, playlist_id, segment_file)): Path<(String, String, String)>,
-    Query(q): Query<StreamQuery>,
-) -> Response {
-    let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
-        Ok(Some(item_id)) => item_id,
-        Ok(None) => return missing_dynamic_hls_segment_head_response(),
-        Err(response) => return response,
-    };
-    if playlist_id.eq_ignore_ascii_case("subs") {
-        return missing_hls_subtitle_segment_head_response();
-    }
-    let (segment_id, segment_container) = match split_hls_segment_file(&segment_file) {
-        Some(parts) => parts,
-        None => return crate::router::emby_file_not_found_head_response(uri.path()),
-    };
-    let ext = format!(".{}", segment_container.trim_start_matches('.'));
-    let content_type = container_to_mime(segment_container);
-    serve_hls_segment_head(
-        &state,
-        &item_id.to_string(),
-        &auth.user_id.to_string(),
-        segment_id,
-        &ext,
-        content_type,
-        true,
+        include_body,
     )
     .await
 }
@@ -1860,6 +1777,7 @@ fn split_hls_segment_file(segment_file: &str) -> Option<(&str, &str)> {
     segment_file.rsplit_once('.')
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_hls_segment(
     state: &ApiState,
     item_id: &str,
@@ -1868,76 +1786,56 @@ async fn serve_hls_segment(
     ext: &str,
     content_type: &str,
     dynamic_hls: bool,
+    include_body: bool,
 ) -> Response {
     match find_hls_segment_path(state, item_id, user_id, segment_id, ext).await {
-        Ok(Some(path)) => match tokio::fs::File::open(&path).await {
+        Ok(Some(path)) if include_body => match tokio::fs::File::open(&path).await {
             Ok(file) => {
                 let stream =
                     ReaderStream::with_capacity(file, crate::media_io::MEDIA_STREAM_BUFFER_BYTES);
-                let body = Body::from_stream(stream);
                 Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, content_type)
-                    .body(body)
+                    .body(Body::from_stream(stream))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                hls_segment_not_found_response(dynamic_hls)
+                hls_segment_not_found_response(dynamic_hls, true)
             }
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "Failed to open HLS segment");
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
         },
-        Ok(None) => hls_segment_not_found_response(dynamic_hls),
-        Err(error) => error.into_response(),
-    }
-}
-
-async fn serve_hls_segment_head(
-    state: &ApiState,
-    item_id: &str,
-    user_id: &str,
-    segment_id: &str,
-    ext: &str,
-    content_type: &str,
-    dynamic_hls: bool,
-) -> Response {
-    match find_hls_segment_path(state, item_id, user_id, segment_id, ext).await {
-        Ok(Some(path)) => {
-            let len = match tokio::fs::metadata(&path).await {
-                Ok(metadata) => metadata.len(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return hls_segment_head_not_found_response(dynamic_hls);
-                }
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "Failed to inspect HLS segment");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-            };
-            let builder = Response::builder()
+        Ok(Some(path)) => match tokio::fs::metadata(&path).await {
+            Ok(metadata) => Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, content_type)
-                .header(header::CONTENT_LENGTH, len.to_string());
-            builder
+                .header(header::CONTENT_LENGTH, metadata.len().to_string())
                 .body(Body::empty())
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
-        Ok(None) => hls_segment_head_not_found_response(dynamic_hls),
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hls_segment_not_found_response(dynamic_hls, false)
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "Failed to inspect HLS segment");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        },
+        Ok(None) => hls_segment_not_found_response(dynamic_hls, include_body),
         Err(error) => error.into_response(),
     }
 }
 
-fn missing_dynamic_hls_segment_response() -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        [(header::CONTENT_TYPE, "text/plain")],
-        DYNAMIC_HLS_MISSING_SEGMENT_ERROR,
-    )
-        .into_response()
-}
-
-fn missing_dynamic_hls_segment_head_response() -> Response {
+fn missing_dynamic_hls_segment_response(include_body: bool) -> Response {
+    if include_body {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "text/plain")],
+            DYNAMIC_HLS_MISSING_SEGMENT_ERROR,
+        )
+            .into_response();
+    }
     // Emby's `hls1` HEAD handler omits the body but retains the length of the
     // matching GET error payload.
     Response::builder()
@@ -1951,16 +1849,15 @@ fn missing_dynamic_hls_segment_head_response() -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn missing_hls_subtitle_segment_response() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        [(header::CONTENT_TYPE, "text/plain")],
-        "Exception of type 'MediaBrowser.Common.Extensions.ResourceNotFoundException' was thrown.",
-    )
-        .into_response()
-}
-
-fn missing_hls_subtitle_segment_head_response() -> Response {
+fn missing_hls_subtitle_segment_response(include_body: bool) -> Response {
+    if include_body {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain")],
+            "Exception of type 'MediaBrowser.Common.Extensions.ResourceNotFoundException' was thrown.",
+        )
+            .into_response();
+    }
     Response::builder()
         .status(StatusCode::NOT_FOUND)
         .header(header::CONTENT_TYPE, "text/plain")
@@ -1969,17 +1866,9 @@ fn missing_hls_subtitle_segment_head_response() -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn hls_segment_not_found_response(dynamic_hls: bool) -> Response {
+fn hls_segment_not_found_response(dynamic_hls: bool, include_body: bool) -> Response {
     if dynamic_hls {
-        missing_dynamic_hls_segment_response()
-    } else {
-        (StatusCode::NOT_FOUND, "Segment not found").into_response()
-    }
-}
-
-fn hls_segment_head_not_found_response(dynamic_hls: bool) -> Response {
-    if dynamic_hls {
-        missing_dynamic_hls_segment_head_response()
+        missing_dynamic_hls_segment_response(include_body)
     } else {
         (StatusCode::NOT_FOUND, "Segment not found").into_response()
     }
@@ -2000,17 +1889,15 @@ async fn find_hls_segment_path(
 }
 
 async fn list_active_encodings(
+    method: Method,
     Extension(_auth): Extension<AuthenticatedUser>,
     OriginalUri(uri): OriginalUri,
 ) -> Response {
-    crate::router::emby_file_not_found_response(uri.path())
-}
-
-async fn list_active_encodings_head(
-    Extension(_auth): Extension<AuthenticatedUser>,
-    OriginalUri(uri): OriginalUri,
-) -> Response {
-    crate::router::emby_file_not_found_head_response(uri.path())
+    if method == Method::HEAD {
+        crate::router::emby_file_not_found_head_response(uri.path())
+    } else {
+        crate::router::emby_file_not_found_response(uri.path())
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -2020,10 +1907,10 @@ pub(crate) struct CancelEncodingsQuery {
     pub(crate) play_session_id: Option<String>,
 }
 
-pub(crate) async fn cancel_active_encodings(
-    state: &ApiState,
-    auth: &AuthenticatedUser,
-    q: &CancelEncodingsQuery,
+pub(crate) async fn cancel_active_encodings_handler(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Query(q): Query<CancelEncodingsQuery>,
 ) -> AppResult<StatusCode> {
     if let Some(session_id) = q
         .play_session_id
@@ -2057,14 +1944,6 @@ pub(crate) async fn cancel_active_encodings(
         state.transcode_manager.stop_all_for_device(device_id).await;
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn cancel_active_encodings_inline(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<CancelEncodingsQuery>,
-) -> AppResult<StatusCode> {
-    cancel_active_encodings(&state, &auth, &q).await
 }
 
 #[cfg(test)]

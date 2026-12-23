@@ -1,6 +1,6 @@
 //! LibraryService、VirtualFolders、Browse 端点集成测试
 
-use crate::common::TestApp;
+use crate::common::{TestApp, test_pool, test_pool_with_size};
 
 // ── LibraryService ────────────────────────────────────────────────────────────
 
@@ -285,14 +285,7 @@ async fn test_user_section_items_requires_auth() {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn concurrent_user_and_library_jsonb_updates_preserve_all_fields() {
-    let database_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&database_url, 8)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool_with_size(8).await;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
 
     let user_id = emby_db::repo::users::insert(
@@ -400,15 +393,7 @@ async fn concurrent_user_and_library_jsonb_updates_preserve_all_fields() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn enhancements_endpoint_persists_global_and_library_toggles() {
     let app = TestApp::spawn().await;
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&db_url, 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     // 1. Requires admin authentication
     let unauth = app.get("/Linlang/Enhancements").send().await.unwrap();
@@ -666,15 +651,7 @@ async fn enhancements_endpoint_persists_global_and_library_toggles() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn chinese_pinyin_search_traditional_simplified_and_az_prefixes() {
     let app = TestApp::spawn().await;
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&db_url, 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let username = format!("zh-search-{suffix}");
@@ -956,15 +933,7 @@ async fn chinese_pinyin_search_traditional_simplified_and_az_prefixes() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
     let app = TestApp::spawn().await;
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&db_url, 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let username = format!("p0-safety-{suffix}");
@@ -1238,15 +1207,7 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_xhigh_review_regressions() {
     let app = TestApp::spawn().await;
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&db_url, 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let username = format!("xhigh-reg-{suffix}");
@@ -1766,15 +1727,7 @@ async fn test_xhigh_review_regressions() {
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_stage4_consolidation_regressions() {
     let app = TestApp::spawn().await;
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&db_url, 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let admin_name = format!("stage4-admin-{suffix}");

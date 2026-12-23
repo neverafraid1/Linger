@@ -1,7 +1,7 @@
 //! Integration tests for authentication endpoints.
 //! Derived from openapi.json definitions.
 
-use crate::common::TestApp;
+use crate::common::{TestApp, test_database_url, test_pool};
 
 /// POST /Users/AuthenticateByName — invalid credentials → 401
 #[tokio::test]
@@ -164,15 +164,7 @@ async fn test_full_auth_flow() {
 #[tokio::test]
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
 async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&database_url, 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     // 1. Inserting a disabled user immediately sets is_disabled = TRUE.
     let disabled_name = format!("disabled-user-{}", uuid::Uuid::new_v4().simple());
@@ -269,7 +261,7 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
     )
     .await
     .unwrap();
-    emby_db::repo::users::update_policy_and_revoke_sessions(
+    let _ = emby_db::repo::users::update_policy_and_revoke_sessions_guarded(
         &pool,
         user_id,
         &serde_json::json!({ "IsDisabled": true }),
@@ -333,15 +325,7 @@ fn replace_database_name_in_url(url: &str, db_name: &str) -> String {
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
 async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejection() {
     let app = TestApp::spawn().await;
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = emby_db::pool::create_pool(&database_url, 4)
-        .await
-        .expect("Cannot connect to test database");
-    emby_db::pool::run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let admin_name = format!("auth-adm-{suffix}");
@@ -608,9 +592,7 @@ async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejectio
 #[tokio::test]
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
 async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() {
-    let base_db_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    let base_db_url = test_database_url();
     let admin_db_url = replace_database_name_in_url(&base_db_url, "postgres");
     let isolated_db_name = format!(
         "linlang_admin_guard_{}",

@@ -25,12 +25,12 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Videos/{id}/AlternateSources/Delete",
-            post(remove_alternate_sources_post),
+            post(remove_alternate_sources),
         )
         // ActiveEncodings DELETE 已合并到 streaming.rs
         .route(
             "/Videos/ActiveEncodings/Delete",
-            post(cancel_active_encodings_post),
+            post(crate::routes::streaming::cancel_active_encodings_handler),
         )
 }
 
@@ -100,14 +100,6 @@ async fn remove_alternate_sources(
         state.invalidate_media_read_cache().await;
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn remove_alternate_sources_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-) -> AppResult<impl IntoResponse> {
-    remove_alternate_sources(State(state), Extension(auth), Path(id)).await
 }
 
 async fn parse_media_item_id_list(state: &ApiState, ids: Option<&str>) -> AppResult<Vec<Uuid>> {
@@ -188,14 +180,6 @@ async fn resolve_media_item_id_or_compat_noop(
 
 fn is_media_id_syntactically_valid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok() || id.parse::<i64>().is_ok()
-}
-
-async fn cancel_active_encodings_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<crate::routes::streaming::CancelEncodingsQuery>,
-) -> AppResult<impl IntoResponse> {
-    crate::routes::streaming::cancel_active_encodings(&state, &auth, &q).await
 }
 
 #[cfg(test)]

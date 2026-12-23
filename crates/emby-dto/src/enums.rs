@@ -15,20 +15,6 @@ pub enum DayOfWeek {
     Saturday,
 }
 
-/// Emby enum: `Drawing.ImageOrientation`
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-pub enum DrawingImageOrientation {
-    #[default]
-    TopLeft,
-    TopRight,
-    BottomRight,
-    BottomLeft,
-    LeftTop,
-    RightTop,
-    RightBottom,
-    LeftBottom,
-}
-
 /// Emby enum: `ExtendedVideoSubTypes`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ExtendedVideoSubTypes {
@@ -62,15 +48,6 @@ pub enum ExtendedVideoTypes {
     Hdr10Plus,
     HyperLogGamma,
     DolbyVision,
-}
-
-/// Emby enum: `LiveTv.TimerType`
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-pub enum LiveTvTimerType {
-    #[default]
-    Program,
-    DateTime,
-    Keyword,
 }
 
 /// Emby enum: `LocationType`
@@ -211,18 +188,6 @@ pub enum SubtitleLocationType {
     #[default]
     InternalStream,
     VideoSideData,
-}
-
-/// Emby enum: `SyncJobItemStatus`
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-pub enum SyncJobItemStatus {
-    #[default]
-    Queued,
-    Converting,
-    ReadyToTransfer,
-    Transferring,
-    Synced,
-    Failed,
 }
 
 /// Emby enum: `TransportStreamTimestamp`

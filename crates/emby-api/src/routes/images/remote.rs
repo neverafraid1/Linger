@@ -1,29 +1,62 @@
 use super::*;
 
+async fn save_uploaded_image(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    id: &str,
+    image_type: &str,
+    index: Option<i32>,
+    body: &[u8],
+) -> AppResult<StatusCode> {
+    if !auth.is_admin {
+        return Err(AppError::Forbidden("Admin access required".into()));
+    }
+    let owner = resolve_image_owner_from_str(state, id).await?;
+    let body = decode_uploaded_image_body(body)?;
+    save_image_bytes(
+        state,
+        owner.storage_type,
+        owner.storage_id,
+        image_type,
+        index,
+        &body,
+        None,
+    )
+    .await?;
+    clear_taxonomy_auto_image(state, owner.storage_type, owner.storage_id, image_type).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_owned_image(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    id: &str,
+    image_type: &str,
+    index: Option<i32>,
+) -> AppResult<StatusCode> {
+    if !auth.is_admin {
+        return Err(AppError::Forbidden("Admin access required".into()));
+    }
+    let owner = resolve_image_owner_from_str(state, id).await?;
+    delete_image_rows(
+        state,
+        owner.storage_type,
+        owner.storage_id,
+        image_type,
+        index,
+    )
+    .await?;
+    clear_taxonomy_auto_image(state, owner.storage_type, owner.storage_id, image_type).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(super) async fn upload_image(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type)): Path<(String, String)>,
     body: axum::body::Bytes,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-
-    let owner = resolve_image_owner_from_str(&state, &id).await?;
-    let body = decode_uploaded_image_body(&body)?;
-    save_image_bytes(
-        &state,
-        owner.storage_type,
-        owner.storage_id,
-        &image_type,
-        None,
-        &body,
-        None,
-    )
-    .await?;
-    clear_taxonomy_auto_image(&state, owner.storage_type, owner.storage_id, &image_type).await?;
-    Ok(StatusCode::NO_CONTENT)
+    save_uploaded_image(&state, &auth, &id, &image_type, None, &body).await
 }
 
 pub(super) async fn upload_image_by_index(
@@ -32,23 +65,7 @@ pub(super) async fn upload_image_by_index(
     Path((id, image_type, index)): Path<(String, String, i32)>,
     body: axum::body::Bytes,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let owner = resolve_image_owner_from_str(&state, &id).await?;
-    let body = decode_uploaded_image_body(&body)?;
-    save_image_bytes(
-        &state,
-        owner.storage_type,
-        owner.storage_id,
-        &image_type,
-        index,
-        &body,
-        None,
-    )
-    .await?;
-    clear_taxonomy_auto_image(&state, owner.storage_type, owner.storage_id, &image_type).await?;
-    Ok(StatusCode::NO_CONTENT)
+    save_uploaded_image(&state, &auth, &id, &image_type, Some(index), &body).await
 }
 
 pub(super) async fn delete_image(
@@ -56,20 +73,7 @@ pub(super) async fn delete_image(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let owner = resolve_image_owner_from_str(&state, &id).await?;
-    delete_image_rows(
-        &state,
-        owner.storage_type,
-        owner.storage_id,
-        &image_type,
-        None,
-    )
-    .await?;
-    clear_taxonomy_auto_image(&state, owner.storage_type, owner.storage_id, &image_type).await?;
-    Ok(StatusCode::NO_CONTENT)
+    delete_owned_image(&state, &auth, &id, &image_type, None).await
 }
 
 pub(super) async fn delete_image_by_index(
@@ -77,20 +81,7 @@ pub(super) async fn delete_image_by_index(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, image_type, index)): Path<(String, String, i32)>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let owner = resolve_image_owner_from_str(&state, &id).await?;
-    delete_image_rows(
-        &state,
-        owner.storage_type,
-        owner.storage_id,
-        &image_type,
-        Some(index),
-    )
-    .await?;
-    clear_taxonomy_auto_image(&state, owner.storage_type, owner.storage_id, &image_type).await?;
-    Ok(StatusCode::NO_CONTENT)
+    delete_owned_image(&state, &auth, &id, &image_type, Some(index)).await
 }
 
 pub(super) async fn delete_image_post(
@@ -99,41 +90,7 @@ pub(super) async fn delete_image_post(
     Path((id, image_type)): Path<(String, String)>,
     Query(q): Query<ImageDeleteQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let owner = resolve_image_owner_from_str(&state, &id).await?;
-    delete_image_rows(
-        &state,
-        owner.storage_type,
-        owner.storage_id,
-        &image_type,
-        q.index,
-    )
-    .await?;
-    clear_taxonomy_auto_image(&state, owner.storage_type, owner.storage_id, &image_type).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-pub(super) async fn delete_image_by_index_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((id, image_type, index)): Path<(String, String, i32)>,
-) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let owner = resolve_image_owner_from_str(&state, &id).await?;
-    delete_image_rows(
-        &state,
-        owner.storage_type,
-        owner.storage_id,
-        &image_type,
-        Some(index),
-    )
-    .await?;
-    clear_taxonomy_auto_image(&state, owner.storage_type, owner.storage_id, &image_type).await?;
-    Ok(StatusCode::NO_CONTENT)
+    delete_owned_image(&state, &auth, &id, &image_type, q.index).await
 }
 
 pub(super) async fn update_image_index(
@@ -273,7 +230,7 @@ pub(crate) async fn send_remote_image_request(
     method: reqwest::Method,
     url: &str,
 ) -> AppResult<reqwest::Response> {
-    let client = image_http_client(state).await?;
+    let client = state.image_http_client().await?;
     let has_proxy = state
         .runtime_config
         .read()

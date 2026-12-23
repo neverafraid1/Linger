@@ -689,22 +689,11 @@ pub(super) fn imported_media_info_is_incomplete(
             .max()
             .unwrap_or(0)
     };
-    let source_streams = media_sources.iter().flat_map(|source| {
-        source
-            .get("MediaStreams")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-    });
-    let item_streams = source_item
-        .get("MediaStreams")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
-    let has_audio_or_video = source_streams.chain(item_streams).any(|stream| {
-        string_field(stream, "Type")
-            .is_some_and(|kind| matches!(kind.to_ascii_lowercase().as_str(), "video" | "audio"))
-    });
+    let has_audio_or_video = media_sources
+        .iter()
+        .filter_map(|source| source.get("MediaStreams"))
+        .chain(source_item.get("MediaStreams"))
+        .any(streams_have_audio_or_video);
     maximum("Size") <= 0 || maximum("Bitrate") <= 0 || !has_audio_or_video
 }
 

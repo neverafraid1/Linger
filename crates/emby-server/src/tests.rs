@@ -980,7 +980,6 @@ fn hierarchy_metadata_items_are_identified_before_episode_work() {
         year: None,
         item_type: item_type.into(),
         media_path: None,
-        media_read_path: None,
         nfo_path: None,
         image_paths: Vec::new(),
         mediainfo_sidecar_path: None,
@@ -1001,25 +1000,27 @@ async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() 
     let id = uuid::Uuid::new_v4();
     let mut queue = MetadataWorkQueue::new(false).unwrap();
 
-    queue_metadata_item(&mut queue, id, "Example", Some(2024), "Movie")
+    queue
+        .push(QueuedMetadataItem {
+            id,
+            name: "Example".into(),
+            year: Some(2024),
+            item_type: "Movie".into(),
+            ..Default::default()
+        })
         .await
         .unwrap();
-    queue_metadata_item_with_local(
-        &mut queue,
-        id,
-        "Ignored duplicate",
-        None,
-        "Movie",
-        Some(PathBuf::from("/media/example.mkv")),
-        None,
-        None,
-        Vec::new(),
-        None,
-        true,
-        false,
-    )
-    .await
-    .unwrap();
+    queue
+        .push(QueuedMetadataItem {
+            id,
+            name: "Ignored duplicate".into(),
+            item_type: "Movie".into(),
+            media_path: Some(PathBuf::from("/media/example.mkv")),
+            sibling_sidecar_checked: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
 
     assert_eq!(queue.media_items.len(), 1);
     assert_eq!(queue.media_indices.get(&id), Some(&0));
@@ -1034,15 +1035,15 @@ async fn metadata_queue_deduplicates_in_constant_time_and_keeps_local_context() 
 async fn metadata_queue_spills_large_media_batches_to_anonymous_storage() {
     let mut queue = MetadataWorkQueue::new(true).unwrap();
     for index in 0..=MAX_IN_MEMORY_METADATA_ITEMS {
-        queue_metadata_item(
-            &mut queue,
-            uuid::Uuid::from_u128(index as u128 + 1),
-            format!("Movie {index}"),
-            None,
-            "Movie",
-        )
-        .await
-        .unwrap();
+        queue
+            .push(QueuedMetadataItem {
+                id: uuid::Uuid::from_u128(index as u128 + 1),
+                name: format!("Movie {index}"),
+                item_type: "Movie".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
     }
 
     assert_eq!(queue.spooled_items, MAX_IN_MEMORY_METADATA_ITEMS);
@@ -1452,7 +1453,7 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
     )
     .await
     .unwrap();
-    emby_db::repo::sessions::update_now_playing_position(&pool, &session_id, item_id, Some(0))
+    emby_db::repo::sessions::update_now_playing(&pool, &session_id, Some(item_id), Some(0))
         .await
         .unwrap();
 

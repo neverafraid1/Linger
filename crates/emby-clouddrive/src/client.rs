@@ -73,10 +73,6 @@ impl CloudDriveClient {
         })
     }
 
-    pub fn config(&self) -> &CloudDriveConfig {
-        &self.config
-    }
-
     pub fn overrides(&self) -> &[PrefixOverride] {
         &self.overrides
     }
@@ -265,26 +261,6 @@ impl CloudDriveClient {
             async move {
                 self.channel
                     .unary(CLOUDDRIVE_SERVICE, "FindFileByPath", &req, Some(&token))
-                    .await
-            }
-        })
-        .await
-    }
-
-    pub async fn get_sub_files(
-        &self,
-        path: &str,
-        force_refresh: bool,
-    ) -> Result<Vec<SubFilesReply>, GrpcWebError> {
-        let req = ListSubFileRequest {
-            path: path.to_string(),
-            force_refresh,
-        };
-        self.with_auth_retry(|token| {
-            let req = req.clone();
-            async move {
-                self.channel
-                    .server_stream_collect(CLOUDDRIVE_SERVICE, "GetSubFiles", &req, Some(&token))
                     .await
             }
         })
@@ -521,25 +497,16 @@ impl CloudDriveClient {
                 continue;
             }
 
-            let replies = match self.get_sub_files(&source, false).await {
-                Ok(replies) => replies,
-                Err(err) => {
-                    return CloudAccountsDto {
-                        clouds,
-                        error: Some(err.to_string()),
-                    };
-                }
-            };
-            for reply in replies {
-                for child in reply.sub_files {
+            if let Err(err) = self
+                .stream_sub_files(&source, false, |child| {
                     if !child.is_directory {
-                        continue;
+                        return Ok(());
                     }
                     let Some(api) = child.cloud_api else {
-                        continue;
+                        return Ok(());
                     };
                     if api.user_name.is_empty() {
-                        continue;
+                        return Ok(());
                     }
                     let raw_child_mounted =
                         join_canonical(&mount.mount_path, &format!("/{}", child.name));
@@ -557,7 +524,14 @@ impl CloudDriveClient {
                         user_name: api.user_name,
                         nick_name: api.nick_name,
                     });
-                }
+                    Ok(())
+                })
+                .await
+            {
+                return CloudAccountsDto {
+                    clouds,
+                    error: Some(err.to_string()),
+                };
             }
         }
 

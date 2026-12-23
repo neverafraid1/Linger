@@ -11,14 +11,19 @@ import {
   X,
 } from 'lucide-react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { api, subscribeAdminEvents } from '../api'
+import {
+  api,
+  subscribeAdminEvents,
+  type BaseItem,
+  type ItemCounts,
+  type Library as ApiLibrary,
+} from '../api'
 import { itemImageUrl } from '../lib/format'
 import { useFeedback } from '../components/Feedback'
 import ItemDetailModal, {
   ITEM_FIELDS,
   matchesMetadataRefreshEvent,
   type DetailTab,
-  type MediaItem,
 } from '../components/ItemDetailModal'
 import SafeImage from '../components/SafeImage'
 import { mapSettledWithConcurrency } from '../concurrency'
@@ -29,11 +34,7 @@ import { Select } from '../components/ui/select'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 
-interface Library {
-  Id: string
-  Name: string
-  CollectionType: string
-}
+type Library = Pick<ApiLibrary, 'Id' | 'Name' | 'CollectionType'>
 
 interface NavigationItem {
   Id: string
@@ -41,21 +42,15 @@ interface NavigationItem {
   Type: string
 }
 
-interface ItemCounts {
-  MovieCount: number
-  SeriesCount: number
-  EpisodeCount: number
-}
-
 interface LibrarySection {
   library: Library
-  items: MediaItem[]
+  items: BaseItem[]
   total: number
   page: number
 }
 
 interface MediaViewSnapshot {
-  items: MediaItem[]
+  items: BaseItem[]
   librarySections: LibrarySection[]
   total: number
   page: number
@@ -102,7 +97,7 @@ const SORT_OPTIONS = [
 ]
 
 function ItemCard({ item, onClick, onContextMenu }: {
-  item: MediaItem
+  item: BaseItem
   onClick: () => void
   onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) => void
 }) {
@@ -155,7 +150,7 @@ export default function MediaPage() {
   const navigate = useNavigate()
   const rootCache = getCachedView<MediaRootCache>(MEDIA_ROOT_CACHE_KEY)
   const routeState = (location.state && typeof location.state === 'object')
-    ? (location.state as { parentPreview?: MediaItem })
+    ? (location.state as { parentPreview?: BaseItem })
     : null
   const requestedLibraryId = searchParams.get('library')
   const requestedItemId = searchParams.get('item')
@@ -177,7 +172,7 @@ export default function MediaPage() {
     () => libraries.map(l => `${l.Id}:${l.Name}:${l.CollectionType}`).join('|'),
     [libraries],
   )
-  const [items, setItems] = useState<MediaItem[]>([])
+  const [items, setItems] = useState<BaseItem[]>([])
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(false)
   const [page, setPage] = useState(0)
@@ -185,14 +180,14 @@ export default function MediaPage() {
   const [sortOrder, setSortOrder] = useState<'Ascending' | 'Descending'>('Ascending')
   const [search, setSearch] = useState('')
   const [searchInput, setSearchInput] = useState('')
-  const [detailModal, setDetailModal] = useState<{ id: string; item?: MediaItem; tab: DetailTab } | null>(null)
+  const [detailModal, setDetailModal] = useState<{ id: string; item?: BaseItem; tab: DetailTab } | null>(null)
   const [navigation, setNavigation] = useState<NavigationItem[]>(() => (
     initialPreview && initialParentIds.length === 1
       ? [{ Id: initialPreview.Id, Name: initialPreview.Name, Type: initialPreview.Type }]
       : []
   ))
-  const [parentDetail, setParentDetail] = useState<MediaItem | null>(() => initialPreview)
-  const [contextMenu, setContextMenu] = useState<{ item: MediaItem; library?: Library; x: number; y: number } | null>(null)
+  const [parentDetail, setParentDetail] = useState<BaseItem | null>(() => initialPreview)
+  const [contextMenu, setContextMenu] = useState<{ item: BaseItem; library?: Library; x: number; y: number } | null>(null)
   const [errorMsg, setErrorMsg] = useState('')
   const [navigationError, setNavigationError] = useState('')
   const [navigationAttempt, setNavigationAttempt] = useState(0)
@@ -240,16 +235,15 @@ export default function MediaPage() {
         CollectionType: view.CollectionType || 'mixed',
       }))
       const nextKey = libs.map(l => `${l.Id}:${l.Name}:${l.CollectionType}`).join('|')
-      const nextCounts = c as ItemCounts
       setLibraries(prev => {
         const prevKey = prev.map(l => `${l.Id}:${l.Name}:${l.CollectionType}`).join('|')
         return prevKey === nextKey ? prev : libs
       })
-      setCounts(nextCounts)
+      setCounts(c)
       const prev = getCachedView<MediaRootCache>(MEDIA_ROOT_CACHE_KEY)
       setCachedView<MediaRootCache>(MEDIA_ROOT_CACHE_KEY, {
         libraries: libs,
-        counts: nextCounts,
+        counts: c,
         librarySections: prev?.librarySections || [],
       })
     }).catch(error => setErrorMsg(error instanceof Error ? error.message : '媒体页面初始化失败'))
@@ -290,7 +284,7 @@ export default function MediaPage() {
           Type: parent.Type,
         })))
         const lastParent = parents[parents.length - 1]
-        if (lastParent) setParentDetail(lastParent as unknown as MediaItem)
+        if (lastParent) setParentDetail(lastParent)
         setPage(0)
       })
       .catch(error => {
@@ -315,9 +309,8 @@ export default function MediaPage() {
       return
     }
     api.getItem(requestedItemId, ITEM_FIELDS)
-      .then(item => {
+      .then(mediaItem => {
         if (cancelled) return
-        const mediaItem = item as unknown as MediaItem
         if (mediaItem.Type === 'Series' || mediaItem.Type === 'Season') {
           setSearch('')
           setSearchInput('')
@@ -579,11 +572,11 @@ export default function MediaPage() {
     setSearchParams(nextParams, { replace: true })
   }
 
-  function openItemDetail(item: MediaItem, tab: DetailTab = 'info') {
+  function openItemDetail(item: BaseItem, tab: DetailTab = 'info') {
     setDetailModal({ id: item.Id, item, tab })
   }
 
-  function handleItemClick(item: MediaItem, library?: Library) {
+  function handleItemClick(item: BaseItem, library?: Library) {
     if (!search && (item.Type === 'Series' || item.Type === 'Season')) {
       rememberCurrentView()
       const nextLibrary = library || activeLibrary
@@ -607,11 +600,11 @@ export default function MediaPage() {
     openItemDetail(item, 'info')
   }
 
-  function handleIdentifyClick(item: MediaItem) {
+  function handleIdentifyClick(item: BaseItem) {
     openItemDetail(item, 'scrape')
   }
 
-  function openContextMenu(item: MediaItem, event: ReactMouseEvent<HTMLDivElement>, library?: Library) {
+  function openContextMenu(item: BaseItem, event: ReactMouseEvent<HTMLDivElement>, library?: Library) {
     event.preventDefault()
     event.stopPropagation()
     const menuWidth = 220
@@ -650,7 +643,7 @@ export default function MediaPage() {
     })
   }, [loadItems, loadLibrarySections, page, showLibrarySections, toast])
 
-  async function handleContextRefresh(item: MediaItem, replaceAll = false) {
+  async function handleContextRefresh(item: BaseItem, replaceAll = false) {
     setContextMenu(null)
     pendingContextRefreshes.current.add(item.Id)
     try {
@@ -663,7 +656,7 @@ export default function MediaPage() {
     }
   }
 
-  async function handleUserState(item: MediaItem, field: 'favorite' | 'played') {
+  async function handleUserState(item: BaseItem, field: 'favorite' | 'played') {
     setContextMenu(null)
     try {
       if (field === 'favorite') {
@@ -752,9 +745,9 @@ export default function MediaPage() {
       {counts && (
         <div className="mb-5 grid grid-cols-3 gap-3">
           {[
-            { label: '电影', value: counts.MovieCount, icon: Film },
-            { label: '剧集', value: counts.SeriesCount, icon: Tv },
-            { label: '单集', value: counts.EpisodeCount, icon: ListVideo },
+            { label: '电影', value: counts.MovieCount ?? 0, icon: Film },
+            { label: '剧集', value: counts.SeriesCount ?? 0, icon: Tv },
+            { label: '单集', value: counts.EpisodeCount ?? 0, icon: ListVideo },
           ].map(stat => {
             const Icon = stat.icon
             return (

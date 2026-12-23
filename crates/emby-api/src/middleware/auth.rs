@@ -215,7 +215,7 @@ pub(crate) fn parse_emby_auth_headers(headers: &HeaderMap) -> EmbyAuthHeader {
         .unwrap_or_default()
 }
 
-fn header_value(headers: &HeaderMap, names: &[&str]) -> Option<String> {
+pub(crate) fn header_value(headers: &HeaderMap, names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| {
         headers
             .get(*name)
@@ -226,7 +226,7 @@ fn header_value(headers: &HeaderMap, names: &[&str]) -> Option<String> {
     })
 }
 
-fn request_ip_address(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn request_ip_address(headers: &HeaderMap) -> Option<String> {
     header_value(headers, &["X-Forwarded-For", "X-Real-IP", "X-Client-IP"]).and_then(|value| {
         value
             .split(',')
@@ -395,7 +395,7 @@ fn disabled_user_response() -> Response {
         .into_response()
 }
 
-fn user_is_disabled(user: &emby_db::models::UserRow) -> bool {
+pub(crate) fn user_is_disabled(user: &emby_db::models::UserRow) -> bool {
     user.is_disabled
         || user
             .policy

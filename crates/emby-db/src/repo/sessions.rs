@@ -105,8 +105,9 @@ pub async fn get_active_by_user_and_device(
     Ok(row)
 }
 
-pub async fn insert(
-    pool: &PgPool,
+#[allow(clippy::too_many_arguments)]
+async fn upsert_session_row<'e, E>(
+    executor: E,
     session_id: &str,
     user_id: Option<Uuid>,
     device_id: &str,
@@ -116,7 +117,10 @@ pub async fn insert(
     app_version: Option<&str>,
     remote_end_point: Option<&str>,
     capabilities: &JsonValue,
-) -> AppResult<()> {
+) -> AppResult<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     sqlx::query(
         r#"INSERT INTO sessions (id, user_id, device_id, device_name, client_name,
                client_version, app_version, remote_end_point, capabilities)
@@ -141,9 +145,37 @@ pub async fn insert(
     .bind(app_version)
     .bind(remote_end_point)
     .bind(capabilities)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert(
+    pool: &PgPool,
+    session_id: &str,
+    user_id: Option<Uuid>,
+    device_id: &str,
+    device_name: Option<&str>,
+    client_name: Option<&str>,
+    client_version: Option<&str>,
+    app_version: Option<&str>,
+    remote_end_point: Option<&str>,
+    capabilities: &JsonValue,
+) -> AppResult<()> {
+    upsert_session_row(
+        pool,
+        session_id,
+        user_id,
+        device_id,
+        device_name,
+        client_name,
+        client_version,
+        app_version,
+        remote_end_point,
+        capabilities,
+    )
+    .await
 }
 
 /// Atomically upsert a session row and issue its access token in one transaction.
@@ -162,31 +194,18 @@ pub async fn upsert_with_access_token(
     token: &str,
 ) -> AppResult<()> {
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        r#"INSERT INTO sessions (id, user_id, device_id, device_name, client_name,
-               client_version, app_version, remote_end_point, capabilities)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-           ON CONFLICT (id) DO UPDATE SET
-               user_id = COALESCE(EXCLUDED.user_id, sessions.user_id),
-               device_id = EXCLUDED.device_id,
-               device_name = COALESCE(EXCLUDED.device_name, sessions.device_name),
-               client_name = COALESCE(EXCLUDED.client_name, sessions.client_name),
-               client_version = COALESCE(EXCLUDED.client_version, sessions.client_version),
-               app_version = COALESCE(EXCLUDED.app_version, sessions.app_version),
-               remote_end_point = COALESCE(EXCLUDED.remote_end_point, sessions.remote_end_point),
-               last_activity_date = NOW(),
-               is_active = TRUE"#,
+    upsert_session_row(
+        &mut *tx,
+        session_id,
+        user_id,
+        device_id,
+        device_name,
+        client_name,
+        client_version,
+        app_version,
+        remote_end_point,
+        capabilities,
     )
-    .bind(session_id)
-    .bind(user_id)
-    .bind(device_id)
-    .bind(device_name)
-    .bind(client_name)
-    .bind(client_version)
-    .bind(app_version)
-    .bind(remote_end_point)
-    .bind(capabilities)
-    .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO session_access_tokens (token, session_id) VALUES ($1, $2) ON CONFLICT (token) DO UPDATE SET session_id = EXCLUDED.session_id",
@@ -210,14 +229,6 @@ pub async fn access_token_for_session(
     .fetch_optional(pool)
     .await?;
     Ok(token)
-}
-
-pub async fn touch(pool: &PgPool, token: &str) -> AppResult<()> {
-    sqlx::query("UPDATE sessions SET last_activity_date = NOW() WHERE id = $1")
-        .bind(token)
-        .execute(pool)
-        .await?;
-    Ok(())
 }
 
 pub async fn update_now_playing(
@@ -278,27 +289,6 @@ pub async fn clear_now_playing_if_matches(
         }
     };
     Ok(result.rows_affected() > 0)
-}
-
-pub async fn update_now_playing_position(
-    pool: &PgPool,
-    token: &str,
-    item_id: Uuid,
-    position_ticks: Option<i64>,
-) -> AppResult<()> {
-    sqlx::query(
-        r#"UPDATE sessions SET
-               now_playing_item_id = $2,
-               now_playing_position_ticks = COALESCE($3, now_playing_position_ticks),
-               last_activity_date = NOW()
-           WHERE id = $1"#,
-    )
-    .bind(token)
-    .bind(item_id)
-    .bind(position_ticks)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Applies the newest reported position for each active playback session.

@@ -11,7 +11,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock};
+
+use emby_core::concurrency::KeyedAsyncLocks;
 
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
@@ -46,44 +48,26 @@ use emby_scanner::provider_ids::{
 /// Strict 2-level DAG order (AB-BA deadlock impossible):
 /// - Level 1: `entity:{entity_id}` (acquired once at scrape entry)
 /// - Level 2: `provider:{library_id}:{item_type}:{provider}:{external_id}` (at most one per scrape)
-#[derive(Default)]
-pub struct ScrapeSingleFlight {
-    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+pub struct ScrapeSingleFlight(KeyedAsyncLocks<String>);
+
+impl Default for ScrapeSingleFlight {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScrapeSingleFlight {
     pub fn new() -> Self {
-        Self::default()
+        Self(KeyedAsyncLocks::with_prune_threshold(1024))
     }
 
     pub async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let mutex = {
-            let mut map = self
-                .locks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if map.len() > 1024 {
-                map.retain(|_, weak| weak.strong_count() > 0);
-            }
-            if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let created = Arc::new(tokio::sync::Mutex::new(()));
-                map.insert(key.to_string(), Arc::downgrade(&created));
-                created
-            }
-        };
-        mutex.lock_owned().await
+        self.0.lock_for(key.to_string()).lock_owned().await
     }
 
     #[cfg(test)]
     fn live_entries(&self) -> usize {
-        let mut map = self
-            .locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.retain(|_, weak| weak.strong_count() > 0);
-        map.len()
+        self.0.active_count()
     }
 }
 
@@ -980,14 +964,14 @@ pub async fn scrape_item_full(
                     {
                         Some(id)
                     } else {
-                        tmdb_hierarchy_provider_key(pool, item_id, media_type).await?
+                        hierarchy_provider_key(pool, item_id, media_type, "Tmdb").await?
                     }
                 }
                 _ => {
                     if let Some(id) = discovered_provider_ids.get("Tmdb").cloned() {
                         Some(id)
                     } else {
-                        tmdb_hierarchy_provider_key(pool, item_id, media_type).await?
+                        hierarchy_provider_key(pool, item_id, media_type, "Tmdb").await?
                     }
                 }
             },
@@ -995,7 +979,7 @@ pub async fn scrape_item_full(
                 if let Some(id) = discovered_provider_ids.get("Tvdb").cloned() {
                     Some(id)
                 } else {
-                    tvdb_hierarchy_provider_key(pool, item_id, media_type).await?
+                    hierarchy_provider_key(pool, item_id, media_type, "Tvdb").await?
                 }
             }
             _ => None,
@@ -1061,7 +1045,6 @@ pub async fn scrape_item_full(
                 provider_ids: discovered_provider_ids,
                 language: Some(lang.to_string()),
                 include_adult: options.enable_adult_metadata,
-                ..Default::default()
             };
             match src.provider.search(&query).await {
                 Ok(results) => {
@@ -1314,35 +1297,21 @@ pub async fn scrape_item_full(
             if let Some(img) = best_remote_image(&images, image_type, image_lang, min_width) {
                 match download_image(&client, &img.url, cache_dir).await {
                     Ok(stored) => {
-                        if options.save_artwork_into_media_folders {
-                            save_local_artwork_copy(
-                                media_path,
-                                item_type,
-                                image_type,
-                                0,
-                                &stored.path,
-                                &stored.format,
-                                options.replace_images,
-                            )
-                            .await;
-                        }
-                        if options.replace_images {
-                            staged_images.push(stage_image(image_type, 0, &stored, img));
-                            image_tags_map.insert(image_type.to_string(), stored.tag);
-                        } else if let Err(error) = upsert_image(
+                        if commit_remote_image(
                             pool,
                             image_entity_id,
+                            media_path,
+                            item_type,
                             image_type,
                             0,
-                            &stored.path,
-                            &stored.tag,
-                            img.width,
-                            img.height,
+                            &stored,
+                            img,
+                            options,
+                            &mut staged_images,
+                            name,
                         )
                         .await
                         {
-                            warn!("Failed to store {image_type} for '{}': {error}", name);
-                        } else {
                             image_tags_map.insert(image_type.to_string(), stored.tag);
                         }
                     }
@@ -1368,35 +1337,21 @@ pub async fn scrape_item_full(
                             continue;
                         }
                         let next_index = i32::try_from(backdrop_tag_values.len()).unwrap_or(0);
-                        if options.save_artwork_into_media_folders {
-                            save_local_artwork_copy(
-                                media_path,
-                                item_type,
-                                "Backdrop",
-                                next_index,
-                                &stored.path,
-                                &stored.format,
-                                options.replace_images,
-                            )
-                            .await;
-                        }
-                        if options.replace_images {
-                            staged_images.push(stage_image("Backdrop", next_index, &stored, img));
-                            backdrop_tag_values.push(stored.tag);
-                        } else if let Err(error) = upsert_image(
+                        if commit_remote_image(
                             pool,
                             image_entity_id,
+                            media_path,
+                            item_type,
                             "Backdrop",
                             next_index,
-                            &stored.path,
-                            &stored.tag,
-                            img.width,
-                            img.height,
+                            &stored,
+                            img,
+                            options,
+                            &mut staged_images,
+                            name,
                         )
                         .await
                         {
-                            warn!("Failed to store backdrop for '{}': {error}", name);
-                        } else {
                             backdrop_tag_values.push(stored.tag);
                         }
                     }
@@ -1740,7 +1695,7 @@ pub async fn scrape_item_full(
     if options.save_local_metadata && !options.fill_missing_only {
         if let Some(mpath) = media_path {
             let nfo_path = nfo_path_for_media_item(mpath, item_type);
-            let nfo_data = build_nfo_data(&merged, item_type, &people_arr);
+            let nfo_data = build_nfo_data(&merged, item_type);
             if let Err(error) = write_nfo(&nfo_path, &nfo_data).await {
                 warn!(path = %nfo_path.display(), %error, "Failed to write local NFO (metadata already saved in DB)");
             } else {
@@ -1766,10 +1721,9 @@ pub async fn scrape_item_full(
         && options.import_collections
         && !options.defer_collection_sync
         && let Some(collection_tmdb_id) = touched_collection_id.as_deref()
-    {
-        if let Err(error) = sync_movie_tmdb_collection(
+        && let Err(error) = sync_library_tmdb_collection(
             pool,
-            metadata_item_id,
+            existing_row.library_id,
             collection_tmdb_id,
             touched_collection_name.as_deref(),
             options.min_collection_items,
@@ -1777,14 +1731,14 @@ pub async fn scrape_item_full(
             lang,
             image_lang,
             proxy_url,
+            None,
         )
         .await
-        {
-            warn!(
-                collection_tmdb_id,
-                "Failed to sync automatic TMDB collection for '{}': {error}", name
-            );
-        }
+    {
+        warn!(
+            collection_tmdb_id,
+            "Failed to sync automatic TMDB collection for '{}': {error}", name
+        );
     }
 
     Ok(ScrapeOutcome::Updated {
@@ -2415,12 +2369,56 @@ fn build_external_urls(meta: &MetadataResult, media_type: MediaType) -> serde_js
     serde_json::Value::Array(urls)
 }
 
-/// 从合并后的 MetadataResult 构建 NfoWriteData
-fn build_nfo_data(
-    meta: &MetadataResult,
+#[allow(clippy::too_many_arguments)]
+async fn commit_remote_image(
+    pool: &PgPool,
+    image_entity_id: Uuid,
+    media_path: Option<&Path>,
     item_type: &str,
-    _people_arr: &[serde_json::Value],
-) -> NfoWriteData {
+    image_type: &str,
+    image_index: i32,
+    stored: &StoredImageBlob,
+    img: &RemoteImageResult,
+    options: &ScrapeOptions,
+    staged_images: &mut Vec<StagedImage>,
+    name: &str,
+) -> bool {
+    if options.save_artwork_into_media_folders {
+        save_local_artwork_copy(
+            media_path,
+            item_type,
+            image_type,
+            image_index,
+            &stored.path,
+            &stored.format,
+            options.replace_images,
+        )
+        .await;
+    }
+    if options.replace_images {
+        staged_images.push(stage_image(image_type, image_index, stored, img));
+        true
+    } else if let Err(error) = upsert_image(
+        pool,
+        image_entity_id,
+        image_type,
+        image_index,
+        &stored.path,
+        &stored.tag,
+        img.width,
+        img.height,
+    )
+    .await
+    {
+        warn!("Failed to store {image_type} for '{}': {error}", name);
+        false
+    } else {
+        true
+    }
+}
+
+/// 从合并后的 MetadataResult 构建 NfoWriteData
+fn build_nfo_data(meta: &MetadataResult, item_type: &str) -> NfoWriteData {
     let actors: Vec<NfoWriteActor> = meta
         .actors
         .iter()
@@ -2605,24 +2603,17 @@ async fn image_external_id(
     let id = match provider_name {
         "TheMovieDb" => match media_type {
             MediaType::Season | MediaType::Episode => {
-                tmdb_hierarchy_provider_key(pool, item_id, media_type).await?
+                hierarchy_provider_key(pool, item_id, media_type, "Tmdb").await?
             }
             _ => merged.provider_ids.get("Tmdb").cloned(),
         },
         "TheTvDb" => match media_type {
             MediaType::Movie => merged.provider_ids.get("Tvdb").cloned(),
-            MediaType::Season | MediaType::Episode => {
+            MediaType::Series | MediaType::Season | MediaType::Episode => {
                 if let Some(id) = merged.provider_ids.get("Tvdb").cloned() {
                     Some(id)
                 } else {
-                    tvdb_hierarchy_provider_key(pool, item_id, media_type).await?
-                }
-            }
-            MediaType::Series => {
-                if let Some(id) = merged.provider_ids.get("Tvdb").cloned() {
-                    Some(id)
-                } else {
-                    tvdb_hierarchy_provider_key(pool, item_id, media_type).await?
+                    hierarchy_provider_key(pool, item_id, media_type, "Tvdb").await?
                 }
             }
             MediaType::Person => None,
@@ -2633,11 +2624,11 @@ async fn image_external_id(
                 if let Some(id) = merged.provider_ids.get("Tvdb").cloned() {
                     Some(id)
                 } else {
-                    tvdb_hierarchy_provider_key(pool, item_id, media_type).await?
+                    hierarchy_provider_key(pool, item_id, media_type, "Tvdb").await?
                 }
             }
             MediaType::Season | MediaType::Episode => {
-                tvdb_hierarchy_provider_key(pool, item_id, media_type).await?
+                hierarchy_provider_key(pool, item_id, media_type, "Tvdb").await?
             }
             MediaType::Person => None,
         },
@@ -3114,46 +3105,6 @@ pub async fn sync_library_tmdb_collection(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn sync_movie_tmdb_collection(
-    pool: &PgPool,
-    movie_version_id: Uuid,
-    tmdb_collection_id: &str,
-    fallback_name: Option<&str>,
-    min_collection_items: usize,
-    cache_dir: &Path,
-    language: &str,
-    image_language: &str,
-    proxy_url: Option<&str>,
-) -> anyhow::Result<()> {
-    let library_id: Option<Uuid> = sqlx::query_scalar(
-        r#"SELECT entity.library_id
-           FROM media_versions version
-           JOIN media_entities entity ON entity.id = version.entity_id
-           WHERE version.id = $1"#,
-    )
-    .bind(movie_version_id)
-    .fetch_optional(pool)
-    .await?
-    .flatten();
-    let Some(library_id) = library_id else {
-        return Ok(());
-    };
-    sync_library_tmdb_collection(
-        pool,
-        library_id,
-        tmdb_collection_id,
-        fallback_name,
-        min_collection_items,
-        cache_dir,
-        language,
-        image_language,
-        proxy_url,
-        None,
-    )
-    .await
-}
-
 async fn item_provider_ids(
     pool: &PgPool,
     item_id: Uuid,
@@ -3171,65 +3122,14 @@ async fn item_provider_ids(
     serde_json::from_value(value).map_err(|error| anyhow::anyhow!("Invalid provider IDs: {error}"))
 }
 
-async fn tmdb_hierarchy_provider_key(
+async fn hierarchy_provider_key(
     pool: &PgPool,
     item_id: Uuid,
     media_type: MediaType,
-) -> anyhow::Result<Option<String>> {
-    match media_type {
-        MediaType::Season => {
-            let row: Option<(Option<i32>, serde_json::Value)> = sqlx::query_as(
-                r#"SELECT season_entity.index_number, series_entity.provider_ids
-                   FROM media_versions season_version
-                   JOIN media_entities season_entity ON season_entity.id = season_version.entity_id
-                   JOIN media_versions series_version ON series_version.id = season_entity.series_id
-                   JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
-                   WHERE season_version.id = $1"#,
-            )
-            .bind(item_id)
-            .fetch_optional(pool)
-            .await?;
-            let Some((Some(season_number), provider_ids)) = row else {
-                return Ok(None);
-            };
-            let ids: HashMap<String, String> = serde_json::from_value(provider_ids)
-                .map_err(|error| anyhow::anyhow!("Invalid provider IDs: {error}"))?;
-            Ok(ids
-                .get("Tmdb")
-                .map(|series_tmdb| format!("{series_tmdb}:{season_number}")))
-        }
-        MediaType::Episode => {
-            let row: Option<(Option<i32>, Option<i32>, serde_json::Value)> = sqlx::query_as(
-                r#"SELECT episode_entity.parent_index_number, episode_entity.index_number, series_entity.provider_ids
-                   FROM media_versions episode_version
-                   JOIN media_entities episode_entity ON episode_entity.id = episode_version.entity_id
-                   JOIN media_versions series_version ON series_version.id = episode_entity.series_id
-                   JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
-                   WHERE episode_version.id = $1"#,
-            )
-            .bind(item_id)
-            .fetch_optional(pool)
-            .await?;
-            let Some((Some(season_number), Some(episode_number), provider_ids)) = row else {
-                return Ok(None);
-            };
-            let ids: HashMap<String, String> = serde_json::from_value(provider_ids)
-                .map_err(|error| anyhow::anyhow!("Invalid provider IDs: {error}"))?;
-            Ok(ids
-                .get("Tmdb")
-                .map(|series_tmdb| format!("{series_tmdb}:{season_number}:{episode_number}")))
-        }
-        _ => Ok(None),
-    }
-}
-
-async fn tvdb_hierarchy_provider_key(
-    pool: &PgPool,
-    item_id: Uuid,
-    media_type: MediaType,
+    provider_key: &str,
 ) -> anyhow::Result<Option<String>> {
     let hierarchy = match media_type {
-        MediaType::Series => {
+        MediaType::Series if provider_key == "Tvdb" => {
             let provider_ids = sqlx::query_scalar::<_, serde_json::Value>(
                 r#"SELECT entity.provider_ids
                    FROM media_versions version
@@ -3273,7 +3173,7 @@ async fn tvdb_hierarchy_provider_key(
     };
     let ids: HashMap<String, String> = serde_json::from_value(provider_ids)
         .map_err(|error| anyhow::anyhow!("Invalid provider IDs: {error}"))?;
-    let Some(series_id) = ids.get("Tvdb") else {
+    let Some(series_id) = ids.get(provider_key) else {
         return Ok(None);
     };
     Ok(match media_type {
@@ -3400,22 +3300,13 @@ async fn try_reuse_canonical_target(
     Ok(Some(ScrapeOutcome::ReusedExisting))
 }
 
-async fn propagate_series_name(
-    pool: &PgPool,
-    series_id: Uuid,
-    series_name: &str,
+async fn propagate_extra_name_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    locked_ids: &[Uuid],
+    extra_key: &str,
+    new_name: &str,
 ) -> sqlx::Result<()> {
-    let mut tx = pool.begin().await?;
-    // Tier 2c: lock target entities in ascending UUID order before updating so
-    // name propagation never deadlocks against concurrent playstate/metadata writes.
-    let locked_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM media_entities WHERE series_id = $1 ORDER BY id FOR UPDATE",
-    )
-    .bind(series_id)
-    .fetch_all(&mut *tx)
-    .await?;
     if locked_ids.is_empty() {
-        tx.commit().await?;
         return Ok(());
     }
     let updated_rows: Vec<(
@@ -3432,8 +3323,8 @@ async fn propagate_series_name(
                            THEN COALESCE(extra_data, '{}'::jsonb)
                            ELSE '{}'::jsonb
                        END,
-                       '{SeriesName}',
-                       to_jsonb($2::text),
+                       ARRAY[$2::text],
+                       to_jsonb($3::text),
                        true
                    ),
                    date_modified = NOW()
@@ -3443,15 +3334,33 @@ async fn propagate_series_name(
                             WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
                             THEN COALESCE(extra_data, '{}'::jsonb)
                             ELSE '{}'::jsonb
-                        END) ->> 'SeriesName'
-                   ) IS DISTINCT FROM $2
+                        END) ->> $2
+                   ) IS DISTINCT FROM $3
                RETURNING id, name, original_title, sort_name, extra_data"#,
     )
-    .bind(&locked_ids)
-    .bind(series_name)
+    .bind(locked_ids)
+    .bind(extra_key)
+    .bind(new_name)
+    .fetch_all(&mut **tx)
+    .await?;
+    refresh_entity_search_keys_tx(tx, &updated_rows).await
+}
+
+async fn propagate_series_name(
+    pool: &PgPool,
+    series_id: Uuid,
+    series_name: &str,
+) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    // Tier 2c: lock target entities in ascending UUID order before updating so
+    // name propagation never deadlocks against concurrent playstate/metadata writes.
+    let locked_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM media_entities WHERE series_id = $1 ORDER BY id FOR UPDATE",
+    )
+    .bind(series_id)
     .fetch_all(&mut *tx)
     .await?;
-    refresh_entity_search_keys_tx(&mut tx, &updated_rows).await?;
+    propagate_extra_name_in_tx(&mut tx, &locked_ids, "SeriesName", series_name).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -3529,39 +3438,7 @@ async fn propagate_season_name(
     .bind(season_id)
     .fetch_all(&mut *tx)
     .await?;
-    if locked_ids.is_empty() {
-        tx.commit().await?;
-        return Ok(());
-    }
-    let updated_rows: Vec<(Uuid, String, Option<String>, Option<String>, serde_json::Value)> =
-        sqlx::query_as(
-            r#"UPDATE media_entities entity
-               SET extra_data = jsonb_set(
-                           CASE
-                               WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
-                               THEN COALESCE(extra_data, '{}'::jsonb)
-                               ELSE '{}'::jsonb
-                           END,
-                           '{SeasonName}',
-                           to_jsonb($2::text),
-                           true
-                       ),
-                       date_modified = NOW()
-               WHERE entity.id = ANY($1)
-                 AND (
-                       (CASE
-                            WHEN jsonb_typeof(COALESCE(extra_data, '{}'::jsonb)) = 'object'
-                            THEN COALESCE(extra_data, '{}'::jsonb)
-                            ELSE '{}'::jsonb
-                        END) ->> 'SeasonName'
-                   ) IS DISTINCT FROM $2
-               RETURNING entity.id, entity.name, entity.original_title, entity.sort_name, entity.extra_data"#,
-        )
-        .bind(&locked_ids)
-        .bind(season_name)
-        .fetch_all(&mut *tx)
-        .await?;
-    refresh_entity_search_keys_tx(&mut tx, &updated_rows).await?;
+    propagate_extra_name_in_tx(&mut tx, &locked_ids, "SeasonName", season_name).await?;
     tx.commit().await?;
     Ok(())
 }

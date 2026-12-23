@@ -850,31 +850,14 @@ async fn deliver_playback(
             .await;
         }
         Err(err) => {
-            if matches!(err, crate::scrobble::ScrobbleClientError::ReauthRequired(_)) {
-                scrobble_state
-                    .evict_account(policy.user_id, policy.provider)
-                    .await;
-            }
-            let msg = err.to_string();
-            warn!(
-                user_id = %policy.user_id,
-                provider = %policy.provider,
-                action = action_path,
-                error = %msg,
-                "Scrobble delivery failed"
-            );
-            scrobble_state.push_log(
-                policy.user_id,
-                policy.provider,
-                format!("scrobble.{action_path}"),
-                false,
-                format!("{label}: {msg}"),
-            );
-            let _ = emby_db::repo::scrobble::record_error(
-                &app_state.db,
-                policy.user_id,
-                policy.provider.as_str(),
-                Some(&msg),
+            record_delivery_failure(
+                app_state,
+                scrobble_state,
+                policy,
+                &format!("scrobble.{action_path}"),
+                Some(&label),
+                "Scrobble delivery failed",
+                err,
             )
             .await;
         }
@@ -994,25 +977,14 @@ async fn deliver_playstate_batch(
                 .await;
             }
             Err(err) => {
-                if matches!(err, crate::scrobble::ScrobbleClientError::ReauthRequired(_)) {
-                    scrobble_state
-                        .evict_account(policy.user_id, policy.provider)
-                        .await;
-                }
-                let msg = err.to_string();
-                warn!(
-                    user_id = %policy.user_id,
-                    provider = %policy.provider,
-                    action = action_name,
-                    error = %msg,
-                    "Manual playstate sync failed"
-                );
-                scrobble_state.push_log(policy.user_id, policy.provider, action_name, false, &msg);
-                let _ = emby_db::repo::scrobble::record_error(
-                    &app_state.db,
-                    policy.user_id,
-                    policy.provider.as_str(),
-                    Some(&msg),
+                record_delivery_failure(
+                    app_state,
+                    scrobble_state,
+                    policy,
+                    action_name,
+                    None,
+                    "Manual playstate sync failed",
+                    err,
                 )
                 .await;
                 break;
@@ -1112,29 +1084,54 @@ async fn deliver_favorites_batch(
             scrobble_state.push_log(policy.user_id, policy.provider, action_name, true, detail);
         }
         Err(err) => {
-            if matches!(err, crate::scrobble::ScrobbleClientError::ReauthRequired(_)) {
-                scrobble_state
-                    .evict_account(policy.user_id, policy.provider)
-                    .await;
-            }
-            let msg = err.to_string();
-            warn!(
-                user_id = %policy.user_id,
-                provider = %policy.provider,
-                action = action_name,
-                error = %msg,
-                "Favorite sync failed"
-            );
-            scrobble_state.push_log(policy.user_id, policy.provider, action_name, false, &msg);
-            let _ = emby_db::repo::scrobble::record_error(
-                &app_state.db,
-                policy.user_id,
-                policy.provider.as_str(),
-                Some(&msg),
+            record_delivery_failure(
+                app_state,
+                scrobble_state,
+                policy,
+                action_name,
+                None,
+                "Favorite sync failed",
+                err,
             )
             .await;
         }
     }
+}
+
+async fn record_delivery_failure(
+    app_state: &AppState,
+    scrobble_state: &ScrobbleState,
+    policy: &CachedAccountPolicy,
+    action: &str,
+    log_detail_prefix: Option<&str>,
+    warn_msg: &str,
+    err: crate::scrobble::ScrobbleClientError,
+) {
+    if matches!(err, crate::scrobble::ScrobbleClientError::ReauthRequired(_)) {
+        scrobble_state
+            .evict_account(policy.user_id, policy.provider)
+            .await;
+    }
+    let msg = err.to_string();
+    warn!(
+        user_id = %policy.user_id,
+        provider = %policy.provider,
+        action,
+        error = %msg,
+        "{warn_msg}"
+    );
+    let detail = match log_detail_prefix {
+        Some(prefix) => format!("{prefix}: {msg}"),
+        None => msg.clone(),
+    };
+    scrobble_state.push_log(policy.user_id, policy.provider, action, false, detail);
+    let _ = emby_db::repo::scrobble::record_error(
+        &app_state.db,
+        policy.user_id,
+        policy.provider.as_str(),
+        Some(&msg),
+    )
+    .await;
 }
 
 /// Computes scrobble progress percentage (0.0..=100.0):

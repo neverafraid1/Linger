@@ -1,18 +1,10 @@
-use emby_db::pool::{create_pool, run_migrations};
+use crate::common::test_pool;
 use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn person_credit_trigger_skips_noop_updates_and_tolerates_imported_values() {
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
-    let pool = create_pool(&database_url, 2)
-        .await
-        .expect("Cannot connect to test database");
-    run_migrations(&pool)
-        .await
-        .expect("Test database migration failed");
+    let pool = test_pool().await;
 
     let library_id = Uuid::new_v4();
     let entity_id = Uuid::new_v4();

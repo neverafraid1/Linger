@@ -104,14 +104,6 @@ impl ScrobbleProvider {
     pub fn supports_refresh_token_replay(self) -> bool {
         matches!(self, Self::DuckLog)
     }
-
-    /// Authenticated GET budget (requests per 5 minutes).
-    pub fn get_rate_limit_per_5min(self) -> u32 {
-        match self {
-            Self::Trakt => 500,
-            Self::DuckLog => 1000,
-        }
-    }
 }
 
 impl std::fmt::Display for ScrobbleProvider {
@@ -320,7 +312,6 @@ mod tests {
         assert!(ScrobbleProvider::Trakt.supports_collection());
         assert!(ScrobbleProvider::Trakt.watched_shows_requires_progress_extended());
         assert!(!ScrobbleProvider::Trakt.supports_refresh_token_replay());
-        assert_eq!(ScrobbleProvider::Trakt.get_rate_limit_per_5min(), 500);
 
         assert_eq!(
             ScrobbleProvider::DuckLog.default_api_base_url(),
@@ -337,7 +328,6 @@ mod tests {
         assert!(!ScrobbleProvider::DuckLog.supports_collection());
         assert!(!ScrobbleProvider::DuckLog.watched_shows_requires_progress_extended());
         assert!(ScrobbleProvider::DuckLog.supports_refresh_token_replay());
-        assert_eq!(ScrobbleProvider::DuckLog.get_rate_limit_per_5min(), 1000);
 
         let mut overrides = ScrobbleRuntimeOverrides::default();
         overrides.endpoints.insert(

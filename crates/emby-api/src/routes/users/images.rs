@@ -1,36 +1,36 @@
 use super::*;
 
-/// GET /Users/{user_id}/Images/{image_type} — 获取用户头像
+/// GET/HEAD /Users/{user_id}/Images/{image_type} — 获取用户头像
 pub(super) async fn get_user_image(
+    method: axum::http::Method,
     State(state): State<ApiState>,
     Extension(_auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type)): Path<(String, String)>,
 ) -> axum::response::Response {
-    serve_user_image(&state, &user_id_str, &image_type, 0, true).await
-}
-
-pub(super) async fn head_user_image(
-    State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
-    Path((user_id_str, image_type)): Path<(String, String)>,
-) -> axum::response::Response {
-    serve_user_image(&state, &user_id_str, &image_type, 0, false).await
+    serve_user_image(
+        &state,
+        &user_id_str,
+        &image_type,
+        0,
+        method != axum::http::Method::HEAD,
+    )
+    .await
 }
 
 pub(super) async fn get_user_image_by_index(
+    method: axum::http::Method,
     State(state): State<ApiState>,
     Extension(_auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type, index)): Path<(String, String, i32)>,
 ) -> axum::response::Response {
-    serve_user_image(&state, &user_id_str, &image_type, index, true).await
-}
-
-pub(super) async fn head_user_image_by_index(
-    State(state): State<ApiState>,
-    Extension(_auth): Extension<AuthenticatedUser>,
-    Path((user_id_str, image_type, index)): Path<(String, String, i32)>,
-) -> axum::response::Response {
-    serve_user_image(&state, &user_id_str, &image_type, index, false).await
+    serve_user_image(
+        &state,
+        &user_id_str,
+        &image_type,
+        index,
+        method != axum::http::Method::HEAD,
+    )
+    .await
 }
 
 pub(super) async fn serve_user_image(
@@ -40,7 +40,7 @@ pub(super) async fn serve_user_image(
     index: i32,
     include_body: bool,
 ) -> axum::response::Response {
-    let uid = match Uuid::parse_str(&user_id_str) {
+    let uid = match Uuid::parse_str(user_id_str) {
         Ok(u) => u,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid user ID").into_response(),
     };
@@ -63,7 +63,7 @@ pub(super) async fn serve_user_image(
             let mime = img
                 .format
                 .as_deref()
-                .map(user_image_format_to_mime)
+                .map(crate::routes::images::format_to_mime)
                 .unwrap_or("image/jpeg");
             let mut builder = axum::response::Response::builder()
                 .status(StatusCode::OK)
@@ -145,7 +145,7 @@ pub(super) async fn save_user_image(
     index: i32,
     body: axum::body::Bytes,
 ) -> AppResult<StatusCode> {
-    let uid = Uuid::parse_str(&user_id_str)
+    let uid = Uuid::parse_str(user_id_str)
         .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
     if !auth.is_admin && auth.user_id != uid {
         return Err(AppError::Forbidden(
@@ -179,14 +179,6 @@ pub(super) async fn delete_user_image_by_index(
     delete_user_image_inner(&state, &auth, &user_id_str, &image_type, Some(index)).await
 }
 
-pub(super) async fn delete_user_image_by_index_post(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((user_id_str, image_type, index)): Path<(String, String, i32)>,
-) -> AppResult<impl IntoResponse> {
-    delete_user_image_inner(&state, &auth, &user_id_str, &image_type, Some(index)).await
-}
-
 pub(super) async fn delete_user_image_inner(
     state: &ApiState,
     auth: &AuthenticatedUser,
@@ -194,7 +186,7 @@ pub(super) async fn delete_user_image_inner(
     image_type: &str,
     index: Option<i32>,
 ) -> AppResult<StatusCode> {
-    let uid = Uuid::parse_str(&user_id_str)
+    let uid = Uuid::parse_str(user_id_str)
         .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
     if !auth.is_admin && auth.user_id != uid {
         return Err(AppError::Forbidden(
@@ -206,14 +198,4 @@ pub(super) async fn delete_user_image_inner(
             .await?;
     crate::routes::images::remove_unreferenced_image_paths(state, &paths).await;
     Ok(StatusCode::NO_CONTENT)
-}
-
-pub(super) fn user_image_format_to_mime(format: &str) -> &'static str {
-    match format.to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        _ => "image/jpeg",
-    }
 }

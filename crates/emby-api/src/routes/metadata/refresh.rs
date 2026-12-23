@@ -232,7 +232,7 @@ async fn refresh_item_media_info(
         return Ok(false);
     }
 
-    let Some(source) = media_source_for_probe(row).await? else {
+    let Some(source) = crate::media_io::media_source_for_probe(row).await? else {
         return Ok(false);
     };
 
@@ -266,45 +266,6 @@ async fn refresh_item_media_info(
         .await?;
     tracing::info!("Probed media info for '{}'", row.name);
     Ok(true)
-}
-
-pub(super) async fn media_source_for_probe(
-    row: &emby_db::models::MediaItemRow,
-) -> AppResult<Option<MediaSource>> {
-    if let Some(target) = row.strm_target() {
-        return Ok(Some(media_source_from_path_or_url(target)));
-    }
-
-    let Some(path) = row.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-
-    if path.to_ascii_lowercase().ends_with(".strm") {
-        let content = read_strm_file(FsPath::new(path)).await.map_err(|e| {
-            AppError::InternalError(format!("Failed to read STRM file '{path}': {e}"))
-        })?;
-        return Ok(Some(MediaSource::from_strm_content(&content)?));
-    }
-
-    Ok(Some(media_source_from_path_or_url(path)))
-}
-
-pub(super) fn media_source_from_path_or_url(path: &str) -> MediaSource {
-    if is_remote_media_target(path) {
-        MediaSource::Remote {
-            url: path.to_string(),
-        }
-    } else {
-        MediaSource::local(PathBuf::from(path))
-    }
-}
-
-pub(super) fn is_remote_media_target(path: &str) -> bool {
-    let path = path.to_ascii_lowercase();
-    path.starts_with("http://")
-        || path.starts_with("https://")
-        || path.starts_with("rtmp://")
-        || path.starts_with("rtsp://")
 }
 
 #[derive(Deserialize, Default)]
