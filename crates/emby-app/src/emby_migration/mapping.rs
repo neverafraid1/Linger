@@ -652,10 +652,12 @@ pub fn hierarchy_target(source_item: &Value, context: &LibraryImportContext) -> 
     match string_field(source_item, "Type").as_deref() {
         Some("Series") => context.source_series_targets.get(&id).copied(),
         Some("Season") => context.source_season_targets.get(&id).copied().or_else(|| {
+            // An unnumbered source season cannot finalize the implicit placeholder.
+            let number = i32_field(source_item, "IndexNumber")?;
             let source_series_id = string_field(source_item, "SeriesId")?;
             context
                 .source_series_season_targets
-                .get(&(source_series_id, i32_field(source_item, "IndexNumber")))
+                .get(&(source_series_id, Some(number)))
                 .copied()
         }),
         _ => None,
@@ -1032,27 +1034,15 @@ async fn match_direct_season(
     source_server_id: &str,
     season: &EpisodeSeason,
 ) -> AppResult<Option<i64>> {
-    if season.number.is_none()
-        && let Some(parent_id) = &season.explicit_parent_id
-    {
-        // A number lookup can return any unnumbered sibling. On re-import,
-        // reuse only the season with this source marker under this series.
-        let candidates = items::version_candidates_by_emby_import(
+    if season.number.is_none() {
+        return items::MigrationMediaCandidate::find_unnumbered_season_id(
             &state.db,
+            library_id,
+            series_id,
             source_server_id,
-            std::slice::from_ref(parent_id),
+            season.explicit_parent_id.as_deref(),
         )
-        .await?;
-        let Some(candidate) = candidates.get(parent_id).and_then(|list| {
-            list.iter()
-                .find(|c| c.library_id == library_id && c.media_type == "Season")
-        }) else {
-            return Ok(None);
-        };
-        return Ok(items::get_by_id(&state.db, candidate.version_id)
-            .await?
-            .filter(|row| row.series_id == Some(series_id))
-            .map(|row| row.id));
+        .await;
     }
     let existing =
         items::find_synthetic_season_by_number(&state.db, library_id, series_id, season.number)
@@ -1170,7 +1160,13 @@ async fn ensure_direct_episode_hierarchy(
                 .map(|n| format!("Season {n}"))
                 .unwrap_or_else(|| "Season Unknown".into())
         });
+        // The implicit (series, None) placeholder must leave a shared folder
+        // available for the prefetched season even when it arrives first.
+        let reserve_for_explicit = season.coordinate.as_ref().is_some_and(|key| {
+            key.1.is_none() && context.source_series_season_items.contains_key(key)
+        });
         let insert_season_path = if let Some(path) = season_folder_path.as_deref()
+            && !reserve_for_explicit
             && items::get_by_path_in_library(&state.db, library_id, path)
                 .await?
                 .is_none()
@@ -1493,6 +1489,37 @@ mod tests {
         let missing = EpisodeSeason::resolve(&json!({"ParentId": "missing"}), Some("s"), &context);
         assert_eq!(missing.prefetched(&context), None);
         assert_eq!(missing.cached_target(&context), None);
+    }
+
+    #[test]
+    fn mixed_unnumbered_parents_keep_separate_cache_entries_in_both_orders() {
+        let season = json!({"Type": "Season", "Id": "season-u", "SeriesId": "s"});
+        let implicit = json!({"SeriesId": "s", "ParentId": "s"});
+        let explicit = json!({"SeriesId": "s", "ParentId": "season-u"});
+        for order in [[&implicit, &explicit], [&explicit, &implicit]] {
+            let mut context = LibraryImportContext::default();
+            context.record_prefetched_hierarchy_item(season.clone());
+            for episode in order {
+                let resolved = EpisodeSeason::resolve(episode, Some("s"), &context);
+                assert_eq!(resolved.number, None);
+                assert_eq!(resolved.cached_target(&context), None);
+                let target = if episode == &explicit {
+                    assert_eq!(resolved.prefetched(&context), Some(&season));
+                    assert_eq!(hierarchy_target(&season, &context), None);
+                    12
+                } else {
+                    assert_eq!(resolved.prefetched(&context), None);
+                    11
+                };
+                record_episode_hierarchy_context(episode, Some(10), Some(target), &mut context);
+            }
+            let cached = |episode| {
+                EpisodeSeason::resolve(episode, Some("s"), &context).cached_target(&context)
+            };
+            assert_eq!(cached(&implicit), Some(11));
+            assert_eq!(cached(&explicit), Some(12));
+            assert_eq!(hierarchy_target(&season, &context), Some(12));
+        }
     }
 
     #[test]

@@ -4650,6 +4650,7 @@ mod lazy_tv {
         Existing,
         LockedCollision,
         TwoSeasons { numbered: bool },
+        MixedUnnumbered { explicit_first: bool },
         CancelPrefetch,
         FailPrefetch,
     }
@@ -4676,6 +4677,15 @@ mod lazy_tv {
             }
             if matches!(self.scenario, Scenario::Fresh | Scenario::LockedCollision) {
                 series["ImageTags"] = json!({"Logo": "corrupt"});
+            }
+            if matches!(self.scenario, Scenario::MixedUnnumbered { .. }) {
+                return vec![
+                    series,
+                    json!({
+                        "Id": "season-u", "Type": "Season", "SeriesId": "series-a",
+                        "Name": "Volume U", "Overview": "Explicit overview"
+                    }),
+                ];
             }
             if let Scenario::TwoSeasons { numbered } = self.scenario {
                 let mut items = vec![series];
@@ -4710,6 +4720,19 @@ mod lazy_tv {
         }
 
         fn episodes(&self) -> Vec<Value> {
+            if let Scenario::MixedUnnumbered { explicit_first } = self.scenario {
+                let order = if explicit_first { [2, 1] } else { [1, 2] };
+                return order
+                    .into_iter()
+                    .map(|n| {
+                        json!({
+                            "Id": format!("ep-{n}"), "Type": "Episode", "SeriesId": "series-a",
+                            "ParentId": if n == 1 { "series-a" } else { "season-u" },
+                            "IndexNumber": n, "Path": format!("/tv/A/Season 01/E{n}.mkv")
+                        })
+                    })
+                    .collect();
+            }
             if matches!(self.scenario, Scenario::TwoSeasons { .. }) {
                 // Share the folder so only ParentId identifies the season.
                 return (1..=2)
@@ -5186,6 +5209,66 @@ mod lazy_tv {
     #[ignore = "requires a disposable PostgreSQL 18 test database"]
     async fn explicit_parents_keep_unnumbered_seasons_distinct() {
         assert_distinct_seasons(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn mixed_unnumbered_parents_keep_the_same_seasons_in_both_orders() {
+        for explicit_first in [false, true] {
+            let f = Fixture::new(Scenario::MixedUnnumbered { explicit_first }).await;
+            let id = f.start().await;
+            let job = wait_for_job_done(&f.app, &f.token, &id).await;
+            assert_eq!(job["State"], "Completed", "{job}");
+            assert_eq!(job["Failed"], 0, "{job}");
+            assert_eq!(job["Imported"], 4, "{job}");
+            assert_eq!(f.hierarchy_counts().await, (3, 3));
+
+            let series = f.series().await;
+            let implicit = f.episode_at(series.library_id, 1).await;
+            let explicit = f.episode_at(series.library_id, 2).await;
+            let folder = f.root.path().join("A/Season 01");
+            assert_ne!(implicit.season_id, explicit.season_id);
+
+            // Repeat the lookup with both seasons present and no cache.
+            let lookup = async |server_id: &str, source_id: Option<&str>| {
+                items::MigrationMediaCandidate::find_unnumbered_season_id(
+                    &f.pool,
+                    series.library_id,
+                    series.id,
+                    server_id,
+                    source_id,
+                )
+                .await
+                .unwrap()
+            };
+            assert_eq!(lookup("another-server", Some("season-u")).await, None);
+            for (episode, source_id) in [(&implicit, None), (&explicit, Some("season-u"))] {
+                let season_id = lookup(&f.source.server_id, source_id).await.unwrap();
+                assert_eq!(episode.series_id, Some(series.id));
+                assert_eq!(episode.season_id, Some(season_id));
+                assert_eq!(episode.parent_id, Some(season_id));
+                assert_eq!(episode.parent_index_number, None);
+                let season = items::get_by_id(&f.pool, season_id).await.unwrap().unwrap();
+                assert_eq!(season.r#type, "Season");
+                assert_eq!(season.series_id, Some(series.id));
+                assert_eq!(season.parent_id, Some(series.id));
+                assert_eq!(season.index_number, None);
+                if let Some(pid) = source_id {
+                    assert_eq!(season.name, "Volume U");
+                    assert_eq!(season.overview.as_deref(), Some("Explicit overview"));
+                    assert_eq!(season.path.as_deref(), folder.to_str());
+                    assert_eq!(
+                        season.extra_data["LinlangEmbyImport"],
+                        json!({"ServerId": f.source.server_id, "ItemId": pid})
+                    );
+                } else {
+                    assert_eq!(season.name, "Season Unknown");
+                    assert_eq!(season.overview, None);
+                    assert_eq!(season.path, None);
+                    assert!(season.extra_data.get("LinlangEmbyImport").is_none());
+                }
+            }
+        }
     }
 
     #[tokio::test]
