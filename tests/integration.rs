@@ -40,6 +40,8 @@ mod misc_test;
 mod resilience_test;
 // CloudDrive2 companion integration
 mod clouddrive_test;
+// Direct-play and download redirects
+mod direct_link_test;
 // Emby-compatible Webhooks & Notifications
 mod webhooks_test;
 // Trakt & DuckLog bidirectional watch-tracking integration

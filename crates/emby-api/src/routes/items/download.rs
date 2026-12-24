@@ -1,11 +1,14 @@
 //! Direct item file download and remote STRM download relay.
 
+use std::net::SocketAddr;
+
 use axum::{
     body::Body,
-    extract::{Extension, Path, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{ConnectInfo, Extension, Path, State},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use emby_app::direct_link::DirectLinkRequestType;
 use emby_core::error::{AppError, AppResult};
 use emby_media::strm::{StrmRelayHandler, redact_media_url};
 
@@ -13,6 +16,7 @@ use super::dto::media_protocol_for_path;
 use super::query::parse_item_resource_id;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::routes::access::require_item_access;
+use crate::routes::direct_link::{DirectLinkRequest, try_direct_link_redirect};
 use crate::routes::range::{OUT_OF_RANGE_MESSAGE, RangeRequest, parse_range_request};
 use crate::state::ApiState;
 
@@ -21,27 +25,33 @@ use crate::state::ApiState;
 pub(super) async fn download_item(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
+    method: Method,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
 ) -> AppResult<Response> {
-    serve_item_file(state, auth, headers, id, true).await
+    serve_item_file(state, auth, method, headers, connect_info, id, true).await
 }
 
 pub(super) async fn file_item(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
+    method: Method,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
 ) -> AppResult<Response> {
     // `/Items/{Id}/File` is a content URL, not the policy-gated download
     // feature. Real Emby keeps it accessible when downloads are disabled.
-    serve_item_file(state, auth, headers, id, false).await
+    serve_item_file(state, auth, method, headers, connect_info, id, false).await
 }
 
 pub(super) async fn serve_item_file(
     state: ApiState,
     auth: AuthenticatedUser,
+    method: Method,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     id: String,
     enforce_download_policy: bool,
 ) -> AppResult<Response> {
@@ -67,6 +77,24 @@ pub(super) async fn serve_item_file(
     }
     let path = resolve_download_path(&row)
         .ok_or_else(|| AppError::NotFound("Item has no file path".into()))?;
+
+    if method == Method::GET
+        && let Some(response) = try_direct_link_redirect(
+            &state,
+            &auth,
+            &row,
+            &path,
+            DirectLinkRequest {
+                request_type: DirectLinkRequestType::Download,
+                headers: &headers,
+                connect_info,
+                play_session_id: None,
+            },
+        )
+        .await
+    {
+        return Ok(response);
+    }
 
     if is_remote_download_path(&path) {
         let download_name = safe_remote_download_filename(&row);

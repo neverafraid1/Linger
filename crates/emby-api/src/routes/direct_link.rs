@@ -1,14 +1,19 @@
-//! Administrator configuration and diagnostics for the external direct-link resolver.
+//! Direct-link redirects, administrator configuration and resolver diagnostics.
 
 use std::net::SocketAddr;
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{ConnectInfo, Extension, State},
-    http::HeaderMap,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
-use emby_app::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkContext, DirectLinkRequestType};
+pub use emby_app::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkConfig};
+use emby_app::direct_link::{
+    DirectLinkContext, DirectLinkRequestType, DirectLinkResolution, ResolvedDirectLink,
+};
 use emby_core::error::{AppError, AppResult};
 use emby_db::models::MediaItemRow;
 use emby_dto::admin::{
@@ -108,38 +113,136 @@ async fn test_resolve(
     require_admin(&auth)?;
     let request_type = parse_request_type(req.request_type.as_deref())?;
     let (path, item) = test_source(&state, &req).await?;
-    let item = item.as_ref();
-    let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let (client_ip, is_lan) = resolve_client_network(&state, &headers, peer_ip).await;
+    let request = DirectLinkRequest {
+        request_type,
+        headers: &headers,
+        connect_info,
+        play_session_id: None,
+    };
+    let ctx = build_context(&state, &auth, item.as_ref(), &path, request).await?;
+    Ok(Json(state.direct_link.test_resolve(ctx).await))
+}
+
+pub(crate) struct DirectLinkRequest<'a> {
+    pub request_type: DirectLinkRequestType,
+    pub headers: &'a HeaderMap,
+    pub connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    pub play_session_id: Option<&'a str>,
+}
+
+async fn build_context(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    item: Option<&MediaItemRow>,
+    path: &str,
+    request: DirectLinkRequest<'_>,
+) -> AppResult<DirectLinkContext> {
+    let peer_ip = request
+        .connect_info
+        .map(|Extension(ConnectInfo(addr))| addr.ip());
+    let (client_ip, is_lan) = resolve_client_network(state, request.headers, peer_ip).await;
     let username = if auth.user_id.is_nil() {
         // Server-wide admin API keys have no associated user row.
         "API Key".to_owned()
     } else {
-        emby_db::repo::users::get_by_id(&state.db, auth.user_id)
+        emby_db::repo::users::get_name_by_id(&state.db, auth.user_id)
             .await?
             .ok_or_else(|| AppError::Unauthorized("User no longer exists".into()))?
-            .name
     };
-    let ctx = DirectLinkContext {
-        request_type,
+    Ok(DirectLinkContext {
+        request_type: request.request_type,
         item_id: item.map(|row| row.id),
         item_name: item.map(|row| row.name.clone()),
         library_id: item.map(|row| row.library_id),
         user_id: auth.user_id,
         username,
-        path,
+        path: path.to_owned(),
         raw_path: item.and_then(|row| row.path.clone()),
         size: item.and_then(|row| row.size),
         container: item.and_then(|row| row.container.clone()),
         etag: item.and_then(|row| row.etag.clone()),
         client_ip,
         is_lan,
-        user_agent: header_value(&headers, &["User-Agent"]),
-        device_id: auth.device_id,
-        play_session_id: None,
-        range: header_value(&headers, &["Range"]),
+        user_agent: header_value(request.headers, &["User-Agent"]),
+        device_id: auth.device_id.clone(),
+        play_session_id: request.play_session_id.map(str::to_owned),
+        range: header_value(request.headers, &["Range"]),
+    })
+}
+
+/// Call only after authorizing access to the selected media source and operation.
+pub(crate) async fn try_direct_link_redirect(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    item: &MediaItemRow,
+    path: &str,
+    request: DirectLinkRequest<'_>,
+) -> Option<Response> {
+    let DirectLinkConfig {
+        enabled,
+        enable_for_download,
+        allow_fallback,
+        ..
+    } = state.direct_link.config();
+    let download = request.request_type == DirectLinkRequestType::Download;
+    if !enabled || (download && !enable_for_download) {
+        return None;
+    }
+    let ctx = match build_context(state, auth, Some(item), path, request).await {
+        Ok(ctx) => ctx,
+        Err(error) => return Some(error.into_response()),
     };
-    Ok(Json(state.direct_link.test_resolve(ctx).await))
+    resolution_response(state.direct_link.resolve(ctx).await, allow_fallback)
+}
+
+fn resolution_response(resolution: DirectLinkResolution, allow_fallback: bool) -> Option<Response> {
+    let (status, message) = match resolution {
+        DirectLinkResolution::Redirect(resolved) => {
+            let response = redirect_response(resolved);
+            if response.is_some() || allow_fallback {
+                return response;
+            }
+            (502, "Invalid direct-link response headers".into())
+        }
+        DirectLinkResolution::Rejected { status, message } => (status, message),
+        DirectLinkResolution::Disabled
+        | DirectLinkResolution::Skipped
+        | DirectLinkResolution::Fallback => return None,
+    };
+    Some(
+        (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            [(header::CONTENT_TYPE, "text/plain")],
+            message,
+        )
+            .into_response(),
+    )
+}
+
+fn redirect_response(resolved: ResolvedDirectLink) -> Option<Response> {
+    let mut location = HeaderValue::from_str(&resolved.url).ok()?;
+    location.set_sensitive(true);
+    let mut response = Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::LOCATION, location)
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .body(Body::empty())
+        .ok()?;
+    for (name, value) in resolved.headers {
+        let name = header::HeaderName::from_bytes(name.as_bytes()).ok()?;
+        let mut value = HeaderValue::from_str(&value).ok()?;
+        value.set_sensitive(true);
+        if response
+            .headers_mut()
+            .try_insert(name, value)
+            .ok()?
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(response)
 }
 
 async fn get_logs(
@@ -165,16 +268,37 @@ mod tests {
     use super::*;
     use crate::middleware::path_normalizer::canonicalize_emby_path;
     use axum::{
-        body::{Body, to_bytes},
-        http::{Method, Request, StatusCode},
+        body::to_bytes,
+        http::{Method, Request},
     };
-    use emby_app::direct_link::DirectLinkConfig;
     use emby_core::{config::AppConfig, state::AppState};
     use emby_media::transcode::TranscodeManager;
     use serde_json::{Value, json};
     use std::{collections::HashMap, net::IpAddr, sync::Arc};
     use tower::ServiceExt;
     use uuid::Uuid;
+
+    #[test]
+    fn invalid_redirect_headers_respect_fallback_policy() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (url, name, value) in [
+            ("https://cdn.example/file\r\n", "X-Test", "ok"),
+            ("https://cdn.example/file", "bad name", "ok"),
+            ("https://cdn.example/file", "X-Test", "bad\nvalue"),
+            ("https://cdn.example/file", "Location", "override"),
+        ] {
+            let resolution = DirectLinkResolution::Redirect(ResolvedDirectLink {
+                url: url.into(),
+                headers: vec![(name.into(), value.into())],
+            });
+            assert!(resolution_response(resolution.clone(), true).is_none());
+            let blocked = resolution_response(resolution, false).ok_or("expected rejection")?;
+            assert_eq!(blocked.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(blocked.headers()[header::CONTENT_TYPE], "text/plain");
+            assert!(!blocked.headers().contains_key(header::LOCATION));
+        }
+        Ok(())
+    }
 
     async fn test_router(is_admin: bool) -> AppResult<(Router, ApiState)> {
         let config = AppConfig {

@@ -1,13 +1,16 @@
 //! DynamicHlsService + VideoService + AudioService route handlers.
 
+use std::net::SocketAddr;
+
 use axum::{
     Router,
     body::Body,
-    extract::{Extension, OriginalUri, Path, Query, RawQuery, State},
+    extract::{ConnectInfo, Extension, OriginalUri, Path, Query, RawQuery, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
+use emby_app::direct_link::DirectLinkRequestType;
 use emby_core::error::{AppError, AppResult};
 use emby_media::{
     command::{HlsClock, TranscodeParams},
@@ -22,6 +25,7 @@ use crate::media_io::container_to_mime;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::access::require_item_media_source_access;
+use crate::routes::direct_link::{DirectLinkRequest, try_direct_link_redirect};
 use crate::routes::encoding::configured_software_encoder_settings;
 use crate::routes::range::{OUT_OF_RANGE_MESSAGE, RangeRequest, parse_range_request};
 use crate::routes::subtitles::{self, SubtitleRequest};
@@ -177,10 +181,23 @@ async fn video_stream(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
+    method: Method,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
-    let content_type = "video/mp4";
-    stream_item(&state, &auth, &id, q, "mp4", content_type, headers, false).await
+    stream_item(
+        &state,
+        &auth,
+        &id,
+        q,
+        "mp4",
+        "video/mp4",
+        method,
+        headers,
+        connect_info,
+        false,
+    )
+    .await
 }
 
 async fn video_stream_head(
@@ -205,7 +222,9 @@ async fn stream_container(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, container)): Path<(String, String)>,
     Query(q): Query<StreamQuery>,
+    method: Method,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     let content_type = container_to_mime(&container);
     stream_item(
@@ -215,7 +234,9 @@ async fn stream_container(
         q,
         &container,
         content_type,
+        method,
         headers,
+        connect_info,
         true,
     )
     .await
@@ -244,7 +265,9 @@ async fn video_stream_file(
     auth: Extension<AuthenticatedUser>,
     Path((id, stream_file_name)): Path<(String, String)>,
     Query(mut q): Query<StreamQuery>,
+    method: Method,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     let container = infer_stream_container(&stream_file_name, q.container.as_deref());
     if stream_file_name
@@ -253,7 +276,16 @@ async fn video_stream_file(
     {
         q.static_param = Some(true);
     }
-    stream_container(state, auth, Path((id, container)), Query(q), headers).await
+    stream_container(
+        state,
+        auth,
+        Path((id, container)),
+        Query(q),
+        method,
+        headers,
+        connect_info,
+    )
+    .await
 }
 
 async fn video_stream_file_head(
@@ -271,9 +303,23 @@ async fn audio_stream(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
+    method: Method,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
-    stream_item(&state, &auth, &id, q, "mp3", "audio/mpeg", headers, false).await
+    stream_item(
+        &state,
+        &auth,
+        &id,
+        q,
+        "mp3",
+        "audio/mpeg",
+        method,
+        headers,
+        connect_info,
+        false,
+    )
+    .await
 }
 
 async fn feature_policy_denial(
@@ -482,7 +528,9 @@ async fn stream_item(
     q: StreamQuery,
     container: &str,
     content_type: &str,
+    method: Method,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     explicit_container: bool,
 ) -> Response {
     let (item_id, row) =
@@ -501,6 +549,30 @@ async fn stream_item(
 
     // Check if direct play (static=true)
     if q.static_param.unwrap_or(false) {
+        // Axum also dispatches HEAD to GET for audio routes without a HEAD handler.
+        if method == Method::GET
+            && let Some(response) = try_direct_link_redirect(
+                state,
+                auth,
+                &row,
+                &path,
+                DirectLinkRequest {
+                    request_type: DirectLinkRequestType::Stream,
+                    headers: &headers,
+                    connect_info,
+                    play_session_id: q.play_session_id.as_deref(),
+                },
+            )
+            .await
+        {
+            if response.status() == StatusCode::FOUND && !is_remote_play_path(&path) {
+                state
+                    .clouddrive
+                    .mark_direct(&auth.session_id, &path, true)
+                    .await;
+            }
+            return response;
+        }
         let direct_content_type =
             direct_stream_content_type(&row, &path, content_type, explicit_container);
         if is_remote_play_path(&path) {
