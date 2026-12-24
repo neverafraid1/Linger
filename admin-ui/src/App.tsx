@@ -24,6 +24,7 @@ import MetadataManagerPage from './pages/MetadataManagerPage'
 import CollectionsPage from './pages/CollectionsPage'
 import EnhancementsPage from './pages/EnhancementsPage'
 import CloudDrivePage from './pages/CloudDrivePage'
+import DirectLinkPage from './pages/DirectLinkPage'
 import WebhooksPage from './pages/WebhooksPage'
 import ScrobbleProviderPage from './pages/ScrobbleProviderPage'
 import PlaybackStatsPage from './pages/PlaybackStatsPage'
@@ -99,6 +100,7 @@ export default function App() {
         <Route path="library-display" element={<LibraryDisplayPage />} />
         <Route path="enhancements" element={<RequireAdmin><EnhancementsPage /></RequireAdmin>} />
         <Route path="clouddrive" element={<RequireAdmin><CloudDrivePage /></RequireAdmin>} />
+        <Route path="direct-link" element={<RequireAdmin><DirectLinkPage /></RequireAdmin>} />
         <Route path="webhooks" element={<RequireAdmin><WebhooksPage /></RequireAdmin>} />
         <Route path="trakt" element={<ScrobbleProviderPage key="trakt" provider="trakt" />} />
         <Route path="ducklog" element={<ScrobbleProviderPage key="ducklog" provider="ducklog" />} />

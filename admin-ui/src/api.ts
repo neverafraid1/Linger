@@ -7,6 +7,11 @@ import type {
   CloudDriveConfigView,
   CloudDrivePathMapping,
   CloudDriveTestResult,
+  DirectLinkCacheClearResult,
+  DirectLinkConfigView,
+  DirectLinkLogEntry,
+  DirectLinkTestRequest,
+  DirectLinkTestResult,
   EmbyImportAccepted,
   EmbyImportJob,
   EmbyMigrationPreview,
@@ -32,6 +37,7 @@ import type {
   ScrobbleProviderId,
   ScrobbleStatus,
   UpdateCloudDriveConfigPayload,
+  UpdateDirectLinkConfigPayload,
   UpdateEnhancementsRequest,
   UpdateMetadataProviderSettingsPayload,
   UpdatePlaybackStatsSettingsPayload,
@@ -177,6 +183,11 @@ export interface SystemInfo {
   HasUpdateAvailable?: boolean
   OperatingSystemDisplayName?: string
   CanSelfRestart?: boolean
+}
+
+export function formatVersionBadge(version: string): string {
+  const normalized = version.trim().replace(/^v+/i, '')
+  return normalized ? `v${normalized}` : ''
 }
 
 export interface CloudDrivePathMappings {
@@ -1256,6 +1267,16 @@ export const api = {
   getCloudDriveStatus: noBody<CloudDriveMonitorStatus>('GET', '/CloudDrive/Status'),
 
   getCloudDrivePrefetchStatus: noBody<CloudDrivePrefetchStatus>('GET', '/CloudDrive/PrefetchStatus'),
+
+  getDirectLinkConfig: noBody<DirectLinkConfigView>('GET', '/Linlang/DirectLink/Config'),
+
+  updateDirectLinkConfig: postBody<UpdateDirectLinkConfigPayload, DirectLinkConfigView>('/Linlang/DirectLink/Config'),
+
+  testDirectLink: postBody<DirectLinkTestRequest, DirectLinkTestResult>('/Linlang/DirectLink/Test'),
+
+  getDirectLinkLogs: noBody<DirectLinkLogEntry[]>('GET', '/Linlang/DirectLink/Logs'),
+
+  clearDirectLinkCache: noBody<DirectLinkCacheClearResult>('POST', '/Linlang/DirectLink/Cache/Clear'),
 
   getNotificationTypes: noBody<NotificationCategoryInfo[]>('GET', '/Notifications/Types'),
 

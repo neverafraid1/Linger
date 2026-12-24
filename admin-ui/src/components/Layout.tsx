@@ -12,6 +12,7 @@ import {
   Home,
   KeyRound,
   LayoutDashboard,
+  Link2,
   ListOrdered,
   ListVideo,
   LogOut,
@@ -30,7 +31,7 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { api, type User } from '../api'
+import { api, formatVersionBadge, type User } from '../api'
 import linlangMark from '../assets/linlang-mark.svg'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
@@ -99,6 +100,7 @@ const navGroups: NavGroup[] = [
     items: [
       { to: '/enhancements', label: '媒体增强', icon: Zap, adminOnly: true },
       { to: '/clouddrive', label: 'CloudDrive2', icon: Cloud, adminOnly: true },
+      { to: '/direct-link', label: '302 直链', icon: Link2, adminOnly: true },
       { to: '/webhooks', label: 'Webhooks', icon: Webhook, adminOnly: true },
       { to: '/ducklog', label: 'DuckLog', icon: DuckIcon },
       { to: '/trakt', label: 'Trakt', icon: Clapperboard },
@@ -233,6 +235,7 @@ export default function Layout() {
   }
 
   const userName = currentUser?.Name || '用户'
+  const versionBadge = formatVersionBadge(serverVersion)
 
   return (
     <div className="flex h-screen overflow-hidden bg-canvas text-ink">
@@ -258,8 +261,8 @@ export default function Layout() {
             <img src={linlangMark} alt="Linlang" className="h-7 w-7 shrink-0 rounded-lg" />
             <div className="flex items-baseline gap-1.5 min-w-0">
               <span className="text-[15px] font-bold tracking-tight text-ink">Linlang</span>
-              {serverVersion && (
-                <span className="font-mono text-[11px] text-ink-faint truncate">v{serverVersion}</span>
+              {versionBadge && (
+                <span className="font-mono text-[11px] text-ink-faint truncate">{versionBadge}</span>
               )}
             </div>
           </button>
