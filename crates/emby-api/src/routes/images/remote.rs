@@ -1,4 +1,5 @@
 use super::*;
+use crate::routes::access::require_admin;
 
 async fn save_uploaded_image(
     state: &ApiState,
@@ -8,9 +9,7 @@ async fn save_uploaded_image(
     index: Option<i32>,
     body: &[u8],
 ) -> AppResult<StatusCode> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(auth)?;
     let owner = resolve_image_owner_from_str(state, id).await?;
     let body = decode_uploaded_image_body(body)?;
     save_image_bytes(
@@ -34,9 +33,7 @@ async fn delete_owned_image(
     image_type: &str,
     index: Option<i32>,
 ) -> AppResult<StatusCode> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(auth)?;
     let owner = resolve_image_owner_from_str(state, id).await?;
     delete_image_rows(
         state,
@@ -99,9 +96,7 @@ pub(super) async fn update_image_index(
     Path((id, image_type, index)): Path<(String, String, i32)>,
     Query(q): Query<ImageIndexQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let request_id = parse_image_owner_id(&id)?;
     let owner = resolve_image_owner_result(&state, request_id).await?;
     let image_type = canonical_image_type(&image_type);
@@ -127,9 +122,7 @@ pub(super) async fn update_image_from_url(
     Path((id, image_type, index)): Path<(String, String, i32)>,
     Query(q): Query<ImageUrlQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let owner = resolve_image_owner_from_str(&state, &id).await?;
     save_remote_image(
         &state,
@@ -451,8 +444,8 @@ pub(super) async fn get_remote_image(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<RemoteImageQuery>,
 ) -> Response {
-    if !auth.is_admin {
-        return AppError::Forbidden("Admin access required".into()).into_response();
+    if let Err(error) = require_admin(&auth) {
+        return error.into_response();
     }
     let url = match q.image_url {
         Some(u) if !u.trim().is_empty() => u,

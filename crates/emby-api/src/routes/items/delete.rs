@@ -20,10 +20,10 @@ use std::{
 };
 use uuid::Uuid;
 
-use super::query::{csv_media_ids, parse_item_resource_id};
+use super::query::{BulkMediaIdsQuery, csv_media_ids, parse_item_resource_id};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
-use crate::routes::access::{policy_denied_user_name, require_item_access};
+use crate::routes::access::{emby_object_ref_error, policy_denied_user_name, require_item_access};
 use crate::state::ApiState;
 
 pub(super) async fn require_content_deletion(
@@ -510,10 +510,7 @@ pub(super) async fn get_delete_info(
     let uid = parse_item_resource_id(&id)?;
     let row = emby_db::repo::items::get_by_id(&state.db, uid)
         .await?
-        .ok_or_else(|| AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Object reference not set to an instance of an object.".into(),
-        })?;
+        .ok_or_else(emby_object_ref_error)?;
     require_item_access(&state, auth.user_id, uid).await?;
     let paths = item_tree_paths(&state, uid, row.is_folder, row.path.as_deref()).await?;
     Ok(Json(json!({ "Paths": paths })))
@@ -521,16 +518,10 @@ pub(super) async fn get_delete_info(
 
 // ── 批量删除 ──────────────────────────────────────────────────
 
-#[derive(serde::Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-pub(super) struct BulkDeleteQuery {
-    pub(super) ids: Option<String>,
-}
-
 pub(super) async fn bulk_delete_items(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<BulkDeleteQuery>,
+    Query(q): Query<BulkMediaIdsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let ids = csv_media_ids(q.ids.as_deref())?;
     for id in ids {
@@ -542,7 +533,7 @@ pub(super) async fn bulk_delete_items(
 pub(super) async fn bulk_delete_items_post(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(query): Query<BulkDeleteQuery>,
+    Query(query): Query<BulkMediaIdsQuery>,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
     let ids = if body.is_empty() {

@@ -901,6 +901,12 @@ pub struct LibraryScanRequest {
     pub completion: oneshot::Sender<Result<(), String>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchSortFlags {
+    pub enable_chinese_search: bool,
+    pub enable_pinyin_sort: bool,
+}
+
 /// Extended state used by all emby-api route handlers.
 /// Wraps the core AppState and adds the TranscodeManager.
 #[derive(Clone)]
@@ -1012,6 +1018,14 @@ pub struct ApiState {
 }
 
 impl ApiState {
+    pub(crate) async fn search_sort_flags(&self) -> SearchSortFlags {
+        let config = self.runtime_config.read().await;
+        SearchSortFlags {
+            enable_chinese_search: config.enhancements.enable_chinese_search,
+            enable_pinyin_sort: config.enhancements.enable_pinyin_sort,
+        }
+    }
+
     pub fn new(inner: AppState, transcode_manager: Arc<TranscodeManager>) -> Self {
         Self {
             inner,

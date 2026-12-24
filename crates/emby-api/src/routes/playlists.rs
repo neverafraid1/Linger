@@ -15,10 +15,10 @@ use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::access::visible_library_ids;
+use crate::routes::access::{emby_guid_format_error, emby_object_ref_error, visible_library_ids};
 use crate::routes::items::{
     ItemProjection, attach_tv_folder_metadata_for_projection, attach_user_data_to_items,
-    project_item_dto_with_image_options, row_to_dto_with_server_id,
+    get_instant_mix, project_item_dto_with_image_options, row_to_dto_with_server_id,
 };
 use crate::state::ApiState;
 use emby_dto::misc::{AddToPlaylistResult, PlaylistCreationResult};
@@ -26,7 +26,7 @@ use emby_dto::misc::{AddToPlaylistResult, PlaylistCreationResult};
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/Playlists", post(create_playlist))
-        .route("/Playlists/{id}/InstantMix", get(get_playlist_instant_mix))
+        .route("/Playlists/{id}/InstantMix", get(get_instant_mix))
         .route(
             "/Playlists/{id}/Items",
             get(get_playlist_items)
@@ -47,29 +47,11 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
-async fn get_playlist_instant_mix(Path(id): Path<String>) -> AppResult<impl IntoResponse> {
-    if !is_well_formed_media_id(&id) {
-        return Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        });
-    }
-    // See /Items/{Id}/InstantMix: an unknown but well-formed ID is not an
-    // error when no mix provider returns candidates.
-    Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })))
-}
-
 fn parse_playlist_id(id: &str) -> AppResult<i64> {
     if !is_well_formed_media_id(id) {
-        return Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        });
+        return Err(emby_guid_format_error());
     }
-    parse_media_id(id).ok_or_else(|| AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Object reference not set to an instance of an object.".into(),
-    })
+    parse_media_id(id).ok_or_else(emby_object_ref_error)
 }
 
 async fn require_playlist_access(
@@ -79,10 +61,7 @@ async fn require_playlist_access(
 ) -> AppResult<emby_db::models::PlaylistRow> {
     let row = emby_db::repo::playlists::get_by_id(&state.db, id)
         .await?
-        .ok_or_else(|| AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Object reference not set to an instance of an object.".into(),
-        })?;
+        .ok_or_else(emby_object_ref_error)?;
     if !auth.is_admin && auth.user_id != row.user_id {
         return Err(AppError::Forbidden(
             "Cannot access another user's playlist".into(),
@@ -557,10 +536,7 @@ async fn parse_playlist_item_ids(state: &ApiState, value: Option<&str>) -> AppRe
         .filter(|raw| !raw.is_empty())
     {
         if !is_well_formed_media_id(raw) {
-            return Err(AppError::PlainText {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: "Unrecognized Guid format.".into(),
-            });
+            return Err(emby_guid_format_error());
         }
         if let Some(id) = parse_media_id(raw) {
             requested.push(id);

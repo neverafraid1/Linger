@@ -362,29 +362,36 @@ async fn query_log_files(
     Ok(Json(json!({ "Items": items, "TotalRecordCount": total })))
 }
 
+async fn open_log_file(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    name: &str,
+) -> AppResult<tokio::fs::File> {
+    require_server_feature(state, auth, "ManageServer").await?;
+    let safe_name = validate_log_name(name)?;
+    let log_path = state.config.data_dir.join("logs").join(safe_name);
+    tokio::fs::File::open(log_path).await.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            AppError::NotFound(format!("Log file '{safe_name}' not found"))
+        } else {
+            AppError::InternalError(format!("Cannot read log file '{safe_name}': {error}"))
+        }
+    })
+}
+
 /// GET /System/Logs/{Name} — 返回日志文件内容（纯文本）
 async fn get_log_by_name(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
-    let safe_name = validate_log_name(&name)?;
-    let log_path = state.config.data_dir.join("logs").join(safe_name);
-    match tokio::fs::File::open(&log_path).await {
-        Ok(file) => Ok((
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            axum::body::Body::from_stream(ReaderStream::new(file)),
-        )
-            .into_response()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(AppError::NotFound(
-            format!("Log file '{safe_name}' not found"),
-        )),
-        Err(error) => Err(AppError::InternalError(format!(
-            "Cannot read log file '{safe_name}': {error}"
-        ))),
-    }
+    let file = open_log_file(&state, &auth, &name).await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        axum::body::Body::from_stream(ReaderStream::new(file)),
+    )
+        .into_response())
 }
 
 /// Streams appended log lines after the client has loaded its initial history.
@@ -870,7 +877,7 @@ fn normalize_mac_address(value: &str) -> Option<String> {
     Some(normalized.to_ascii_uppercase())
 }
 
-async fn require_server_feature(
+pub(crate) async fn require_server_feature(
     state: &ApiState,
     auth: &AuthenticatedUser,
     feature: &str,
@@ -1086,6 +1093,26 @@ async fn get_metadata_provider_settings(
     }))
 }
 
+fn stage_bounded_i64(
+    body: &Value,
+    db_updates: &mut Vec<(&'static str, Option<String>)>,
+    key: &'static str,
+    field: &str,
+    min: i64,
+    max: i64,
+) -> AppResult<Option<i64>> {
+    let Some(value) = body.get(field).and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    if !(min..=max).contains(&value) {
+        return Err(AppError::ValidationError(format!(
+            "{field} must be between {min} and {max}"
+        )));
+    }
+    db_updates.push((key, Some(value.to_string())));
+    Ok(Some(value))
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "subproject-3: decompose into emby-app"
@@ -1160,81 +1187,67 @@ async fn update_configuration(
         None => None,
     };
 
-    let parse_bounded_i64 = |field: &str, min: i64, max: i64| -> AppResult<Option<i64>> {
-        match body.get(field).and_then(Value::as_i64) {
-            Some(value) if (min..=max).contains(&value) => Ok(Some(value)),
-            Some(_) => Err(AppError::ValidationError(format!(
-                "{field} must be between {min} and {max}"
-            ))),
-            None => Ok(None),
-        }
-    };
-
-    let max_concurrent_transcodes_update = parse_bounded_i64(
+    let max_concurrent_transcodes_update = stage_bounded_i64(
+        &body,
+        &mut db_updates,
+        "max_concurrent_transcodes",
         "MaxConcurrentTranscodes",
         1,
         MAX_CONCURRENT_TRANSCODES_LIMIT as i64,
     )?
-    .map(|value| {
-        db_updates.push(("max_concurrent_transcodes", Some(value.to_string())));
-        value as usize
-    });
-
-    let image_render_concurrency_update = parse_bounded_i64(
+    .map(|value| value as usize);
+    let image_render_concurrency_update = stage_bounded_i64(
+        &body,
+        &mut db_updates,
+        "image_render_concurrency",
         "ImageRenderConcurrency",
         1,
         MAX_IMAGE_RENDER_CONCURRENCY as i64,
     )?
-    .map(|value| {
-        db_updates.push(("image_render_concurrency", Some(value.to_string())));
-        value as usize
-    });
-
-    let item_detail_cache_limit_update = parse_bounded_i64(
+    .map(|value| value as usize);
+    let item_detail_cache_limit_update = stage_bounded_i64(
+        &body,
+        &mut db_updates,
+        "item_detail_cache_limit",
         "ItemDetailCacheLimit",
         MIN_ITEM_DETAIL_CACHE_LIMIT as i64,
         MAX_ITEM_DETAIL_CACHE_LIMIT as i64,
     )?
-    .map(|value| {
-        db_updates.push(("item_detail_cache_limit", Some(value.to_string())));
-        value as usize
-    });
-
-    let item_dto_concurrency_update =
-        parse_bounded_i64("ItemDtoConcurrency", 1, MAX_ITEM_DTO_CONCURRENCY as i64)?.map(|value| {
-            db_updates.push(("item_dto_concurrency", Some(value.to_string())));
-            value as usize
-        });
-
-    let password_verification_concurrency_update = parse_bounded_i64(
+    .map(|value| value as usize);
+    let item_dto_concurrency_update = stage_bounded_i64(
+        &body,
+        &mut db_updates,
+        "item_dto_concurrency",
+        "ItemDtoConcurrency",
+        1,
+        MAX_ITEM_DTO_CONCURRENCY as i64,
+    )?
+    .map(|value| value as usize);
+    let password_verification_concurrency_update = stage_bounded_i64(
+        &body,
+        &mut db_updates,
+        "password_verification_concurrency",
         "PasswordVerificationConcurrency",
         1,
         MAX_PASSWORD_VERIFICATION_CONCURRENCY as i64,
     )?
-    .map(|value| {
-        db_updates.push(("password_verification_concurrency", Some(value.to_string())));
-        value as usize
-    });
-
-    if let Some(value) = parse_bounded_i64(
+    .map(|value| value as usize);
+    stage_bounded_i64(
+        &body,
+        &mut db_updates,
+        "database_max_connections",
         "DatabaseMaxConnections",
         i64::from(MIN_DATABASE_MAX_CONNECTIONS),
         i64::from(MAX_DATABASE_MAX_CONNECTIONS),
-    )? {
-        db_updates.push(("database_max_connections", Some(value.to_string())));
-    }
-
-    if let Some(retention_days) = body
-        .get("LogFileRetentionDays")
-        .and_then(|value| value.as_i64())
-    {
-        if !(1..=90).contains(&retention_days) {
-            return Err(AppError::ValidationError(
-                "LogFileRetentionDays must be between 1 and 90".into(),
-            ));
-        }
-        db_updates.push(("log_file_retention_days", Some(retention_days.to_string())));
-    }
+    )?;
+    stage_bounded_i64(
+        &body,
+        &mut db_updates,
+        "log_file_retention_days",
+        "LogFileRetentionDays",
+        1,
+        90,
+    )?;
 
     let http_proxy_update = match body.get("HttpProxy").and_then(|v| v.as_str()) {
         Some(proxy) => {
@@ -1325,40 +1338,24 @@ async fn update_configuration(
             None => None,
         };
 
-    let scan_delete_protect_min_items_update = match body
-        .get("ScanDeleteProtectMinItems")
-        .and_then(Value::as_i64)
-    {
-        Some(value) => {
-            if !(0..=1_000_000).contains(&value) {
-                return Err(AppError::ValidationError(
-                    "ScanDeleteProtectMinItems must be between 0 and 1000000".into(),
-                ));
-            }
-            db_updates.push(("scan_delete_protect_min_items", Some(value.to_string())));
-            Some(value as usize)
-        }
-        None => None,
-    };
-
-    let scan_delete_protect_max_ratio_update = match body
-        .get("ScanDeleteProtectMaxRatioPercent")
-        .and_then(Value::as_i64)
-    {
-        Some(value) => {
-            if !(0..=100).contains(&value) {
-                return Err(AppError::ValidationError(
-                    "ScanDeleteProtectMaxRatioPercent must be between 0 and 100".into(),
-                ));
-            }
-            db_updates.push((
-                "scan_delete_protect_max_ratio_percent",
-                Some(value.to_string()),
-            ));
-            Some(value as u8)
-        }
-        None => None,
-    };
+    let scan_delete_protect_min_items_update = stage_bounded_i64(
+        &body,
+        &mut db_updates,
+        "scan_delete_protect_min_items",
+        "ScanDeleteProtectMinItems",
+        0,
+        1_000_000,
+    )?
+    .map(|value| value as usize);
+    let scan_delete_protect_max_ratio_update = stage_bounded_i64(
+        &body,
+        &mut db_updates,
+        "scan_delete_protect_max_ratio_percent",
+        "ScanDeleteProtectMaxRatioPercent",
+        0,
+        100,
+    )?
+    .map(|value| value as u8);
 
     save_str!("ui_culture", "UICulture");
     save_str!("login_disclaimer", "LoginDisclaimer");
@@ -1847,24 +1844,7 @@ async fn get_log_lines(
     axum::extract::Path(name): axum::extract::Path<String>,
     Query(q): Query<LogLinesQuery>,
 ) -> AppResult<impl IntoResponse> {
-    require_server_feature(&state, &auth, "ManageServer").await?;
-    let safe_name = validate_log_name(&name)?;
-    let log_path = state.config.data_dir.join("logs").join(safe_name);
-
-    let file = match tokio::fs::File::open(&log_path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(AppError::NotFound(format!(
-                "Log file '{safe_name}' not found"
-            )));
-        }
-        Err(error) => {
-            return Err(AppError::InternalError(format!(
-                "Cannot read log file '{safe_name}': {error}"
-            )));
-        }
-    };
-
+    let file = open_log_file(&state, &auth, &name).await?;
     let start = q.start_index.unwrap_or(0).max(0) as usize;
     // Emby reports the total line count by default but returns no line bodies
     // until the caller explicitly asks for a Limit.
@@ -1873,7 +1853,7 @@ async fn get_log_lines(
     let mut total = 0_i64;
     let mut reader = BufReader::new(file).lines();
     while let Some(line) = reader.next_line().await.map_err(|error| {
-        AppError::InternalError(format!("Cannot read log file '{safe_name}': {error}"))
+        AppError::InternalError(format!("Cannot read log file '{name}': {error}"))
     })? {
         if total >= start as i64 && lines.len() < limit {
             lines.push(line);
@@ -2163,8 +2143,9 @@ mod tests {
         config_section_defaults, config_section_setting_key, config_value_matches_default,
         default_library_options, effective_library_options, endpoint_info, ip_matches_network,
         normalize_mac_address, resolved_hardware_acceleration_setting,
-        server_feature_denied_message,
+        server_feature_denied_message, stage_bounded_i64,
     };
+    use emby_core::error::AppError;
     use serde_json::json;
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
@@ -2216,6 +2197,40 @@ mod tests {
                 )
             ])),
             "vaapi"
+        );
+    }
+
+    #[test]
+    fn bounded_settings_stage_only_valid_integers() {
+        let mut updates = Vec::new();
+        for body in [json!({}), json!({"Limit": "10"}), json!({"Limit": 1.5})] {
+            assert!(matches!(
+                stage_bounded_i64(&body, &mut updates, "limit", "Limit", 1, 90),
+                Ok(None)
+            ));
+        }
+        for value in [0, 91] {
+            let body = json!({"Limit": value});
+            assert!(matches!(
+                stage_bounded_i64(&body, &mut updates, "limit", "Limit", 1, 90),
+                Err(AppError::ValidationError(message))
+                    if message == "Limit must be between 1 and 90"
+            ));
+        }
+        assert!(updates.is_empty());
+        for value in [1_i64, 90] {
+            let body = json!({"Limit": value});
+            assert!(matches!(
+                stage_bounded_i64(&body, &mut updates, "limit", "Limit", 1, 90),
+                Ok(Some(staged)) if staged == value
+            ));
+        }
+        assert_eq!(
+            updates,
+            vec![
+                ("limit", Some("1".to_string())),
+                ("limit", Some("90".to_string())),
+            ]
         );
     }
 

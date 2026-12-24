@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::middleware::auth::AuthenticatedUser;
+use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -43,9 +44,7 @@ async fn validate_path(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<ValidatePathBody>,
 ) -> AppResult<Response> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let Some(path) = body.path.as_deref() else {
         return Ok(object_reference_not_set_response());
     };
@@ -154,9 +153,7 @@ async fn verify_path_writable(
 }
 
 async fn get_default_browser(Extension(auth): Extension<AuthenticatedUser>) -> AppResult<Response> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     Ok(json_text_response("{}"))
 }
 
@@ -172,9 +169,7 @@ async fn list_directory(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DirectoryQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let Some(path) = q.path.as_deref() else {
         return Ok(missing_path_response());
     };
@@ -191,9 +186,7 @@ async fn list_directory_post(
     Query(q): Query<DirectoryQuery>,
     Json(body): Json<DirectoryQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let Some(path) = q.path.as_deref().or(body.path.as_deref()) else {
         return Ok(missing_path_response());
     };
@@ -285,9 +278,7 @@ async fn list_network_shares(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ParentPathQuery>,
 ) -> AppResult<Response> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let Some(path) = q.path.as_deref() else {
         return Ok(object_reference_not_set_response());
     };
@@ -303,9 +294,7 @@ async fn list_network_shares(
 }
 
 async fn list_drives(Extension(auth): Extension<AuthenticatedUser>) -> AppResult<Response> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     // Return root on Unix, common drives on Windows
     let drives = if cfg!(windows) {
         vec![
@@ -328,9 +317,7 @@ async fn get_parent_path(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ParentPathQuery>,
 ) -> AppResult<Response> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let Some(path) = q.path.as_deref() else {
         return Ok(object_reference_not_set_response());
     };
@@ -347,9 +334,7 @@ async fn get_parent_path(
 async fn list_network_devices(
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<Response> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     Ok(json_text_response("[]"))
 }
 

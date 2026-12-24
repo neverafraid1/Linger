@@ -720,6 +720,26 @@ pub(super) fn session_row_to_emby_json(
     session
 }
 
+pub(crate) async fn load_now_playing_items(
+    state: &ApiState,
+    rows: &[emby_db::models::SessionRow],
+) -> AppResult<HashMap<i64, emby_db::models::MediaItemRow>> {
+    let item_ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|row| row.now_playing_item_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if item_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(emby_db::repo::items::get_by_ids(&state.db, &item_ids)
+        .await?
+        .into_iter()
+        .map(|item| (item.id, item))
+        .collect())
+}
+
 pub(super) async fn session_rows_to_emby_json(
     state: &ApiState,
     rows: &[emby_db::models::SessionRow],
@@ -730,21 +750,7 @@ pub(super) async fn session_rows_to_emby_json(
         .into_iter()
         .collect::<HashMap<_, _>>();
 
-    let item_ids: Vec<i64> = rows
-        .iter()
-        .filter_map(|row| row.now_playing_item_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let now_playing_items = if item_ids.is_empty() {
-        HashMap::new()
-    } else {
-        emby_db::repo::items::get_by_ids(&state.db, &item_ids)
-            .await?
-            .into_iter()
-            .map(|item| (item.id, item))
-            .collect()
-    };
+    let now_playing_items = load_now_playing_items(state, rows).await?;
 
     let device_ids: Vec<String> = rows
         .iter()

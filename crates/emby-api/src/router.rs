@@ -315,7 +315,7 @@ fn emby_file_not_found_response_for_method(path: &str, is_head: bool) -> Respons
     Response::from_parts(parts, Body::empty())
 }
 
-async fn fallback_handler(OriginalUri(uri): OriginalUri, method: Method) -> Response {
+pub(crate) async fn fallback_handler(OriginalUri(uri): OriginalUri, method: Method) -> Response {
     if method == Method::HEAD {
         emby_file_not_found_head_response(uri.path())
     } else {

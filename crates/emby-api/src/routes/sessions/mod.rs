@@ -22,10 +22,11 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{parse_media_id, resolve_media_item_id_cached};
 use crate::routes::access::require_item_access;
 use crate::routes::activity;
+use crate::routes::devices::admin_page_window;
 use crate::routes::ensure_json_object;
 use crate::routes::items::row_to_dto_with_server_id;
 use crate::routes::library::emby_date;
-use crate::state::ApiState;
+use crate::state::{ApiState, PlaybackReportKind};
 use emby_dto::session::{PlaybackProgressInfo, QueueItem};
 
 pub(crate) use emby_app::types::EMBY_COMPAT_VERSION;
@@ -49,7 +50,7 @@ use playstate::*;
 use runtime::*;
 
 pub(crate) use playstate::build_user_item_data_json;
-pub(crate) use runtime::{session_player_state, subscribe_sessions};
+pub(crate) use runtime::{load_now_playing_items, session_player_state, subscribe_sessions};
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -82,8 +83,14 @@ pub fn router() -> Router<ApiState> {
         .route("/Auth/Keys/{key}/Delete", post(delete_api_key))
         .route("/Auth/Providers", get(list_auth_providers))
         // PlaystateService
-        .route("/Sessions/Playing", post(report_playback_started))
-        .route("/Sessions/Playing/Progress", post(report_playback_progress))
+        .route(
+            "/Sessions/Playing",
+            playback_report(PlaybackReportKind::Start),
+        )
+        .route(
+            "/Sessions/Playing/Progress",
+            playback_report(PlaybackReportKind::Progress),
+        )
         .route("/Sessions/Playing/Ping", post(ping_playback))
         .route("/Sessions/Playing/Stopped", post(report_playback_stopped))
         .route(
@@ -96,7 +103,7 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Users/{user_id}/PlayingItems/{id}",
-            post(report_user_playing).delete(report_user_stopped),
+            legacy_playback_report(PlaybackReportKind::Start).delete(report_user_stopped),
         )
         .route(
             "/Users/{user_id}/PlayingItems/{id}/Delete",
@@ -104,7 +111,7 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Users/{user_id}/PlayingItems/{id}/Progress",
-            post(report_user_progress),
+            legacy_playback_report(PlaybackReportKind::Progress),
         )
         .route(
             "/Users/{user_id}/Items/{id}/UserData",

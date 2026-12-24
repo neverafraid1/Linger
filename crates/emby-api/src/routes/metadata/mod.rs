@@ -24,7 +24,9 @@ use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::access::require_item_access;
+use crate::routes::access::{
+    emby_guid_format_error, emby_object_ref_error, require_admin, require_item_access,
+};
 use crate::routes::images::save_remote_image;
 use crate::state::ApiState;
 
@@ -307,7 +309,7 @@ pub(super) async fn require_metadata_read_resource(
 ) -> AppResult<MetadataReadResource> {
     find_metadata_read_resource(state, auth, id)
         .await?
-        .ok_or_else(metadata_object_reference_error)
+        .ok_or_else(emby_object_ref_error)
 }
 
 pub(super) fn parse_metadata_read_resource_id(id: &str) -> AppResult<Option<i64>> {
@@ -317,21 +319,7 @@ pub(super) fn parse_metadata_read_resource_id(id: &str) -> AppResult<Option<i64>
     if is_well_formed_media_id(id) {
         return Ok(None);
     }
-    Err(metadata_guid_error())
-}
-
-pub(super) fn metadata_guid_error() -> AppError {
-    AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Unrecognized Guid format.".into(),
-    }
-}
-
-pub(super) fn metadata_object_reference_error() -> AppError {
-    AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Object reference not set to an instance of an object.".into(),
-    }
+    Err(emby_guid_format_error())
 }
 
 pub(super) fn metadata_requested_item_not_found_error() -> AppError {
@@ -342,21 +330,44 @@ pub(super) fn metadata_requested_item_not_found_error() -> AppError {
 }
 
 pub(super) fn parse_metadata_download_resource_id(id: &str) -> AppResult<i64> {
-    if let Some(item_id) = parse_media_id(id) {
-        return Ok(item_id);
-    }
-    if is_well_formed_media_id(id) {
-        return Err(metadata_requested_item_not_found_error());
-    }
-    Err(metadata_guid_error())
+    parse_metadata_read_resource_id(id)?.ok_or_else(metadata_requested_item_not_found_error)
 }
 
 pub(super) fn parse_metadata_apply_resource_id(id: &str) -> AppResult<i64> {
-    if let Some(item_id) = parse_media_id(id) {
-        return Ok(item_id);
-    }
-    if is_well_formed_media_id(id) {
-        return Err(metadata_object_reference_error());
-    }
-    Err(metadata_guid_error())
+    parse_metadata_read_resource_id(id)?.ok_or_else(emby_object_ref_error)
+}
+
+fn broadcast_refresh_failure(state: &ApiState, item_id: i64, error: &impl std::fmt::Display) {
+    state.broadcast_admin_ws(WsMessage {
+        message_type: "MetadataRefreshCompleted".into(),
+        data: json!({
+            "ItemId": item_id.to_string(),
+            "Status": "Failed",
+            "Error": error.to_string(),
+        }),
+        message_id: Uuid::new_v4().to_string(),
+    });
+}
+
+fn broadcast_refresh_success(state: &ApiState, item_id: i64, updated_ids: &[String]) {
+    state.broadcast_ws(WsMessage {
+        message_type: "LibraryChanged".into(),
+        data: json!({
+            "ItemsAdded": [],
+            "ItemsRemoved": [],
+            "ItemsUpdated": updated_ids,
+            "FoldersAddedTo": [],
+            "FoldersRemovedFrom": [],
+            "IsEmpty": false,
+        }),
+        message_id: Uuid::new_v4().to_string(),
+    });
+    state.broadcast_admin_ws(WsMessage {
+        message_type: "MetadataRefreshCompleted".into(),
+        data: json!({
+            "ItemId": item_id.to_string(),
+            "Status": "Completed",
+        }),
+        message_id: Uuid::new_v4().to_string(),
+    });
 }

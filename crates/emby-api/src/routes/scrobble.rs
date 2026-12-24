@@ -62,19 +62,15 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
-fn parse_provider(raw: &str) -> AppResult<ScrobbleProvider> {
-    ScrobbleProvider::parse(raw)
-        .ok_or_else(|| AppError::NotFound(format!("Unknown scrobble provider '{raw}'")))
-}
-
-/// Requires an interactive logged-in user session (rejects API keys and nil user).
-fn require_interactive_user(auth: &AuthenticatedUser) -> AppResult<Uuid> {
+fn scrobble_context(raw: &str, auth: &AuthenticatedUser) -> AppResult<(ScrobbleProvider, Uuid)> {
+    let provider = ScrobbleProvider::parse(raw)
+        .ok_or_else(|| AppError::NotFound(format!("Unknown scrobble provider '{raw}'")))?;
     if auth.is_api_key || auth.user_id.is_nil() {
         return Err(AppError::Forbidden(
             "Scrobble integration requires an interactive user login".into(),
         ));
     }
-    Ok(auth.user_id)
+    Ok((provider, auth.user_id))
 }
 
 async fn get_status(
@@ -82,8 +78,7 @@ async fn get_status(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
 ) -> AppResult<Json<ScrobbleStatus>> {
-    let provider = parse_provider(&provider_raw)?;
-    let user_id = require_interactive_user(&auth)?;
+    let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let access = UserAccessContext::load(&state, user_id).await?;
     let visible_set: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
@@ -162,8 +157,7 @@ async fn start_device_code(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
 ) -> AppResult<Json<ScrobbleDeviceCodeStart>> {
-    let provider = parse_provider(&provider_raw)?;
-    let user_id = require_interactive_user(&auth)?;
+    let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let dto = state
         .scrobble
@@ -179,8 +173,7 @@ async fn poll_device_code(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
 ) -> AppResult<Json<ScrobbleDevicePollResult>> {
-    let provider = parse_provider(&provider_raw)?;
-    let user_id = require_interactive_user(&auth)?;
+    let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let result = state
         .scrobble
@@ -226,8 +219,7 @@ async fn disconnect_account(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let provider = parse_provider(&provider_raw)?;
-    let user_id = require_interactive_user(&auth)?;
+    let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let existing_token = {
         let lock = state
@@ -265,8 +257,7 @@ async fn update_options(
     Path(provider_raw): Path<String>,
     Json(body): Json<ScrobbleOptionsPayload>,
 ) -> AppResult<StatusCode> {
-    let provider = parse_provider(&provider_raw)?;
-    let user_id = require_interactive_user(&auth)?;
+    let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let existing = emby_db::repo::scrobble::get(&state.db, user_id, provider.as_str())
         .await?
@@ -349,8 +340,7 @@ async fn trigger_import(
     Path(provider_raw): Path<String>,
     Query(query): Query<ScrobbleImportQuery>,
 ) -> AppResult<Json<ScrobbleImportReport>> {
-    let provider = parse_provider(&provider_raw)?;
-    let user_id = require_interactive_user(&auth)?;
+    let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
     let force_full = query.force_full.unwrap_or(false);
 
     let report = import_user(
@@ -371,8 +361,7 @@ async fn trigger_export(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
 ) -> AppResult<Json<ScrobbleExportReport>> {
-    let provider = parse_provider(&provider_raw)?;
-    let user_id = require_interactive_user(&auth)?;
+    let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
     let report = export_user(&state.inner, &state.scrobble, user_id, provider, None)
         .await
@@ -385,8 +374,7 @@ async fn get_logs(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
 ) -> AppResult<Json<Vec<ScrobbleLogEntry>>> {
-    let provider = parse_provider(&provider_raw)?;
-    let user_id = require_interactive_user(&auth)?;
+    let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
     Ok(Json(state.scrobble.get_logs(user_id, provider)))
 }
 
@@ -395,8 +383,33 @@ async fn clear_logs(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(provider_raw): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let provider = parse_provider(&provider_raw)?;
-    let user_id = require_interactive_user(&auth)?;
+    let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
     state.scrobble.clear_logs(user_id, provider);
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_scrobble_provider_precedes_interactive_login_check() {
+        let auth = AuthenticatedUser {
+            user_id: Uuid::nil(),
+            is_admin: true,
+            is_api_key: true,
+            device_id: String::new(),
+            client_name: None,
+            token: String::new(),
+            session_id: String::new(),
+        };
+        assert!(matches!(
+            scrobble_context("unknown", &auth),
+            Err(AppError::NotFound(message)) if message == "Unknown scrobble provider 'unknown'"
+        ));
+        assert!(matches!(
+            scrobble_context("trakt", &auth),
+            Err(AppError::Forbidden(_))
+        ));
+    }
 }

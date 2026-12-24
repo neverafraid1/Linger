@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::{PlaybackReportKind, PlaybackRuntimeSnapshot, PlaybackSessionRuntime};
+use crate::state::{PlaybackRuntimeSnapshot, PlaybackSessionRuntime};
 use std::time::{Duration, Instant};
 
 fn test_auth(user_id: Uuid, is_admin: bool) -> AuthenticatedUser {
@@ -20,7 +20,10 @@ fn playback_user_scope_rejects_cross_user_updates() {
     let other = Uuid::new_v4();
     let error = playback_user_id(&test_auth(own, false), Some(&other.to_string()))
         .expect_err("cross-user update must be rejected");
-    assert!(matches!(error, AppError::Forbidden(_)));
+    assert!(matches!(
+        error,
+        AppError::Forbidden(message) if message == "Cannot update another user's data"
+    ));
 }
 
 #[test]
@@ -31,10 +34,13 @@ fn playback_user_scope_allows_admin_and_rejects_malformed_ids() {
         playback_user_id(&admin, Some(&target.to_string())).unwrap(),
         Some(target)
     );
-    assert!(matches!(
-        playback_user_id(&admin, Some("not-a-user-id")),
-        Err(AppError::ValidationError(_))
-    ));
+    let padded = format!(" {target}");
+    for value in ["not-a-user-id", padded.as_str()] {
+        assert!(matches!(
+            playback_user_id(&admin, Some(value)),
+            Err(AppError::ValidationError(message)) if message == "Invalid user ID"
+        ));
+    }
 }
 
 #[test]
@@ -178,11 +184,11 @@ fn api_key_paging_uses_reference_integer_rules() {
     let error = parse_api_key_page_value(Some("bad")).expect_err("bad integer must fail");
     assert!(matches!(error, AppError::PlainText { .. }));
 
-    assert_eq!(api_key_page_window(None, None), (0, 300, false));
-    assert_eq!(api_key_page_window(Some(0), None), (0, 300, false));
-    assert_eq!(api_key_page_window(Some(1), None), (1, 1, true));
-    assert_eq!(api_key_page_window(Some(-1), None), (0, 1, true));
-    assert_eq!(api_key_page_window(None, Some(0)), (0, 0, true));
+    assert_eq!(admin_page_window(None, None), (0, 300, false));
+    assert_eq!(admin_page_window(Some(0), None), (0, 300, false));
+    assert_eq!(admin_page_window(Some(1), None), (1, 1, true));
+    assert_eq!(admin_page_window(Some(-1), None), (0, 1, true));
+    assert_eq!(admin_page_window(None, Some(0)), (0, 0, true));
 }
 
 #[test]

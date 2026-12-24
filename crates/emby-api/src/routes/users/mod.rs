@@ -8,7 +8,10 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::error::{AppError, AppResult};
+use emby_core::{
+    error::{AppError, AppResult},
+    webhook::{UserWebhookKind, WebhookEvent},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -38,7 +41,29 @@ use crud::*;
 use images::*;
 use policy::*;
 
+pub(crate) use crud::require_user_scope;
 pub(crate) use policy::{default_user_configuration, default_user_policy, password_hash_for};
+
+pub(crate) fn parse_user_uuid(value: &str) -> AppResult<Uuid> {
+    Uuid::parse_str(value).map_err(|_| AppError::ValidationError("Invalid user ID".into()))
+}
+
+pub(crate) fn emit_user_change(
+    state: &ApiState,
+    kind: UserWebhookKind,
+    user_id: Uuid,
+    user_name: String,
+) {
+    state.inner.emit_webhook(WebhookEvent::User {
+        kind,
+        user_id: Some(user_id),
+        user_name,
+        device_name: None,
+        client_name: None,
+        device_id: None,
+        remote_end_point: None,
+    });
+}
 
 pub fn router() -> Router<ApiState> {
     Router::new()

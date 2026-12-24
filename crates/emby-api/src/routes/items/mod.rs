@@ -18,12 +18,14 @@ use axum::{
     routing::{any, get, post},
 };
 
+use crate::router::fallback_handler;
 use crate::state::ApiState;
 
 pub(crate) use dto::{display_media_source_name, rows_to_list_dtos_with_server_id};
 pub use dto::{
     normalize_media_sources, normalize_media_streams, row_to_dto, row_to_dto_with_server_id,
 };
+pub(crate) use hierarchy::finalize_inline_rows;
 pub use hierarchy::{
     ItemListOptions, apply_parent_or_library_filter, attach_tv_folder_metadata,
     attach_tv_folder_metadata_for_projection, finalize_item_list, next_up_episode_rows,
@@ -37,7 +39,11 @@ pub use projection::{
     ItemProjection, apply_image_options_to_values, project_item_dto,
     project_item_dto_with_image_options, project_items_with_image_options,
 };
-pub(crate) use query::{intersect_media_types, latest_item_types};
+pub(crate) use query::{
+    BulkMediaIdsQuery, ResumePage, catalog_cache_key_fragment, csv_media_ids, empty_items_value,
+    favorite_filter, get_instant_mix, item_type_filters, latest_item_types, paged_items_value,
+    played_filter, resumable_filter, resume_item_page,
+};
 pub use user_data::{
     apply_user_download_policy_to_items, attach_user_data, attach_user_data_to_items,
     default_user_data_json, default_user_data_with_favorite, played_percentage, user_data_json,
@@ -49,10 +55,10 @@ use delete::{
 use download::{download_item, file_item};
 use hierarchy::get_user_root;
 use query::{
-    get_critic_reviews, get_instant_mix, get_intros, get_item_counts, get_item_prefixes,
-    get_item_without_user, get_items_intros, get_latest_items, get_local_trailers,
-    get_resume_items, get_search_hints, get_special_features, get_user_item, get_user_items,
-    leave_shared_item, make_item_private, make_item_public, query_items, update_items_access,
+    get_critic_reviews, get_intros, get_item_counts, get_item_prefixes, get_items_intros,
+    get_latest_items, get_local_trailers, get_resume_items, get_search_hints, get_special_features,
+    get_user_item, get_user_items, leave_shared_item, make_item_private, make_item_public,
+    query_items, update_items_access,
 };
 use update::update_item_handler;
 use user_data::{
@@ -71,8 +77,8 @@ pub fn router() -> Router<ApiState> {
         .route("/Items/Delete", post(bulk_delete_items_post))
         .route(
             "/Items/{id}",
-            get(get_item_without_user)
-                .head(get_item_without_user)
+            get(fallback_handler)
+                .head(fallback_handler)
                 .post(update_item_handler)
                 .delete(delete_item),
         )

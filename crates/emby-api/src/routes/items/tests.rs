@@ -74,6 +74,39 @@ fn favorite_box_set_query_is_recognized_as_favorite_only() {
 }
 
 #[test]
+fn item_filters_preserve_precedence_and_canonical_type_order() {
+    let filters = Some(" IsUnplayed, isplayed, IsFavorite, IsResumable ");
+    assert_eq!(played_filter(None, filters), Some(true));
+    assert_eq!(played_filter(Some(false), filters), Some(false));
+    assert_eq!(favorite_filter(Some(false), filters), Some(false));
+    assert_eq!(resumable_filter(Some(false), filters), Some(false));
+    assert_eq!(resumable_filter(None, filters), Some(true));
+
+    let (include, exclude, force_empty) = item_type_filters(
+        Some(" movie,Series,EPISODE,,MOVIE "),
+        Some("boxset, trailer"),
+        Some("Video"),
+    );
+    assert_eq!(include, ["Movie", "Episode", "Movie"]);
+    assert_eq!(exclude, ["BoxSet", "Trailer"]);
+    assert!(!force_empty);
+    assert!(item_type_filters(Some("Series"), None, Some("Video")).2);
+}
+
+#[test]
+fn paged_items_envelope_distinguishes_count_only_and_empty_pages() {
+    let count_only = paged_items_value(vec![], 12, Some(20), Some(0), None);
+    assert_eq!(count_only, json!({ "Items": [], "TotalRecordCount": 12 }));
+    let past_end = paged_items_value(vec![], 12, Some(20), Some(5), None);
+    assert_eq!(past_end, empty_items_value());
+    let disabled = paged_items_value(vec![json!({ "Id": "40" })], 12, None, None, Some(false));
+    assert_eq!(
+        disabled,
+        json!({ "Items": [{ "Id": "40" }], "TotalRecordCount": 0 })
+    );
+}
+
+#[test]
 fn empty_page_total_matches_reference_emby_pagination() {
     let mut query = ItemsQuery {
         start_index: Some(1),
@@ -368,6 +401,24 @@ fn episode_browse_ignores_runtime_ticks_like_reference() {
 }
 
 #[test]
+fn projection_preserves_field_aliases_and_episode_exceptions() {
+    let fields = Some("Size, BasicSyncInfo, Tagline, Runtime, PrimaryImageAspectRatio");
+    let latest = projection_keys(ItemProjection::Latest, fields, "Episode", false);
+    assert!(latest.contains("SupportsSync"));
+    assert!(latest.contains("Taglines"));
+    assert!(latest.contains("RunTimeTicks"));
+    assert!(!latest.contains("Size"));
+    assert!(!latest.contains("PrimaryImageAspectRatio"));
+    let suggestions = projection_keys(ItemProjection::Suggestions, fields, "Episode", false);
+    assert!(suggestions.contains("PrimaryImageAspectRatio"));
+    assert!(suggestions.contains("PremiereDate"));
+    assert!(!suggestions.contains("UserData"));
+    let ancestor = projection_keys(ItemProjection::Ancestor, fields, "Episode", true);
+    assert!(!ancestor.contains("SupportsSync"));
+    assert!(!ancestor.contains("UserData"));
+}
+
+#[test]
 fn media_stream_request_includes_emby_companion_fields() {
     let keys = projection_keys(ItemProjection::Browse, Some("MediaStreams"), "Movie", true);
     for key in [
@@ -468,6 +519,57 @@ fn person_detail_projection_does_not_leak_generic_media_fields() {
     for key in ["Chapters", "MediaSources", "MediaStreams", "Path", "People"] {
         assert!(!keys.contains(key), "leaked media detail key {key}");
     }
+}
+
+#[test]
+fn optional_sort_keeps_missing_values_last_in_both_directions() {
+    use std::cmp::Ordering;
+
+    for descending in [false, true] {
+        assert_eq!(
+            compare_optional(Some("a"), None, descending),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_optional(None, Some(1), descending),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_optional(Some(f64::NAN), Some(1.0), descending),
+            Ordering::Equal
+        );
+    }
+}
+
+#[test]
+fn mixed_page_sorts_before_slicing_and_applies_each_projection() {
+    let item = |kind: &str, year| BaseItemDto {
+        item_type: Some(kind.into()),
+        production_year: Some(year),
+        is_folder: Some(false),
+        ..Default::default()
+    };
+    let query = ItemsQuery {
+        sort_by: Some("ProductionYear".into()),
+        sort_order: Some("Descending".into()),
+        start_index: Some(1),
+        limit: Some(2),
+        ..Default::default()
+    };
+    let page = sorted_projected_page(
+        [
+            (item("Movie", 2000), ItemProjection::Browse),
+            (item("Movie", 2020), ItemProjection::Browse),
+            (item("Person", 2010), ItemProjection::Person),
+        ],
+        &query,
+    );
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0]["Type"], "Person");
+    assert!(page[0].get("IsFolder").is_none());
+    assert_eq!(page[1]["Type"], "Movie");
+    assert_eq!(page[1]["IsFolder"], false);
+    assert!(page.iter().all(|item| item.get("ProductionYear").is_none()));
 }
 
 #[test]
@@ -941,6 +1043,29 @@ async fn deep_delete_removes_only_a_regular_local_strm_target() {
     assert!(!target.exists());
     assert!(strm.exists());
     tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[test]
+fn catalog_cache_scope_sorts_without_normalizing_or_deduplicating_tags() {
+    use crate::routes::access::{TagVisibilityPolicy, UserAccessContext};
+
+    let access = UserAccessContext {
+        visible_library_ids: vec![30, 10, 30],
+        parental_rating_limit: Some(12),
+        tag_visibility_policy: Some(TagVisibilityPolicy {
+            tags: vec!["z".into(), "A".into(), "A".into()],
+            inclusive: true,
+        }),
+    };
+    let types = ["series".into(), "movie".into(), "movie".into()];
+    let scope = catalog_cache_key_fragment(&access, None, false, Some(&types));
+    let libraries = crate::state::hash_id_list(&[10, 30, 30]);
+    assert_eq!(
+        scope,
+        format!(
+            "libraries={libraries}:parent=:recursive=false:types=movie,movie,series:rating=Some(12):tags=A,A,z:inc=true"
+        )
+    );
 }
 
 #[test]

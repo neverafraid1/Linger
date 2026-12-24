@@ -1,5 +1,7 @@
 use super::*;
-use crate::state::{PlaybackReportKind, PlaybackRuntimeSnapshot, PlaybackTarget};
+use crate::routes::users::{parse_user_uuid, require_user_scope};
+use crate::state::{PlaybackRuntimeSnapshot, PlaybackTarget};
+use axum::routing::MethodRouter;
 use chrono::{DateTime, Utc};
 use emby_core::playback_reporting::PlaybackReportingEvent;
 
@@ -48,17 +50,8 @@ pub(super) fn playback_user_id(
     auth: &AuthenticatedUser,
     requested_user_id: Option<&str>,
 ) -> AppResult<Option<Uuid>> {
-    let requested = requested_user_id
-        .map(|value| {
-            Uuid::parse_str(value).map_err(|_| AppError::ValidationError("Invalid user ID".into()))
-        })
-        .transpose()?;
-    if let Some(user_id) = requested {
-        if !auth.is_admin && auth.user_id != user_id {
-            return Err(AppError::Forbidden(
-                "Cannot update another user's data".into(),
-            ));
-        }
+    if let Some(user_id) = requested_user_id.map(parse_user_uuid).transpose()? {
+        require_user_scope(auth, user_id, "update")?;
         return Ok(Some(user_id));
     }
     Ok((auth.user_id != Uuid::nil()).then_some(auth.user_id))
@@ -697,44 +690,26 @@ async fn handle_playback_report(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn report_playback_started(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    Query(query): Query<PlaybackReportQuery>,
-    body: Bytes,
-) -> AppResult<StatusCode> {
-    handle_playback_report(
-        &state,
-        &auth,
-        PlaybackReportKind::Start,
-        query,
-        body,
-        None,
-        PlaybackClient::from_request(&headers, connect_info),
+pub(super) fn playback_report(kind: PlaybackReportKind) -> MethodRouter<ApiState> {
+    post(
+        move |State(state): State<ApiState>,
+              Extension(auth): Extension<AuthenticatedUser>,
+              headers: HeaderMap,
+              connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+              Query(query): Query<PlaybackReportQuery>,
+              body: Bytes| async move {
+            handle_playback_report(
+                &state,
+                &auth,
+                kind,
+                query,
+                body,
+                None,
+                PlaybackClient::from_request(&headers, connect_info),
+            )
+            .await
+        },
     )
-    .await
-}
-
-pub(super) async fn report_playback_progress(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    Query(query): Query<PlaybackReportQuery>,
-    body: Bytes,
-) -> AppResult<StatusCode> {
-    handle_playback_report(
-        &state,
-        &auth,
-        PlaybackReportKind::Progress,
-        query,
-        body,
-        None,
-        PlaybackClient::from_request(&headers, connect_info),
-    )
-    .await
 }
 
 pub(super) async fn ping_playback(
@@ -780,14 +755,9 @@ async fn set_item_played(
     id_str: String,
     played: bool,
 ) -> AppResult<impl IntoResponse> {
-    let user_id = Uuid::parse_str(&user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let user_id = parse_user_uuid(&user_id_str)?;
     let item_id = parse_session_media_id(&state, &id_str).await?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot update another user's data".into(),
-        ));
-    }
+    require_user_scope(&auth, user_id, "update")?;
     let item = require_item_access(&state, user_id, item_id).await?;
     let target_ids = if matches!(item.r#type.as_str(), "Series" | "Season") {
         let mut ids = emby_db::repo::items::get_item_tree_ids(&state.db, item_id).await?;
@@ -848,25 +818,27 @@ pub(super) async fn mark_unplayed(
     set_item_played(state, auth, user_id_str, id_str, false).await
 }
 
-pub(super) async fn report_user_playing(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    Path(path): Path<(String, String)>,
-    Query(query): Query<PlaybackReportQuery>,
-    body: Bytes,
-) -> AppResult<StatusCode> {
-    handle_playback_report(
-        &state,
-        &auth,
-        PlaybackReportKind::Start,
-        query,
-        body,
-        Some(path),
-        PlaybackClient::from_request(&headers, connect_info),
+pub(super) fn legacy_playback_report(kind: PlaybackReportKind) -> MethodRouter<ApiState> {
+    post(
+        move |State(state): State<ApiState>,
+              Extension(auth): Extension<AuthenticatedUser>,
+              headers: HeaderMap,
+              connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+              Path(path): Path<(String, String)>,
+              Query(query): Query<PlaybackReportQuery>,
+              body: Bytes| async move {
+            handle_playback_report(
+                &state,
+                &auth,
+                kind,
+                query,
+                body,
+                Some(path),
+                PlaybackClient::from_request(&headers, connect_info),
+            )
+            .await
+        },
     )
-    .await
 }
 
 pub(super) async fn report_user_stopped(
@@ -888,41 +860,15 @@ pub(super) async fn report_user_stopped(
     .await
 }
 
-pub(super) async fn report_user_progress(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    Path(path): Path<(String, String)>,
-    Query(query): Query<PlaybackReportQuery>,
-    body: Bytes,
-) -> AppResult<StatusCode> {
-    handle_playback_report(
-        &state,
-        &auth,
-        PlaybackReportKind::Progress,
-        query,
-        body,
-        Some(path),
-        PlaybackClient::from_request(&headers, connect_info),
-    )
-    .await
-}
-
 pub(super) async fn update_user_data(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, item_id_str)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    let user_id = Uuid::parse_str(&user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let user_id = parse_user_uuid(&user_id_str)?;
     let item_id = parse_session_media_id(&state, &item_id_str).await?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot update another user's data".into(),
-        ));
-    }
+    require_user_scope(&auth, user_id, "update")?;
     let item = require_item_access(&state, user_id, item_id).await?;
     let explicit_played = body.get("Played").and_then(|value| value.as_bool());
     let previous_played =

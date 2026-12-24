@@ -388,17 +388,12 @@ async fn complete_user_authentication(
     // authentication-provider update as a policy change.
     if authentication_provider_updated {
         activity::record_user_policy_updated(state, row.id, &row.name).await?;
-        state
-            .inner
-            .emit_webhook(emby_core::webhook::WebhookEvent::User {
-                kind: emby_core::webhook::UserWebhookKind::PolicyUpdated,
-                user_id: Some(row.id),
-                user_name: row.name.clone(),
-                device_name: None,
-                client_name: None,
-                device_id: None,
-                remote_end_point: None,
-            });
+        emit_user_change(
+            state,
+            UserWebhookKind::PolicyUpdated,
+            row.id,
+            row.name.clone(),
+        );
     }
 
     authentication_result_json(
@@ -464,8 +459,7 @@ pub(super) async fn authenticate_user_by_id(
     Path(user_id): Path<String>,
     Json(body): Json<AuthenticateUserByName>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(&user_id)?;
     let Some(row) = emby_db::repo::users::get_by_id(&state.db, uid).await? else {
         emit_authentication_failed(&state, None, &user_id, &headers, &query);
         return Err(AppError::NotFound(format!("User {user_id} not found")));

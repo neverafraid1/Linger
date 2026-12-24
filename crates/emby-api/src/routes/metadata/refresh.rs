@@ -7,13 +7,9 @@ pub(super) async fn refresh_item_metadata(
     Path(id): Path<String>,
     Query(q): Query<RefreshQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let item_id = match parse_media_id(&id) {
-        Some(item_id) => item_id,
-        None if is_well_formed_media_id(&id) => return Ok(StatusCode::NO_CONTENT),
-        None => return Err(metadata_guid_error()),
+    require_admin(&auth)?;
+    let Some(item_id) = parse_metadata_read_resource_id(&id)? else {
+        return Ok(StatusCode::NO_CONTENT);
     };
 
     let (replace_metadata, replace_images) = q.replacement_flags();
@@ -46,15 +42,7 @@ pub(super) async fn refresh_item_metadata(
             Ok(permit) => permit,
             Err(error) => {
                 tracing::warn!(%item_id, %error, "Manual refresh queue unavailable");
-                state.broadcast_admin_ws(WsMessage {
-                    message_type: "MetadataRefreshCompleted".into(),
-                    data: json!({
-                        "ItemId": item_id.to_string(),
-                        "Status": "Failed",
-                        "Error": error.to_string(),
-                    }),
-                    message_id: Uuid::new_v4().to_string(),
-                });
+                broadcast_refresh_failure(&state, item_id, &error);
                 return;
             }
         };
@@ -276,9 +264,7 @@ pub(super) async fn reset_item_metadata(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ResetMetadataQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let item_ids: Vec<i64> = q
         .item_ids
         .as_deref()
@@ -286,7 +272,7 @@ pub(super) async fn reset_item_metadata(
         .split(',')
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(|id| id.parse::<i64>().map_err(|_| metadata_guid_error()))
+        .map(|id| id.parse::<i64>().map_err(|_| emby_guid_format_error()))
         .collect::<AppResult<_>>()?;
     if item_ids.is_empty() {
         return Ok(StatusCode::NO_CONTENT);
@@ -627,7 +613,6 @@ pub(super) async fn refresh_collection(
         return;
     };
     let collection_id = collection.id;
-    let collection_id_str = collection_id.to_string();
 
     tokio::spawn(async move {
         let _refresh_claim = refresh_claim;
@@ -674,37 +659,10 @@ pub(super) async fn refresh_collection(
         match result {
             Err(error) => {
                 tracing::warn!(collection_id = %collection_id, "Collection refresh failed: {error}");
-                state.broadcast_admin_ws(WsMessage {
-                    message_type: "MetadataRefreshCompleted".into(),
-                    data: json!({
-                        "ItemId": collection_id_str,
-                        "Status": "Failed",
-                        "Error": error.to_string(),
-                    }),
-                    message_id: Uuid::new_v4().to_string(),
-                });
+                broadcast_refresh_failure(&state, collection_id, &error);
             }
             Ok(()) => {
-                state.broadcast_ws(WsMessage {
-                    message_type: "LibraryChanged".into(),
-                    data: json!({
-                        "ItemsAdded": [],
-                        "ItemsRemoved": [],
-                        "ItemsUpdated": [collection_id_str],
-                        "FoldersAddedTo": [],
-                        "FoldersRemovedFrom": [],
-                        "IsEmpty": false,
-                    }),
-                    message_id: Uuid::new_v4().to_string(),
-                });
-                state.broadcast_admin_ws(WsMessage {
-                    message_type: "MetadataRefreshCompleted".into(),
-                    data: json!({
-                        "ItemId": collection_id_str,
-                        "Status": "Completed",
-                    }),
-                    message_id: Uuid::new_v4().to_string(),
-                });
+                broadcast_refresh_success(&state, collection_id, &[collection_id.to_string()]);
             }
         }
     });

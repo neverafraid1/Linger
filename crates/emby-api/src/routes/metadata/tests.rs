@@ -323,15 +323,16 @@ fn remote_image_info_omits_absent_fields_and_reports_the_provider_rating_type() 
 
 #[test]
 fn metadata_writer_errors_keep_reference_emby_text_and_statuses() {
-    match metadata_guid_error() {
-        AppError::PlainText { status, message } => {
+    assert!(matches!(parse_metadata_read_resource_id("0"), Ok(None)));
+    match parse_metadata_read_resource_id("malformed") {
+        Err(AppError::PlainText { status, message }) => {
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(message, "Unrecognized Guid format.");
         }
         other => panic!("expected plain-text GUID error, got {other:?}"),
     }
-    match metadata_object_reference_error() {
-        AppError::PlainText { status, message } => {
+    match parse_metadata_apply_resource_id("0") {
+        Err(AppError::PlainText { status, message }) => {
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(
                 message,
@@ -340,8 +341,8 @@ fn metadata_writer_errors_keep_reference_emby_text_and_statuses() {
         }
         other => panic!("expected plain-text missing-item error, got {other:?}"),
     }
-    match metadata_requested_item_not_found_error() {
-        AppError::PlainText { status, message } => {
+    match parse_metadata_download_resource_id("0") {
+        Err(AppError::PlainText { status, message }) => {
             assert_eq!(status, StatusCode::NOT_FOUND);
             assert_eq!(message, "找不到所请求的项目。可能已从服务器中删除了。");
         }

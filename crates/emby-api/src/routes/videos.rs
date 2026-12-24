@@ -13,6 +13,7 @@ use std::collections::HashSet;
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, resolve_media_item_id_cached};
+use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -44,9 +45,7 @@ async fn merge_versions(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<MergeVersionsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let ids = parse_media_item_id_list(&state, q.ids.as_deref()).await?;
     if ids.len() < 2 {
         return Err(AppError::PlainText {
@@ -89,9 +88,7 @@ async fn remove_alternate_sources(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let Some(item_id) = resolve_media_item_id_or_compat_noop(&state, &id).await? else {
         return Ok(StatusCode::NO_CONTENT);
     };

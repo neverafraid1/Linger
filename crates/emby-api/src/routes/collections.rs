@@ -8,12 +8,15 @@ use axum::{
     routing::post,
 };
 use emby_core::error::{AppError, AppResult};
-use serde::Deserialize;
 use std::collections::HashSet;
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
-use crate::routes::access::require_items_access;
+use crate::routes::access::{
+    emby_guid_format_error as collection_guid_error,
+    emby_object_ref_error as collection_object_reference_error, require_items_access,
+};
+use crate::routes::items::{BulkMediaIdsQuery, csv_media_ids};
 use crate::state::ApiState;
 use emby_dto::misc::CollectionCreationResult;
 
@@ -150,36 +153,16 @@ fn resolve_collection_item_ids(values: &[String]) -> AppResult<Vec<i64>> {
     Ok(ids)
 }
 
-fn collection_guid_error() -> AppError {
-    AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Unrecognized Guid format.".into(),
-    }
-}
-
-fn collection_object_reference_error() -> AppError {
-    AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Object reference not set to an instance of an object.".into(),
-    }
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct CollectionItemsQuery {
-    ids: Option<String>,
-}
-
 async fn add_collection_items(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-    Query(q): Query<CollectionItemsQuery>,
+    Query(q): Query<BulkMediaIdsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let uid = parse_collection_id(&id)?;
     require_collection_owner(&state, &auth, uid).await?;
     if let Some(ids_str) = q.ids.as_deref() {
-        let item_ids = parse_item_ids(Some(ids_str))?;
+        let item_ids = csv_media_ids(Some(ids_str))?;
         require_items_access(&state, auth.user_id, &item_ids).await?;
         emby_db::repo::collections::add_items(&state.db, uid, &item_ids).await?;
         state.invalidate_media_read_cache().await;
@@ -191,12 +174,12 @@ async fn remove_collection_items(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-    Query(q): Query<CollectionItemsQuery>,
+    Query(q): Query<BulkMediaIdsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let uid = parse_collection_id(&id)?;
     require_collection_owner(&state, &auth, uid).await?;
     if let Some(ids_str) = q.ids.as_deref() {
-        let item_ids = parse_item_ids(Some(ids_str))?;
+        let item_ids = csv_media_ids(Some(ids_str))?;
         emby_db::repo::collections::remove_items(&state.db, uid, &item_ids).await?;
         state.invalidate_media_read_cache().await;
     }
@@ -205,19 +188,6 @@ async fn remove_collection_items(
 
 fn parse_collection_id(id: &str) -> AppResult<i64> {
     parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid collection ID".into()))
-}
-
-fn parse_item_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
-    value
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            parse_media_id(value)
-                .ok_or_else(|| AppError::ValidationError(format!("Invalid item ID: {value}")))
-        })
-        .collect()
 }
 
 #[cfg(test)]

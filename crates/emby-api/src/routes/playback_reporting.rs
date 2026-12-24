@@ -38,6 +38,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
+use crate::routes::access::require_admin;
+use crate::routes::sessions::load_now_playing_items;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -85,13 +87,6 @@ pub fn router() -> Router<ApiState> {
             get(admin_get_settings).post(admin_update_settings),
         )
         .route("/Linlang/PlaybackStats/Cleanup", post(admin_cleanup))
-}
-
-fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    Ok(())
 }
 
 fn parse_csv_types(raw: Option<&str>) -> Vec<String> {
@@ -720,21 +715,7 @@ async fn emby_session_list(
     require_admin(&auth)?;
     let rows = state.active_sessions_snapshot().await?;
     let (user_names, image_tags) = load_user_lookup(&state).await?;
-    let item_ids: Vec<i64> = rows
-        .iter()
-        .filter_map(|r| r.now_playing_item_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let items_map: HashMap<i64, emby_db::models::MediaItemRow> = if item_ids.is_empty() {
-        HashMap::new()
-    } else {
-        emby_db::repo::items::get_by_ids(&state.db, &item_ids)
-            .await?
-            .into_iter()
-            .map(|i| (i.id, i))
-            .collect()
-    };
+    let items_map = load_now_playing_items(&state, &rows).await?;
     let now = Utc::now();
 
     let payload: Vec<Value> = rows

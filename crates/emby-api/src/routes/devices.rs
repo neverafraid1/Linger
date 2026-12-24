@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::num::IntErrorKind;
 
 use crate::middleware::auth::AuthenticatedUser;
+use crate::routes::access::require_admin;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
 
@@ -207,7 +208,7 @@ fn page_devices(
     limit: Option<i32>,
 ) -> (Vec<Value>, usize) {
     let total_count = items.len();
-    let (start_index, page_limit, reports_total) = device_page_window(raw_start_index, limit);
+    let (start_index, page_limit, reports_total) = admin_page_window(raw_start_index, limit);
     let total_record_count = if reports_total && start_index < total_count {
         total_count
     } else {
@@ -221,17 +222,20 @@ fn page_devices(
     (items, total_record_count)
 }
 
-fn device_page_window(raw_start_index: Option<i32>, limit: Option<i32>) -> (usize, usize, bool) {
-    let start_index = raw_start_index.unwrap_or(0).max(0) as usize;
-    // The reference uses 300 as its unbounded device-list ceiling. Supplying a
-    // non-zero StartIndex without a Limit returns a one-item probe page.
+pub(super) fn admin_page_window(
+    raw_start_index: Option<i32>,
+    limit: Option<i32>,
+) -> (usize, usize, bool) {
+    let start = raw_start_index.unwrap_or(0);
+    // Devices and API keys default to 300 entries. Any nonzero StartIndex
+    // without a Limit requests one entry and a total, even if clamped to zero.
     let page_limit = match limit {
         Some(limit) => limit.max(0) as usize,
-        None if raw_start_index.is_some_and(|value| value != 0) => 1,
+        None if start != 0 => 1,
         None => 300,
     };
-    let reports_total = limit.is_some() || raw_start_index.is_some_and(|value| value != 0);
-    (start_index, page_limit, reports_total)
+    let reports_total = limit.is_some() || start != 0;
+    (start.max(0) as usize, page_limit, reports_total)
 }
 
 async fn list_devices(
@@ -239,13 +243,11 @@ async fn list_devices(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DevicesQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     validate_legacy_user_id(q.user_id.as_deref())?;
     let start_index = parse_device_page_value(q.start_index.as_deref())?;
     let limit = parse_device_page_value(q.limit.as_deref())?;
-    let (start, page_limit, reports_total) = device_page_window(start_index, limit);
+    let (start, page_limit, reports_total) = admin_page_window(start_index, limit);
     let total_count = if reports_total {
         emby_db::repo::devices::count_all(&state.db).await?.max(0) as usize
     } else {
@@ -276,9 +278,7 @@ async fn delete_device(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     if let Some(id) = q.id.as_deref() {
         let Some(device) = emby_db::repo::devices::find_by_identifier(&state.db, id).await? else {
             return Ok(StatusCode::NO_CONTENT);
@@ -305,9 +305,7 @@ async fn get_device_options(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
 ) -> AppResult<Response> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let Some(id) = q.id.as_deref().filter(|id| !id.trim().is_empty()) else {
         return Ok(device_not_found_response());
     };
@@ -326,9 +324,7 @@ async fn update_device_options(
     Query(q): Query<DeviceIdQuery>,
     Json(body): Json<DeviceOptions>,
 ) -> AppResult<Response> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let Some(id) = q.id.as_deref().filter(|id| !id.trim().is_empty()) else {
         return Ok(device_not_found_response());
     };
@@ -350,9 +346,7 @@ async fn get_device_info(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeviceIdQuery>,
 ) -> AppResult<Response> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let Some(id) = q.id.as_deref() else {
         return Ok(device_not_found_response());
     };

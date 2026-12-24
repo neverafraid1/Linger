@@ -3,7 +3,6 @@
 use axum::{
     Json,
     extract::{Extension, Path, State},
-    http::StatusCode,
     response::IntoResponse,
 };
 use emby_core::error::{AppError, AppResult};
@@ -16,7 +15,7 @@ use std::{
 };
 use uuid::Uuid;
 
-use super::dto::{rows_to_list_dtos_off_thread, stable_tag};
+use super::dto::{rows_to_list_dtos_off_thread, rows_to_list_dtos_with_server_id, stable_tag};
 use super::people::normalize_people_for_item;
 use super::projection::{
     ItemProjection, apply_image_options_to_values, project_item_dto_with_image_options,
@@ -33,10 +32,12 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{
     parse_media_id, parse_optional_parent_id, resolve_media_resource_kind_cached,
 };
-use crate::routes::access::{parse_emby_path_user_id, visible_library_ids};
+use crate::routes::access::{
+    authorized_item_path_user_id, emby_guid_format_error, visible_library_ids,
+};
 use crate::routes::images::library_primary_image_tags;
-use crate::routes::library::emby_date;
-use crate::state::ApiState;
+use crate::routes::library::{emby_date, load_visible_libraries};
+use crate::state::{ApiState, SearchSortFlags};
 use emby_core::state::MediaResourceKind;
 
 /// Options controlling list-level DTO enrichment and Emby field projection.
@@ -49,6 +50,21 @@ pub struct ItemListOptions<'a> {
     pub image_type_limit: Option<i32>,
     pub enable_user_data: Option<bool>,
     pub include_tv_counts: bool,
+}
+
+pub(crate) async fn finalize_inline_rows(
+    state: &ApiState,
+    rows: Vec<emby_db::models::MediaItemRow>,
+    user_id: Uuid,
+    options: ItemListOptions<'_>,
+) -> AppResult<Vec<Value>> {
+    let items = rows_to_list_dtos_with_server_id(
+        rows,
+        Some(state.config.server_id.as_str()),
+        options.projection,
+        options.fields,
+    );
+    finalize_item_list(state, items, user_id, options).await
 }
 
 /// Unified list-finalization pipeline: enriches TV folder metadata and parent
@@ -717,10 +733,9 @@ pub(super) async fn root_browse_mode(
         "3" => return Ok(None),
         _ => {}
     }
-    let parsed = parent_id.parse::<i64>().map_err(|_| AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Unrecognized Guid format.".into(),
-    })?;
+    let parsed = parent_id
+        .parse::<i64>()
+        .map_err(|_| emby_guid_format_error())?;
     if parsed <= 0 {
         return Ok(Some(RootBrowseMode::Default));
     }
@@ -1093,13 +1108,10 @@ pub(super) async fn playlist_folder_items(
     if is_folder == Some(false) {
         return Ok((Vec::new(), 0));
     }
-    let (enable_chinese_search, enable_pinyin_sort) = {
-        let rt = state.runtime_config.read().await;
-        (
-            rt.enhancements.enable_chinese_search,
-            rt.enhancements.enable_pinyin_sort,
-        )
-    };
+    let SearchSortFlags {
+        enable_chinese_search,
+        enable_pinyin_sort,
+    } = state.search_sort_flags().await;
     let search_term = search_term.map(str::trim).filter(|term| !term.is_empty());
     let mut rows = emby_db::repo::playlists::get_by_user(&state.db, owner_user_id).await?;
     rows.retain(|row| {
@@ -1309,7 +1321,7 @@ pub(super) async fn visible_collection_count(
     is_favorite: Option<bool>,
     collection_ids: &[i64],
 ) -> AppResult<i32> {
-    let (_, total) = collection_box_sets(
+    let (_, total) = collection_box_sets_with_projection(
         state,
         viewer_user_id,
         is_admin,
@@ -1323,6 +1335,7 @@ pub(super) async fn visible_collection_count(
         None,
         None,
         None,
+        ItemProjection::Browse,
         None,
         None,
         None,
@@ -1330,49 +1343,6 @@ pub(super) async fn visible_collection_count(
     )
     .await?;
     Ok(total)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn collection_box_sets(
-    state: &ApiState,
-    viewer_user_id: Uuid,
-    is_admin: bool,
-    include_user_data: bool,
-    is_favorite: Option<bool>,
-    start_index: i64,
-    limit: Option<i64>,
-    list_item_ids: &[i64],
-    collection_ids: &[i64],
-    extra: &BoxSetBrowseFilters<'_>,
-    search_term: Option<&str>,
-    sort_by: Option<&str>,
-    sort_order: Option<&str>,
-    fields: Option<&str>,
-    enable_images: Option<bool>,
-    enable_image_types: Option<&str>,
-    image_type_limit: Option<i32>,
-) -> AppResult<(Vec<Value>, i32)> {
-    collection_box_sets_with_projection(
-        state,
-        viewer_user_id,
-        is_admin,
-        include_user_data,
-        is_favorite,
-        start_index,
-        limit,
-        list_item_ids,
-        collection_ids,
-        extra,
-        search_term,
-        sort_by,
-        sort_order,
-        ItemProjection::Browse,
-        fields,
-        enable_images,
-        enable_image_types,
-        image_type_limit,
-    )
-    .await
 }
 
 pub(super) async fn collection_detail_item(
@@ -1494,7 +1464,7 @@ pub(super) async fn library_detail_item(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn collection_box_sets_with_projection(
+pub(super) async fn collection_box_sets_with_projection(
     state: &ApiState,
     viewer_user_id: Uuid,
     is_admin: bool,
@@ -1520,13 +1490,10 @@ async fn collection_box_sets_with_projection(
         return Ok((Vec::new(), 0));
     }
 
-    let (enable_chinese_search, enable_pinyin_sort) = {
-        let rt = state.runtime_config.read().await;
-        (
-            rt.enhancements.enable_chinese_search,
-            rt.enhancements.enable_pinyin_sort,
-        )
-    };
+    let SearchSortFlags {
+        enable_chinese_search,
+        enable_pinyin_sort,
+    } = state.search_sort_flags().await;
     let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
     let page = browse_page(
         &state.db,
@@ -1776,12 +1743,7 @@ pub(super) async fn get_user_root(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's items".into(),
-        ));
-    }
+    let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
 
     Ok(Json(user_root_item_value(&state, user_id).await?))
 }
@@ -1790,12 +1752,7 @@ pub(super) async fn root_library_summary(
     state: &ApiState,
     user_id: Uuid,
 ) -> AppResult<(usize, String)> {
-    let allowed: HashSet<i64> = visible_library_ids(state, user_id)
-        .await?
-        .into_iter()
-        .collect();
-    let mut libs = emby_db::repo::libraries::get_all(&state.db).await?;
-    libs.retain(|library| allowed.contains(&library.id));
+    let libs = load_visible_libraries(state, user_id).await?;
     let date_created = libs
         .iter()
         .map(|lib| lib.created_at)

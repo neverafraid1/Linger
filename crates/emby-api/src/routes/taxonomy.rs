@@ -10,6 +10,7 @@ use axum::{
 };
 use emby_core::error::{AppError, AppResult};
 use emby_db::repo::items::{SortDirection, SortSpec};
+use emby_db::repo::taxonomy::{GenreRow, TaxonomyKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -17,12 +18,13 @@ use std::time::Duration;
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_optional_parent_id;
-use crate::routes::access::parse_emby_query_user_id;
+use crate::routes::access::{emby_object_ref_error, parse_emby_query_user_id};
 use crate::routes::images::{
     ImageQuery, StoredImageOutcome, serve_person_image, serve_stored_image_row,
 };
 use crate::routes::items::{
-    ItemProjection, attach_user_data, default_user_data_json, default_user_data_with_favorite,
+    ItemProjection, attach_user_data, catalog_cache_key_fragment, default_user_data_json,
+    default_user_data_with_favorite, empty_items_value, favorite_filter,
     find_person_item_dto_for_user, person_record_from_stored, person_record_to_dto,
     project_item_dto,
 };
@@ -120,26 +122,9 @@ fn taxonomy_item(kind: &str, name: &str, server_id: &str, include_user_data: boo
     item
 }
 
-#[derive(Clone, Copy)]
-enum TaxonomyValueKind {
-    Genres,
-    Studios,
-    People,
-}
-
 struct PagedTaxonomyValues {
     items: Vec<String>,
     total: usize,
-}
-
-type GenreRow = emby_db::repo::taxonomy::GenreRow;
-
-fn db_taxonomy_kind(kind: TaxonomyValueKind) -> emby_db::repo::taxonomy::TaxonomyKind {
-    match kind {
-        TaxonomyValueKind::Genres => emby_db::repo::taxonomy::TaxonomyKind::Genres,
-        TaxonomyValueKind::Studios => emby_db::repo::taxonomy::TaxonomyKind::Studios,
-        TaxonomyValueKind::People => emby_db::repo::taxonomy::TaxonomyKind::People,
-    }
 }
 
 /// Return the small, de-duplicated taxonomy set directly from PostgreSQL.
@@ -149,44 +134,24 @@ async fn taxonomy_values_for_query(
     state: &ApiState,
     q: &TaxonomyQuery,
     auth: &AuthenticatedUser,
-    kind: TaxonomyValueKind,
+    kind: TaxonomyKind,
 ) -> AppResult<Vec<String>> {
     let cache_kind = match kind {
-        TaxonomyValueKind::Genres => "genres",
-        TaxonomyValueKind::Studios => "studios",
-        TaxonomyValueKind::People => "people",
+        TaxonomyKind::Genres => "genres",
+        TaxonomyKind::Studios => "studios",
+        TaxonomyKind::People => "people",
     };
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let policy_user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let access = crate::routes::access::UserAccessContext::load(state, policy_user_id).await?;
-    let visible = access.visible_library_ids;
-    let rating_limit = access.parental_rating_limit;
-    let policy_tags = access
-        .tag_visibility_policy
-        .as_ref()
-        .map(|p| p.tags.as_slice());
-    let policy_inclusive = access
-        .tag_visibility_policy
-        .as_ref()
-        .is_some_and(|p| p.inclusive);
-    let mut cache_types = include_types.clone().unwrap_or_default();
-    cache_types.sort();
-    let mut cache_tags = policy_tags.unwrap_or_default().to_vec();
-    cache_tags.sort();
+    let recursive = q.recursive.unwrap_or(true);
+    let scope = catalog_cache_key_fragment(&access, parent_id, recursive, include_types.as_deref());
     // Genre and studio aggregation expands every matching JSONB metadata
     // array. The resulting set is small, but the query is O(catalogue size),
     // so cache the complete scoped value set before API paging/search is
     // applied. This mirrors the existing cached People taxonomy path.
-    let cache_key = format!(
-        "taxonomy-values:{cache_kind}:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}",
-        crate::state::hash_sorted_id_list(&visible),
-        parent_id.map(|id| id.to_string()).unwrap_or_default(),
-        q.recursive.unwrap_or(true),
-        cache_types.join(","),
-        rating_limit,
-        cache_tags.join(","),
-    );
+    let cache_key = format!("taxonomy-values:{cache_kind}:{scope}");
     let value = state
         .get_or_compute_user_media_read_json(
             policy_user_id,
@@ -195,15 +160,15 @@ async fn taxonomy_values_for_query(
             || async {
                 let values = emby_db::repo::taxonomy::list_values(
                     &state.db,
-                    db_taxonomy_kind(kind),
+                    kind,
                     &video_item_types(),
-                    &visible,
+                    &access.visible_library_ids,
                     include_types.as_deref(),
                     parent_id,
-                    q.recursive.unwrap_or(true),
-                    rating_limit,
-                    policy_tags,
-                    policy_inclusive,
+                    recursive,
+                    access.parental_rating_limit,
+                    access.policy_tags(),
+                    access.policy_inclusive(),
                 )
                 .await?;
                 Ok(json!({ "Items": values }))
@@ -264,12 +229,7 @@ async fn genre_taxonomy_result(
     values: Vec<String>,
     q: &TaxonomyQuery,
 ) -> AppResult<Value> {
-    let enable_chinese_search = state
-        .runtime_config
-        .read()
-        .await
-        .enhancements
-        .enable_chinese_search;
+    let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let page = paged_taxonomy_values(values, q, enable_chinese_search);
     let records = ensure_genre_rows(state, &page.items).await?;
     // Generating a composite poster requires scanning candidate artwork and
@@ -279,18 +239,7 @@ async fn genre_taxonomy_result(
     let items = records
         .into_iter()
         .map(|record| {
-            let mut image_tags = serde_json::Map::new();
-            if let Some(tag) = primary_tags.get(&record.id) {
-                image_tags.insert("Primary".into(), Value::String(tag.clone()));
-            }
-            let mut item = json!({
-                "Name": record.name,
-                "Id": record.id.to_string(),
-                "ServerId": state.config.server_id,
-                "Type": "Genre",
-                "ImageTags": image_tags,
-                "BackdropImageTags": [],
-            });
+            let mut item = genre_base_item(&state.config.server_id, &record, &primary_tags);
             if has_explicit_query_user_id(q) {
                 item["UserData"] = default_user_data_json();
             }
@@ -323,14 +272,11 @@ async fn ensure_visible_genre(
     requested_name: &str,
     q: &TaxonomyQuery,
 ) -> AppResult<GenreRow> {
-    let name = taxonomy_values_for_query(state, q, auth, TaxonomyValueKind::Genres)
+    let name = taxonomy_values_for_query(state, q, auth, TaxonomyKind::Genres)
         .await?
         .into_iter()
         .find(|name| name.eq_ignore_ascii_case(requested_name))
-        .ok_or_else(|| AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Object reference not set to an instance of an object.".into(),
-        })?;
+        .ok_or_else(emby_object_ref_error)?;
     ensure_genre_rows(state, &[name])
         .await?
         .into_iter()
@@ -342,7 +288,7 @@ async fn visible_taxonomy_value(
     state: &ApiState,
     auth: &AuthenticatedUser,
     requested_name: &str,
-    kind: TaxonomyValueKind,
+    kind: TaxonomyKind,
     q: &TaxonomyQuery,
 ) -> AppResult<(String, chrono::DateTime<chrono::Utc>)> {
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
@@ -354,7 +300,7 @@ async fn visible_taxonomy_value(
     .await?;
     let found = emby_db::repo::taxonomy::find_visible_value(
         &state.db,
-        db_taxonomy_kind(kind),
+        kind,
         &access.visible_library_ids,
         &video_item_types(),
         include_types.as_deref(),
@@ -362,25 +308,12 @@ async fn visible_taxonomy_value(
         q.recursive.unwrap_or(true),
         requested_name,
         access.parental_rating_limit,
-        access
-            .tag_visibility_policy
-            .as_ref()
-            .map(|p| p.tags.as_slice()),
-        access
-            .tag_visibility_policy
-            .as_ref()
-            .is_some_and(|p| p.inclusive),
+        access.policy_tags(),
+        access.policy_inclusive(),
     )
     .await?
-    .ok_or_else(taxonomy_detail_not_found)?;
+    .ok_or_else(emby_object_ref_error)?;
     Ok(found)
-}
-
-fn taxonomy_detail_not_found() -> AppError {
-    AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Object reference not set to an instance of an object.".into(),
-    }
 }
 
 fn taxonomy_detail_etag(kind: &str, name: &str, date_modified: &str) -> String {
@@ -506,28 +439,41 @@ pub(crate) async fn genre_detail_item_by_id(
     let Some(row) = emby_db::repo::taxonomy::get_genre_by_id(&state.db, id).await? else {
         return Ok(None);
     };
-    let primary_tags = genre_primary_tags(state, [row.id]).await?;
+    Ok(Some(
+        genre_detail_item(state, row, include_user_data).await?,
+    ))
+}
+
+fn genre_base_item(server_id: &str, row: &GenreRow, primary_tags: &HashMap<i64, String>) -> Value {
     let mut image_tags = serde_json::Map::new();
     if let Some(tag) = primary_tags.get(&row.id) {
         image_tags.insert("Primary".into(), Value::String(tag.clone()));
     }
-    let item = json!({
+    json!({
         "Name": row.name,
         "Id": row.id.to_string(),
-        "ServerId": state.config.server_id,
+        "ServerId": server_id,
         "Type": "Genre",
         "ImageTags": image_tags,
         "BackdropImageTags": [],
-    });
-    Ok(Some(taxonomy_detail_item(
-        item,
+    })
+}
+
+async fn genre_detail_item(
+    state: &ApiState,
+    row: GenreRow,
+    include_user_data: bool,
+) -> AppResult<Value> {
+    let primary_tags = genre_primary_tags(state, [row.id]).await?;
+    Ok(taxonomy_detail_item(
+        genre_base_item(&state.config.server_id, &row, &primary_tags),
         "Genre",
         &row.name,
         &state.config.server_id,
         row.created_at,
         row.date_modified,
         include_user_data,
-    )))
+    ))
 }
 
 pub(crate) async fn clear_genre_auto_primary(state: &ApiState, id: i64) -> AppResult<()> {
@@ -592,43 +538,20 @@ async fn person_taxonomy_page_for_query(
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
-    let visible = access.visible_library_ids;
-    let rating_limit = access.parental_rating_limit;
-    let policy_tags = access
-        .tag_visibility_policy
-        .as_ref()
-        .map(|p| p.tags.as_slice());
-    let policy_inclusive = access
-        .tag_visibility_policy
-        .as_ref()
-        .is_some_and(|p| p.inclusive);
+    let recursive = q.recursive.unwrap_or(true);
     let search = q
         .search_term
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_lowercase);
-    let enable_chinese_search = state
-        .runtime_config
-        .read()
-        .await
-        .enhancements
-        .enable_chinese_search;
+    let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     let descending = SortDirection::parse_first(q.sort_order.as_deref()).is_descending();
-    let mut cache_types = include_types.clone().unwrap_or_default();
-    cache_types.sort();
-    let mut cache_tags = policy_tags.unwrap_or_default().to_vec();
-    cache_tags.sort();
+    let scope = catalog_cache_key_fragment(&access, parent_id, recursive, include_types.as_deref());
     let cache_key = format!(
-        "person-taxonomy:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}:search={}:zh={enable_chinese_search}:desc={descending}:start={start}:limit={limit}",
-        crate::state::hash_sorted_id_list(&visible),
-        parent_id.map(|id| id.to_string()).unwrap_or_default(),
-        q.recursive.unwrap_or(true),
-        cache_types.join(","),
-        rating_limit,
-        cache_tags.join(","),
+        "person-taxonomy:{scope}:search={}:zh={enable_chinese_search}:desc={descending}:start={start}:limit={limit}",
         search.as_deref().unwrap_or_default(),
     );
     // A people page can aggregate tens of thousands of credits. Coalesce a
@@ -643,13 +566,13 @@ async fn person_taxonomy_page_for_query(
                 let rows = emby_db::repo::taxonomy::list_person_page(
                     &state.db,
                     &video_item_types(),
-                    &visible,
+                    &access.visible_library_ids,
                     include_types.as_deref(),
                     parent_id,
-                    q.recursive.unwrap_or(true),
-                    rating_limit,
-                    policy_tags,
-                    policy_inclusive,
+                    recursive,
+                    access.parental_rating_limit,
+                    access.policy_tags(),
+                    access.policy_inclusive(),
                     search.as_deref(),
                     enable_chinese_search,
                     descending,
@@ -704,9 +627,9 @@ async fn list_genres(
 ) -> AppResult<impl IntoResponse> {
     if taxonomy_requested_is_favorite(&q) == Some(true) {
         let _ = taxonomy_user_id(&auth, q.user_id.as_deref())?;
-        return Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })));
+        return Ok(Json(empty_items_value()));
     }
-    let values = taxonomy_values_for_query(&state, &q, &auth, TaxonomyValueKind::Genres).await?;
+    let values = taxonomy_values_for_query(&state, &q, &auth, TaxonomyKind::Genres).await?;
     Ok(Json(genre_taxonomy_result(&state, values, &q).await?))
 }
 
@@ -717,29 +640,9 @@ async fn get_genre(
     Query(q): Query<TaxonomyQuery>,
 ) -> AppResult<impl IntoResponse> {
     let row = ensure_visible_genre(&state, &auth, &name, &q).await?;
-    let primary_tags = genre_primary_tags(&state, [row.id]).await?;
-    let mut image_tags = serde_json::Map::new();
-    if let Some(tag) = primary_tags.get(&row.id) {
-        image_tags.insert("Primary".into(), Value::String(tag.clone()));
-    }
-    let genre_name = row.name.clone();
-    let item = json!({
-        "Name": genre_name,
-        "Id": row.id.to_string(),
-        "ServerId": state.config.server_id,
-        "Type": "Genre",
-        "ImageTags": image_tags,
-        "BackdropImageTags": [],
-    });
-    Ok(Json(taxonomy_detail_item(
-        item,
-        "Genre",
-        &row.name,
-        &state.config.server_id,
-        row.created_at,
-        row.date_modified,
-        has_explicit_query_user_id(&q),
-    )))
+    Ok(Json(
+        genre_detail_item(&state, row, has_explicit_query_user_id(&q)).await?,
+    ))
 }
 
 async fn get_genre_image(
@@ -803,12 +706,7 @@ async fn list_persons(
             .map(str::trim)
             .filter(|term| !term.is_empty());
         let sort_spec = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
-        let enable_chinese_search = state
-            .runtime_config
-            .read()
-            .await
-            .enhancements
-            .enable_chinese_search;
+        let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
         let rows = emby_db::repo::people::list_page_by_favorite_in_libraries(
             &state.db,
             user_id,
@@ -930,15 +828,7 @@ async fn list_persons(
 }
 
 fn taxonomy_requested_is_favorite(q: &TaxonomyQuery) -> Option<bool> {
-    q.is_favorite.or_else(|| {
-        q.filters.as_deref().and_then(|filters| {
-            filters
-                .split(',')
-                .map(str::trim)
-                .any(|filter| filter.eq_ignore_ascii_case("IsFavorite"))
-                .then_some(true)
-        })
-    })
+    favorite_filter(q.is_favorite, q.filters.as_deref())
 }
 
 async fn get_person(
@@ -949,10 +839,10 @@ async fn get_person(
 ) -> AppResult<impl IntoResponse> {
     let user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
     let (canonical_name, date_created) =
-        visible_taxonomy_value(&state, &auth, &name, TaxonomyValueKind::People, &q).await?;
+        visible_taxonomy_value(&state, &auth, &name, TaxonomyKind::People, &q).await?;
     let mut person = find_person_item_dto_for_user(&state, user_id, &canonical_name)
         .await?
-        .ok_or_else(taxonomy_detail_not_found)?;
+        .ok_or_else(emby_object_ref_error)?;
     if has_explicit_query_user_id(&q) {
         attach_user_data(&state, &mut person, user_id).await?;
     }
@@ -1021,15 +911,10 @@ async fn list_studios(
 ) -> AppResult<impl IntoResponse> {
     if taxonomy_requested_is_favorite(&q) == Some(true) {
         let _ = taxonomy_user_id(&auth, q.user_id.as_deref())?;
-        return Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })));
+        return Ok(Json(empty_items_value()));
     }
-    let values = taxonomy_values_for_query(&state, &q, &auth, TaxonomyValueKind::Studios).await?;
-    let enable_chinese_search = state
-        .runtime_config
-        .read()
-        .await
-        .enhancements
-        .enable_chinese_search;
+    let values = taxonomy_values_for_query(&state, &q, &auth, TaxonomyKind::Studios).await?;
+    let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     Ok(Json(taxonomy_result(
         values,
         &q,
@@ -1046,7 +931,7 @@ async fn get_studio(
     Query(q): Query<TaxonomyQuery>,
 ) -> AppResult<impl IntoResponse> {
     let (canonical_name, date_created) =
-        visible_taxonomy_value(&state, &auth, &name, TaxonomyValueKind::Studios, &q).await?;
+        visible_taxonomy_value(&state, &auth, &name, TaxonomyKind::Studios, &q).await?;
     Ok(Json(taxonomy_detail_item(
         taxonomy_item("Studio", &canonical_name, &state.config.server_id, false),
         "Studio",
@@ -1069,7 +954,7 @@ async fn list_official_ratings(
 ) -> AppResult<impl IntoResponse> {
     let policy_user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
     if taxonomy_requested_is_favorite(&q) == Some(true) {
-        return Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })));
+        return Ok(Json(empty_items_value()));
     }
     let access = crate::routes::access::UserAccessContext::load(&state, policy_user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
@@ -1081,22 +966,11 @@ async fn list_official_ratings(
         parent_id,
         q.recursive.unwrap_or(true),
         access.parental_rating_limit,
-        access
-            .tag_visibility_policy
-            .as_ref()
-            .map(|p| p.tags.as_slice()),
-        access
-            .tag_visibility_policy
-            .as_ref()
-            .is_some_and(|p| p.inclusive),
+        access.policy_tags(),
+        access.policy_inclusive(),
     )
     .await?;
-    let enable_chinese_search = state
-        .runtime_config
-        .read()
-        .await
-        .enhancements
-        .enable_chinese_search;
+    let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let page = paged_taxonomy_values(rows, &q, enable_chinese_search);
     let ratings: Vec<Value> = page.items.iter().map(|r| json!({ "Name": r })).collect();
     Ok(Json(json!({

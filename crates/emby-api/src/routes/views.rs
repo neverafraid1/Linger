@@ -8,6 +8,7 @@ use axum::{
     routing::get,
 };
 use emby_core::error::{AppError, AppResult};
+use emby_db::repo::items::ItemQuery;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -16,8 +17,12 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use super::access::{UserAccessContext, parse_emby_path_user_id, visible_library_ids};
-use super::images::library_primary_image_tags;
-use super::library::collection_folder_base_item;
+use super::items::{
+    ItemListOptions, ItemProjection, ResumePage, empty_items_value, favorite_filter,
+    finalize_inline_rows, item_type_filters, latest_item_types, paged_items_value, played_filter,
+    resumable_filter, resume_item_page,
+};
+use super::library::collection_folder_items;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
 use crate::state::ApiState;
@@ -70,24 +75,7 @@ async fn get_user_views(
             &cache_key,
             Duration::from_secs(60),
             || async {
-                let server_id = &state.config.server_id;
-                let primary_image_tags = library_primary_image_tags(
-                    &state,
-                    &libs.iter().map(|library| library.id).collect::<Vec<_>>(),
-                )
-                .await?;
-
-                let mut items = Vec::with_capacity(libs.len());
-                for lib in &libs {
-                    let primary_tag = primary_image_tags.get(&lib.id).cloned();
-                    items.push(collection_folder_base_item(
-                        server_id,
-                        lib,
-                        primary_tag,
-                        true,
-                    ));
-                }
-
+                let items = collection_folder_items(&state, &libs, true).await?;
                 let total = items.len() as i32;
                 Ok(json!({
                     "Items": items,
@@ -412,12 +400,7 @@ async fn get_home_sections(
     require_user_view_scope(&auth, user_id)?;
 
     let (libs, _) = ordered_visible_libraries(&state, user_id).await?;
-    let primary_image_tags = library_primary_image_tags(
-        &state,
-        &libs.iter().map(|library| library.id).collect::<Vec<_>>(),
-    )
-    .await?;
-    let server_id = &state.config.server_id;
+    let parent_items = collection_folder_items(&state, &libs, true).await?;
 
     let mut sections = Vec::with_capacity(libs.len() + 2);
     sections.push(home_section_base(
@@ -435,9 +418,7 @@ async fn get_home_sections(
         &["videoplayback", "markplayed"],
     ));
 
-    for lib in &libs {
-        let primary_tag = primary_image_tags.get(&lib.id).cloned();
-        let parent_item = collection_folder_base_item(server_id, lib, primary_tag, true);
+    for (lib, parent_item) in libs.iter().zip(parent_items) {
         let mut section = home_section_base(
             home_section_id(&format!("latestmedia:{}", lib.id)),
             format!("最新{}", lib.name),
@@ -503,94 +484,53 @@ async fn get_section_items(
     Path((user_id_str, section_id)): Path<(String, String)>,
     Query(q): Query<SectionItemsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    use crate::routes::items::{
-        ItemListOptions, ItemProjection, finalize_item_list, latest_item_types,
-        rows_to_list_dtos_with_server_id,
-    };
-    use emby_db::repo::items::ItemQuery;
-
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
 
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(16).max(0);
     let (libs, visible_ids) = ordered_visible_libraries(&state, user_id).await?;
+    let page = |items, total| {
+        Json(paged_items_value(
+            items,
+            total,
+            q.start_index,
+            q.limit,
+            q.enable_total_record_count,
+        ))
+    };
 
     if section_id.eq_ignore_ascii_case(&home_section_id("userviews")) {
-        let primary_image_tags = library_primary_image_tags(&state, &visible_ids).await?;
-        let server_id = &state.config.server_id;
-        let all_items: Vec<Value> = libs
-            .iter()
-            .map(|lib| {
-                collection_folder_base_item(
-                    server_id,
-                    lib,
-                    primary_image_tags.get(&lib.id).cloned(),
-                    true,
-                )
-            })
-            .collect();
+        let all_items = collection_folder_items(&state, &libs, true).await?;
         let total = all_items.len() as i32;
         let paged: Vec<Value> = all_items
             .into_iter()
             .skip(start as usize)
             .take(limit as usize)
             .collect();
-        return Ok(Json(json!({
-            "Items": paged,
-            "TotalRecordCount": crate::query::emby_paged_total_record_count(
-                q.enable_total_record_count,
-                q.start_index,
-                q.limit,
-                total,
-                paged.len(),
-            )
-        })));
+        return Ok(page(paged, total));
     }
 
     let access = UserAccessContext::load(&state, user_id).await?;
-    let rating_limit = access.parental_rating_limit;
-    let policy_tags = access.policy_tags();
-    let policy_inclusive = access.policy_inclusive();
 
     if section_id.eq_ignore_ascii_case(&home_section_id("resume")) {
-        let total = if q.enable_total_record_count == Some(false) {
-            0
-        } else {
-            emby_db::repo::playstate::count_resume_items(
-                &state.db,
-                user_id,
-                &visible_ids,
-                None,
-                None,
-                rating_limit,
-                policy_tags,
-                policy_inclusive,
-            )
-            .await? as i32
-        };
-        let rows = emby_db::repo::playstate::get_resume_item_page(
-            &state.db,
+        let (rows, total) = resume_item_page(
+            &state,
             user_id,
-            &visible_ids,
-            None,
-            None,
-            rating_limit,
-            policy_tags,
-            policy_inclusive,
-            start,
-            limit,
+            &access,
+            ResumePage {
+                library_ids: &visible_ids,
+                parent_id: None,
+                include_types: None,
+                start,
+                limit,
+                enable_total_record_count: q.enable_total_record_count,
+            },
         )
         .await?;
-        let items = rows_to_list_dtos_with_server_id(
-            rows,
-            Some(state.config.server_id.as_str()),
-            ItemProjection::Browse,
-            q.fields.as_deref(),
-        );
-        let items = finalize_item_list(
+        let items = finalize_inline_rows(
             &state,
-            items,
+            rows,
             user_id,
             ItemListOptions {
                 projection: ItemProjection::Browse,
@@ -603,16 +543,7 @@ async fn get_section_items(
             },
         )
         .await?;
-        return Ok(Json(json!({
-            "Items": items,
-            "TotalRecordCount": crate::query::emby_paged_total_record_count(
-                q.enable_total_record_count,
-                q.start_index,
-                q.limit,
-                total,
-                items.len(),
-            )
-        })));
+        return Ok(page(items, total));
     }
 
     if let Some(lib) = libs.iter().find(|lib| {
@@ -638,15 +569,9 @@ async fn get_section_items(
         access.apply_to_item_query(&mut query);
         query.library_ids = None;
         let result = emby_db::repo::items::query_items(&state.db, &query).await?;
-        let items = rows_to_list_dtos_with_server_id(
-            result.items,
-            Some(state.config.server_id.as_str()),
-            ItemProjection::Latest,
-            q.fields.as_deref(),
-        );
-        let items = finalize_item_list(
+        let items = finalize_inline_rows(
             &state,
-            items,
+            result.items,
             user_id,
             ItemListOptions {
                 projection: ItemProjection::Latest,
@@ -659,19 +584,10 @@ async fn get_section_items(
             },
         )
         .await?;
-        return Ok(Json(json!({
-            "Items": items,
-            "TotalRecordCount": crate::query::emby_paged_total_record_count(
-                q.enable_total_record_count,
-                q.start_index,
-                q.limit,
-                result.total_count as i32,
-                items.len(),
-            )
-        })));
+        return Ok(page(items, result.total_count as i32));
     }
 
-    Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })))
+    Ok(Json(empty_items_value()))
 }
 
 async fn get_user_suggestions(
@@ -680,11 +596,6 @@ async fn get_user_suggestions(
     Path(user_id_str): Path<String>,
     Query(q): Query<SuggestionsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    use crate::routes::items::{
-        ItemListOptions, ItemProjection, finalize_item_list, rows_to_list_dtos_with_server_id,
-    };
-    use emby_db::repo::items::ItemQuery;
-
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     if !auth.is_admin && auth.user_id != user_id {
         return Err(AppError::Forbidden(
@@ -692,56 +603,15 @@ async fn get_user_suggestions(
         ));
     }
 
-    let mut include_types: Vec<String> = q
-        .include_item_types
-        .as_deref()
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(emby_db::repo::items::canonical_item_type)
-        .collect();
-    let force_empty = crate::routes::items::intersect_media_types(
-        &mut include_types,
+    let (include_types, exclude_types, force_empty) = item_type_filters(
+        q.include_item_types.as_deref(),
+        q.exclude_item_types.as_deref(),
         q.media_types.as_deref(),
-        false,
     );
-    let exclude_types: Vec<String> = q
-        .exclude_item_types
-        .as_deref()
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(emby_db::repo::items::canonical_item_type)
-        .collect();
-    let filters: Vec<&str> = q
-        .filters
-        .as_deref()
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect();
-    let is_played = q.is_played.or_else(|| {
-        if filters.iter().any(|f| f.eq_ignore_ascii_case("IsPlayed")) {
-            Some(true)
-        } else if filters.iter().any(|f| f.eq_ignore_ascii_case("IsUnplayed")) {
-            Some(false)
-        } else {
-            None
-        }
-    });
-    let is_favorite = q.is_favorite.or_else(|| {
-        filters
-            .iter()
-            .any(|f| f.eq_ignore_ascii_case("IsFavorite"))
-            .then_some(true)
-    });
-    let is_resumable = filters
-        .iter()
-        .any(|f| f.eq_ignore_ascii_case("IsResumable"))
-        .then_some(true);
+    let filters = q.filters.as_deref();
+    let is_played = played_filter(q.is_played, filters);
+    let is_favorite = favorite_filter(q.is_favorite, filters);
+    let is_resumable = resumable_filter(None, filters);
 
     let (item_type, item_types, is_folder) = if include_types.is_empty() {
         (Some("Episode".into()), None, Some(false))
@@ -775,15 +645,9 @@ async fn get_user_suggestions(
             .await?;
     }
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
-    let items = rows_to_list_dtos_with_server_id(
-        result.items,
-        Some(state.config.server_id.as_str()),
-        ItemProjection::Suggestions,
-        q.fields.as_deref(),
-    );
-    let items = finalize_item_list(
+    let items = finalize_inline_rows(
         &state,
-        items,
+        result.items,
         user_id,
         ItemListOptions {
             projection: ItemProjection::Suggestions,
@@ -796,17 +660,13 @@ async fn get_user_suggestions(
         },
     )
     .await?;
-    let total = crate::query::emby_paged_total_record_count(
-        q.enable_total_record_count,
+    Ok(Json(paged_items_value(
+        items,
+        result.total_count as i32,
         q.start_index,
         q.limit,
-        result.total_count as i32,
-        items.len(),
-    );
-    Ok(Json(json!({
-        "Items": items,
-        "TotalRecordCount": total
-    })))
+        q.enable_total_record_count,
+    )))
 }
 
 #[cfg(test)]

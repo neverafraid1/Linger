@@ -27,7 +27,9 @@ pub(crate) use emby_app::types::stable_tag;
 
 use super::images::library_primary_image_tags;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::visible_library_ids;
+use crate::routes::access::{
+    emby_guid_format_error, emby_object_ref_error, require_admin, visible_library_ids,
+};
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -90,9 +92,7 @@ async fn refresh_library(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<RefreshLibraryQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let directory = query
         .directory
         .as_deref()
@@ -147,15 +147,7 @@ async fn media_updated(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    let visible: std::collections::HashSet<i64> = visible_library_ids(&state, auth.user_id)
-        .await?
-        .into_iter()
-        .collect();
-    let libraries: Vec<_> = emby_db::repo::libraries::get_all(&state.db)
-        .await?
-        .into_iter()
-        .filter(|library| visible.contains(&library.id))
-        .collect();
+    let libraries = load_visible_libraries(&state, auth.user_id).await?;
 
     if let Some(updates) = body.get("Updates").and_then(|v| v.as_array()) {
         for update in updates {
@@ -222,32 +214,46 @@ async fn get_media_folders(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
-    let visible: std::collections::HashSet<i64> = visible_library_ids(&state, auth.user_id)
-        .await?
-        .into_iter()
-        .collect();
-    let libs: Vec<_> = emby_db::repo::libraries::get_all(&state.db)
-        .await?
-        .into_iter()
-        .filter(|library| visible.contains(&library.id))
-        .collect();
-    let primary_image_tags = library_primary_image_tags(
-        &state,
-        &libs.iter().map(|library| library.id).collect::<Vec<_>>(),
-    )
-    .await?;
-    let mut items = Vec::with_capacity(libs.len());
-    for lib in &libs {
-        let primary_tag = primary_image_tags.get(&lib.id).cloned();
-        items.push(collection_folder_base_item(
-            &state.config.server_id,
-            lib,
-            primary_tag,
-            false,
-        ));
-    }
+    let libs = load_visible_libraries(&state, auth.user_id).await?;
+    let items = collection_folder_items(&state, &libs, false).await?;
     let total = items.len();
     Ok(Json(json!({ "Items": items, "TotalRecordCount": total })))
+}
+
+pub(crate) async fn load_visible_libraries(
+    state: &ApiState,
+    user_id: uuid::Uuid,
+) -> AppResult<Vec<emby_db::models::LibraryRow>> {
+    let visible: std::collections::HashSet<i64> = visible_library_ids(state, user_id)
+        .await?
+        .into_iter()
+        .collect();
+    let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;
+    libraries.retain(|library| visible.contains(&library.id));
+    Ok(libraries)
+}
+
+pub(crate) async fn collection_folder_items(
+    state: &ApiState,
+    libraries: &[emby_db::models::LibraryRow],
+    include_user_data: bool,
+) -> AppResult<Vec<Value>> {
+    let ids = libraries
+        .iter()
+        .map(|library| library.id)
+        .collect::<Vec<_>>();
+    let primary_tags = library_primary_image_tags(state, &ids).await?;
+    Ok(libraries
+        .iter()
+        .map(|library| {
+            collection_folder_base_item(
+                &state.config.server_id,
+                library,
+                primary_tags.get(&library.id).cloned(),
+                include_user_data,
+            )
+        })
+        .collect())
 }
 
 pub(crate) fn collection_folder_base_item(
@@ -306,9 +312,7 @@ async fn get_physical_paths(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let libs = emby_db::repo::libraries::get_all(&state.db).await?;
     let mut paths: Vec<String> = Vec::new();
     for lib in &libs {
@@ -327,9 +331,7 @@ async fn get_selectable_folders(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let libs = emby_db::repo::libraries::get_all(&state.db).await?;
     let items: Vec<Value> = libs
         .iter()
@@ -412,9 +414,7 @@ async fn get_virtual_folders(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     Ok(Json(build_virtual_folder_items(&state).await?))
 }
 
@@ -422,26 +422,10 @@ async fn query_virtual_folders(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let items = build_virtual_folder_items(&state).await?;
     let total = items.len() as i64;
     Ok(Json(json!({ "Items": items, "TotalRecordCount": total })))
-}
-
-fn unrecognized_guid_error() -> AppError {
-    AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Unrecognized Guid format.".into(),
-    }
-}
-
-fn object_reference_error() -> AppError {
-    AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Object reference not set to an instance of an object.".into(),
-    }
 }
 
 fn required_path_error(parameter: &str) -> AppError {
@@ -458,13 +442,13 @@ async fn virtual_folder_by_id(
     let trimmed = id_str.trim();
     let id = trimmed
         .parse::<i64>()
-        .map_err(|_| unrecognized_guid_error())?;
+        .map_err(|_| emby_guid_format_error())?;
     let library = if crate::resource_ids::parse_media_id(trimmed).is_some() {
         emby_db::repo::libraries::get_by_id(&state.db, id).await?
     } else {
         None
     };
-    library.ok_or_else(object_reference_error)
+    library.ok_or_else(emby_object_ref_error)
 }
 
 fn body_id_string(body: &Value) -> Option<String> {
@@ -489,9 +473,7 @@ async fn create_virtual_folder(
     Query(q): Query<CreateVirtualFolderQuery>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let name = q
         .name
         .or_else(|| body.get("Name").and_then(|v| v.as_str()).map(String::from))
@@ -543,13 +525,8 @@ async fn delete_virtual_folder(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DeleteVirtualFolderQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let id_str = q.id.as_deref().ok_or_else(|| AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Object reference not set to an instance of an object.".into(),
-    })?;
+    require_admin(&auth)?;
+    let id_str = q.id.as_deref().ok_or_else(emby_object_ref_error)?;
     let library = virtual_folder_by_id(&state, id_str).await?;
     let removed_images = emby_db::repo::libraries::delete(&state.db, library.id).await?;
     state.invalidate_media_resource_kind(library.id);
@@ -564,10 +541,8 @@ async fn rename_virtual_folder(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let id_str = body_id_string(&body).ok_or_else(unrecognized_guid_error)?;
+    require_admin(&auth)?;
+    let id_str = body_id_string(&body).ok_or_else(emby_guid_format_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
     if let Some(new_name) = body.get("NewName").and_then(Value::as_str) {
         emby_db::repo::libraries::update(&state.db, library.id, Some(new_name), None, None).await?;
@@ -582,10 +557,8 @@ async fn add_virtual_folder_path(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let id_str = body_id_string(&body).ok_or_else(unrecognized_guid_error)?;
+    require_admin(&auth)?;
+    let id_str = body_id_string(&body).ok_or_else(emby_guid_format_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
     let supplied_path_info = body.get("PathInfo").filter(|value| !value.is_null());
     let path = match supplied_path_info {
@@ -610,7 +583,7 @@ async fn add_virtual_folder_path(
     })
     .await?;
     if updated.is_none() {
-        return Err(object_reference_error());
+        return Err(emby_object_ref_error());
     }
     state.notify_library_watchers();
     if body
@@ -629,9 +602,7 @@ async fn remove_virtual_folder_path(
     Query(q): Query<RemovePathQuery>,
     body: Option<Json<Value>>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     // openapi.json: DELETE /Library/VirtualFolders/Paths — params in query or body
     let refresh_library = body
         .as_ref()
@@ -645,7 +616,7 @@ async fn remove_virtual_folder_path(
             .and_then(|b| b.get("Path").and_then(|v| v.as_str()))
     });
 
-    let id_str = id_str.ok_or_else(object_reference_error)?;
+    let id_str = id_str.ok_or_else(emby_object_ref_error)?;
     let path = path_str.ok_or_else(|| required_path_error("mediaPath"))?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
     let updated = emby_db::repo::libraries::update_locked_with(&state.db, library.id, |locked| {
@@ -664,7 +635,7 @@ async fn remove_virtual_folder_path(
     })
     .await?;
     if updated.is_none() {
-        return Err(object_reference_error());
+        return Err(emby_object_ref_error());
     }
     state.notify_library_watchers();
     if refresh_library {
@@ -704,10 +675,8 @@ async fn update_virtual_folder_path(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let id_str = body_id_string(&body).ok_or_else(object_reference_error)?;
+    require_admin(&auth)?;
+    let id_str = body_id_string(&body).ok_or_else(emby_object_ref_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
     let path_info = body
         .get("PathInfo")
@@ -737,10 +706,8 @@ async fn update_library_options(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let id_str = body_id_string(&body).ok_or_else(unrecognized_guid_error)?;
+    require_admin(&auth)?;
+    let id_str = body_id_string(&body).ok_or_else(emby_guid_format_error)?;
     let library = virtual_folder_by_id(&state, &id_str).await?;
     if let Some(options) = body.get("LibraryOptions") {
         let updated =
@@ -754,7 +721,7 @@ async fn update_library_options(
             })
             .await?;
         if updated.is_none() {
-            return Err(object_reference_error());
+            return Err(emby_object_ref_error());
         }
         state.notify_library_watchers();
     }

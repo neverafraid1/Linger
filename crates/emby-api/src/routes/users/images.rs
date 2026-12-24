@@ -142,8 +142,7 @@ pub(super) async fn save_user_image(
     index: i32,
     body: axum::body::Bytes,
 ) -> AppResult<StatusCode> {
-    let uid = Uuid::parse_str(user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(user_id_str)?;
     if !auth.is_admin && auth.user_id != uid {
         return Err(AppError::Forbidden(
             "Cannot upload another user's image".into(),
@@ -183,8 +182,7 @@ pub(super) async fn delete_user_image_inner(
     image_type: &str,
     index: Option<i32>,
 ) -> AppResult<StatusCode> {
-    let uid = Uuid::parse_str(user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(user_id_str)?;
     if !auth.is_admin && auth.user_id != uid {
         return Err(AppError::Forbidden(
             "Cannot delete another user's image".into(),

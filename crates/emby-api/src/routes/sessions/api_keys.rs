@@ -1,16 +1,15 @@
 use super::*;
+use crate::routes::access::require_admin;
 
 pub(super) async fn list_api_keys(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<ListApiKeysQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let start_index = parse_api_key_page_value(query.start_index.as_deref())?;
     let limit = parse_api_key_page_value(query.limit.as_deref())?;
-    let (start, page_limit, reports_total) = api_key_page_window(start_index, limit);
+    let (start, page_limit, reports_total) = admin_page_window(start_index, limit);
     let total = if reports_total {
         emby_db::repo::api_keys::count_all(&state.db).await?.max(0) as usize
     } else {
@@ -49,22 +48,6 @@ pub(super) fn parse_api_key_page_value(value: Option<&str>) -> AppResult<Option<
         .transpose()
 }
 
-pub(super) fn api_key_page_window(
-    raw_start_index: Option<i32>,
-    limit: Option<i32>,
-) -> (usize, usize, bool) {
-    let start_index = raw_start_index.unwrap_or(0).max(0) as usize;
-    // Emby bounds an unpaged key list to 300 entries. A non-zero StartIndex
-    // without an explicit Limit is a one-entry page and includes the total.
-    let page_limit = match limit {
-        Some(limit) => limit.max(0) as usize,
-        None if raw_start_index.is_some_and(|value| value != 0) => 1,
-        None => 300,
-    };
-    let reports_total = limit.is_some() || raw_start_index.is_some_and(|value| value != 0);
-    (start_index, page_limit, reports_total)
-}
-
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct CreateApiKeyQuery {
@@ -79,9 +62,7 @@ pub(super) async fn create_api_key(
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let key = uuid::Uuid::new_v4().to_string().replace('-', "");
     let name = q.app.unwrap_or_else(|| "API Key".into());
     let peer_addr = connect_info.map(|Extension(ConnectInfo(addr))| addr);
@@ -112,9 +93,7 @@ pub(super) async fn delete_api_key(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(key): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let deleted = emby_db::repo::api_keys::delete_by_key(&state.db, &key).await?;
     if deleted == 0 {
         delete_api_key_by_numeric_id(&state, &key).await?;

@@ -64,7 +64,7 @@ pub fn router() -> Router<ApiState> {
         )
         .route(
             "/Videos/{id}/stream.{container}",
-            get(video_stream_container).head(video_stream_container_head),
+            get(stream_container).head(stream_container_head),
         )
         .route(
             "/Videos/{id}/{stream_file_name}",
@@ -82,8 +82,14 @@ pub fn router() -> Router<ApiState> {
             get(hls_subtitles_playlist),
         )
         .route("/Videos/{id}/index.bif", get(video_index_bif))
-        .route("/Videos/{id}/{segment_id}/stream.ts", get(hls_segment_ts))
-        .route("/Videos/{id}/{segment_id}/stream.aac", get(hls_segment_aac))
+        .route(
+            "/Videos/{id}/{segment_id}/stream.ts",
+            get(|s, a, p, q| fixed_hls_segment(s, a, p, q, ".ts", "video/mp2t")),
+        )
+        .route(
+            "/Videos/{id}/{segment_id}/stream.aac",
+            get(|s, a, p, q| fixed_hls_segment(s, a, p, q, ".aac", "audio/aac")),
+        )
         .route(
             "/Videos/{id}/hls1/{playlist_id}/{*segment_file}",
             get(hls_segment_dynamic).head(hls_segment_dynamic),
@@ -94,10 +100,7 @@ pub fn router() -> Router<ApiState> {
         )
         // Audio streams
         .route("/Audio/{id}/stream", get(audio_stream))
-        .route(
-            "/Audio/{id}/stream.{container}",
-            get(audio_stream_container),
-        )
+        .route("/Audio/{id}/stream.{container}", get(stream_container))
         // Active encodings
         .route(
             "/Videos/ActiveEncodings",
@@ -197,7 +200,7 @@ async fn video_stream_head(
     .await
 }
 
-async fn video_stream_container(
+async fn stream_container(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, container)): Path<(String, String)>,
@@ -218,7 +221,7 @@ async fn video_stream_container(
     .await
 }
 
-async fn video_stream_container_head(
+async fn stream_container_head(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, container)): Path<(String, String)>,
@@ -237,8 +240,8 @@ async fn video_stream_container_head(
 }
 
 async fn video_stream_file(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    state: State<ApiState>,
+    auth: Extension<AuthenticatedUser>,
     Path((id, stream_file_name)): Path<(String, String)>,
     Query(mut q): Query<StreamQuery>,
     headers: HeaderMap,
@@ -250,37 +253,17 @@ async fn video_stream_file(
     {
         q.static_param = Some(true);
     }
-    let content_type = container_to_mime(&container);
-    stream_item(
-        &state,
-        &auth,
-        &id,
-        q,
-        &container,
-        content_type,
-        headers,
-        true,
-    )
-    .await
+    stream_container(state, auth, Path((id, container)), Query(q), headers).await
 }
 
 async fn video_stream_file_head(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    state: State<ApiState>,
+    auth: Extension<AuthenticatedUser>,
     Path((id, stream_file_name)): Path<(String, String)>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
     let container = infer_stream_container(&stream_file_name, q.container.as_deref());
-    let content_type = container_to_mime(&container);
-    stream_item_head(
-        &state,
-        &auth,
-        &id,
-        q.media_source_id.as_deref(),
-        content_type,
-        true,
-    )
-    .await
+    stream_container_head(state, auth, Path((id, container)), Query(q)).await
 }
 
 async fn audio_stream(
@@ -291,27 +274,6 @@ async fn audio_stream(
     headers: HeaderMap,
 ) -> Response {
     stream_item(&state, &auth, &id, q, "mp3", "audio/mpeg", headers, false).await
-}
-
-async fn audio_stream_container(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((id, container)): Path<(String, String)>,
-    Query(q): Query<StreamQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let content_type = container_to_mime(&container);
-    stream_item(
-        &state,
-        &auth,
-        &id,
-        q,
-        &container,
-        content_type,
-        headers,
-        true,
-    )
-    .await
 }
 
 async fn feature_policy_denial(
@@ -725,132 +687,111 @@ fn media_io_error_response(path: &str, op: &'static str, error: std::io::Error) 
     )
 }
 
+struct RangePlan {
+    file_size: u64,
+    // An explicit range starting at zero still needs a 206 and a bounded read.
+    start: Option<u64>,
+    length: u64,
+}
+
+impl RangePlan {
+    fn from_headers(headers: &HeaderMap, file_size: u64) -> Result<Self, impl IntoResponse> {
+        let request = headers
+            .get(header::RANGE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| parse_range_request(value, file_size))
+            .unwrap_or(RangeRequest::Ignore);
+        let (start, length) = match request {
+            RangeRequest::Ignore => (None, file_size),
+            RangeRequest::Valid { start, end } => (Some(start), end - start + 1),
+            RangeRequest::OutOfRange => {
+                return Err((
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    OUT_OF_RANGE_MESSAGE,
+                ));
+            }
+        };
+        Ok(Self {
+            file_size,
+            start,
+            length,
+        })
+    }
+
+    fn response(self, content_type: &str, body: Body) -> Response {
+        let builder = Response::builder()
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, self.length.to_string());
+        let builder = if let Some(start) = self.start {
+            let end = start + self.length - 1;
+            builder.status(StatusCode::PARTIAL_CONTENT).header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{}", self.file_size),
+            )
+        } else {
+            builder.status(StatusCode::OK)
+        };
+        builder
+            .header(header::ACCEPT_RANGES, "bytes")
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+}
+
 /// 支持 Range 请求的文件服务（断点续传）
 pub(crate) async fn serve_file_with_range(
     path: &str,
     content_type: &str,
     headers: HeaderMap,
 ) -> Response {
-    // 获取文件元数据
-    let metadata = match tokio::fs::metadata(path).await {
-        Ok(m) => m,
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let file_size = match tokio::fs::metadata(path).await {
+        Ok(metadata) => metadata.len(),
         Err(error) => return media_io_error_response(path, "metadata", error),
     };
-    let file_size = metadata.len();
-
-    // 解析 Range 头
-    let range_header = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
-
-    if let Some(range_str) = range_header {
-        match parse_range_request(&range_str, file_size) {
-            RangeRequest::OutOfRange => {
-                return (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(header::CONTENT_TYPE, "text/plain")],
-                    OUT_OF_RANGE_MESSAGE,
-                )
-                    .into_response();
-            }
-            RangeRequest::Valid { start, end } => {
-                let length = end - start + 1;
-
-                let file = match tokio::fs::File::open(path).await {
-                    Ok(f) => f,
-                    Err(error) => return media_io_error_response(path, "open_range", error),
-                };
-
-                use tokio::io::AsyncSeekExt;
-                let mut file = file;
-                if let Err(error) = file.seek(std::io::SeekFrom::Start(start)).await {
-                    tracing::warn!(path, start, %error, "Media file seek failed");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-
-                let limited = tokio::io::AsyncReadExt::take(file, length);
-                let stream = ReaderStream::with_capacity(
-                    limited,
-                    crate::media_io::MEDIA_STREAM_BUFFER_BYTES,
-                );
-                let body = Body::from_stream(stream);
-
-                return Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::CONTENT_TYPE, content_type)
-                    .header(header::CONTENT_LENGTH, length.to_string())
-                    .header(
-                        header::CONTENT_RANGE,
-                        format!("bytes {start}-{end}/{file_size}"),
-                    )
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .body(body)
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            }
-            RangeRequest::Ignore => {}
+    let plan = match RangePlan::from_headers(&headers, file_size) {
+        Ok(plan) => plan,
+        Err(error) => return error.into_response(),
+    };
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) => {
+            let op = if plan.start.is_some() {
+                "open_range"
+            } else {
+                "open"
+            };
+            return media_io_error_response(path, op, error);
         }
-    }
-
-    // 无 Range 头，返回完整文件
-    match tokio::fs::File::open(path).await {
-        Ok(file) => {
-            let stream =
-                ReaderStream::with_capacity(file, crate::media_io::MEDIA_STREAM_BUFFER_BYTES);
-            let body = Body::from_stream(stream);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::CONTENT_LENGTH, file_size.to_string())
-                .header(header::ACCEPT_RANGES, "bytes")
-                .body(body)
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    };
+    let capacity = crate::media_io::MEDIA_STREAM_BUFFER_BYTES;
+    let body = if let Some(start) = plan.start {
+        if let Err(error) = file.seek(std::io::SeekFrom::Start(start)).await {
+            tracing::warn!(path, start, %error, "Media file seek failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-        Err(error) => media_io_error_response(path, "open", error),
-    }
+        Body::from_stream(ReaderStream::with_capacity(
+            file.take(plan.length),
+            capacity,
+        ))
+    } else {
+        Body::from_stream(ReaderStream::with_capacity(file, capacity))
+    };
+    plan.response(content_type, body)
 }
 
 fn serve_bif_bytes(bytes: Vec<u8>, headers: HeaderMap) -> Response {
-    let file_size = bytes.len() as u64;
-    let range_header = headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok());
-    if let Some(range_header) = range_header {
-        match parse_range_request(range_header, file_size) {
-            RangeRequest::OutOfRange => {
-                return (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(header::CONTENT_TYPE, "text/plain")],
-                    OUT_OF_RANGE_MESSAGE,
-                )
-                    .into_response();
-            }
-            RangeRequest::Valid { start, end } => {
-                let start = start as usize;
-                let end = end as usize;
-                let length = end - start + 1;
-                return Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .header(header::CONTENT_LENGTH, length.to_string())
-                    .header(
-                        header::CONTENT_RANGE,
-                        format!("bytes {start}-{end}/{file_size}"),
-                    )
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .body(Body::from(bytes[start..=end].to_vec()))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            }
-            RangeRequest::Ignore => {}
-        }
-    }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CONTENT_LENGTH, file_size.to_string())
-        .header(header::ACCEPT_RANGES, "bytes")
-        .body(Body::from(bytes))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    let plan = match RangePlan::from_headers(&headers, bytes.len() as u64) {
+        Ok(plan) => plan,
+        Err(error) => return error.into_response(),
+    };
+    let body = match plan.start {
+        Some(start) => Body::from(bytes[start as usize..(start + plan.length) as usize].to_vec()),
+        None => Body::from(bytes),
+    };
+    plan.response("application/octet-stream", body)
 }
 
 async fn relay_remote_with_range(
@@ -1326,24 +1267,22 @@ fn hls_direct_stream_attributes(row: &emby_db::models::MediaItemRow) -> String {
     hls_direct_stream_attributes_for_streams(&row.media_streams)
 }
 
+fn streams_of_type<'a>(media_streams: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+    media_streams
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(move |stream| {
+            stream
+                .get("Type")
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.eq_ignore_ascii_case(kind))
+        })
+}
+
 fn hls_direct_stream_attributes_for_streams(media_streams: &Value) -> String {
-    let streams = media_streams.as_array();
-    let video = streams.and_then(|streams| {
-        streams.iter().find(|stream| {
-            stream
-                .get("Type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("Video"))
-        })
-    });
-    let audio = streams.and_then(|streams| {
-        streams.iter().find(|stream| {
-            stream
-                .get("Type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("Audio"))
-        })
-    });
+    let video = streams_of_type(media_streams, "Video").next();
+    let audio = streams_of_type(media_streams, "Audio").next();
 
     let mut attributes = String::new();
     if video
@@ -1414,17 +1353,8 @@ fn hls_audio_codec(stream: &Value) -> Option<&'static str> {
 }
 
 fn hls_bandwidth(row: &emby_db::models::MediaItemRow) -> u64 {
-    let stream_bitrate = row.media_streams.as_array().and_then(|streams| {
-        streams
-            .iter()
-            .filter(|stream| {
-                stream
-                    .get("Type")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|t| t.eq_ignore_ascii_case("Video"))
-            })
-            .find_map(|stream| stream.get("BitRate").and_then(|v| v.as_u64()))
-    });
+    let stream_bitrate = streams_of_type(&row.media_streams, "Video")
+        .find_map(|stream| stream.get("BitRate").and_then(Value::as_u64));
     stream_bitrate
         .or_else(|| {
             let size = row.size? as f64;
@@ -1438,44 +1368,22 @@ fn hls_bandwidth(row: &emby_db::models::MediaItemRow) -> u64 {
 fn hls_resolution(row: &emby_db::models::MediaItemRow) -> Option<(i32, i32)> {
     match (row.width, row.height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
-        _ => row.media_streams.as_array().and_then(|streams| {
-            streams
-                .iter()
-                .filter(|stream| {
-                    stream
-                        .get("Type")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|t| t.eq_ignore_ascii_case("Video"))
-                })
-                .find_map(|stream| {
-                    let width =
-                        i32::try_from(stream.get("Width").and_then(|v| v.as_i64())?).ok()?;
-                    let height =
-                        i32::try_from(stream.get("Height").and_then(|v| v.as_i64())?).ok()?;
-                    (width > 0 && height > 0).then_some((width, height))
-                })
+        _ => streams_of_type(&row.media_streams, "Video").find_map(|stream| {
+            let width = i32::try_from(stream.get("Width")?.as_i64()?).ok()?;
+            let height = i32::try_from(stream.get("Height")?.as_i64()?).ok()?;
+            (width > 0 && height > 0).then_some((width, height))
         }),
     }
 }
 
 fn hls_frame_rate(row: &emby_db::models::MediaItemRow) -> Option<f32> {
     row.average_frame_rate.filter(|fps| *fps > 0.0).or_else(|| {
-        row.media_streams.as_array().and_then(|streams| {
-            streams
-                .iter()
-                .filter(|stream| {
-                    stream
-                        .get("Type")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|t| t.eq_ignore_ascii_case("Video"))
-                })
-                .find_map(|stream| {
-                    stream
-                        .get("AverageFrameRate")
-                        .and_then(|v| v.as_f64())
-                        .filter(|fps| *fps > 0.0)
-                        .map(|fps| fps as f32)
-                })
+        streams_of_type(&row.media_streams, "Video").find_map(|stream| {
+            stream
+                .get("AverageFrameRate")
+                .and_then(Value::as_f64)
+                .filter(|fps| *fps > 0.0)
+                .map(|fps| fps as f32)
         })
     })
 }
@@ -1745,11 +1653,13 @@ async fn resolve_segment_item_id(
     Ok(parse_media_id(id))
 }
 
-async fn hls_segment_ts(
+async fn fixed_hls_segment(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, segment_id)): Path<(String, String)>,
     Query(q): Query<StreamQuery>,
+    extension: &str,
+    content_type: &str,
 ) -> Response {
     let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
         Ok(Some(item_id)) => item_id,
@@ -1761,32 +1671,8 @@ async fn hls_segment_ts(
         &item_id.to_string(),
         &auth.user_id.to_string(),
         &segment_id,
-        ".ts",
-        "video/mp2t",
-        false,
-        true,
-    )
-    .await
-}
-
-async fn hls_segment_aac(
-    State(state): State<ApiState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((id, segment_id)): Path<(String, String)>,
-    Query(q): Query<StreamQuery>,
-) -> Response {
-    let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
-        Ok(Some(item_id)) => item_id,
-        Ok(None) => return streaming_id_error(&id),
-        Err(response) => return response,
-    };
-    serve_hls_segment(
-        &state,
-        &item_id.to_string(),
-        &auth.user_id.to_string(),
-        &segment_id,
-        ".aac",
-        "audio/aac",
+        extension,
+        content_type,
         false,
         true,
     )
@@ -2072,6 +1958,54 @@ mod tests {
     use super::*;
     use emby_media::command::ffmpeg_container_name;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn file_and_bif_byte_ranges_match() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index.bif");
+        let bytes = b"abcdef";
+        tokio::fs::write(&path, bytes).await?;
+        let mime = "application/octet-stream";
+        for (range, status, content_range, expected) in [
+            (None, 200, None, "abcdef"),
+            (Some("bytes=3-1"), 200, None, "abcdef"),
+            (Some("bytes=0-5"), 206, Some("bytes 0-5/6"), "abcdef"),
+            (Some("bytes=2-3"), 206, Some("bytes 2-3/6"), "cd"),
+            (Some("bytes=4-"), 206, Some("bytes 4-5/6"), "ef"),
+            (Some("bytes=6-"), 416, None, OUT_OF_RANGE_MESSAGE),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(range) = range {
+                headers.insert(header::RANGE, range.parse()?);
+            }
+            let file = serve_file_with_range(&path.to_string_lossy(), mime, headers.clone()).await;
+            let bif = serve_bif_bytes(bytes.to_vec(), headers);
+            assert_eq!(file.headers(), bif.headers());
+            for response in [file, bif] {
+                assert_eq!(response.status().as_u16(), status);
+                let headers = response.headers();
+                assert_eq!(
+                    headers
+                        .get(header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok()),
+                    content_range
+                );
+                if status == 416 {
+                    assert_eq!(headers[header::CONTENT_TYPE], "text/plain");
+                } else {
+                    assert_eq!(headers[header::CONTENT_TYPE], mime);
+                    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+                    assert_eq!(
+                        headers[header::CONTENT_LENGTH].to_str()?.parse::<usize>()?,
+                        expected.len()
+                    );
+                }
+                let body = axum::body::to_bytes(response.into_body(), 1024).await?;
+                assert_eq!(&body[..], expected.as_bytes());
+            }
+        }
+        Ok(())
+    }
 
     fn hls_auth() -> AuthenticatedUser {
         AuthenticatedUser {
@@ -2409,7 +2343,8 @@ mod tests {
 
         let unsupported_audio = json!([
             {"Type":"Video","Codec":"h264","Profile":"High","Level":41},
-            {"Type":"Audio","Codec":"dts","Profile":"DTS-HD MA"}
+            {"Type":"aUdIo","Codec":"dts","Profile":"DTS-HD MA"},
+            {"Type":"Audio","Codec":"aac","Profile":"LC"}
         ]);
         assert_eq!(
             hls_direct_stream_attributes_for_streams(&unsupported_audio),

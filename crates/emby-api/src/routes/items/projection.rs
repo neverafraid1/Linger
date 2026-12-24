@@ -232,6 +232,116 @@ pub(super) fn remove_direct_image_references(object: &mut Map<String, Value>) {
     }
 }
 
+const BASE_KEYS: &[&str] = &[
+    "Name",
+    "ServerId",
+    "Id",
+    "Type",
+    "IsFolder",
+    "ImageTags",
+    "BackdropImageTags",
+];
+
+const SEASON_KEYS: &[&str] = &[
+    "IndexNumber",
+    "ParentBackdropImageTags",
+    "ParentBackdropItemId",
+    "ParentLogoImageTag",
+    "ParentLogoItemId",
+    "SeriesId",
+    "SeriesName",
+    "SeriesPrimaryImageTag",
+    "ParentThumbImageTag",
+    "ParentThumbItemId",
+];
+
+const EPISODE_EXTRA_KEYS: &[&str] = &["MediaType", "ParentIndexNumber", "SeasonId", "SeasonName"];
+
+const ANCESTOR_KEYS: &[&str] = &[
+    "Name",
+    "ServerId",
+    "Id",
+    "Etag",
+    "DateCreated",
+    "DateModified",
+    "CanDelete",
+    "CanDownload",
+    "FileName",
+    "SortName",
+    "ForcedSortName",
+    "PremiereDate",
+    "EndDate",
+    "ExternalUrls",
+    "Path",
+    "Overview",
+    "Taglines",
+    "ProductionYear",
+    "IndexNumber",
+    "ParentId",
+    "Type",
+    "ProviderIds",
+    "IsFolder",
+    "RemoteTrailers",
+    "Tags",
+    "DisplayPreferencesId",
+    "PresentationUniqueKey",
+    "PrimaryImageAspectRatio",
+    "ImageTags",
+    "BackdropImageTags",
+    "ParentBackdropItemId",
+    "ParentBackdropImageTags",
+    "ParentLogoItemId",
+    "ParentLogoImageTag",
+    "ParentThumbItemId",
+    "ParentThumbImageTag",
+    "LockedFields",
+    "LockData",
+    "SeriesId",
+    "SeriesName",
+    "SeriesPrimaryImageTag",
+];
+
+const DETAIL_EXTRA_KEYS: &[&str] = &[
+    "OriginalTitle",
+    "Container",
+    "MimeType",
+    "Size",
+    "Bitrate",
+    "VideoCodec",
+    "AudioCodec",
+    "AverageFrameRate",
+    "RealFrameRate",
+    "CommunityRating",
+    "CriticRating",
+    "OfficialRating",
+    "ProductionLocations",
+    "RunTimeTicks",
+    "ParentIndexNumber",
+    "People",
+    "Studios",
+    "GenreItems",
+    "TagItems",
+    "UserData",
+    "ChildCount",
+    "RecursiveItemCount",
+    "Status",
+    "LocalTrailerCount",
+    "AirDays",
+    "AirTime",
+    "DisplayOrder",
+    "SeasonName",
+    "MediaStreams",
+    "PartCount",
+    "MediaSources",
+    "Chapters",
+    "MediaType",
+    "Width",
+    "Height",
+    "SeasonId",
+    "SupportsSync",
+    "Genres",
+];
+
 pub(super) fn projection_keys(
     projection: ItemProjection,
     fields: Option<&str>,
@@ -240,21 +350,8 @@ pub(super) fn projection_keys(
 ) -> HashSet<&'static str> {
     let requested = requested_fields(fields);
     let mut keys = HashSet::new();
-    add_keys(
-        &mut keys,
-        &[
-            "Name",
-            "ServerId",
-            "Id",
-            "Type",
-            "IsFolder",
-            "ImageTags",
-            "BackdropImageTags",
-        ],
-    );
 
     if matches!(projection, ItemProjection::Detail) && item_type == "Person" {
-        keys.clear();
         add_keys(
             &mut keys,
             &[
@@ -292,233 +389,50 @@ pub(super) fn projection_keys(
     }
 
     match projection {
-        ItemProjection::Browse | ItemProjection::Search | ItemProjection::ShowBrowse => {
-            if !requested.is_empty() {
-                add_requested_field_keys(&mut keys, &requested);
-            }
+        ItemProjection::Browse
+        | ItemProjection::Search
+        | ItemProjection::ShowBrowse
+        | ItemProjection::Latest => {
+            add_keys(&mut keys, BASE_KEYS);
+            add_requested_field_keys(&mut keys, &requested);
             add_browse_type_keys(
                 &mut keys,
                 item_type,
                 include_user_data,
                 matches!(projection, ItemProjection::ShowBrowse),
             );
-            if matches!(projection, ItemProjection::Browse) && item_type == "Episode" {
-                keys.remove("RunTimeTicks");
-            }
-            if matches!(projection, ItemProjection::Search) && item_type == "Series" {
-                add_keys(&mut keys, &["ProviderIds", "RunTimeTicks"]);
-            }
-        }
-        ItemProjection::Latest => {
-            keys.clear();
-            add_keys(
-                &mut keys,
-                &[
-                    "Name",
-                    "ServerId",
-                    "Id",
-                    "Type",
-                    "IsFolder",
-                    "ImageTags",
-                    "BackdropImageTags",
-                ],
-            );
-            if !requested.is_empty() {
-                add_requested_field_keys(&mut keys, &requested);
-            }
-            add_browse_type_keys(&mut keys, item_type, include_user_data, false);
-            if item_type == "Series" {
-                add_keys(&mut keys, &["EndDate", "RunTimeTicks", "Status"]);
+            match (projection, item_type) {
+                (ItemProjection::Browse, "Episode") => {
+                    keys.remove("RunTimeTicks");
+                }
+                (ItemProjection::Search, "Series") => {
+                    add_keys(&mut keys, &["ProviderIds", "RunTimeTicks"]);
+                }
+                (ItemProjection::Latest, "Series") => {
+                    add_keys(&mut keys, &["EndDate", "RunTimeTicks", "Status"]);
+                }
+                _ => {}
             }
         }
         ItemProjection::Suggestions => {
-            keys.clear();
-            add_keys(
-                &mut keys,
-                &[
-                    "Name",
-                    "ServerId",
-                    "Id",
-                    "Type",
-                    "IsFolder",
-                    "ImageTags",
-                    "BackdropImageTags",
-                    "IndexNumber",
-                    "ParentIndexNumber",
-                    "ParentBackdropImageTags",
-                    "ParentBackdropItemId",
-                    "ParentLogoImageTag",
-                    "ParentLogoItemId",
-                    "ParentThumbImageTag",
-                    "ParentThumbItemId",
-                    "PremiereDate",
-                    "SeasonId",
-                    "SeasonName",
-                    "SeriesId",
-                    "SeriesName",
-                    "SeriesPrimaryImageTag",
-                    "MediaType",
-                ],
-            );
-            if !requested.is_empty() {
-                add_requested_field_keys(&mut keys, &requested);
-            }
+            add_keys(&mut keys, BASE_KEYS);
+            add_keys(&mut keys, SEASON_KEYS);
+            add_keys(&mut keys, EPISODE_EXTRA_KEYS);
+            keys.insert("PremiereDate");
+            add_requested_field_keys(&mut keys, &requested);
             if include_user_data {
                 keys.insert("UserData");
             }
         }
         ItemProjection::Detail => {
-            keys.clear();
-            add_keys(
-                &mut keys,
-                &[
-                    "Name",
-                    "OriginalTitle",
-                    "ServerId",
-                    "Id",
-                    "Etag",
-                    "DateCreated",
-                    "DateModified",
-                    "CanDelete",
-                    "CanDownload",
-                    "Container",
-                    "MimeType",
-                    "Size",
-                    "Bitrate",
-                    "VideoCodec",
-                    "AudioCodec",
-                    "AverageFrameRate",
-                    "RealFrameRate",
-                    "FileName",
-                    "SortName",
-                    "ForcedSortName",
-                    "PremiereDate",
-                    "EndDate",
-                    "ExternalUrls",
-                    "Path",
-                    "Overview",
-                    "Taglines",
-                    "Tags",
-                    "CommunityRating",
-                    "CriticRating",
-                    "OfficialRating",
-                    "ProductionLocations",
-                    "RunTimeTicks",
-                    "ProductionYear",
-                    "IndexNumber",
-                    "ParentIndexNumber",
-                    "ParentId",
-                    "Type",
-                    "People",
-                    "Studios",
-                    "GenreItems",
-                    "TagItems",
-                    "UserData",
-                    "ChildCount",
-                    "RecursiveItemCount",
-                    "DisplayPreferencesId",
-                    "PresentationUniqueKey",
-                    "Status",
-                    "LocalTrailerCount",
-                    "AirDays",
-                    "AirTime",
-                    "DisplayOrder",
-                    "SeasonName",
-                    "MediaStreams",
-                    "PartCount",
-                    "MediaSources",
-                    "PrimaryImageAspectRatio",
-                    "ImageTags",
-                    "BackdropImageTags",
-                    "ParentBackdropItemId",
-                    "ParentBackdropImageTags",
-                    "ParentLogoItemId",
-                    "ParentLogoImageTag",
-                    "ParentThumbItemId",
-                    "ParentThumbImageTag",
-                    "Chapters",
-                    "MediaType",
-                    "LockedFields",
-                    "LockData",
-                    "Width",
-                    "Height",
-                    "SeriesId",
-                    "SeasonId",
-                    "SeriesName",
-                    "SeriesPrimaryImageTag",
-                    "SupportsSync",
-                    "RemoteTrailers",
-                    "ProviderIds",
-                    "Genres",
-                    "IsFolder",
-                ],
-            );
-            if !requested.is_empty() {
-                add_requested_field_keys(&mut keys, &requested);
-            }
+            add_keys(&mut keys, ANCESTOR_KEYS);
+            add_keys(&mut keys, DETAIL_EXTRA_KEYS);
+            add_requested_field_keys(&mut keys, &requested);
         }
-        ItemProjection::Ancestor => {
-            keys.clear();
-            add_keys(
-                &mut keys,
-                &[
-                    "Name",
-                    "ServerId",
-                    "Id",
-                    "Etag",
-                    "DateCreated",
-                    "DateModified",
-                    "CanDelete",
-                    "CanDownload",
-                    "FileName",
-                    "SortName",
-                    "ForcedSortName",
-                    "PremiereDate",
-                    "EndDate",
-                    "ExternalUrls",
-                    "Path",
-                    "Overview",
-                    "Taglines",
-                    "ProductionYear",
-                    "IndexNumber",
-                    "ParentId",
-                    "Type",
-                    "ProviderIds",
-                    "IsFolder",
-                    "RemoteTrailers",
-                    "Tags",
-                    "DisplayPreferencesId",
-                    "PresentationUniqueKey",
-                    "PrimaryImageAspectRatio",
-                    "ImageTags",
-                    "BackdropImageTags",
-                    "ParentBackdropItemId",
-                    "ParentBackdropImageTags",
-                    "ParentLogoItemId",
-                    "ParentLogoImageTag",
-                    "ParentThumbItemId",
-                    "ParentThumbImageTag",
-                    "LockedFields",
-                    "LockData",
-                    "SeriesId",
-                    "SeriesName",
-                    "SeriesPrimaryImageTag",
-                ],
-            );
-        }
+        ItemProjection::Ancestor => add_keys(&mut keys, ANCESTOR_KEYS),
         ItemProjection::Person => {
-            keys.clear();
-            add_keys(
-                &mut keys,
-                &[
-                    "Name",
-                    "ServerId",
-                    "Id",
-                    "Type",
-                    "ImageTags",
-                    "BackdropImageTags",
-                ],
-            );
+            add_keys(&mut keys, BASE_KEYS);
+            keys.remove("IsFolder");
             if requested.contains("providerids") {
                 keys.insert("ProviderIds");
             }
@@ -555,45 +469,14 @@ pub(super) fn add_browse_type_keys(
             add_keys(keys, &["MediaType", "RunTimeTicks"]);
         }
         "Episode" => {
-            add_keys(
-                keys,
-                &[
-                    "MediaType",
-                    "IndexNumber",
-                    "ParentIndexNumber",
-                    "ParentBackdropImageTags",
-                    "ParentBackdropItemId",
-                    "ParentLogoImageTag",
-                    "ParentLogoItemId",
-                    "SeasonId",
-                    "SeasonName",
-                    "SeriesId",
-                    "SeriesName",
-                    "SeriesPrimaryImageTag",
-                ],
-            );
-            add_keys(keys, &["ParentThumbImageTag", "ParentThumbItemId"]);
+            add_keys(keys, SEASON_KEYS);
+            add_keys(keys, EPISODE_EXTRA_KEYS);
             if include_episode_premiere_date {
                 add_keys(keys, &["PremiereDate", "RunTimeTicks"]);
             }
             keys.remove("PrimaryImageAspectRatio");
         }
-        "Season" => {
-            add_keys(
-                keys,
-                &[
-                    "IndexNumber",
-                    "ParentBackdropImageTags",
-                    "ParentBackdropItemId",
-                    "ParentLogoImageTag",
-                    "ParentLogoItemId",
-                    "SeriesId",
-                    "SeriesName",
-                    "SeriesPrimaryImageTag",
-                ],
-            );
-            add_keys(keys, &["ParentThumbImageTag", "ParentThumbItemId"]);
-        }
+        "Season" => add_keys(keys, SEASON_KEYS),
         "Series" => {
             keys.insert("AirDays");
         }
@@ -616,219 +499,94 @@ pub(super) fn add_requested_field_keys(
     requested: &HashSet<String>,
 ) {
     for field in requested {
-        match field.as_str() {
-            "mediasources" => {
-                keys.insert("MediaSources");
-                keys.insert("Size");
-                keys.insert("Container");
-                keys.insert("RunTimeTicks");
-                keys.insert("Bitrate");
-            }
-            "mediastreams" => {
-                keys.insert("MediaStreams");
-                keys.insert("MediaSources");
-                keys.insert("Size");
-                keys.insert("Container");
-                keys.insert("RunTimeTicks");
-                keys.insert("Bitrate");
-            }
-            "path" => {
-                keys.insert("Path");
-            }
-            "basicsyncinfo" => {
-                keys.insert("SupportsSync");
-            }
-            "chapters" => {
-                keys.insert("Chapters");
-            }
-            "overview" => {
-                keys.insert("Overview");
-            }
-            "primaryimageaspectratio" => {
-                keys.insert("PrimaryImageAspectRatio");
-            }
-            "genres" => add_keys(keys, &["Genres", "GenreItems"]),
-            "people" => {
-                keys.insert("People");
-            }
-            "providerids" => {
-                keys.insert("ProviderIds");
-            }
-            "datecreated" => {
-                keys.insert("DateCreated");
-            }
-            "datemodified" => {
-                keys.insert("DateModified");
-            }
-            "etag" => {
-                keys.insert("Etag");
-            }
-            "originaltitle" => {
-                keys.insert("OriginalTitle");
-            }
-            "guid" => {
-                keys.insert("Guid");
-            }
-            "videocodec" => {
-                keys.insert("VideoCodec");
-            }
-            "audiocodec" => {
-                keys.insert("AudioCodec");
-            }
-            "averageframerate" => {
-                keys.insert("AverageFrameRate");
-            }
-            "realframerate" => {
-                keys.insert("RealFrameRate");
-            }
-            "displayorder" => {
-                keys.insert("DisplayOrder");
-            }
-            "airdays" => {
-                keys.insert("AirDays");
-            }
-            "airtime" => {
-                keys.insert("AirTime");
-            }
-            "filename" => {
-                keys.insert("FileName");
-            }
-            "sortname" => {
-                keys.insert("SortName");
-            }
-            "forcedsortname" => {
-                keys.insert("ForcedSortName");
-            }
-            "productionyear" => {
-                keys.insert("ProductionYear");
-            }
-            "productionlocations" => {
-                keys.insert("ProductionLocations");
-            }
-            "enddate" => {
-                keys.insert("EndDate");
-            }
-            "status" => {
-                keys.insert("Status");
-            }
-            "officialrating" => {
-                keys.insert("OfficialRating");
-            }
-            "candelete" => {
-                keys.insert("CanDelete");
-            }
-            "candownload" => {
-                keys.insert("CanDownload");
-            }
-            "communityrating" => {
-                keys.insert("CommunityRating");
-            }
-            "criticrating" => {
-                keys.insert("CriticRating");
-            }
-            "recursiveitemcount" => {
-                keys.insert("RecursiveItemCount");
-            }
-            "childcount" => {
-                keys.insert("ChildCount");
-            }
-            "externalurls" => {
-                keys.insert("ExternalUrls");
-            }
-            "taglines" | "tagline" => {
-                keys.insert("Taglines");
-            }
-            "tags" => {
-                keys.insert("Tags");
-                keys.insert("TagItems");
-            }
-            "studios" => {
-                keys.insert("Studios");
-            }
-            "genreitems" => {
-                keys.insert("GenreItems");
-            }
-            "tagitems" => {
-                keys.insert("TagItems");
-            }
-            "parentid" => {
-                keys.insert("ParentId");
-            }
-            "indexnumber" => {
-                keys.insert("IndexNumber");
-            }
-            "parentindexnumber" => {
-                keys.insert("ParentIndexNumber");
-            }
-            "seriesid" => {
-                keys.insert("SeriesId");
-            }
-            "seriesname" => {
-                keys.insert("SeriesName");
-            }
-            "seasonid" => {
-                keys.insert("SeasonId");
-            }
-            "seasonname" => {
-                keys.insert("SeasonName");
-            }
-            "seriesprimaryimagetag" => {
-                keys.insert("SeriesPrimaryImageTag");
-            }
-            "parentbackdropitemid" => {
-                keys.insert("ParentBackdropItemId");
-            }
-            "parentbackdropimagetags" => {
-                keys.insert("ParentBackdropImageTags");
-            }
-            "premieredate" => {
-                keys.insert("PremiereDate");
-            }
-            "runtime" | "runtimeticks" => {
-                keys.insert("RunTimeTicks");
-            }
-            "width" => {
-                keys.insert("Width");
-            }
-            "height" => {
-                keys.insert("Height");
-            }
-            "container" => {
-                keys.insert("Container");
-            }
-            "size" => {}
-            "bitrate" => {
-                keys.insert("Bitrate");
-            }
-            "partcount" => {
-                keys.insert("PartCount");
-            }
-            "localtrailercount" => {
-                keys.insert("LocalTrailerCount");
-            }
-            "remotetrailers" => {
-                keys.insert("RemoteTrailers");
-            }
-            "displaypreferencesid" => {
-                keys.insert("DisplayPreferencesId");
-            }
-            "presentationuniquekey" => {
-                keys.insert("PresentationUniqueKey");
-            }
-            "lockedfields" => {
-                keys.insert("LockedFields");
-            }
-            "lockdata" => {
-                keys.insert("LockData");
-            }
-            "supportssync" => {
-                keys.insert("SupportsSync");
-            }
-            "userdata" => {
-                keys.insert("UserData");
-            }
-            _ => {}
-        }
+        add_keys(keys, requested_field_keys(field));
+    }
+}
+
+fn requested_field_keys(field: &str) -> &'static [&'static str] {
+    match field {
+        "mediasources" => &[
+            "MediaSources",
+            "Size",
+            "Container",
+            "RunTimeTicks",
+            "Bitrate",
+        ],
+        "mediastreams" => &[
+            "MediaStreams",
+            "MediaSources",
+            "Size",
+            "Container",
+            "RunTimeTicks",
+            "Bitrate",
+        ],
+        "path" => &["Path"],
+        "basicsyncinfo" => &["SupportsSync"],
+        "chapters" => &["Chapters"],
+        "overview" => &["Overview"],
+        "primaryimageaspectratio" => &["PrimaryImageAspectRatio"],
+        "genres" => &["Genres", "GenreItems"],
+        "people" => &["People"],
+        "providerids" => &["ProviderIds"],
+        "datecreated" => &["DateCreated"],
+        "datemodified" => &["DateModified"],
+        "etag" => &["Etag"],
+        "originaltitle" => &["OriginalTitle"],
+        "guid" => &["Guid"],
+        "videocodec" => &["VideoCodec"],
+        "audiocodec" => &["AudioCodec"],
+        "averageframerate" => &["AverageFrameRate"],
+        "realframerate" => &["RealFrameRate"],
+        "displayorder" => &["DisplayOrder"],
+        "airdays" => &["AirDays"],
+        "airtime" => &["AirTime"],
+        "filename" => &["FileName"],
+        "sortname" => &["SortName"],
+        "forcedsortname" => &["ForcedSortName"],
+        "productionyear" => &["ProductionYear"],
+        "productionlocations" => &["ProductionLocations"],
+        "enddate" => &["EndDate"],
+        "status" => &["Status"],
+        "officialrating" => &["OfficialRating"],
+        "candelete" => &["CanDelete"],
+        "candownload" => &["CanDownload"],
+        "communityrating" => &["CommunityRating"],
+        "criticrating" => &["CriticRating"],
+        "recursiveitemcount" => &["RecursiveItemCount"],
+        "childcount" => &["ChildCount"],
+        "externalurls" => &["ExternalUrls"],
+        "taglines" | "tagline" => &["Taglines"],
+        "tags" => &["Tags", "TagItems"],
+        "studios" => &["Studios"],
+        "genreitems" => &["GenreItems"],
+        "tagitems" => &["TagItems"],
+        "parentid" => &["ParentId"],
+        "indexnumber" => &["IndexNumber"],
+        "parentindexnumber" => &["ParentIndexNumber"],
+        "seriesid" => &["SeriesId"],
+        "seriesname" => &["SeriesName"],
+        "seasonid" => &["SeasonId"],
+        "seasonname" => &["SeasonName"],
+        "seriesprimaryimagetag" => &["SeriesPrimaryImageTag"],
+        "parentbackdropitemid" => &["ParentBackdropItemId"],
+        "parentbackdropimagetags" => &["ParentBackdropImageTags"],
+        "premieredate" => &["PremiereDate"],
+        "runtime" | "runtimeticks" => &["RunTimeTicks"],
+        "width" => &["Width"],
+        "height" => &["Height"],
+        "container" => &["Container"],
+        "size" => &[],
+        "bitrate" => &["Bitrate"],
+        "partcount" => &["PartCount"],
+        "localtrailercount" => &["LocalTrailerCount"],
+        "remotetrailers" => &["RemoteTrailers"],
+        "displaypreferencesid" => &["DisplayPreferencesId"],
+        "presentationuniquekey" => &["PresentationUniqueKey"],
+        "lockedfields" => &["LockedFields"],
+        "lockdata" => &["LockData"],
+        "supportssync" => &["SupportsSync"],
+        "userdata" => &["UserData"],
+        _ => &[],
     }
 }
 

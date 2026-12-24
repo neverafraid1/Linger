@@ -10,7 +10,10 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_core::error::{AppError, AppResult};
+use emby_core::{
+    error::{AppError, AppResult},
+    webhook::UserWebhookKind,
+};
 use emby_db::repo::users::InitialAdminCreateResult;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,7 +22,9 @@ use tracing::{info, warn};
 use crate::{
     routes::{
         activity,
-        users::{default_user_configuration, default_user_policy, password_hash_for},
+        users::{
+            default_user_configuration, default_user_policy, emit_user_change, password_hash_for,
+        },
     },
     state::ApiState,
 };
@@ -103,17 +108,12 @@ async fn create_initial_administrator(
     if let Err(error) = activity::record_user_created(&state, user_id, username).await {
         warn!(%error, "Initial administrator was created, but the activity event could not be recorded");
     }
-    state
-        .inner
-        .emit_webhook(emby_core::webhook::WebhookEvent::User {
-            kind: emby_core::webhook::UserWebhookKind::Created,
-            user_id: Some(user_id),
-            user_name: username.to_string(),
-            device_name: None,
-            client_name: None,
-            device_id: None,
-            remote_end_point: None,
-        });
+    emit_user_change(
+        &state,
+        UserWebhookKind::Created,
+        user_id,
+        username.to_string(),
+    );
     info!(username, "Created initial Linlang administrator");
     Ok(StatusCode::NO_CONTENT)
 }

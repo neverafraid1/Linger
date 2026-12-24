@@ -6,9 +6,7 @@ pub(super) async fn search_remote_handler(
     Json(body): Json<Value>,
     item_type: &str,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     search_remote(state, body, item_type).await
 }
 
@@ -16,9 +14,7 @@ pub(super) async fn search_empty(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(_body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     Ok(Json(json!([])))
 }
 
@@ -35,8 +31,8 @@ pub(super) async fn get_remote_search_image(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<RemoteSearchImageQuery>,
 ) -> Response {
-    if !auth.is_admin {
-        return AppError::Forbidden("Admin access required".into()).into_response();
+    if let Err(error) = require_admin(&auth) {
+        return error.into_response();
     }
     let url = match q.image_url {
         Some(url) if !url.trim().is_empty() => url,
@@ -385,9 +381,7 @@ pub(super) async fn apply_search_result(
     Query(q): Query<ApplySearchQuery>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let item_id = parse_metadata_apply_resource_id(&id)?;
     let provider_ids = normalize_manual_identification_provider_ids(
         body.get("ProviderIds")
@@ -429,7 +423,7 @@ pub(super) async fn apply_search_result(
 
     let row = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
-        .ok_or_else(metadata_object_reference_error)?;
+        .ok_or_else(emby_object_ref_error)?;
     if row.is_locked() {
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -511,15 +505,7 @@ pub(super) async fn apply_search_result(
         match result {
             Err(e) => {
                 tracing::warn!("Apply search result failed: {e}");
-                cache_state.broadcast_admin_ws(WsMessage {
-                    message_type: "MetadataRefreshCompleted".into(),
-                    data: json!({
-                        "ItemId": item_id.to_string(),
-                        "Status": "Failed",
-                        "Error": e.to_string(),
-                    }),
-                    message_id: Uuid::new_v4().to_string(),
-                });
+                broadcast_refresh_failure(&cache_state, item_id, &e);
             }
             Ok(_) => {
                 // When re-identifying a Series, propagate the new identity down
@@ -569,26 +555,7 @@ pub(super) async fn apply_search_result(
                     }
                 }
                 cache_state.invalidate_media_read_cache().await;
-                cache_state.broadcast_ws(WsMessage {
-                    message_type: "LibraryChanged".into(),
-                    data: json!({
-                        "ItemsAdded": [],
-                        "ItemsRemoved": [],
-                        "ItemsUpdated": updated_ids,
-                        "FoldersAddedTo": [],
-                        "FoldersRemovedFrom": [],
-                        "IsEmpty": false,
-                    }),
-                    message_id: Uuid::new_v4().to_string(),
-                });
-                cache_state.broadcast_admin_ws(WsMessage {
-                    message_type: "MetadataRefreshCompleted".into(),
-                    data: json!({
-                        "ItemId": item_id.to_string(),
-                        "Status": "Completed",
-                    }),
-                    message_id: Uuid::new_v4().to_string(),
-                });
+                broadcast_refresh_success(&cache_state, item_id, &updated_ids);
             }
         }
     });

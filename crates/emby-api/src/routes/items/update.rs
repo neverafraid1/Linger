@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use super::people::normalize_people_for_item;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
+use crate::routes::access::{emby_guid_format_error, emby_object_ref_error, require_admin};
 use crate::state::ApiState;
 
 // ── POST /Items/{id} — update item metadata ──────────────────
@@ -25,9 +26,7 @@ pub(super) async fn update_item_handler(
     Path(id): Path<String>,
     body: Option<Json<serde_json::Value>>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     // Emby's unregistered /Items/SyncMediaInfo path falls through here. With
     // no JSON body it resolves the literal path as an item ID before body
     // validation, yielding its GUID-format error instead of HTTP 415.
@@ -69,7 +68,7 @@ pub(super) async fn update_item_handler(
     }
     let current = emby_db::repo::items::get_by_id(&state.db, uid)
         .await?
-        .ok_or_else(update_item_object_reference_error)?;
+        .ok_or_else(emby_object_ref_error)?;
     let people = if let Some(incoming) = body.get("People").and_then(Value::as_array) {
         let ids: Vec<_> = incoming.iter().filter_map(decimal_person_id).collect();
         let identities = emby_db::repo::people::identity_keys_by_ids(&state.db, &ids).await?;
@@ -329,19 +328,9 @@ pub(super) fn parse_update_item_resource_id(id: &str) -> AppResult<i64> {
         return Ok(uid);
     }
     if is_well_formed_media_id(id) {
-        return Err(update_item_object_reference_error());
+        return Err(emby_object_ref_error());
     }
-    Err(AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Unrecognized Guid format.".into(),
-    })
-}
-
-pub(super) fn update_item_object_reference_error() -> AppError {
-    AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Object reference not set to an instance of an object.".into(),
-    }
+    Err(emby_guid_format_error())
 }
 
 pub(super) fn optional_i32_field(body: &Value, field: &str) -> AppResult<Option<i32>> {

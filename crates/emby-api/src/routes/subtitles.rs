@@ -29,56 +29,49 @@ use crate::media_io::TempFileGuard;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::opensubtitles::{OpenSubtitlesClient, OpenSubtitlesConfig, OpenSubtitlesSearch};
 use crate::resource_ids::parse_media_id;
-use crate::routes::access::require_item_media_source_access;
+use crate::routes::access::{require_admin, require_item_media_source_access};
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
-    Router::new()
-        .route(
-            "/Videos/{id}/{media_source_id}/Subtitles/{index}/Stream.{format}",
-            get(get_subtitle_stream).head(get_subtitle_stream),
-        )
-        .route(
-            "/Items/{id}/{media_source_id}/Subtitles/{index}/Stream.{format}",
-            get(get_subtitle_stream).head(get_subtitle_stream),
-        )
-        .route(
-            "/Videos/{id}/{media_source_id}/Subtitles/{index}/{start_ticks}/Stream.{format}",
-            get(get_subtitle_stream_with_offset).head(get_subtitle_stream_with_offset),
-        )
-        .route(
-            "/Items/{id}/{media_source_id}/Subtitles/{index}/{start_ticks}/Stream.{format}",
-            get(get_subtitle_stream_with_offset).head(get_subtitle_stream_with_offset),
-        )
+    // build.rs scans literal .route(...) paths to canonicalize case before Axum
+    // dispatch. Keep both full templates visible and bind their methods once.
+    macro_rules! subtitle_aliases {
+        ($($methods:expr => .route($videos:literal).route($items:literal)),+ $(,)?) => {{
+            let mut router = Router::new();
+            for prefix in ["/Videos", "/Items"] {
+                $(
+                    let path = if prefix == "/Videos" { $videos } else { $items };
+                    router = router.route(path, $methods);
+                )+
+            }
+            router
+        }};
+    }
+
+    let router = subtitle_aliases! {
+        get(get_subtitle_stream).head(get_subtitle_stream) =>
+            .route("/Videos/{id}/{media_source_id}/Subtitles/{index}/Stream.{format}")
+            .route("/Items/{id}/{media_source_id}/Subtitles/{index}/Stream.{format}"),
+        get(get_subtitle_stream_with_offset).head(get_subtitle_stream_with_offset) =>
+            .route("/Videos/{id}/{media_source_id}/Subtitles/{index}/{start_ticks}/Stream.{format}")
+            .route("/Items/{id}/{media_source_id}/Subtitles/{index}/{start_ticks}/Stream.{format}"),
+        post(upload_subtitle) =>
+            .route("/Videos/{id}/Subtitles")
+            .route("/Items/{id}/Subtitles"),
+        delete(delete_subtitle) =>
+            .route("/Videos/{id}/MediaSources/{media_source_id}/Subtitles/{index}")
+            .route("/Items/{id}/MediaSources/{media_source_id}/Subtitles/{index}"),
+        delete(delete_subtitle_by_index) =>
+            .route("/Videos/{id}/Subtitles/{index}")
+            .route("/Items/{id}/Subtitles/{index}"),
+        post(delete_subtitle_by_index) =>
+            .route("/Videos/{id}/Subtitles/{index}/Delete")
+            .route("/Items/{id}/Subtitles/{index}/Delete"),
+    };
+    router
         .route(
             "/Videos/{id}/{media_source_id}/Attachments/{index}/Stream",
             get(get_attachment_stream),
-        )
-        .route("/Videos/{id}/Subtitles", post(upload_subtitle))
-        .route("/Items/{id}/Subtitles", post(upload_subtitle))
-        .route(
-            "/Videos/{id}/MediaSources/{media_source_id}/Subtitles/{index}",
-            delete(delete_subtitle),
-        )
-        .route(
-            "/Items/{id}/MediaSources/{media_source_id}/Subtitles/{index}",
-            delete(delete_subtitle),
-        )
-        .route(
-            "/Items/{id}/Subtitles/{index}",
-            delete(delete_subtitle_by_index),
-        )
-        .route(
-            "/Videos/{id}/Subtitles/{index}",
-            delete(delete_subtitle_by_index),
-        )
-        .route(
-            "/Items/{id}/Subtitles/{index}/Delete",
-            post(delete_subtitle_by_index),
-        )
-        .route(
-            "/Videos/{id}/Subtitles/{index}/Delete",
-            post(delete_subtitle_by_index),
         )
         .route(
             "/Items/{id}/RemoteSearch/Subtitles/{subtitle_id}",
@@ -954,9 +947,7 @@ async fn upload_subtitle(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let item_id =
         parse_media_id(&id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
     let row = emby_db::repo::items::get_by_id(&state.db, item_id)
@@ -994,9 +985,7 @@ async fn delete_subtitle(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, media_source_id, index)): Path<(String, String, i32)>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     delete_subtitle_stream(&state, auth.user_id, &id, Some(&media_source_id), index).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1007,9 +996,7 @@ async fn delete_subtitle_by_index(
     Path((id, index)): Path<(String, i32)>,
     Query(q): Query<SubtitleDeleteQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     delete_subtitle_stream(
         &state,
         auth.user_id,
@@ -1397,6 +1384,25 @@ fn emby_language_to_opensubtitles(language: &str) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn subtitle_aliases_are_visible_to_the_path_normalizer() {
+        use crate::middleware::path_normalizer::canonicalize_emby_path;
+
+        for prefix in ["/Videos", "/Items"] {
+            for suffix in [
+                "/42/src/Subtitles/1/Stream.vtt",
+                "/42/src/Subtitles/1/100/Stream.vtt",
+                "/42/Subtitles",
+                "/42/MediaSources/src/Subtitles/1",
+                "/42/Subtitles/1",
+                "/42/Subtitles/1/Delete",
+            ] {
+                let path = format!("{prefix}{suffix}");
+                assert_eq!(canonicalize_emby_path(&path.to_ascii_lowercase()), path);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn concurrent_subtitle_saves_isolate_same_title_and_failed_save_cleanup() {

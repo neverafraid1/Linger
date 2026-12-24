@@ -18,7 +18,7 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{
     is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,
 };
-use crate::routes::access::require_item_access;
+use crate::routes::access::{emby_guid_format_error, emby_object_ref_error, require_item_access};
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
 use emby_core::state::MediaResourceKind;
@@ -360,39 +360,24 @@ pub(super) async fn hide_from_resume(
     // A user token always updates the authenticated user. The reference
     // endpoint ignores the URI UserId in that case, even when it is malformed.
     let user_id = if auth.is_admin {
-        let user_id = Uuid::parse_str(&user_id_str).map_err(|_| AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        })?;
+        let user_id = Uuid::parse_str(&user_id_str).map_err(|_| emby_guid_format_error())?;
         if emby_db::repo::users::get_by_id(&state.db, user_id)
             .await?
             .is_none()
         {
-            return Err(AppError::PlainText {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: "Object reference not set to an instance of an object.".into(),
-            });
+            return Err(emby_object_ref_error());
         }
         user_id
     } else {
         auth.user_id
     };
     if !is_well_formed_media_id(&id_str) {
-        return Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        });
+        return Err(emby_guid_format_error());
     }
-    let item_id = parse_media_id(&id_str).ok_or_else(|| AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Object reference not set to an instance of an object.".into(),
-    })?;
+    let item_id = parse_media_id(&id_str).ok_or_else(emby_object_ref_error)?;
     let item = emby_db::repo::items::get_by_id(&state.db, item_id)
         .await?
-        .ok_or_else(|| AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Object reference not set to an instance of an object.".into(),
-        })?;
+        .ok_or_else(emby_object_ref_error)?;
     if !auth.is_admin
         && !crate::routes::access::can_access_library(&state, user_id, item.library_id).await?
     {

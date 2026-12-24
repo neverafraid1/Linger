@@ -8,7 +8,8 @@ use emby_dto::{
     enums::MediaStreamType,
     media_source::ExternalUrl,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -16,6 +17,7 @@ use super::dto::stable_tag;
 use super::projection::{ItemProjection, project_item_dto_with_image_options};
 use super::query::{ItemsQuery, csv_values};
 use super::update::parse_emby_datetime;
+use super::user_data::default_user_data_with_favorite;
 use crate::routes::library::emby_date;
 use crate::state::ApiState;
 pub use emby_app::item_dto::public_person_id;
@@ -571,33 +573,38 @@ pub(super) async fn person_dtos_with_optional_user_data(
     include_user_data: bool,
 ) -> AppResult<Vec<BaseItemDto>> {
     let server_id = state.config.server_id.as_str();
-    let mut dtos = rows
+    let dtos = rows
         .into_iter()
         .map(person_record_from_stored)
         .map(|record| person_record_to_dto(record, Some(server_id)))
         .collect::<Vec<_>>();
-    if include_user_data {
-        let person_ids = dtos
-            .iter()
-            .filter_map(|dto| dto.id.as_deref()?.parse::<i64>().ok())
-            .collect::<Vec<_>>();
-        let favorites =
-            emby_db::repo::people::favorite_ids(&state.db, user_id, &person_ids).await?;
-        for dto in &mut dtos {
-            let is_favorite = dto
-                .id
-                .as_deref()
-                .and_then(|id| id.parse::<i64>().ok())
-                .is_some_and(|id| favorites.contains(&id));
-            dto.user_data = Some(json!({
-                "PlaybackPositionTicks": 0,
-                "PlayCount": 0,
-                "IsFavorite": is_favorite,
-                "Played": false,
-            }));
-        }
+    apply_person_favorites(state, user_id, dtos, None, include_user_data).await
+}
+
+async fn apply_person_favorites(
+    state: &ApiState,
+    user_id: Uuid,
+    mut people: Vec<BaseItemDto>,
+    favorite_filter: Option<bool>,
+    include_user_data: bool,
+) -> AppResult<Vec<BaseItemDto>> {
+    if !include_user_data && favorite_filter.is_none() {
+        return Ok(people);
     }
-    Ok(dtos)
+    let person_id = |dto: &BaseItemDto| dto.id.as_deref()?.parse::<i64>().ok();
+    let person_ids = people.iter().filter_map(person_id).collect::<Vec<_>>();
+    let favorites = emby_db::repo::people::favorite_ids(&state.db, user_id, &person_ids).await?;
+    people.retain_mut(|dto| {
+        let is_favorite = person_id(dto).is_some_and(|id| favorites.contains(&id));
+        if favorite_filter.is_some_and(|expected| expected != is_favorite) {
+            return false;
+        }
+        if include_user_data {
+            dto.user_data = Some(default_user_data_with_favorite(is_favorite));
+        }
+        true
+    });
+    Ok(people)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -676,49 +683,19 @@ pub(super) fn person_matches_query(
     }
 }
 
-pub(super) fn compare_optional_text(
-    left: Option<&str>,
-    right: Option<&str>,
-    descending: bool,
-) -> std::cmp::Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) if descending => right.cmp(left),
-        (Some(left), Some(right)) => left.cmp(right),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    }
-}
-
-pub(super) fn compare_optional_ord<T: Ord>(
+pub(super) fn compare_optional<T: PartialOrd>(
     left: Option<T>,
     right: Option<T>,
     descending: bool,
-) -> std::cmp::Ordering {
+) -> Ordering {
     match (left, right) {
-        (Some(left), Some(right)) if descending => right.cmp(&left),
-        (Some(left), Some(right)) => left.cmp(&right),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    }
-}
-
-pub(super) fn compare_optional_f64(
-    left: Option<f64>,
-    right: Option<f64>,
-    descending: bool,
-) -> std::cmp::Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) if descending => right
-            .partial_cmp(&left)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        (Some(left), Some(right)) => left
-            .partial_cmp(&right)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
+        (Some(left), Some(right)) if descending => {
+            right.partial_cmp(&left).unwrap_or(Ordering::Equal)
+        }
+        (Some(left), Some(right)) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
     }
 }
 
@@ -753,42 +730,42 @@ pub(super) fn sort_projected_items(
                     let ord = projected_name_text(left).cmp(&projected_name_text(right));
                     if desc { ord.reverse() } else { ord }
                 }
-                SortKey::DateCreated | SortKey::DateLastContentAdded => compare_optional_text(
+                SortKey::DateCreated | SortKey::DateLastContentAdded => compare_optional(
                     left.get("DateCreated").and_then(Value::as_str),
                     right.get("DateCreated").and_then(Value::as_str),
                     desc,
                 ),
-                SortKey::DateModified => compare_optional_text(
+                SortKey::DateModified => compare_optional(
                     left.get("DateModified").and_then(Value::as_str),
                     right.get("DateModified").and_then(Value::as_str),
                     desc,
                 ),
-                SortKey::PremiereDate => compare_optional_text(
+                SortKey::PremiereDate => compare_optional(
                     left.get("PremiereDate").and_then(Value::as_str),
                     right.get("PremiereDate").and_then(Value::as_str),
                     desc,
                 ),
-                SortKey::ProductionYear => compare_optional_ord(
+                SortKey::ProductionYear => compare_optional(
                     left.get("ProductionYear").and_then(Value::as_i64),
                     right.get("ProductionYear").and_then(Value::as_i64),
                     desc,
                 ),
-                SortKey::CommunityRating => compare_optional_f64(
+                SortKey::CommunityRating => compare_optional(
                     left.get("CommunityRating").and_then(Value::as_f64),
                     right.get("CommunityRating").and_then(Value::as_f64),
                     desc,
                 ),
-                SortKey::CriticRating => compare_optional_f64(
+                SortKey::CriticRating => compare_optional(
                     left.get("CriticRating").and_then(Value::as_f64),
                     right.get("CriticRating").and_then(Value::as_f64),
                     desc,
                 ),
-                SortKey::Runtime => compare_optional_ord(
+                SortKey::Runtime => compare_optional(
                     left.get("RunTimeTicks").and_then(Value::as_i64),
                     right.get("RunTimeTicks").and_then(Value::as_i64),
                     desc,
                 ),
-                SortKey::OfficialRating => compare_optional_ord(
+                SortKey::OfficialRating => compare_optional(
                     left.get("OfficialRating")
                         .and_then(Value::as_str)
                         .map(str::trim)
@@ -813,17 +790,17 @@ pub(super) fn sort_projected_items(
                         .unwrap_or(false);
                     if desc { r.cmp(&l) } else { l.cmp(&r) }
                 }
-                SortKey::IndexNumber => compare_optional_ord(
+                SortKey::IndexNumber => compare_optional(
                     left.get("IndexNumber").and_then(Value::as_i64),
                     right.get("IndexNumber").and_then(Value::as_i64),
                     desc,
                 ),
-                SortKey::ParentIndexNumber => compare_optional_ord(
+                SortKey::ParentIndexNumber => compare_optional(
                     left.get("ParentIndexNumber").and_then(Value::as_i64),
                     right.get("ParentIndexNumber").and_then(Value::as_i64),
                     desc,
                 ),
-                SortKey::DatePlayed => compare_optional_text(
+                SortKey::DatePlayed => compare_optional(
                     left.pointer("/UserData/LastPlayedDate")
                         .and_then(Value::as_str),
                     right
@@ -882,7 +859,7 @@ pub(super) fn sort_projected_items(
                     if desc { ord.reverse() } else { ord }
                 }
             };
-            if ord != std::cmp::Ordering::Equal {
+            if ord != Ordering::Equal {
                 return ord;
             }
         }
@@ -942,44 +919,14 @@ pub(super) async fn person_dtos_for_mixed_items(
                 })
         })
         .collect::<Vec<_>>();
-    let person_ids = people
-        .iter()
-        .filter_map(|person| person.id.as_deref()?.parse::<i64>().ok())
-        .collect::<Vec<_>>();
-    let favorites = if item_query.is_favorite.is_some() || include_user_data {
-        emby_db::repo::people::favorite_ids(&state.db, user_id, &person_ids).await?
-    } else {
-        Default::default()
-    };
-    Ok(people
-        .into_iter()
-        .filter(|person| {
-            item_query.is_favorite.is_none_or(|is_favorite| {
-                person
-                    .id
-                    .as_deref()
-                    .and_then(|id| id.parse::<i64>().ok())
-                    .is_some_and(|id| favorites.contains(&id))
-                    == is_favorite
-            })
-        })
-        .map(|mut person| {
-            if include_user_data {
-                let is_favorite = person
-                    .id
-                    .as_deref()
-                    .and_then(|id| id.parse::<i64>().ok())
-                    .is_some_and(|id| favorites.contains(&id));
-                person.user_data = Some(json!({
-                    "PlaybackPositionTicks": 0,
-                    "PlayCount": 0,
-                    "IsFavorite": is_favorite,
-                    "Played": false,
-                }));
-            }
-            person
-        })
-        .collect())
+    apply_person_favorites(
+        state,
+        user_id,
+        people,
+        item_query.is_favorite,
+        include_user_data,
+    )
+    .await
 }
 
 /// Fetch only the leading virtual Person candidates needed to merge a mixed

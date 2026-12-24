@@ -20,14 +20,15 @@ use crate::resource_ids::{
     resolve_media_resource_kind_cached,
 };
 use crate::routes::access::{
-    UserAccessContext, parse_emby_query_user_id, require_item_access, require_item_row_access,
+    UserAccessContext, emby_guid_format_error, emby_object_ref_error, parse_emby_query_user_id,
+    require_admin, require_item_access, require_item_row_access,
 };
 use crate::routes::items::{
-    ItemListOptions, ItemProjection, finalize_item_list, find_person_record_for_user,
-    next_up_episode_rows, next_up_global_episode_rows, project_items_with_image_options,
-    rows_to_list_dtos_with_server_id,
+    ItemListOptions, ItemProjection, empty_items_value, favorite_filter, finalize_inline_rows,
+    find_person_record_for_user, next_up_episode_rows, next_up_global_episode_rows, played_filter,
+    project_items_with_image_options, rows_to_list_dtos_with_server_id,
 };
-use crate::state::ApiState;
+use crate::state::{ApiState, SearchSortFlags};
 use emby_core::state::MediaResourceKind;
 use emby_db::{
     models::MediaItemRow,
@@ -128,6 +129,24 @@ struct BrowseQuery {
     adjacent_to: Option<String>,
     #[serde(alias = "season")]
     season: Option<String>,
+}
+
+impl BrowseQuery {
+    fn list_options(
+        &self,
+        projection: ItemProjection,
+        include_tv_counts: bool,
+    ) -> ItemListOptions<'_> {
+        ItemListOptions {
+            projection,
+            fields: self.fields.as_deref(),
+            enable_images: self.enable_images,
+            enable_image_types: self.enable_image_types.as_deref(),
+            image_type_limit: self.image_type_limit,
+            enable_user_data: self.enable_user_data,
+            include_tv_counts,
+        }
+    }
 }
 
 async fn get_movie_recommendations(
@@ -247,27 +266,16 @@ async fn get_movie_recommendations(
                             .take(item_limit as usize)
                             .cloned()
                             .collect();
-                        let items = rows_to_list_dtos_with_server_id(
-                            rows,
-                            Some(state.config.server_id.as_str()),
-                            ItemProjection::Suggestions,
-                            None,
-                        );
-                        if items.is_empty() {
+                        if rows.is_empty() {
                             continue;
                         }
-                        let items = finalize_item_list(
+                        let items = finalize_inline_rows(
                             &state,
-                            items,
+                            rows,
                             user_id,
                             ItemListOptions {
-                                projection: ItemProjection::Suggestions,
                                 fields: None,
-                                enable_images: q.enable_images,
-                                enable_image_types: q.enable_image_types.as_deref(),
-                                image_type_limit: q.image_type_limit,
-                                enable_user_data: q.enable_user_data,
-                                include_tv_counts: false,
+                                ..q.list_options(ItemProjection::Suggestions, false)
                             },
                         )
                         .await?;
@@ -321,10 +329,7 @@ fn validate_recommendation_parent_id(value: &str) -> AppResult<()> {
     if is_well_formed_media_id(value) {
         return Ok(());
     }
-    Err(AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Unrecognized Guid format.".into(),
-    })
+    Err(emby_guid_format_error())
 }
 
 async fn recommendation_source_rows(
@@ -454,26 +459,17 @@ async fn get_video_additional_parts(
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
     let item = require_item_access(&state, auth.user_id, uid).await?;
     let Some(item_path) = item.path.as_deref() else {
-        return Ok(Json(json!({
-            "Items": [],
-            "TotalRecordCount": 0
-        })));
+        return Ok(Json(empty_items_value()));
     };
     let Some(current_part) = multipart_info(item_path) else {
-        return Ok(Json(json!({
-            "Items": [],
-            "TotalRecordCount": 0
-        })));
+        return Ok(Json(empty_items_value()));
     };
     let Some(parent_dir) = std::path::Path::new(item_path)
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .filter(|p| !p.is_empty())
     else {
-        return Ok(Json(json!({
-            "Items": [],
-            "TotalRecordCount": 0
-        })));
+        return Ok(Json(empty_items_value()));
     };
     let sibling_paths = emby_db::repo::items::list_library_paths_under_prefix(
         &state.db,
@@ -492,10 +488,7 @@ async fn get_video_additional_parts(
         })
         .collect();
     if matching_paths.is_empty() {
-        return Ok(Json(json!({
-            "Items": [],
-            "TotalRecordCount": 0
-        })));
+        return Ok(Json(empty_items_value()));
     }
     let matching_ids: Vec<i64> = emby_db::repo::items::get_scanner_items_by_paths(
         &state.db,
@@ -508,10 +501,7 @@ async fn get_video_additional_parts(
     .filter(|id| *id != item.id)
     .collect();
     if matching_ids.is_empty() {
-        return Ok(Json(json!({
-            "Items": [],
-            "TotalRecordCount": 0
-        })));
+        return Ok(Json(empty_items_value()));
     }
 
     let access = UserAccessContext::load(&state, auth.user_id).await?;
@@ -658,10 +648,7 @@ async fn get_next_up(
     if let Some(series_id) = series_id
         && !is_well_formed_media_id(series_id)
     {
-        return Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        });
+        return Err(emby_guid_format_error());
     }
 
     let user_id = next_up_user_id(&state, &auth, q.user_id.as_deref()).await?;
@@ -753,25 +740,11 @@ async fn get_next_up(
                         .await?
                     }
                 };
-                let items = rows_to_list_dtos_with_server_id(
-                    next_up_rows,
-                    Some(state.config.server_id.as_str()),
-                    ItemProjection::Suggestions,
-                    q.fields.as_deref(),
-                );
-                let items = finalize_item_list(
+                let items = finalize_inline_rows(
                     &state,
-                    items,
+                    next_up_rows,
                     user_id,
-                    ItemListOptions {
-                        projection: ItemProjection::Suggestions,
-                        fields: q.fields.as_deref(),
-                        enable_images: q.enable_images,
-                        enable_image_types: q.enable_image_types.as_deref(),
-                        image_type_limit: q.image_type_limit,
-                        enable_user_data: q.enable_user_data,
-                        include_tv_counts: false,
-                    },
+                    q.list_options(ItemProjection::Suggestions, false),
                 )
                 .await?;
                 let total = if q.enable_total_record_count == Some(false) {
@@ -803,24 +776,14 @@ async fn next_up_user_id(
     if !auth.is_admin {
         return Ok(auth.user_id);
     }
-    let user_id = Uuid::parse_str(requested).map_err(|_| AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Unrecognized Guid format.".into(),
-    })?;
+    let user_id = Uuid::parse_str(requested).map_err(|_| emby_guid_format_error())?;
     if emby_db::repo::users::get_by_id(&state.db, user_id)
         .await?
         .is_none()
     {
-        return Err(next_up_object_reference_error());
+        return Err(emby_object_ref_error());
     }
     Ok(user_id)
-}
-
-fn next_up_object_reference_error() -> AppError {
-    AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Object reference not set to an instance of an object.".into(),
-    }
 }
 
 async fn get_missing_episodes(
@@ -854,10 +817,7 @@ async fn virtual_episode_response(
         .filter(|value| !value.is_empty())
     {
         if !is_well_formed_media_id(parent_id) {
-            return Err(AppError::PlainText {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: "Unrecognized Guid format.".into(),
-            });
+            return Err(emby_guid_format_error());
         }
         let series_row = require_show_series(state, parent_id).await?;
         require_item_row_access(state, user_id, &series_row).await?;
@@ -964,13 +924,10 @@ async fn get_seasons(
     require_item_row_access(&state, user_id, &series_row).await?;
     let id_filter = show_id_filter(&q)?;
     let (sort_by, sort_order) = show_sort_options(&q);
-    let (enable_chinese_search, enable_pinyin_sort) = {
-        let rt = state.runtime_config.read().await;
-        (
-            rt.enhancements.enable_chinese_search,
-            rt.enhancements.enable_pinyin_sort,
-        )
-    };
+    let SearchSortFlags {
+        enable_chinese_search,
+        enable_pinyin_sort,
+    } = state.search_sort_flags().await;
     let access = UserAccessContext::load(&state, user_id).await?;
     let mut query = ItemQuery {
         series_id: Some(series_id),
@@ -991,25 +948,11 @@ async fn get_seasons(
     apply_show_item_filters(&q, &mut query, user_id);
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let rows = apply_show_id_filter_pagination(result.items, &q, &id_filter);
-    let items = rows_to_list_dtos_with_server_id(
-        rows,
-        Some(state.config.server_id.as_str()),
-        ItemProjection::ShowBrowse,
-        q.fields.as_deref(),
-    );
-    let items = finalize_item_list(
+    let items = finalize_inline_rows(
         &state,
-        items,
+        rows,
         user_id,
-        ItemListOptions {
-            projection: ItemProjection::ShowBrowse,
-            fields: q.fields.as_deref(),
-            enable_images: q.enable_images,
-            enable_image_types: q.enable_image_types.as_deref(),
-            image_type_limit: q.image_type_limit,
-            enable_user_data: q.enable_user_data,
-            include_tv_counts: true,
-        },
+        q.list_options(ItemProjection::ShowBrowse, true),
     )
     .await?;
     let total = browse_total_record_count(&q, result.total_count as i32);
@@ -1058,13 +1001,10 @@ async fn get_episodes(
         None => None,
     };
     let (sort_by, sort_order) = show_sort_options(&q);
-    let (enable_chinese_search, enable_pinyin_sort) = {
-        let rt = state.runtime_config.read().await;
-        (
-            rt.enhancements.enable_chinese_search,
-            rt.enhancements.enable_pinyin_sort,
-        )
-    };
+    let SearchSortFlags {
+        enable_chinese_search,
+        enable_pinyin_sort,
+    } = state.search_sort_flags().await;
     let access = UserAccessContext::load(&state, user_id).await?;
     let mut query = ItemQuery {
         item_type: Some("Episode".into()),
@@ -1164,25 +1104,11 @@ async fn get_episodes(
     } else {
         apply_show_id_filter_pagination(result.items, &q, &id_filter)
     };
-    let items = rows_to_list_dtos_with_server_id(
-        rows,
-        Some(state.config.server_id.as_str()),
-        ItemProjection::ShowBrowse,
-        q.fields.as_deref(),
-    );
-    let items = finalize_item_list(
+    let items = finalize_inline_rows(
         &state,
-        items,
+        rows,
         user_id,
-        ItemListOptions {
-            projection: ItemProjection::ShowBrowse,
-            fields: q.fields.as_deref(),
-            enable_images: q.enable_images,
-            enable_image_types: q.enable_image_types.as_deref(),
-            image_type_limit: q.image_type_limit,
-            enable_user_data: q.enable_user_data,
-            include_tv_counts: false,
-        },
+        q.list_options(ItemProjection::ShowBrowse, false),
     )
     .await?;
     let total = browse_total_record_count(&q, total_count);
@@ -1254,10 +1180,7 @@ async fn require_show_series(state: &ApiState, id: &str) -> AppResult<MediaItemR
 
 async fn require_show_season_id(state: &ApiState, id: &str) -> AppResult<i64> {
     if !is_well_formed_media_id(id) {
-        return Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        });
+        return Err(emby_guid_format_error());
     }
     let Some(item_id) = parse_media_id(id) else {
         return Err(requested_show_item_not_found());
@@ -1301,30 +1224,12 @@ fn browse_total_record_count(query: &BrowseQuery, total: i32) -> i32 {
     }
 }
 
-fn browse_has_filter(filters: Option<&str>, needle: &str) -> bool {
-    filters
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .any(|filter| filter.eq_ignore_ascii_case(needle))
-}
-
 fn browse_requested_is_played(query: &BrowseQuery) -> Option<bool> {
-    query.is_played.or_else(|| {
-        if browse_has_filter(query.filters.as_deref(), "IsPlayed") {
-            Some(true)
-        } else if browse_has_filter(query.filters.as_deref(), "IsUnplayed") {
-            Some(false)
-        } else {
-            None
-        }
-    })
+    played_filter(query.is_played, query.filters.as_deref())
 }
 
 fn browse_requested_is_favorite(query: &BrowseQuery) -> Option<bool> {
-    query
-        .is_favorite
-        .or_else(|| browse_has_filter(query.filters.as_deref(), "IsFavorite").then_some(true))
+    favorite_filter(query.is_favorite, query.filters.as_deref())
 }
 
 fn apply_show_item_filters(query: &BrowseQuery, item_query: &mut ItemQuery, user_id: Uuid) {
@@ -1428,10 +1333,7 @@ fn parse_show_item_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
         .filter(|value| !value.is_empty())
     {
         if !is_well_formed_media_id(value) {
-            return Err(AppError::PlainText {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: "Unrecognized Guid format.".into(),
-            });
+            return Err(emby_guid_format_error());
         }
         if let Some(id) = parse_media_id(value)
             && !ids.contains(&id)
@@ -1540,18 +1442,12 @@ async fn get_similar_items(
             if resolve_media_resource_kind_cached(&state.inner, uid).await?
                 == Some(MediaResourceKind::Person)
             {
-                return Ok(Json(json!({
-                    "Items": [],
-                    "TotalRecordCount": 0,
-                })));
+                return Ok(Json(empty_items_value()));
             }
             uid
         }
         None if id.contains("person-") => {
-            return Ok(Json(json!({
-                "Items": [],
-                "TotalRecordCount": 0,
-            })));
+            return Ok(Json(empty_items_value()));
         }
         // Emby exposes people with stable numeric IDs. Its generic Similar
         // endpoint accepts those IDs and returns an empty result set rather
@@ -1560,10 +1456,7 @@ async fn get_similar_items(
             .await?
             .is_some() =>
         {
-            return Ok(Json(json!({
-                "Items": [],
-                "TotalRecordCount": 0,
-            })));
+            return Ok(Json(empty_items_value()));
         }
         None => {
             return Err(emby_core::error::AppError::ValidationError(
@@ -1590,25 +1483,11 @@ async fn get_similar_items(
     )
     .await?;
 
-    let items = rows_to_list_dtos_with_server_id(
-        rows,
-        Some(state.config.server_id.as_str()),
-        ItemProjection::Browse,
-        q.fields.as_deref(),
-    );
-    let items = finalize_item_list(
+    let items = finalize_inline_rows(
         &state,
-        items,
+        rows,
         user_id,
-        ItemListOptions {
-            projection: ItemProjection::Browse,
-            fields: q.fields.as_deref(),
-            enable_images: q.enable_images,
-            enable_image_types: q.enable_image_types.as_deref(),
-            image_type_limit: q.image_type_limit,
-            enable_user_data: q.enable_user_data,
-            include_tv_counts: true,
-        },
+        q.list_options(ItemProjection::Browse, true),
     )
     .await?;
     let total = items.len() as i32;
@@ -1646,11 +1525,7 @@ async fn add_item_tags(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(emby_core::error::AppError::Forbidden(
-            "Admin access required".into(),
-        ));
-    }
+    require_admin(&auth)?;
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
 
     if let Some(new_tags) = extract_tag_names(&body) {
@@ -1668,11 +1543,7 @@ async fn delete_item_tags(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(emby_core::error::AppError::Forbidden(
-            "Admin access required".into(),
-        ));
-    }
+    require_admin(&auth)?;
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
 
     if let Some(del_tags) = extract_tag_names(&body) {
@@ -1732,10 +1603,7 @@ fn empty_theme_media_result(owner_id: i64) -> Value {
 
 async fn theme_owner_id(state: &ApiState, id: &str, inherit_from_parent: bool) -> AppResult<i64> {
     if !is_well_formed_media_id(id) {
-        return Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        });
+        return Err(emby_guid_format_error());
     }
     if inherit_from_parent {
         // The current reference falls back to its root theme owner when no

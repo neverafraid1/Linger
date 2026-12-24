@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::middleware::auth::AuthenticatedUser;
+use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -69,6 +70,26 @@ struct CodecParameterDefinition {
 const MIN_CRF: u8 = 1;
 const MAX_CRF: u8 = 51;
 const MAX_ENCODER_THREADS: u16 = 16;
+const AVC_PROFILES: &[&str] = &[
+    "AvcProfileBaseline",
+    "AvcProfileMain",
+    "AvcProfileHigh",
+    "AvcProfileHigh10",
+    "AvcProfileHigh422",
+    "AvcProfileHigh444",
+];
+const X265_PRESETS: &[&str] = &[
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+    "placebo",
+];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -688,14 +709,6 @@ async fn get_default_codec_config(
     Ok(Json(json!([])))
 }
 
-fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
-    if auth.is_admin {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden("Admin access required".into()))
-    }
-}
-
 fn edit_object_container(
     type_name: &str,
     object: Value,
@@ -1030,14 +1043,7 @@ fn codec_parameter_definition(codec_id: &str) -> Option<CodecParameterDefinition
                 "slower",
                 "veryslow",
             ],
-            supported_profiles: &[
-                "AvcProfileBaseline",
-                "AvcProfileMain",
-                "AvcProfileHigh",
-                "AvcProfileHigh10",
-                "AvcProfileHigh422",
-                "AvcProfileHigh444",
-            ],
+            supported_profiles: AVC_PROFILES,
         }),
         "V-E-libx265" => Some(CodecParameterDefinition {
             setting_key: "encoding_codec_parameters_libx265",
@@ -1051,18 +1057,7 @@ fn codec_parameter_definition(codec_id: &str) -> Option<CodecParameterDefinition
                 profile_limit: None,
                 thread_count: None,
             },
-            supported_presets: &[
-                "ultrafast",
-                "superfast",
-                "veryfast",
-                "faster",
-                "fast",
-                "medium",
-                "slow",
-                "slower",
-                "veryslow",
-                "placebo",
-            ],
+            supported_presets: X265_PRESETS,
             supported_profiles: &["HevcProfileMain", "HevcProfileMain10", "HevcProfileMainSP"],
         }),
         _ => None,
@@ -1411,54 +1406,65 @@ fn software_codec_info(
     })
 }
 
+const X264_COLOR_FORMATS: &[&str] = &[
+    "yuv420p",
+    "yuvj420p",
+    "yuv422p",
+    "yuvj422p",
+    "yuv444p",
+    "yuvj444p",
+    "nv12",
+    "nv16",
+    "nv21",
+    "yuv420p10",
+    "yuv422p10",
+    "yuv444p10",
+    "nv20",
+    "gray",
+    "gray10",
+];
+const X265_COLOR_FORMATS: &[&str] = &[
+    "yuv420p",
+    "yuvj420p",
+    "yuv422p",
+    "yuvj422p",
+    "yuv444p",
+    "yuvj444p",
+    "gbrp",
+    "yuv420p10",
+    "yuv422p10",
+    "yuv444p10",
+    "gbrp10",
+    "yuv420p12",
+    "yuv422p12",
+    "yuv444p12",
+    "gbrp12",
+    "gray",
+    "gray10",
+    "gray12",
+];
+
+fn set_color_formats(codec: &mut Value, formats: &[&str]) {
+    codec["SupportedColorFormats"] = json!(formats);
+    codec["SupportedColorFormatStrings"] = Value::Array(
+        formats
+            .iter()
+            .map(|&format| match format {
+                "gray" => Value::String("GRAY8".into()),
+                _ => Value::String(format.to_ascii_uppercase()),
+            })
+            .collect(),
+    );
+}
+
 fn x264_codec_info() -> Value {
     let mut codec = software_codec_info("libx264", "H.264 (AVC)", "h264", "x264", true);
     let level = avc_level();
-    let profiles = [
-        "AvcProfileBaseline",
-        "AvcProfileMain",
-        "AvcProfileHigh",
-        "AvcProfileHigh10",
-        "AvcProfileHigh422",
-        "AvcProfileHigh444",
-    ];
+    let profiles = AVC_PROFILES;
     codec["MaxBitRate"] = json!("781 Mbit/s");
     codec["MinConstantRateFactor"] = json!(MIN_CRF);
     codec["MaxConstantRateFactor"] = json!(MAX_CRF);
-    codec["SupportedColorFormats"] = json!([
-        "yuv420p",
-        "yuvj420p",
-        "yuv422p",
-        "yuvj422p",
-        "yuv444p",
-        "yuvj444p",
-        "nv12",
-        "nv16",
-        "nv21",
-        "yuv420p10",
-        "yuv422p10",
-        "yuv444p10",
-        "nv20",
-        "gray",
-        "gray10"
-    ]);
-    codec["SupportedColorFormatStrings"] = json!([
-        "YUV420P",
-        "YUVJ420P",
-        "YUV422P",
-        "YUVJ422P",
-        "YUV444P",
-        "YUVJ444P",
-        "NV12",
-        "NV16",
-        "NV21",
-        "YUV420P10",
-        "YUV422P10",
-        "YUV444P10",
-        "NV20",
-        "GRAY8",
-        "GRAY10"
-    ]);
+    set_color_formats(&mut codec, X264_COLOR_FORMATS);
     codec["SupportedPresets"] = json!([
         "superfast",
         "veryfast",
@@ -1514,58 +1520,8 @@ fn x265_codec_info() -> Value {
     codec["MaxBitRate"] = json!("234 Mbit/s");
     codec["MinConstantRateFactor"] = json!(MIN_CRF);
     codec["MaxConstantRateFactor"] = json!(MAX_CRF);
-    codec["SupportedColorFormats"] = json!([
-        "yuv420p",
-        "yuvj420p",
-        "yuv422p",
-        "yuvj422p",
-        "yuv444p",
-        "yuvj444p",
-        "gbrp",
-        "yuv420p10",
-        "yuv422p10",
-        "yuv444p10",
-        "gbrp10",
-        "yuv420p12",
-        "yuv422p12",
-        "yuv444p12",
-        "gbrp12",
-        "gray",
-        "gray10",
-        "gray12"
-    ]);
-    codec["SupportedColorFormatStrings"] = json!([
-        "YUV420P",
-        "YUVJ420P",
-        "YUV422P",
-        "YUVJ422P",
-        "YUV444P",
-        "YUVJ444P",
-        "GBRP",
-        "YUV420P10",
-        "YUV422P10",
-        "YUV444P10",
-        "GBRP10",
-        "YUV420P12",
-        "YUV422P12",
-        "YUV444P12",
-        "GBRP12",
-        "GRAY8",
-        "GRAY10",
-        "GRAY12"
-    ]);
-    codec["SupportedPresets"] = json!([
-        "ultrafast",
-        "superfast",
-        "veryfast",
-        "faster",
-        "fast",
-        "medium",
-        "slow",
-        "slower",
-        "veryslow",
-        "placebo"
-    ]);
+    set_color_formats(&mut codec, X265_COLOR_FORMATS);
+    codec["SupportedPresets"] = json!(X265_PRESETS);
     codec["SupportedProfiles"] = json!(profiles);
     codec["SupportedLevels"] = json!([
         "HevcLevel1",
@@ -1988,6 +1944,21 @@ mod tests {
             Some(6)
         );
         assert_eq!(codecs[1]["MaxBitRate"], "234 Mbit/s");
+        for (codec, count, gray_index) in [(&codecs[0], 15, 13usize), (&codecs[1], 18, 15)] {
+            let formats = &codec["SupportedColorFormats"];
+            let labels = &codec["SupportedColorFormatStrings"];
+            assert_eq!(formats.as_array().map(Vec::len), Some(count));
+            assert_eq!(labels.as_array().map(Vec::len), Some(count));
+            assert_eq!(formats[gray_index], "gray");
+            assert_eq!(labels[gray_index], "GRAY8");
+            assert_eq!(labels[gray_index + 1], "GRAY10");
+        }
+        assert_eq!(codecs[0]["SupportedPresets"][0], "superfast");
+        assert_eq!(codecs[1]["SupportedPresets"][0], "ultrafast");
+        assert_eq!(
+            codecs[1]["SupportedProfiles"],
+            json!(["HevcProfileMain", "HevcProfileMain10"])
+        );
         assert_eq!(codecs[2]["SupportsParameters"], false);
         assert_eq!(codecs[3]["VideoMediaType"], "msmpeg4v3");
         assert_eq!(codecs[4]["MinConstantRateFactor"], 4);

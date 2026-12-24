@@ -7,14 +7,14 @@ use axum::{
     routing::{delete, post},
 };
 use emby_app::emby_migration;
-use emby_core::error::{AppError, AppResult};
+use emby_core::error::AppResult;
 use emby_dto::admin::{
     EmbyImportAccepted, EmbyImportJob, EmbyMigrationPreview, EmbyMigrationPreviewRequest,
     EmbyMigrationRequest,
 };
 use uuid::Uuid;
 
-use crate::{middleware::auth::AuthenticatedUser, state::ApiState};
+use crate::{middleware::auth::AuthenticatedUser, routes::access::require_admin, state::ApiState};
 
 #[cfg(test)]
 mod tests;
@@ -25,14 +25,6 @@ pub fn router() -> Router<ApiState> {
         .route("/Linlang/Import/Emby", post(import).get(list_jobs))
         .route("/Linlang/Import/Emby/{id}", delete(delete_job))
         .route("/Linlang/Import/Emby/{id}/Cancel", post(cancel_job))
-}
-
-fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
-    if auth.is_admin {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden("Admin access required".into()))
-    }
 }
 
 async fn preview(

@@ -1,4 +1,7 @@
 use super::*;
+use crate::routes::access::require_admin;
+use crate::routes::ensure_json_object;
+use crate::routes::system::require_server_feature;
 
 pub(super) async fn get_public_users(
     State(state): State<ApiState>,
@@ -12,7 +15,7 @@ pub(super) async fn get_users(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
-    require_manage_server(&state, &auth).await?;
+    require_server_feature(&state, &auth, "ManageServer").await?;
     let rows = emby_db::repo::users::get_all(&state.db).await?;
     let items = user_rows_to_emby_json(&state, &rows, true).await?;
     Ok(Json(items))
@@ -40,23 +43,6 @@ pub(super) fn user_hidden(row: &emby_db::models::UserRow) -> bool {
 }
 
 pub(super) use crate::middleware::auth::user_is_disabled as user_disabled;
-
-pub(super) async fn require_manage_server(
-    state: &ApiState,
-    auth: &AuthenticatedUser,
-) -> AppResult<()> {
-    if auth.is_admin {
-        return Ok(());
-    }
-    let name = emby_db::repo::users::get_by_id(&state.db, auth.user_id)
-        .await?
-        .map(|user| user.name)
-        .unwrap_or_else(|| "Unknown".into());
-    Err(AppError::PlainText {
-        status: StatusCode::FORBIDDEN,
-        message: format!("User {name} does not have access to ManageServer feature."),
-    })
-}
 
 pub(super) fn filter_user_rows(
     mut rows: Vec<emby_db::models::UserRow>,
@@ -110,7 +96,7 @@ pub(super) async fn query_users(
     Extension(user): Extension<AuthenticatedUser>,
     Query(params): Query<UserQueryParams>,
 ) -> AppResult<impl IntoResponse> {
-    require_manage_server(&state, &user).await?;
+    require_server_feature(&state, &user, "ManageServer").await?;
     let rows = filter_user_rows(emby_db::repo::users::get_all(&state.db).await?, &params);
     let total = rows.len();
     let rows = page_user_rows(&rows, &params);
@@ -171,7 +157,7 @@ pub(super) async fn get_user_prefixes(
     Extension(auth): Extension<AuthenticatedUser>,
     Query(params): Query<UserQueryParams>,
 ) -> AppResult<impl IntoResponse> {
-    require_manage_server(&state, &auth).await?;
+    require_server_feature(&state, &auth, "ManageServer").await?;
     let rows = filter_user_rows(emby_db::repo::users::get_all(&state.db).await?, &params);
     let mut prefixes: Vec<Value> = rows
         .iter()
@@ -385,8 +371,7 @@ pub(super) async fn get_user(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(&user_id)?;
     require_user_scope(&auth, uid, "access")?;
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
@@ -409,8 +394,7 @@ pub(super) async fn update_user(
     Path(user_id): Path<String>,
     Json(body): Json<UpdateUserBody>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(&user_id)?;
     if !auth.is_admin && auth.user_id != uid {
         return Err(AppError::Forbidden("Cannot update another user".into()));
     }
@@ -457,11 +441,8 @@ pub(super) async fn delete_user(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    require_admin(&auth)?;
+    let uid = parse_user_uuid(&user_id)?;
     if !auth.user_id.is_nil() && auth.user_id == uid {
         return Err(AppError::ValidationError(
             "Cannot delete the current user".into(),
@@ -491,17 +472,7 @@ pub(super) async fn delete_user(
     if let Err(error) = state.scrobble.reload(&state.inner).await {
         tracing::warn!(%error, "Failed to reload scrobble cache after user deletion");
     }
-    state
-        .inner
-        .emit_webhook(emby_core::webhook::WebhookEvent::User {
-            kind: emby_core::webhook::UserWebhookKind::Deleted,
-            user_id: Some(row.id),
-            user_name: row.name,
-            device_name: None,
-            client_name: None,
-            device_id: None,
-            remote_end_point: None,
-        });
+    emit_user_change(&state, UserWebhookKind::Deleted, row.id, row.name);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -528,9 +499,7 @@ pub(super) async fn create_user(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CreateUserBody>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let name = body
         .name
         .ok_or_else(|| AppError::ValidationError("Name is required".into()))?;
@@ -588,17 +557,7 @@ pub(super) async fn create_user(
         .await?
         .ok_or_else(|| AppError::InternalError("Failed to retrieve created user".into()))?;
     activity::record_user_created(&state, row.id, &row.name).await?;
-    state
-        .inner
-        .emit_webhook(emby_core::webhook::WebhookEvent::User {
-            kind: emby_core::webhook::UserWebhookKind::Created,
-            user_id: Some(row.id),
-            user_name: row.name.clone(),
-            device_name: None,
-            client_name: None,
-            device_id: None,
-            remote_end_point: None,
-        });
+    emit_user_change(&state, UserWebhookKind::Created, row.id, row.name.clone());
     Ok((
         StatusCode::OK,
         Json(user_row_to_emby_json_with_state(&state, &row, true).await?),
@@ -621,8 +580,7 @@ pub(super) async fn change_password(
     Path(user_id): Path<String>,
     Json(body): Json<ChangePasswordBody>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(&user_id)?;
     if !auth.is_admin && auth.user_id != uid {
         return Err(AppError::Forbidden(
             "Cannot change another user's password".into(),
@@ -654,17 +612,7 @@ pub(super) async fn change_password(
     let hash = password_hash_for(new_pw)?;
     emby_db::repo::users::update_password(&state.db, uid, &hash).await?;
     activity::record_user_password_changed(&state, row.id, &row.name).await?;
-    state
-        .inner
-        .emit_webhook(emby_core::webhook::WebhookEvent::User {
-            kind: emby_core::webhook::UserWebhookKind::PasswordChanged,
-            user_id: Some(row.id),
-            user_name: row.name,
-            device_name: None,
-            client_name: None,
-            device_id: None,
-            remote_end_point: None,
-        });
+    emit_user_change(&state, UserWebhookKind::PasswordChanged, row.id, row.name);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -694,11 +642,8 @@ pub(super) async fn update_user_policy(
     Path(user_id): Path<String>,
     Json(mut body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    require_admin(&auth)?;
+    let uid = parse_user_uuid(&user_id)?;
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
@@ -754,17 +699,7 @@ pub(super) async fn update_user_policy(
         tracing::warn!(%error, "Failed to reload scrobble cache after user policy update");
     }
     activity::record_user_policy_updated(&state, row.id, &row.name).await?;
-    state
-        .inner
-        .emit_webhook(emby_core::webhook::WebhookEvent::User {
-            kind: emby_core::webhook::UserWebhookKind::PolicyUpdated,
-            user_id: Some(row.id),
-            user_name: row.name,
-            device_name: None,
-            client_name: None,
-            device_id: None,
-            remote_end_point: None,
-        });
+    emit_user_change(&state, UserWebhookKind::PolicyUpdated, row.id, row.name);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -800,8 +735,7 @@ pub(super) async fn update_user_configuration(
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(&user_id)?;
     if !auth.is_admin && auth.user_id != uid {
         return Err(AppError::Forbidden(
             "Cannot update another user's configuration".into(),
@@ -818,7 +752,7 @@ pub(super) async fn update_user_configuration(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) fn require_user_scope(
+pub(crate) fn require_user_scope(
     auth: &AuthenticatedUser,
     uid: Uuid,
     action: &str,
@@ -843,31 +777,33 @@ pub(super) async fn user_config_object(
     Ok((row, object))
 }
 
+async fn mutate_user_config_object(
+    state: &ApiState,
+    uid: Uuid,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> AppResult<StatusCode> {
+    let updated = emby_db::repo::users::update_configuration_with(&state.db, uid, |config| {
+        edit(ensure_json_object(config));
+    })
+    .await?;
+    if !updated {
+        return Err(AppError::NotFound(format!("User {uid} not found")));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(super) async fn connect_link_user(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
-    let updated =
-        emby_db::repo::users::update_configuration_with(&state.db, uid, move |configuration| {
-            if !configuration.is_object() {
-                *configuration = json!({});
-            }
-            if let Some(config) = configuration.as_object_mut() {
-                config.insert("ConnectLink".into(), body);
-            }
-        })
-        .await?;
-    if !updated {
-        return Err(AppError::NotFound(format!("User {uid} not found")));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    require_admin(&auth)?;
+    let uid = parse_user_uuid(&user_id)?;
+    mutate_user_config_object(&state, uid, |config| {
+        config.insert("ConnectLink".into(), body);
+    })
+    .await
 }
 
 pub(super) async fn connect_unlink_user(
@@ -875,27 +811,14 @@ pub(super) async fn connect_unlink_user(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
-    let updated =
-        emby_db::repo::users::update_configuration_with(&state.db, uid, |configuration| {
-            if !configuration.is_object() {
-                *configuration = json!({});
-            }
-            if let Some(config) = configuration.as_object_mut() {
-                config.remove("ConnectLink");
-                config.remove("ConnectUserId");
-                config.remove("ConnectUserName");
-            }
-        })
-        .await?;
-    if !updated {
-        return Err(AppError::NotFound(format!("User {uid} not found")));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    require_admin(&auth)?;
+    let uid = parse_user_uuid(&user_id)?;
+    mutate_user_config_object(&state, uid, |config| {
+        config.remove("ConnectLink");
+        config.remove("ConnectUserId");
+        config.remove("ConnectUserName");
+    })
+    .await
 }
 
 pub(super) async fn clear_track_selections(
@@ -903,42 +826,31 @@ pub(super) async fn clear_track_selections(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id, track_type)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(&user_id)?;
     require_user_scope(&auth, uid, "clear")?;
-    let updated =
-        emby_db::repo::users::update_configuration_with(&state.db, uid, move |configuration| {
-            if !configuration.is_object() {
-                *configuration = json!({});
+    mutate_user_config_object(&state, uid, |config| {
+        match track_type.to_ascii_lowercase().as_str() {
+            "audio" => {
+                config.remove("AudioLanguagePreference");
+                config.remove("RememberAudioSelections");
+                config.insert("RememberAudioSelections".into(), json!(false));
             }
-            if let Some(config) = configuration.as_object_mut() {
-                match track_type.to_ascii_lowercase().as_str() {
-                    "audio" => {
-                        config.remove("AudioLanguagePreference");
-                        config.remove("RememberAudioSelections");
-                        config.insert("RememberAudioSelections".into(), json!(false));
-                    }
-                    "subtitle" | "subtitles" => {
-                        config.remove("SubtitleLanguagePreference");
-                        config.remove("SubtitleMode");
-                        config.remove("RememberSubtitleSelections");
-                        config.insert("RememberSubtitleSelections".into(), json!(false));
-                    }
-                    _ => {
-                        config.remove("AudioLanguagePreference");
-                        config.remove("SubtitleLanguagePreference");
-                        config.remove("SubtitleMode");
-                        config.insert("RememberAudioSelections".into(), json!(false));
-                        config.insert("RememberSubtitleSelections".into(), json!(false));
-                    }
-                }
+            "subtitle" | "subtitles" => {
+                config.remove("SubtitleLanguagePreference");
+                config.remove("SubtitleMode");
+                config.remove("RememberSubtitleSelections");
+                config.insert("RememberSubtitleSelections".into(), json!(false));
             }
-        })
-        .await?;
-    if !updated {
-        return Err(AppError::NotFound(format!("User {uid} not found")));
-    }
-    Ok(StatusCode::NO_CONTENT)
+            _ => {
+                config.remove("AudioLanguagePreference");
+                config.remove("SubtitleLanguagePreference");
+                config.remove("SubtitleMode");
+                config.insert("RememberAudioSelections".into(), json!(false));
+                config.insert("RememberSubtitleSelections".into(), json!(false));
+            }
+        }
+    })
+    .await
 }
 
 pub(super) async fn get_typed_setting(
@@ -946,8 +858,7 @@ pub(super) async fn get_typed_setting(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id, key)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(&user_id)?;
     require_user_scope(&auth, uid, "read")?;
     let (_row, config) = user_config_object(&state, uid).await?;
     let value = config
@@ -965,8 +876,7 @@ pub(super) async fn update_typed_setting(
     Path((user_id, key)): Path<(String, String)>,
     body: axum::body::Bytes,
 ) -> AppResult<impl IntoResponse> {
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(&user_id)?;
     require_user_scope(&auth, uid, "update")?;
     let setting_value = if body.is_empty() {
         Value::Null
@@ -974,26 +884,11 @@ pub(super) async fn update_typed_setting(
         serde_json::from_slice::<Value>(&body)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()))
     };
-    let updated =
-        emby_db::repo::users::update_configuration_with(&state.db, uid, move |configuration| {
-            if !configuration.is_object() {
-                *configuration = json!({});
-            }
-            if let Some(config) = configuration.as_object_mut() {
-                let typed_settings = config.entry("TypedSettings").or_insert_with(|| json!({}));
-                if !typed_settings.is_object() {
-                    *typed_settings = json!({});
-                }
-                if let Some(settings) = typed_settings.as_object_mut() {
-                    settings.insert(key, setting_value);
-                }
-            }
-        })
-        .await?;
-    if !updated {
-        return Err(AppError::NotFound(format!("User {uid} not found")));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    mutate_user_config_object(&state, uid, |config| {
+        let settings = config.entry("TypedSettings").or_insert(Value::Null);
+        ensure_json_object(settings).insert(key, setting_value);
+    })
+    .await
 }
 
 /// POST /Users/{user_id}/Configuration/Partial — 部分更新用户配置
@@ -1003,8 +898,7 @@ pub(super) async fn update_user_configuration_partial(
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
-    let uid = Uuid::parse_str(&user_id)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let uid = parse_user_uuid(&user_id)?;
     if !auth.is_admin && auth.user_id != uid {
         return Err(AppError::Forbidden(
             "Cannot update another user's configuration".into(),

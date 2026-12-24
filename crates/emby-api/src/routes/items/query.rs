@@ -22,20 +22,19 @@ use uuid::Uuid;
 use super::dto::{
     ITEM_DETAIL_USER_CACHE_TTL, attach_user_data_to_detail_payload, dto_with_playable_versions,
     item_detail_payload, local_user_item_detail_cache_key, row_to_dto_with_server_id,
-    rows_to_list_dtos_off_thread, rows_to_list_dtos_with_server_id,
-    supports_shared_item_detail_cache, user_item_detail_cache_key,
+    rows_to_list_dtos_off_thread, supports_shared_item_detail_cache, user_item_detail_cache_key,
 };
 use super::hierarchy::{
     BoxSetBrowseFilters, ItemListOptions, aggregate_root_item_value,
     apply_parent_or_library_filter, attach_folder_runtime_ticks, attach_tv_folder_counts,
-    attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection, collection_box_sets,
-    collection_child_items, collection_detail_item, collection_type_is_allowed,
-    collections_requested_by_id, finalize_item_list, is_box_set_only_request,
-    is_playlist_only_request, is_root_items_request, is_user_root_items_request,
-    library_detail_item, merge_requested_items_with_virtual_entries, playlist_detail_item,
-    playlist_folder_items, requested_item_positions_with_virtual_entries, root_browse_mode,
-    root_items_response, selected_system_root_items, sort_media_rows_by_requested_ids,
-    user_root_item_value, visible_collection_count,
+    attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection,
+    collection_box_sets_with_projection, collection_child_items, collection_detail_item,
+    collection_type_is_allowed, collections_requested_by_id, finalize_inline_rows,
+    finalize_item_list, is_box_set_only_request, is_playlist_only_request, is_root_items_request,
+    is_user_root_items_request, library_detail_item, merge_requested_items_with_virtual_entries,
+    playlist_detail_item, playlist_folder_items, requested_item_positions_with_virtual_entries,
+    root_browse_mode, root_items_response, selected_system_root_items,
+    sort_media_rows_by_requested_ids, user_root_item_value, visible_collection_count,
 };
 use super::people::{
     apply_person_filters, can_page_virtual_people_in_database, find_person_item_dto_for_user,
@@ -58,10 +57,11 @@ use crate::resource_ids::{
     resolve_media_resource_kind_cached,
 };
 use crate::routes::access::{
-    UserAccessContext, item_if_accessible, parse_emby_path_user_id, parse_emby_query_user_id,
-    policy_denied_user_name, require_item_access,
+    UserAccessContext, authorized_item_path_user_id, emby_guid_format_error, emby_object_ref_error,
+    item_if_accessible, parse_emby_query_user_id, policy_denied_user_name, require_admin,
+    require_item_access,
 };
-use crate::state::ApiState;
+use crate::state::{ApiState, SearchSortFlags};
 
 #[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -222,6 +222,39 @@ pub(super) struct ItemsQuery {
     pub(super) exclude_tags: Option<String>,
 }
 
+pub(crate) fn empty_items_value() -> Value {
+    json!({ "Items": [], "TotalRecordCount": 0 })
+}
+
+pub(crate) fn paged_items_value(
+    items: Vec<Value>,
+    total: i32,
+    start_index: Option<i64>,
+    limit: Option<i64>,
+    enable_total_record_count: Option<bool>,
+) -> Value {
+    let total = crate::query::emby_paged_total_record_count(
+        enable_total_record_count,
+        start_index,
+        limit,
+        total,
+        items.len(),
+    );
+    json!({ "Items": items, "TotalRecordCount": total })
+}
+
+impl ItemsQuery {
+    fn paged_items(&self, items: Vec<Value>, total: i32) -> Value {
+        paged_items_value(
+            items,
+            total,
+            self.start_index,
+            self.limit,
+            self.enable_total_record_count,
+        )
+    }
+}
+
 pub(super) fn total_record_count(query: &ItemsQuery, total: i32) -> i32 {
     if query.enable_total_record_count == Some(false) {
         0
@@ -269,14 +302,16 @@ pub(super) struct ItemCountsQuery {
     pub(super) is_favorite: Option<bool>,
 }
 
-pub(super) fn csv_values(value: Option<&str>) -> Vec<String> {
+fn csv_tokens(value: Option<&str>) -> impl Iterator<Item = &str> {
     value
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+        .filter(|token| !token.is_empty())
+}
+
+pub(super) fn csv_values(value: Option<&str>) -> Vec<String> {
+    csv_tokens(value).map(str::to_string).collect()
 }
 
 /// Emby compares tag values case-insensitively but preserves leading and
@@ -474,20 +509,30 @@ pub(super) fn apply_metadata_item_filters(
     Ok(())
 }
 
-pub(super) fn has_item_filter(filters: Option<&str>, needle: &str) -> bool {
-    csv_values(filters)
-        .iter()
-        .any(|filter| filter.eq_ignore_ascii_case(needle))
+fn has_item_filter(filters: Option<&str>, needle: &str) -> bool {
+    csv_tokens(filters).any(|filter| filter.eq_ignore_ascii_case(needle))
+}
+
+pub(crate) fn played_filter(explicit: Option<bool>, filters: Option<&str>) -> Option<bool> {
+    explicit.or_else(|| {
+        if has_item_filter(filters, "IsPlayed") {
+            Some(true)
+        } else {
+            has_item_filter(filters, "IsUnplayed").then_some(false)
+        }
+    })
+}
+
+pub(crate) fn favorite_filter(explicit: Option<bool>, filters: Option<&str>) -> Option<bool> {
+    explicit.or_else(|| has_item_filter(filters, "IsFavorite").then_some(true))
+}
+
+pub(crate) fn resumable_filter(explicit: Option<bool>, filters: Option<&str>) -> Option<bool> {
+    explicit.or_else(|| has_item_filter(filters, "IsResumable").then_some(true))
 }
 
 pub(super) fn requested_is_favorite(q: &ItemsQuery) -> Option<bool> {
-    q.is_favorite
-        .or_else(|| has_item_filter(q.filters.as_deref(), "IsFavorite").then_some(true))
-}
-
-pub(super) fn requested_is_resumable(q: &ItemsQuery) -> Option<bool> {
-    q.is_resumable
-        .or_else(|| has_item_filter(q.filters.as_deref(), "IsResumable").then_some(true))
+    favorite_filter(q.is_favorite, q.filters.as_deref())
 }
 
 fn csv_or_pipe_values(value: Option<&str>) -> Vec<String> {
@@ -521,7 +566,7 @@ fn resolve_media_types_item_types(media_types: Option<&str>) -> Option<Vec<Strin
 /// Intersects `include_types` with the canonical item types corresponding to
 /// Emby's `MediaTypes` query parameter. Returns `true` when the intersection
 /// is empty (forcing an empty query result).
-pub(crate) fn intersect_media_types(
+fn intersect_media_types(
     include_types: &mut Vec<String>,
     media_types: Option<&str>,
     lowercase: bool,
@@ -551,6 +596,22 @@ pub(crate) fn intersect_media_types(
     include_types.is_empty()
 }
 
+fn canonical_item_types(value: Option<&str>) -> Vec<String> {
+    csv_tokens(value)
+        .map(emby_db::repo::items::canonical_item_type)
+        .collect()
+}
+
+pub(crate) fn item_type_filters(
+    include: Option<&str>,
+    exclude: Option<&str>,
+    media_types: Option<&str>,
+) -> (Vec<String>, Vec<String>, bool) {
+    let mut include = canonical_item_types(include);
+    let force_empty = intersect_media_types(&mut include, media_types, false);
+    (include, canonical_item_types(exclude), force_empty)
+}
+
 /// Shared filter application for both `/Items` and `/Users/{user_id}/Items`.
 /// Centralizes type, person, genre/GenreIds, studio/StudioIds, tag, media-type,
 /// and ExcludeItemIds filtering so the two routes never drift apart.
@@ -560,39 +621,19 @@ async fn apply_shared_items_query_filters(
     query: &mut ItemQuery,
     visible_libraries: &[i64],
 ) -> AppResult<()> {
-    let mut include_types: Vec<String> = q
-        .include_item_types
-        .as_deref()
-        .map(|types| {
-            types
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(emby_db::repo::items::canonical_item_type)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if intersect_media_types(&mut include_types, q.media_types.as_deref(), false) {
-        query.force_empty = true;
-    }
-
+    let (include_types, exclude_types, force_empty) = item_type_filters(
+        q.include_item_types.as_deref(),
+        q.exclude_item_types.as_deref(),
+        q.media_types.as_deref(),
+    );
+    query.force_empty |= force_empty;
     if include_types.len() == 1 {
         query.item_type = include_types.into_iter().next();
     } else if !include_types.is_empty() {
         query.item_types = Some(include_types);
     }
-
-    if let Some(types) = q.exclude_item_types.as_deref() {
-        let type_list: Vec<String> = types
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(emby_db::repo::items::canonical_item_type)
-            .collect();
-        if !type_list.is_empty() {
-            query.exclude_item_types = Some(type_list);
-        }
+    if !exclude_types.is_empty() {
+        query.exclude_item_types = Some(exclude_types);
     }
 
     let exclude_tokens = csv_values(q.exclude_item_ids.as_deref());
@@ -702,18 +743,6 @@ async fn apply_shared_items_query_filters(
     Ok(())
 }
 
-pub(super) fn requested_is_played(q: &ItemsQuery) -> Option<bool> {
-    q.is_played.or_else(|| {
-        if has_item_filter(q.filters.as_deref(), "IsPlayed") {
-            Some(true)
-        } else if has_item_filter(q.filters.as_deref(), "IsUnplayed") {
-            Some(false)
-        } else {
-            None
-        }
-    })
-}
-
 pub(super) fn requested_is_folder(q: &ItemsQuery) -> Option<bool> {
     q.is_folder.or_else(|| {
         if has_item_filter(q.filters.as_deref(), "IsFolder") {
@@ -726,11 +755,16 @@ pub(super) fn requested_is_folder(q: &ItemsQuery) -> Option<bool> {
     })
 }
 
-pub(super) fn csv_media_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
-    csv_values(value)
-        .into_iter()
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub(crate) struct BulkMediaIdsQuery {
+    pub ids: Option<String>,
+}
+
+pub(crate) fn csv_media_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
+    csv_tokens(value)
         .map(|id| {
-            parse_media_id(&id)
+            parse_media_id(id)
                 .ok_or_else(|| AppError::ValidationError(format!("Invalid item ID: {id}")))
         })
         .collect()
@@ -807,10 +841,7 @@ pub(super) fn parse_requested_item_ids(value: Option<&str>) -> AppResult<Request
                 .push(RequestedItemId::Resource(resource_id));
             requested.resources.push(resource_id);
         } else {
-            return Err(AppError::PlainText {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: "Unrecognized Guid format.".into(),
-            });
+            return Err(emby_guid_format_error());
         }
     }
     Ok(requested)
@@ -895,20 +926,13 @@ async fn execute_items_query(
             q.image_type_limit,
         )
         .await?;
-        let total = paged_total_record_count(q, total, items.len());
-        return Ok(json!({
-            "Items": items,
-            "TotalRecordCount": total,
-        }));
+        return Ok(q.paged_items(items, total));
     }
     if parent_collection.is_none() && is_box_set_only_request(q) {
         if !requested_item_ids.entries.is_empty() && requested_ids.is_empty() {
-            return Ok(json!({
-                "Items": [],
-                "TotalRecordCount": total_record_count(q, 0),
-            }));
+            return Ok(empty_items_value());
         }
-        let (items, total) = collection_box_sets(
+        let (items, total) = collection_box_sets_with_projection(
             state,
             ctx.visibility_user_id,
             ctx.admin_collection_bypass,
@@ -922,17 +946,14 @@ async fn execute_items_query(
             q.search_term.as_deref(),
             q.sort_by.as_deref(),
             q.sort_order.as_deref(),
+            ItemProjection::Browse,
             q.fields.as_deref(),
             q.enable_images,
             q.enable_image_types.as_deref(),
             q.image_type_limit,
         )
         .await?;
-        let total = paged_total_record_count(q, total, items.len());
-        return Ok(json!({
-            "Items": items,
-            "TotalRecordCount": total,
-        }));
+        return Ok(q.paged_items(items, total));
     }
     let sort_by = q.sort_by.clone();
     let sort_order = q.sort_order.clone();
@@ -958,16 +979,13 @@ async fn execute_items_query(
             requested_media_ids.clone()
         }
     });
-    let (enable_chinese_search, enable_pinyin_sort) = {
-        let rt = state.runtime_config.read().await;
-        (
-            rt.enhancements.enable_chinese_search,
-            rt.enhancements.enable_pinyin_sort,
-        )
-    };
+    let SearchSortFlags {
+        enable_chinese_search,
+        enable_pinyin_sort,
+    } = state.search_sort_flags().await;
     let is_favorite = requested_is_favorite(q);
-    let is_played = requested_is_played(q);
-    let is_resumable = requested_is_resumable(q);
+    let is_played = played_filter(q.is_played, q.filters.as_deref());
+    let is_resumable = resumable_filter(q.is_resumable, q.filters.as_deref());
     let mut query = ItemQuery {
         sort_by: sort_by.clone(),
         sort_order: sort_order.clone(),
@@ -1016,10 +1034,7 @@ async fn execute_items_query(
             query,
         )
         .await?;
-        return Ok(json!({
-            "TotalRecordCount": paged_total_record_count(q, total, items.len()),
-            "Items": items,
-        }));
+        return Ok(q.paged_items(items, total));
     }
 
     let include_requested_virtual_people = !requested_media_ids.is_empty()
@@ -1109,51 +1124,12 @@ async fn execute_items_query(
                 (people, total)
             };
         let total = result.total_count + people_total;
-        // Sort unprojected DTOs so every SortKey (CommunityRating, PremiereDate,
-        // DateCreated, etc.) sees full metadata even when not listed in Fields=,
-        // then project ONLY the sliced page.
-        let mut combined: Vec<(BaseItemDto, ItemProjection)> = items
-            .into_iter()
-            .map(|dto| (dto, projection))
-            .chain(
-                people_dtos
-                    .into_iter()
-                    .map(|dto| (dto, ItemProjection::Person)),
-            )
-            .collect();
-        let mut sort_values: Vec<Value> = combined
-            .iter()
-            .enumerate()
-            .map(|(idx, (dto, _))| {
-                let mut val = serde_json::to_value(dto).unwrap_or_else(|_| json!({}));
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("__sort_idx".into(), json!(idx));
-                }
-                val
-            })
-            .collect();
-        sort_projected_items(&mut sort_values, sort_by.as_deref(), sort_order.as_deref());
-        let start = start_index.max(0) as usize;
-        let take = limit.unwrap_or(i64::MAX).max(0) as usize;
-        let mut slots: Vec<Option<(BaseItemDto, ItemProjection)>> =
-            combined.drain(..).map(Some).collect();
-        let mut page_items: Vec<Value> = sort_values
-            .into_iter()
-            .skip(start)
-            .take(take)
-            .filter_map(|val| {
-                let idx = val.get("__sort_idx")?.as_u64()? as usize;
-                let (dto, item_projection) = slots.get_mut(idx)?.take()?;
-                Some(project_item_dto_with_image_options(
-                    dto,
-                    item_projection,
-                    q.fields.as_deref(),
-                    q.enable_images,
-                    q.enable_image_types.as_deref(),
-                    q.image_type_limit,
-                ))
-            })
-            .collect();
+        let combined = items.into_iter().map(|dto| (dto, projection)).chain(
+            people_dtos
+                .into_iter()
+                .map(|dto| (dto, ItemProjection::Person)),
+        );
+        let mut page_items = sorted_projected_page(combined, q);
         if emby_db::repo::items::SortSpec::parse(sort_by.as_deref(), sort_order.as_deref())
             .is_primary_date_created()
         {
@@ -1162,11 +1138,7 @@ async fn execute_items_query(
         if !has_search_term {
             remove_series_runtime_ticks(&mut page_items);
         }
-        let total = paged_total_record_count(q, total as i32, page_items.len());
-        return Ok(json!({
-            "Items": page_items,
-            "TotalRecordCount": total
-        }));
+        return Ok(q.paged_items(page_items, total as i32));
     }
 
     let mut items = project_items_with_image_options(
@@ -1207,7 +1179,7 @@ async fn execute_items_query(
             ));
         }
         let (collections, _) = if include_requested_collections {
-            collection_box_sets(
+            collection_box_sets_with_projection(
                 state,
                 ctx.visibility_user_id,
                 ctx.admin_collection_bypass,
@@ -1221,6 +1193,7 @@ async fn execute_items_query(
                 q.search_term.as_deref(),
                 None,
                 None,
+                ItemProjection::Browse,
                 q.fields.as_deref(),
                 q.enable_images,
                 q.enable_image_types.as_deref(),
@@ -1242,17 +1215,9 @@ async fn execute_items_query(
             start_index,
             limit,
         );
-        let total = paged_total_record_count(q, total, items.len());
-        return Ok(json!({
-            "Items": items,
-            "TotalRecordCount": total,
-        }));
+        return Ok(q.paged_items(items, total));
     }
-    let total = paged_total_record_count(q, result.total_count as i32, items.len());
-    Ok(json!({
-        "Items": items,
-        "TotalRecordCount": total
-    }))
+    Ok(q.paged_items(items, result.total_count as i32))
 }
 
 pub(super) async fn query_items(
@@ -1388,6 +1353,28 @@ pub(super) async fn get_item_counts(
     Ok(Json(value).into_response())
 }
 
+/// Catalog pages sort scope values without deduplicating or folding policy tags.
+pub(crate) fn catalog_cache_key_fragment(
+    access: &UserAccessContext,
+    parent_id: Option<i64>,
+    recursive: bool,
+    include_types: Option<&[String]>,
+) -> String {
+    let mut types = include_types.unwrap_or_default().to_vec();
+    types.sort();
+    let mut tags = access.policy_tags().unwrap_or_default().to_vec();
+    tags.sort();
+    format!(
+        "libraries={}:parent={}:recursive={recursive}:types={}:rating={:?}:tags={}:inc={}",
+        crate::state::hash_sorted_id_list(&access.visible_library_ids),
+        parent_id.map(|id| id.to_string()).unwrap_or_default(),
+        types.join(","),
+        access.parental_rating_limit,
+        tags.join(","),
+        access.policy_inclusive(),
+    )
+}
+
 pub(super) async fn get_item_prefixes(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -1400,10 +1387,6 @@ pub(super) async fn get_item_prefixes(
         ));
     }
     let access = UserAccessContext::load(&state, user_id).await?;
-    let visible_libraries = access.visible_library_ids.clone();
-    let rating_limit = access.parental_rating_limit;
-    let policy_tags = access.policy_tags();
-    let policy_inclusive = access.policy_inclusive();
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let recursive = q.recursive.unwrap_or(true);
     let include_types = q.include_item_types.as_deref().map(|raw| {
@@ -1413,38 +1396,21 @@ pub(super) async fn get_item_prefixes(
             .map(str::to_ascii_lowercase)
             .collect::<Vec<_>>()
     });
-    let mut cache_types = include_types.clone().unwrap_or_default();
-    cache_types.sort();
-    let mut cache_tags = policy_tags.unwrap_or_default().to_vec();
-    cache_tags.sort();
-    let use_pinyin_sort = state
-        .runtime_config
-        .read()
-        .await
-        .enhancements
-        .enable_pinyin_sort;
-    // Prefixes depend on visible libraries, policy filters, optional parent/type scope, and pinyin sort flag.
-    let cache_key = format!(
-        "item-prefixes:libraries={}:parent={}:recursive={}:types={}:rating={:?}:tags={}:inc={policy_inclusive}:pinyin={use_pinyin_sort}",
-        crate::state::hash_sorted_id_list(&visible_libraries),
-        parent_id.map(|id| id.to_string()).unwrap_or_default(),
-        recursive,
-        cache_types.join(","),
-        rating_limit,
-        cache_tags.join(","),
-    );
+    let scope = catalog_cache_key_fragment(&access, parent_id, recursive, include_types.as_deref());
+    let use_pinyin_sort = state.search_sort_flags().await.enable_pinyin_sort;
+    let cache_key = format!("item-prefixes:{scope}:pinyin={use_pinyin_sort}");
     let value = state
         .get_or_compute_media_read_json(&cache_key, Duration::from_secs(60), || async {
             let rows = emby_db::repo::taxonomy::list_name_prefixes(
                 &state.db,
-                &visible_libraries,
+                &access.visible_library_ids,
                 include_types.as_deref(),
                 parent_id,
                 recursive,
                 use_pinyin_sort,
-                rating_limit,
-                policy_tags,
-                policy_inclusive,
+                access.parental_rating_limit,
+                access.policy_tags(),
+                access.policy_inclusive(),
             )
             .await?;
             let items: Vec<Value> = rows
@@ -1465,24 +1431,19 @@ pub(super) async fn get_item_prefixes(
 pub(super) async fn get_search_hints(
     method: Method,
     Extension(_auth): Extension<AuthenticatedUser>,
-    OriginalUri(uri): OriginalUri,
+    uri: OriginalUri,
 ) -> Response {
     if method == Method::GET {
         return Json(Vec::<Value>::new()).into_response();
     }
-    if method == Method::HEAD {
-        return crate::router::emby_file_not_found_head_response(uri.path());
-    }
-    crate::router::emby_file_not_found_response(uri.path())
+    crate::router::fallback_handler(uri, method).await
 }
 
 pub(super) async fn get_items_intros(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let rows = emby_db::repo::items::list_episode_intros(&state.db).await?;
     Ok(Json(
         rows.into_iter()
@@ -1505,10 +1466,7 @@ pub(super) async fn update_items_access(
     Json(body): Json<Value>,
 ) -> AppResult<impl IntoResponse> {
     if auth.user_id.is_nil() {
-        return Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Object reference not set to an instance of an object.".into(),
-        });
+        return Err(emby_object_ref_error());
     }
 
     let user_id_values = body
@@ -1518,10 +1476,7 @@ pub(super) async fn update_items_access(
         .flatten()
         .filter_map(Value::as_str);
     for user_id in user_id_values {
-        Uuid::parse_str(user_id).map_err(|_| AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        })?;
+        Uuid::parse_str(user_id).map_err(|_| emby_guid_format_error())?;
     }
 
     // Emby keeps item-level share grants separate from library policy. Plain
@@ -1551,41 +1506,20 @@ pub(super) fn parse_item_resource_id(id: &str) -> AppResult<i64> {
     parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
 }
 
-pub(super) async fn get_item_without_user(
-    method: Method,
-    OriginalUri(uri): OriginalUri,
-) -> Response {
-    if method == Method::HEAD {
-        crate::router::emby_file_not_found_head_response(uri.path())
-    } else {
-        crate::router::emby_file_not_found_response(uri.path())
-    }
-}
-
-pub(super) fn empty_item_query_result() -> Json<Value> {
-    Json(json!({
-        "Items": [],
-        "TotalRecordCount": 0
-    }))
-}
-
 pub(super) async fn get_critic_reviews(Path(_id): Path<String>) -> AppResult<impl IntoResponse> {
     // The reference server currently treats critic reviews as an optional
     // provider result: even malformed or unknown item IDs yield this empty
     // envelope rather than an item-resolution error.
-    Ok(empty_item_query_result())
+    Ok(Json(empty_items_value()))
 }
 
-pub(super) async fn get_instant_mix(Path(id): Path<String>) -> AppResult<impl IntoResponse> {
+pub(crate) async fn get_instant_mix(Path(id): Path<String>) -> AppResult<impl IntoResponse> {
     if !is_well_formed_media_id(&id) {
-        return Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        });
+        return Err(emby_guid_format_error());
     }
     // InstantMix is empty on the reference server when no mix provider is
     // configured, including for a well-formed resource ID that does not exist.
-    Ok(empty_item_query_result())
+    Ok(Json(empty_items_value()))
 }
 
 pub(super) async fn make_item_private(
@@ -1593,9 +1527,7 @@ pub(super) async fn make_item_private(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     set_item_public(&state, &id, false).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1605,9 +1537,7 @@ pub(super) async fn make_item_public(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     set_item_public(&state, &id, true).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1629,17 +1559,53 @@ pub(super) fn is_recursive_person_only_items_request(q: &ItemsQuery, recursive: 
         && q.list_item_ids.is_none()
 }
 
+/// Sort full DTOs so fields omitted from the projection can still determine
+/// order. Keep each DTO's projection alongside it until the page is selected.
+pub(super) fn sorted_projected_page(
+    items: impl IntoIterator<Item = (BaseItemDto, ItemProjection)>,
+    q: &ItemsQuery,
+) -> Vec<Value> {
+    let (mut sort_values, mut slots): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (dto, projection))| {
+            let mut value = serde_json::to_value(&dto).unwrap_or_else(|_| json!({}));
+            if let Some(object) = value.as_object_mut() {
+                object.insert("__sort_idx".into(), json!(idx));
+            }
+            (value, Some((dto, projection)))
+        })
+        .unzip();
+    sort_projected_items(
+        &mut sort_values,
+        q.sort_by.as_deref(),
+        q.sort_order.as_deref(),
+    );
+    sort_values
+        .into_iter()
+        .skip(q.start_index.unwrap_or(0).max(0) as usize)
+        .take(q.limit.unwrap_or(i64::MAX).max(0) as usize)
+        .filter_map(|value| {
+            let idx = value.get("__sort_idx")?.as_u64()? as usize;
+            let (dto, projection) = slots.get_mut(idx)?.take()?;
+            Some(project_item_dto_with_image_options(
+                dto,
+                projection,
+                q.fields.as_deref(),
+                q.enable_images,
+                q.enable_image_types.as_deref(),
+                q.image_type_limit,
+            ))
+        })
+        .collect()
+}
+
 pub(super) async fn user_person_only_items(
     state: &ApiState,
     user_id: Uuid,
     q: &ItemsQuery,
 ) -> AppResult<Json<Value>> {
-    let enable_chinese_search = state
-        .runtime_config
-        .read()
-        .await
-        .enhancements
-        .enable_chinese_search;
+    let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let mut query = ItemQuery {
         user_id: Some(user_id),
         sort_by: q.sort_by.clone(),
@@ -1647,7 +1613,7 @@ pub(super) async fn user_person_only_items(
         is_folder: requested_is_folder(q),
         name_contains: q.search_term.clone(),
         enable_chinese_search,
-        is_played: requested_is_played(q),
+        is_played: played_filter(q.is_played, q.filters.as_deref()),
         is_favorite: requested_is_favorite(q),
         ..Default::default()
     };
@@ -1748,11 +1714,7 @@ pub(super) async fn user_person_only_items(
                 }
             }
         };
-        let total = paged_total_record_count(q, total, items.len());
-        return Ok(Json(json!({
-            "Items": items,
-            "TotalRecordCount": total,
-        })));
+        return Ok(Json(q.paged_items(items, total)));
     }
 
     let people_dtos = person_dtos_for_mixed_items(
@@ -1765,48 +1727,11 @@ pub(super) async fn user_person_only_items(
     )
     .await?;
     let total = people_dtos.len() as i32;
-    let mut sort_values: Vec<Value> = people_dtos
-        .iter()
-        .enumerate()
-        .map(|(idx, dto)| {
-            let mut val = serde_json::to_value(dto).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("__sort_idx".into(), json!(idx));
-            }
-            val
-        })
-        .collect();
-    sort_projected_items(
-        &mut sort_values,
-        q.sort_by.as_deref(),
-        q.sort_order.as_deref(),
-    );
-    let start = q.start_index.unwrap_or(0).max(0) as usize;
-    let take = q.limit.unwrap_or(i64::MAX).max(0) as usize;
-    let mut slots: Vec<Option<BaseItemDto>> = people_dtos.into_iter().map(Some).collect();
-    let items = sort_values
+    let people = people_dtos
         .into_iter()
-        .skip(start)
-        .take(take)
-        .filter_map(|val| {
-            let idx = val.get("__sort_idx")?.as_u64()? as usize;
-            let dto = slots.get_mut(idx)?.take()?;
-            Some(project_item_dto_with_image_options(
-                dto,
-                ItemProjection::Person,
-                q.fields.as_deref(),
-                q.enable_images,
-                q.enable_image_types.as_deref(),
-                q.image_type_limit,
-            ))
-        })
-        .collect::<Vec<_>>();
-    let total = paged_total_record_count(q, total, items.len());
-
-    Ok(Json(json!({
-        "Items": items,
-        "TotalRecordCount": total,
-    })))
+        .map(|dto| (dto, ItemProjection::Person));
+    let items = sorted_projected_page(people, q);
+    Ok(Json(q.paged_items(items, total)))
 }
 
 pub(super) async fn get_user_items(
@@ -1818,19 +1743,11 @@ pub(super) async fn get_user_items(
     // See the unscoped route: Emby ignores this argument across the user
     // Items endpoint too, including recursive requests.
     q.library_id = None;
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's items".into(),
-        ));
-    }
-    let (enable_pinyin_sort, enable_chinese_search) = {
-        let rt = state.runtime_config.read().await;
-        (
-            rt.enhancements.enable_pinyin_sort,
-            rt.enhancements.enable_chinese_search,
-        )
-    };
+    let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
+    let SearchSortFlags {
+        enable_pinyin_sort,
+        enable_chinese_search,
+    } = state.search_sort_flags().await;
     let cache_key = state
         .redis
         .is_some()
@@ -1922,12 +1839,7 @@ pub(super) async fn get_user_item(
     Path((user_id_str, id_str)): Path<(String, String)>,
     Query(detail_query): Query<UserItemDetailQuery>,
 ) -> AppResult<Response> {
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's items".into(),
-        ));
-    }
+    let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let requested_fields = detail_query
         .fields
         .as_deref()
@@ -1940,10 +1852,7 @@ pub(super) async fn get_user_item(
     }
     let Some(resource_id) = parse_media_id(&id_str) else {
         if !is_well_formed_media_id(&id_str) {
-            return Err(AppError::PlainText {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: "Unrecognized Guid format.".into(),
-            });
+            return Err(emby_guid_format_error());
         }
         return Err(AppError::NotFound(format!("Item {id_str} not found")));
     };
@@ -2151,12 +2060,7 @@ pub(super) async fn get_latest_items(
     Path(user_id_str): Path<String>,
     Query(q): Query<LatestQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's items".into(),
-        ));
-    }
+    let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let mut query = ItemQuery {
         user_id: Some(user_id),
         sort_by: Some("DateCreated".into()),
@@ -2352,18 +2256,59 @@ pub(crate) fn latest_item_types(
     raw_types
 }
 
+pub(crate) struct ResumePage<'a> {
+    pub library_ids: &'a [i64],
+    pub parent_id: Option<i64>,
+    pub include_types: Option<&'a [String]>,
+    pub start: i64,
+    pub limit: i64,
+    pub enable_total_record_count: Option<bool>,
+}
+
+pub(crate) async fn resume_item_page(
+    state: &ApiState,
+    user_id: Uuid,
+    access: &UserAccessContext,
+    page: ResumePage<'_>,
+) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+    let total = if page.enable_total_record_count == Some(false) {
+        0
+    } else {
+        emby_db::repo::playstate::count_resume_items(
+            &state.db,
+            user_id,
+            page.library_ids,
+            page.parent_id,
+            page.include_types,
+            access.parental_rating_limit,
+            access.policy_tags(),
+            access.policy_inclusive(),
+        )
+        .await? as i32
+    };
+    let rows = emby_db::repo::playstate::get_resume_item_page(
+        &state.db,
+        user_id,
+        page.library_ids,
+        page.parent_id,
+        page.include_types,
+        access.parental_rating_limit,
+        access.policy_tags(),
+        access.policy_inclusive(),
+        page.start,
+        page.limit,
+    )
+    .await?;
+    Ok((rows, total))
+}
+
 pub(super) async fn get_resume_items(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Query(q): Query<ItemsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's items".into(),
-        ));
-    }
+    let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let start = q.start_index.unwrap_or(0).max(0);
     let take = q.limit.unwrap_or(i64::MAX).max(0);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
@@ -2372,57 +2317,29 @@ pub(super) async fn get_resume_items(
         .map(|value| value.to_ascii_lowercase())
         .collect();
     if intersect_media_types(&mut include_types, q.media_types.as_deref(), true) {
-        return Ok(Json(json!({
-            "Items": [],
-            "TotalRecordCount": 0
-        })));
+        return Ok(Json(empty_items_value()));
     }
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
     let access = UserAccessContext::load(&state, user_id).await?;
-    let allowed = &access.visible_library_ids;
-    let rating_limit = access.parental_rating_limit;
-    let policy_tags = access.policy_tags();
-    let policy_inclusive = access.policy_inclusive();
-    let total = if q.enable_total_record_count == Some(false) {
-        0
-    } else {
-        emby_db::repo::playstate::count_resume_items(
-            &state.db,
-            user_id,
-            allowed,
-            parent_id,
-            include_types_opt.as_deref(),
-            rating_limit,
-            policy_tags,
-            policy_inclusive,
-        )
-        .await? as i32
-    };
-    let ordered_rows = emby_db::repo::playstate::get_resume_item_page(
-        &state.db,
+    let (ordered_rows, total) = resume_item_page(
+        &state,
         user_id,
-        allowed,
-        parent_id,
-        include_types_opt.as_deref(),
-        rating_limit,
-        policy_tags,
-        policy_inclusive,
-        start,
-        take,
+        &access,
+        ResumePage {
+            library_ids: &access.visible_library_ids,
+            parent_id,
+            include_types: include_types_opt.as_deref(),
+            start,
+            limit: take,
+            enable_total_record_count: q.enable_total_record_count,
+        },
     )
     .await?;
-    let server_id = state.config.server_id.as_str();
-    let items = rows_to_list_dtos_with_server_id(
-        ordered_rows,
-        Some(server_id),
-        ItemProjection::Browse,
-        q.fields.as_deref(),
-    );
-    let items = super::hierarchy::finalize_item_list(
+    let items = finalize_inline_rows(
         &state,
-        items,
+        ordered_rows,
         user_id,
-        super::hierarchy::ItemListOptions {
+        ItemListOptions {
             projection: ItemProjection::Browse,
             fields: q.fields.as_deref(),
             enable_images: q.enable_images,
@@ -2446,12 +2363,7 @@ async fn get_child_items_by_type(
     id_str: &str,
     item_type: &str,
 ) -> AppResult<Json<Vec<BaseItemDto>>> {
-    let user_id = parse_emby_path_user_id(user_id_str)?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's items".into(),
-        ));
-    }
+    let user_id = authorized_item_path_user_id(auth, user_id_str)?;
     let item_id = parse_item_resource_id(id_str)?;
     require_item_access(state, user_id, item_id).await?;
     let access = UserAccessContext::load(state, user_id).await?;
@@ -2494,10 +2406,7 @@ pub(super) async fn get_intros(
     Path((user_id_str, id_str)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
     if Uuid::parse_str(&user_id_str).is_err() || !is_well_formed_media_id(&id_str) {
-        return Err(AppError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Unrecognized Guid format.".into(),
-        });
+        return Err(emby_guid_format_error());
     }
-    Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })))
+    Ok(Json(empty_items_value()))
 }

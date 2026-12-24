@@ -478,9 +478,7 @@ pub(super) async fn download_remote_image(
     Query(query): Query<DownloadRemoteImageQuery>,
     body: Option<Json<Value>>,
 ) -> AppResult<impl IntoResponse> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let item_id = parse_metadata_download_resource_id(&id)?;
 
     let (owner_type, storage_type, storage_id) =
