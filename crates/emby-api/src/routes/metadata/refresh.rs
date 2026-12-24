@@ -358,7 +358,8 @@ pub(super) async fn metadata_provider_config(
     MetadataProviderConfig {
         providers: emby_metadata::scraper::ProviderBundle::from_app_state(
             state, &rt, &language, &country,
-        ),
+        )
+        .with_cancellation(state.subscribe_job_shutdown()),
         language,
         proxy_url: rt.http_proxy.clone(),
         prefer_mediainfo_sidecar: rt.enhancements.prefer_strm_mediainfo_sidecar,

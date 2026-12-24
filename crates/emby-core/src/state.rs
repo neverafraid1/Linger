@@ -1,6 +1,6 @@
 use crate::{
     cache::{RedisCache, RedisCacheError},
-    concurrency::{DynamicGate, RemoteStrmThrottle},
+    concurrency::{DynamicGate, ProviderRateLimiter, RemoteStrmThrottle},
     config::{
         AppConfig, DEFAULT_IO_SEMAPHORE_LIMIT, DEFAULT_ITEM_DETAIL_CACHE_LIMIT,
         DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT, DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,
@@ -34,6 +34,10 @@ const LOCAL_MEDIA_RESOURCE_KIND_CACHE_LIMIT: usize = 262_144;
 const RECENTLY_DELETED_PATH_TTL: Duration = Duration::from_secs(60);
 const RECENTLY_DELETED_PATH_LIMIT: usize = 4096;
 const LOG_BROADCAST_CAPACITY: usize = 512;
+
+pub const TMDB_MIN_INTERVAL: Duration = Duration::from_millis(100);
+pub const TVDB_MIN_INTERVAL: Duration = Duration::from_millis(200);
+pub const FANART_MIN_INTERVAL: Duration = Duration::from_millis(200);
 
 struct LocalItemDetailCacheEntry {
     value: LocalItemDetailCacheValue,
@@ -431,12 +435,10 @@ pub struct AppState {
     /// 防止手动/后台中文搜索索引重建并发重入
     pub search_index_rebuild_running: Arc<AtomicBool>,
 
-    /// Metadata providers are constructed for scans as well as on-demand API
-    /// requests.  Keep their request capacity here rather than on each client
-    /// instance so concurrent refreshes cannot bypass upstream QoS limits.
-    pub tmdb_semaphore: Arc<Semaphore>,
-    pub tvdb_semaphore: Arc<Semaphore>,
-    pub fanart_semaphore: Arc<Semaphore>,
+    /// Scans, refreshes and searches share each provider's pacing and cooldown.
+    pub tmdb_rate_limiter: Arc<ProviderRateLimiter>,
+    pub tvdb_rate_limiter: Arc<ProviderRateLimiter>,
+    pub fanart_rate_limiter: Arc<ProviderRateLimiter>,
     /// Only one whole-library marker analysis may run at a time. Individual
     /// FFmpeg work is additionally bounded by `io_semaphore`.
     pub intro_detection_semaphore: Arc<Semaphore>,
@@ -543,11 +545,9 @@ impl AppState {
             analysis_gate: Arc::new(DynamicGate::new(defaults.marker_detection_concurrency)),
             remote_strm_throttle: Arc::new(RemoteStrmThrottle::new()),
             search_index_rebuild_running: Arc::new(AtomicBool::new(false)),
-            // These retain the established provider-specific caps while making
-            // them process-wide across scans, manual refreshes, and searches.
-            tmdb_semaphore: Arc::new(Semaphore::new(5)),
-            tvdb_semaphore: Arc::new(Semaphore::new(3)),
-            fanart_semaphore: Arc::new(Semaphore::new(3)),
+            tmdb_rate_limiter: Arc::new(ProviderRateLimiter::new(5, TMDB_MIN_INTERVAL)),
+            tvdb_rate_limiter: Arc::new(ProviderRateLimiter::new(3, TVDB_MIN_INTERVAL)),
+            fanart_rate_limiter: Arc::new(ProviderRateLimiter::new(3, FANART_MIN_INTERVAL)),
             intro_detection_semaphore: Arc::new(Semaphore::new(1)),
             video_preview_semaphore: Arc::new(Semaphore::new(1)),
             tvdb_token: Arc::new(RwLock::new(None)),

@@ -136,7 +136,8 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
             .map(|v| v.to_ascii_uppercase())
             .unwrap_or_else(|| default_country.clone());
 
-        let providers = ProviderBundle::from_app_state(state, &rt, &lang, &country);
+        let providers = ProviderBundle::from_app_state(state, &rt, &lang, &country)
+            .with_cancellation(cancel_rx.clone());
         if providers.scrape_sources().is_empty() {
             debug!(
                 library = %lib.name,

@@ -1,24 +1,22 @@
 //! TMDB (The Movie Database) metadata provider.
 //!
 //! API docs: https://developer.themoviedb.org/docs
-//! Rate limit: ~40 requests/10 seconds per API key
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use emby_core::concurrency::ProviderRateLimiter;
 use emby_core::error::{AppError, AppResult};
+use emby_core::state::TMDB_MIN_INTERVAL;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use reqwest::Client;
+use reqwest::Method;
 use serde::Deserialize;
-use tokio::sync::Semaphore;
-use tracing::debug;
 
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
-    MetadataSearchResult, PersonInfo, RemoteImageResult, acquire_provider_permit, decode_json,
-    metadata_http_client, provider_year, score_search_result, send_request,
-    validate_numeric_external_id,
+    MetadataSearchResult, PersonInfo, ProviderHttp, RemoteImageResult, provider_year,
+    score_search_result, validate_numeric_external_id,
 };
 
 const TMDB_BASE: &str = "https://api.themoviedb.org/3";
@@ -278,29 +276,32 @@ fn into_search_result(
     }
 }
 
+#[derive(Clone)]
 pub struct TmdbProvider {
-    client: Client,
+    pub(crate) http: ProviderHttp,
     api_key: String,
     /// true = JWT Bearer token (v4 Read Access Token)
     /// false = v3 API key (short string, use ?api_key= param)
     use_bearer: bool,
-    rate_limiter: Arc<Semaphore>,
     language: String,
     country_code: String,
 }
 
 impl TmdbProvider {
     pub fn with_proxy(api_key: String, max_concurrent: usize, proxy_url: Option<&str>) -> Self {
-        let client = metadata_http_client(proxy_url, "TMDB");
-
         // JWT tokens start with "eyJ" (base64 of `{"`)
         let use_bearer = api_key.starts_with("eyJ");
 
         Self {
-            client,
+            http: ProviderHttp::new(
+                "TMDB",
+                TMDB_BASE,
+                proxy_url,
+                max_concurrent,
+                TMDB_MIN_INTERVAL,
+            ),
             api_key,
             use_bearer,
-            rate_limiter: Arc::new(Semaphore::new(max_concurrent.max(1))),
             language: "zh-CN".into(),
             country_code: "US".into(),
         }
@@ -308,8 +309,8 @@ impl TmdbProvider {
 
     /// Reuse an application-wide provider gate when callers may construct
     /// short-lived clients for different request paths.
-    pub fn with_shared_rate_limiter(mut self, rate_limiter: Arc<Semaphore>) -> Self {
-        self.rate_limiter = rate_limiter;
+    pub fn with_shared_rate_limiter(mut self, rate_limiter: Arc<ProviderRateLimiter>) -> Self {
+        self.http.rate_limiter = rate_limiter;
         self
     }
 
@@ -335,26 +336,18 @@ impl TmdbProvider {
         path: &str,
         params: &[(&str, &str)],
     ) -> AppResult<T> {
-        let _permit = acquire_provider_permit("TMDB", &self.rate_limiter).await?;
-
-        let url = format!("{TMDB_BASE}{path}");
-        debug!("TMDB GET {url}");
-
-        let req = if self.use_bearer {
-            // v4 Read Access Token — Bearer header，不需要 api_key 参数
-            self.client
-                .get(&url)
-                .header("Authorization", format!("Bearer {}", self.api_key))
-                .query(params)
-        } else {
-            // v3 API key — ?api_key= 参数
-            let mut query = vec![("api_key", self.api_key.as_str())];
-            query.extend_from_slice(params);
-            self.client.get(&url).query(&query)
-        };
-
-        let resp = send_request("TMDB", req).await?;
-        decode_json("TMDB", resp).await
+        self.http
+            .send_with_rate_limit_retry(Method::GET, path, |request| {
+                let request = if self.use_bearer {
+                    request.bearer_auth(&self.api_key)
+                } else {
+                    request.query(&[("api_key", &self.api_key)])
+                };
+                request.query(params)
+            })
+            .await?
+            .decode_json()
+            .await
     }
 
     fn image_url(path: &str, size: &str) -> String {
@@ -734,6 +727,10 @@ fn localize_tmdb_genre(id: i64, fallback: &str, language: &str) -> String {
 
 #[async_trait]
 impl MetadataProvider for TmdbProvider {
+    fn tmdb_collection_provider(&self) -> Option<&Self> {
+        Some(self)
+    }
+
     fn name(&self) -> &str {
         "TheMovieDb"
     }
@@ -1305,8 +1302,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use emby_core::concurrency::ProviderRateLimiter;
     use emby_core::error::AppError;
-    use tokio::sync::Semaphore;
 
     use crate::provider::{
         MediaType, MetadataProvider, MetadataSearchQuery, MetadataSearchResult,
@@ -1383,11 +1380,11 @@ mod tests {
 
     #[test]
     fn can_replace_the_instance_rate_limiter() {
-        let limiter = Arc::new(Semaphore::new(2));
+        let limiter = Arc::new(ProviderRateLimiter::new(2, std::time::Duration::ZERO));
         let provider = TmdbProvider::with_proxy("key".into(), 1, None)
             .with_shared_rate_limiter(limiter.clone());
 
-        assert!(Arc::ptr_eq(&provider.rate_limiter, &limiter));
+        assert!(Arc::ptr_eq(&provider.http.rate_limiter, &limiter));
     }
 
     #[test]

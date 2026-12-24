@@ -6,16 +6,15 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use emby_core::concurrency::ProviderRateLimiter;
 use emby_core::error::AppResult;
-use reqwest::Client;
+use emby_core::state::FANART_MIN_INTERVAL;
+use reqwest::Method;
 use serde_json::Value;
-use tokio::sync::Semaphore;
-use tracing::debug;
 
 use crate::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
-    RemoteImageResult, acquire_provider_permit, decode_json, metadata_http_client, send_request,
-    validate_numeric_external_id,
+    ProviderHttp, RemoteImageResult, validate_numeric_external_id,
 };
 
 const FANART_BASE: &str = "https://webservice.fanart.tv/v3";
@@ -47,39 +46,41 @@ const SERIES_EXTRAS: &[(&str, &str)] = &[
 const SEASON_POSTER: &[(&str, &str)] = &[("seasonposter", "Primary")];
 const SEASON_EXTRAS: &[(&str, &str)] = &[("seasonthumb", "Thumb"), ("seasonbanner", "Banner")];
 
+#[derive(Clone)]
 pub struct FanartProvider {
-    client: Client,
+    pub(crate) http: ProviderHttp,
     api_key: String,
-    rate_limiter: Arc<Semaphore>,
 }
 
 impl FanartProvider {
     pub fn with_proxy(api_key: String, max_concurrent: usize, proxy_url: Option<&str>) -> Self {
         Self {
-            client: metadata_http_client(proxy_url, "fanart.tv"),
+            http: ProviderHttp::new(
+                "FanArt",
+                FANART_BASE,
+                proxy_url,
+                max_concurrent,
+                FANART_MIN_INTERVAL,
+            ),
             api_key,
-            rate_limiter: Arc::new(Semaphore::new(max_concurrent.max(1))),
         }
     }
 
     /// Reuse an application-wide provider gate when callers may construct
     /// short-lived clients for different request paths.
-    pub fn with_shared_rate_limiter(mut self, rate_limiter: Arc<Semaphore>) -> Self {
-        self.rate_limiter = rate_limiter;
+    pub fn with_shared_rate_limiter(mut self, rate_limiter: Arc<ProviderRateLimiter>) -> Self {
+        self.http.rate_limiter = rate_limiter;
         self
     }
 
     async fn get_json(&self, path: &str) -> AppResult<Value> {
-        let _permit = acquire_provider_permit("FanArt", &self.rate_limiter).await?;
-
-        let url = format!("{FANART_BASE}{path}");
-        debug!("fanart.tv GET {url}");
-        let request = self
-            .client
-            .get(&url)
-            .query(&[("api_key", self.api_key.as_str())]);
-        let resp = send_request("FanArt", request).await?;
-        decode_json("FanArt", resp).await
+        self.http
+            .send_with_rate_limit_retry(Method::GET, path, |request| {
+                request.query(&[("api_key", &self.api_key)])
+            })
+            .await?
+            .decode_json()
+            .await
     }
 }
 
@@ -237,17 +238,17 @@ fn parse_likes(value: Option<&Value>) -> Option<f64> {
 mod tests {
     use std::sync::Arc;
 
-    use tokio::sync::Semaphore;
+    use emby_core::concurrency::ProviderRateLimiter;
 
     use super::{FanartProvider, MediaType, parse_images};
 
     #[test]
     fn can_replace_the_instance_rate_limiter() {
-        let limiter = Arc::new(Semaphore::new(2));
+        let limiter = Arc::new(ProviderRateLimiter::new(2, std::time::Duration::ZERO));
         let provider = FanartProvider::with_proxy("key".into(), 1, None)
             .with_shared_rate_limiter(limiter.clone());
 
-        assert!(Arc::ptr_eq(&provider.rate_limiter, &limiter));
+        assert!(Arc::ptr_eq(&provider.http.rate_limiter, &limiter));
     }
 
     #[test]

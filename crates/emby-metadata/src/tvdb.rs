@@ -7,27 +7,27 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use emby_core::concurrency::ProviderRateLimiter;
 use emby_core::error::{AppError, AppResult};
-use reqwest::Client;
+use emby_core::state::TVDB_MIN_INTERVAL;
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
-use tokio::sync::{RwLock, Semaphore};
-use tracing::debug;
+use tokio::sync::RwLock;
 
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
-    MetadataSearchResult, PersonInfo, RemoteImageResult, acquire_provider_permit, decode_json,
-    metadata_http_client, provider_year, score_search_result, send_request,
-    validate_numeric_external_id,
+    MetadataSearchResult, PersonInfo, ProviderHttp, ProviderResponse, RemoteImageResult,
+    provider_year, score_search_result, validate_numeric_external_id,
 };
 
 const TVDB_BASE: &str = "https://api4.thetvdb.com/v4";
 
+#[derive(Clone)]
 pub struct TvdbProvider {
-    client: Client,
+    pub(crate) http: ProviderHttp,
     api_key: String,
     /// Cached JWT token
     token: Arc<RwLock<Option<(String, String)>>>,
-    rate_limiter: Arc<Semaphore>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -152,17 +152,22 @@ impl From<TvdbCatalogEpisode> for EpisodeCatalogEntry {
 impl TvdbProvider {
     pub fn with_proxy(api_key: String, max_concurrent: usize, proxy_url: Option<&str>) -> Self {
         Self {
-            client: metadata_http_client(proxy_url, "TVDB"),
+            http: ProviderHttp::new(
+                "TVDB",
+                TVDB_BASE,
+                proxy_url,
+                max_concurrent,
+                TVDB_MIN_INTERVAL,
+            ),
             api_key,
             token: Arc::new(RwLock::new(None)),
-            rate_limiter: Arc::new(Semaphore::new(max_concurrent.max(1))),
         }
     }
 
     /// Reuse an application-wide provider gate when callers may construct
     /// short-lived clients for different request paths.
-    pub fn with_shared_rate_limiter(mut self, rate_limiter: Arc<Semaphore>) -> Self {
-        self.rate_limiter = rate_limiter;
+    pub fn with_shared_rate_limiter(mut self, rate_limiter: Arc<ProviderRateLimiter>) -> Self {
+        self.http.rate_limiter = rate_limiter;
         self
     }
 
@@ -203,19 +208,21 @@ impl TvdbProvider {
             token: String,
         }
 
-        let request = self
-            .client
-            .post(format!("{TVDB_BASE}/login"))
-            .json(&serde_json::json!({"apikey": self.api_key}));
-        let resp = send_request("TVDB", request).await?;
-        let auth: TvdbData<AuthData> = decode_json("TVDB", resp).await?;
+        let auth: TvdbData<AuthData> = self
+            .http
+            .send_with_rate_limit_retry(Method::POST, "/login", |request| {
+                request.json(&serde_json::json!({"apikey": self.api_key}))
+            })
+            .await?
+            .decode_json()
+            .await?;
         Ok(auth.data.token)
     }
 
     /// Get or refresh the JWT token.
     async fn get_token(&self) -> AppResult<String> {
         {
-            let guard = self.token.read().await;
+            let guard = self.http.cancellable(self.token.read()).await?;
             if let Some((api_key, token)) = guard.as_ref()
                 && api_key == &self.api_key
             {
@@ -223,7 +230,7 @@ impl TvdbProvider {
             }
         }
 
-        let mut guard = self.token.write().await;
+        let mut guard = self.http.cancellable(self.token.write()).await?;
         if let Some((api_key, token)) = guard.as_ref()
             && api_key == &self.api_key
         {
@@ -234,21 +241,23 @@ impl TvdbProvider {
         Ok(token)
     }
 
+    async fn authorized_get(&self, path: &str, token: &str) -> AppResult<ProviderResponse<'_>> {
+        self.http
+            .send_with_rate_limit_retry(Method::GET, path, |request| request.bearer_auth(token))
+            .await
+    }
+
     async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> AppResult<T> {
-        let _permit = acquire_provider_permit("TVDB", &self.rate_limiter).await?;
-
         let token = self.get_token().await?;
-        let url = format!("{TVDB_BASE}{path}");
-        debug!("TVDB GET {url}");
-
-        let resp = send_request("TVDB", self.client.get(&url).bearer_auth(&token)).await?;
-        if resp.status() == 401 {
+        let mut resp = self.authorized_get(path, &token).await?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            drop(resp);
             // Token expired — only clear it when this request still observes
             // the rejected value. Concurrent requests may already have
             // refreshed it; clearing that replacement would make every 401
             // perform another login under a scrape burst.
             {
-                let mut current_token = self.token.write().await;
+                let mut current_token = self.http.cancellable(self.token.write()).await?;
                 if current_token
                     .as_ref()
                     .is_some_and(|(api_key, current)| api_key == &self.api_key && current == &token)
@@ -257,11 +266,10 @@ impl TvdbProvider {
                 }
             }
             let new_token = self.get_token().await?;
-            let retry = send_request("TVDB", self.client.get(&url).bearer_auth(&new_token)).await?;
-            return decode_json("TVDB", retry).await;
+            resp = self.authorized_get(path, &new_token).await?;
         }
 
-        decode_json("TVDB", resp).await
+        resp.decode_json().await
     }
 
     fn hierarchy_parts(external_id: &str, expected: usize) -> AppResult<Vec<i64>> {
@@ -1071,17 +1079,17 @@ fn parse_tvdb_characters(characters: &[TvdbCharacter]) -> (Vec<PersonInfo>, Vec<
 mod shared_limiter_tests {
     use std::sync::Arc;
 
-    use tokio::sync::Semaphore;
+    use emby_core::concurrency::ProviderRateLimiter;
 
     use super::{TvdbCharacter, TvdbProvider, parse_tvdb_characters};
 
     #[test]
     fn can_replace_the_instance_rate_limiter() {
-        let limiter = Arc::new(Semaphore::new(2));
+        let limiter = Arc::new(ProviderRateLimiter::new(2, std::time::Duration::ZERO));
         let provider = TvdbProvider::with_proxy("key".into(), 1, None)
             .with_shared_rate_limiter(limiter.clone());
 
-        assert!(Arc::ptr_eq(&provider.rate_limiter, &limiter));
+        assert!(Arc::ptr_eq(&provider.http.rate_limiter, &limiter));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use emby_core::error::{AppError, AppResult};
 
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::images::{StoredImageBlob, download_image};
@@ -525,7 +526,7 @@ impl ProviderBundle {
         let tmdb = emby_core::state::non_empty_config_value(rt.tmdb_api_key.clone()).map(|key| {
             Arc::new(
                 crate::tmdb::TmdbProvider::with_proxy(key, 5, proxy_url)
-                    .with_shared_rate_limiter(state.tmdb_semaphore.clone())
+                    .with_shared_rate_limiter(state.tmdb_rate_limiter.clone())
                     .with_language(language)
                     .with_country(country_code),
             )
@@ -533,7 +534,7 @@ impl ProviderBundle {
         let tvdb = emby_core::state::non_empty_config_value(rt.tvdb_api_key.clone()).map(|key| {
             Arc::new(
                 crate::tvdb::TvdbProvider::with_proxy(key, 3, proxy_url)
-                    .with_shared_rate_limiter(state.tvdb_semaphore.clone())
+                    .with_shared_rate_limiter(state.tvdb_rate_limiter.clone())
                     .with_shared_token(state.tvdb_token.clone()),
             )
         });
@@ -541,10 +542,25 @@ impl ProviderBundle {
             emby_core::state::non_empty_config_value(rt.fanart_api_key.clone()).map(|key| {
                 Arc::new(
                     crate::fanart::FanartProvider::with_proxy(key, 3, proxy_url)
-                        .with_shared_rate_limiter(state.fanart_semaphore.clone()),
+                        .with_shared_rate_limiter(state.fanart_rate_limiter.clone()),
                 )
             });
         Self { tmdb, tvdb, fanart }
+    }
+
+    /// Bind cancellation to this job without changing other users of the same
+    /// rate limiters or token cache, even if the bundle was already cloned.
+    pub fn with_cancellation(mut self, cancel_rx: watch::Receiver<bool>) -> Self {
+        if let Some(tmdb) = &mut self.tmdb {
+            Arc::make_mut(tmdb).http.cancel_rx = Some(cancel_rx.clone());
+        }
+        if let Some(tvdb) = &mut self.tvdb {
+            Arc::make_mut(tvdb).http.cancel_rx = Some(cancel_rx.clone());
+        }
+        if let Some(fanart) = &mut self.fanart {
+            Arc::make_mut(fanart).http.cancel_rx = Some(cancel_rx);
+        }
+        self
     }
 
     pub fn scrape_sources(&self) -> Vec<ScrapeSource<'_>> {
@@ -854,6 +870,7 @@ struct ScrapeSession<'a> {
     lang: &'a str,
     proxy_url: Option<&'a str>,
     options: &'a ScrapeOptions,
+    collection_provider: Option<&'a crate::tmdb::TmdbProvider>,
     has_image_providers: bool,
     tvdb_available: bool,
     allow_dedup_reuse: bool,
@@ -1336,6 +1353,9 @@ pub async fn scrape_item_full(
         lang,
         proxy_url,
         options,
+        collection_provider: providers
+            .iter()
+            .find_map(|source| source.provider.tmdb_collection_provider()),
         has_image_providers,
         tvdb_available,
         allow_dedup_reuse,
@@ -1488,7 +1508,7 @@ async fn finish_collection(
             session.lang,
             image_lang,
             session.proxy_url,
-            None,
+            session.collection_provider,
         )
         .await
     {
@@ -4279,6 +4299,7 @@ mod decoupling_unit_tests {
             lang: "en",
             proxy_url: None,
             options: &options,
+            collection_provider: None,
             has_image_providers: false,
             tvdb_available: true,
             allow_dedup_reuse: true,

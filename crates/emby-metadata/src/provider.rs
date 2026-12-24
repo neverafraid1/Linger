@@ -4,14 +4,16 @@
 //! Providers are registered in AppState and called by the scraping engine.
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use emby_core::concurrency::{ProviderRateLimiter, until_cancelled};
 use emby_core::error::{AppError, AppResult};
-use reqwest::{Client, RequestBuilder, Response};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header::RETRY_AFTER};
 use serde::de::DeserializeOwned;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{SemaphorePermit, watch};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 /// Validate that a provider external identifier is strictly ASCII digits so
@@ -127,42 +129,153 @@ pub(crate) fn classify_upstream_parse_error(
     AppError::BadGateway(format!("{provider_name} 返回了无效的响应数据"))
 }
 
-pub(crate) async fn acquire_provider_permit<'a>(
-    provider: &str,
-    semaphore: &'a Semaphore,
-) -> AppResult<SemaphorePermit<'a>> {
-    semaphore
-        .acquire()
-        .await
-        .map_err(|_| AppError::ServiceUnavailable(format!("{provider} 并发限流队列暂不可用")))
+const MAX_RETRIES: u32 = 3;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let value = value.trim();
+    let delay = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        // An all-digit value too large for u64 also exceeds our cap.
+        Duration::from_secs(value.parse().unwrap_or(u64::MAX))
+    } else {
+        let date = DateTime::parse_from_rfc2822(value).ok()?;
+        let remaining = date.with_timezone(&Utc) - now;
+        remaining.to_std().unwrap_or_default()
+    };
+    Some(delay.min(MAX_RETRY_AFTER))
 }
 
-/// Leave the status available for TVDB's single retry on an expired token.
-pub(crate) async fn send_request(provider: &str, request: RequestBuilder) -> AppResult<Response> {
-    request
-        .send()
-        .await
-        .map_err(|error| classify_upstream_request_error(provider, error))
+fn retry_backoff(attempt: u32) -> Duration {
+    // Keep the final 429's shared cooldown bounded by the last retry interval.
+    let base = Duration::from_secs(1 << attempt.min(MAX_RETRIES - 1));
+    let jitter_ms = (uuid::Uuid::new_v4().as_u128() % 250) as u64;
+    base + Duration::from_millis(jitter_ms)
 }
 
-pub(crate) async fn decode_json<T: DeserializeOwned>(
-    provider: &str,
-    response: Response,
-) -> AppResult<T> {
-    if !response.status().is_success() {
-        return Err(classify_upstream_http_status(provider, response.status()));
+/// The limiter is shared across jobs. The cancellation signal belongs to this job.
+#[derive(Clone)]
+pub(crate) struct ProviderHttp {
+    name: &'static str,
+    base_url: String,
+    client: Client,
+    pub(crate) rate_limiter: Arc<ProviderRateLimiter>,
+    pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
+}
+
+impl ProviderHttp {
+    pub(crate) fn new(
+        name: &'static str,
+        base_url: &str,
+        proxy_url: Option<&str>,
+        max_concurrent: usize,
+        min_interval: Duration,
+    ) -> Self {
+        Self {
+            name,
+            base_url: base_url.to_owned(),
+            client: metadata_http_client(proxy_url, name),
+            rate_limiter: Arc::new(ProviderRateLimiter::new(max_concurrent, min_interval)),
+            cancel_rx: None,
+        }
     }
-    response
-        .json()
-        .await
-        .map_err(|error| classify_upstream_parse_error(provider, error))
+
+    fn cancelled(&self) -> AppError {
+        AppError::ServiceUnavailable(format!("{} 请求已取消", self.name))
+    }
+
+    pub(crate) async fn cancellable<T>(&self, work: impl Future<Output = T>) -> AppResult<T> {
+        until_cancelled(self.cancel_rx.as_ref(), work)
+            .await
+            .ok_or_else(|| self.cancelled())
+    }
+
+    /// Rebuild credentials, query parameters and any JSON body on every attempt.
+    /// Other statuses remain available for TVDB's single token refresh.
+    pub(crate) async fn send_with_rate_limit_retry(
+        &self,
+        method: Method,
+        path: &str,
+        mut configure: impl FnMut(RequestBuilder) -> RequestBuilder,
+    ) -> AppResult<ProviderResponse<'_>> {
+        let url = format!("{}{path}", self.base_url);
+        let mut attempt = 0;
+        loop {
+            let permit = self
+                .rate_limiter
+                .acquire(self.cancel_rx.as_ref())
+                .await
+                .ok_or_else(|| self.cancelled())?;
+            let request = configure(self.client.request(method.clone(), &url));
+            let response = self
+                .cancellable(request.send())
+                .await?
+                .map_err(|error| classify_upstream_request_error(self.name, error))?;
+            if response.status() != StatusCode::TOO_MANY_REQUESTS {
+                return Ok(ProviderResponse {
+                    http: self,
+                    response,
+                    _permit: permit,
+                });
+            }
+
+            let delay = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| parse_retry_after(value.to_str().ok()?, Utc::now()))
+                .unwrap_or_else(|| retry_backoff(attempt));
+            // Exercise the same retry schedule on a millisecond scale in HTTP tests.
+            #[cfg(test)]
+            let delay = delay / 100;
+            drop(permit);
+            self.rate_limiter.record_rate_limit(delay);
+            tracing::warn!(
+                provider = self.name,
+                attempt = attempt + 1,
+                delay_ms = delay.as_millis() as u64,
+                "Metadata provider returned HTTP 429"
+            );
+            if attempt == MAX_RETRIES {
+                return Err(classify_upstream_http_status(self.name, response.status()));
+            }
+            attempt += 1;
+            // Reacquiring sleeps until the shared deadline, including any
+            // extension by a sibling. No permit is held during that wait.
+        }
+    }
+}
+
+/// Keep the request in flight through body consumption. Dropping a rejected
+/// response frees capacity before TVDB logs in again.
+pub(crate) struct ProviderResponse<'a> {
+    http: &'a ProviderHttp,
+    response: Response,
+    _permit: SemaphorePermit<'a>,
+}
+
+impl ProviderResponse<'_> {
+    pub(crate) fn status(&self) -> StatusCode {
+        self.response.status()
+    }
+
+    pub(crate) async fn decode_json<T: DeserializeOwned>(self) -> AppResult<T> {
+        if !self.status().is_success() {
+            return Err(classify_upstream_http_status(self.http.name, self.status()));
+        }
+        self.http
+            .cancellable(self.response.json())
+            .await?
+            .map_err(|error| classify_upstream_parse_error(self.http.name, error))
+    }
 }
 
 /// Build or reuse a 30s metadata HTTP client, falling back to a direct
 /// connection if the configured proxy URL is invalid.
-pub(crate) fn metadata_http_client(proxy_url: Option<&str>, provider_name: &str) -> Client {
+fn metadata_http_client(proxy_url: Option<&str>, provider_name: &str) -> Client {
     shared_http_client(proxy_url, Duration::from_secs(30)).unwrap_or_else(|error| {
-        tracing::warn!(%error, "Invalid metadata proxy; {provider_name} will connect directly");
+        tracing::warn!(
+            error = %error.without_url(),
+            "Invalid metadata proxy for {provider_name}, connecting directly"
+        );
         shared_http_client(None, Duration::from_secs(30)).unwrap_or_else(|_| Client::new())
     })
 }
@@ -377,6 +490,11 @@ pub trait MetadataProvider: Send + Sync {
     /// Whether this provider supports the given media type.
     fn supports(&self, media_type: MediaType) -> bool;
 
+    /// Reuse the originating client for TMDB's separate collection endpoints.
+    fn tmdb_collection_provider(&self) -> Option<&crate::tmdb::TmdbProvider> {
+        None
+    }
+
     /// Search for matching items by name/year.
     async fn search(&self, query: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>>;
 
@@ -411,9 +529,53 @@ pub trait MetadataProvider: Send + Sync {
 }
 
 #[cfg(test)]
+mod retry_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::StatusCode;
+
+    #[test]
+    fn parse_retry_after_seconds_and_invalid_values() {
+        let now = Utc::now();
+        for (value, seconds) in [
+            ("5", 5),
+            ("0", 0),
+            (" 30 ", 30),
+            ("86400", 30),
+            ("999999999999999999999999", 30),
+        ] {
+            let expected = Duration::from_secs(seconds);
+            assert_eq!(parse_retry_after(value, now), Some(expected));
+        }
+        for value in ["", "-1", "+1", "0.5", "later", "5 seconds"] {
+            assert_eq!(parse_retry_after(value, now), None);
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_clamps_future_and_past_http_dates() {
+        let now = DateTime::parse_from_rfc3339("1994-11-06T08:49:30Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for (value, seconds) in [
+            ("Sun, 06 Nov 1994 08:49:37 GMT", 7),
+            ("Sun, 06 Nov 1994 08:49:29 GMT", 0),
+            ("Sun, 06 Nov 1994 09:49:30 GMT", 30),
+        ] {
+            let expected = Duration::from_secs(seconds);
+            assert_eq!(parse_retry_after(value, now), Some(expected));
+        }
+    }
+
+    #[test]
+    fn retry_backoff_bounds_exponential_delay_and_jitter() {
+        for (attempt, seconds) in [(0, 1), (1, 2), (2, 4), (3, 4)] {
+            let base = Duration::from_secs(seconds);
+            let range = base..base + Duration::from_millis(250);
+            assert!(range.contains(&retry_backoff(attempt)));
+        }
+    }
 
     #[test]
     fn provider_year_prefers_parseable_years_and_accepts_partial_dates() {

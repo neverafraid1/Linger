@@ -2861,7 +2861,12 @@ impl LibraryScan {
             .map(|s| s.to_ascii_uppercase())
             .unwrap_or_else(|| rt.effective_metadata_country().to_string());
         let provider_bundle =
-            ProviderBundle::from_app_state(state, rt, &metadata_lang, &metadata_country);
+            ProviderBundle::from_app_state(state, rt, &metadata_lang, &metadata_country)
+                .with_cancellation(
+                    cancel_rx
+                        .clone()
+                        .unwrap_or_else(|| state.subscribe_job_shutdown()),
+                );
         let read_series_local_metadata =
             scrape_options_for_item(opts, "Series").read_local_metadata;
         Self {
