@@ -4,6 +4,7 @@
 pub mod access;
 pub mod backup;
 pub mod bif;
+pub mod direct_link;
 pub mod emby_migration;
 pub mod http_client;
 pub mod image_store;
