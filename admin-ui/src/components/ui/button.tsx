@@ -1,4 +1,5 @@
-import type { ButtonHTMLAttributes } from 'react'
+import type { ButtonHTMLAttributes, MouseEventHandler } from 'react'
+import { RefreshCw, Trash2 } from 'lucide-react'
 import { cn } from '../../lib/utils'
 
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'danger-subtle' | 'link'
@@ -51,5 +52,42 @@ export function Button({
       )}
       {...props}
     />
+  )
+}
+
+export function RefreshButton({
+  onClick, spinning, disabled, variant = 'secondary',
+}: {
+  onClick: MouseEventHandler<HTMLButtonElement>
+  spinning?: boolean
+  disabled?: boolean
+  variant?: 'secondary' | 'ghost'
+}) {
+  return (
+    <Button variant={variant} size="sm" onClick={onClick} disabled={disabled}>
+      <RefreshCw className={cn('h-3.5 w-3.5', spinning && 'animate-spin')} />
+      刷新
+    </Button>
+  )
+}
+
+export function DeleteIconButton({
+  onClick, title, disabled,
+}: {
+  onClick: MouseEventHandler<HTMLButtonElement>
+  title?: string
+  disabled?: boolean
+}) {
+  return (
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      className="hover:text-danger hover:bg-danger-soft"
+      title={title}
+      onClick={onClick}
+      disabled={disabled}
+    >
+      <Trash2 className="h-3.5 w-3.5" />
+    </Button>
   )
 }

@@ -40,6 +40,7 @@ import type {
   WebhookDeliveryRecord,
   WebhookTestResult,
 } from './api/generated'
+import { closeSocket } from './lib/closeSocket'
 import { buildSubtitleUploadPayload } from './lib/subtitleUpload'
 import { clearViewCache } from './lib/viewCache'
 import type { LibraryOptions } from './types/library'
@@ -594,7 +595,7 @@ let adminWsReconnectTimer: number | undefined
 let adminWsIdleCloseTimer: number | undefined
 let adminWsAttempts = 0
 
-function closeAdminEventsSocket(immediate = false) {
+function closeAdminEventsSocket() {
   if (adminWsReconnectTimer !== undefined) {
     window.clearTimeout(adminWsReconnectTimer)
     adminWsReconnectTimer = undefined
@@ -606,14 +607,7 @@ function closeAdminEventsSocket(immediate = false) {
   if (adminWs) {
     const ws = adminWs
     adminWs = null
-    if (!immediate && ws.readyState === WebSocket.CONNECTING) {
-      ws.onopen = () => ws.close()
-      ws.onmessage = null
-      ws.onerror = null
-      ws.onclose = null
-    } else {
-      ws.close()
-    }
+    closeSocket(ws)
   }
   adminWsAttempts = 0
 }
@@ -676,7 +670,7 @@ export function subscribeAdminEvents(listener: AdminEventListener): () => void {
       adminWsIdleCloseTimer = window.setTimeout(() => {
         adminWsIdleCloseTimer = undefined
         if (adminEventListeners.size === 0) {
-          closeAdminEventsSocket(false)
+          closeAdminEventsSocket()
         }
       }, 300)
     }
@@ -766,6 +760,14 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
 }
 
+function noBody<T>(method: 'GET' | 'POST' | 'DELETE', path: string) {
+  return async () => request<T>(method, path)
+}
+
+function postBody<B, T>(path: string) {
+  return async (body: B) => request<T>('POST', path, body)
+}
+
 // 播放统计页面使用 camelCase，查询参数使用生成的 PascalCase 字段。
 type PlaybackParams<T> = { [K in keyof T as Uncapitalize<K & string>]: T[K] }
 
@@ -827,18 +829,14 @@ export const api = {
     return summary
   },
 
-  async getInitialSetupStatus(): Promise<InitialSetupStatus> {
-    return request('GET', '/Setup/Status')
-  },
+  getInitialSetupStatus: noBody<InitialSetupStatus>('GET', '/Setup/Status'),
 
   async createInitialAdministrator(username: string, password: string): Promise<void> {
     return request('POST', '/Setup/InitialAdmin', { Username: username, Password: password })
   },
 
   // 系统
-  async getSystemInfo(): Promise<SystemInfo> {
-    return request('GET', '/System/Info')
-  },
+  getSystemInfo: noBody<SystemInfo>('GET', '/System/Info'),
 
   // 用户
   async getUsers(startIndex = 0, limit = 50): Promise<{ Items: User[]; TotalRecordCount: number }> {
@@ -894,9 +892,7 @@ export const api = {
     })
   },
 
-  async getParentalRatings(): Promise<ParentalRatingOption[]> {
-    return request('GET', '/Localization/ParentalRatings')
-  },
+  getParentalRatings: noBody<ParentalRatingOption[]>('GET', '/Localization/ParentalRatings'),
 
   async updateUser(id: string, data: Partial<User>) {
     return request('POST', `/Users/${id}`, data)
@@ -907,9 +903,7 @@ export const api = {
   },
 
   // 媒体库
-  async getLibraries(): Promise<{ Items: Library[] }> {
-    return request('GET', '/Library/VirtualFolders/Query')
-  },
+  getLibraries: noBody<{ Items: Library[] }>('GET', '/Library/VirtualFolders/Query'),
 
   async createLibrary(name: string, collectionType: string, paths: string[], libraryOptions?: Record<string, unknown>) {
     return request('POST', '/Library/VirtualFolders', {
@@ -1116,9 +1110,7 @@ export const api = {
   },
 
   // 会话
-  async getSessions(): Promise<Session[]> {
-    return request('GET', '/Sessions')
-  },
+  getSessions: noBody<Session[]>('GET', '/Sessions'),
 
   async sendSessionCommand(id: string, name: string, commandArguments: Record<string, unknown> = {}) {
     return request('POST', `/Sessions/${id}/Command`, { Name: name, Arguments: commandArguments })
@@ -1137,9 +1129,7 @@ export const api = {
   },
 
   // 计划任务
-  async getScheduledTasks(): Promise<ScheduledTask[]> {
-    return request('GET', '/ScheduledTasks')
-  },
+  getScheduledTasks: noBody<ScheduledTask[]>('GET', '/ScheduledTasks'),
 
   async runTask(id: string) {
     return request('POST', `/ScheduledTasks/Running/${id}`)
@@ -1154,9 +1144,7 @@ export const api = {
   },
 
   // 日志
-  async getLogs(): Promise<QueryResult<LogFile>> {
-    return request('GET', '/System/Logs/Query')
-  },
+  getLogs: noBody<QueryResult<LogFile>>('GET', '/System/Logs/Query'),
 
   async getLogLines(name: string, startIndex: number, limit: number): Promise<QueryResult<string>> {
     return request('GET', `/System/Logs/${encodeURIComponent(name)}/Lines${queryString({
@@ -1166,9 +1154,7 @@ export const api = {
   },
 
   // API Keys
-  async getApiKeys(): Promise<{ Items: ApiKey[] }> {
-    return request('GET', '/Auth/Keys')
-  },
+  getApiKeys: noBody<{ Items: ApiKey[] }>('GET', '/Auth/Keys'),
 
   async createApiKey(appName: string): Promise<void> {
     return request('POST', `/Auth/Keys?app=${encodeURIComponent(appName)}`)
@@ -1203,9 +1189,7 @@ export const api = {
     return request('GET', `/Devices/Info${queryString({ Id: id })}`)
   },
 
-  async getItemCounts(): Promise<ItemCounts> {
-    return request('GET', '/Items/Counts')
-  },
+  getItemCounts: noBody<ItemCounts>('GET', '/Items/Counts'),
 
   async getItems(params: Record<string, string | number | boolean | undefined | null>): Promise<QueryResult<BaseItem>> {
     return request('GET', `/Items${queryString(params)}`)
@@ -1240,98 +1224,58 @@ export const api = {
     return request('GET', `/System/ActivityLog/Entries?Limit=${limit}`)
   },
 
-  async getLocalizationOptions(): Promise<LocalizationOption[]> {
-    return request('GET', '/Localization/Options')
-  },
+  getLocalizationOptions: noBody<LocalizationOption[]>('GET', '/Localization/Options'),
 
-  async getLocalizationCountries(): Promise<LocalizationCountry[]> {
-    return request('GET', '/Localization/Countries')
-  },
+  getLocalizationCountries: noBody<LocalizationCountry[]>('GET', '/Localization/Countries'),
 
   // 服务器配置
-  async getServerConfiguration(): Promise<ServerConfiguration> {
-    return request('GET', '/System/Configuration')
-  },
+  getServerConfiguration: noBody<ServerConfiguration>('GET', '/System/Configuration'),
 
-  async getMetadataProviderSettings(): Promise<MetadataProviderSettings> {
-    return request('GET', '/Linlang/MetadataProviders')
-  },
+  getMetadataProviderSettings: noBody<MetadataProviderSettings>('GET', '/Linlang/MetadataProviders'),
 
-  async getEnhancements(): Promise<EnhancementsPayload> {
-    return request('GET', '/Linlang/Enhancements')
-  },
+  getEnhancements: noBody<EnhancementsPayload>('GET', '/Linlang/Enhancements'),
 
-  async updateEnhancements(payload: UpdateEnhancementsRequest): Promise<EnhancementsPayload> {
-    return request('POST', '/Linlang/Enhancements', payload)
-  },
+  updateEnhancements: postBody<UpdateEnhancementsRequest, EnhancementsPayload>('/Linlang/Enhancements'),
 
-  async rebuildSearchIndex(): Promise<BackgroundTriggerResponse> {
-    return request('POST', '/Linlang/Enhancements/RebuildSearchIndex')
-  },
+  rebuildSearchIndex: noBody<BackgroundTriggerResponse>('POST', '/Linlang/Enhancements/RebuildSearchIndex'),
 
-  async triggerCatchUpRefresh(): Promise<BackgroundTriggerResponse> {
-    return request('POST', '/Linlang/Enhancements/CatchUpRefresh')
-  },
+  triggerCatchUpRefresh: noBody<BackgroundTriggerResponse>('POST', '/Linlang/Enhancements/CatchUpRefresh'),
 
-  async getCloudDriveConfig(): Promise<CloudDriveConfigView> {
-    return request('GET', '/Linlang/CloudDrive/Config')
-  },
+  getCloudDriveConfig: noBody<CloudDriveConfigView>('GET', '/Linlang/CloudDrive/Config'),
 
-  async updateCloudDriveConfig(payload: UpdateCloudDriveConfigPayload): Promise<CloudDriveConfigView> {
-    return request('POST', '/Linlang/CloudDrive/Config', payload)
-  },
+  updateCloudDriveConfig: postBody<UpdateCloudDriveConfigPayload, CloudDriveConfigView>('/Linlang/CloudDrive/Config'),
 
   async testCloudDriveConnection(payload?: UpdateCloudDriveConfigPayload): Promise<CloudDriveTestResult> {
     return request('POST', '/Linlang/CloudDrive/Test', payload || {})
   },
 
-  async getCloudDriveInfo(): Promise<CloudDriveInfo> {
-    return request('GET', '/CloudDrive/Info')
-  },
+  getCloudDriveInfo: noBody<CloudDriveInfo>('GET', '/CloudDrive/Info'),
 
-  async getCloudDrivePathMappings(): Promise<CloudDrivePathMappings> {
-    return request('GET', '/CloudDrive/PathMappings')
-  },
+  getCloudDrivePathMappings: noBody<CloudDrivePathMappings>('GET', '/CloudDrive/PathMappings'),
 
-  async getCloudDriveStatus(): Promise<CloudDriveMonitorStatus> {
-    return request('GET', '/CloudDrive/Status')
-  },
+  getCloudDriveStatus: noBody<CloudDriveMonitorStatus>('GET', '/CloudDrive/Status'),
 
-  async getCloudDrivePrefetchStatus(): Promise<CloudDrivePrefetchStatus> {
-    return request('GET', '/CloudDrive/PrefetchStatus')
-  },
+  getCloudDrivePrefetchStatus: noBody<CloudDrivePrefetchStatus>('GET', '/CloudDrive/PrefetchStatus'),
 
-  async getNotificationTypes(): Promise<NotificationCategoryInfo[]> {
-    return request('GET', '/Notifications/Types')
-  },
+  getNotificationTypes: noBody<NotificationCategoryInfo[]>('GET', '/Notifications/Types'),
 
-  async getConfiguredNotifications(): Promise<UserNotificationInfo[]> {
-    return request('GET', '/Notifications/Services/Configured')
-  },
+  getConfiguredNotifications: noBody<UserNotificationInfo[]>('GET', '/Notifications/Services/Configured'),
 
-  async saveConfiguredNotification(payload: UserNotificationInfo): Promise<UserNotificationInfo> {
-    return request('POST', '/Notifications/Services/Configured', payload)
-  },
+  saveConfiguredNotification: postBody<UserNotificationInfo, UserNotificationInfo>('/Notifications/Services/Configured'),
 
   async deleteConfiguredNotification(id: string): Promise<void> {
     return request('DELETE', `/Notifications/Services/Configured?Id=${encodeURIComponent(id)}`)
   },
 
-  async testWebhook(payload: UserNotificationInfo): Promise<WebhookTestResult> {
-    return request('POST', '/Linlang/Webhooks/Test', payload)
-  },
+  testWebhook: postBody<UserNotificationInfo, WebhookTestResult>('/Linlang/Webhooks/Test'),
 
   async getWebhookSample(enableMultipart: boolean): Promise<NotificationSampleInfo> {
     return request('GET', `/Webhooks/Sample?EnableMultipartFormData=${enableMultipart ? 'true' : 'false'}`)
   },
 
-  async getWebhookDeliveries(): Promise<WebhookDeliveryRecord[]> {
-    return request('GET', '/Linlang/Webhooks/Deliveries')
-  },
+  getWebhookDeliveries: noBody<WebhookDeliveryRecord[]>('GET', '/Linlang/Webhooks/Deliveries'),
 
-  async clearWebhookDeliveries(): Promise<void> {
-    return request('DELETE', '/Linlang/Webhooks/Deliveries')
-  },
+  clearWebhookDeliveries: noBody<void>('DELETE', '/Linlang/Webhooks/Deliveries'),
 
   async getScrobbleStatus(provider: ScrobbleProviderId): Promise<ScrobbleStatus> {
     return request('GET', `/Linlang/Scrobble/${provider}/Status`)
@@ -1416,29 +1360,19 @@ export const api = {
     return request('DELETE', `/Linlang/PlaybackStats/History/${id}`)
   },
 
-  async getPlaybackStatsSettings(): Promise<PlaybackStatsSettings> {
-    return request('GET', '/Linlang/PlaybackStats/Settings')
-  },
+  getPlaybackStatsSettings: noBody<PlaybackStatsSettings>('GET', '/Linlang/PlaybackStats/Settings'),
 
-  async updatePlaybackStatsSettings(payload: UpdatePlaybackStatsSettingsPayload): Promise<PlaybackStatsSettings> {
-    return request('POST', '/Linlang/PlaybackStats/Settings', payload)
-  },
+  updatePlaybackStatsSettings: postBody<UpdatePlaybackStatsSettingsPayload, PlaybackStatsSettings>('/Linlang/PlaybackStats/Settings'),
 
   async cleanupPlaybackStats(mode: PlaybackStatsCleanupRequest['Mode']): Promise<PlaybackStatsCleanupResult> {
     return request('POST', '/Linlang/PlaybackStats/Cleanup', { Mode: mode } satisfies PlaybackStatsCleanupRequest)
   },
 
-  async updateServerConfiguration(config: Partial<ServerConfiguration> & UpdateMetadataProviderSettingsPayload) {
-    return request('POST', '/System/Configuration', config)
-  },
+  updateServerConfiguration: postBody<Partial<ServerConfiguration> & UpdateMetadataProviderSettingsPayload, unknown>('/System/Configuration'),
 
-  async restartServer() {
-    return request('POST', '/System/Restart')
-  },
+  restartServer: noBody<unknown>('POST', '/System/Restart'),
 
-  async shutdownServer() {
-    return request('POST', '/System/Shutdown')
-  },
+  shutdownServer: noBody<unknown>('POST', '/System/Shutdown'),
 
   async previewEmbyMigration(serverUrl: string, apiKey: string): Promise<EmbyMigrationPreview> {
     return request('POST', '/Linlang/Import/Emby/Preview', {
@@ -1447,13 +1381,9 @@ export const api = {
     } satisfies EmbyMigrationPreviewRequest)
   },
 
-  async importEmbyMigration(payload: EmbyMigrationRequest): Promise<EmbyImportAccepted> {
-    return request('POST', '/Linlang/Import/Emby', payload)
-  },
+  importEmbyMigration: postBody<EmbyMigrationRequest, EmbyImportAccepted>('/Linlang/Import/Emby'),
 
-  async getEmbyImportJobs(): Promise<EmbyImportJob[]> {
-    return request('GET', '/Linlang/Import/Emby')
-  },
+  getEmbyImportJobs: noBody<EmbyImportJob[]>('GET', '/Linlang/Import/Emby'),
 
   async cancelEmbyImportJob(id: EmbyImportJob['Id']): Promise<EmbyImportAccepted> {
     return request('POST', `/Linlang/Import/Emby/${encodeURIComponent(id)}/Cancel`)
@@ -1463,13 +1393,9 @@ export const api = {
     return request('DELETE', `/Linlang/Import/Emby/${encodeURIComponent(id)}`)
   },
 
-  async getBackups(): Promise<BackupListResponse> {
-    return request('GET', '/Linlang/Backups')
-  },
+  getBackups: noBody<BackupListResponse>('GET', '/Linlang/Backups'),
 
-  async startBackup(): Promise<BackupStatus> {
-    return request('POST', '/Linlang/Backups')
-  },
+  startBackup: noBody<BackupStatus>('POST', '/Linlang/Backups'),
 
   async uploadBackup(file: File): Promise<UploadedBackup> {
     const res = await authenticatedFetch('/Linlang/Backups/Upload', {

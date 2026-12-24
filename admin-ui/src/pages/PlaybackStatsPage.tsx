@@ -7,7 +7,6 @@ import {
   History,
   MonitorSmartphone,
   Play,
-  RefreshCw,
   Save,
   Search,
   Settings2,
@@ -24,7 +23,7 @@ import {
   type PlaybackStatsSummary,
 } from '../api'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
+import { Button, RefreshButton } from '../components/ui/button'
 import { NumericInput } from '../components/ui/input'
 import {
   AlertBanner,
@@ -34,6 +33,7 @@ import {
   LoadingState,
   PageHeader,
   SectionCard,
+  StatCard,
 } from '../components/ui/primitives'
 import { SwitchRow } from '../components/ui/switch'
 import { formatBytes, formatDateTime } from '../lib/format'
@@ -275,21 +275,16 @@ export default function PlaybackStatsPage() {
     }
   }, [tab, persistedSettings, loadSettings])
 
-  async function handleDeleteHistory(entry: PlaybackHistoryEntry) {
-    const ok = await feedback.confirm({
+  function handleDeleteHistory(entry: PlaybackHistoryEntry) {
+    return feedback.confirmDelete({
       title: '删除播放记录',
       description: `确定删除「${entry.UserName}」播放「${entry.ItemName}」的这条记录吗？`,
-      confirmLabel: '删除',
-      danger: true,
+      remove: () => api.deletePlaybackStatsHistoryItem(entry.Id),
+      onSuccess: () => {
+        feedback.toast.success('记录已删除')
+        setRefreshTick(t => t + 1)
+      },
     })
-    if (!ok) return
-    try {
-      await api.deletePlaybackStatsHistoryItem(entry.Id)
-      feedback.toast.success('记录已删除')
-      setRefreshTick(t => t + 1)
-    } catch (err) {
-      feedback.toast.error(err instanceof Error ? err.message : '删除失败')
-    }
   }
 
   async function handleSaveSettings() {
@@ -421,20 +416,11 @@ export default function PlaybackStatsPage() {
                 )
               })}
             </div>
-            <Button
-              variant="secondary"
-              size="sm"
+            <RefreshButton
               onClick={handleRefreshCurrent}
+              spinning={refreshing}
               disabled={refreshing || (tab === 'settings' && settingsBusy)}
-            >
-              <RefreshCw
-                className={cn(
-                  'h-3.5 w-3.5',
-                  refreshing && 'animate-spin',
-                )}
-              />
-              刷新
-            </Button>
+            />
           </div>
         }
       />
@@ -551,41 +537,9 @@ export default function PlaybackStatsPage() {
             <div className="space-y-5">
               {/* KPI 指标卡 */}
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                <Card className="flex items-center justify-between p-4">
-                  <div>
-                    <div className="text-xs text-ink-muted">总播放次数</div>
-                    <div className="mt-1 text-2xl font-bold tracking-tight text-ink tabular-nums">
-                      {summary.Totals.TotalPlays.toLocaleString()}
-                    </div>
-                  </div>
-                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent-soft text-accent">
-                    <Play className="h-4 w-4" />
-                  </div>
-                </Card>
-
-                <Card className="flex items-center justify-between p-4">
-                  <div>
-                    <div className="text-xs text-ink-muted">有效观看时长</div>
-                    <div className="mt-1 text-2xl font-bold tracking-tight text-ink tabular-nums">
-                      {formatWatchDuration(summary.Totals.TotalDurationSecs)}
-                    </div>
-                  </div>
-                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent-soft text-accent">
-                    <Clock3 className="h-4 w-4" />
-                  </div>
-                </Card>
-
-                <Card className="flex items-center justify-between p-4">
-                  <div>
-                    <div className="text-xs text-ink-muted">活跃用户数</div>
-                    <div className="mt-1 text-2xl font-bold tracking-tight text-ink tabular-nums">
-                      {summary.Totals.ActiveUsers.toLocaleString()}
-                    </div>
-                  </div>
-                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent-soft text-accent">
-                    <Users className="h-4 w-4" />
-                  </div>
-                </Card>
+                <StatCard label="总播放次数" value={summary.Totals.TotalPlays.toLocaleString()} icon={Play} />
+                <StatCard label="有效观看时长" value={formatWatchDuration(summary.Totals.TotalDurationSecs)} icon={Clock3} />
+                <StatCard label="活跃用户数" value={summary.Totals.ActiveUsers.toLocaleString()} icon={Users} />
 
                 <Card className="flex items-center justify-between p-4">
                   <div>

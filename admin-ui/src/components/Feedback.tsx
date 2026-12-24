@@ -20,6 +20,11 @@ interface ConfirmOptions {
   danger?: boolean
 }
 
+interface DeleteOptions extends Pick<ConfirmOptions, 'title' | 'description'> {
+  remove: () => Promise<unknown>
+  onSuccess: () => void
+}
+
 interface PromptOptions {
   title: string
   label?: string
@@ -34,6 +39,7 @@ interface FeedbackContextValue {
     info: (message: string) => void
   }
   confirm: (options: ConfirmOptions) => Promise<boolean>
+  confirmDelete: (options: DeleteOptions) => Promise<void>
   prompt: (options: PromptOptions) => Promise<string | null>
 }
 
@@ -91,18 +97,28 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
     closePrompt(trimmed)
   }
 
-  const value = useMemo<FeedbackContextValue>(
-    () => ({
-      toast: {
-        success: (message: string) => { sonnerToast.success(message) },
-        error: (message: string) => { sonnerToast.error(message) },
-        info: (message: string) => { sonnerToast.message(message) },
-      },
+  const value = useMemo<FeedbackContextValue>(() => {
+    const toast = {
+      success: (message: string) => { sonnerToast.success(message) },
+      error: (message: string) => { sonnerToast.error(message) },
+      info: (message: string) => { sonnerToast.message(message) },
+    }
+    return {
+      toast,
       confirm,
       prompt,
-    }),
-    [confirm, prompt],
-  )
+      async confirmDelete({ remove, onSuccess, ...options }) {
+        const ok = await confirm({ ...options, confirmLabel: '删除', danger: true })
+        if (!ok) return
+        try {
+          await remove()
+          onSuccess()
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : '删除失败')
+        }
+      },
+    }
+  }, [confirm, prompt])
 
   return (
     <FeedbackContext.Provider value={value}>

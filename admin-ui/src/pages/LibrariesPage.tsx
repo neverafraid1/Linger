@@ -31,7 +31,7 @@ import {
 import LibraryOptionsEditor from '../components/LibraryOptionsEditor'
 import SafeImage from '../components/SafeImage'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
+import { Button, DeleteIconButton } from '../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
 import {
   DropdownMenu,
@@ -456,16 +456,11 @@ function LibraryFoldersModal({
                         >
                           <Pencil className="h-3.5 w-3.5" />
                         </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          className="hover:text-danger hover:bg-danger-soft"
+                        <DeleteIconButton
                           title="移除"
                           disabled={busy}
                           onClick={() => void handleRemove(entry)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
+                        />
                       </div>
                     </div>
                   )}
@@ -701,7 +696,7 @@ function libraryOptionsDraft(library: Library): LibraryOptions {
 }
 
 export default function LibrariesPage() {
-  const { toast, confirm, prompt } = useFeedback()
+  const { toast, confirm, confirmDelete, prompt } = useFeedback()
   const cachedLibraries = getCachedView<Library[]>(LIBRARIES_CACHE_KEY)
   const [libraries, setLibraries] = useState<Library[]>(() => cachedLibraries || [])
   const [importJobs, setImportJobs] = useState<EmbyImportJob[]>(() => getCachedView<EmbyImportJob[]>(IMPORT_JOBS_CACHE_KEY) || [])
@@ -874,22 +869,17 @@ export default function LibrariesPage() {
     }
   }
 
-  async function handleDelete(lib: Library) {
-    const ok = await confirm({
+  function handleDelete(lib: Library) {
+    return confirmDelete({
       title: `删除媒体库「${lib.Name}」`,
       description: '仅删除库配置与索引，不会删除磁盘上的媒体文件。',
-      confirmLabel: '删除',
-      danger: true,
+      remove: () => api.deleteLibrary(lib.Id),
+      onSuccess: () => {
+        invalidateLibraryRelatedCaches()
+        toast.success('已删除媒体库')
+        loadLibraries()
+      },
     })
-    if (!ok) return
-    try {
-      await api.deleteLibrary(lib.Id)
-      invalidateLibraryRelatedCaches()
-      toast.success('已删除媒体库')
-      loadLibraries()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
-    }
   }
 
   async function handleRename(lib: Library) {

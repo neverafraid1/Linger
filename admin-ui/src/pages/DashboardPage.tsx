@@ -3,8 +3,8 @@ import { Link } from 'react-router-dom'
 import { Activity, Clock3, Film, ListVideo, Pause, Play, RefreshCw, Server, Tv } from 'lucide-react'
 import { api, type ActivityEntry, type ItemCounts, type ScheduledTask, type Session, type SystemInfo } from '../api'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
-import { AlertBanner, Badge, Card, LoadingState, PageHeader, SectionCard } from '../components/ui/primitives'
+import { Button, RefreshButton } from '../components/ui/button'
+import { AlertBanner, Badge, LoadingState, PageHeader, SectionCard, StatCard } from '../components/ui/primitives'
 import { formatDuration, formatRelativeTime } from '../lib/format'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
@@ -124,10 +124,7 @@ export default function DashboardPage() {
               <RefreshCw className={cn('h-3.5 w-3.5', scanning && 'animate-spin')} />
               扫描媒体库
             </Button>
-            <Button variant="ghost" size="sm" onClick={load} disabled={refreshing}>
-              <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
-              刷新
-            </Button>
+            <RefreshButton variant="ghost" onClick={load} spinning={refreshing} disabled={refreshing} />
           </>
         }
       />
@@ -135,22 +132,9 @@ export default function DashboardPage() {
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
       <div className="mb-5 grid grid-cols-2 lg:grid-cols-4 gap-3">
-        {stats.map(stat => {
-          const Icon = stat.icon
-          return (
-            <Card key={stat.label} className="flex items-center justify-between p-4">
-              <div>
-                <div className="text-xs text-ink-muted">{stat.label}</div>
-                <div className="mt-1 text-2xl font-bold tracking-tight text-ink tabular-nums">
-                  {stat.value.toLocaleString()}
-                </div>
-              </div>
-              <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent-soft text-accent">
-                <Icon className="h-4 w-4" />
-              </div>
-            </Card>
-          )
-        })}
+        {stats.map(stat => (
+          <StatCard key={stat.label} label={stat.label} value={stat.value.toLocaleString()} icon={stat.icon} />
+        ))}
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_360px] gap-5 items-start">

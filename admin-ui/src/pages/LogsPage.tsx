@@ -5,6 +5,7 @@ import { Button } from '../components/ui/button'
 import { Badge, PageHeader } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { Switch } from '../components/ui/switch'
+import { closeSocket } from '../lib/closeSocket'
 import { formatBytes } from '../lib/format'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
@@ -184,17 +185,7 @@ export default function LogsPage() {
     return () => {
       closed = true
       if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
-      if (socket) {
-        if (socket.readyState === WebSocket.CONNECTING) {
-          const pending = socket
-          pending.onopen = () => pending.close()
-          pending.onmessage = null
-          pending.onerror = null
-          pending.onclose = null
-        } else {
-          socket.close()
-        }
-      }
+      if (socket) closeSocket(socket)
     }
   }, [liveStream, selectedLog])
 

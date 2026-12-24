@@ -1,15 +1,15 @@
-import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
+import { useEffect, useState, useMemo } from 'react'
 import { usePendingIds } from '../lib/usePendingIds'
-import { Clock3, LoaderCircle, Play, Plus, RefreshCw, Settings2, Square, Trash2 } from 'lucide-react'
+import { Clock3, LoaderCircle, Play, Plus, Settings2, Square } from 'lucide-react'
 import { api, type ScheduledTask } from '../api'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
+import { Button, DeleteIconButton, RefreshButton } from '../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
 import { Field, Input } from '../components/ui/input'
 import { AlertBanner, Badge, Card, LoadingState, PageHeader } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { formatElapsedDuration, formatRelativeTime } from '../lib/format'
-import { getCachedView, setCachedView } from '../lib/viewCache'
+import { useCachedList } from '../lib/useCachedList'
 import { cn } from '../lib/utils'
 import {
   DAYS_OF_WEEK,
@@ -41,38 +41,13 @@ function statusMeta(status?: string): { label: string; tone: 'neutral' | 'succes
 export default function ScheduledTasksPage() {
   const { toast } = useFeedback()
   const tzOffsetMinutes = useMemo(() => -new Date().getTimezoneOffset(), [])
-  const cached = getCachedView<ScheduledTask[]>(TASKS_CACHE_KEY)
-  const [tasks, setTasks] = useState<ScheduledTask[]>(() => cached || [])
-  const [loading, setLoading] = useState(!cached)
-  const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
-  const [error, setError] = useState('')
+  const { items: tasks, loading, hasLoaded, error, load } = useCachedList(TASKS_CACHE_KEY, {
+    fetchList: api.getScheduledTasks,
+  })
   const { pendingIds, begin, finish } = usePendingIds()
-  const loadSeqRef = useRef(0)
   const [scheduleTask, setScheduleTask] = useState<ScheduledTask | null>(null)
   const [scheduleTriggers, setScheduleTriggers] = useState<DraftScheduleTrigger[]>([])
   const [scheduleSaving, setScheduleSaving] = useState(false)
-
-  const load = useCallback(async () => {
-    const seq = ++loadSeqRef.current
-    setLoading(true)
-    setError('')
-    try {
-      const list = await api.getScheduledTasks()
-      if (seq !== loadSeqRef.current) return
-      setTasks(list)
-      setCachedView(TASKS_CACHE_KEY, list)
-      setHasLoaded(true)
-    } catch (e) {
-      if (seq === loadSeqRef.current) setError(e instanceof Error ? e.message : '加载失败')
-    } finally {
-      if (seq === loadSeqRef.current) setLoading(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    void load()
-    return () => { loadSeqRef.current++ }
-  }, [load])
 
   async function handleTaskAction(task: ScheduledTask) {
     if (!begin(task.Id)) return
@@ -154,10 +129,7 @@ export default function ScheduledTasksPage() {
       <PageHeader
         title="计划任务"
         actions={
-          <Button variant="secondary" size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
-            刷新
-          </Button>
+          <RefreshButton onClick={() => void load()} spinning={loading} disabled={loading} />
         }
       />
 
@@ -288,15 +260,10 @@ export default function ScheduledTasksPage() {
               <div key={`${trigger.Type}-${index}`} className="rounded-xl border border-line bg-canvas/40 p-3.5 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-ink-muted">触发器 {index + 1}</span>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="hover:text-danger hover:bg-danger-soft"
+                  <DeleteIconButton
                     onClick={() => setScheduleTriggers(current => current.filter((_, i) => i !== index))}
                     disabled={scheduleSaving}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+                  />
                 </div>
 
                 <Field label="类型">

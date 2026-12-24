@@ -1,6 +1,6 @@
-import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Download, Pencil, Plus, Trash2, UserRound } from 'lucide-react'
+import { Download, Pencil, Plus, UserRound } from 'lucide-react'
 import { changedFields, policyChanges } from './usersLogic'
 import {
   api,
@@ -15,26 +15,20 @@ import {
 import SafeImage from '../components/SafeImage'
 import LibraryDisplayPreferencesEditor from '../components/LibraryDisplayPreferencesEditor'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
+import { Button, DeleteIconButton } from '../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
 import { Field, Input } from '../components/ui/input'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { SwitchRow } from '../components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs'
-import { getCachedView, setCachedView } from '../lib/viewCache'
+import { PAGE_SIZE, useCachedPage } from '../lib/useCachedPage'
 import { cn } from '../lib/utils'
 
-const PAGE_SIZE = 50
 const USERS_CACHE_KEY = 'page:users'
 
 function normalizeEntityId(id?: string | null): string {
   return (id || '').replace(/-/g, '').toLowerCase()
-}
-
-interface UsersSnapshot {
-  items: User[]
-  total: number
 }
 
 function UserAvatar({
@@ -617,14 +611,12 @@ function NewUserModal({ onClose, onCreated }: { onClose: () => void; onCreated: 
 }
 
 export default function UsersPage() {
-  const { confirm, toast } = useFeedback()
-  const cached = getCachedView<UsersSnapshot>(USERS_CACHE_KEY)
-  const [users, setUsers] = useState<User[]>(() => cached?.items || [])
-  const [total, setTotal] = useState(() => cached?.total || 0)
-  const [page, setPage] = useState(0)
-  const [loading, setLoading] = useState(!cached)
-  const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
-  const [error, setError] = useState('')
+  const { confirmDelete, toast } = useFeedback()
+  const { items: users, total, page, loading, hasLoaded, error, load } = useCachedPage({
+    cacheKey: USERS_CACHE_KEY,
+    fetchPage: api.getUsers,
+    fallbackItems: false,
+  })
   const editorGeneration = useRef(0)
   const [editor, setEditor] = useState<{ generation: number; user?: User } | null>(null)
   const navigate = useNavigate()
@@ -636,25 +628,6 @@ export default function UsersPage() {
     setEditor(current => current?.generation === editor?.generation ? null : current)
   }
 
-  const load = useCallback((pageNumber = 0) => {
-    setLoading(true)
-    setError('')
-    api.getUsers(pageNumber * PAGE_SIZE, PAGE_SIZE)
-      .then(r => {
-        setUsers(r.Items)
-        setTotal(r.TotalRecordCount || 0)
-        setPage(pageNumber)
-        setHasLoaded(true)
-        if (pageNumber === 0) {
-          setCachedView<UsersSnapshot>(USERS_CACHE_KEY, { items: r.Items, total: r.TotalRecordCount || 0 })
-        }
-      })
-      .catch(e => setError(e instanceof Error ? e.message : '加载失败'))
-      .finally(() => setLoading(false))
-  }, [])
-
-  useEffect(() => { load() }, [load])
-
   const currentUserIdNorm = normalizeEntityId(api.getCurrentUserId())
 
   async function handleDelete(user: User) {
@@ -662,21 +635,16 @@ export default function UsersPage() {
       toast.error('无法删除当前登录账户')
       return
     }
-    const ok = await confirm({
+    return confirmDelete({
       title: `删除用户「${user.Name}」`,
       description: '将永久删除该用户及其观看记录，不可恢复。',
-      confirmLabel: '删除',
-      danger: true,
+      remove: () => api.deleteUser(user.Id),
+      onSuccess: () => {
+        toast.success('已删除用户')
+        const nextPage = users.length === 1 && page > 0 ? page - 1 : page
+        load(nextPage)
+      },
     })
-    if (!ok) return
-    try {
-      await api.deleteUser(user.Id)
-      toast.success('已删除用户')
-      const nextPage = users.length === 1 && page > 0 ? page - 1 : page
-      load(nextPage)
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : '删除失败')
-    }
   }
 
   return (
@@ -734,16 +702,11 @@ export default function UsersPage() {
                     <Pencil className="h-3.5 w-3.5" />
                     编辑
                   </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="hover:text-danger hover:bg-danger-soft"
+                  <DeleteIconButton
                     title={isSelf ? '无法删除当前登录账户' : '删除'}
                     disabled={isSelf}
                     onClick={() => void handleDelete(user)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+                  />
                 </div>
               </div>
             )

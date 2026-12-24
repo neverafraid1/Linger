@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react'
-import { Activity, RefreshCw } from 'lucide-react'
+import { Activity } from 'lucide-react'
 import { api, type ActivityEntry } from '../api'
-import { Button } from '../components/ui/button'
+import { RefreshButton } from '../components/ui/button'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { formatRelativeTime } from '../lib/format'
@@ -95,10 +95,7 @@ export default function ActivityPage() {
                 ]}
               />
             </div>
-            <Button variant="secondary" size="sm" onClick={load} disabled={loading}>
-              <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
-              刷新
-            </Button>
+            <RefreshButton onClick={load} spinning={loading} disabled={loading} />
           </div>
         }
       />

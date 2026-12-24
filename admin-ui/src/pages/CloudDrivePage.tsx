@@ -7,7 +7,6 @@ import {
   FolderSync,
   HardDrive,
   Plug,
-  RefreshCw,
   SlidersHorizontal,
   Zap,
 } from 'lucide-react'
@@ -23,7 +22,7 @@ import {
   type UpdateCloudDriveConfigPayload,
 } from '../api'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
+import { Button, RefreshButton } from '../components/ui/button'
 import { Field, Input, NumericInput, Textarea } from '../components/ui/input'
 import {
   AlertBanner,
@@ -280,15 +279,11 @@ export default function CloudDrivePage() {
       <PageHeader
         title="CloudDrive2"
         actions={
-          <Button
-            variant="secondary"
-            size="sm"
+          <RefreshButton
             onClick={() => void (section === 'status' ? loadLiveStatus() : loadCore())}
+            spinning={loading || statusLoading}
             disabled={loading || statusLoading || saving}
-          >
-            <RefreshCw className={cn('h-3.5 w-3.5', (loading || statusLoading) && 'animate-spin')} />
-            刷新
-          </Button>
+          />
         }
       />
 

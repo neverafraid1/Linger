@@ -18,7 +18,7 @@ import {
   type MediaInfoPersistMode,
 } from '../api'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
+import { Button, RefreshButton } from '../components/ui/button'
 import { Field, NumericInput } from '../components/ui/input'
 import { AlertBanner, Badge, EmptyState, LoadingState, PageHeader, SectionCard, SectionNav } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
@@ -254,10 +254,7 @@ export default function EnhancementsPage() {
       <PageHeader
         title="媒体增强"
         actions={
-          <Button variant="secondary" size="sm" onClick={() => void load(true)} disabled={loading || saving}>
-            <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
-            刷新
-          </Button>
+          <RefreshButton onClick={() => void load(true)} spinning={loading} disabled={loading || saving} />
         }
       />
 

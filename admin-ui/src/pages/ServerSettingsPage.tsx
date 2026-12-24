@@ -44,12 +44,15 @@ interface SettingsSnapshot {
   metadataCountries: LocalizationCountry[]
 }
 
-type SettingsDraft = Partial<Pick<ServerConfiguration,
-  | 'ServerName' | 'LogLevel' | 'LogFileRetentionDays' | 'PreferredMetadataLanguage' | 'MetadataCountryCode'
+type NumericSettingKey =
+  | 'LogFileRetentionDays' | 'ScanDeleteProtectMinItems' | 'ScanDeleteProtectMaxRatioPercent'
   | 'MaxConcurrentTranscodes' | 'ImageRenderConcurrency' | 'ItemDetailCacheLimit'
-  | 'ItemDtoConcurrency' | 'PasswordVerificationConcurrency' | 'DatabaseMaxConnections'
-  | 'HardwareAcceleration' | 'EnableLanDiscovery' | 'LanDiscoveryAdvertiseUrl'
-  | 'ScanDeleteProtectMinItems' | 'ScanDeleteProtectMaxRatioPercent' | 'OpenSubtitlesUsername' | 'HttpProxy'
+  | 'ItemDtoConcurrency' | 'PasswordVerificationConcurrency'
+
+type SettingsDraft = Partial<Pick<ServerConfiguration,
+  | NumericSettingKey | 'ServerName' | 'LogLevel' | 'PreferredMetadataLanguage' | 'MetadataCountryCode'
+  | 'DatabaseMaxConnections' | 'HardwareAcceleration' | 'EnableLanDiscovery' | 'LanDiscoveryAdvertiseUrl'
+  | 'OpenSubtitlesUsername' | 'HttpProxy'
 >>
 
 type CredentialKey = 'TmdbApiKey' | 'TvdbApiKey' | 'FanartApiKey' | 'OpenSubtitlesApiKey' | 'OpenSubtitlesPassword'
@@ -408,6 +411,34 @@ export default function ServerSettingsPage() {
   const merged = { ...serverCfg, ...draft }
   const hwValue = merged.HardwareAcceleration || (merged.EnableHardwareEncoding ? 'auto' : 'none')
 
+  function renderNumericField(
+    key: NumericSettingKey,
+    label: string,
+    { min, max, fallback, hint }: { min: number; max: number; fallback: number; hint?: string },
+  ) {
+    return (
+      <Field label={label} hint={hint}>
+        <NumericInput
+          min={min}
+          max={max}
+          fallback={fallback}
+          value={merged[key] ?? fallback}
+          onValueChange={value => update(key, value)}
+        />
+      </Field>
+    )
+  }
+
+  function credentialProps(key: CredentialKey, clearLabel: string) {
+    return {
+      configured: merged[`${key}Configured`],
+      value: credentials[key] ?? '',
+      disabled: saving,
+      onChange: (value: string) => updateCredential(key, value),
+      onClear: () => void clearProviderKey(key, clearLabel),
+    }
+  }
+
   return (
     <div>
       <PageHeader title="系统设置" />
@@ -441,15 +472,7 @@ export default function ServerSettingsPage() {
                         ]}
                       />
                     </Field>
-                    <Field label="日志保留天数">
-                      <NumericInput
-                        min={1}
-                        max={90}
-                        fallback={3}
-                        value={merged.LogFileRetentionDays ?? 3}
-                        onValueChange={value => update('LogFileRetentionDays', value)}
-                      />
-                    </Field>
+                    {renderNumericField('LogFileRetentionDays', '日志保留天数', { min: 1, max: 90, fallback: 3 })}
                   </div>
                 </div>
               </SectionCard>
@@ -524,24 +547,11 @@ export default function ServerSettingsPage() {
             <>
               <SectionCard title="扫描防误删保护" icon={<ShieldAlert className="h-4 w-4" />}>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <Field label="触发基线条目数">
-                    <NumericInput
-                      min={0}
-                      max={1000000}
-                      fallback={50}
-                      value={merged.ScanDeleteProtectMinItems ?? 50}
-                      onValueChange={value => update('ScanDeleteProtectMinItems', value)}
-                    />
-                  </Field>
-                  <Field label="单次最大删除比例 (%)" hint="防止掉挂载清空库，100 为不限制">
-                    <NumericInput
-                      min={0}
-                      max={100}
-                      fallback={20}
-                      value={merged.ScanDeleteProtectMaxRatioPercent ?? 20}
-                      onValueChange={value => update('ScanDeleteProtectMaxRatioPercent', value)}
-                    />
-                  </Field>
+                  {renderNumericField('ScanDeleteProtectMinItems', '触发基线条目数', { min: 0, max: 1000000, fallback: 50 })}
+                  {renderNumericField('ScanDeleteProtectMaxRatioPercent', '单次最大删除比例 (%)', {
+                    min: 0, max: 100, fallback: 20,
+                    hint: '防止掉挂载清空库，100 为不限制',
+                  })}
                 </div>
               </SectionCard>
 
@@ -571,32 +581,20 @@ export default function ServerSettingsPage() {
                 <div className="space-y-4">
                   <CredentialField
                     label="TheMovieDb API Key"
-                    configured={merged.TmdbApiKeyConfigured}
-                    value={credentials.TmdbApiKey ?? ''}
                     placeholder="TMDB API Key"
-                    disabled={saving}
-                    onChange={value => updateCredential('TmdbApiKey', value)}
-                    onClear={() => void clearProviderKey('TmdbApiKey', 'TMDB')}
+                    {...credentialProps('TmdbApiKey', 'TMDB')}
                   />
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <CredentialField
                       label="TheTVDB API Key"
-                      configured={merged.TvdbApiKeyConfigured}
-                      value={credentials.TvdbApiKey ?? ''}
                       placeholder="TVDB API Key"
-                      disabled={saving}
-                      onChange={value => updateCredential('TvdbApiKey', value)}
-                      onClear={() => void clearProviderKey('TvdbApiKey', 'TVDB')}
+                      {...credentialProps('TvdbApiKey', 'TVDB')}
                     />
                     <CredentialField
                       label="fanart.tv API Key"
-                      configured={merged.FanartApiKeyConfigured}
-                      value={credentials.FanartApiKey ?? ''}
                       placeholder="fanart.tv API Key"
-                      disabled={saving}
-                      onChange={value => updateCredential('FanartApiKey', value)}
-                      onClear={() => void clearProviderKey('FanartApiKey', 'fanart.tv')}
+                      {...credentialProps('FanartApiKey', 'fanart.tv')}
                     />
                   </div>
                 </div>
@@ -628,12 +626,8 @@ export default function ServerSettingsPage() {
                 <div className="space-y-4">
                   <CredentialField
                     label="API Key"
-                    configured={merged.OpenSubtitlesApiKeyConfigured}
-                    value={credentials.OpenSubtitlesApiKey ?? ''}
                     placeholder="OpenSubtitles API Key"
-                    disabled={saving}
-                    onChange={value => updateCredential('OpenSubtitlesApiKey', value)}
-                    onClear={() => void clearProviderKey('OpenSubtitlesApiKey', 'OpenSubtitles API Key')}
+                    {...credentialProps('OpenSubtitlesApiKey', 'OpenSubtitles API Key')}
                   />
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <Field label="用户名">
@@ -645,13 +639,9 @@ export default function ServerSettingsPage() {
                     </Field>
                     <CredentialField
                       label="密码"
-                      configured={merged.OpenSubtitlesPasswordConfigured}
-                      value={credentials.OpenSubtitlesPassword ?? ''}
                       placeholder="密码"
                       autoComplete="new-password"
-                      disabled={saving}
-                      onChange={value => updateCredential('OpenSubtitlesPassword', value)}
-                      onClear={() => void clearProviderKey('OpenSubtitlesPassword', 'OpenSubtitles 密码')}
+                      {...credentialProps('OpenSubtitlesPassword', 'OpenSubtitles 密码')}
                     />
                   </div>
                 </div>
@@ -677,71 +667,31 @@ export default function ServerSettingsPage() {
                   以下并发参数保存后立即生效，无需重启；请结合主机 CPU 核数、内存与硬解会话上限合理调整。
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <Field
-                    label="最大并发转码数"
-                    hint="默认 5 路，范围 1–256；超出上限的新转码请求将等待或拒绝"
-                  >
-                    <NumericInput
-                      min={1}
-                      max={256}
-                      fallback={5}
-                      value={merged.MaxConcurrentTranscodes ?? 5}
-                      onValueChange={value => update('MaxConcurrentTranscodes', value)}
-                    />
-                  </Field>
-                  <Field
-                    label="图片缩放渲染并发数"
-                    hint="控制冷门海报/剧照实时解码缩放的并发通道（范围 1–32，多核高并发可调至 4–8）"
-                  >
-                    <NumericInput
-                      min={1}
-                      max={32}
-                      fallback={2}
-                      value={merged.ImageRenderConcurrency ?? 2}
-                      onValueChange={value => update('ImageRenderConcurrency', value)}
-                    />
-                  </Field>
-                  <Field
-                    label="大页条目组装并发数"
-                    hint="限制大列表 / 含 MediaStreams 条目序列化的并发数（范围 1–64）"
-                  >
-                    <NumericInput
-                      min={1}
-                      max={64}
-                      fallback={4}
-                      value={merged.ItemDtoConcurrency ?? 4}
-                      onValueChange={value => update('ItemDtoConcurrency', value)}
-                    />
-                  </Field>
-                  <Field
-                    label="密码验证并发数"
-                    hint="限制 Argon2 登录校验并发以保护主业务响应（范围 1–32）"
-                  >
-                    <NumericInput
-                      min={1}
-                      max={32}
-                      fallback={4}
-                      value={merged.PasswordVerificationConcurrency ?? 4}
-                      onValueChange={value => update('PasswordVerificationConcurrency', value)}
-                    />
-                  </Field>
+                  {renderNumericField('MaxConcurrentTranscodes', '最大并发转码数', {
+                    min: 1, max: 256, fallback: 5,
+                    hint: '默认 5 路，范围 1–256；超出上限的新转码请求将等待或拒绝',
+                  })}
+                  {renderNumericField('ImageRenderConcurrency', '图片缩放渲染并发数', {
+                    min: 1, max: 32, fallback: 2,
+                    hint: '控制冷门海报/剧照实时解码缩放的并发通道（范围 1–32，多核高并发可调至 4–8）',
+                  })}
+                  {renderNumericField('ItemDtoConcurrency', '大页条目组装并发数', {
+                    min: 1, max: 64, fallback: 4,
+                    hint: '限制大列表 / 含 MediaStreams 条目序列化的并发数（范围 1–64）',
+                  })}
+                  {renderNumericField('PasswordVerificationConcurrency', '密码验证并发数', {
+                    min: 1, max: 32, fallback: 4,
+                    hint: '限制 Argon2 登录校验并发以保护主业务响应（范围 1–32）',
+                  })}
                 </div>
               </SectionCard>
 
               <SectionCard title="缓存与数据库连接池" icon={<Database className="h-4 w-4" />}>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <Field
-                    label="进程内详情缓存容量"
-                    hint="单实例 L1 热门条目详情缓存上限（默认 1024，范围 256–65536，实时生效）"
-                  >
-                    <NumericInput
-                      min={256}
-                      max={65536}
-                      fallback={1024}
-                      value={merged.ItemDetailCacheLimit ?? 1024}
-                      onValueChange={value => update('ItemDetailCacheLimit', value)}
-                    />
-                  </Field>
+                  {renderNumericField('ItemDetailCacheLimit', '进程内详情缓存容量', {
+                    min: 256, max: 65536, fallback: 1024,
+                    hint: '单实例 L1 热门条目详情缓存上限（默认 1024，范围 256–65536，实时生效）',
+                  })}
                   <Field
                     label="PostgreSQL 最大连接池数"
                     hint={

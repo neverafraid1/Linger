@@ -1,135 +1,46 @@
-import { useEffect, useState, useCallback, useRef, type FormEvent } from 'react'
-import { Film, ListVideo, Plus, Trash2, X } from 'lucide-react'
+import { useState } from 'react'
+import { Film, ListVideo, Plus, X } from 'lucide-react'
 import { api, type BaseItem, type Playlist } from '../api'
-import { formatRuntime, itemImageUrl } from '../lib/format'
+import { formatRuntime } from '../lib/format'
 import MediaPickerModal from '../components/MediaPickerModal'
-import SafeImage from '../components/SafeImage'
+import ItemThumbnail from '../components/ItemThumbnail'
+import CreateNameDialog from '../components/CreateNameDialog'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
-import { Field, Input } from '../components/ui/input'
+import { Button, DeleteIconButton } from '../components/ui/button'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
-import { getCachedView, setCachedView } from '../lib/viewCache'
+import { PAGE_SIZE, useCachedPage } from '../lib/useCachedPage'
+import { useSelectedItems } from '../lib/useSelectedItems'
 import { cn } from '../lib/utils'
 
-const PAGE_SIZE = 50
 const PLAYLISTS_CACHE_KEY = 'page:playlists'
 
-interface PlaylistsSnapshot {
-  items: Playlist[]
-  total: number
-}
-
 export default function PlaylistsPage() {
-  const { confirm, toast } = useFeedback()
-  const cached = getCachedView<PlaylistsSnapshot>(PLAYLISTS_CACHE_KEY)
-  const [playlists, setPlaylists] = useState<Playlist[]>(() => cached?.items || [])
-  const [playlistTotal, setPlaylistTotal] = useState(() => cached?.total || 0)
-  const [playlistPage, setPlaylistPage] = useState(0)
-  const [loading, setLoading] = useState(!cached)
-  const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
-  const selectedIdRef = useRef<string | null>(null)
+  const { confirmDelete, toast } = useFeedback()
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [items, setItems] = useState<BaseItem[]>([])
-  const [itemTotal, setItemTotal] = useState(0)
-  const [itemPage, setItemPage] = useState(0)
-  const [itemsLoading, setItemsLoading] = useState(false)
   const [showCreate, setShowCreate] = useState(false)
   const [showAddItems, setShowAddItems] = useState(false)
-  const [newName, setNewName] = useState('')
-  const [creating, setCreating] = useState(false)
-  const [error, setError] = useState('')
-  const itemRequest = useRef(0)
+  const {
+    items: playlists, total: playlistTotal, page: playlistPage, loading, hasLoaded, error, setError, load: loadPlaylists,
+  } = useCachedPage({
+    cacheKey: PLAYLISTS_CACHE_KEY,
+    fetchPage: api.getPlaylists,
+    errorMessage: '读取播放列表失败',
+  })
+  const {
+    items, itemTotal, itemPage, itemsLoading, loadItems, select: selectPlaylist, clearSelection,
+  } = useSelectedItems<string>(setSelectedId, api.getPlaylistItems, setError, '读取内容失败')
 
-  const loadPlaylists = useCallback((page = 0) => {
-    setLoading(true)
-    setError('')
-    api.getPlaylists(page * PAGE_SIZE, PAGE_SIZE)
-      .then(result => {
-        const list = result.Items || []
-        const totalCount = result.TotalRecordCount || 0
-        setPlaylists(list)
-        setPlaylistTotal(totalCount)
-        setPlaylistPage(page)
-        setHasLoaded(true)
-        if (page === 0) {
-          setCachedView<PlaylistsSnapshot>(PLAYLISTS_CACHE_KEY, { items: list, total: totalCount })
-        }
-      })
-      .catch(err => setError(err instanceof Error ? err.message : '读取播放列表失败'))
-      .finally(() => setLoading(false))
-  }, [])
-
-  useEffect(() => { loadPlaylists() }, [loadPlaylists])
-
-  function selectPlaylist(id: string) {
-    if (selectedIdRef.current !== id) setItems([])
-    selectedIdRef.current = id
-    setSelectedId(id)
-    loadItems(id, 0)
-  }
-
-  function loadItems(id: string, page: number) {
-    if (selectedIdRef.current !== id) return
-    const request = ++itemRequest.current
-    setItemsLoading(true)
-    setError('')
-    api.getPlaylistItems(id, page * PAGE_SIZE, PAGE_SIZE)
-      .then(result => {
-        if (request === itemRequest.current) {
-          setItems(result.Items || [])
-          setItemTotal(result.TotalRecordCount || 0)
-          setItemPage(page)
-        }
-      })
-      .catch(err => {
-        if (request === itemRequest.current) setError(err instanceof Error ? err.message : '读取内容失败')
-      })
-      .finally(() => {
-        if (request === itemRequest.current) setItemsLoading(false)
-      })
-  }
-
-  async function handleCreate(event: FormEvent) {
-    event.preventDefault()
-    if (!newName.trim()) return
-    setCreating(true)
-    try {
-      await api.createPlaylist(newName.trim())
-      setNewName('')
-      setShowCreate(false)
-      toast.success('播放列表已创建')
-      loadPlaylists(playlistPage)
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '创建失败')
-    } finally {
-      setCreating(false)
-    }
-  }
-
-  async function handleDelete(pl: Playlist) {
-    const ok = await confirm({
+  function handleDelete(pl: Playlist) {
+    return confirmDelete({
       title: `删除播放列表「${pl.Name}」`,
-      confirmLabel: '删除',
-      danger: true,
+      remove: () => api.deletePlaylist(pl.Id),
+      onSuccess: () => {
+        toast.success('已删除播放列表')
+        clearSelection(pl.Id)
+        const nextPage = playlists.length === 1 && playlistPage > 0 ? playlistPage - 1 : playlistPage
+        loadPlaylists(nextPage)
+      },
     })
-    if (!ok) return
-    try {
-      await api.deletePlaylist(pl.Id)
-      toast.success('已删除播放列表')
-      if (selectedIdRef.current === pl.Id) {
-        selectedIdRef.current = null
-        itemRequest.current++
-        setItemsLoading(false)
-        setSelectedId(null)
-        setItems([])
-        setItemTotal(0)
-      }
-      const nextPage = playlists.length === 1 && playlistPage > 0 ? playlistPage - 1 : playlistPage
-      loadPlaylists(nextPage)
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
-    }
   }
 
   async function handleRemoveItem(item: BaseItem) {
@@ -194,18 +105,13 @@ export default function PlaylistsPage() {
                       </div>
                       <div className="text-xs text-ink-faint">{pl.MediaType || 'Video'}</div>
                     </div>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className="hover:text-danger hover:bg-danger-soft"
+                    <DeleteIconButton
                       title="删除"
                       onClick={e => {
                         e.stopPropagation()
                         void handleDelete(pl)
                       }}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                    />
                   </div>
                 )
               })
@@ -258,20 +164,7 @@ export default function PlaylistsPage() {
                       <span className="w-6 text-right text-xs text-ink-faint tabular-nums shrink-0">
                         {itemPage * PAGE_SIZE + idx + 1}
                       </span>
-                      <SafeImage
-                        src={
-                          item.ImageTags?.Primary
-                            ? itemImageUrl(item.Id, 'Primary', {
-                                tag: item.ImageTags.Primary,
-                                maxHeight: 64,
-                                quality: 80,
-                              })
-                            : null
-                        }
-                        alt={item.Name}
-                        className="h-11 w-7 shrink-0 rounded object-cover"
-                        fallback={<div className="h-11 w-7 shrink-0 rounded bg-subtle" />}
-                      />
+                      <ItemThumbnail item={item} compact quality={80} alt={item.Name} />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-medium text-ink">
                           {item.SeriesName ? `${item.SeriesName} · ` : ''}
@@ -308,24 +201,15 @@ export default function PlaylistsPage() {
         </div>
       </div>
 
-      <Dialog open={showCreate} onOpenChange={open => { if (!open && !creating) setShowCreate(false) }}>
-        <DialogContent className="w-[min(420px,calc(100vw-32px))]">
-          <DialogHeader>
-            <DialogTitle>新建播放列表</DialogTitle>
-          </DialogHeader>
-          <form onSubmit={handleCreate}>
-            <Field label="名称">
-              <Input value={newName} onChange={e => setNewName(e.target.value)} autoFocus required />
-            </Field>
-            <DialogFooter>
-              <Button variant="ghost" onClick={() => setShowCreate(false)}>取消</Button>
-              <Button type="submit" variant="primary" disabled={creating || !newName.trim()}>
-                {creating ? '创建中...' : '创建'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <CreateNameDialog
+        open={showCreate}
+        onClose={() => setShowCreate(false)}
+        title="新建播放列表"
+        label="名称"
+        successMessage="播放列表已创建"
+        create={api.createPlaylist}
+        onCreated={() => loadPlaylists(playlistPage)}
+      />
 
       {showAddItems && selectedId && (
         <MediaPickerModal

@@ -5,7 +5,6 @@ import {
   ChevronRight,
   Film,
   ListVideo,
-  RefreshCw,
   Star,
   Tv,
   X,
@@ -27,7 +26,7 @@ import ItemDetailModal, {
 } from '../components/ItemDetailModal'
 import SafeImage from '../components/SafeImage'
 import { mapSettledWithConcurrency } from '../concurrency'
-import { Button } from '../components/ui/button'
+import { Button, RefreshButton } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
@@ -73,6 +72,12 @@ function getSharedSnapshots(): Map<string, MediaViewSnapshot> {
     setCachedView(MEDIA_SNAPSHOTS_CACHE_KEY, map)
   }
   return map
+}
+
+function withoutNavigationParams(params: URLSearchParams) {
+  const next = new URLSearchParams(params)
+  for (const key of ['item', 'detail', 'tab', 'parent', 'page']) next.delete(key)
+  return next
 }
 
 function mediaScrollContainer(): HTMLElement | null {
@@ -323,12 +328,7 @@ export default function MediaPage() {
           setNavigation([{ Id: mediaItem.Id, Name: mediaItem.Name, Type: mediaItem.Type }])
           setParentDetail(mediaItem)
           setPage(0)
-          const nextParams = new URLSearchParams(searchParams)
-          nextParams.delete('item')
-          nextParams.delete('detail')
-          nextParams.delete('tab')
-          nextParams.delete('parent')
-          nextParams.delete('page')
+          const nextParams = withoutNavigationParams(searchParams)
           nextParams.append('parent', mediaItem.Id)
           setSearchParams(nextParams, { replace: true })
         } else {
@@ -400,6 +400,22 @@ export default function MediaPage() {
     return true
   }
 
+  const fetchLibrarySection = useCallback((library: Library, startIndex: number) => {
+    const userId = api.getCurrentUserId()
+    return api.getItems({
+      ...(userId ? { UserId: userId } : {}),
+      Recursive: false,
+      ParentId: library.Id,
+      SortBy: sortBy,
+      SortOrder: sortOrder,
+      StartIndex: startIndex,
+      Limit: PAGE_SIZE,
+      Fields: BROWSE_FIELDS,
+      IncludeItemTypes: includeTypesForLibrary(library),
+      ExcludeItemTypes: 'Folder,CollectionFolder',
+    })
+  }, [sortBy, sortOrder])
+
   const loadLibrarySections = useCallback((silent = false) => {
     const request = ++listRequest.current
     sectionRequests.current = {}
@@ -411,19 +427,7 @@ export default function MediaPage() {
     setErrorMsg('')
     setPage(0)
     mapSettledWithConcurrency(libraries, 4, async library => {
-      const userId = api.getCurrentUserId()
-      const data = await api.getItems({
-        ...(userId ? { UserId: userId } : {}),
-        Recursive: false,
-        ParentId: library.Id,
-        SortBy: sortBy,
-        SortOrder: sortOrder,
-        StartIndex: 0,
-        Limit: PAGE_SIZE,
-        Fields: BROWSE_FIELDS,
-        IncludeItemTypes: includeTypesForLibrary(library),
-        ExcludeItemTypes: 'Folder,CollectionFolder',
-      })
+      const data = await fetchLibrarySection(library, 0)
       return {
         library,
         items: data.Items || [],
@@ -454,25 +458,13 @@ export default function MediaPage() {
       .finally(() => {
         if (request === listRequest.current) setLoading(false)
       })
-  }, [libraries, counts, sortBy, sortOrder])
+  }, [libraries, counts, sortBy, sortOrder, fetchLibrarySection])
 
   async function loadLibrarySectionPage(library: Library, pageNum: number) {
     const request = (sectionRequests.current[library.Id] || 0) + 1
     sectionRequests.current[library.Id] = request
     try {
-      const userId = api.getCurrentUserId()
-      const data = await api.getItems({
-        ...(userId ? { UserId: userId } : {}),
-        Recursive: false,
-        ParentId: library.Id,
-        SortBy: sortBy,
-        SortOrder: sortOrder,
-        StartIndex: pageNum * PAGE_SIZE,
-        Limit: PAGE_SIZE,
-        Fields: BROWSE_FIELDS,
-        IncludeItemTypes: includeTypesForLibrary(library),
-        ExcludeItemTypes: 'Folder,CollectionFolder',
-      })
+      const data = await fetchLibrarySection(library, pageNum * PAGE_SIZE)
       if (sectionRequests.current[library.Id] !== request) return
       setLibrarySections(sections => sections.map(section => section.library.Id === library.Id
         ? { ...section, items: data.Items || [], total: data.TotalRecordCount || 0, page: pageNum }
@@ -566,12 +558,7 @@ export default function MediaPage() {
 
   function handleSearch(e: React.FormEvent) {
     e.preventDefault()
-    const nextParams = new URLSearchParams(searchParams)
-    nextParams.delete('parent')
-    nextParams.delete('page')
-    nextParams.delete('item')
-    nextParams.delete('detail')
-    nextParams.delete('tab')
+    const nextParams = withoutNavigationParams(searchParams)
     setNavigation([])
     setParentDetail(null)
     setSearch(searchInput)
@@ -587,12 +574,7 @@ export default function MediaPage() {
       rememberCurrentView()
       const nextLibrary = library || activeLibrary
       const nextNavigation = [...navigation, { Id: item.Id, Name: item.Name, Type: item.Type }]
-      const nextParams = new URLSearchParams(searchParams)
-      nextParams.delete('item')
-      nextParams.delete('detail')
-      nextParams.delete('tab')
-      nextParams.delete('parent')
-      nextParams.delete('page')
+      const nextParams = withoutNavigationParams(searchParams)
       if (nextLibrary) nextParams.set('library', nextLibrary.Id)
       nextNavigation.forEach(parent => nextParams.append('parent', parent.Id))
 
@@ -688,12 +670,7 @@ export default function MediaPage() {
     }
 
     const nextNavigation = index < 0 ? [] : navigation.slice(0, index + 1)
-    const nextParams = new URLSearchParams(searchParams)
-    nextParams.delete('item')
-    nextParams.delete('detail')
-    nextParams.delete('tab')
-    nextParams.delete('parent')
-    nextParams.delete('page')
+    const nextParams = withoutNavigationParams(searchParams)
     if (activeLibrary) nextParams.set('library', activeLibrary.Id)
     nextNavigation.forEach(parent => nextParams.append('parent', parent.Id))
 
@@ -743,10 +720,7 @@ export default function MediaPage() {
       <PageHeader
         title="媒体浏览"
         actions={
-          <Button variant="secondary" size="sm" onClick={handleRefresh} disabled={loading}>
-            <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
-            刷新
-          </Button>
+          <RefreshButton onClick={handleRefresh} spinning={loading} disabled={loading} />
         }
       />
 

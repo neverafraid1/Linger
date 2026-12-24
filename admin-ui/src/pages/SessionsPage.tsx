@@ -1,8 +1,8 @@
 import { useEffect, useState, useCallback } from 'react'
-import { MonitorSmartphone, Pause, Play, RefreshCw, Send, SlidersHorizontal, Square, Volume2, VolumeX } from 'lucide-react'
+import { MonitorSmartphone, Pause, Play, Send, SlidersHorizontal, Square, Volume2, VolumeX } from 'lucide-react'
 import { api, type Session } from '../api'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
+import { Button, RefreshButton } from '../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
 import { Field, Input, Textarea } from '../components/ui/input'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader } from '../components/ui/primitives'
@@ -149,10 +149,7 @@ export default function SessionsPage() {
         title="活跃会话"
         count={sessions.length}
         actions={
-          <Button variant="secondary" size="sm" onClick={loadSessions} disabled={loading}>
-            <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
-            刷新
-          </Button>
+          <RefreshButton onClick={loadSessions} spinning={loading} disabled={loading} />
         }
       />
 

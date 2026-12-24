@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Film, LoaderCircle, Search } from 'lucide-react'
 import { api, type BaseItem } from '../api'
-import { itemImageUrl } from '../lib/format'
-import SafeImage from './SafeImage'
+import ItemThumbnail from './ItemThumbnail'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog'
 import { Input } from './ui/input'
@@ -151,20 +150,7 @@ export default function MediaPickerModal({
                       disabled={saving}
                       className="h-4 w-4 accent-sky-500"
                     />
-                    <SafeImage
-                      src={
-                        item.ImageTags?.Primary
-                          ? itemImageUrl(item.Id, 'Primary', {
-                              tag: item.ImageTags.Primary,
-                              maxHeight: 64,
-                              quality: 80,
-                            })
-                          : null
-                      }
-                      alt=""
-                      className="h-12 w-8 shrink-0 rounded object-cover"
-                      fallback={<div className="h-12 w-8 shrink-0 rounded bg-subtle" />}
-                    />
+                    <ItemThumbnail item={item} quality={80} />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-sm font-medium text-ink">
                         {item.SeriesName ? `${item.SeriesName} · ${item.Name}` : item.Name}

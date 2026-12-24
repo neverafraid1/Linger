@@ -6,7 +6,6 @@ import {
   History,
   Pencil,
   Plus,
-  RefreshCw,
   Send,
   Sparkles,
   Trash2,
@@ -23,7 +22,7 @@ import {
   type WebhookDeliveryRecord,
 } from '../api'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
+import { Button, RefreshButton } from '../components/ui/button'
 import {
   Dialog,
   DialogContent,
@@ -617,10 +616,7 @@ export default function WebhooksPage() {
         icon={<History className="h-4 w-4" />}
         action={
           <div className="flex items-center gap-2">
-            <Button variant="secondary" size="sm" onClick={() => void refreshDeliveries()}>
-              <RefreshCw className="h-3.5 w-3.5" />
-              刷新
-            </Button>
+            <RefreshButton onClick={() => void refreshDeliveries()} />
             {deliveries.length > 0 && (
               <Button variant="ghost" size="sm" onClick={() => void handleClearDeliveries()}>
                 清空

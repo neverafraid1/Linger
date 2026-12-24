@@ -1,21 +1,19 @@
-import { Fragment, useEffect, useRef, useState, useCallback } from 'react'
-import { Globe, Info, Laptop, Pencil, RefreshCw, Smartphone, Trash2, Tv } from 'lucide-react'
+import { Fragment, useRef, useState } from 'react'
+import { Globe, Info, Laptop, Pencil, Smartphone, Tv } from 'lucide-react'
 import { api, type Device } from '../api'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
+import { Button, DeleteIconButton, RefreshButton } from '../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
 import { Field, Input } from '../components/ui/input'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
 import { formatDateTime, formatRelativeTime } from '../lib/format'
-import { getCachedView, setCachedView } from '../lib/viewCache'
+import { PAGE_SIZE, useCachedPage } from '../lib/useCachedPage'
 import { cn } from '../lib/utils'
 
-const PAGE_SIZE = 50
 const DEVICES_CACHE_KEY = 'page:devices'
 
-interface DevicesSnapshot {
-  items: Device[]
-  total: number
+function fetchDevices(startIndex: number, limit: number) {
+  return api.getDevices({ startIndex, limit })
 }
 
 function DeviceIcon({ appName }: { appName?: string }) {
@@ -31,54 +29,29 @@ function DeviceIcon({ appName }: { appName?: string }) {
 }
 
 export default function DevicesPage() {
-  const { confirm, toast } = useFeedback()
-  const cached = getCachedView<DevicesSnapshot>(DEVICES_CACHE_KEY)
-  const [devices, setDevices] = useState<Device[]>(() => cached?.items || [])
-  const [total, setTotal] = useState(() => cached?.total || 0)
-  const [page, setPage] = useState(0)
-  const [loading, setLoading] = useState(!cached)
-  const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
-  const [error, setError] = useState('')
+  const { confirmDelete, toast } = useFeedback()
+  const { items: devices, total, page, loading, hasLoaded, error, load, replaceItems } = useCachedPage({
+    cacheKey: DEVICES_CACHE_KEY,
+    fetchPage: fetchDevices,
+    fallbackItems: false,
+    fallbackTotal: false,
+  })
   const [editing, setEditing] = useState<Device | null>(null)
   const [detail, setDetail] = useState<Device | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [customName, setCustomName] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
-  const load = useCallback((pageNumber = 0) => {
-    setLoading(true)
-    setError('')
-    api.getDevices({ startIndex: pageNumber * PAGE_SIZE, limit: PAGE_SIZE })
-      .then(r => {
-        setDevices(r.Items)
-        setTotal(r.TotalRecordCount)
-        setPage(pageNumber)
-        setHasLoaded(true)
-        if (pageNumber === 0) {
-          setCachedView<DevicesSnapshot>(DEVICES_CACHE_KEY, { items: r.Items, total: r.TotalRecordCount })
-        }
-      })
-      .catch(e => setError(e instanceof Error ? e.message : '加载失败'))
-      .finally(() => setLoading(false))
-  }, [])
-
-  useEffect(() => { load() }, [load])
-
-  async function handleDelete(device: Device) {
-    const ok = await confirm({
+  function handleDelete(device: Device) {
+    return confirmDelete({
       title: `删除设备「${device.Name || device.Id}」`,
-      confirmLabel: '删除',
-      danger: true,
+      remove: () => api.deleteDevice(device.Id),
+      onSuccess: () => {
+        toast.success('已删除设备')
+        const nextPage = devices.length === 1 && page > 0 ? page - 1 : page
+        load(nextPage)
+      },
     })
-    if (!ok) return
-    try {
-      await api.deleteDevice(device.Id)
-      toast.success('已删除设备')
-      const nextPage = devices.length === 1 && page > 0 ? page - 1 : page
-      load(nextPage)
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : '删除失败')
-    }
   }
 
   const editSeqRef = useRef(0)
@@ -124,8 +97,7 @@ export default function DevicesPage() {
         const next = devices.map(device =>
           device.Id === editingId ? { ...device, Name: trimmed } : device,
         )
-        setDevices(next)
-        if (page === 0) setCachedView<DevicesSnapshot>(DEVICES_CACHE_KEY, { items: next, total })
+        replaceItems(next)
       }
       toast.success('已保存')
     } catch (e) {
@@ -158,10 +130,7 @@ export default function DevicesPage() {
         title="设备"
         count={total}
         actions={
-          <Button variant="secondary" size="sm" onClick={() => load(page)} disabled={loading}>
-            <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
-            刷新
-          </Button>
+          <RefreshButton onClick={() => load(page)} spinning={loading} disabled={loading} />
         }
       />
 
@@ -199,15 +168,7 @@ export default function DevicesPage() {
                 <Button variant="ghost" size="icon-sm" title="重命名" onClick={() => void openEdit(device)}>
                   <Pencil className="h-3.5 w-3.5" />
                 </Button>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="hover:text-danger hover:bg-danger-soft"
-                  title="删除"
-                  onClick={() => void handleDelete(device)}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </Button>
+                <DeleteIconButton title="删除" onClick={() => void handleDelete(device)} />
               </div>
             </div>
           ))}

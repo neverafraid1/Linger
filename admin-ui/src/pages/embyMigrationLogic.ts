@@ -5,6 +5,7 @@ import type {
   EmbyMigrationRequest,
   EmbyMigrationSummary,
 } from '../api'
+import { parseLiveIntegerDraft } from '../lib/numericInput'
 
 interface HistoryDaysOption {
   label: string
@@ -161,11 +162,7 @@ export function clampTimezoneOffset(minutes: number): number {
  * so users in negative-UTC zones can type a leading minus sign freely.
  */
 export function parseTimezoneOffsetInput(raw: string): number | null {
-  const trimmed = raw.trim()
-  if (!/^[+-]?\d+$/.test(trimmed)) return null
-  const value = Number(trimmed)
-  if (!Number.isSafeInteger(value) || value < -720 || value > 840) return null
-  return value
+  return parseLiveIntegerDraft(raw, -720, 840)
 }
 
 /**

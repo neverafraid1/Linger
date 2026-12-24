@@ -1,69 +1,24 @@
-import { useEffect, useRef, useState, useCallback, type FormEvent } from 'react'
-import { Check, Copy, KeyRound, Plus, Trash2 } from 'lucide-react'
+import { useState } from 'react'
+import { Check, Copy, KeyRound, Plus } from 'lucide-react'
 import { api, type ApiKey } from '../api'
 import { copyText } from '../clipboard'
+import CreateNameDialog from '../components/CreateNameDialog'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
-import { Field, Input } from '../components/ui/input'
+import { Button, DeleteIconButton } from '../components/ui/button'
 import { AlertBanner, Card, EmptyState, LoadingState, PageHeader } from '../components/ui/primitives'
 import { formatDateTime } from '../lib/format'
+import { useCachedList } from '../lib/useCachedList'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 
 const APIKEYS_CACHE_KEY = 'page:apikeys'
 
 export default function ApiKeysPage() {
   const { confirm, toast } = useFeedback()
-  const cached = getCachedView<ApiKey[]>(APIKEYS_CACHE_KEY)
-  const [keys, setKeys] = useState<ApiKey[]>(() => cached || [])
-  const [loading, setLoading] = useState(!cached)
-  const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
-  const [error, setError] = useState('')
+  const { items: keys, setItems: setKeys, loading, hasLoaded, error, load } = useCachedList(APIKEYS_CACHE_KEY, {
+    fetchPage: api.getApiKeys,
+  })
   const [showCreate, setShowCreate] = useState(false)
-  const [newAppName, setNewAppName] = useState('')
-  const [creating, setCreating] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
-
-  const loadSeqRef = useRef(0)
-
-  const load = useCallback(async () => {
-    const seq = ++loadSeqRef.current
-    setLoading(true)
-    setError('')
-    try {
-      const { Items } = await api.getApiKeys()
-      if (seq !== loadSeqRef.current) return
-      setKeys(Items)
-      setCachedView(APIKEYS_CACHE_KEY, Items)
-      setHasLoaded(true)
-    } catch (e) {
-      if (seq === loadSeqRef.current) setError(e instanceof Error ? e.message : '加载失败')
-    } finally {
-      if (seq === loadSeqRef.current) setLoading(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    void load()
-    return () => { loadSeqRef.current += 1 }
-  }, [load])
-
-  async function handleCreate(event: FormEvent) {
-    event.preventDefault()
-    if (!newAppName.trim()) return
-    setCreating(true)
-    try {
-      await api.createApiKey(newAppName.trim())
-      setNewAppName('')
-      setShowCreate(false)
-      toast.success('API 密钥已创建')
-      void load()
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : '创建失败')
-    } finally {
-      setCreating(false)
-    }
-  }
 
   async function handleDelete(key: ApiKey) {
     const ok = await confirm({
@@ -160,15 +115,7 @@ export default function ApiKeysPage() {
                     <td className="px-4 py-3 text-xs text-ink-muted tabular-nums">{formatDateTime(k.DateCreated)}</td>
                     <td className="px-4 py-3 text-xs text-ink-muted tabular-nums">{formatDateTime(k.DateLastActivity)}</td>
                     <td className="px-4 py-3 text-right">
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        className="hover:text-danger hover:bg-danger-soft"
-                        title="撤销"
-                        onClick={() => void handleDelete(k)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                      <DeleteIconButton title="撤销" onClick={() => void handleDelete(k)} />
                     </td>
                   </tr>
                 ))}
@@ -178,30 +125,16 @@ export default function ApiKeysPage() {
         </Card>
       )}
 
-      <Dialog open={showCreate} onOpenChange={open => { if (!open && !creating) setShowCreate(false) }}>
-        <DialogContent className="w-[min(420px,calc(100vw-32px))]">
-          <DialogHeader>
-            <DialogTitle>新建 API 密钥</DialogTitle>
-          </DialogHeader>
-          <form onSubmit={handleCreate}>
-            <Field label="应用名称">
-              <Input
-                value={newAppName}
-                onChange={e => setNewAppName(e.target.value)}
-                placeholder="例如：Infuse、MoviePilot"
-                autoFocus
-                required
-              />
-            </Field>
-            <DialogFooter>
-              <Button variant="ghost" onClick={() => setShowCreate(false)}>取消</Button>
-              <Button type="submit" variant="primary" disabled={creating || !newAppName.trim()}>
-                {creating ? '创建中...' : '创建'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <CreateNameDialog
+        open={showCreate}
+        onClose={() => setShowCreate(false)}
+        title="新建 API 密钥"
+        label="应用名称"
+        placeholder="例如：Infuse、MoviePilot"
+        successMessage="API 密钥已创建"
+        create={api.createApiKey}
+        onCreated={load}
+      />
     </div>
   )
 }

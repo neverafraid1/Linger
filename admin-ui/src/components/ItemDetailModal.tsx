@@ -6,7 +6,6 @@ import {
   RefreshCw,
   Search,
   Star,
-  Trash2,
   Tv,
   Upload,
 } from 'lucide-react'
@@ -14,7 +13,7 @@ import { api, isAdminEventsConnected, subscribeAdminEvents, type BaseItem, type 
 import { formatBytes, formatRuntime, itemImageUrl } from '../lib/format'
 import SafeImage from './SafeImage'
 import { useFeedback } from './Feedback'
-import { Button } from './ui/button'
+import { Button, DeleteIconButton } from './ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog'
 import { Field, Input } from './ui/input'
 import { AlertBanner, Badge, LoadingState } from './ui/primitives'
@@ -443,17 +442,27 @@ export default function ItemDetailModal({
     }
   }
 
-  async function handleSubtitleDownload(result: RemoteSubtitle) {
-    if (!item) return
-    setSubtitleBusy(true); setSubtitleError(''); setSubtitleMessage('')
+  async function runSubtitleMutation(mutate: () => Promise<void>, message: string, fallback: string) {
+    setSubtitleBusy(true)
+    setSubtitleError('')
+    setSubtitleMessage('')
     try {
-      await api.downloadRemoteSubtitle(item.Id, result.Id)
-      await refreshSubtitles('字幕已下载并添加到媒体信息')
+      await mutate()
+      await refreshSubtitles(message)
     } catch (error) {
-      setSubtitleError(error instanceof Error ? error.message : '字幕下载失败')
+      setSubtitleError(error instanceof Error ? error.message : fallback)
     } finally {
       setSubtitleBusy(false)
     }
+  }
+
+  async function handleSubtitleDownload(result: RemoteSubtitle) {
+    if (!item) return
+    await runSubtitleMutation(
+      () => api.downloadRemoteSubtitle(item.Id, result.Id),
+      '字幕已下载并添加到媒体信息',
+      '字幕下载失败',
+    )
   }
 
   async function handleSubtitleUpload(event: ChangeEvent<HTMLInputElement>) {
@@ -461,30 +470,18 @@ export default function ItemDetailModal({
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
-    setSubtitleBusy(true); setSubtitleError(''); setSubtitleMessage('')
-    try {
-      await api.uploadSubtitle(item.Id, file, subtitleLanguage)
-      await refreshSubtitles('字幕已上传并添加到媒体信息')
-    } catch (error) {
-      setSubtitleError(error instanceof Error ? error.message : '字幕上传失败')
-    } finally {
-      setSubtitleBusy(false)
-    }
+    await runSubtitleMutation(
+      () => api.uploadSubtitle(item.Id, file, subtitleLanguage),
+      '字幕已上传并添加到媒体信息',
+      '字幕上传失败',
+    )
   }
 
   async function handleSubtitleDelete(index?: number) {
     if (!item || index === undefined) return
     const ok = await confirm({ title: '删除外部字幕', confirmLabel: '删除', danger: true })
     if (!ok) return
-    setSubtitleBusy(true); setSubtitleError(''); setSubtitleMessage('')
-    try {
-      await api.deleteSubtitle(item.Id, index)
-      await refreshSubtitles('字幕已删除')
-    } catch (error) {
-      setSubtitleError(error instanceof Error ? error.message : '字幕删除失败')
-    } finally {
-      setSubtitleBusy(false)
-    }
+    await runSubtitleMutation(() => api.deleteSubtitle(item.Id, index), '字幕已删除', '字幕删除失败')
   }
 
   const tagline = item?.TagLine || item?.Tagline || item?.Taglines?.[0]
@@ -741,16 +738,11 @@ export default function ItemDetailModal({
                               </div>
                             </div>
                             {isAdmin && stream.IsExternal && (
-                              <Button
-                                variant="ghost"
-                                size="icon-sm"
-                                className="hover:text-danger hover:bg-danger-soft"
+                              <DeleteIconButton
                                 title="删除外部字幕"
                                 onClick={() => void handleSubtitleDelete(stream.Index)}
                                 disabled={subtitleBusy}
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </Button>
+                              />
                             )}
                           </div>
                         ))}

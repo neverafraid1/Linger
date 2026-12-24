@@ -118,30 +118,9 @@ const navGroups: NavGroup[] = [
 ]
 
 const ROUTE_TITLES: Record<string, string> = {
-  '/dashboard': '控制台',
-  '/playback-stats': '播放统计',
-  '/home': '首页',
-  '/media': '媒体浏览',
-  '/collections': '合集',
-  '/playlists': '播放列表',
+  ...Object.fromEntries(navGroups.flatMap(group => group.items.map(({ to, label }) => [to, label]))),
   '/search': '搜索',
   '/library-display': '媒体库显示',
-  '/libraries': '媒体库',
-  '/enhancements': '媒体增强',
-  '/clouddrive': 'CloudDrive2',
-  '/webhooks': 'Webhooks',
-  '/trakt': 'Trakt',
-  '/ducklog': 'DuckLog',
-  '/metadata': '元数据',
-  '/users': '用户',
-  '/sessions': '活跃会话',
-  '/devices': '设备',
-  '/tasks': '计划任务',
-  '/logs': '日志',
-  '/activity': '活动',
-  '/apikeys': 'API 密钥',
-  '/emby-migration': 'Emby 迁移',
-  '/settings': '系统设置',
 }
 
 export default function Layout() {

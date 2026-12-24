@@ -187,46 +187,6 @@ export const DEFAULT_LIBRARY_OPTIONS: LibraryOptions = {
   TypeOptions: [],
 }
 
-// 按内容类型的默认 TypeOptions
-export const DEFAULT_TYPE_OPTIONS: Record<string, TypeOption[]> = {
-  movies: [
-    {
-      Type: 'Movie',
-      MetadataFetchers: ['TheMovieDb', 'TheTVDB'],
-      MetadataFetcherOrder: [],
-      ImageFetchers: ['TheMovieDb', 'FanArt', 'TheTVDB'],
-      ImageFetcherOrder: [],
-      ImageOptions: [],
-    },
-  ],
-  tvshows: [
-    {
-      Type: 'Series',
-      MetadataFetchers: ['TheMovieDb', 'TheTVDB'],
-      MetadataFetcherOrder: [],
-      ImageFetchers: ['TheMovieDb', 'FanArt', 'TheTVDB'],
-      ImageFetcherOrder: [],
-      ImageOptions: [],
-    },
-    {
-      Type: 'Season',
-      MetadataFetchers: ['TheMovieDb', 'TheTVDB'],
-      MetadataFetcherOrder: [],
-      ImageFetchers: ['TheMovieDb', 'TheTVDB', 'FanArt'],
-      ImageFetcherOrder: [],
-      ImageOptions: [],
-    },
-    {
-      Type: 'Episode',
-      MetadataFetchers: ['TheMovieDb', 'TheTVDB'],
-      MetadataFetcherOrder: [],
-      ImageFetchers: ['TheMovieDb', 'TheTVDB'],
-      ImageFetcherOrder: [],
-      ImageOptions: [],
-    },
-  ],
-}
-
 export const DEFAULT_IMAGE_OPTIONS_BY_TYPE: Record<string, ImageOption[]> = {
   Movie: [
     { Type: 'Primary', Limit: 1, MinWidth: 0 },
@@ -287,6 +247,22 @@ export const IMAGE_FETCHERS: Record<string, Record<string, string[]>> = {
     Season: ['TheMovieDb', 'TheTVDB', 'FanArt'],
     Episode: ['TheMovieDb', 'TheTVDB'],
   },
+}
+
+function defaultTypeOptions(collection: string): TypeOption[] {
+  return Object.entries(METADATA_FETCHERS[collection]).map(([type, fetchers]) => ({
+    Type: type,
+    MetadataFetchers: [...fetchers],
+    MetadataFetcherOrder: [],
+    ImageFetchers: [...IMAGE_FETCHERS[collection][type]],
+    ImageFetcherOrder: [],
+    ImageOptions: [],
+  }))
+}
+
+export const DEFAULT_TYPE_OPTIONS: Record<string, TypeOption[]> = {
+  movies: defaultTypeOptions('movies'),
+  tvshows: defaultTypeOptions('tvshows'),
 }
 
 export const LOCAL_METADATA_READERS = ['Nfo']

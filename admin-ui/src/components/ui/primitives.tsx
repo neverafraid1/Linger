@@ -43,6 +43,26 @@ export function Card({ className, children }: { className?: string; children: Re
   )
 }
 
+export function StatCard({
+  label, value, icon: Icon,
+}: {
+  label: string
+  value: string
+  icon: ComponentType<{ className?: string }>
+}) {
+  return (
+    <Card className="flex items-center justify-between p-4">
+      <div>
+        <div className="text-xs text-ink-muted">{label}</div>
+        <div className="mt-1 text-2xl font-bold tracking-tight text-ink tabular-nums">{value}</div>
+      </div>
+      <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent-soft text-accent">
+        <Icon className="h-4 w-4" />
+      </div>
+    </Card>
+  )
+}
+
 export function SectionCard({
   title,
   icon,

@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Film, RefreshCw, Star } from 'lucide-react'
+import { Film, Star } from 'lucide-react'
 import { api, type BaseItem } from '../api'
 import { formatRuntime, itemImageUrl } from '../lib/format'
 import ItemDetailModal from '../components/ItemDetailModal'
 import SafeImage from '../components/SafeImage'
-import { Button } from '../components/ui/button'
+import { Button, RefreshButton } from '../components/ui/button'
 import { AlertBanner, Card, EmptyState, LoadingState } from '../components/ui/primitives'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
@@ -73,51 +73,29 @@ function progressPercent(item: BaseItem) {
   return Math.min(100, Math.max(0, percent))
 }
 
-function MediaPoster({ item, onOpen }: { item: BaseItem; onOpen: OpenItemHandler }) {
-  const image = posterUrl(item)
+function MediaTile({ item, onOpen, landscape }: {
+  item: BaseItem
+  onOpen: OpenItemHandler
+  landscape: boolean
+}) {
+  const image = landscape ? backdropUrl(item, 720) : posterUrl(item)
   const progress = progressPercent(item)
   return (
     <button
       type="button"
       onClick={() => onOpen(item)}
       title={item.Name}
-      className="group w-[144px] sm:w-[156px] shrink-0 text-left focus:outline-none"
+      className={cn(
+        'group',
+        landscape ? 'w-[260px] sm:w-[296px]' : 'w-[144px] sm:w-[156px]',
+        'shrink-0 text-left focus:outline-none',
+      )}
     >
-      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg border border-line bg-subtle transition-all duration-150 group-hover:-translate-y-0.5 group-hover:border-accent group-hover:shadow-lg">
-        <SafeImage
-          src={image}
-          alt={item.Name}
-          loading="lazy"
-          className="h-full w-full object-cover"
-          fallback={
-            <div className="flex h-full w-full items-center justify-center p-3 text-center text-xs font-medium text-ink-faint">
-              {item.Name}
-            </div>
-          }
-        />
-        {progress > 0 && (
-          <div className="absolute inset-x-0 bottom-0 h-1 bg-black/55">
-            <div className="h-full bg-accent" style={{ width: `${progress}%` }} />
-          </div>
-        )}
-      </div>
-      <div className="mt-2 truncate text-[13px] font-medium text-ink">{item.Name}</div>
-      <div className="truncate text-[11.5px] text-ink-muted">{itemSubtitle(item)}</div>
-    </button>
-  )
-}
-
-function LandscapeTile({ item, onOpen }: { item: BaseItem; onOpen: OpenItemHandler }) {
-  const image = backdropUrl(item, 720)
-  const progress = progressPercent(item)
-  return (
-    <button
-      type="button"
-      onClick={() => onOpen(item)}
-      title={item.Name}
-      className="group w-[260px] sm:w-[296px] shrink-0 text-left focus:outline-none"
-    >
-      <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-line bg-subtle transition-all duration-150 group-hover:-translate-y-0.5 group-hover:border-accent group-hover:shadow-lg">
+      <div className={cn(
+        'relative',
+        landscape ? 'aspect-video' : 'aspect-[2/3]',
+        'w-full overflow-hidden rounded-lg border border-line bg-subtle transition-all duration-150 group-hover:-translate-y-0.5 group-hover:border-accent group-hover:shadow-lg',
+      )}>
         <SafeImage
           src={image}
           alt={item.Name}
@@ -136,7 +114,7 @@ function LandscapeTile({ item, onOpen }: { item: BaseItem; onOpen: OpenItemHandl
         )}
       </div>
       <div className="mt-2 truncate text-[13px] font-medium text-ink">
-        {item.SeriesName ? `${item.SeriesName} · ${item.Name}` : item.Name}
+        {landscape && item.SeriesName ? `${item.SeriesName} · ${item.Name}` : item.Name}
       </div>
       <div className="truncate text-[11.5px] text-ink-muted">{itemSubtitle(item)}</div>
     </button>
@@ -159,13 +137,9 @@ function MediaRow({
     <section className="space-y-3">
       <h2 className="text-[15px] font-semibold tracking-tight text-ink">{title}</h2>
       <div className="flex gap-3.5 overflow-x-auto pb-2">
-        {items.map(item =>
-          landscape ? (
-            <LandscapeTile key={item.Id} item={item} onOpen={onOpen} />
-          ) : (
-            <MediaPoster key={item.Id} item={item} onOpen={onOpen} />
-          ),
-        )}
+        {items.map(item => (
+          <MediaTile key={item.Id} item={item} onOpen={onOpen} landscape={landscape} />
+        ))}
       </div>
     </section>
   )
@@ -173,14 +147,9 @@ function MediaRow({
 
 export default function HomePage() {
   const navigate = useNavigate()
-  const cached = getCachedView<HomeSnapshot>(HOME_CACHE_KEY)
-  const [views, setViews] = useState<BaseItem[]>(() => cached?.views || [])
-  const [resume, setResume] = useState<BaseItem[]>(() => cached?.resume || [])
-  const [nextUp, setNextUp] = useState<BaseItem[]>(() => cached?.nextUp || [])
-  const [latest, setLatest] = useState<BaseItem[]>(() => cached?.latest || [])
-  const [movies, setMovies] = useState<BaseItem[]>(() => cached?.movies || [])
-  const [series, setSeries] = useState<BaseItem[]>(() => cached?.series || [])
-  const [hasLoaded, setHasLoaded] = useState(() => Boolean(cached))
+  const [snapshot, setSnapshot] = useState<HomeSnapshot | undefined>(() => getCachedView<HomeSnapshot>(HOME_CACHE_KEY))
+  const hasLoaded = snapshot !== undefined
+  const { views = [], resume = [], nextUp = [], latest = [], movies = [], series = [] } = snapshot ?? {}
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
   const [warning, setWarning] = useState('')
@@ -207,7 +176,7 @@ export default function HomePage() {
         api.getItems({ UserId: userId, Recursive: true, IncludeItemTypes: 'Movie', SortBy: 'DateCreated', SortOrder: 'Descending', Limit: 24, Fields: ITEM_FIELDS }),
         api.getItems({ UserId: userId, Recursive: true, IncludeItemTypes: 'Series', SortBy: 'SortName', SortOrder: 'Ascending', Limit: 24, Fields: ITEM_FIELDS }),
       ])
-      const snapshot: HomeSnapshot = {
+      const next: HomeSnapshot = {
         views: viewsResult.Items || [],
         resume: resumeResult.Items || [],
         nextUp: nextUpResult.Items || [],
@@ -215,14 +184,8 @@ export default function HomePage() {
         movies: movieResult.Items || [],
         series: seriesResult.Items || [],
       }
-      setViews(snapshot.views)
-      setResume(snapshot.resume)
-      setNextUp(snapshot.nextUp)
-      setLatest(snapshot.latest)
-      setMovies(snapshot.movies)
-      setSeries(snapshot.series)
-      setCachedView(HOME_CACHE_KEY, snapshot)
-      setHasLoaded(true)
+      setSnapshot(next)
+      setCachedView(HOME_CACHE_KEY, next)
       if (partialFailures.length > 0) {
         setWarning(`部分栏目加载失败：${partialFailures.join('、')}`)
       }
@@ -307,10 +270,12 @@ export default function HomePage() {
         <section className="space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-[15px] font-semibold tracking-tight text-ink">媒体库</h2>
-            <Button variant="ghost" size="sm" onClick={() => void loadHome()} disabled={refreshing}>
-              <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
-              刷新
-            </Button>
+            <RefreshButton
+              variant="ghost"
+              onClick={() => void loadHome()}
+              spinning={refreshing}
+              disabled={refreshing}
+            />
           </div>
           <div className="flex gap-3 overflow-x-auto pb-1">
             {views.map(view => (

@@ -1,92 +1,39 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Film, Layers, Plus, RefreshCw, Trash2, X } from 'lucide-react'
+import { useCallback, useState } from 'react'
+import { Film, Layers, Plus, X } from 'lucide-react'
 import { api, type BaseItem } from '../api'
 import MediaPickerModal from '../components/MediaPickerModal'
-import SafeImage from '../components/SafeImage'
+import ItemThumbnail from '../components/ItemThumbnail'
 import { useFeedback } from '../components/Feedback'
-import { Button } from '../components/ui/button'
+import { Button, DeleteIconButton, RefreshButton } from '../components/ui/button'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
-import { itemImageUrl } from '../lib/format'
-import { getCachedView, invalidateViewCache, setCachedView } from '../lib/viewCache'
+import { PAGE_SIZE, useCachedPage } from '../lib/useCachedPage'
+import { useSelectedItems } from '../lib/useSelectedItems'
+import { invalidateViewCache } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 
-const PAGE_SIZE = 50
 const COLLECTIONS_CACHE_KEY = 'page:collections'
 
-interface CollectionsSnapshot {
-  items: BaseItem[]
-  total: number
-}
-
 export default function CollectionsPage() {
-  const { confirm, prompt, toast } = useFeedback()
-  const cached = getCachedView<CollectionsSnapshot>(COLLECTIONS_CACHE_KEY)
-  const [collections, setCollections] = useState<BaseItem[]>(() => cached?.items || [])
-  const selectedIdRef = useRef<string | null>(null)
+  const { confirmDelete, prompt, toast } = useFeedback()
   const [selected, setSelected] = useState<BaseItem | null>(null)
   const canManageItems = selected?.CanDelete === true
-  const [items, setItems] = useState<BaseItem[]>([])
-  const [collectionTotal, setCollectionTotal] = useState(() => cached?.total || 0)
-  const [collectionPage, setCollectionPage] = useState(0)
-  const [itemTotal, setItemTotal] = useState(0)
-  const [itemPage, setItemPage] = useState(0)
-  const [loading, setLoading] = useState(!cached)
-  const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
-  const [itemsLoading, setItemsLoading] = useState(false)
   const [showAddItems, setShowAddItems] = useState(false)
   const [pendingCollectionName, setPendingCollectionName] = useState<string | null>(null)
-  const [error, setError] = useState('')
-  const itemRequest = useRef(0)
 
-  const load = useCallback((page = 0) => {
-    setLoading(true)
-    setError('')
-    api.getCollections(page * PAGE_SIZE, PAGE_SIZE)
-      .then(result => {
-        const list = result.Items || []
-        const totalCount = result.TotalRecordCount || 0
-        setCollections(list)
-        setSelected(current => list.find(entry => entry.Id === current?.Id) ?? current)
-        setCollectionTotal(totalCount)
-        setCollectionPage(page)
-        setHasLoaded(true)
-        if (page === 0) {
-          setCachedView<CollectionsSnapshot>(COLLECTIONS_CACHE_KEY, { items: list, total: totalCount })
-        }
-      })
-      .catch(err => setError(err instanceof Error ? err.message : '读取合集失败'))
-      .finally(() => setLoading(false))
+  const reconcileSelection = useCallback((list: BaseItem[]) => {
+    setSelected(current => list.find(entry => entry.Id === current?.Id) ?? current)
   }, [])
-
-  useEffect(() => { load() }, [load])
-
-  function selectCollection(collection: BaseItem) {
-    if (selectedIdRef.current !== collection.Id) setItems([])
-    selectedIdRef.current = collection.Id
-    setSelected(collection)
-    loadItems(collection.Id, 0)
-  }
-
-  function loadItems(id: string, page: number) {
-    if (selectedIdRef.current !== id) return
-    const request = ++itemRequest.current
-    setItemsLoading(true)
-    setError('')
-    api.getCollectionItems(id, page * PAGE_SIZE, PAGE_SIZE)
-      .then(result => {
-        if (request === itemRequest.current) {
-          setItems(result.Items || [])
-          setItemTotal(result.TotalRecordCount || 0)
-          setItemPage(page)
-        }
-      })
-      .catch(err => {
-        if (request === itemRequest.current) setError(err instanceof Error ? err.message : '读取合集内容失败')
-      })
-      .finally(() => {
-        if (request === itemRequest.current) setItemsLoading(false)
-      })
-  }
+  const {
+    items: collections, total: collectionTotal, page: collectionPage, loading, hasLoaded, error, setError, load,
+  } = useCachedPage({
+    cacheKey: COLLECTIONS_CACHE_KEY,
+    fetchPage: api.getCollections,
+    errorMessage: '读取合集失败',
+    onItems: reconcileSelection,
+  })
+  const {
+    items, itemTotal, itemPage, itemsLoading, loadItems, select: selectCollection, clearSelection,
+  } = useSelectedItems<BaseItem>(setSelected, api.getCollectionItems, setError, '读取合集内容失败')
 
   async function remove(item: BaseItem) {
     if (!selected || !canManageItems) return
@@ -101,31 +48,19 @@ export default function CollectionsPage() {
     }
   }
 
-  async function removeCollection(collection: BaseItem) {
-    const ok = await confirm({
+  function removeCollection(collection: BaseItem) {
+    return confirmDelete({
       title: `删除合集「${collection.Name}」`,
       description: '不会删除媒体文件。',
-      confirmLabel: '删除',
-      danger: true,
+      remove: () => api.deleteCollection(collection.Id),
+      onSuccess: () => {
+        invalidateViewCache(['page:collections', 'page:media:'])
+        toast.success('已删除合集')
+        clearSelection(collection.Id)
+        const nextPage = collections.length === 1 && collectionPage > 0 ? collectionPage - 1 : collectionPage
+        load(nextPage)
+      },
     })
-    if (!ok) return
-    try {
-      await api.deleteCollection(collection.Id)
-      invalidateViewCache(['page:collections', 'page:media:'])
-      toast.success('已删除合集')
-      if (selectedIdRef.current === collection.Id) {
-        selectedIdRef.current = null
-        itemRequest.current += 1
-        setSelected(null)
-        setItems([])
-        setItemTotal(0)
-        setItemsLoading(false)
-      }
-      const nextPage = collections.length === 1 && collectionPage > 0 ? collectionPage - 1 : collectionPage
-      load(nextPage)
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
-    }
   }
 
   async function addItems(itemIds: string[]) {
@@ -162,10 +97,7 @@ export default function CollectionsPage() {
         count={collectionTotal}
         actions={
           <>
-            <Button variant="secondary" size="sm" onClick={() => load(collectionPage)} disabled={loading}>
-              <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
-              刷新
-            </Button>
+            <RefreshButton onClick={() => load(collectionPage)} spinning={loading} disabled={loading} />
             <Button variant="primary" onClick={() => void startCreateCollection()}>
               <Plus className="h-4 w-4" />
               新建合集
@@ -205,18 +137,13 @@ export default function CollectionsPage() {
                       )}
                     </div>
                     {collection.CanDelete === true && (
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        className="hover:text-danger hover:bg-danger-soft"
+                      <DeleteIconButton
                         title="删除"
                         onClick={event => {
                           event.stopPropagation()
                           void removeCollection(collection)
                         }}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                      />
                     )}
                   </div>
                 )
@@ -271,16 +198,7 @@ export default function CollectionsPage() {
                 ) : (
                   items.map(item => (
                     <div key={item.Id} className="flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-subtle/60">
-                      <SafeImage
-                        src={
-                          item.ImageTags?.Primary
-                            ? itemImageUrl(item.Id, 'Primary', { tag: item.ImageTags.Primary, maxHeight: 64 })
-                            : null
-                        }
-                        alt=""
-                        className="h-12 w-8 shrink-0 rounded object-cover"
-                        fallback={<div className="h-12 w-8 shrink-0 rounded bg-subtle" />}
-                      />
+                      <ItemThumbnail item={item} />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-medium text-ink">{item.Name}</div>
                         <div className="text-xs text-ink-faint">{item.Type}</div>
