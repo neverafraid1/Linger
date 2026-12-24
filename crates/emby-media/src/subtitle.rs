@@ -198,6 +198,14 @@ fn parse_cues(content: &str, from: SubtitleFormat) -> AppResult<Vec<SubtitleCue>
     }
 }
 
+fn normalize_subtitle_text(content: &str) -> String {
+    content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(content)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+}
+
 // Both SRT and WebVTT end a cue at the next blank line or end of input.
 fn read_cue_text<'a>(lines: &mut impl Iterator<Item = &'a str>) -> String {
     lines
@@ -212,11 +220,7 @@ fn read_cue_text<'a>(lines: &mut impl Iterator<Item = &'a str>) -> String {
 // ============================================================
 
 fn parse_srt(content: &str) -> AppResult<Vec<SubtitleCue>> {
-    let normalized = content
-        .strip_prefix('\u{feff}')
-        .unwrap_or(content)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let normalized = normalize_subtitle_text(content);
     let mut cues = Vec::new();
     let mut lines = normalized.lines();
 
@@ -321,11 +325,7 @@ fn render_srt(cues: &[SubtitleCue]) -> String {
 // ============================================================
 
 fn parse_vtt(content: &str) -> AppResult<Vec<SubtitleCue>> {
-    let normalized = content
-        .strip_prefix('\u{feff}')
-        .unwrap_or(content)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let normalized = normalize_subtitle_text(content);
     let mut lines = normalized.lines().peekable();
 
     if lines
@@ -499,11 +499,7 @@ const DEFAULT_ASS_EVENT_FORMAT: &[&str] = &[
 ];
 
 fn parse_ass(content: &str) -> AppResult<Vec<SubtitleCue>> {
-    let normalized = content
-        .strip_prefix('\u{feff}')
-        .unwrap_or(content)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let normalized = normalize_subtitle_text(content);
     let mut cues = Vec::new();
     let mut in_events = false;
     let mut format_indices: Vec<String> = Vec::new();

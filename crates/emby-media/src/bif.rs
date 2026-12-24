@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-use crate::{process::force_direct_media_network, strm::redact_media_urls_in_text};
+use crate::{process::media_command, strm::redact_media_urls_in_text};
 
 const DEFAULT_WIDTH: i32 = 320;
 const MIN_WIDTH: i32 = 120;
@@ -300,20 +300,17 @@ async fn probe_duration_secs(
     if cancel_rx.is_some_and(|rx| *rx.borrow()) {
         return Err(AppError::InternalError("BIF extraction cancelled".into()));
     }
-    let mut command = tokio::process::Command::new(ffprobe_path);
-    force_direct_media_network(
-        command
-            .args([
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_format",
-                input,
-            ])
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true),
-    );
+    let mut command = media_command(ffprobe_path);
+    command
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            input,
+        ])
+        .stdin(std::process::Stdio::null());
     let output = wait_command_output_cancelable(
         command,
         FFPROBE_DURATION_TIMEOUT,
@@ -351,32 +348,29 @@ async fn run_ffmpeg_thumbnail_extract(
     }
     let output_pattern = dir.join("frame_%05d.jpg");
     let filter = format!("fps=1/{interval_secs},scale={width}:-2");
-    let mut command = tokio::process::Command::new(ffmpeg_path);
-    force_direct_media_network(
-        command
-            .args([
-                "-hide_banner",
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-threads",
-                "1",
-                "-filter_threads",
-                "1",
-                "-y",
-                "-i",
-                input,
-                "-vf",
-                &filter,
-                "-q:v",
-                "5",
-            ])
-            .arg(&output_pattern)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true),
-    );
+    let mut command = media_command(ffmpeg_path);
+    command
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-y",
+            "-i",
+            input,
+            "-vf",
+            &filter,
+            "-q:v",
+            "5",
+        ])
+        .arg(&output_pattern)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
     let output = wait_command_output_cancelable(
         command,
         FFMPEG_BIF_EXTRACT_TIMEOUT,

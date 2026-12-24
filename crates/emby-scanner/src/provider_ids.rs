@@ -189,13 +189,7 @@ pub fn extract_provider_ids_from_path(
     if matches!(item_type, "Movie" | "Video")
         && let Some(direct_parent) = media_path.parent()
     {
-        let bdmv_package = direct_parent
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("stream"))
-            && direct_parent
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|name| name.eq_ignore_ascii_case("bdmv"));
+        let bdmv_package = crate::scanner::is_bdmv_stream_directory(direct_parent);
         let folder = if bdmv_package {
             direct_parent.parent().and_then(Path::parent)
         } else {

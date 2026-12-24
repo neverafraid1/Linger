@@ -1,5 +1,7 @@
 //! Process helpers for media subprocesses.
 
+use std::ffi::OsStr;
+
 /// Proxy-related environment variables that media subprocesses must not inherit.
 pub const MEDIA_PROXY_ENV_VARS: [&str; 8] = [
     "HTTP_PROXY",
@@ -26,14 +28,20 @@ pub fn force_direct_media_network(
     command
 }
 
+/// Start with direct media networking and terminate the child if its owner is dropped.
+pub fn media_command(path: impl AsRef<OsStr>) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(path);
+    force_direct_media_network(&mut command).kill_on_drop(true);
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn direct_media_network_strips_proxy_variables() {
-        let mut command = tokio::process::Command::new("ffmpeg");
-        force_direct_media_network(&mut command);
+        let command = media_command("ffmpeg");
         let environment: std::collections::HashMap<_, _> = command
             .as_std()
             .get_envs()

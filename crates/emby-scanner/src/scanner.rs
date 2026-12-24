@@ -12,7 +12,7 @@ use emby_core::error::AppResult;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::debug;
 
-use crate::formats::{is_media_file, is_nfo_file, is_subtitle_file};
+use crate::formats::{is_media_file, is_nfo_file, is_strm_file, is_subtitle_file};
 
 /// A discovered media file with associated metadata files.
 #[derive(Debug, Clone)]
@@ -184,13 +184,7 @@ async fn classify_file(
         }
     }
     if is_media_file(&path) {
-        if options.sample_ignore_size > 0
-            && !path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
-            && is_sample_media_path(&path)
-        {
+        if options.sample_ignore_size > 0 && !is_strm_file(&path) && is_sample_media_path(&path) {
             let meta = traversal_io(timeout, entry.metadata()).await?;
             if meta.len() < options.sample_ignore_size {
                 debug!(
@@ -670,7 +664,7 @@ fn normalized_ignored_extensions(options: &ScanOptions) -> HashSet<String> {
         .collect()
 }
 
-fn is_bdmv_stream_directory(path: &Path) -> bool {
+pub(crate) fn is_bdmv_stream_directory(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("stream"))

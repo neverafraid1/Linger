@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use emby_core::error::{AppError, AppResult};
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, Response};
+use serde::de::DeserializeOwned;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 /// Validate that a provider external identifier is strictly ASCII digits so
@@ -125,6 +127,37 @@ pub(crate) fn classify_upstream_parse_error(
     AppError::BadGateway(format!("{provider_name} 返回了无效的响应数据"))
 }
 
+pub(crate) async fn acquire_provider_permit<'a>(
+    provider: &str,
+    semaphore: &'a Semaphore,
+) -> AppResult<SemaphorePermit<'a>> {
+    semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::ServiceUnavailable(format!("{provider} 并发限流队列暂不可用")))
+}
+
+/// Leave the status available for TVDB's single retry on an expired token.
+pub(crate) async fn send_request(provider: &str, request: RequestBuilder) -> AppResult<Response> {
+    request
+        .send()
+        .await
+        .map_err(|error| classify_upstream_request_error(provider, error))
+}
+
+pub(crate) async fn decode_json<T: DeserializeOwned>(
+    provider: &str,
+    response: Response,
+) -> AppResult<T> {
+    if !response.status().is_success() {
+        return Err(classify_upstream_http_status(provider, response.status()));
+    }
+    response
+        .json()
+        .await
+        .map_err(|error| classify_upstream_parse_error(provider, error))
+}
+
 /// Build or reuse a 30s metadata HTTP client, falling back to a direct
 /// connection if the configured proxy URL is invalid.
 pub(crate) fn metadata_http_client(proxy_url: Option<&str>, provider_name: &str) -> Client {
@@ -132,6 +165,11 @@ pub(crate) fn metadata_http_client(proxy_url: Option<&str>, provider_name: &str)
         tracing::warn!(%error, "Invalid metadata proxy; {provider_name} will connect directly");
         shared_http_client(None, Duration::from_secs(30)).unwrap_or_else(|_| Client::new())
     })
+}
+
+pub(crate) fn provider_year(year: Option<&str>, date: Option<&str>) -> Option<i32> {
+    year.and_then(|year| year.parse().ok())
+        .or_else(|| date?.split('-').next()?.parse().ok())
 }
 
 pub(crate) fn normalized_search_key(value: &str) -> String {
@@ -376,6 +414,14 @@ pub trait MetadataProvider: Send + Sync {
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    #[test]
+    fn provider_year_prefers_parseable_years_and_accepts_partial_dates() {
+        assert_eq!(provider_year(Some("2022"), Some("2021-01-01")), Some(2022));
+        assert_eq!(provider_year(Some("bad"), Some("2021-01")), Some(2021));
+        assert_eq!(provider_year(None, Some("42")), Some(42));
+        assert_eq!(provider_year(Some(" 2022"), Some("unknown")), None);
+    }
 
     #[test]
     fn upstream_http_status_classification_avoids_500_and_401_logout() {

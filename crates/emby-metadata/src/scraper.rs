@@ -19,7 +19,6 @@ use emby_core::error::{AppError, AppResult};
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
 use tracing::{debug, info, warn};
-use uuid::Uuid;
 
 use crate::images::{StoredImageBlob, download_image};
 use crate::merge::{
@@ -575,16 +574,16 @@ impl ProviderBundle {
     }
 }
 
-enum LocalNfoReadOutcome {
-    Absent,
-    Loaded(Box<NfoMetadata>),
-    Failed { path: PathBuf, reason: String },
+#[derive(Default)]
+struct LocalNfo {
+    metadata: Option<MetadataResult>,
+    write_path: Option<PathBuf>,
 }
 
-impl LocalNfoReadOutcome {
-    async fn read(path: &Path) -> Self {
+impl LocalNfo {
+    async fn read_checked(path: &Path) -> Result<Option<NfoMetadata>, ()> {
         match parse_file(path).await {
-            Ok(metadata) => Self::Loaded(Box::new(metadata)),
+            Ok(metadata) => Ok(Some(metadata)),
             // Opening follows symlinks. Only a missing directory entry is safe
             // to replace with an automatically generated sidecar.
             Err(AppError::IoError(error))
@@ -593,38 +592,19 @@ impl LocalNfoReadOutcome {
                         .await
                         .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
             {
-                Self::Absent
+                Ok(None)
             }
-            Err(error) => Self::Failed {
-                path: path.to_path_buf(),
-                reason: error.to_string(),
-            },
-        }
-    }
-
-    fn checked(self) -> Result<Option<NfoMetadata>, ()> {
-        match self {
-            Self::Absent => Ok(None),
-            Self::Loaded(nfo) => Ok(Some(*nfo)),
-            Self::Failed { path, reason } => {
+            Err(error) => {
                 warn!(
                     path = %path.display(),
-                    %reason,
+                    reason = %error,
                     "Cannot read local NFO, suppressing automatic NFO write for this scrape"
                 );
                 Err(())
             }
         }
     }
-}
 
-#[derive(Default)]
-struct LocalNfo {
-    metadata: Option<MetadataResult>,
-    write_path: Option<PathBuf>,
-}
-
-impl LocalNfo {
     async fn prepare(
         media_path: Option<&Path>,
         nfo_path: Option<&Path>,
@@ -639,7 +619,7 @@ impl LocalNfo {
             None
         };
         let metadata = match source {
-            Some(path) => match LocalNfoReadOutcome::read(path).await.checked() {
+            Some(path) => match Self::read_checked(path).await {
                 Ok(metadata) => metadata.map(nfo_to_metadata_result),
                 Err(()) => return Self::default(),
             },
@@ -650,7 +630,7 @@ impl LocalNfo {
         // Validate the target even when local metadata import is disabled.
         let write_path = if save
             && let Some(path) = canonical.as_deref()
-            && (source == Some(path) || LocalNfoReadOutcome::read(path).await.checked().is_ok())
+            && (source == Some(path) || Self::read_checked(path).await.is_ok())
         {
             canonical
         } else {
@@ -881,7 +861,34 @@ struct ScrapeSession<'a> {
     provider_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
+#[derive(Default)]
+struct LocalArtwork {
+    tags: HashMap<String, String>,
+    backdrops: Vec<String>,
+    added: bool,
+}
+
 impl ScrapeSession<'_> {
+    async fn load_local_artwork(&self, item_id: i64) -> anyhow::Result<LocalArtwork> {
+        let (mut tags, mut backdrops) = existing_image_tags(self.pool, item_id).await?;
+        let before = (tags.len(), backdrops.len());
+        apply_local_images(
+            self.pool,
+            item_id,
+            self.media_type,
+            self.media_path,
+            self.local_image_paths,
+            &mut tags,
+            &mut backdrops,
+        )
+        .await;
+        Ok(LocalArtwork {
+            added: (tags.len(), backdrops.len()) != before,
+            tags,
+            backdrops,
+        })
+    }
+
     async fn reuse_by_ids(
         &mut self,
         ids: &HashMap<String, String>,
@@ -935,14 +942,9 @@ impl ScrapeSession<'_> {
                 self.tvdb_available,
             )
         {
-            apply_local_images_if_any(
-                self.pool,
-                self.item_id,
-                self.media_type,
-                self.media_path,
-                self.local_image_paths,
-            )
-            .await?;
+            if !self.local_image_paths.is_empty() {
+                self.load_local_artwork(self.item_id).await?;
+            }
             info!(
                 item_id = self.item_id,
                 "Attached canonical entity is already complete"
@@ -1046,14 +1048,9 @@ impl ScrapeSession<'_> {
             );
             return Ok(Some(ScrapeOutcome::SkippedLocked));
         }
-        apply_local_images_if_any(
-            pool,
-            bound_id,
-            self.media_type,
-            self.media_path,
-            self.local_image_paths,
-        )
-        .await?;
+        if !self.local_image_paths.is_empty() {
+            self.load_local_artwork(bound_id).await?;
+        }
         info!(
             item_id = %bound_id,
             target_entity_id = %target_row.entity_id,
@@ -1213,28 +1210,14 @@ impl ScrapeSession<'_> {
         &self,
         last_provider_error: Option<String>,
     ) -> anyhow::Result<ScrapeOutcome> {
-        let pool = self.pool;
-        let item_id = self.item_id;
         let name = self.name;
         // Without a trusted provider identity there is no safe way to join a
         // newly found file to another work. Local artwork can still be stored
         // against its provisional entity, while existing metadata & artwork
         // remain untouched even during forced refreshes.
-        let (mut image_tags_map, mut backdrop_tag_values) =
-            existing_image_tags(pool, item_id).await?;
-        let had_images = (image_tags_map.len(), backdrop_tag_values.len());
-        apply_local_images(
-            pool,
-            item_id,
-            self.media_type,
-            self.media_path,
-            self.local_image_paths,
-            &mut image_tags_map,
-            &mut backdrop_tag_values,
-        )
-        .await;
+        let artwork = self.load_local_artwork(self.item_id).await?;
         debug!("No metadata found for '{}'", name);
-        if (image_tags_map.len(), backdrop_tag_values.len()) == had_images {
+        if !artwork.added {
             return match last_provider_error {
                 Some(error) => Err(anyhow::anyhow!(error)),
                 None => Ok(ScrapeOutcome::NoMatch),
@@ -1574,26 +1557,14 @@ async fn refresh_artwork(
     // Metadata-only refreshes preserve cached artwork. For `replace_images`,
     // keep the existing DB rows intact until fresh artwork downloads succeed so
     // an upstream failure never leaves the item without posters or backdrops.
-    let (mut image_tags_map, mut backdrop_tag_values) = if options.replace_images {
-        (HashMap::new(), Vec::new())
+    let local = if options.replace_images {
+        LocalArtwork::default()
     } else {
-        existing_image_tags(pool, item_id).await?
+        session.load_local_artwork(item_id).await?
     };
-    if !options.replace_images {
-        apply_local_images(
-            pool,
-            item_id,
-            media_type,
-            session.media_path,
-            session.local_image_paths,
-            &mut image_tags_map,
-            &mut backdrop_tag_values,
-        )
-        .await;
-    }
     let mut artwork = ArtworkRefresh {
-        tags: image_tags_map,
-        backdrops: backdrop_tag_values,
+        tags: local.tags,
+        backdrops: local.backdrops,
         downloaded: HashSet::new(),
         staged: Vec::new(),
         client: build_http_client(session.proxy_url)?,
@@ -1702,20 +1673,9 @@ impl ArtworkRefresh {
         } else {
             0
         };
-        if !commit_remote_image(
-            session.pool,
-            self.entity_id,
-            session.media_path,
-            session.item_type,
-            kind,
-            index,
-            &stored,
-            image,
-            session.options,
-            &mut self.staged,
-            session.name,
-        )
-        .await
+        if !self
+            .commit_remote_image(session, kind, index, &stored, image)
+            .await
         {
             return;
         }
@@ -1724,6 +1684,50 @@ impl ArtworkRefresh {
         } else {
             self.tags.insert(kind.to_string(), stored.tag);
         }
+    }
+
+    async fn commit_remote_image(
+        &mut self,
+        session: &ScrapeSession<'_>,
+        kind: &str,
+        index: i32,
+        stored: &StoredImageBlob,
+        remote: &RemoteImageResult,
+    ) -> bool {
+        let options = session.options;
+        if options.save_artwork_into_media_folders {
+            save_local_artwork_copy(
+                session.media_path,
+                session.item_type,
+                kind,
+                index,
+                &stored.path,
+                &stored.format,
+                options.replace_images,
+            )
+            .await;
+        }
+        if options.replace_images {
+            self.staged.push(stage_image(kind, index, stored, remote));
+            return true;
+        }
+        if let Err(error) = upsert_owned_image(
+            session.pool,
+            "Entity",
+            self.entity_id,
+            kind,
+            index,
+            &stored.path,
+            &stored.tag,
+            stored.width.or(remote.width),
+            stored.height.or(remote.height),
+        )
+        .await
+        {
+            warn!("Failed to store {kind} for '{}': {error}", session.name);
+            return false;
+        }
+        true
     }
 }
 
@@ -1740,51 +1744,7 @@ fn metadata_update(
     // ── Step 5: 构建数据库更新 ────────────────────────────────────────
     let external_urls = build_external_urls(merged, media_type);
 
-    let people_arr: Vec<serde_json::Value> = merged
-        .actors
-        .iter()
-        .map(|a| {
-            let person_id = person_id(a);
-            let primary_image_tag = a.image_url.as_deref().map(stable_tag);
-            serde_json::json!({
-                "Name": a.name,
-                "Id": person_id,
-                "Role": a.role,
-                "Type": "Actor",
-                "SortOrder": a.order,
-                "PrimaryImageTag": primary_image_tag,
-                "ImageUrl": a.image_url,
-                "ProviderIds": a.provider_ids,
-            })
-        })
-        .chain(merged.directors.iter().map(|d| {
-            let person_id = person_id(d);
-            let primary_image_tag = d.image_url.as_deref().map(stable_tag);
-            serde_json::json!({
-                "Name": d.name,
-                "Id": person_id,
-                "Role": "Director",
-                "Type": "Director",
-                "PrimaryImageTag": primary_image_tag,
-                "ImageUrl": d.image_url,
-                "ProviderIds": d.provider_ids,
-            })
-        }))
-        .chain(merged.writers.iter().map(|w| {
-            let person_id = person_id(w);
-            let primary_image_tag = w.image_url.as_deref().map(stable_tag);
-            serde_json::json!({
-                "Name": w.name,
-                "Id": person_id,
-                "Role": w.role,
-                "Type": "Writer",
-                "PrimaryImageTag": primary_image_tag,
-                "ImageUrl": w.image_url,
-                "ProviderIds": w.provider_ids,
-            })
-        }))
-        .collect();
-
+    let people = people_json(merged);
     let genres_val = serde_json::to_value(&merged.genres).unwrap_or(serde_json::json!([]));
     let studios_val = serde_json::to_value(&merged.studios).unwrap_or(serde_json::json!([]));
     let tags_val = serde_json::to_value(&merged.tags).unwrap_or(serde_json::json!([]));
@@ -1798,30 +1758,7 @@ fn metadata_update(
     let locked = &existing_row.locked_fields;
     let is_locked = |field: &str| is_metadata_field_locked(locked, field);
     let extra_data = metadata_extra_data(merged, is_locked("ProductionLocations"));
-    let existing_overview_empty = existing_row
-        .overview
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .is_empty();
-    let existing_tagline_empty = existing_row
-        .tagline
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .is_empty();
-    let existing_official_rating_empty = existing_row
-        .official_rating
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .is_empty();
-    let existing_original_title_empty = existing_row
-        .original_title
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .is_empty();
+    let can_update = |missing: bool| !options.fill_missing_only || missing;
     let existing_json_array_empty =
         |value: &serde_json::Value| value.as_array().is_none_or(Vec::is_empty);
 
@@ -1849,70 +1786,22 @@ fn metadata_update(
             .or_else(|| resolved_name.as_ref().map(|t| t.to_lowercase()))
     };
 
-    let resolved_original_title = if is_locked("OriginalTitle")
-        || (options.fill_missing_only && !existing_original_title_empty)
-    {
-        None
-    } else {
-        merged.original_title.clone()
-    };
-
-    let resolved_overview =
-        if is_locked("Overview") || (options.fill_missing_only && !existing_overview_empty) {
-            None
-        } else {
-            merged.overview.clone()
-        };
-
-    let resolved_tagline =
-        if is_locked("Tagline") || (options.fill_missing_only && !existing_tagline_empty) {
-            None
-        } else {
-            merged.tagline.clone()
-        };
-
-    let resolved_official_rating = if is_locked("OfficialRating")
-        || (options.fill_missing_only && !existing_official_rating_empty)
-    {
-        None
-    } else {
-        merged.official_rating.clone()
-    };
-
-    let resolved_community_rating = if is_locked("CommunityRating")
-        || (options.fill_missing_only && existing_row.community_rating.is_some())
-    {
-        None
-    } else {
-        merged.community_rating
-    };
-
-    let resolved_production_year =
-        if options.fill_missing_only && existing_row.production_year.is_some() {
-            None
-        } else {
-            merged.year
-        };
-
-    let resolved_premiere_date =
-        if options.fill_missing_only && existing_row.premiere_date.is_some() {
-            None
-        } else {
-            premiere_date
-        };
-
-    let resolved_end_date = if options.fill_missing_only && existing_row.end_date.is_some() {
-        None
-    } else {
-        end_date
-    };
-
     let resolved_run_time_ticks = if is_locked("Runtime") || existing_row.run_time_ticks.is_some() {
         None
     } else {
         run_time_ticks
     };
 
+    let choose_text = |field: &str, existing: &Option<String>, incoming: &Option<String>| {
+        let missing = existing
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty());
+        if !is_locked(field) && can_update(missing) {
+            incoming.clone()
+        } else {
+            None
+        }
+    };
     let choose_array = |field: &str, existing: &serde_json::Value, incoming: serde_json::Value| {
         if is_locked(field) {
             return None;
@@ -1928,11 +1817,7 @@ fn metadata_update(
         Some(incoming)
     };
 
-    let resolved_people = choose_array(
-        "Cast",
-        &existing_row.people,
-        serde_json::Value::Array(people_arr),
-    );
+    let resolved_people = choose_array("Cast", &existing_row.people, people);
     let resolved_genres = choose_array("Genres", &existing_row.genres, genres_val);
     let resolved_studios = choose_array("Studios", &existing_row.studios, studios_val);
     let resolved_tags = choose_array("Tags", &existing_row.tags, tags_val);
@@ -1944,15 +1829,27 @@ fn metadata_update(
     };
     MediaItemUpdate {
         name: resolved_name,
-        original_title: resolved_original_title,
+        original_title: choose_text(
+            "OriginalTitle",
+            &existing_row.original_title,
+            &merged.original_title,
+        ),
         sort_name: resolved_sort_name,
-        overview: resolved_overview,
-        tagline: resolved_tagline,
-        production_year: resolved_production_year,
-        community_rating: resolved_community_rating,
-        official_rating: resolved_official_rating,
-        premiere_date: resolved_premiere_date,
-        end_date: resolved_end_date,
+        overview: choose_text("Overview", &existing_row.overview, &merged.overview),
+        tagline: choose_text("Tagline", &existing_row.tagline, &merged.tagline),
+        production_year: merged
+            .year
+            .filter(|_| can_update(existing_row.production_year.is_none())),
+        community_rating: merged.community_rating.filter(|_| {
+            !is_locked("CommunityRating") && can_update(existing_row.community_rating.is_none())
+        }),
+        official_rating: choose_text(
+            "OfficialRating",
+            &existing_row.official_rating,
+            &merged.official_rating,
+        ),
+        premiere_date: premiere_date.filter(|_| can_update(existing_row.premiere_date.is_none())),
+        end_date: end_date.filter(|_| can_update(existing_row.end_date.is_none())),
         run_time_ticks: resolved_run_time_ticks,
         index_number: index_number
             .filter(|_| !options.fill_missing_only || existing_row.index_number.is_none()),
@@ -2077,11 +1974,8 @@ async fn persist_person_stubs(
         if person.name.trim().is_empty() {
             continue;
         }
-        let Some(identity_key) = person_id(person) else {
-            continue;
-        };
         unique_people
-            .entry(identity_key)
+            .entry(person_id(person))
             .or_insert_with(|| person.clone());
     }
 
@@ -2629,54 +2523,6 @@ fn build_external_urls(meta: &MetadataResult, media_type: MediaType) -> serde_js
     serde_json::Value::Array(urls)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn commit_remote_image(
-    pool: &PgPool,
-    image_entity_id: i64,
-    media_path: Option<&Path>,
-    item_type: &str,
-    image_type: &str,
-    image_index: i32,
-    stored: &StoredImageBlob,
-    remote: &RemoteImageResult,
-    options: &ScrapeOptions,
-    staged_images: &mut Vec<StagedImage>,
-    name: &str,
-) -> bool {
-    if options.save_artwork_into_media_folders {
-        save_local_artwork_copy(
-            media_path,
-            item_type,
-            image_type,
-            image_index,
-            &stored.path,
-            &stored.format,
-            options.replace_images,
-        )
-        .await;
-    }
-    if options.replace_images {
-        staged_images.push(stage_image(image_type, image_index, stored, remote));
-        true
-    } else if let Err(error) = upsert_image(
-        pool,
-        image_entity_id,
-        image_type,
-        image_index,
-        &stored.path,
-        &stored.tag,
-        stored.width.or(remote.width),
-        stored.height.or(remote.height),
-    )
-    .await
-    {
-        warn!("Failed to store {image_type} for '{}': {error}", name);
-        false
-    } else {
-        true
-    }
-}
-
 /// 从合并后的 MetadataResult 构建 NfoWriteData
 fn build_nfo_data(meta: &MetadataResult, item_type: &str) -> NfoWriteData {
     let actors: Vec<NfoWriteActor> = meta
@@ -2727,18 +2573,47 @@ fn build_http_client(proxy_url: Option<&str>) -> anyhow::Result<reqwest::Client>
         .map_err(|error| anyhow::anyhow!("Build HTTP client failed: {error}"))
 }
 
-fn person_id(person: &PersonInfo) -> Option<String> {
+fn people_json(metadata: &MetadataResult) -> serde_json::Value {
+    let mut credits = Vec::with_capacity(
+        metadata.actors.len() + metadata.directors.len() + metadata.writers.len(),
+    );
+    for (kind, people) in [
+        ("Actor", &metadata.actors),
+        ("Director", &metadata.directors),
+        ("Writer", &metadata.writers),
+    ] {
+        for person in people {
+            let role = if kind == "Director" {
+                Some("Director")
+            } else {
+                person.role.as_deref()
+            };
+            let mut credit = serde_json::json!({
+                "Name": person.name,
+                "Id": person_id(person),
+                "Role": role,
+                "Type": kind,
+            });
+            if kind == "Actor" {
+                credit["SortOrder"] = serde_json::json!(person.order);
+            }
+            let primary_image_tag = person.image_url.as_deref().map(stable_tag);
+            credit["PrimaryImageTag"] = serde_json::json!(primary_image_tag);
+            credit["ImageUrl"] = serde_json::json!(person.image_url);
+            credit["ProviderIds"] = serde_json::json!(person.provider_ids);
+            credits.push(credit);
+        }
+    }
+    serde_json::Value::Array(credits)
+}
+
+fn person_id(person: &PersonInfo) -> String {
     provider_id(&person.provider_ids, "Tmdb")
         .map(|id| format!("tmdb-person-{id}"))
         .or_else(|| {
             provider_id(&person.provider_ids, "TvdbPerson").map(|id| format!("tvdb-person-{id}"))
         })
-        .or_else(|| {
-            Some(format!(
-                "person-{}",
-                stable_tag(&person.name.trim().to_lowercase())
-            ))
-        })
+        .unwrap_or_else(|| format!("person-{}", stable_tag(&person.name.trim().to_lowercase())))
 }
 
 fn stable_tag(value: &str) -> String {
@@ -2784,8 +2659,10 @@ async fn apply_local_images(
             continue;
         }
         let tag = compute_tag(path).await;
-        if let Err(error) =
-            upsert_image(pool, entity_id, image_type, 0, path, &tag, None, None).await
+        if let Err(error) = upsert_owned_image(
+            pool, "Entity", entity_id, image_type, 0, path, &tag, None, None,
+        )
+        .await
         {
             warn!("Failed to store local {image_type} image for item {item_id}: {error}");
             continue;
@@ -3044,12 +2921,7 @@ async fn parent_has_multiple_videos(media_path: &Path) -> bool {
     };
     let mut video_count = 0usize;
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        let is_strm = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
-        if is_strm || emby_scanner::formats::is_video_file(&path) {
+        if emby_scanner::formats::is_media_file(&entry.path()) {
             video_count += 1;
             if video_count >= 2 {
                 return true;
@@ -3115,7 +2987,13 @@ async fn save_local_artwork_copy(
 async fn write_artwork_copy(dest: &Path, bytes: &[u8], overwrite: bool) {
     use tokio::io::AsyncWriteExt;
     if overwrite {
-        overwrite_artwork_copy(dest, bytes).await;
+        if let Err(error) = emby_scanner::atomic_write_bytes(dest, bytes, "artwork").await {
+            warn!(
+                dest = %dest.display(),
+                %error,
+                "Cannot overwrite local artwork copy alongside media file"
+            );
+        }
         return;
     }
     // Atomic no-clobber write avoids concurrent race conditions when sibling
@@ -3144,38 +3022,6 @@ async fn write_artwork_copy(dest: &Path, bytes: &[u8], overwrite: bool) {
                 "Cannot save local artwork copy alongside media file"
             );
         }
-    }
-}
-
-async fn overwrite_artwork_copy(dest: &Path, bytes: &[u8]) {
-    use tokio::io::AsyncWriteExt;
-    let file_name = dest
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("artwork");
-    let temp_path = dest.with_file_name(format!(
-        ".{file_name}.linlang-{}.tmp",
-        Uuid::new_v4().simple()
-    ));
-    let write_result = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .await?;
-        file.write_all(bytes).await?;
-        file.flush().await?;
-        drop(file);
-        tokio::fs::rename(&temp_path, dest).await
-    }
-    .await;
-    if let Err(error) = write_result {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        warn!(
-            dest = %dest.display(),
-            %error,
-            "Cannot overwrite local artwork copy alongside media file"
-        );
     }
 }
 
@@ -3392,35 +3238,23 @@ async fn hierarchy_provider_key(
     media_type: MediaType,
     provider_key: &str,
 ) -> anyhow::Result<Option<String>> {
-    let hierarchy = match media_type {
-        MediaType::Season => sqlx::query_as::<_, (serde_json::Value, Option<i32>)>(
-            r#"SELECT series_entity.provider_ids, item_entity.index_number
-                   FROM media_versions item_version
-                   JOIN media_entities item_entity ON item_entity.id = item_version.entity_id
-                   JOIN media_versions series_version ON series_version.id = item_entity.series_id
-                   JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
-                   WHERE item_version.id = $1"#,
-        )
-        .bind(item_id)
-        .fetch_optional(pool)
-        .await?
-        .map(|(provider_ids, season)| (provider_ids, season, None)),
-        MediaType::Episode => {
-            sqlx::query_as::<_, (serde_json::Value, Option<i32>, Option<i32>)>(
-                r#"SELECT series_entity.provider_ids, item_entity.parent_index_number, item_entity.index_number
-                   FROM media_versions item_version
-                   JOIN media_entities item_entity ON item_entity.id = item_version.entity_id
-                   JOIN media_versions series_version ON series_version.id = item_entity.series_id
-                   JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
-                   WHERE item_version.id = $1"#,
-            )
-            .bind(item_id)
-            .fetch_optional(pool)
-            .await?
-        }
-        _ => None,
-    };
-    let Some((provider_ids, season_number, episode_number)) = hierarchy else {
+    if !matches!(media_type, MediaType::Season | MediaType::Episode) {
+        return Ok(None);
+    }
+    let hierarchy = sqlx::query_as::<_, (serde_json::Value, Option<i32>, Option<i32>)>(
+        r#"SELECT series_entity.provider_ids,
+                  item_entity.parent_index_number,
+                  item_entity.index_number
+           FROM media_versions item_version
+           JOIN media_entities item_entity ON item_entity.id = item_version.entity_id
+           JOIN media_versions series_version ON series_version.id = item_entity.series_id
+           JOIN media_entities series_entity ON series_entity.id = series_version.entity_id
+           WHERE item_version.id = $1"#,
+    )
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((provider_ids, parent_index, index)) = hierarchy else {
         return Ok(None);
     };
     let ids = provider_ids_json_to_map(&provider_ids);
@@ -3428,9 +3262,9 @@ async fn hierarchy_provider_key(
         return Ok(None);
     };
     Ok(match media_type {
-        MediaType::Season => season_number.map(|season| format!("{series_id}:{season}")),
-        MediaType::Episode => season_number
-            .zip(episode_number)
+        MediaType::Season => index.map(|season| format!("{series_id}:{season}")),
+        MediaType::Episode => parent_index
+            .zip(index)
             .map(|(season, episode)| format!("{series_id}:{season}:{episode}")),
         _ => None,
     })
@@ -3447,30 +3281,6 @@ fn provider_ids_json_to_map(value: &serde_json::Value) -> HashMap<String, String
         }
     }
     ids
-}
-
-async fn apply_local_images_if_any(
-    pool: &PgPool,
-    item_id: i64,
-    media_type: MediaType,
-    media_path: Option<&Path>,
-    local_image_paths: &[PathBuf],
-) -> anyhow::Result<()> {
-    if local_image_paths.is_empty() {
-        return Ok(());
-    }
-    let (mut image_tags_map, mut backdrop_tag_values) = existing_image_tags(pool, item_id).await?;
-    apply_local_images(
-        pool,
-        item_id,
-        media_type,
-        media_path,
-        local_image_paths,
-        &mut image_tags_map,
-        &mut backdrop_tag_values,
-    )
-    .await;
-    Ok(())
 }
 
 type EntitySearchKeyRow = (
@@ -4035,6 +3845,33 @@ mod tests {
     }
 
     #[test]
+    fn credits_preserve_group_order_roles_and_actor_only_sort_order() {
+        let person = PersonInfo {
+            name: "Alex".into(),
+            role: Some("Story".into()),
+            order: Some(2),
+            provider_ids: HashMap::from([("Tmdb".into(), "7".into())]),
+            ..Default::default()
+        };
+        let credits = super::people_json(&MetadataResult {
+            actors: vec![person.clone()],
+            directors: vec![person.clone()],
+            writers: vec![person],
+            ..Default::default()
+        });
+        assert_eq!(credits[0]["Type"], "Actor");
+        assert_eq!(credits[0]["Id"], "tmdb-person-7");
+        assert_eq!(credits[0]["Role"], "Story");
+        assert_eq!(credits[0]["SortOrder"], 2);
+        assert_eq!(credits[1]["Type"], "Director");
+        assert_eq!(credits[1]["Role"], "Director");
+        assert!(credits[1].get("SortOrder").is_none());
+        assert_eq!(credits[2]["Type"], "Writer");
+        assert_eq!(credits[2]["Role"], "Story");
+        assert!(credits[2].get("SortOrder").is_none());
+    }
+
+    #[test]
     fn fallback_person_identity_is_stable_and_case_insensitive() {
         let first = PersonInfo {
             name: " Matt Damon ".into(),
@@ -4120,32 +3957,6 @@ fn stage_image(
     }
 }
 
-/// 插入或更新 images 表（Entity 归属）
-#[allow(clippy::too_many_arguments)]
-async fn upsert_image(
-    pool: &PgPool,
-    entity_id: i64,
-    image_type: &str,
-    image_index: i32,
-    path: &Path,
-    tag: &str,
-    width: Option<u32>,
-    height: Option<u32>,
-) -> emby_core::error::AppResult<()> {
-    upsert_owned_image(
-        pool,
-        "Entity",
-        entity_id,
-        image_type,
-        image_index,
-        path,
-        tag,
-        width,
-        height,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn upsert_owned_image(
     pool: &PgPool,
@@ -4191,6 +4002,7 @@ mod decoupling_unit_tests {
     use super::*;
     use chrono::Utc;
     use serde_json::json;
+    use uuid::Uuid;
 
     fn sample_row(item_type: &str) -> MediaItemRow {
         MediaItemRow {
@@ -4304,10 +4116,7 @@ mod decoupling_unit_tests {
         let path = media.with_extension("nfo");
         let target = media.with_extension("missing");
         tokio::fs::symlink(&target, &path).await?;
-        assert!(matches!(
-            LocalNfoReadOutcome::read(&path).await,
-            LocalNfoReadOutcome::Failed { .. }
-        ));
+        assert!(LocalNfo::read_checked(&path).await.is_err());
         for read_local_metadata in [true, false] {
             let options = ScrapeOptions {
                 read_local_metadata,

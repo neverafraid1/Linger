@@ -9,7 +9,7 @@ use std::time::Duration;
 use emby_core::error::{AppError, AppResult};
 use tracing::{debug, info, warn};
 
-use crate::process::force_direct_media_network;
+use crate::process::media_command;
 
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const CHAPTER_FRAME_TIMEOUT: Duration = Duration::from_secs(90);
@@ -31,13 +31,10 @@ pub struct ChapterInfo {
 
 /// Extract chapter information from a media file using ffprobe.
 pub async fn probe_chapters(ffprobe_path: &Path, media_path: &Path) -> AppResult<Vec<ChapterInfo>> {
-    let mut command = tokio::process::Command::new(ffprobe_path);
-    force_direct_media_network(
-        command
-            .args(["-v", "error", "-print_format", "json", "-show_chapters"])
-            .arg(media_path)
-            .kill_on_drop(true),
-    );
+    let mut command = media_command(ffprobe_path);
+    command
+        .args(["-v", "error", "-print_format", "json", "-show_chapters"])
+        .arg(media_path);
     let output = tokio::time::timeout(FFPROBE_TIMEOUT, command.output())
         .await
         .map_err(|_| AppError::InternalError("ffprobe chapter scan timed out".into()))?
@@ -169,37 +166,34 @@ pub async fn extract_chapter_images(
 
         let seek_time = format!("{:.3}", chapter.start_time_secs);
 
-        let mut command = tokio::process::Command::new(ffmpeg_path);
-        force_direct_media_network(
-            command
-                .args([
-                    "-nostdin",
-                    // Chapter artwork is generated in the background. A
-                    // single decode thread prevents a 4K input from creating
-                    // a large decoder-frame queue for each thumbnail.
-                    "-threads",
-                    "1",
-                    "-filter_threads",
-                    "1",
-                    "-ss",
-                    &seek_time,
-                    "-i",
-                ])
-                .arg(media_path)
-                .args([
-                    "-vframes",
-                    "1",
-                    "-q:v",
-                    "5", // JPEG quality (1=best, 31=worst)
-                    "-vf",
-                    "scale=320:-1", // 320px wide, maintain aspect
-                    "-y",           // overwrite
-                ])
-                .arg(&img_path)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true),
-        );
+        let mut command = media_command(ffmpeg_path);
+        command
+            .args([
+                "-nostdin",
+                // Chapter artwork is generated in the background. A
+                // single decode thread prevents a 4K input from creating
+                // a large decoder-frame queue for each thumbnail.
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-ss",
+                &seek_time,
+                "-i",
+            ])
+            .arg(media_path)
+            .args([
+                "-vframes",
+                "1",
+                "-q:v",
+                "5", // JPEG quality (1=best, 31=worst)
+                "-vf",
+                "scale=320:-1", // 320px wide, maintain aspect
+                "-y",           // overwrite
+            ])
+            .arg(&img_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         let status = tokio::time::timeout(CHAPTER_FRAME_TIMEOUT, command.status()).await;
 
         match status {

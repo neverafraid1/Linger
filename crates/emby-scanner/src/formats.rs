@@ -22,48 +22,34 @@ pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bm
 
 /// Returns true if the path is a supported video file.
 pub fn is_video_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|extension| {
-            VIDEO_EXTENSIONS
-                .iter()
-                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-        })
+    has_extension(path, VIDEO_EXTENSIONS)
 }
 
 /// Returns true if the path is a .strm file.
 pub fn is_strm_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case(STRM_EXTENSION))
-        .unwrap_or(false)
+    has_extension(path, &[STRM_EXTENSION])
 }
 
 /// Returns true if the path is a subtitle file.
 pub fn is_subtitle_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|extension| {
-            SUBTITLE_EXTENSIONS
-                .iter()
-                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-        })
+    has_extension(path, SUBTITLE_EXTENSIONS)
 }
 
 /// Returns true if the path is an NFO file.
 pub fn is_nfo_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case(NFO_EXTENSION))
-        .unwrap_or(false)
+    has_extension(path, &[NFO_EXTENSION])
 }
 
 /// Returns true if the path is an image file.
 pub fn is_image_file(path: &Path) -> bool {
+    has_extension(path, IMAGE_EXTENSIONS)
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|extension| {
-            IMAGE_EXTENSIONS
+            extensions
                 .iter()
                 .any(|candidate| extension.eq_ignore_ascii_case(candidate))
         })

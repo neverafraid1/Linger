@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use emby_api::state::LibraryScanRequest;
 use emby_core::jobs::CancelReason;
 use emby_core::library_options::effective_library_options;
-use emby_core::state::{AppState, EnhancementConfig, FsEvent, FsEventKind, RuntimeConfig};
+use emby_core::state::{
+    AppState, EnhancementConfig, FsEvent, FsEventKind, RuntimeConfig, TaskCancellationGuard,
+};
 use emby_db::models::LibraryRow;
 use emby_db::repo::{items, libraries, tasks};
 use emby_media::artifacts::{remove_deleted_media_artifacts, remove_version_caches};
@@ -27,8 +29,9 @@ use crate::media_parser::*;
 use crate::metadata_queue::*;
 use crate::mount_guard::*;
 use crate::workers::{
-    DeletedMediaEvent, MAX_LIBRARY_CHANGED_ITEM_IDS, PendingLibraryRemovals,
-    flush_deleted_media_events, start_deleted_media_refresher, wait_for_shutdown,
+    DeletedMediaEvent, MAX_LIBRARY_CHANGED_ITEM_IDS, broadcast_library_changed,
+    flush_deleted_media_events, record_deleted_media_event, start_deleted_media_refresher,
+    wait_for_shutdown,
 };
 use crate::{intro_detection, video_previews};
 use ingestion::ScanIngestion;
@@ -173,7 +176,7 @@ async fn resolve_tv_episode_hierarchy(
     let series = if let Some(series) = cache.series.get(&series_key) {
         series.clone()
     } else {
-        let resolved = ensure_series_item(
+        let mut series = ensure_series_item(
             &state.db,
             library_id,
             &episode.series_name,
@@ -184,28 +187,13 @@ async fn resolve_tv_episode_hierarchy(
             read_series_local_metadata,
         )
         .await?;
-        let display_name = if prefer_parsed_unscraped_name {
-            Some(if resolved.has_provider_ids {
-                resolved
-                    .display_name
-                    .clone()
-                    .unwrap_or_else(|| episode.series_name.clone())
-            } else {
-                episode.series_name.clone()
-            })
-        } else {
-            resolved.display_name.clone()
-        };
-        let series = HierarchyItem {
-            needs_scrape: resolved.needs_metadata_or_artwork(
-                "Series",
-                opts,
-                &series_images,
-                is_incremental_scan,
-            ),
-            display_name,
-            ..resolved
-        };
+        if prefer_parsed_unscraped_name
+            && (!series.has_provider_ids || series.display_name.is_none())
+        {
+            series.display_name = Some(episode.series_name.clone());
+        }
+        series.needs_scrape =
+            series.needs_metadata_or_artwork("Series", opts, &series_images, is_incremental_scan);
         cache.series.insert(series_key, series.clone());
         series
     };
@@ -408,6 +396,17 @@ async fn finish_scheduled_task(
     state.notify_scheduled_tasks();
 }
 
+async fn register_task_unless_cancelling(
+    state: &AppState,
+    key: &str,
+) -> Option<(watch::Receiver<bool>, TaskCancellationGuard)> {
+    let registration = state.register_task_cancellation(key);
+    if tasks::is_cancelling(&state.db, key).await.unwrap_or(false) {
+        return None;
+    }
+    Some(registration)
+}
+
 // A scheduled refresh can spend its entire lifetime queued behind a slow scan.
 // Supervise the wait as well as the scan so shutdown can settle either case.
 async fn run_scheduled_refresh(
@@ -416,10 +415,9 @@ async fn run_scheduled_refresh(
     notify: Arc<tokio::sync::Notify>,
 ) -> Result<(), String> {
     let key = tasks::REFRESH_LIBRARY_TASK_KEY;
-    let (cancel_rx, _guard) = state.register_task_cancellation(key);
-    if tasks::is_cancelling(&state.db, key).await.unwrap_or(false) {
+    let Some((cancel_rx, _guard)) = register_task_unless_cancelling(&state, key).await else {
         return Ok(());
-    }
+    };
     let (completion, result) = oneshot::channel();
     let refresh = ScheduledRefresh {
         cancel_rx,
@@ -512,21 +510,7 @@ pub(crate) async fn start_fs_watcher(
                     let task_state = state.clone();
                     let task_key = key.clone();
                     spawn_supervised_scheduled_task(state, key, async move {
-                        let is_cancelling =
-                            match emby_db::repo::tasks::is_cancelling(&task_state.db, &task_key)
-                                .await
-                            {
-                                Ok(cancelling) => cancelling,
-                                Err(error) => {
-                                    warn!(
-                                        task_key = %task_key,
-                                        %error,
-                                        "Failed to check scheduled task cancellation state"
-                                    );
-                                    false
-                                }
-                            };
-                        if is_cancelling {
+                        if intro_detection::tasks_is_cancelling(&task_state.db, &task_key).await {
                             return Ok(());
                         }
                         intro_detection::detect_intro_markers_for_task(
@@ -585,14 +569,11 @@ pub(crate) async fn start_fs_watcher(
                     let task_scrobble = Arc::clone(&scrobble_for_events);
                     let task_key = key.clone();
                     spawn_supervised_scheduled_task(state, key, async move {
-                        let (mut cancel_rx, _cancel_guard) =
-                            task_state.register_task_cancellation(&task_key);
-                        if emby_db::repo::tasks::is_cancelling(&task_state.db, &task_key)
-                            .await
-                            .unwrap_or(false)
-                        {
+                        let Some((mut cancel_rx, _cancel_guard)) =
+                            register_task_unless_cancelling(&task_state, &task_key).await
+                        else {
                             return Ok(());
-                        }
+                        };
                         if is_import {
                             emby_app::scrobble::run_scheduled_import_provider(
                                 &task_state,
@@ -618,14 +599,11 @@ pub(crate) async fn start_fs_watcher(
                     let task_state = state.clone();
                     let task_key = key.clone();
                     spawn_supervised_scheduled_task(state, key, async move {
-                        let (cancel_rx, _cancel_guard) =
-                            task_state.register_task_cancellation(&task_key);
-                        if emby_db::repo::tasks::is_cancelling(&task_state.db, &task_key)
-                            .await
-                            .unwrap_or(false)
-                        {
+                        let Some((cancel_rx, _cancel_guard)) =
+                            register_task_unless_cancelling(&task_state, &task_key).await
+                        else {
                             return Ok(());
-                        }
+                        };
                         let cfg = match emby_db::repo::settings::get(
                             &task_state.db,
                             emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY,
@@ -854,11 +832,7 @@ pub(crate) async fn reconcile_library_watchers(
     };
     let mut desired = std::collections::HashMap::<i64, (String, Vec<PathBuf>, bool)>::new();
     for library in libraries {
-        let realtime = library
-            .options
-            .get("EnableRealtimeMonitor")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
+        let realtime = library_option_bool(&library.options, "EnableRealtimeMonitor", false);
         if !realtime {
             continue;
         }
@@ -1160,32 +1134,24 @@ pub(crate) async fn take_scan_request(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
 ) -> Option<ScanRequest> {
     let mut pending = pending.lock().await;
-    if let Some(requests) = pending.get_mut(&None) {
-        let request = requests.pop_front()?;
-        if requests.is_empty() {
-            pending.remove(&None);
-        }
-        return Some(ScanRequest {
-            library_id: None,
-            refresh: request.refresh,
-            has_non_scheduled_work: request.has_non_scheduled_work,
-            incremental_paths: None,
-            skip_enrichment: request.skip_enrichment,
-            completions: request.completions,
-        });
-    }
-    let next = *pending.keys().next()?;
-    let requests = pending.get_mut(&next)?;
+    let library_id = if pending.contains_key(&None) {
+        None
+    } else {
+        *pending.keys().next()?
+    };
+    let requests = pending.get_mut(&library_id)?;
     let request = requests.pop_front()?;
     if requests.is_empty() {
-        pending.remove(&next);
+        pending.remove(&library_id);
     }
+    let incremental_paths =
+        (library_id.is_some() && !request.full_scan && !request.incremental_paths.is_empty())
+            .then_some(request.incremental_paths);
     Some(ScanRequest {
-        library_id: next,
+        library_id,
         refresh: request.refresh,
         has_non_scheduled_work: request.has_non_scheduled_work,
-        incremental_paths: (!request.full_scan && !request.incremental_paths.is_empty())
-            .then_some(request.incremental_paths),
+        incremental_paths,
         skip_enrichment: request.skip_enrichment,
         completions: request.completions,
     })
@@ -1347,20 +1313,8 @@ async fn emit_deleted_media_event(
 ) {
     if let Err(error) = deleted_media_tx.send(removed).await {
         warn!("Deleted-media refresh worker stopped unexpectedly");
-        let removed = error.0;
         let mut fallback = std::collections::HashMap::new();
-        let mut batch = PendingLibraryRemovals {
-            item_ids: vec![removed.item_id],
-            change_count: 1,
-            ..Default::default()
-        };
-        if let Some(season_id) = removed.season_id {
-            batch.candidate_seasons.insert(season_id);
-        }
-        if let Some(series_id) = removed.series_id {
-            batch.candidate_series.insert(series_id);
-        }
-        fallback.insert(removed.library_id, batch);
+        record_deleted_media_event(&mut fallback, error.0);
         flush_deleted_media_events(state, &mut fallback).await;
     }
 }
@@ -1538,18 +1492,7 @@ async fn notify_renamed_items(state: &AppState, affected_ids: &[i64]) {
         .take(MAX_LIBRARY_CHANGED_ITEM_IDS)
         .map(ToString::to_string)
         .collect();
-    state.broadcast_ws(emby_core::state::WsMessage {
-        message_type: "LibraryChanged".into(),
-        data: serde_json::json!({
-            "ItemsAdded": [],
-            "ItemsRemoved": [],
-            "ItemsUpdated": updated_ids,
-            "FoldersAddedTo": [],
-            "FoldersRemovedFrom": [],
-            "IsEmpty": false,
-        }),
-        message_id: uuid::Uuid::new_v4().to_string(),
-    });
+    broadcast_library_changed(state, &[], &[], &updated_ids, &[]);
 }
 
 /// Handle a same-library `Renamed { from -> to }` event atomically by updating
@@ -2975,10 +2918,7 @@ impl LibraryScan {
         let scan_opts = discovery_options(opts);
 
         // EnableRealtimeMonitor — 已在 watcher 里处理，这里只记录
-        let realtime = opts
-            .get("EnableRealtimeMonitor")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let realtime = library_option_bool(opts, "EnableRealtimeMonitor", false);
         if !realtime {
             debug!("Library {}: realtime monitor disabled", lib.name);
         }
@@ -3398,19 +3338,13 @@ impl LibraryScan {
             let removed_ids = library_changed_item_ids(&changes.removed_ids_list, removed_count);
             let broadcast_updated_ids =
                 library_changed_item_ids(&changes.updated_ids, updated_count);
-            let msg = emby_core::state::WsMessage {
-                message_type: "LibraryChanged".into(),
-                data: serde_json::json!({
-                    "ItemsAdded": added_ids,
-                    "ItemsRemoved": removed_ids,
-                    "ItemsUpdated": broadcast_updated_ids,
-                    "FoldersAddedTo": [lib.id.to_string()],
-                    "FoldersRemovedFrom": [],
-                    "IsEmpty": false,
-                }),
-                message_id: uuid::Uuid::new_v4().to_string(),
-            };
-            state.broadcast_ws(msg);
+            broadcast_library_changed(
+                state,
+                &added_ids,
+                &removed_ids,
+                &broadcast_updated_ids,
+                &[lib.id.to_string()],
+            );
             debug!(
                 items_added = inserted,
                 items_removed = removed_count,
@@ -3537,28 +3471,14 @@ pub(crate) async fn remove_orphaned_tv_hierarchy(
     // inside PostgreSQL so a concurrent insert cannot be orphaned.
     let mut removed_ids = Vec::new();
 
-    let season_cleanup = emby_db::repo::items::delete_orphaned_synthetic_tv_containers(
-        &state.db,
-        library_id,
-        "Season",
-        candidate_seasons,
-    )
-    .await?;
-    if !season_cleanup.version_ids.is_empty() {
-        removed_ids.extend(season_cleanup.version_ids.iter().copied());
-        remove_deleted_media_cache(state, &season_cleanup).await;
-    }
-
-    let series_cleanup = emby_db::repo::items::delete_orphaned_synthetic_tv_containers(
-        &state.db,
-        library_id,
-        "Series",
-        candidate_series,
-    )
-    .await?;
-    if !series_cleanup.version_ids.is_empty() {
-        removed_ids.extend(series_cleanup.version_ids.iter().copied());
-        remove_deleted_media_cache(state, &series_cleanup).await;
+    for (kind, candidates) in [("Season", candidate_seasons), ("Series", candidate_series)] {
+        let cleanup =
+            items::delete_orphaned_synthetic_tv_containers(&state.db, library_id, kind, candidates)
+                .await?;
+        if !cleanup.version_ids.is_empty() {
+            removed_ids.extend(cleanup.version_ids.iter().copied());
+            remove_deleted_media_cache(state, &cleanup).await;
+        }
     }
 
     Ok(removed_ids)

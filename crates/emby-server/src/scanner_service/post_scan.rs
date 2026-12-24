@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 use super::{LibraryScan, ScanChanges, scan_is_cancelled};
 use crate::media_parser::media_info_requires_background_probe;
 use crate::metadata_queue::{MetadataWork, QueuedMetadataItem, scrape_options_for_item};
+use crate::mount_guard::library_option_bool;
 use crate::{intro_detection, video_previews};
 
 struct PostScan {
@@ -40,11 +41,7 @@ impl LibraryScan {
             return Ok(());
         };
         let defer_movie_collection_sync = self.lib.r#type == "movies"
-            && self
-                .opts
-                .get("ImportCollections")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
+            && library_option_bool(&self.opts, "ImportCollections", false);
         let post = Arc::new(PostScan {
             scan: self,
             defer_movie_collection_sync,

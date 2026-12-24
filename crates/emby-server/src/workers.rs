@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
-use emby_core::state::{AppState, PlaybackProgressUpdate};
+use emby_core::concurrency::lock_unpoisoned;
+use emby_core::state::{AppState, PlaybackProgressUpdate, WsMessage};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -19,6 +21,7 @@ pub(crate) const MAX_LOG_RETENTION_DAYS: i64 = 90;
 pub(crate) const MAX_PENDING_ACTIVITY_UPDATES: usize = 8192;
 pub(crate) const MAX_PENDING_PLAYBACK_PROGRESS_UPDATES: usize = 4096;
 pub(crate) const PLAYBACK_PROGRESS_SLOT_COUNT: u64 = 30;
+const PROGRESS_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const RENDERED_IMAGE_CACHE_RETENTION_DAYS: u64 = 30;
 /// Stagger daily cache maintenance away from cold boot so startup stays fast
 /// and does not immediately walk large image cache directories.
@@ -50,6 +53,29 @@ pub(crate) fn resolve_log_retention_days<E: std::fmt::Display>(
         Err(error) => {
             warn!(%error, "Cannot load log_file_retention_days from database; skipping log prune");
             None
+        }
+    }
+}
+
+pub(crate) struct ProgressThrottle {
+    last_report: Mutex<(Instant, f32)>,
+}
+
+impl ProgressThrottle {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_report: Mutex::new((Instant::now(), 0.0)),
+        }
+    }
+
+    pub(crate) fn should_report(&self, pct: f32, finished: bool) -> bool {
+        let mut last = lock_unpoisoned(&self.last_report);
+        let (last_at, last_pct) = *last;
+        if finished || pct - last_pct >= 2.0 || last_at.elapsed() >= PROGRESS_UPDATE_MIN_INTERVAL {
+            *last = (Instant::now(), pct);
+            true
+        } else {
+            false
         }
     }
 }
@@ -436,6 +462,27 @@ pub(crate) fn start_playback_progress_updater(
     handle
 }
 
+pub(crate) fn broadcast_library_changed(
+    state: &AppState,
+    added: &[String],
+    removed: &[String],
+    updated: &[String],
+    folders: &[String],
+) {
+    state.broadcast_ws(WsMessage {
+        message_type: "LibraryChanged".into(),
+        data: serde_json::json!({
+            "ItemsAdded": added,
+            "ItemsRemoved": removed,
+            "ItemsUpdated": updated,
+            "FoldersAddedTo": folders,
+            "FoldersRemovedFrom": [],
+            "IsEmpty": false,
+        }),
+        message_id: uuid::Uuid::new_v4().to_string(),
+    });
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DeletedMediaEvent {
     pub(crate) library_id: i64,
@@ -452,7 +499,7 @@ pub(crate) struct PendingLibraryRemovals {
     pub(crate) candidate_series: std::collections::HashSet<i64>,
 }
 
-fn record_deleted_media_event(
+pub(crate) fn record_deleted_media_event(
     pending: &mut std::collections::HashMap<i64, PendingLibraryRemovals>,
     event: DeletedMediaEvent,
 ) {
@@ -483,40 +530,32 @@ pub(crate) fn start_deleted_media_refresher(
         loop {
             if pending.is_empty() {
                 tokio::select! {
-                    _ = wait_for_shutdown(&mut shutdown_rx) => {
-                        while let Ok(event) = rx.try_recv() {
-                            record_deleted_media_event(&mut pending, event);
-                        }
-                        flush_deleted_media_events(&state, &mut pending).await;
-                        break;
-                    }
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
                     event = rx.recv() => match event {
                         Some(event) => record_deleted_media_event(&mut pending, event),
-                        None => break,
+                        None => return,
                     }
                 }
                 continue;
             }
             tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => {
-                    while let Ok(event) = rx.try_recv() {
-                        record_deleted_media_event(&mut pending, event);
-                    }
-                    flush_deleted_media_events(&state, &mut pending).await;
-                    break;
-                }
+                _ = wait_for_shutdown(&mut shutdown_rx) => break,
                 received = tokio::time::timeout(DELETED_MEDIA_REFRESH_INTERVAL, rx.recv()) => {
                     match received {
                         Ok(Some(event)) => record_deleted_media_event(&mut pending, event),
                         Ok(None) => {
                             flush_deleted_media_events(&state, &mut pending).await;
-                            break;
+                            return;
                         }
                         Err(_) => flush_deleted_media_events(&state, &mut pending).await,
                     }
                 }
             }
         }
+        while let Ok(event) = rx.try_recv() {
+            record_deleted_media_event(&mut pending, event);
+        }
+        flush_deleted_media_events(&state, &mut pending).await;
     })
 }
 
@@ -601,18 +640,8 @@ pub(crate) async fn flush_deleted_media_events(
             removed = batch.change_count,
             "Processed watcher-driven media deletions"
         );
-        state.broadcast_ws(emby_core::state::WsMessage {
-            message_type: "LibraryChanged".into(),
-            data: serde_json::json!({
-                "ItemsAdded": [],
-                "ItemsRemoved": library_changed_item_ids(&batch.item_ids, batch.change_count),
-                "ItemsUpdated": [],
-                "FoldersAddedTo": folder_ids,
-                "FoldersRemovedFrom": [],
-                "IsEmpty": false,
-            }),
-            message_id: uuid::Uuid::new_v4().to_string(),
-        });
+        let removed = library_changed_item_ids(&batch.item_ids, batch.change_count);
+        broadcast_library_changed(state, &[], &removed, &[], &folder_ids);
     }
 }
 

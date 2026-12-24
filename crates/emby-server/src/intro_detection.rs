@@ -16,20 +16,48 @@ use butu_markers::{
     SeasonInput, ShowInput, analyze_fast,
 };
 use emby_core::concurrency::{DynamicGate, RemoteStrmThrottle};
-use emby_core::state::{AppState, WsMessage};
+use emby_core::state::AppState;
 use emby_db::repo::{items, libraries, tasks};
-use emby_media::process::force_direct_media_network;
+use emby_media::process::media_command;
 use rusty_chromaprint::{Configuration, Fingerprinter};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
 use tracing::{info, warn};
-use uuid::Uuid;
+
+use crate::mount_guard::library_option_bool;
+use crate::workers::broadcast_library_changed;
 
 const TICKS_PER_MILLISECOND: i64 = 10_000;
 const MAX_MEDIA_COMMAND_OUTPUT_BYTES: u64 = 1024 * 1024;
 const MAX_FINGERPRINT_PCM_BYTES: usize = 64 * 1024 * 1024;
 
 struct CancellationMonitor(Option<tokio::task::JoinHandle<()>>);
+
+impl CancellationMonitor {
+    fn new(
+        mut rx: watch::Receiver<bool>,
+        already_cancelled: bool,
+        cancelled: &Arc<AtomicBool>,
+        cancel_tx: &watch::Sender<bool>,
+    ) -> Self {
+        let cancelled = Arc::clone(cancelled);
+        let cancel_tx = cancel_tx.clone();
+        let forward = move || {
+            cancelled.store(true, Ordering::Relaxed);
+            let _ = cancel_tx.send(true);
+        };
+        if already_cancelled {
+            forward();
+            return Self(None);
+        }
+        Self(Some(tokio::spawn(async move {
+            if rx.wait_for(|is_cancelled| *is_cancelled).await.is_ok() {
+                forward();
+            }
+        })))
+    }
+}
 
 impl Drop for CancellationMonitor {
     fn drop(&mut self) {
@@ -58,7 +86,7 @@ pub async fn detect_intro_markers_scoped(
     state: &AppState,
     library_scope: Option<i64>,
     series_scope: Option<&HashSet<i64>>,
-    external_cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    external_cancel_rx: Option<watch::Receiver<bool>>,
     task_key: Option<&str>,
 ) -> Result<()> {
     if series_scope.is_some_and(HashSet::is_empty) {
@@ -76,13 +104,7 @@ pub async fn detect_intro_markers_scoped(
         .await?
         .into_iter()
         .filter(|library| library.r#type.eq_ignore_ascii_case("tvshows"))
-        .filter(|library| {
-            library
-                .options
-                .get("EnableMarkerDetection")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
+        .filter(|library| library_option_bool(&library.options, "EnableMarkerDetection", false))
         .filter(|library| library_scope.is_none_or(|id| id == library.id))
         .collect::<Vec<_>>();
     if enabled_libraries.is_empty() {
@@ -110,45 +132,21 @@ pub async fn detect_intro_markers_scoped(
     }
 
     let cancelled = Arc::new(AtomicBool::new(false));
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let _external_cancel_monitor = if let Some(mut rx) = external_cancel_rx {
-        if *rx.borrow() {
-            cancelled.store(true, Ordering::Relaxed);
-            let _ = cancel_tx.send(true);
-            CancellationMonitor(None)
-        } else {
-            let cancelled = Arc::clone(&cancelled);
-            let cancel_tx = cancel_tx.clone();
-            CancellationMonitor(Some(tokio::spawn(async move {
-                if rx.wait_for(|is_cancelled| *is_cancelled).await.is_ok() {
-                    cancelled.store(true, Ordering::Relaxed);
-                    let _ = cancel_tx.send(true);
-                }
-            })))
-        }
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let _external_cancel_monitor = if let Some(rx) = external_cancel_rx {
+        let already_cancelled = *rx.borrow();
+        CancellationMonitor::new(rx, already_cancelled, &cancelled, &cancel_tx)
     } else {
         CancellationMonitor(None)
     };
     let mut _task_cancel_guard = None;
     let _cancellation_monitor = if let Some(task_key) = task_key {
-        let (mut task_rx, guard) = state.register_task_cancellation(task_key);
+        let (task_rx, guard) = state.register_task_cancellation(task_key);
         _task_cancel_guard = Some(guard);
         // Perform one DB check after registering the watch channel so a cancel
         // request that arrived before registration is still observed.
-        if tasks_is_cancelling(&state.db, task_key).await {
-            cancelled.store(true, Ordering::Relaxed);
-            let _ = cancel_tx.send(true);
-            CancellationMonitor(None)
-        } else {
-            let cancelled = Arc::clone(&cancelled);
-            let cancel_tx = cancel_tx.clone();
-            CancellationMonitor(Some(tokio::spawn(async move {
-                if task_rx.wait_for(|is_cancelled| *is_cancelled).await.is_ok() {
-                    cancelled.store(true, Ordering::Relaxed);
-                    let _ = cancel_tx.send(true);
-                }
-            })))
-        }
+        let already_cancelled = tasks_is_cancelling(&state.db, task_key).await;
+        CancellationMonitor::new(task_rx, already_cancelled, &cancelled, &cancel_tx)
     } else {
         CancellationMonitor(None)
     };
@@ -248,14 +246,7 @@ pub async fn detect_intro_markers_scoped(
             if !updated.is_empty() {
                 state.invalidate_media_read_cache().await;
                 for chunk in updated.chunks(1_000) {
-                    state.broadcast_ws(WsMessage {
-                        message_type: "LibraryChanged".into(),
-                        data: json!({
-                            "ItemsAdded": [], "ItemsRemoved": [], "ItemsUpdated": chunk,
-                            "FoldersAddedTo": [], "FoldersRemovedFrom": [], "IsEmpty": false,
-                        }),
-                        message_id: Uuid::new_v4().to_string(),
-                    });
+                    broadcast_library_changed(state, &[], &[], chunk, &[]);
                 }
                 info!(
                     count = updated.len(),
@@ -279,7 +270,7 @@ pub async fn detect_intro_markers_scoped(
     Ok(())
 }
 
-async fn tasks_is_cancelling(pool: &emby_db::PgPool, task_key: &str) -> bool {
+pub(crate) async fn tasks_is_cancelling(pool: &emby_db::PgPool, task_key: &str) -> bool {
     match emby_db::repo::tasks::is_cancelling(pool, task_key).await {
         Ok(cancelling) => cancelling,
         Err(error) => {
@@ -351,7 +342,7 @@ struct LinlangMediaRunner {
     analysis_gate: Arc<DynamicGate>,
     remote_strm_throttle: Arc<RemoteStrmThrottle>,
     remote_strm_interval_ms: u64,
-    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<bool>,
 }
 
 fn ffmpeg_args_have_remote_input(args: &[String]) -> bool {
@@ -391,8 +382,7 @@ impl MediaRunner for LinlangMediaRunner {
         if *cancel_rx.borrow() {
             return Err("intro detection cancelled".into());
         }
-        let mut command = tokio::process::Command::new(&self.ffmpeg_path);
-        command.kill_on_drop(true);
+        let mut command = media_command(&self.ffmpeg_path);
         command
             .arg("-nostdin")
             .arg("-hide_banner")
@@ -405,8 +395,10 @@ impl MediaRunner for LinlangMediaRunner {
         if is_remote {
             command.args(["-rw_timeout", "30000000"]);
         }
-        force_direct_media_network(command.args(args));
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = command
             .spawn()
             .map_err(|error| format!("spawn ffmpeg {}: {error}", self.ffmpeg_path.display()))?;

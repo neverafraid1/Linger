@@ -19,7 +19,7 @@ use emby_core::concurrency::{DynamicGate, DynamicGatePermit, KeyedAsyncLocks};
 use emby_core::error::{AppError, AppResult};
 use futures_util::Stream;
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, ChildStderr, Command};
+use tokio::process::{Child, ChildStderr};
 use tokio::sync::{Notify, RwLock, watch};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, error, warn};
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::command::{TranscodeParams, build_hls_args, build_stream_args};
 use crate::hardware::HardwareAccelerationCapabilities;
-use crate::process::force_direct_media_network;
+use crate::process::media_command;
 use crate::strm::{redact_media_url, redact_media_urls_in_text};
 
 fn is_remux_only_params(params: &TranscodeParams) -> bool {
@@ -43,6 +43,14 @@ fn is_remux_only_params(params: &TranscodeParams) -> bool {
         .as_deref()
         .is_some_and(|c| c.eq_ignore_ascii_case("copy"));
     video_copy && audio_copy
+}
+
+fn ffmpeg_play_method(is_remux_only: bool) -> &'static str {
+    if is_remux_only {
+        "DirectStream"
+    } else {
+        "Transcode"
+    }
 }
 
 /// Metadata about an active transcode task.
@@ -258,63 +266,37 @@ impl TranscodeManager {
     ) -> Option<&'static str> {
         let play_session_id = play_session_id.map(str::trim).filter(|s| !s.is_empty());
         let device_id = device_id.trim();
-        if let Some(ps_id) = play_session_id {
-            if let Some(task) = self.active_tasks.get(ps_id) {
-                let device_ok = device_id.is_empty() || task.device_id == device_id;
-                let item_ok = item_id.is_none_or(|wanted| task.item_id == wanted);
-                if device_ok && item_ok {
-                    return Some(if task.is_remux_only {
-                        "DirectStream"
-                    } else {
-                        "Transcode"
-                    });
-                }
-            }
-            for entry in self.hls_outputs.iter() {
-                let out = entry.value();
-                if out.session_id == ps_id
-                    && (device_id.is_empty() || out.device_id == device_id)
-                    && item_id.is_none_or(|wanted| out.item_id == wanted)
-                    && (out.completed_at_unix.load(Ordering::Relaxed) == 0
-                        || out.completed_successfully.load(Ordering::Relaxed))
-                {
-                    return Some(if out.is_remux_only {
-                        "DirectStream"
-                    } else {
-                        "Transcode"
-                    });
-                }
-            }
-            // Explicit PlaySessionId missed: do NOT fall back to an unrelated
-            // recent transcode/HLS output on the same device.
+        if play_session_id.is_none() && device_id.is_empty() {
             return None;
         }
-        if !device_id.is_empty() {
+        let matches_device_item = |device: &str, item: &str| {
+            (device_id.is_empty() || device == device_id) && item_id.is_none_or(|id| item == id)
+        };
+
+        if let Some(ps_id) = play_session_id {
+            if let Some(task) = self.active_tasks.get(ps_id)
+                && matches_device_item(&task.device_id, &task.item_id)
+            {
+                return Some(ffmpeg_play_method(task.is_remux_only));
+            }
+        } else {
             for entry in self.active_tasks.iter() {
                 let task = entry.value();
-                if task.device_id == device_id
-                    && item_id.is_none_or(|wanted| task.item_id == wanted)
-                {
-                    return Some(if task.is_remux_only {
-                        "DirectStream"
-                    } else {
-                        "Transcode"
-                    });
+                if matches_device_item(&task.device_id, &task.item_id) {
+                    return Some(ffmpeg_play_method(task.is_remux_only));
                 }
             }
-            for entry in self.hls_outputs.iter() {
-                let out = entry.value();
-                if out.device_id == device_id
-                    && item_id.is_none_or(|wanted| out.item_id == wanted)
-                    && (out.completed_at_unix.load(Ordering::Relaxed) == 0
-                        || out.completed_successfully.load(Ordering::Relaxed))
-                {
-                    return Some(if out.is_remux_only {
-                        "DirectStream"
-                    } else {
-                        "Transcode"
-                    });
-                }
+        }
+
+        // An explicit PlaySessionId must also match the HLS output, even on the same device.
+        for entry in self.hls_outputs.iter() {
+            let out = entry.value();
+            if play_session_id.is_none_or(|id| out.session_id == id)
+                && matches_device_item(&out.device_id, &out.item_id)
+                && (out.completed_at_unix.load(Ordering::Relaxed) == 0
+                    || out.completed_successfully.load(Ordering::Relaxed))
+            {
+                return Some(ffmpeg_play_method(out.is_remux_only));
             }
         }
         None
@@ -346,14 +328,11 @@ impl TranscodeManager {
         let args = build_stream_args(&params);
         debug!("FFmpeg stream args: {:?}", redacted_ffmpeg_args(&args));
 
-        let mut command = Command::new(&self.ffmpeg_path);
-        force_direct_media_network(
-            command
-                .args(&args)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true), // CRITICAL: prevents zombie processes
-        );
+        let mut command = media_command(&self.ffmpeg_path);
+        command
+            .args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         let mut child = command
             .spawn()
             .map_err(|e| AppError::TranscodeError(format!("Failed to spawn FFmpeg: {e}")))?;
@@ -499,14 +478,11 @@ impl TranscodeManager {
         let args = build_hls_args(&params, &output_dir);
         debug!("FFmpeg HLS args: {:?}", redacted_ffmpeg_args(&args));
 
-        let mut command = Command::new(&self.ffmpeg_path);
-        force_direct_media_network(
-            command
-                .args(&args)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true),
-        );
+        let mut command = media_command(&self.ffmpeg_path);
+        command
+            .args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -1066,6 +1042,7 @@ async fn remove_hls_dir(dir: &std::path::Path) {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use tokio::process::Command;
 
     fn test_task(session_id: &str) -> TranscodeTaskInfo {
         TranscodeTaskInfo {
@@ -1075,6 +1052,43 @@ mod tests {
             generation: Uuid::new_v4(),
             is_remux_only: false,
         }
+    }
+
+    #[test]
+    fn active_play_method_prefers_tasks_and_respects_explicit_sessions() {
+        let manager = TranscodeManager::new("/unused/ffmpeg", PathBuf::new());
+        let task = test_task("session");
+        let output = HlsOutputInfo {
+            session_id: task.session_id.clone(),
+            device_id: task.device_id.clone(),
+            generation: Uuid::new_v4(),
+            item_id: task.item_id.clone(),
+            user_id: "user".into(),
+            is_remux_only: true,
+            output_dir: PathBuf::new(),
+            last_access_unix: Arc::new(AtomicI64::new(0)),
+            completed_at_unix: Arc::new(AtomicI64::new(0)),
+            completed_successfully: Arc::new(AtomicBool::new(false)),
+        };
+        manager.hls_outputs.insert("output".into(), output.clone());
+        manager.active_tasks.insert("session".into(), task);
+        let lookup = |session, device, item| manager.active_play_method(session, device, item);
+        assert_eq!(lookup(None, "test-device", None), Some("Transcode"));
+        assert_eq!(lookup(Some("session"), "", None), Some("Transcode"));
+        assert_eq!(lookup(Some("missing"), "test-device", None), None);
+        assert_eq!(lookup(None, " ", Some("test-item")), None);
+        assert_eq!(lookup(Some("session"), "other", None), None);
+        assert_eq!(lookup(None, "test-device", Some("other")), None);
+
+        manager.active_tasks.remove("session");
+        assert_eq!(lookup(Some(" session "), "", None), Some("DirectStream"));
+        output.completed_at_unix.store(1, Ordering::Relaxed);
+        assert_eq!(lookup(None, "test-device", None), None);
+        output.completed_successfully.store(true, Ordering::Relaxed);
+        assert_eq!(
+            lookup(Some(" "), " test-device ", None),
+            Some("DirectStream")
+        );
     }
 
     async fn wait_until_inactive(manager: &TranscodeManager, session_id: &str) {

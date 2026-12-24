@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tracing::debug;
 
-use crate::process::force_direct_media_network;
+use crate::process::media_command;
 
 /// A hardware backend which has completed Linlang's startup self-test.
 ///
@@ -182,8 +182,8 @@ async fn hardware_encode_self_test(
     }
     args.extend(["-f", "null", "-"]);
 
-    let mut command = tokio::process::Command::new(ffmpeg_path);
-    force_direct_media_network(command.args(args).kill_on_drop(true));
+    let mut command = media_command(ffmpeg_path);
+    command.args(args);
     match tokio::time::timeout(Duration::from_secs(8), command.output()).await {
         Ok(Ok(output)) if output.status.success() => true,
         Ok(Ok(output)) => {

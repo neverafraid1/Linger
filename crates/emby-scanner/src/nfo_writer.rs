@@ -7,7 +7,6 @@ use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
 use emby_core::error::AppResult;
-use tokio::io::AsyncWriteExt;
 
 /// Metadata to write into an NFO file.
 #[derive(Debug, Clone, Default)]
@@ -47,28 +46,7 @@ pub struct NfoWriteActor {
 /// Write NFO data to a file path.
 pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> AppResult<()> {
     let xml = build_nfo_xml(data);
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("metadata.nfo");
-    let temporary_path = path.with_file_name(format!(
-        ".{file_name}.linlang-{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let result = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary_path)
-            .await?;
-        file.write_all(xml.as_bytes()).await?;
-        file.flush().await?;
-        drop(file);
-        tokio::fs::rename(&temporary_path, path).await
-    }
-    .await;
-    if let Err(error) = result {
-        let _ = tokio::fs::remove_file(&temporary_path).await;
+    if let Err(error) = crate::atomic_write_bytes(path, xml.as_bytes(), "metadata.nfo").await {
         return Err(emby_core::error::AppError::IoError(std::io::Error::new(
             error.kind(),
             format!("Cannot atomically write NFO {}: {error}", path.display()),

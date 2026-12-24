@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use emby_core::error::{AppError, AppResult};
 use emby_dto::enums::{MediaProtocol, MediaSourceType, MediaStreamType, SubtitleDeliveryMethod};
 use emby_dto::media_source::{MediaSourceInfo, MediaStream};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 
 use crate::command::{REMOTE_IO_TIMEOUT_MICROS, supports_rw_timeout};
@@ -28,14 +28,18 @@ pub struct ProbeResult {
     pub dovi_profile: Option<u8>,
 }
 
+fn contains_av_stream(streams: &[MediaStream]) -> bool {
+    streams.iter().any(|stream| {
+        matches!(
+            stream.stream_type,
+            Some(MediaStreamType::Video | MediaStreamType::Audio)
+        )
+    })
+}
+
 impl ProbeResult {
     pub fn has_av_stream(&self) -> bool {
-        self.source_info.media_streams.iter().any(|stream| {
-            matches!(
-                stream.stream_type,
-                Some(MediaStreamType::Video | MediaStreamType::Audio)
-            )
-        })
+        contains_av_stream(&self.source_info.media_streams)
     }
 
     /// True when the probe result has at least one usable video or audio stream
@@ -67,12 +71,7 @@ impl ProbeResult {
             .iter()
             .find(|stream| stream.stream_type == Some(MediaStreamType::Audio))
             .and_then(|stream| stream.codec.clone());
-        let has_av_stream = source_info.media_streams.iter().any(|stream| {
-            matches!(
-                stream.stream_type,
-                Some(MediaStreamType::Video | MediaStreamType::Audio)
-            )
-        });
+        let has_av_stream = self.has_av_stream();
         let media_streams = serde_json::to_value(&source_info.media_streams)
             .unwrap_or_else(|_| serde_json::json!([]));
         let media_sources = serde_json::json!([
@@ -919,13 +918,7 @@ pub async fn persist_mediainfo_sidecar(
         return Ok(None);
     }
 
-    let has_av = probe_result.source_info.media_streams.iter().any(|stream| {
-        matches!(
-            stream.stream_type,
-            Some(MediaStreamType::Video | MediaStreamType::Audio)
-        )
-    });
-    if !has_av {
+    if !probe_result.has_av_stream() {
         return Ok(None);
     }
 
@@ -1052,13 +1045,7 @@ fn parse_emby_media_source_sidecar(
 ) -> Result<ProbeResult, String> {
     let mut source_info: MediaSourceInfo = serde_json::from_value(value.clone())
         .map_err(|error| format!("invalid Emby MediaSourceInfo: {error}"))?;
-    let has_av = source_info.media_streams.iter().any(|stream| {
-        matches!(
-            stream.stream_type,
-            Some(MediaStreamType::Video | MediaStreamType::Audio)
-        )
-    });
-    if !has_av {
+    if !contains_av_stream(&source_info.media_streams) {
         return Err("Emby MediaSourceInfo contains no video or audio streams".to_string());
     }
 
@@ -1091,6 +1078,22 @@ fn parse_emby_media_source_sidecar(
     })
 }
 
+fn disposition_flag(disposition: Option<&Map<String, Value>>, key: &str) -> bool {
+    disposition
+        .and_then(|flags| flags.get(key))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        != 0
+}
+
+fn strict_i32_field(obj: &Map<String, Value>, key: &str) -> Option<i32> {
+    i32::try_from(obj.get(key)?.as_i64()?).ok()
+}
+
+fn nonempty_str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)?.as_str().filter(|s| !s.is_empty())
+}
+
 fn parse_ffprobe_json_sidecar(value: &Value, resolved_target: &str) -> Result<ProbeResult, String> {
     let raw_streams = value
         .get("streams")
@@ -1105,13 +1108,8 @@ fn parse_ffprobe_json_sidecar(value: &Value, resolved_target: &str) -> Result<Pr
         let Some(obj) = entry.as_object() else {
             continue;
         };
-        let attached_pic = obj
-            .get("disposition")
-            .and_then(|d| d.get("attached_pic"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            != 0;
-        if attached_pic {
+        let disposition = obj.get("disposition").and_then(Value::as_object);
+        if disposition_flag(disposition, "attached_pic") {
             continue;
         }
         let stream_type = match obj.get("codec_type").and_then(Value::as_str) {
@@ -1120,70 +1118,27 @@ fn parse_ffprobe_json_sidecar(value: &Value, resolved_target: &str) -> Result<Pr
             Some("subtitle") => MediaStreamType::Subtitle,
             _ => continue,
         };
-        let index = obj
-            .get("index")
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok())
-            .unwrap_or(fallback_idx as i32);
-        let codec = obj
-            .get("codec_name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(|c| normalize_codec_name(c).to_string());
-        let disposition = obj.get("disposition").and_then(Value::as_object);
-        let is_default = disposition
-            .and_then(|d| d.get("default"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            != 0;
-        let is_forced = disposition
-            .and_then(|d| d.get("forced"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            != 0;
-
         let mut ms = MediaStream {
-            index,
+            index: strict_i32_field(obj, "index").unwrap_or(fallback_idx as i32),
             stream_type: Some(stream_type.clone()),
-            codec,
-            is_default,
-            is_forced,
+            codec: nonempty_str_field(obj, "codec_name")
+                .map(|c| normalize_codec_name(c).to_string()),
+            is_default: disposition_flag(disposition, "default"),
+            is_forced: disposition_flag(disposition, "forced"),
             ..Default::default()
         };
 
         if let Some(tags) = obj.get("tags").and_then(Value::as_object) {
-            ms.language = tags
-                .get("language")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            ms.title = tags
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            ms.language = nonempty_str_field(tags, "language").map(str::to_string);
+            ms.title = nonempty_str_field(tags, "title").map(str::to_string);
         }
 
         match stream_type {
             MediaStreamType::Video => {
-                ms.width = obj
-                    .get("width")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok());
-                ms.height = obj
-                    .get("height")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok());
-                ms.profile = obj
-                    .get("profile")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                ms.level = obj
-                    .get("level")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok())
-                    .and_then(codec_level);
+                ms.width = strict_i32_field(obj, "width");
+                ms.height = strict_i32_field(obj, "height");
+                ms.profile = nonempty_str_field(obj, "profile").map(str::to_string);
+                ms.level = strict_i32_field(obj, "level").and_then(codec_level);
                 ms.bit_depth = obj
                     .get("bits_per_raw_sample")
                     .and_then(json_as_i32)
@@ -1234,22 +1189,12 @@ fn parse_ffprobe_json_sidecar(value: &Value, resolved_target: &str) -> Result<Pr
                 apply_video_range_classification(&mut ms, stream_dovi);
             }
             MediaStreamType::Audio => {
-                ms.channels = obj
-                    .get("channels")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok());
+                ms.channels = strict_i32_field(obj, "channels");
                 ms.sample_rate = obj.get("sample_rate").and_then(json_as_i32);
-                ms.channel_layout = obj
-                    .get("channel_layout")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                ms.channel_layout = nonempty_str_field(obj, "channel_layout")
                     .map(str::to_string)
                     .or_else(|| channel_layout_label(ms.channels));
-                ms.profile = obj
-                    .get("profile")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                ms.profile = nonempty_str_field(obj, "profile").map(str::to_string);
                 ms.bit_rate = obj.get("bit_rate").and_then(json_as_i32);
             }
             MediaStreamType::Subtitle => {
@@ -1261,13 +1206,7 @@ fn parse_ffprobe_json_sidecar(value: &Value, resolved_target: &str) -> Result<Pr
         streams.push(ms);
     }
 
-    let has_av = streams.iter().any(|stream| {
-        matches!(
-            stream.stream_type,
-            Some(MediaStreamType::Video | MediaStreamType::Audio)
-        )
-    });
-    if !has_av {
+    if !contains_av_stream(&streams) {
         return Err("ffprobe sidecar contains no video or audio streams".to_string());
     }
 
@@ -1417,6 +1356,31 @@ mod tests {
         assert!(parsed.source_info.is_remote);
         assert_eq!(parsed.source_info.protocol, Some(MediaProtocol::Http));
         assert_eq!(parsed.source_info.media_streams.len(), 2);
+    }
+
+    #[test]
+    fn ffprobe_sidecar_preserves_field_types_and_fallbacks() -> Result<(), String> {
+        let raw = br#"{"streams": [
+            {"codec_type": "video", "disposition": {"attached_pic": 1}},
+            {"codec_type": "video", "index": "9", "width": "1920", "height": 2147483648,
+             "level": "41", "profile": "", "tags": {"language": " "},
+             "disposition": {"attached_pic": "1", "default": -1, "forced": "1"}},
+            {"codec_type": "audio", "channels": 2, "sample_rate": "48000", "channel_layout": ""}
+        ]}"#;
+        let parsed = parse_mediainfo_sidecar(raw, "/media/movie.mkv")?;
+        let [video, audio] = parsed.source_info.media_streams.as_slice() else {
+            panic!("expected video and audio without cover art");
+        };
+        assert_eq!(video.index, 1);
+        assert_eq!((video.width, video.height, video.level), (None, None, None));
+        assert!(video.profile.is_none());
+        assert_eq!(video.language.as_deref(), Some(" "));
+        assert!(video.is_default && !video.is_forced);
+        assert_eq!(audio.sample_rate, Some(48_000));
+        assert_eq!(audio.channel_layout.as_deref(), Some("stereo"));
+        assert!(parsed.has_av_stream());
+        assert!(!parsed.is_complete_for_playback());
+        Ok(())
     }
 
     #[test]

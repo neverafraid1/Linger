@@ -303,10 +303,8 @@ impl ScanIngestion {
                     .episode_title
                     .clone()
                     .unwrap_or_else(|| file_stem.to_string());
-                let managed_extra_patch = json!({
-                    "SeriesName": tv.series_display_name,
-                    "SeasonName": tv.season_display_name,
-                });
+                let managed_extra_patch =
+                    tv_display_names(&tv.series_display_name, &tv.season_display_name);
                 let extra_managed_differs = existing.extra_data.get("SeriesName")
                     != managed_extra_patch.get("SeriesName")
                     || existing.extra_data.get("SeasonName")
@@ -460,23 +458,19 @@ impl ScanIngestion {
         let mut season_id = None;
         let mut index_number = None;
         let mut parent_index_number = None;
-        let mut series_name_for_dto = None;
-        let mut season_name_for_dto = None;
-        let (name, year, item_type) = if let Some(tv) = tv {
+        let (name, year, item_type, extra_data) = if let Some(tv) = tv {
             parent_id = Some(tv.season.id);
             series_id = Some(tv.series.id);
             season_id = Some(tv.season.id);
             index_number = tv.episode.episode_number;
             parent_index_number = tv.episode.season_number;
-            series_name_for_dto = Some(tv.series_display_name);
-            season_name_for_dto = Some(tv.season_display_name);
             (
                 tv.episode
                     .episode_title
-                    .clone()
                     .unwrap_or_else(|| file_stem.to_string()),
                 tv.episode.year,
                 "Episode".to_string(),
+                tv_display_names(&tv.series_display_name, &tv.season_display_name),
             )
         } else {
             let item_type = match lib.r#type.as_str() {
@@ -487,17 +481,8 @@ impl ScanIngestion {
                 .as_ref()
                 .map(|context| (context.name.clone(), context.year))
                 .unwrap_or(parsed_file_name);
-            (name, year, item_type.to_string())
+            (name, year, item_type.to_string(), json!({}))
         };
-        let mut extra_data = json!({});
-        if let Some(obj) = extra_data.as_object_mut() {
-            if let Some(series_name) = series_name_for_dto {
-                obj.insert("SeriesName".into(), json!(series_name));
-            }
-            if let Some(season_name) = season_name_for_dto {
-                obj.insert("SeasonName".into(), json!(season_name));
-            }
-        }
 
         let external_subtitle_streams =
             build_external_subtitle_streams(&discovered.subtitle_paths, &file_stem);
@@ -519,24 +504,12 @@ impl ScanIngestion {
             container,
             size,
             is_folder: false,
-            media_sources: json!([]),
             media_streams: serde_json::Value::Array(external_subtitle_streams),
-            provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
-            people: json!([]),
-            genres: json!([]),
-            studios: json!([]),
-            tags: json!([]),
             // strm 的真实路径/URL 存入强类型 strm_target 列，播放时读取
             strm_target,
             source_group: movie_folder.map(|context| context.source_group),
             extra_data,
-            chapters: json!([]),
-            external_urls: json!([]),
-            remote_trailers: json!([]),
-            locked_fields: json!([]),
-            ..Default::default()
+            ..MediaItemInsert::empty_json_defaults()
         };
 
         let (id, entity_id, created_new_entity) = match replace_id {

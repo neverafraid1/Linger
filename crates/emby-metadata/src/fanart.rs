@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use emby_core::error::{AppError, AppResult};
+use emby_core::error::AppResult;
 use reqwest::Client;
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -14,10 +14,38 @@ use tracing::debug;
 
 use crate::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
-    RemoteImageResult, metadata_http_client, validate_numeric_external_id,
+    RemoteImageResult, acquire_provider_permit, decode_json, metadata_http_client, send_request,
+    validate_numeric_external_id,
 };
 
 const FANART_BASE: &str = "https://webservice.fanart.tv/v3";
+
+// The stable rating sort preserves this order for ties.
+const MOVIE_ARTWORK: &[(&str, &str)] = &[
+    ("movieposter", "Primary"),
+    ("moviebackground", "Backdrop"),
+    ("hdmovielogo", "Logo"),
+    ("movielogo", "Logo"),
+    ("moviethumb", "Thumb"),
+    ("moviebanner", "Banner"),
+    ("moviedisc", "Disc"),
+    ("hdmovieclearart", "Art"),
+    ("movieart", "Art"),
+];
+const SERIES_POSTER: &[(&str, &str)] = &[("tvposter", "Primary")];
+const SHARED_TV_ARTWORK: &[(&str, &str)] = &[
+    ("showbackground", "Backdrop"),
+    ("hdtvlogo", "Logo"),
+    ("clearlogo", "Logo"),
+];
+const SERIES_EXTRAS: &[(&str, &str)] = &[
+    ("tvthumb", "Thumb"),
+    ("tvbanner", "Banner"),
+    ("hdclearart", "Art"),
+    ("clearart", "Art"),
+];
+const SEASON_POSTER: &[(&str, &str)] = &[("seasonposter", "Primary")];
+const SEASON_EXTRAS: &[(&str, &str)] = &[("seasonthumb", "Thumb"), ("seasonbanner", "Banner")];
 
 pub struct FanartProvider {
     client: Client,
@@ -42,32 +70,16 @@ impl FanartProvider {
     }
 
     async fn get_json(&self, path: &str) -> AppResult<Value> {
-        let _permit = self
-            .rate_limiter
-            .acquire()
-            .await
-            .map_err(|_| AppError::ServiceUnavailable("FanArt 并发限流队列暂不可用".into()))?;
+        let _permit = acquire_provider_permit("FanArt", &self.rate_limiter).await?;
 
         let url = format!("{FANART_BASE}{path}");
         debug!("fanart.tv GET {url}");
-        let resp = self
+        let request = self
             .client
             .get(&url)
-            .query(&[("api_key", self.api_key.as_str())])
-            .send()
-            .await
-            .map_err(|e| crate::provider::classify_upstream_request_error("FanArt", e))?;
-
-        if !resp.status().is_success() {
-            return Err(crate::provider::classify_upstream_http_status(
-                "FanArt",
-                resp.status(),
-            ));
-        }
-
-        resp.json::<Value>()
-            .await
-            .map_err(|e| crate::provider::classify_upstream_parse_error("FanArt", e))
+            .query(&[("api_key", self.api_key.as_str())]);
+        let resp = send_request("FanArt", request).await?;
+        decode_json("FanArt", resp).await
     }
 }
 
@@ -122,157 +134,49 @@ impl MetadataProvider for FanartProvider {
         };
 
         let value = self.get_json(&path).await?;
-        let mut images = Vec::new();
-
-        match media_type {
-            MediaType::Movie => {
-                append_images(
-                    &value,
-                    &mut images,
-                    "movieposter",
-                    "Primary",
-                    self.name(),
-                    None,
-                );
-                append_images(
-                    &value,
-                    &mut images,
-                    "moviebackground",
-                    "Backdrop",
-                    self.name(),
-                    None,
-                );
-                append_images(
-                    &value,
-                    &mut images,
-                    "hdmovielogo",
-                    "Logo",
-                    self.name(),
-                    None,
-                );
-                append_images(&value, &mut images, "movielogo", "Logo", self.name(), None);
-                append_images(
-                    &value,
-                    &mut images,
-                    "moviethumb",
-                    "Thumb",
-                    self.name(),
-                    None,
-                );
-                append_images(
-                    &value,
-                    &mut images,
-                    "moviebanner",
-                    "Banner",
-                    self.name(),
-                    None,
-                );
-                append_images(&value, &mut images, "moviedisc", "Disc", self.name(), None);
-                append_images(
-                    &value,
-                    &mut images,
-                    "hdmovieclearart",
-                    "Art",
-                    self.name(),
-                    None,
-                );
-                append_images(&value, &mut images, "movieart", "Art", self.name(), None);
-            }
-            MediaType::Series => {
-                append_images(
-                    &value,
-                    &mut images,
-                    "tvposter",
-                    "Primary",
-                    self.name(),
-                    None,
-                );
-                append_images(
-                    &value,
-                    &mut images,
-                    "showbackground",
-                    "Backdrop",
-                    self.name(),
-                    None,
-                );
-                append_images(&value, &mut images, "hdtvlogo", "Logo", self.name(), None);
-                append_images(&value, &mut images, "clearlogo", "Logo", self.name(), None);
-                append_images(&value, &mut images, "tvthumb", "Thumb", self.name(), None);
-                append_images(&value, &mut images, "tvbanner", "Banner", self.name(), None);
-                append_images(&value, &mut images, "hdclearart", "Art", self.name(), None);
-                append_images(&value, &mut images, "clearart", "Art", self.name(), None);
-            }
-            MediaType::Season => {
-                append_images(
-                    &value,
-                    &mut images,
-                    "seasonposter",
-                    "Primary",
-                    self.name(),
-                    season_number,
-                );
-                if !images.iter().any(|image| image.image_type == "Primary") {
-                    append_images(
-                        &value,
-                        &mut images,
-                        "tvposter",
-                        "Primary",
-                        self.name(),
-                        None,
-                    );
-                }
-                append_images(
-                    &value,
-                    &mut images,
-                    "showbackground",
-                    "Backdrop",
-                    self.name(),
-                    None,
-                );
-                append_images(&value, &mut images, "hdtvlogo", "Logo", self.name(), None);
-                append_images(&value, &mut images, "clearlogo", "Logo", self.name(), None);
-                append_images(
-                    &value,
-                    &mut images,
-                    "seasonthumb",
-                    "Thumb",
-                    self.name(),
-                    season_number,
-                );
-                append_images(
-                    &value,
-                    &mut images,
-                    "seasonbanner",
-                    "Banner",
-                    self.name(),
-                    season_number,
-                );
-            }
-            MediaType::Episode => {
-                // fanart.tv has no episode stills. A series/season poster is
-                // not an episode Primary image, but shared artwork remains a
-                // useful fallback for background and logo fields.
-                append_images(
-                    &value,
-                    &mut images,
-                    "showbackground",
-                    "Backdrop",
-                    self.name(),
-                    None,
-                );
-                append_images(&value, &mut images, "hdtvlogo", "Logo", self.name(), None);
-                append_images(&value, &mut images, "clearlogo", "Logo", self.name(), None);
-            }
-            MediaType::Person => {}
-        }
-
-        images.sort_by(|a, b| {
-            b.rating
-                .partial_cmp(&a.rating)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        Ok(images)
+        Ok(parse_images(&value, media_type, season_number, self.name()))
     }
+}
+
+fn parse_images(
+    value: &Value,
+    media_type: MediaType,
+    season_number: Option<i32>,
+    provider_name: &str,
+) -> Vec<RemoteImageResult> {
+    let mut images = Vec::new();
+    let append_group = |out: &mut Vec<_>, group: &[(&str, &str)], season| {
+        for &(key, image_type) in group {
+            append_images(value, out, key, image_type, provider_name, season);
+        }
+    };
+
+    match media_type {
+        MediaType::Movie => append_group(&mut images, MOVIE_ARTWORK, None),
+        MediaType::Series => {
+            append_group(&mut images, SERIES_POSTER, None);
+            append_group(&mut images, SHARED_TV_ARTWORK, None);
+            append_group(&mut images, SERIES_EXTRAS, None);
+        }
+        MediaType::Season => {
+            append_group(&mut images, SEASON_POSTER, season_number);
+            if !images.iter().any(|image| image.image_type == "Primary") {
+                append_group(&mut images, SERIES_POSTER, None);
+            }
+            append_group(&mut images, SHARED_TV_ARTWORK, None);
+            append_group(&mut images, SEASON_EXTRAS, season_number);
+        }
+        // fanart.tv has no episode stills. Never use a poster as an episode Primary.
+        MediaType::Episode => append_group(&mut images, SHARED_TV_ARTWORK, None),
+        MediaType::Person => {}
+    }
+
+    images.sort_by(|a, b| {
+        b.rating
+            .partial_cmp(&a.rating)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    images
 }
 
 fn append_images(
@@ -335,7 +239,7 @@ mod tests {
 
     use tokio::sync::Semaphore;
 
-    use super::{FanartProvider, append_images};
+    use super::{FanartProvider, MediaType, parse_images};
 
     #[test]
     fn can_replace_the_instance_rate_limiter() {
@@ -350,22 +254,33 @@ mod tests {
     fn season_artwork_does_not_leak_between_seasons() {
         let value = serde_json::json!({
             "seasonposter": [
-                {"url": "https://example.test/s1.jpg", "season": "1"},
-                {"url": "https://example.test/s2.jpg", "season": "2"}
-            ]
+                {"url": "s1", "season": "1"},
+                {"url": "s2", "season": "2"}
+            ],
+            "tvposter": [{"url": "series"}],
+            "showbackground": [{"url": "background"}],
+            "hdtvlogo": [{"url": "hd", "likes": 3}],
+            "clearlogo": [{"url": "logo", "likes": "3"}],
+            "seasonthumb": [{"url": "thumb", "season": 1}],
+            "seasonbanner": [{"url": "banner", "season": 2}]
         });
-        let mut images = Vec::new();
-
-        append_images(
-            &value,
-            &mut images,
-            "seasonposter",
-            "Primary",
-            "FanArt",
-            Some(2),
+        let urls = |kind, season| {
+            parse_images(&value, kind, Some(season), "FanArt")
+                .into_iter()
+                .map(|image| image.url)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            urls(MediaType::Season, 2),
+            vec!["hd", "logo", "s2", "background", "banner"]
         );
-
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].url, "https://example.test/s2.jpg");
+        assert_eq!(
+            urls(MediaType::Season, 3),
+            vec!["hd", "logo", "series", "background"]
+        );
+        assert_eq!(
+            urls(MediaType::Episode, 2),
+            vec!["hd", "logo", "background"]
+        );
     }
 }

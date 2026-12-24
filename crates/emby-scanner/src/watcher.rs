@@ -425,7 +425,6 @@ async fn poll_directory_with_changes(
     known: &mut HashMap<PathBuf, FileFingerprint>,
     emit_changes: bool,
 ) -> AppResult<Vec<(PathBuf, FsEventKind)>> {
-    let mut changes = Vec::new();
     let current = poll_snapshot(dir).await?;
     if !known.is_empty() && current.is_empty() {
         warn!(
@@ -441,7 +440,7 @@ async fn poll_directory_with_changes(
             ),
         )));
     }
-    if emit_changes {
+    let changes = if emit_changes {
         let missing_count = known
             .keys()
             .filter(|path| !current.contains_key(*path))
@@ -460,64 +459,43 @@ async fn poll_directory_with_changes(
             );
             return Ok(vec![(dir.to_path_buf(), FsEventKind::ManualRefresh)]);
         }
-        let mut overflowed = false;
-        // Detect new and modified files. Large bursts become one full refresh
-        // before they can allocate an event per item in a very large library.
-        for (path, fingerprint) in &current {
-            match known.get(path) {
-                None => record_poll_change(
-                    &mut changes,
-                    &mut overflowed,
-                    dir,
-                    path.clone(),
-                    FsEventKind::Created,
-                ),
-                Some(previous) if previous != fingerprint => record_poll_change(
-                    &mut changes,
-                    &mut overflowed,
-                    dir,
-                    path.clone(),
-                    FsEventKind::Modified,
-                ),
-                _ => {}
-            }
-        }
-
-        // Detect deleted files.
-        for path in known.keys() {
-            if !current.contains_key(path) {
-                record_poll_change(
-                    &mut changes,
-                    &mut overflowed,
-                    dir,
-                    path.clone(),
-                    FsEventKind::Deleted,
-                );
-            }
-        }
-    }
+        collect_poll_changes(dir, known, &current)
+    } else {
+        Vec::new()
+    };
 
     *known = current;
     Ok(changes)
 }
 
-fn record_poll_change(
-    changes: &mut Vec<(PathBuf, FsEventKind)>,
-    overflowed: &mut bool,
+fn collect_poll_changes(
     root: &Path,
-    path: PathBuf,
-    kind: FsEventKind,
-) {
-    if *overflowed {
-        return;
+    known: &HashMap<PathBuf, FileFingerprint>,
+    current: &HashMap<PathBuf, FileFingerprint>,
+) -> Vec<(PathBuf, FsEventKind)> {
+    let updated = current.iter().filter_map(|(path, fingerprint)| {
+        let kind = match known.get(path) {
+            None => FsEventKind::Created,
+            Some(previous) if previous != fingerprint => FsEventKind::Modified,
+            _ => return None,
+        };
+        Some((path, kind))
+    });
+    let deleted = known
+        .keys()
+        .filter(|path| !current.contains_key(*path))
+        .map(|path| (path, FsEventKind::Deleted));
+
+    let mut changes = Vec::new();
+    for (path, kind) in updated.chain(deleted) {
+        if changes.len() == MAX_POLL_CHANGE_EVENTS {
+            changes.clear();
+            changes.push((root.to_path_buf(), FsEventKind::ManualRefresh));
+            break;
+        }
+        changes.push((path.clone(), kind));
     }
-    if changes.len() >= MAX_POLL_CHANGE_EVENTS {
-        changes.clear();
-        changes.push((root.to_path_buf(), FsEventKind::ManualRefresh));
-        *overflowed = true;
-        return;
-    }
-    changes.push((path, kind));
+    changes
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1259,25 +1237,33 @@ mod tests {
     #[test]
     fn large_poll_bursts_collapse_to_one_full_refresh() {
         let root = Path::new("/media/library");
-        let mut changes = (0..MAX_POLL_CHANGE_EVENTS)
-            .map(|index| {
-                (
-                    root.join(format!("movie-{index}.mkv")),
-                    FsEventKind::Created,
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut overflowed = false;
-
-        record_poll_change(
-            &mut changes,
-            &mut overflowed,
-            root,
-            root.join("one-more.mkv"),
-            FsEventKind::Created,
+        let fingerprint = FileFingerprint {
+            device: 1,
+            inode: 2,
+            modified_seconds: 3,
+            modified_nanoseconds: 4,
+            size: 5,
+        };
+        let current = (0..MAX_POLL_CHANGE_EVENTS)
+            .map(|index| (root.join(format!("movie-{index}.mkv")), fingerprint))
+            .collect::<HashMap<_, _>>();
+        let mut known = HashMap::from([(
+            root.join("movie-0.mkv"),
+            FileFingerprint {
+                size: 6,
+                ..fingerprint
+            },
+        )]);
+        let changes = collect_poll_changes(root, &known, &current);
+        assert_eq!(changes.len(), MAX_POLL_CHANGE_EVENTS);
+        assert!(
+            changes
+                .iter()
+                .any(|(_, kind)| matches!(kind, FsEventKind::Modified))
         );
 
-        assert!(overflowed);
+        known.insert(root.join("deleted.mkv"), fingerprint);
+        let changes = collect_poll_changes(root, &known, &current);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].0, root);
         assert!(matches!(changes[0].1, FsEventKind::ManualRefresh));

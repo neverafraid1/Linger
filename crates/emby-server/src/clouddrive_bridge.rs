@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use emby_clouddrive::{CloudDriveService, CloudFsChange, CloudFsChangeKind};
 use emby_core::state::{AppState, FsEvent, FsEventKind};
 use emby_db::models::LibraryRow;
+use emby_scanner::formats::is_media_file;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
@@ -36,7 +37,7 @@ struct RetryChange {
 }
 
 pub(crate) fn should_ingest_created_file(path: &Path) -> bool {
-    emby_scanner::formats::is_media_file(path)
+    is_media_file(path)
         || emby_scanner::formats::is_nfo_file(path)
         || emby_scanner::formats::is_subtitle_file(path)
         || emby_scanner::formats::is_image_file(path)
@@ -73,7 +74,7 @@ pub(crate) fn create_event_target_path_for_roots(
 }
 
 pub(crate) fn plan_file_delete_action(path: &Path) -> FileDeleteAction {
-    if emby_scanner::formats::is_media_file(path) {
+    if is_media_file(path) {
         return FileDeleteAction::DeleteMedia(path.to_path_buf());
     }
     if (emby_scanner::formats::is_nfo_file(path)
@@ -111,6 +112,39 @@ pub(crate) fn matching_library_ids(libraries: &[LibraryRow], server_path: &Path)
         .collect()
 }
 
+fn rename_source_event(library_id: i64, path: &Path, is_directory: bool) -> Option<FsEvent> {
+    let (path, kind) = if is_directory {
+        (path.to_path_buf(), FsEventKind::Deleted)
+    } else {
+        match plan_file_delete_action(path) {
+            FileDeleteAction::DeleteMedia(path) => (path, FsEventKind::Deleted),
+            FileDeleteAction::RefreshParent(parent) => (parent, FsEventKind::Modified),
+            FileDeleteAction::Ignore => return None,
+        }
+    };
+    Some(FsEvent {
+        library_id: Some(library_id),
+        path,
+        kind,
+    })
+}
+
+fn create_event(
+    library: &LibraryRow,
+    path: &Path,
+    is_directory: bool,
+    is_rename_destination: bool,
+) -> Option<FsEvent> {
+    let roots = configured_library_root_paths(&library.paths);
+    let path =
+        create_event_target_path_for_roots(path, is_directory, is_rename_destination, &roots)?;
+    Some(FsEvent {
+        library_id: Some(library.id),
+        path,
+        kind: FsEventKind::Created,
+    })
+}
+
 /// Plan the `FsEvent`s emitted for a CloudDrive2 `Rename` change across libraries.
 /// Same-library renames preserve atomic `FsEventKind::Renamed { from }` semantics
 /// so version IDs, watch progress, favorites, playlists, and collections are
@@ -128,124 +162,39 @@ pub(crate) fn plan_rename_events(
 
     let mut events = Vec::new();
 
-    // 1. Same-library renames -> atomic `FsEventKind::Renamed { from }` when
-    //    both endpoints stay directories or both stay media/sidecar files.
-    //    Media <-> non-media renames must split so old media entries are deleted
-    //    instead of becoming permanent ghost rows in PostgreSQL.
-    for lib in &new_libs {
-        if old_ids.contains(&lib.id) {
-            if is_directory {
-                events.push(FsEvent {
-                    library_id: Some(lib.id),
-                    path: new_path.to_path_buf(),
-                    kind: FsEventKind::Renamed {
-                        from: old_path.to_path_buf(),
-                    },
-                });
-                continue;
-            }
-            let old_is_media = emby_scanner::formats::is_media_file(old_path);
-            let new_is_media = emby_scanner::formats::is_media_file(new_path);
-            if old_is_media && new_is_media {
-                events.push(FsEvent {
-                    library_id: Some(lib.id),
-                    path: new_path.to_path_buf(),
-                    kind: FsEventKind::Renamed {
-                        from: old_path.to_path_buf(),
-                    },
-                });
-            } else if old_is_media {
-                events.push(FsEvent {
-                    library_id: Some(lib.id),
-                    path: old_path.to_path_buf(),
-                    kind: FsEventKind::Deleted,
-                });
-                let roots = configured_library_root_paths(&lib.paths);
-                if let Some(target) =
-                    create_event_target_path_for_roots(new_path, false, true, &roots)
-                {
-                    events.push(FsEvent {
-                        library_id: Some(lib.id),
-                        path: target,
-                        kind: FsEventKind::Created,
-                    });
-                }
-            } else if new_is_media {
-                if let FileDeleteAction::RefreshParent(parent_dir) =
-                    plan_file_delete_action(old_path)
-                {
-                    events.push(FsEvent {
-                        library_id: Some(lib.id),
-                        path: parent_dir,
-                        kind: FsEventKind::Modified,
-                    });
-                }
-                let roots = configured_library_root_paths(&lib.paths);
-                if let Some(target) =
-                    create_event_target_path_for_roots(new_path, false, true, &roots)
-                {
-                    events.push(FsEvent {
-                        library_id: Some(lib.id),
-                        path: target,
-                        kind: FsEventKind::Created,
-                    });
-                }
-            } else if should_ingest_created_file(old_path) || should_ingest_created_file(new_path) {
-                events.push(FsEvent {
-                    library_id: Some(lib.id),
-                    path: new_path.to_path_buf(),
-                    kind: FsEventKind::Renamed {
-                        from: old_path.to_path_buf(),
-                    },
-                });
-            }
-        }
-    }
-
-    // 2. Libraries that lost the path (cross-library move out or move outside library)
-    for lib in &old_libs {
-        if !new_ids.contains(&lib.id) {
-            if is_directory {
-                events.push(FsEvent {
-                    library_id: Some(lib.id),
-                    path: old_path.to_path_buf(),
-                    kind: FsEventKind::Deleted,
-                });
-            } else {
-                match plan_file_delete_action(old_path) {
-                    FileDeleteAction::DeleteMedia(media_path) => {
-                        events.push(FsEvent {
-                            library_id: Some(lib.id),
-                            path: media_path,
-                            kind: FsEventKind::Deleted,
-                        });
-                    }
-                    FileDeleteAction::RefreshParent(parent_dir) => {
-                        events.push(FsEvent {
-                            library_id: Some(lib.id),
-                            path: parent_dir,
-                            kind: FsEventKind::Modified,
-                        });
-                    }
-                    FileDeleteAction::Ignore => {}
-                }
-            }
-        }
-    }
-
-    // 3. Libraries that gained the path (staging -> library archive or cross-library move in)
+    // Split media <-> non-media moves even within one library so the old
+    // media row is removed or the new media file is discovered.
+    let split = !is_directory && is_media_file(old_path) != is_media_file(new_path);
     for lib in &new_libs {
         if !old_ids.contains(&lib.id) {
-            let roots = configured_library_root_paths(&lib.paths);
-            if let Some(target) =
-                create_event_target_path_for_roots(new_path, is_directory, true, &roots)
-            {
-                events.push(FsEvent {
-                    library_id: Some(lib.id),
-                    path: target,
-                    kind: FsEventKind::Created,
-                });
-            }
+            continue;
+        }
+        if split {
+            events.extend(rename_source_event(lib.id, old_path, false));
+            events.extend(create_event(lib, new_path, false, true));
+        } else if is_directory
+            || should_ingest_created_file(old_path)
+            || should_ingest_created_file(new_path)
+        {
+            events.push(FsEvent {
+                library_id: Some(lib.id),
+                path: new_path.to_path_buf(),
+                kind: FsEventKind::Renamed {
+                    from: old_path.to_path_buf(),
+                },
+            });
+        }
+    }
+
+    // Process departures before arrivals for moves across library boundaries.
+    for lib in &old_libs {
+        if !new_ids.contains(&lib.id) {
+            events.extend(rename_source_event(lib.id, old_path, is_directory));
+        }
+    }
+    for lib in &new_libs {
+        if !old_ids.contains(&lib.id) {
+            events.extend(create_event(lib, new_path, is_directory, true));
         }
     }
 
@@ -443,21 +392,9 @@ async fn handle_create(
     for lib in matching_libraries(libraries, path) {
         // Recreating a path clears any prior app-delete echo suppression for this library.
         state.unmark_recently_deleted_path(lib.id, path);
-        let roots = configured_library_root_paths(&lib.paths);
-        let Some(target) =
-            create_event_target_path_for_roots(path, is_directory, is_rename_destination, &roots)
-        else {
-            continue;
-        };
-        send_fs_event(
-            state,
-            FsEvent {
-                library_id: Some(lib.id),
-                path: target,
-                kind: FsEventKind::Created,
-            },
-        )
-        .await;
+        if let Some(event) = create_event(lib, path, is_directory, is_rename_destination) {
+            send_fs_event(state, event).await;
+        }
     }
 }
 
@@ -755,6 +692,33 @@ mod tests {
         assert_eq!(staging_in.len(), 1);
         assert_eq!(staging_in[0].library_id, Some(movies));
         assert!(matches!(staging_in[0].kind, FsEventKind::Created));
+    }
+
+    #[test]
+    fn sidecar_to_media_rename_orders_shared_departed_and_acquired_libraries() {
+        let libs = [
+            test_library(10, json!(["/media/new"]), false),
+            test_library(20, json!(["/media/old"]), false),
+            test_library(30, json!(["/media"]), false),
+        ];
+        let old = Path::new("/media/old/movie.nfo");
+        let new = Path::new("/media/new/movie.mkv");
+        let events = plan_rename_events(&libs, old, new, false);
+        let [refresh, create, departed, acquired] = events.as_slice() else {
+            panic!("unexpected rename events {events:?}");
+        };
+        assert_eq!(refresh.library_id, Some(30));
+        assert!(matches!(refresh.kind, FsEventKind::Modified));
+        assert_eq!(refresh.path, Path::new("/media/old"));
+        assert_eq!(create.library_id, Some(30));
+        assert!(matches!(create.kind, FsEventKind::Created));
+        assert_eq!(create.path, Path::new("/media/new"));
+        assert_eq!(departed.library_id, Some(20));
+        assert!(matches!(departed.kind, FsEventKind::Modified));
+        assert_eq!(departed.path, refresh.path);
+        assert_eq!(acquired.library_id, Some(10));
+        assert!(matches!(acquired.kind, FsEventKind::Created));
+        assert_eq!(acquired.path, new);
     }
 
     #[test]

@@ -2,13 +2,12 @@
 
 use std::path::Path;
 use std::sync::{
-    Arc, Mutex as StdMutex,
+    Arc,
     atomic::{AtomicI64, Ordering},
 };
-use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use emby_core::state::{AppState, WsMessage};
+use emby_core::state::AppState;
 use emby_db::{
     models::MediaItemRow,
     repo::{items, libraries, tasks},
@@ -17,11 +16,12 @@ use emby_media::bif::BifGenerateParams;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use tracing::{debug, warn};
-use uuid::Uuid;
+
+use crate::mount_guard::library_option_bool;
+use crate::workers::{ProgressThrottle, broadcast_library_changed};
 
 const VIDEO_ITEM_TYPES: [&str; 3] = ["Movie", "Episode", "Video"];
 const PREVIEW_QUERY_PAGE_SIZE: i64 = 100;
-const PROGRESS_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewMode {
@@ -80,7 +80,7 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
     let processed = Arc::new(AtomicI64::new(0));
     let succeeded = Arc::new(AtomicI64::new(0));
     let failed = Arc::new(AtomicI64::new(0));
-    let last_progress_sync = Arc::new(StdMutex::new((Instant::now(), 0.0_f32)));
+    let progress_throttle = ProgressThrottle::new();
 
     'libraries: for (library_id, mode) in libraries {
         let mut cursor: Option<(chrono::DateTime<chrono::Utc>, i64)> = None;
@@ -104,14 +104,13 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
             let processed_ref = Arc::clone(&processed);
             let succeeded_ref = Arc::clone(&succeeded);
             let failed_ref = Arc::clone(&failed);
-            let last_progress_ref = Arc::clone(&last_progress_sync);
             stream::iter(page)
                 .for_each_concurrent(concurrency, |row| {
                     let cancel_rx = cancel_rx.clone();
                     let processed = Arc::clone(&processed_ref);
                     let succeeded = Arc::clone(&succeeded_ref);
                     let failed = Arc::clone(&failed_ref);
-                    let last_progress_sync = Arc::clone(&last_progress_ref);
+                    let progress_throttle = &progress_throttle;
                     async move {
                         if *cancel_rx.borrow() {
                             return;
@@ -127,22 +126,7 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
                         }
                         let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
                         let progress = (done as f32 * 100.0 / total as f32).min(100.0);
-                        let should_sync = {
-                            let mut guard = last_progress_sync
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let (last_at, last_pct) = *guard;
-                            if done >= total
-                                || (progress - last_pct) >= 2.0
-                                || last_at.elapsed() >= PROGRESS_UPDATE_MIN_INTERVAL
-                            {
-                                *guard = (Instant::now(), progress);
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if should_sync
+                        if progress_throttle.should_report(progress, done >= total)
                             && let Err(error) =
                                 tasks::set_progress_by_key(&state.db, task_key, progress).await
                         {
@@ -189,15 +173,11 @@ pub async fn extract_new_video_previews(
     let Some(library) = libraries::get_by_id(&state.db, library_id).await? else {
         return Ok(());
     };
-    if !library
-        .options
-        .get("ExtractChapterImagesDuringLibraryScan")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    let options = &library.options;
+    if !library_option_bool(options, "ExtractChapterImagesDuringLibraryScan", false) {
         return Ok(());
     }
-    let Some(mode) = preview_mode(&library.options) else {
+    let Some(mode) = preview_mode(options) else {
         return Ok(());
     };
     let concurrency = state.analysis_gate.limit().clamp(1, 4);
@@ -393,18 +373,7 @@ async fn extract_chapter_marker_images(
     // Preserve IntroStart/IntroEnd/CreditsStart skip markers while replacing ordinary chapters.
     if emby_db::repo::items::merge_chapter_images(&state.db, row.id, &chapters).await? {
         state.invalidate_media_read_cache().await;
-        state.broadcast_ws(WsMessage {
-            message_type: "LibraryChanged".into(),
-            data: json!({
-                "ItemsAdded": [],
-                "ItemsRemoved": [],
-                "ItemsUpdated": [row.id.to_string()],
-                "FoldersAddedTo": [],
-                "FoldersRemovedFrom": [],
-                "IsEmpty": false,
-            }),
-            message_id: Uuid::new_v4().to_string(),
-        });
+        broadcast_library_changed(state, &[], &[], &[row.id.to_string()], &[]);
     }
     Ok(())
 }
@@ -414,11 +383,7 @@ fn media_input(row: &MediaItemRow) -> Option<String> {
 }
 
 fn preview_mode(options: &Value) -> Option<PreviewMode> {
-    if !options
-        .get("EnableChapterImageExtraction")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if !library_option_bool(options, "EnableChapterImageExtraction", false) {
         return None;
     }
     match options

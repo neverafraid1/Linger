@@ -15,7 +15,8 @@ use tracing::debug;
 
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
-    MetadataSearchResult, PersonInfo, RemoteImageResult, metadata_http_client, score_search_result,
+    MetadataSearchResult, PersonInfo, RemoteImageResult, acquire_provider_permit, decode_json,
+    metadata_http_client, provider_year, score_search_result, send_request,
     validate_numeric_external_id,
 };
 
@@ -88,6 +89,11 @@ fn merge_tvdb_remote_ids(
 }
 
 #[derive(Deserialize)]
+struct TvdbData<T> {
+    data: T,
+}
+
+#[derive(Deserialize)]
 struct TvdbDetail<T> {
     data: Option<T>,
 }
@@ -135,17 +141,7 @@ impl From<TvdbCatalogEpisode> for EpisodeCatalogEntry {
         Self {
             season_number: episode.season_number,
             episode_number: episode.number,
-            production_year: episode
-                .year
-                .as_deref()
-                .and_then(|year| year.parse().ok())
-                .or_else(|| {
-                    episode
-                        .aired
-                        .as_deref()
-                        .and_then(|date| date.split('-').next())
-                        .and_then(|year| year.parse().ok())
-                }),
+            production_year: provider_year(episode.year.as_deref(), episode.aired.as_deref()),
             name: episode.name,
             overview: episode.overview,
             premiere_date: episode.aired,
@@ -203,34 +199,16 @@ impl TvdbProvider {
     /// Authenticate and get a JWT token.
     async fn authenticate(&self) -> AppResult<String> {
         #[derive(Deserialize)]
-        struct AuthResponse {
-            data: AuthData,
-        }
-        #[derive(Deserialize)]
         struct AuthData {
             token: String,
         }
 
-        let resp = self
+        let request = self
             .client
             .post(format!("{TVDB_BASE}/login"))
-            .json(&serde_json::json!({"apikey": self.api_key}))
-            .send()
-            .await
-            .map_err(|e| crate::provider::classify_upstream_request_error("TVDB", e))?;
-
-        if !resp.status().is_success() {
-            return Err(crate::provider::classify_upstream_http_status(
-                "TVDB",
-                resp.status(),
-            ));
-        }
-
-        let auth: AuthResponse = resp
-            .json()
-            .await
-            .map_err(|e| crate::provider::classify_upstream_parse_error("TVDB", e))?;
-
+            .json(&serde_json::json!({"apikey": self.api_key}));
+        let resp = send_request("TVDB", request).await?;
+        let auth: TvdbData<AuthData> = decode_json("TVDB", resp).await?;
         Ok(auth.data.token)
     }
 
@@ -257,24 +235,13 @@ impl TvdbProvider {
     }
 
     async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> AppResult<T> {
-        let _permit = self
-            .rate_limiter
-            .acquire()
-            .await
-            .map_err(|_| AppError::ServiceUnavailable("TVDB 并发限流队列暂不可用".into()))?;
+        let _permit = acquire_provider_permit("TVDB", &self.rate_limiter).await?;
 
         let token = self.get_token().await?;
         let url = format!("{TVDB_BASE}{path}");
         debug!("TVDB GET {url}");
 
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| crate::provider::classify_upstream_request_error("TVDB", e))?;
-
+        let resp = send_request("TVDB", self.client.get(&url).bearer_auth(&token)).await?;
         if resp.status() == 401 {
             // Token expired — only clear it when this request still observes
             // the rejected value. Concurrent requests may already have
@@ -290,35 +257,11 @@ impl TvdbProvider {
                 }
             }
             let new_token = self.get_token().await?;
-            let resp2 = self
-                .client
-                .get(&url)
-                .bearer_auth(&new_token)
-                .send()
-                .await
-                .map_err(|e| crate::provider::classify_upstream_request_error("TVDB", e))?;
-            if !resp2.status().is_success() {
-                return Err(crate::provider::classify_upstream_http_status(
-                    "TVDB",
-                    resp2.status(),
-                ));
-            }
-            return resp2
-                .json::<T>()
-                .await
-                .map_err(|e| crate::provider::classify_upstream_parse_error("TVDB", e));
+            let retry = send_request("TVDB", self.client.get(&url).bearer_auth(&new_token)).await?;
+            return decode_json("TVDB", retry).await;
         }
 
-        if !resp.status().is_success() {
-            return Err(crate::provider::classify_upstream_http_status(
-                "TVDB",
-                resp.status(),
-            ));
-        }
-
-        resp.json::<T>()
-            .await
-            .map_err(|e| crate::provider::classify_upstream_parse_error("TVDB", e))
+        decode_json("TVDB", resp).await
     }
 
     fn hierarchy_parts(external_id: &str, expected: usize) -> AppResult<Vec<i64>> {
@@ -348,10 +291,6 @@ impl TvdbProvider {
         let (series_id, season_number) = (parts[0], parts[1]);
 
         #[derive(Deserialize)]
-        struct Response {
-            data: Series,
-        }
-        #[derive(Deserialize)]
         struct Series {
             #[serde(default)]
             seasons: Vec<Season>,
@@ -369,7 +308,7 @@ impl TvdbProvider {
             kind: Option<String>,
         }
 
-        let response: Response = self.get(&format!("/series/{series_id}/extended")).await?;
+        let response: TvdbData<Series> = self.get(&format!("/series/{series_id}/extended")).await?;
         response
             .data
             .seasons
@@ -408,10 +347,6 @@ impl TvdbProvider {
         let (series_id, season_number, episode_number) = (parts[0], parts[1], parts[2]);
 
         #[derive(Deserialize)]
-        struct Response {
-            data: Episodes,
-        }
-        #[derive(Deserialize)]
         struct Episodes {
             #[serde(default)]
             episodes: Vec<Episode>,
@@ -427,7 +362,7 @@ impl TvdbProvider {
         let path = format!(
             "/series/{series_id}/episodes/official?page=0&season={season_number}&episodeNumber={episode_number}"
         );
-        let response: Response = self.get(&path).await?;
+        let response: TvdbData<Episodes> = self.get(&path).await?;
         response
             .data
             .episodes
@@ -451,10 +386,6 @@ impl TvdbProvider {
         let season_id = self.resolve_season_id(external_id).await?;
 
         #[derive(Deserialize)]
-        struct Response {
-            data: Season,
-        }
-        #[derive(Deserialize)]
         struct Season {
             name: Option<String>,
             number: Option<i32>,
@@ -467,38 +398,22 @@ impl TvdbProvider {
         struct Episode {
             aired: Option<String>,
         }
-        let response: Response = self
+        let response: TvdbData<Season> = self
             .get(&format!("/seasons/{season_id}/extended?meta=translations"))
             .await?;
         let season = response.data;
-        let translated_name = season
-            .translations
-            .as_ref()
-            .and_then(|translations| translations.localized_name(language));
-        let translated_overview = season
-            .translations
-            .as_ref()
-            .and_then(|translations| translations.localized_overview(language));
+        let translations = season.translations.unwrap_or_default();
         let premiere_date = season
             .episodes
             .iter()
             .filter_map(|episode| episode.aired.as_deref())
             .min()
             .map(str::to_string);
-        let year = season
-            .year
-            .as_deref()
-            .and_then(|year| year.parse().ok())
-            .or_else(|| {
-                premiere_date
-                    .as_deref()
-                    .and_then(|date| date.split('-').next())
-                    .and_then(|year| year.parse().ok())
-            });
+        let year = provider_year(season.year.as_deref(), premiere_date.as_deref());
 
         Ok(MetadataResult {
-            title: translated_name.or(season.name),
-            overview: translated_overview,
+            title: translations.localized_name(language).or(season.name),
+            overview: translations.localized_overview(language),
             year,
             premiere_date,
             season_number: season.number,
@@ -515,10 +430,6 @@ impl TvdbProvider {
         let episode_id = self.resolve_episode_id(external_id).await?;
 
         #[derive(Deserialize)]
-        struct Response {
-            data: Episode,
-        }
-        #[derive(Deserialize)]
         struct Episode {
             name: Option<String>,
             overview: Option<String>,
@@ -532,31 +443,22 @@ impl TvdbProvider {
             remote_ids: Vec<TvdbRemoteId>,
         }
 
-        let response: Response = self
+        let response: TvdbData<Episode> = self
             .get(&format!(
                 "/episodes/{episode_id}/extended?meta=translations"
             ))
             .await?;
         let episode = response.data;
-        let translated_name = episode
-            .translations
-            .as_ref()
-            .and_then(|translations| translations.localized_name(language));
-        let translated_overview = episode
-            .translations
-            .as_ref()
-            .and_then(|translations| translations.localized_overview(language));
-        let year = episode
-            .aired
-            .as_deref()
-            .and_then(|date| date.split('-').next())
-            .and_then(|year| year.parse().ok());
+        let translations = episode.translations.unwrap_or_default();
+        let year = provider_year(None, episode.aired.as_deref());
         let mut provider_ids = HashMap::from([("Tvdb".into(), episode_id.to_string())]);
         merge_tvdb_remote_ids(&mut provider_ids, episode.remote_ids);
 
         Ok(MetadataResult {
-            title: translated_name.or(episode.name),
-            overview: translated_overview.or(episode.overview),
+            title: translations.localized_name(language).or(episode.name),
+            overview: translations
+                .localized_overview(language)
+                .or(episode.overview),
             year,
             premiere_date: episode.aired,
             runtime_minutes: episode.runtime,
@@ -620,16 +522,7 @@ impl TvdbProvider {
             .await?;
         let movie = response.require("movie")?;
         let premiere_date = movie.first_release.and_then(|release| release.date);
-        let year = movie
-            .year
-            .as_deref()
-            .and_then(|year| year.parse().ok())
-            .or_else(|| {
-                premiere_date
-                    .as_deref()
-                    .and_then(|date| date.split('-').next())
-                    .and_then(|year| year.parse().ok())
-            });
+        let year = provider_year(movie.year.as_deref(), premiere_date.as_deref());
         let mut provider_ids = HashMap::from([("Tvdb".into(), external_id.to_string())]);
         merge_tvdb_remote_ids(&mut provider_ids, movie.remote_ids.unwrap_or_default());
 
@@ -808,10 +701,6 @@ impl MetadataProvider for TvdbProvider {
         let path = Self::search_path(query);
 
         #[derive(Deserialize)]
-        struct SearchResponse {
-            data: Option<Vec<TvdbSearchItem>>,
-        }
-        #[derive(Deserialize)]
         struct TvdbSearchItem {
             tvdb_id: Option<String>,
             name: Option<String>,
@@ -822,7 +711,7 @@ impl MetadataProvider for TvdbProvider {
             image_url: Option<String>,
         }
 
-        let resp: SearchResponse = self.get(&path).await?;
+        let resp: TvdbDetail<Vec<TvdbSearchItem>> = self.get(&path).await?;
         let items = resp.data.unwrap_or_default();
 
         let mut results: Vec<MetadataSearchResult> = items
@@ -831,16 +720,7 @@ impl MetadataProvider for TvdbProvider {
                 let id = item.tvdb_id?;
                 let name = item.name.or(item.title).unwrap_or_default();
                 let premiere_date = item.first_air_time;
-                let year = item
-                    .year
-                    .as_deref()
-                    .and_then(|year| year.parse().ok())
-                    .or_else(|| {
-                        premiere_date
-                            .as_deref()
-                            .and_then(|d| d.split('-').next())
-                            .and_then(|y| y.parse().ok())
-                    });
+                let year = provider_year(item.year.as_deref(), premiere_date.as_deref());
 
                 let mut provider_ids = HashMap::new();
                 provider_ids.insert("Tvdb".into(), id.clone());
@@ -933,20 +813,8 @@ impl MetadataProvider for TvdbProvider {
 
         let resp: TvdbDetail<TvdbSeries> = self.get(&format!("{path}?meta=translations")).await?;
         let series = resp.require("series")?;
-        let translated_name = series
-            .translations
-            .as_ref()
-            .and_then(|translations| translations.localized_name(translation_language));
-        let translated_overview = series
-            .translations
-            .as_ref()
-            .and_then(|translations| translations.localized_overview(translation_language));
-
-        let year = series
-            .first_aired
-            .as_deref()
-            .and_then(|d| d.split('-').next())
-            .and_then(|y| y.parse().ok());
+        let translations = series.translations.unwrap_or_default();
+        let year = provider_year(None, series.first_aired.as_deref());
 
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tvdb".into(), external_id.to_string());
@@ -955,8 +823,12 @@ impl MetadataProvider for TvdbProvider {
         let (actors, directors) = parse_tvdb_characters(&series.characters);
 
         Ok(MetadataResult {
-            title: translated_name.or(series.name),
-            overview: translated_overview.or(series.overview),
+            title: translations
+                .localized_name(translation_language)
+                .or(series.name),
+            overview: translations
+                .localized_overview(translation_language)
+                .or(series.overview),
             year,
             premiere_date: series.first_aired,
             end_date: series.last_aired,
@@ -979,10 +851,6 @@ impl MetadataProvider for TvdbProvider {
     ) -> AppResult<Vec<RemoteImageResult>> {
         if matches!(media_type, MediaType::Season | MediaType::Episode) {
             #[derive(Deserialize)]
-            struct ImageResponse {
-                data: ImageData,
-            }
-            #[derive(Deserialize)]
             struct ImageData {
                 image: Option<String>,
             }
@@ -992,7 +860,8 @@ impl MetadataProvider for TvdbProvider {
                 MediaType::Episode => ("episodes", self.resolve_episode_id(external_id).await?),
                 _ => unreachable!(),
             };
-            let response: ImageResponse = self.get(&format!("/{entity}/{id}/extended")).await?;
+            let response: TvdbData<ImageData> =
+                self.get(&format!("/{entity}/{id}/extended")).await?;
             return Ok(response
                 .data
                 .image
@@ -1021,10 +890,6 @@ impl MetadataProvider for TvdbProvider {
         let external_id = validate_numeric_external_id(external_id, "TVDB")?;
         let path = format!("/{entity}/{external_id}/artworks");
 
-        #[derive(Deserialize)]
-        struct ArtworksResponse {
-            data: Option<serde_json::Value>,
-        }
         #[derive(Deserialize, Default)]
         struct TvdbArtwork {
             image: Option<String>,
@@ -1036,7 +901,7 @@ impl MetadataProvider for TvdbProvider {
             score: Option<f64>,
         }
 
-        let resp: ArtworksResponse = self.get(&path).await?;
+        let resp: TvdbDetail<serde_json::Value> = self.get(&path).await?;
         let artworks: Vec<TvdbArtwork> = match resp.data {
             Some(serde_json::Value::Array(items)) => items
                 .into_iter()

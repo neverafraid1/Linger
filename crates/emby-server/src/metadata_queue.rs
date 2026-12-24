@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use emby_db::repo::items::MediaItemInsert;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::mount_guard::{ScanReadError, probe_path_exists};
@@ -186,6 +187,13 @@ pub(crate) fn season_display_name(season_number: Option<i32>) -> String {
     season_number
         .map(|n| format!("Season {n}"))
         .unwrap_or_else(|| "Season Unknown".into())
+}
+
+pub(crate) fn tv_display_names(series_name: &str, season_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "SeriesName": series_name,
+        "SeasonName": season_name,
+    })
 }
 
 pub(crate) fn scrape_options_for_item(
@@ -502,7 +510,7 @@ pub(crate) async fn ensure_series_item(
     if let (Some(object), Some(year)) = (parsed_identity.as_object_mut(), year) {
         object.insert("ParsedYear".into(), serde_json::json!(year));
     }
-    let row = emby_db::repo::items::MediaItemInsert {
+    let row = MediaItemInsert {
         name: name.to_string(),
         sort_name: Some(name.to_lowercase()),
         item_type: "Series".into(),
@@ -512,21 +520,8 @@ pub(crate) async fn ensure_series_item(
         date_created: chrono::Utc::now(),
         is_folder: true,
         is_synthetic: true,
-        media_sources: serde_json::json!([]),
-        media_streams: serde_json::json!([]),
-        provider_ids: serde_json::json!({}),
-        image_tags: serde_json::json!({}),
-        backdrop_image_tags: serde_json::json!([]),
-        people: serde_json::json!([]),
-        genres: serde_json::json!([]),
-        studios: serde_json::json!([]),
-        tags: serde_json::json!([]),
-        chapters: serde_json::json!([]),
-        external_urls: serde_json::json!([]),
-        remote_trailers: serde_json::json!([]),
-        locked_fields: serde_json::json!([]),
         extra_data: parsed_identity,
-        ..Default::default()
+        ..MediaItemInsert::empty_json_defaults()
     };
     let id = emby_db::repo::items::insert(pool, &row).await?;
     Ok(HierarchyItem {
@@ -548,13 +543,7 @@ pub(crate) async fn ensure_season_item(
     folder_path: Option<&Path>,
 ) -> anyhow::Result<HierarchyItem> {
     let folder_path_str = folder_path.map(|path| path.to_string_lossy().into_owned());
-    let season_name = season_number
-        .map(|n| format!("Season {n}"))
-        .unwrap_or_else(|| "Season Unknown".into());
-    let season_extra = serde_json::json!({
-        "SeriesName": series_name,
-        "SeasonName": season_name,
-    });
+    let name = season_display_name(season_number);
 
     if let Some(row) = emby_db::repo::items::find_synthetic_season_by_number(
         pool,
@@ -569,26 +558,19 @@ pub(crate) async fn ensure_season_item(
         {
             emby_db::repo::items::update_version_path(pool, row.id, path_str).await?;
         }
-        let display_name = if row.provider_ids == serde_json::json!({}) {
-            season_name.clone()
-        } else {
-            row.name.clone()
-        };
+        let has_provider_ids = row.provider_ids != serde_json::json!({});
+        let display_name = if has_provider_ids { row.name } else { name };
         let needs_extra_update = row.extra_data.get("SeriesName").and_then(|v| v.as_str())
             != Some(series_name)
             || row.extra_data.get("SeasonName").and_then(|v| v.as_str())
                 != Some(display_name.as_str());
         if needs_extra_update {
             let update = emby_db::repo::items::MediaItemUpdate {
-                extra_data: Some(serde_json::json!({
-                    "SeriesName": series_name,
-                    "SeasonName": display_name,
-                })),
+                extra_data: Some(tv_display_names(series_name, &display_name)),
                 ..Default::default()
             };
             emby_db::repo::items::update_metadata(pool, row.id, &update).await?;
         }
-        let has_provider_ids = row.provider_ids != serde_json::json!({});
         return Ok(HierarchyItem {
             id: row.id,
             needs_scrape: !has_provider_ids,
@@ -599,8 +581,7 @@ pub(crate) async fn ensure_season_item(
         });
     }
 
-    let name = season_name;
-    let row = emby_db::repo::items::MediaItemInsert {
+    let row = MediaItemInsert {
         name: name.clone(),
         sort_name: Some(format!(
             "{:04}-{}",
@@ -616,21 +597,8 @@ pub(crate) async fn ensure_season_item(
         date_created: chrono::Utc::now(),
         is_folder: true,
         is_synthetic: true,
-        media_sources: serde_json::json!([]),
-        media_streams: serde_json::json!([]),
-        provider_ids: serde_json::json!({}),
-        image_tags: serde_json::json!({}),
-        backdrop_image_tags: serde_json::json!([]),
-        people: serde_json::json!([]),
-        genres: serde_json::json!([]),
-        studios: serde_json::json!([]),
-        tags: serde_json::json!([]),
-        chapters: serde_json::json!([]),
-        external_urls: serde_json::json!([]),
-        remote_trailers: serde_json::json!([]),
-        locked_fields: serde_json::json!([]),
-        extra_data: season_extra,
-        ..Default::default()
+        extra_data: tv_display_names(series_name, &name),
+        ..MediaItemInsert::empty_json_defaults()
     };
     let id = emby_db::repo::items::insert(pool, &row).await?;
     Ok(HierarchyItem {

@@ -9,10 +9,9 @@
 
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex as StdMutex,
+    Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use emby_core::state::AppState;
@@ -27,9 +26,11 @@ use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
+use crate::mount_guard::library_option_bool;
+use crate::workers::ProgressThrottle;
+
 const PAGE_SIZE: i64 = 500;
 const MAX_WORK_ITEMS_PER_LIBRARY: usize = 1_000;
-const PROGRESS_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Decide whether a recent episode candidate needs a catch-up metadata refresh.
 pub fn episode_needs_catch_up_refresh(
@@ -115,25 +116,19 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
         if !lib.r#type.eq_ignore_ascii_case("tvshows") {
             continue;
         }
-        let refresh_enabled = lib
-            .options
-            .get("LinlangRefreshMetadataDuringLibraryScan")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if !refresh_enabled {
+        let options = &lib.options;
+        if !library_option_bool(options, "LinlangRefreshMetadataDuringLibraryScan", true) {
             continue;
         }
 
-        let lang = lib
-            .options
+        let lang = options
             .get("PreferredMetadataLanguage")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| default_lang.clone());
-        let country = lib
-            .options
+        let country = options
             .get("MetadataCountryCode")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -150,7 +145,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
             continue;
         }
 
-        let mut scrape_opts = ScrapeOptions::from_library_options(&lib.options, "Episode");
+        let mut scrape_opts = ScrapeOptions::from_library_options(options, "Episode");
         // Ignore stale local placeholder NFOs so newly published remote translations
         // and stills can fill missing day-1 metadata, while fill_missing_only
         // protects existing non-empty fields and never overwrites user NFOs on disk.
@@ -230,7 +225,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
     let no_match = Arc::new(AtomicUsize::new(0));
     let skipped_locked = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
-    let last_progress_sync = Arc::new(StdMutex::new((Instant::now(), 0.0_f32)));
+    let progress_throttle = ProgressThrottle::new();
     let pool = state.db.clone();
     let cache_dir = state.config.cache_dir.clone();
     let scrape_gate = Arc::clone(&state.metadata_scrape_gate);
@@ -247,7 +242,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
             let no_match = Arc::clone(&no_match);
             let skipped_locked = Arc::clone(&skipped_locked);
             let failed = Arc::clone(&failed);
-            let last_progress_sync = Arc::clone(&last_progress_sync);
+            let progress_throttle = &progress_throttle;
             let task_key = task_key.to_string();
             async move {
                 if *cancel_rx.borrow() {
@@ -300,22 +295,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
                 }
                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                 let pct = (((done as f64 / total as f64) * 100.0).min(100.0)) as f32;
-                let should_persist_progress = {
-                    let mut guard = last_progress_sync
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let (last_at, last_pct) = *guard;
-                    if done == total
-                        || (pct - last_pct) >= 2.0
-                        || last_at.elapsed() >= PROGRESS_UPDATE_MIN_INTERVAL
-                    {
-                        *guard = (Instant::now(), pct);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_persist_progress
+                if progress_throttle.should_report(pct, done == total)
                     && let Err(error) = tasks::set_progress_by_key(&pool, &task_key, pct).await
                 {
                     warn!(task_key = %task_key, %error, "Failed to update catch-up task progress");

@@ -16,7 +16,8 @@ use tracing::debug;
 
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
-    MetadataSearchResult, PersonInfo, RemoteImageResult, metadata_http_client, score_search_result,
+    MetadataSearchResult, PersonInfo, RemoteImageResult, acquire_provider_permit, decode_json,
+    metadata_http_client, provider_year, score_search_result, send_request,
     validate_numeric_external_id,
 };
 
@@ -90,17 +91,18 @@ impl CatalogSeasonDetail {
             .map(|episode| EpisodeCatalogEntry {
                 season_number: episode.season_number,
                 episode_number: episode.episode_number,
-                production_year: episode
-                    .air_date
-                    .as_deref()
-                    .and_then(|date| date.split('-').next())
-                    .and_then(|year| year.parse().ok()),
+                production_year: provider_year(None, episode.air_date.as_deref()),
                 name: episode.name,
                 overview: episode.overview,
                 premiere_date: episode.air_date,
             })
             .collect())
     }
+}
+
+#[derive(Deserialize)]
+struct TmdbResults<T> {
+    results: Vec<T>,
 }
 
 #[derive(Deserialize)]
@@ -253,10 +255,7 @@ fn into_search_result(
     let name = item.title.or(item.name).unwrap_or_default();
     let original_name = item.original_title.or(item.original_name);
     let premiere_date = item.release_date.or(item.first_air_date);
-    let year = premiere_date
-        .as_deref()
-        .and_then(|d| d.split('-').next())
-        .and_then(|y| y.parse().ok());
+    let year = provider_year(None, premiere_date.as_deref());
     let image_url = item
         .poster_path
         .as_deref()
@@ -336,11 +335,7 @@ impl TmdbProvider {
         path: &str,
         params: &[(&str, &str)],
     ) -> AppResult<T> {
-        let _permit = self
-            .rate_limiter
-            .acquire()
-            .await
-            .map_err(|_| AppError::ServiceUnavailable("TMDB 并发限流队列暂不可用".into()))?;
+        let _permit = acquire_provider_permit("TMDB", &self.rate_limiter).await?;
 
         let url = format!("{TMDB_BASE}{path}");
         debug!("TMDB GET {url}");
@@ -358,21 +353,8 @@ impl TmdbProvider {
             self.client.get(&url).query(&query)
         };
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| crate::provider::classify_upstream_request_error("TMDB", e))?;
-
-        if !resp.status().is_success() {
-            return Err(crate::provider::classify_upstream_http_status(
-                "TMDB",
-                resp.status(),
-            ));
-        }
-
-        resp.json::<T>()
-            .await
-            .map_err(|e| crate::provider::classify_upstream_parse_error("TMDB", e))
+        let resp = send_request("TMDB", req).await?;
+        decode_json("TMDB", resp).await
     }
 
     fn image_url(path: &str, size: &str) -> String {
@@ -438,10 +420,6 @@ impl TmdbProvider {
         query: &MetadataSearchQuery,
     ) -> AppResult<Vec<MetadataSearchResult>> {
         #[derive(Deserialize)]
-        struct SearchResponse {
-            results: Vec<TmdbCollectionSearchItem>,
-        }
-        #[derive(Deserialize)]
         struct TmdbCollectionSearchItem {
             id: i64,
             name: Option<String>,
@@ -454,7 +432,8 @@ impl TmdbProvider {
             ("query", normalized_query.as_str()),
             ("language", self.language.as_str()),
         ];
-        let response: SearchResponse = self.get("/search/collection", &params).await?;
+        let response: TmdbResults<TmdbCollectionSearchItem> =
+            self.get("/search/collection", &params).await?;
 
         Ok(response
             .results
@@ -885,12 +864,7 @@ impl MetadataProvider for TmdbProvider {
             }
         }
 
-        #[derive(Deserialize)]
-        struct SearchResponse {
-            results: Vec<TmdbSearchItem>,
-        }
-
-        let resp: SearchResponse = self.get(endpoint, &params).await?;
+        let resp: TmdbResults<TmdbSearchItem> = self.get(endpoint, &params).await?;
 
         let mut results: Vec<MetadataSearchResult> = resp
             .results
@@ -976,8 +950,8 @@ impl MetadataProvider for TmdbProvider {
             production_countries: Vec<TmdbCountry>,
             credits: Option<TmdbCredits>,
             external_ids: Option<TmdbExternalIds>,
-            content_ratings: Option<TmdbContentRatings>,
-            release_dates: Option<TmdbReleaseDates>,
+            content_ratings: Option<TmdbResults<TmdbRating>>,
+            release_dates: Option<TmdbResults<TmdbReleaseCountry>>,
             belongs_to_collection: Option<TmdbBelongsToCollection>,
         }
         #[derive(Deserialize)]
@@ -1011,17 +985,9 @@ impl MetadataProvider for TmdbProvider {
             tvdb_id: Option<i64>,
         }
         #[derive(Deserialize)]
-        struct TmdbContentRatings {
-            results: Vec<TmdbRating>,
-        }
-        #[derive(Deserialize)]
         struct TmdbRating {
             iso_3166_1: String,
             rating: String,
-        }
-        #[derive(Deserialize)]
-        struct TmdbReleaseDates {
-            results: Vec<TmdbReleaseCountry>,
         }
         #[derive(Deserialize)]
         struct TmdbReleaseCountry {
@@ -1050,10 +1016,7 @@ impl MetadataProvider for TmdbProvider {
         let title = detail.title.or(detail.name);
         let original_title = detail.original_title.or(detail.original_name);
         let premiere_date = detail.release_date.or(detail.first_air_date);
-        let year = premiere_date
-            .as_deref()
-            .and_then(|d| d.split('-').next())
-            .and_then(|y| y.parse().ok());
+        let year = provider_year(None, premiere_date.as_deref());
 
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tmdb".into(), external_id.to_string());
@@ -1309,32 +1272,14 @@ fn certification_country_chain(country_code: &str) -> Vec<String> {
             chain.push(code.to_string());
         }
     };
-    if !primary.is_empty() {
-        push_unique(&primary);
+    push_unique(&primary);
+    let regional = ["HK", "TW", "CN", "SG"];
+    if regional.contains(&primary.as_str()) {
+        for code in regional {
+            push_unique(code);
+        }
     }
-    match primary.as_str() {
-        "CN" => {
-            for code in ["HK", "TW", "SG", "US"] {
-                push_unique(code);
-            }
-        }
-        "HK" => {
-            for code in ["TW", "CN", "SG", "US"] {
-                push_unique(code);
-            }
-        }
-        "TW" => {
-            for code in ["HK", "CN", "SG", "US"] {
-                push_unique(code);
-            }
-        }
-        "SG" => {
-            for code in ["HK", "TW", "CN", "US"] {
-                push_unique(code);
-            }
-        }
-        _ => push_unique("US"),
-    }
+    push_unique("US");
     chain
 }
 
