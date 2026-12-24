@@ -151,14 +151,9 @@ fn assert_hidden(body: &str, forbidden: &[&str]) {
     }
 }
 
-async fn assert_denied(request: RequestBuilder, forbidden: &[&str]) {
+async fn assert_concealed(request: RequestBuilder, forbidden: &[&str]) {
     let response = request.send().await.unwrap();
-    assert!(
-        matches!(response.status().as_u16(), 403 | 404),
-        "{} returned {}",
-        response.url(),
-        response.status()
-    );
+    assert_eq!(response.status(), 404, "{}", response.url());
     assert_hidden(&response.text().await.unwrap(), forbidden);
 }
 
@@ -343,7 +338,7 @@ async fn test_cross_library_boxset_playback_and_subtitle_acl_isolation() {
                 .into_iter()
                 .chain(viewer.video_and_subtitle(id))
             {
-                assert_denied(request, &forbidden).await;
+                assert_concealed(request, &forbidden).await;
             }
         }
     })
@@ -362,6 +357,7 @@ async fn test_multipart_additional_parts_and_multiversion_ordering_stability() {
         // Identical sort names and scrambled IDs force ordering by part number.
         let cd3 = insert_part("Saga", "Saga.2024.cd3.mkv").await;
         let cd1 = insert_part("Saga", "Saga.2024.cd1.mkv").await;
+        let cd10 = insert_part("Saga", "Saga.2024.cd10.mkv").await;
         let cd2 = insert_part("Saga", "Saga.2024.cd2.mkv").await;
         insert_part("Saga Bonus", "Saga.2024.Bonus.mkv").await;
         insert_part("Other", "Other.2024.cd1.mkv").await;
@@ -385,9 +381,9 @@ async fn test_multipart_additional_parts_and_multiversion_ordering_stability() {
         let outside = c.viewer("outside", &[], &[]).await;
         let parts = format!("/emby/Videos/{cd1}/AdditionalParts");
         let page = json_ok(viewer.get(&format!("{parts}?UserId={}", viewer.id))).await;
-        assert_eq!(page_ids(&page), [cd2, cd3]);
+        assert_eq!(page_ids(&page), [cd2, cd3, cd10]);
         let denied = outside.get(&format!("{parts}?UserId={}", outside.id));
-        assert_denied(denied, &["Saga"]).await;
+        assert_concealed(denied, &["Saga"]).await;
 
         // Both endpoints order sources by physical version ID, independent of resolution.
         for _ in 0..3 {
@@ -466,6 +462,18 @@ async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
         let (a2, ep_a2) = seed_season(&c.pool, tv, &tv_dir, a, &name_a, 2, 2).await;
         let (b1, ep_b1) = seed_season(&c.pool, tv, &tv_dir, b, &name_b, 1, 1).await;
 
+        // SeriesName and SeasonName are searchable too. Link this episode by ID only.
+        let path = tv_dir.join("Interlude.mkv");
+        fs::write(&path, tiny_mkv(64)).await.unwrap();
+        let mut control = empty_media_insert("Interlude".into(), "Episode", tv);
+        control.path = Some(path.to_str().unwrap().into());
+        control.parent_id = Some(a1);
+        control.series_id = Some(a);
+        control.season_id = Some(a1);
+        control.parent_index_number = Some(1);
+        control.index_number = Some(3);
+        let control_id = items::insert(&c.pool, &control).await.unwrap();
+
         let family = movie_dir.join("pg.mkv");
         let drama = movie_dir.join("r.mkv");
         let mut pg = movie(movies, &format!("{term} Family"), &family, 64).await;
@@ -494,6 +502,8 @@ async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
         assert_search(&admin, movies, &term, &[pg_id, rated_id]).await;
         assert_search(&admin, tv, &term, &under_tv).await;
         assert_search(&admin, a, &term, &under_a).await;
+        // Interlude is in scope, but only the two seeded titles match the token.
+        assert_search(&admin, a1, "Interlude", &[control_id]).await;
         assert_search(&admin, a1, &term, &ep_a1).await;
         assert_search(&movie_user, movies, &term, &[pg_id]).await;
 
@@ -507,12 +517,12 @@ async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
         assert_eq!(ancestors[1]["Id"], a.to_string());
         assert_eq!(ancestors[1]["Name"], name_a);
         let forbidden = [term.as_str(), "Series A", "Season 1", "TvLib"];
-        assert_denied(movie_user.get(&path), &forbidden).await;
+        assert_concealed(movie_user.get(&path), &forbidden).await;
 
         let scopes = [
-            (&tv_user, 0, 2, 5),
+            (&tv_user, 0, 2, 6),
             (&movie_user, 1, 0, 0),
-            (&admin, 2, 2, 5),
+            (&admin, 2, 2, 6),
         ];
         for (viewer, movies, series, episodes) in scopes {
             let url = format!("/emby/Items/Counts?UserId={}", viewer.id);
@@ -636,6 +646,21 @@ async fn test_http_gzip_and_etag_304_contract_on_json_and_binary_routes() {
         let compressed = gzip.bytes().await.unwrap();
         assert!(compressed.starts_with(b"\x1f\x8b"));
         assert!(compressed.len() < plain.len());
+        // The integration test crate has no direct flate2 dependency.
+        let wire = c.dir.path().join("items.json.gz");
+        fs::write(&wire, &compressed).await.unwrap();
+        let decoded = tokio::process::Command::new("gzip")
+            .arg("-dc")
+            .arg(wire)
+            .output()
+            .await
+            .expect("gzip is required to decode the wire response");
+        assert!(
+            decoded.status.success(),
+            "gzip failed: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        assert_eq!(decoded.stdout.as_slice(), plain.as_ref());
 
         for request in [
             viewer.get(&url),

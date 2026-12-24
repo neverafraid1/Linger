@@ -493,12 +493,51 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
 
 // pg_prepared_statements is session-local. Keep the repository calls and SQL
 // inspection on one connection, independent of the app's background work.
-async fn search_query_pool() -> sqlx::PgPool {
+async fn search_query_pool_for(database_url: &str) -> sqlx::PgPool {
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
-        .connect(&test_database_url())
+        .connect(database_url)
         .await
         .unwrap()
+}
+
+async fn search_query_pool() -> sqlx::PgPool {
+    search_query_pool_for(&test_database_url()).await
+}
+
+/// Give planner/EXPLAIN tests their own disposable migrated database so
+/// `ANALYZE` and concurrent test writes never perturb `pg_statistic`.
+async fn with_isolated_planner_db<F>(
+    test: impl FnOnce(sqlx::PgPool, sqlx::PgPool) -> F + Send + 'static,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let maintenance = test_pool().await;
+    let name = format!("linlang_planner_test_{}", Uuid::new_v4().simple());
+    let mut url = reqwest::Url::parse(&test_database_url()).unwrap();
+    url.set_path(&name);
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&maintenance)
+        .await
+        .unwrap();
+
+    let result = tokio::spawn(async move {
+        let pool = emby_db::pool::create_pool(url.as_str(), 2).await.unwrap();
+        emby_db::pool::run_migrations(&pool).await.unwrap();
+        let capture = search_query_pool_for(url.as_str()).await;
+        test(pool, capture).await;
+    })
+    .await;
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&maintenance)
+    .await
+    .unwrap();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error.into_panic());
+    }
 }
 
 async fn clear_search_statements(pool: &sqlx::PgPool) {
@@ -833,23 +872,23 @@ async fn test_has_subtitles_trigger_sync_and_filter() {
 // Capture the actual count query from query_items, then plan it in the
 // transaction containing the planner test's analyzed catalog.
 async fn assert_catalog_search_plans(
+    pool: &sqlx::PgPool,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     library_id: i64,
 ) {
-    let pool = search_query_pool().await;
     for (term, binds) in [
         ("d", vec!["%d%"]),
         ("d.", vec!["%d.%", "%d%"]),
         ("谍影", vec!["谍影", "%谍影%"]),
     ] {
-        clear_search_statements(&pool).await;
+        clear_search_statements(pool).await;
         let query = catalog_search_query(library_id, term, true, 0);
-        items::query_items(&pool, &query).await.unwrap();
+        items::query_items(pool, &query).await.unwrap();
         let sql: String = sqlx::query_scalar(
             "SELECT statement FROM pg_prepared_statements
              WHERE statement LIKE 'SELECT COUNT(*) FROM media_entities media_items %'",
         )
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .unwrap();
         let explain_sql = sqlx::AssertSqlSafe(format!("EXPLAIN {sql}"));
@@ -876,8 +915,7 @@ async fn assert_catalog_search_plans(
 #[tokio::test]
 #[ignore]
 async fn test_pg18_planner_uses_pruned_partial_indexes() {
-    let _app = TestApp::spawn().await;
-    let pool = test_pool().await;
+    with_isolated_planner_db(|pool, capture| async move {
     let suffix = Uuid::new_v4().simple().to_string();
 
     // 1. Structural schema assertions via pg_indexes
@@ -1005,7 +1043,7 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
         .await
         .unwrap();
 
-    assert_catalog_search_plans(&mut tx, lib_id).await;
+    assert_catalog_search_plans(&capture, &mut tx, lib_id).await;
 
     // Catalog search (both chinese=true and chinese=false shapes use catalog partial GIN)
     let p_cat_on = explain_plan(
@@ -1163,6 +1201,8 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
     );
 
     tx.rollback().await.unwrap();
+    })
+    .await;
 }
 
 // Finish each level before inserting its children. The hierarchy points at
@@ -1354,9 +1394,9 @@ fn assert_core_page_plan(
 #[ignore]
 async fn test_pg18_core_home_and_credits_explain_plans() {
     use emby_db::repo::{people, playstate, taxonomy};
+    use sqlx::Row;
 
-    let pool = test_pool().await;
-    let capture = search_query_pool().await;
+    with_isolated_planner_db(|pool, capture| async move {
     let mut tx = pool.begin().await.unwrap();
     let prefix = format!("core-plan-{}-", Uuid::new_v4().simple());
     let mut libraries = [0_i64; 3];
@@ -1408,7 +1448,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     // The single-connection pool captures only the SQL. Replay its bindings in
     // the transaction that can see the fixtures, with normal planner settings.
     macro_rules! check_page {
-        ($case:literal, $call:expr, [$($bind:expr),+ $(,)?], $rows:expr, $indexes:expr $(,)?) => {{
+        ($case:literal, $call:expr, [$($bind:expr),+ $(,)?], $rows:expr, $indexes:expr $(, $fetch:ident)? $(,)?) => {{
             clear_search_statements(&capture).await;
             $call.await.unwrap();
             let statements: Vec<String> = sqlx::query_scalar(
@@ -1420,16 +1460,16 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
             .await
             .unwrap();
             assert_eq!(statements.len(), 1, "{} SQL {statements:#?}", $case);
-            let explain = sqlx::AssertSqlSafe(format!(
+            let query = |sql: String| sqlx::query(sqlx::AssertSqlSafe(sql))$(.bind($bind))+;
+            let plan = query(format!(
                 "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
                 statements[0]
-            ));
-            let plan = sqlx::query_scalar::<_, serde_json::Value>(explain)
-                $(.bind($bind))+
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap();
-            assert_core_page_plan($case, &plan, $rows, &btrees, $indexes);
+            ))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_core_page_plan($case, &plan.get(0), $rows, &btrees, $indexes);
+            $(query(statements[0].clone()).$fetch(&mut *tx).await.unwrap())?
         }};
     }
 
@@ -1441,6 +1481,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     };
     let latest = ItemQuery {
         library_id: Some(movies),
+        library_ids: Some(visible.clone()),
         item_types: Some(vec!["Movie".into()]),
         sort_by: Some("DateCreated".into()),
         sort_order: Some("Descending".into()),
@@ -1449,7 +1490,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     check_page!(
         "Home Latest",
         items::query_items(&capture, &latest),
-        [movies, 0_i64, 20_i64],
+        [movies, &visible, 0_i64, 20_i64],
         20,
         &[&[
             "media_entities_library_type_created_idx",
@@ -1511,7 +1552,15 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     check_page!(
         "Items PersonIds",
         items::query_items(&capture, &by_person),
-        [movies, &person_ids, movies, 0_i64, 20_i64],
+        [
+            movies,
+            &visible,
+            &person_ids,
+            movies,
+            &visible,
+            0_i64,
+            20_i64
+        ],
         1,
         credit_index,
     );
@@ -1521,7 +1570,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     let actor = "actor 1024";
     let pattern = format!("%{actor}%");
     let video_types: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
-    check_page!(
+    let person = check_page!(
         "/Persons search",
         taxonomy::list_person_page(
             &capture,
@@ -1555,7 +1604,11 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
         ],
         1,
         credit_index,
+        fetch_one,
     );
+    // The totals CTE emits one row even when the page is empty.
+    assert_eq!(person.get::<i64, _>("total"), 1);
+    assert_eq!(person.get::<String, _>("taxonomy_name"), "Actor 1024");
     let names = vec![actor.to_string()];
     check_page!(
         "/Persons visible records",
@@ -1564,7 +1617,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
         1,
         credit_index,
     );
-    check_page!(
+    let visible_people = check_page!(
         "Visible people page",
         people::list_page_in_libraries(
             &capture,
@@ -1580,7 +1633,10 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
         [&visible, actor, &pattern, 0_i64, 20_i64],
         1,
         credit_index,
+        fetch_all,
     );
+    assert_eq!(visible_people.len(), 1);
+    assert_eq!(visible_people[0].get::<String, _>("name"), "Actor 1024");
 
     let browse = ItemQuery {
         library_ids: Some(visible.clone()),
@@ -1640,4 +1696,6 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
     .await
     .unwrap();
     assert!(!leftovers, "rollback left rows for {prefix}");
+    })
+    .await;
 }
