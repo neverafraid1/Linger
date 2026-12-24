@@ -5,7 +5,8 @@ use emby_core::{
     state::AppState,
 };
 use emby_metadata::images::{
-    MAX_STORED_IMAGE_BYTES, decode_image_with_limits, read_image_dimensions_with_limits,
+    MAX_STORED_IMAGE_BYTES, StoredImageBlob, decode_image_with_limits,
+    read_image_dimensions_with_limits,
 };
 use image::GenericImageView;
 use uuid::Uuid;
@@ -91,6 +92,50 @@ fn measure_imported_image_header(body: &[u8]) -> AppResult<ImageDimensions> {
     Ok((i32::try_from(width).ok(), i32::try_from(height).ok()))
 }
 
+fn validate_image_payload(body: &[u8]) -> AppResult<()> {
+    if body.is_empty() {
+        return Err(AppError::ValidationError("Image payload is empty".into()));
+    }
+    if body.len() as u64 > MAX_STORED_IMAGE_BYTES {
+        return Err(AppError::ValidationError(
+            "Image exceeds the 64 MiB storage limit".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn store_changed_image(
+    context: &impl ImageStoreContext,
+    cache_dir: &std::path::Path,
+    existing: Option<&(String, String)>,
+    body: &[u8],
+    content_type: Option<&str>,
+    header_only: bool,
+) -> AppResult<Option<(StoredImageBlob, ImageDimensions)>> {
+    if let Some((path, tag)) = existing
+        && *tag == emby_metadata::images::image_content_tag(body)
+        && tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Ok(None);
+    }
+    // Validate & measure before persisting the blob so corrupt payloads never
+    // produce orphaned files or invalid database image rows.
+    let dimensions = if header_only {
+        measure_imported_image_header(body)?
+    } else {
+        context.validate_image(body).await?
+    };
+    let format = content_type
+        .and_then(format_from_content_type)
+        .unwrap_or_else(|| infer_image_format(body));
+    let stored =
+        emby_metadata::images::store_image_blob(cache_dir, body, content_type, Some(format))
+            .await?;
+    Ok(Some((stored, dimensions)))
+}
+
 pub async fn save_image_bytes(
     context: &impl ImageStoreContext,
     owner_type: &'static str,
@@ -149,14 +194,7 @@ async fn save_image_bytes_inner(
     content_type: Option<&str>,
     header_only: bool,
 ) -> AppResult<()> {
-    if body.is_empty() {
-        return Err(AppError::ValidationError("Image payload is empty".into()));
-    }
-    if body.len() as u64 > MAX_STORED_IMAGE_BYTES {
-        return Err(AppError::ValidationError(
-            "Image exceeds the 64 MiB storage limit".into(),
-        ));
-    }
+    validate_image_payload(body)?;
     let state = context.app_state();
     let image_type = canonical_image_type(image_type);
     let image_type = image_type.as_str();
@@ -167,9 +205,6 @@ async fn save_image_bytes_inner(
         ));
     }
     let (owner_type, owner_id) = image_storage_owner(state, owner_type, owner_id).await?;
-    let format = content_type
-        .and_then(format_from_content_type)
-        .unwrap_or_else(|| infer_image_format(body));
     let existing = match index {
         Some(index) if owner_type != "Person" => {
             emby_db::repo::images::get_owner_image_path_and_tag(
@@ -179,28 +214,18 @@ async fn save_image_bytes_inner(
         }
         _ => None,
     };
-    if let Some((path, tag)) = &existing
-        && *tag == emby_metadata::images::image_content_tag(body)
-        && tokio::fs::metadata(path)
-            .await
-            .is_ok_and(|metadata| metadata.is_file())
-    {
-        return Ok(());
-    }
-    // Validate & measure before persisting the blob so corrupt payloads never
-    // produce orphaned files or invalid database image rows.
-    let (width, height) = if header_only {
-        measure_imported_image_header(body)?
-    } else {
-        context.validate_image(body).await?
-    };
-    let stored = emby_metadata::images::store_image_blob(
+    let Some((stored, (width, height))) = store_changed_image(
+        context,
         &state.config.cache_dir,
+        existing.as_ref(),
         body,
         content_type,
-        Some(format),
+        header_only,
     )
-    .await?;
+    .await?
+    else {
+        return Ok(());
+    };
     let image_path_string = stored.path.to_string_lossy().into_owned();
     let old_path = if owner_type == "Person" {
         emby_db::repo::people::set_local_image_by_id(
@@ -244,40 +269,26 @@ pub async fn save_user_image_bytes(
     body: &[u8],
     content_type: Option<&str>,
 ) -> AppResult<()> {
-    if body.is_empty() {
-        return Err(AppError::ValidationError("Image payload is empty".into()));
-    }
-    if body.len() as u64 > MAX_STORED_IMAGE_BYTES {
-        return Err(AppError::ValidationError(
-            "Image exceeds the 64 MiB storage limit".into(),
-        ));
-    }
+    validate_image_payload(body)?;
     let state = context.app_state();
     let image_type = canonical_image_type(image_type);
     let image_type = image_type.as_str();
     let index = index.into().unwrap_or(0);
-    let format = content_type
-        .and_then(format_from_content_type)
-        .unwrap_or_else(|| infer_image_format(body));
     let existing =
         emby_db::repo::images::get_user_image_path_and_tag(&state.db, user_id, image_type, index)
             .await?;
-    if let Some((path, tag)) = &existing
-        && *tag == emby_metadata::images::image_content_tag(body)
-        && tokio::fs::metadata(path)
-            .await
-            .is_ok_and(|metadata| metadata.is_file())
-    {
-        return Ok(());
-    }
-    let (width, height) = context.validate_image(body).await?;
-    let stored = emby_metadata::images::store_image_blob(
+    let Some((stored, (width, height))) = store_changed_image(
+        context,
         &state.config.cache_dir,
+        existing.as_ref(),
         body,
         content_type,
-        Some(format),
+        false,
     )
-    .await?;
+    .await?
+    else {
+        return Ok(());
+    };
     let image_path_string = stored.path.to_string_lossy().into_owned();
     emby_db::repo::images::upsert_user_image(
         &state.db,

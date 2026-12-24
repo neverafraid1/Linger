@@ -351,9 +351,7 @@ async fn prepare_import_job<'a>(
     let (selected_libraries, selected_users, user_mapping_by_source) =
         validate_import_job_selection(state, source_preview, request, reporter).await?;
 
-    let extra_user_stages = usize::from(request.import_user_data)
-        + usize::from(request.import_playlists)
-        + usize::from(request.import_playback_history);
+    let extra_user_stages = UserSyncStage::enabled(request).count();
     let tracked_libraries: Vec<_> = selected_libraries
         .iter()
         .map(|library| import_jobs::ImportLibrary {
@@ -1318,10 +1316,11 @@ async fn import_media_library(
             let source = artwork_source.clone();
             let imported_images = Arc::clone(&artwork_images);
             async move {
-                let result = import_entity_artwork(
+                let result = import_artwork(
                     &state,
                     &source,
                     &source_item,
+                    "Entity",
                     entity_id,
                     &imported_images,
                 )
@@ -1754,8 +1753,6 @@ async fn import_collection_page_artwork(
                     &source_collection,
                     "Collection",
                     collection_id,
-                    "Collection",
-                    collection_id,
                     &imported_images,
                 )
                 .await;
@@ -2029,36 +2026,80 @@ async fn import_users_stage(
     resolved_users
 }
 
-async fn begin_user_sync_step(
-    reporter: &mut ProgressReporter<'_>,
-    phase: &str,
-    current_type: &str,
-    user_name: &str,
-    message: String,
-) {
-    reporter.progress.phase = phase.into();
-    reporter.progress.current_name = Some(user_name.to_owned());
-    reporter.progress.current_type = Some(current_type.into());
-    reporter.progress.message = message;
-    reporter.emit().await;
+#[derive(Clone, Copy)]
+enum UserSyncStage {
+    UserData,
+    Playlists,
+    PlaybackHistory,
 }
 
-async fn finish_user_sync_step(
-    reporter: &mut ProgressReporter<'_>,
-    user_name: &str,
-    result: AppResult<String>,
-    err_label: &str,
-    warn_msg: &str,
-) {
-    match result {
-        Ok(ok_message) => reporter.progress.message = ok_message,
-        Err(error) => {
-            reporter.progress.message = format!("用户 {user_name} {err_label}：{error}");
-            tracing::warn!(user = %user_name, %error, "{warn_msg}");
-        }
+impl UserSyncStage {
+    fn enabled(request: &MigrationRequest) -> impl Iterator<Item = Self> {
+        [
+            request.import_user_data.then_some(Self::UserData),
+            request.import_playlists.then_some(Self::Playlists),
+            request
+                .import_playback_history
+                .then_some(Self::PlaybackHistory),
+        ]
+        .into_iter()
+        .flatten()
     }
-    reporter.progress.processed += 1;
-    reporter.emit().await;
+
+    async fn begin(self, reporter: &mut ProgressReporter<'_>, user_name: &str) {
+        let (phase, current_type, message) = match self {
+            Self::UserData => ("user_data", "UserData", "正在同步观影记录与收藏"),
+            Self::Playlists => ("playlist", "Playlist", "正在同步播放列表"),
+            Self::PlaybackHistory => (
+                "playback_history",
+                "PlaybackHistory",
+                "正在导入播放统计历史",
+            ),
+        };
+        reporter.progress.phase = phase.into();
+        reporter.progress.current_name = Some(user_name.to_owned());
+        reporter.progress.current_type = Some(current_type.into());
+        reporter.progress.message = format!("{message}：{user_name}");
+        reporter.emit().await;
+    }
+
+    async fn finish(
+        self,
+        reporter: &mut ProgressReporter<'_>,
+        user_name: &str,
+        result: AppResult<ModuleSummary>,
+    ) {
+        reporter.progress.message = match result {
+            Ok(stats) => match self {
+                Self::UserData => format!(
+                    "观影状态已同步（{user_name}）：合并 {}，待后续匹配 {}，跳过 {}",
+                    stats.imported, stats.deferred, stats.skipped
+                ),
+                Self::Playlists => format!(
+                    "播放列表已同步（{user_name}）：成功 {}，跳过 {}，失败 {}",
+                    stats.imported, stats.skipped, stats.failed
+                ),
+                Self::PlaybackHistory => format!(
+                    "播放统计历史已导入（{user_name}）：写入/更新 {}，跳过 {}",
+                    stats.imported, stats.skipped
+                ),
+            },
+            Err(error) => {
+                let (err_label, warn_msg) = match self {
+                    Self::UserData => ("观影状态同步失败", "Emby migration user data sync failed"),
+                    Self::Playlists => ("播放列表同步失败", "Emby migration playlist sync failed"),
+                    Self::PlaybackHistory => (
+                        "播放统计历史导入失败",
+                        "Emby migration playback history sync failed",
+                    ),
+                };
+                tracing::warn!(user = %user_name, %error, "{warn_msg}");
+                format!("用户 {user_name} {err_label}：{error}")
+            }
+        };
+        reporter.progress.processed += 1;
+        reporter.emit().await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2074,144 +2115,67 @@ async fn run_user_sync_stages(
     cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) {
-    if request.import_user_data {
+    for stage in UserSyncStage::enabled(request) {
         for user in resolved_users {
             if is_cancelled(cancel_rx) {
                 return;
             }
-            begin_user_sync_step(
-                reporter,
-                "user_data",
-                "UserData",
-                &user.target_name,
-                format!("正在同步观影记录与收藏：{}", user.target_name),
-            )
-            .await;
-            let mut stats = UserSyncProgress::new(&mut reporter.progress, |s| &mut s.user_data);
-            let sync_res = sync_user_data_for_user(
-                state,
-                source,
-                user,
-                source_server_id,
-                mappings,
-                source_library_targets,
-                import_cache,
-                cancel_rx,
-                &mut stats,
-            )
-            .await;
+            stage.begin(reporter, &user.target_name).await;
+            let mut stats = UserSyncProgress::new(&mut reporter.progress, |s| match stage {
+                UserSyncStage::UserData => &mut s.user_data,
+                UserSyncStage::Playlists => &mut s.playlists,
+                UserSyncStage::PlaybackHistory => &mut s.playback_history,
+            });
+            let sync_res = match stage {
+                UserSyncStage::UserData => {
+                    sync_user_data_for_user(
+                        state,
+                        source,
+                        user,
+                        source_server_id,
+                        mappings,
+                        source_library_targets,
+                        import_cache,
+                        cancel_rx,
+                        &mut stats,
+                    )
+                    .await
+                }
+                UserSyncStage::Playlists => {
+                    sync_playlists_for_user(
+                        state,
+                        source,
+                        user,
+                        source_server_id,
+                        mappings,
+                        source_library_targets,
+                        request.replace_existing_playlists,
+                        import_cache,
+                        cancel_rx,
+                        &mut stats,
+                    )
+                    .await
+                }
+                UserSyncStage::PlaybackHistory => {
+                    sync_playback_history_for_user(
+                        state,
+                        source,
+                        user,
+                        source_server_id,
+                        request.playback_history_days.unwrap_or(90),
+                        request.source_tz_offset_minutes,
+                        import_cache,
+                        cancel_rx,
+                        &mut stats,
+                    )
+                    .await
+                }
+            };
             if is_cancelled(cancel_rx) {
                 return;
             }
             let result = stats.finish(sync_res);
-            finish_user_sync_step(
-                reporter,
-                &user.target_name,
-                result.map(|stats| {
-                    format!(
-                        "观影状态已同步（{}）：合并 {}，待后续匹配 {}，跳过 {}",
-                        user.target_name, stats.imported, stats.deferred, stats.skipped
-                    )
-                }),
-                "观影状态同步失败",
-                "Emby migration user data sync failed",
-            )
-            .await;
-        }
-    }
-
-    if request.import_playlists {
-        for user in resolved_users {
-            if is_cancelled(cancel_rx) {
-                return;
-            }
-            begin_user_sync_step(
-                reporter,
-                "playlist",
-                "Playlist",
-                &user.target_name,
-                format!("正在同步播放列表：{}", user.target_name),
-            )
-            .await;
-            let mut stats = UserSyncProgress::new(&mut reporter.progress, |s| &mut s.playlists);
-            let sync_res = sync_playlists_for_user(
-                state,
-                source,
-                user,
-                source_server_id,
-                mappings,
-                source_library_targets,
-                request.replace_existing_playlists,
-                import_cache,
-                cancel_rx,
-                &mut stats,
-            )
-            .await;
-            if is_cancelled(cancel_rx) {
-                return;
-            }
-            let result = stats.finish(sync_res);
-            finish_user_sync_step(
-                reporter,
-                &user.target_name,
-                result.map(|stats| {
-                    format!(
-                        "播放列表已同步（{}）：成功 {}，跳过 {}，失败 {}",
-                        user.target_name, stats.imported, stats.skipped, stats.failed
-                    )
-                }),
-                "播放列表同步失败",
-                "Emby migration playlist sync failed",
-            )
-            .await;
-        }
-    }
-
-    if request.import_playback_history {
-        let history_days = request.playback_history_days.unwrap_or(90);
-        for user in resolved_users {
-            if is_cancelled(cancel_rx) {
-                return;
-            }
-            begin_user_sync_step(
-                reporter,
-                "playback_history",
-                "PlaybackHistory",
-                &user.target_name,
-                format!("正在导入播放统计历史：{}", user.target_name),
-            )
-            .await;
-            let mut stats =
-                UserSyncProgress::new(&mut reporter.progress, |s| &mut s.playback_history);
-            let sync_res = sync_playback_history_for_user(
-                state,
-                source,
-                user,
-                source_server_id,
-                history_days,
-                request.source_tz_offset_minutes,
-                import_cache,
-                cancel_rx,
-                &mut stats,
-            )
-            .await;
-            if is_cancelled(cancel_rx) {
-                return;
-            }
-            let result = stats.finish(sync_res);
-            finish_user_sync_step(
-                reporter,
-                &user.target_name,
-                result.map(|stats| {
-                    format!(
-                        "播放统计历史已导入（{}）：写入/更新 {}，跳过 {}",
-                        user.target_name, stats.imported, stats.skipped
-                    )
-                }),
-                "播放统计历史导入失败",
-                "Emby migration playback history sync failed",
-            )
-            .await;
+            stage.finish(reporter, &user.target_name, result).await;
         }
     }
 }

@@ -87,6 +87,29 @@ pub struct WebhookPayload {
     pub playback_info: Option<NotificationPlaybackInfo>,
 }
 
+impl WebhookPayload {
+    pub(super) fn new(
+        event: &str,
+        title: impl Into<String>,
+        server_name: &str,
+        server_id: &str,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            description: None,
+            url: None,
+            date: emby_date(Utc::now()),
+            event: event.to_owned(),
+            severity: "Info".into(),
+            server: server_info(server_name, server_id),
+            user: None,
+            item: None,
+            session: None,
+            playback_info: None,
+        }
+    }
+}
+
 pub fn server_info(server_name: &str, server_id: &str) -> NotificationServerInfo {
     NotificationServerInfo {
         name: server_name.to_string(),
@@ -235,17 +258,13 @@ pub fn build_deleted_item_value(summary: &DeletedItemSummary, server_id: &str) -
 
 pub fn build_test_payload(server_name: &str, server_id: &str) -> WebhookPayload {
     WebhookPayload {
-        title: "Test Notification".to_string(),
         description: Some("Test Notification Description".to_string()),
-        url: None,
-        date: emby_date(Utc::now()),
-        event: "system.webhooktest".to_string(),
-        severity: "Info".to_string(),
-        server: server_info(server_name, server_id),
-        user: None,
-        item: None,
-        session: None,
-        playback_info: None,
+        ..WebhookPayload::new(
+            "system.webhooktest",
+            "Test Notification",
+            server_name,
+            server_id,
+        )
     }
 }
 
@@ -255,13 +274,7 @@ pub fn build_sample_payload(
     server_id: &str,
 ) -> NotificationSampleInfo {
     let payload = WebhookPayload {
-        title: "admin started playing The Matrix on Emby Web".to_string(),
         description: Some("A computer hacker learns about the true nature of reality.".to_string()),
-        url: None,
-        date: emby_date(Utc::now()),
-        event: "playback.start".to_string(),
-        severity: "Info".to_string(),
-        server: server_info(server_name, server_id),
         user: Some(NotificationUserDto {
             name: "admin".to_string(),
             id: "00000000000000000000000000000001".to_string(),
@@ -298,6 +311,12 @@ pub fn build_sample_payload(
             play_session_id: Some("sample-play-session".to_string()),
             media_source: None,
         }),
+        ..WebhookPayload::new(
+            "playback.start",
+            "admin started playing The Matrix on Emby Web",
+            server_name,
+            server_id,
+        )
     };
 
     let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());

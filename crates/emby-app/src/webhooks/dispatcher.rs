@@ -26,12 +26,11 @@ use uuid::Uuid;
 
 use crate::http_client::ProxyHttpClientCache;
 use crate::item_dto::row_to_dto_with_server_id;
-use crate::types::emby_date;
 use crate::webhooks::catalog::{DEFAULT_SERVER_NAME, NOTIFIER_KEY};
 use crate::webhooks::payload::{
     NotificationPlaybackInfo, NotificationSessionInfo, NotificationUserDto, WebhookPayload,
     build_deleted_item_value, build_test_payload, item_dto_to_webhook_value,
-    sanitize_item_for_webhook, sanitize_media_source_for_webhook, server_info,
+    sanitize_item_for_webhook, sanitize_media_source_for_webhook,
 };
 
 const DELIVERY_LOG_CAPACITY: usize = 50;
@@ -311,32 +310,15 @@ impl WebhookService {
     /// (without retries) and records the outcome in the delivery ring log.
     pub async fn send_test(&self, state: &AppState, config: &WebhookConfig) -> WebhookTestResult {
         if let Err(err) = validate_webhook_url(&config.url) {
-            return WebhookTestResult {
-                ok: false,
-                status_code: None,
-                latency_ms: 0,
-                error: Some(err),
-            };
+            return webhook_test_failure(err);
         }
         if let Err(err) = validate_custom_headers(&config.custom_headers) {
-            return WebhookTestResult {
-                ok: false,
-                status_code: None,
-                latency_ms: 0,
-                error: Some(err),
-            };
+            return webhook_test_failure(err);
         }
 
         let client = match self.http_client(state).await {
             Ok(client) => client,
-            Err(err) => {
-                return WebhookTestResult {
-                    ok: false,
-                    status_code: None,
-                    latency_ms: 0,
-                    error: Some(err.to_string()),
-                };
-            }
+            Err(err) => return webhook_test_failure(err.to_string()),
         };
 
         let server_name = current_server_name(state).await;
@@ -517,17 +499,15 @@ impl WebhookService {
                 Ok(client) => client,
                 Err(error) => {
                     warn!(endpoint = %config.friendly_name, %error, "Skipping webhook delivery: HTTP client unavailable");
-                    self.record_delivery(WebhookDeliveryRecord {
-                        timestamp: Utc::now(),
-                        endpoint_id: config.id.to_string(),
-                        endpoint_name: config.friendly_name,
-                        target_host: redact_webhook_url(&config.url),
-                        event: payload.event,
-                        status_code: None,
-                        success: false,
-                        latency_ms: 0,
-                        error: Some(error.to_string()),
-                    });
+                    self.record_delivery(delivery_record(
+                        &config,
+                        &payload.event,
+                        redact_webhook_url(&config.url),
+                        None,
+                        false,
+                        0,
+                        Some(error.to_string()),
+                    ));
                     continue;
                 }
             };
@@ -699,17 +679,9 @@ impl WebhookService {
                     TaskWebhookKind::Cancelled => (format!("{task_name} cancelled"), "Warning"),
                 };
                 let payload = WebhookPayload {
-                    title,
                     description: error_message.or_else(|| Some(format!("Task key: {task_key}"))),
-                    url: None,
-                    date: emby_date(Utc::now()),
-                    event: event_id.to_string(),
                     severity: severity.to_string(),
-                    server: server_info(&server_name, server_id),
-                    user: None,
-                    item: None,
-                    session: None,
-                    playback_info: None,
+                    ..WebhookPayload::new(event_id, title, &server_name, server_id)
                 };
                 for cfg in matching {
                     enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
@@ -735,17 +707,10 @@ impl WebhookService {
                     _ => "Info",
                 };
                 let payload = WebhookPayload {
-                    title: name,
                     description: (!description.trim().is_empty()).then_some(description),
                     url: url.filter(|u| !u.trim().is_empty()),
-                    date: emby_date(Utc::now()),
-                    event: "notifications.admin".to_string(),
                     severity: severity.to_string(),
-                    server: server_info(&server_name, server_id),
-                    user: None,
-                    item: None,
-                    session: None,
-                    playback_info: None,
+                    ..WebhookPayload::new("notifications.admin", name, &server_name, server_id)
                 };
                 for cfg in matching {
                     enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
@@ -760,17 +725,13 @@ impl WebhookService {
                     return;
                 }
                 let payload = WebhookPayload {
-                    title: format!("{server_name} started"),
                     description: Some(format!("{server_name} is now running.")),
-                    url: None,
-                    date: emby_date(Utc::now()),
-                    event: "system.serverstartup".to_string(),
-                    severity: "Info".to_string(),
-                    server: server_info(&server_name, server_id),
-                    user: None,
-                    item: None,
-                    session: None,
-                    playback_info: None,
+                    ..WebhookPayload::new(
+                        "system.serverstartup",
+                        format!("{server_name} started"),
+                        &server_name,
+                        server_id,
+                    )
                 };
                 for cfg in matching {
                     enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
@@ -832,17 +793,9 @@ impl WebhookService {
                 series.name, count, server_name
             );
             let payload = WebhookPayload {
-                title,
                 description: series.overview.clone(),
-                url: None,
-                date: emby_date(Utc::now()),
-                event: "library.new".to_string(),
-                severity: "Info".to_string(),
-                server: server_info(&server_name, server_id),
-                user: None,
                 item: Some(item_dto_to_webhook_value(&dto)),
-                session: None,
-                playback_info: None,
+                ..WebhookPayload::new("library.new", title, &server_name, server_id)
             };
             enqueue_single(
                 per_endpoint_queues,
@@ -1196,17 +1149,14 @@ fn build_library_new_item_payload(
     sanitize_item_for_webhook(&mut dto, row.path.as_deref());
     let display = format_item_display_title(row);
     WebhookPayload {
-        title: format!("New media added: {display} on {server_name}"),
         description: row.overview.clone(),
-        url: None,
-        date: emby_date(Utc::now()),
-        event: "library.new".to_string(),
-        severity: "Info".to_string(),
-        server: server_info(server_name, server_id),
-        user: None,
         item: Some(item_dto_to_webhook_value(&dto)),
-        session: None,
-        playback_info: None,
+        ..WebhookPayload::new(
+            "library.new",
+            format!("New media added: {display} on {server_name}"),
+            server_name,
+            server_id,
+        )
     }
 }
 
@@ -1225,17 +1175,13 @@ fn build_library_deleted_payload(
         summary.name.clone()
     };
     WebhookPayload {
-        title: format!("Media deleted: {display} on {server_name}"),
-        description: None,
-        url: None,
-        date: emby_date(Utc::now()),
-        event: "library.deleted".to_string(),
-        severity: "Info".to_string(),
-        server: server_info(server_name, server_id),
-        user: None,
         item: Some(build_deleted_item_value(summary, server_id)),
-        session: None,
-        playback_info: None,
+        ..WebhookPayload::new(
+            "library.deleted",
+            format!("Media deleted: {display} on {server_name}"),
+            server_name,
+            server_id,
+        )
     }
 }
 
@@ -1288,14 +1234,9 @@ fn build_playback_payload(
         PlaybackWebhookKind::Stop => "stopped playing",
     };
 
+    let title = format!("{user_name} {action} {item_title} on {device}");
     WebhookPayload {
-        title: format!("{user_name} {action} {item_title} on {device}"),
         description: row.overview.clone(),
-        url: None,
-        date: emby_date(Utc::now()),
-        event: kind.event_id().to_string(),
-        severity: "Info".to_string(),
-        server: server_info(server_name, server_id),
         user,
         item: Some(item_dto_to_webhook_value(&dto)),
         session,
@@ -1309,6 +1250,7 @@ fn build_playback_payload(
             play_session_id: play_session_id.filter(|v| !v.trim().is_empty()),
             media_source,
         }),
+        ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
     }
 }
 
@@ -1344,17 +1286,10 @@ fn build_user_data_payload(
     };
 
     WebhookPayload {
-        title,
         description: row.overview.clone(),
-        url: None,
-        date: emby_date(Utc::now()),
-        event: kind.event_id().to_string(),
-        severity: "Info".to_string(),
-        server: server_info(server_name, server_id),
         user,
         item: Some(item_dto_to_webhook_value(&dto)),
-        session: None,
-        playback_info: None,
+        ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
     }
 }
 
@@ -1409,20 +1344,44 @@ fn build_user_event_payload(
     };
 
     WebhookPayload {
-        title,
-        description: None,
-        url: None,
-        date: emby_date(Utc::now()),
-        event: kind.event_id().to_string(),
         severity: severity.to_string(),
-        server: server_info(server_name, server_id),
         user: user_id.map(|id| NotificationUserDto {
             name: user_name.to_string(),
             id: id.simple().to_string(),
         }),
-        item: None,
         session,
-        playback_info: None,
+        ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
+    }
+}
+
+fn webhook_test_failure(error: String) -> WebhookTestResult {
+    WebhookTestResult {
+        ok: false,
+        status_code: None,
+        latency_ms: 0,
+        error: Some(error),
+    }
+}
+
+fn delivery_record(
+    config: &WebhookConfig,
+    event: &str,
+    target_host: String,
+    status_code: Option<u16>,
+    success: bool,
+    latency_ms: u64,
+    error: Option<String>,
+) -> WebhookDeliveryRecord {
+    WebhookDeliveryRecord {
+        timestamp: Utc::now(),
+        endpoint_id: config.id.to_string(),
+        endpoint_name: config.friendly_name.clone(),
+        target_host,
+        event: event.to_owned(),
+        status_code,
+        success,
+        latency_ms,
+        error,
     }
 }
 
@@ -1434,53 +1393,30 @@ async fn deliver_once(
 ) -> WebhookDeliveryRecord {
     let target_host = redact_webhook_url(&config.url);
     let started = Instant::now();
+    let preflight_failure = |error| {
+        delivery_record(
+            config,
+            &payload.event,
+            target_host.clone(),
+            None,
+            false,
+            0,
+            Some(error),
+        )
+    };
 
     if let Err(err) = validate_webhook_url(&config.url) {
-        return WebhookDeliveryRecord {
-            timestamp: Utc::now(),
-            endpoint_id: config.id.to_string(),
-            endpoint_name: config.friendly_name.clone(),
-            target_host,
-            event: payload.event.clone(),
-            status_code: None,
-            success: false,
-            latency_ms: 0,
-            error: Some(err),
-        };
+        return preflight_failure(err);
     }
 
     let custom_headers = match build_header_map(&config.custom_headers) {
         Ok(headers) => headers,
-        Err(err) => {
-            return WebhookDeliveryRecord {
-                timestamp: Utc::now(),
-                endpoint_id: config.id.to_string(),
-                endpoint_name: config.friendly_name.clone(),
-                target_host,
-                event: payload.event.clone(),
-                status_code: None,
-                success: false,
-                latency_ms: 0,
-                error: Some(err),
-            };
-        }
+        Err(err) => return preflight_failure(err),
     };
 
     let json_body = match serde_json::to_string(payload) {
         Ok(body) => body,
-        Err(error) => {
-            return WebhookDeliveryRecord {
-                timestamp: Utc::now(),
-                endpoint_id: config.id.to_string(),
-                endpoint_name: config.friendly_name.clone(),
-                target_host,
-                event: payload.event.clone(),
-                status_code: None,
-                success: false,
-                latency_ms: 0,
-                error: Some(format!("Serialization error: {error}")),
-            };
-        }
+        Err(error) => return preflight_failure(format!("Serialization error: {error}")),
     };
 
     let max_attempts = if allow_retries {
@@ -1530,17 +1466,15 @@ async fn deliver_once(
                         latency_ms,
                         "Webhook delivered"
                     );
-                    return WebhookDeliveryRecord {
-                        timestamp: Utc::now(),
-                        endpoint_id: config.id.to_string(),
-                        endpoint_name: config.friendly_name.clone(),
+                    return delivery_record(
+                        config,
+                        &payload.event,
                         target_host,
-                        event: payload.event.clone(),
-                        status_code: Some(status.as_u16()),
-                        success: true,
+                        last_status,
+                        true,
                         latency_ms,
-                        error: None,
-                    };
+                        None,
+                    );
                 }
                 let retryable =
                     status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
@@ -1566,17 +1500,15 @@ async fn deliver_once(
         latency_ms,
         "Webhook delivery failed"
     );
-    WebhookDeliveryRecord {
-        timestamp: Utc::now(),
-        endpoint_id: config.id.to_string(),
-        endpoint_name: config.friendly_name.clone(),
+    delivery_record(
+        config,
+        &payload.event,
         target_host,
-        event: payload.event.clone(),
-        status_code: last_status,
-        success: false,
+        last_status,
+        false,
         latency_ms,
-        error: last_error,
-    }
+        last_error,
+    )
 }
 
 fn is_blocked_metadata_ipv4(v4: std::net::Ipv4Addr) -> bool {

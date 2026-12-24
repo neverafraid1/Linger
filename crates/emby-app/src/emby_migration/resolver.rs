@@ -46,18 +46,6 @@ impl SourceMediaDescriptor {
             index_number: i32_field(item, "IndexNumber"),
         })
     }
-
-    pub(super) fn from_user_state(s: &SourceUserItemState) -> Self {
-        Self {
-            source_item_id: s.source_item_id.clone(),
-            item_type: s.item_type.clone(),
-            path: s.path.clone(),
-            provider_ids: s.provider_ids.clone(),
-            series_id: s.series_id.clone(),
-            parent_index_number: s.parent_index_number,
-            index_number: s.index_number,
-        }
-    }
 }
 
 /// Batch-populates parent Series `ProviderIds` for any Season/Episode

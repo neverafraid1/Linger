@@ -92,34 +92,9 @@ fn merge_source_user_item_states(
     existing: &mut SourceUserItemState,
     incoming: SourceUserItemState,
 ) {
-    let mut snapshot = playstate::WatchStateSnapshot {
-        played: existing.played,
-        play_count: existing.play_count,
-        playback_position_ticks: existing.playback_position_ticks,
-        is_favorite: existing.is_favorite,
-        last_played_date: existing.last_played_date,
-        rating: existing.rating,
-        hide_from_resume: existing.hide_from_resume,
-    };
-    playstate::merge_watch_snapshot(
-        &mut snapshot,
-        playstate::WatchStateSnapshot {
-            played: incoming.played,
-            play_count: incoming.play_count,
-            playback_position_ticks: incoming.playback_position_ticks,
-            is_favorite: incoming.is_favorite,
-            last_played_date: incoming.last_played_date,
-            rating: incoming.rating,
-            hide_from_resume: incoming.hide_from_resume,
-        },
-    );
-    existing.played = snapshot.played;
-    existing.play_count = snapshot.play_count;
-    existing.playback_position_ticks = snapshot.playback_position_ticks;
-    existing.is_favorite = snapshot.is_favorite;
-    existing.last_played_date = snapshot.last_played_date;
-    existing.rating = snapshot.rating;
-    existing.hide_from_resume = snapshot.hide_from_resume;
+    playstate::merge_watch_snapshot(&mut existing.watch, incoming.watch);
+    let existing = &mut existing.media;
+    let incoming = incoming.media;
     if existing.path.is_none() {
         existing.path = incoming.path;
     }
@@ -130,12 +105,11 @@ fn merge_source_user_item_states(
         .parent_index_number
         .or(incoming.parent_index_number);
     existing.index_number = existing.index_number.or(incoming.index_number);
-    if let (Some(current), Some(additional)) = (
-        existing.provider_ids.as_object_mut(),
-        incoming.provider_ids.as_object(),
-    ) {
+    if let (Some(current), Value::Object(additional)) =
+        (existing.provider_ids.as_object_mut(), incoming.provider_ids)
+    {
         for (key, value) in additional {
-            current.entry(key.clone()).or_insert_with(|| value.clone());
+            current.entry(key).or_insert(value);
         }
     }
 }
@@ -167,14 +141,14 @@ pub(super) async fn sync_user_data_for_user(
         };
         for item in items {
             by_source_id
-                .entry(item.source_item_id.clone())
+                .entry(item.media.source_item_id.clone())
                 .and_modify(|existing| merge_source_user_item_states(existing, item.clone()))
                 .or_insert(item);
         }
     }
 
     let mut states: Vec<SourceUserItemState> = by_source_id.into_values().collect();
-    states.sort_by(|a, b| a.source_item_id.cmp(&b.source_item_id));
+    states.sort_by(|a, b| a.media.source_item_id.cmp(&b.media.source_item_id));
 
     // Resolve all items first, then deterministically group by logical media
     // identity before slicing write batches so multiple versions of the same
@@ -186,10 +160,7 @@ pub(super) async fn sync_user_data_for_user(
         if is_cancelled(cancel_rx) {
             return Ok(());
         }
-        let descriptors: Vec<SourceMediaDescriptor> = chunk
-            .iter()
-            .map(SourceMediaDescriptor::from_user_state)
-            .collect();
+        let descriptors: Vec<_> = chunk.iter().map(|item| item.media.clone()).collect();
         let providers =
             ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids);
         let Some(()) = until_cancelled(cancel_rx, providers).await.transpose()? else {
@@ -215,29 +186,30 @@ pub(super) async fn sync_user_data_for_user(
             let group_key = media_ref.batch_group_key();
             // Emby Series/Season played flags are derived from child episodes;
             // only carry favorite/rating for container rows to avoid bogus playstate.
-            let is_container = matches!(item.item_type.as_str(), "Series" | "Season");
+            let watch = &item.watch;
+            let is_container = matches!(item.media.item_type.as_str(), "Series" | "Season");
             resolved_entries.push((
                 group_key,
                 ImportedUserItemData {
                     media_ref,
-                    played: if is_container { false } else { item.played },
-                    play_count: if is_container { 0 } else { item.play_count },
+                    played: if is_container { false } else { watch.played },
+                    play_count: if is_container { 0 } else { watch.play_count },
                     playback_position_ticks: if is_container {
                         0
                     } else {
-                        item.playback_position_ticks
+                        watch.playback_position_ticks
                     },
-                    is_favorite: item.is_favorite,
+                    is_favorite: watch.is_favorite,
                     last_played_date: if is_container {
                         None
                     } else {
-                        item.last_played_date
+                        watch.last_played_date
                     },
-                    rating: item.rating,
+                    rating: watch.rating,
                     hide_from_resume: if is_container {
                         None
                     } else {
-                        item.hide_from_resume
+                        watch.hide_from_resume
                     },
                 },
             ));
@@ -916,52 +888,71 @@ mod tests {
     #[test]
     fn filter_merge_retains_episode_identity_from_both_responses() {
         let mut played = SourceUserItemState {
-            source_item_id: "episode".into(),
-            item_type: "Episode".into(),
-            path: None,
-            provider_ids: json!({"Tvdb": "17"}),
-            series_id: None,
-            parent_index_number: None,
-            index_number: Some(1),
-            played: true,
-            play_count: 3,
-            playback_position_ticks: 0,
-            is_favorite: false,
-            last_played_date: None,
-            rating: None,
-            hide_from_resume: None,
+            media: SourceMediaDescriptor {
+                source_item_id: "episode".into(),
+                item_type: "Episode".into(),
+                path: None,
+                provider_ids: json!({"Tvdb": "17"}),
+                series_id: None,
+                parent_index_number: None,
+                index_number: Some(1),
+            },
+            watch: playstate::WatchStateSnapshot {
+                played: true,
+                play_count: 3,
+                playback_position_ticks: 0,
+                is_favorite: false,
+                last_played_date: None,
+                rating: None,
+                hide_from_resume: None,
+            },
         };
         let favorite = SourceUserItemState {
-            provider_ids: json!({"Tmdb": "42"}),
-            series_id: Some("series".into()),
-            parent_index_number: Some(0),
-            index_number: None,
-            played: false,
-            play_count: 0,
-            is_favorite: true,
-            ..played.clone()
+            media: SourceMediaDescriptor {
+                provider_ids: json!({"Tmdb": "42", "Tvdb": "99"}),
+                path: Some("episode.mkv".into()),
+                series_id: Some("series".into()),
+                parent_index_number: Some(0),
+                index_number: None,
+                ..played.media.clone()
+            },
+            watch: playstate::WatchStateSnapshot {
+                played: false,
+                play_count: 0,
+                is_favorite: true,
+                ..played.watch.clone()
+            },
         };
         merge_source_user_item_states(&mut played, favorite);
-        let descriptor = SourceMediaDescriptor::from_user_state(&played);
+        let descriptor = &played.media;
+        assert_eq!(descriptor.path.as_deref(), Some("episode.mkv"));
         assert_eq!(descriptor.series_id.as_deref(), Some("series"));
         assert_eq!(descriptor.parent_index_number, Some(0));
         assert_eq!(descriptor.index_number, Some(1));
         assert_eq!(descriptor.provider_ids, json!({"Tvdb": "17", "Tmdb": "42"}));
-        assert!(played.played && played.is_favorite);
+        assert!(played.watch.played && played.watch.is_favorite);
+    }
+
+    fn movie_state(watch: playstate::WatchStateSnapshot) -> SourceUserItemState {
+        SourceUserItemState {
+            media: SourceMediaDescriptor {
+                source_item_id: "m1".into(),
+                item_type: "Movie".into(),
+                path: None,
+                provider_ids: json!({ "Tmdb": "42" }),
+                series_id: None,
+                parent_index_number: None,
+                index_number: None,
+            },
+            watch,
+        }
     }
 
     #[test]
     fn merge_source_user_item_states_keeps_newer_rewatch_unplayed_not_played_true() {
         let t1 = Utc::now() - ChronoDuration::hours(2);
         let t2 = Utc::now() - ChronoDuration::hours(1);
-        let mut played_snapshot = SourceUserItemState {
-            source_item_id: "m1".into(),
-            item_type: "Movie".into(),
-            path: None,
-            provider_ids: json!({ "Tmdb": "42" }),
-            series_id: None,
-            parent_index_number: None,
-            index_number: None,
+        let mut played_snapshot = movie_state(playstate::WatchStateSnapshot {
             played: true,
             play_count: 1,
             playback_position_ticks: 0,
@@ -969,38 +960,31 @@ mod tests {
             last_played_date: Some(t1),
             rating: None,
             hide_from_resume: None,
-        };
-        let newer_rewatch = SourceUserItemState {
+        });
+        let newer_rewatch = movie_state(playstate::WatchStateSnapshot {
             played: false,
             play_count: 1,
             playback_position_ticks: 5_000,
             is_favorite: true,
             last_played_date: Some(t2),
-            ..played_snapshot.clone()
-        };
+            ..played_snapshot.watch.clone()
+        });
         merge_source_user_item_states(&mut played_snapshot, newer_rewatch);
         assert!(
-            !played_snapshot.played,
+            !played_snapshot.watch.played,
             "newer rewatch snapshot must keep played=false so Linlang resume query shows it"
         );
-        assert_eq!(played_snapshot.playback_position_ticks, 5_000);
-        assert_eq!(played_snapshot.last_played_date, Some(t2));
-        assert!(played_snapshot.is_favorite);
-        assert_eq!(played_snapshot.play_count, 1);
+        assert_eq!(played_snapshot.watch.playback_position_ticks, 5_000);
+        assert_eq!(played_snapshot.watch.last_played_date, Some(t2));
+        assert!(played_snapshot.watch.is_favorite);
+        assert_eq!(played_snapshot.watch.play_count, 1);
     }
 
     #[test]
     fn merge_source_user_item_states_clears_stale_position_when_newer_played_arrives() {
         let t1 = Utc::now() - ChronoDuration::hours(2);
         let t2 = Utc::now() - ChronoDuration::hours(1);
-        let mut resume_snapshot = SourceUserItemState {
-            source_item_id: "m1".into(),
-            item_type: "Movie".into(),
-            path: None,
-            provider_ids: json!({ "Tmdb": "42" }),
-            series_id: None,
-            parent_index_number: None,
-            index_number: None,
+        let mut resume_snapshot = movie_state(playstate::WatchStateSnapshot {
             played: false,
             play_count: 0,
             playback_position_ticks: 5_000,
@@ -1008,36 +992,29 @@ mod tests {
             last_played_date: Some(t1),
             rating: None,
             hide_from_resume: None,
-        };
-        let newer_finished = SourceUserItemState {
+        });
+        let newer_finished = movie_state(playstate::WatchStateSnapshot {
             played: true,
             play_count: 1,
             playback_position_ticks: 0,
             is_favorite: false,
             last_played_date: Some(t2),
-            ..resume_snapshot.clone()
-        };
+            ..resume_snapshot.watch.clone()
+        });
         merge_source_user_item_states(&mut resume_snapshot, newer_finished);
-        assert!(resume_snapshot.played);
+        assert!(resume_snapshot.watch.played);
         assert_eq!(
-            resume_snapshot.playback_position_ticks, 0,
+            resume_snapshot.watch.playback_position_ticks, 0,
             "newer completed watch must clear stale resume position"
         );
-        assert_eq!(resume_snapshot.last_played_date, Some(t2));
-        assert_eq!(resume_snapshot.play_count, 1);
+        assert_eq!(resume_snapshot.watch.last_played_date, Some(t2));
+        assert_eq!(resume_snapshot.watch.play_count, 1);
     }
 
     #[test]
     fn merge_source_user_item_states_uses_higher_play_count_tiebreaker_before_mutating() {
         let ts = Utc::now() - ChronoDuration::hours(1);
-        let mut existing = SourceUserItemState {
-            source_item_id: "m1".into(),
-            item_type: "Movie".into(),
-            path: None,
-            provider_ids: json!({ "Tmdb": "42" }),
-            series_id: None,
-            parent_index_number: None,
-            index_number: None,
+        let mut existing = movie_state(playstate::WatchStateSnapshot {
             played: true,
             play_count: 1,
             playback_position_ticks: 0,
@@ -1045,16 +1022,16 @@ mod tests {
             last_played_date: Some(ts),
             rating: None,
             hide_from_resume: Some(false),
-        };
-        let incoming = SourceUserItemState {
+        });
+        let incoming = movie_state(playstate::WatchStateSnapshot {
             play_count: 3,
             hide_from_resume: Some(true),
-            ..existing.clone()
-        };
+            ..existing.watch.clone()
+        });
         merge_source_user_item_states(&mut existing, incoming);
-        assert_eq!(existing.play_count, 3);
+        assert_eq!(existing.watch.play_count, 3);
         assert_eq!(
-            existing.hide_from_resume,
+            existing.watch.hide_from_resume,
             Some(true),
             "equal-timestamp higher play_count snapshot must win tie-break before play_count is mutated to max"
         );

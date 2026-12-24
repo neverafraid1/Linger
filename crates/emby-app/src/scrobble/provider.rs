@@ -171,22 +171,22 @@ impl ExternalMediaIds {
     /// object (case-insensitive keys, accepts both string and integer values,
     /// discards zero/negative/empty values).
     pub fn from_provider_ids_json(value: &Value) -> Self {
+        Self::from_provider_keys(value, "tmdb", "tvdb", "imdb")
+    }
+
+    fn from_provider_keys(value: &Value, tmdb: &str, tvdb: &str, imdb: &str) -> Self {
         let Some(map) = value.as_object() else {
             return Self::default();
         };
         let mut out = Self::default();
         for (key, val) in map {
-            match key.trim().to_ascii_lowercase().as_str() {
-                "tmdb" if out.tmdb.is_none() => {
-                    out.tmdb = parse_positive_u64(val);
-                }
-                "tvdb" if out.tvdb.is_none() => {
-                    out.tvdb = parse_positive_u64(val);
-                }
-                "imdb" if out.imdb.is_none() => {
-                    out.imdb = parse_non_empty_string(val);
-                }
-                _ => {}
+            let key = key.trim();
+            if key.eq_ignore_ascii_case(tmdb) && out.tmdb.is_none() {
+                out.tmdb = parse_positive_u64(val);
+            } else if key.eq_ignore_ascii_case(tvdb) && out.tvdb.is_none() {
+                out.tvdb = parse_positive_u64(val);
+            } else if key.eq_ignore_ascii_case(imdb) && out.imdb.is_none() {
+                out.imdb = parse_non_empty_string(val);
             }
         }
         out
@@ -255,25 +255,12 @@ pub fn resolve_episode_series_ids(
             return ids;
         }
     }
-    let Some(map) = episode_provider_ids.as_object() else {
-        return ExternalMediaIds::default();
-    };
-    let mut out = ExternalMediaIds::default();
-    for (key, val) in map {
-        match key.trim().to_ascii_lowercase().as_str() {
-            "tmdbseries" if out.tmdb.is_none() => {
-                out.tmdb = parse_positive_u64(val);
-            }
-            "tvdbseries" if out.tvdb.is_none() => {
-                out.tvdb = parse_positive_u64(val);
-            }
-            "imdbseries" if out.imdb.is_none() => {
-                out.imdb = parse_non_empty_string(val);
-            }
-            _ => {}
-        }
-    }
-    out
+    ExternalMediaIds::from_provider_keys(
+        episode_provider_ids,
+        "tmdbseries",
+        "tvdbseries",
+        "imdbseries",
+    )
 }
 
 fn parse_positive_u64(val: &Value) -> Option<u64> {
@@ -379,12 +366,23 @@ mod tests {
     #[test]
     fn resolve_episode_series_ids_prefers_series_over_stale_episode_tag() {
         let series = json!({"Tmdb": "1396"});
-        let ep = json!({"TmdbSeries": "9999", "Tmdb": "62086"});
+        let ep = json!({
+            "TmdbSeries": "9999",
+            " tvDBSeries ": 12,
+            "IMDBSERIES": " tt42 ",
+            "Tmdb": "62086",
+            "Tvdb": 99,
+            "Imdb": "tt100"
+        });
         let resolved = resolve_episode_series_ids(Some(&series), &ep);
         assert_eq!(resolved.tmdb, Some(1396));
+        assert_eq!(resolved.tvdb, None);
+        assert_eq!(resolved.imdb, None);
 
         let fallback = resolve_episode_series_ids(Some(&json!({})), &ep);
         assert_eq!(fallback.tmdb, Some(9999));
+        assert_eq!(fallback.tvdb, Some(12));
+        assert_eq!(fallback.imdb.as_deref(), Some("tt42"));
     }
 
     #[test]

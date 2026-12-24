@@ -24,7 +24,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::scrobble::client::ScrobbleClient;
+use crate::scrobble::client::{ScrobbleClient, ScrobbleRequestContext};
 use crate::scrobble::provider::{
     ExternalMediaIds, ScrobbleProvider, ScrobbleRuntimeOverrides, resolve_episode_series_ids,
 };
@@ -48,6 +48,20 @@ pub struct CachedAccountPolicy {
 }
 
 impl CachedAccountPolicy {
+    fn request_context<'a>(
+        &self,
+        state: &'a AppState,
+        rate_wait_budget: Duration,
+    ) -> ScrobbleRequestContext<'a> {
+        ScrobbleRequestContext {
+            state,
+            user_id: self.user_id,
+            provider: self.provider,
+            expected_binding_version: self.binding_version,
+            rate_wait_budget,
+        }
+    }
+
     fn from_row(row: &UserScrobbleAccountRow) -> Option<Self> {
         let provider = ScrobbleProvider::parse(&row.provider)?;
         Some(Self {
@@ -817,17 +831,10 @@ async fn deliver_playback(
         ScrobblePlaybackKind::Stop => "stop",
     };
 
+    let ctx = policy.request_context(app_state, rate_budget);
     match scrobble_state
         .client
-        .scrobble(
-            app_state,
-            policy.user_id,
-            policy.provider,
-            action_path,
-            &payload,
-            Some(policy.binding_version),
-            rate_budget,
-        )
+        .scrobble(ctx, action_path, &payload)
         .await
     {
         Ok(res) => {
@@ -934,19 +941,11 @@ async fn deliver_playstate_batch(
         "history.remove"
     };
 
+    let ctx = policy.request_context(app_state, rate_budget);
     for payload in chunks {
         match scrobble_state
             .client
-            .sync_history(
-                app_state,
-                policy.user_id,
-                policy.provider,
-                !played,
-                &payload,
-                Some(policy.binding_version),
-                rate_budget,
-                None,
-            )
+            .sync_history(ctx, !played, &payload, None)
             .await
         {
             Ok(counts) => {
@@ -1044,17 +1043,10 @@ async fn deliver_favorites_batch(
     } else {
         "favorite.remove"
     };
+    let ctx = policy.request_context(app_state, rate_budget);
     match scrobble_state
         .client
-        .sync_favorites(
-            app_state,
-            policy.user_id,
-            policy.provider,
-            !is_favorite,
-            &Value::Object(payload),
-            Some(policy.binding_version),
-            rate_budget,
-        )
+        .sync_favorites(ctx, !is_favorite, &Value::Object(payload))
         .await
     {
         Ok(counts) => {

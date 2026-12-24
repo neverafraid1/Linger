@@ -4,47 +4,19 @@ use crate::image_store::{
 };
 use crate::user_helpers::{effective_user_configuration, effective_user_policy, password_hash_for};
 
-pub(super) async fn import_entity_artwork(
-    state: &AppState,
-    source: &SourceEmby,
-    source_item: &Value,
-    entity_id: i64,
-    imported_images: &Arc<ImportedImageCache>,
-) -> AppResult<()> {
-    import_artwork(
-        state,
-        source,
-        source_item,
-        "Entity",
-        entity_id,
-        "Entity",
-        entity_id,
-        imported_images,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn import_artwork(
     state: &AppState,
     source: &SourceEmby,
     source_item: &Value,
     owner_type: &'static str,
     owner_id: i64,
-    identity_type: &'static str,
-    identity_id: i64,
     imported_images: &Arc<ImportedImageCache>,
 ) -> AppResult<()> {
     let source_id = string_field(source_item, "Id")
         .ok_or_else(|| AppError::ValidationError("Source item has no Id".into()))?;
     let mut first_error = None;
     for (image_type, index) in image_descriptors(source_item) {
-        let key = (
-            identity_type.to_owned(),
-            identity_id,
-            image_type.clone(),
-            index,
-        );
+        let key = (owner_type.to_owned(), owner_id, image_type.clone(), index);
         let image_lock = imported_images.lock_for(key.clone()).await;
         let _image_guard = image_lock.lock().await;
         if imported_images.completed.lock().await.contains(&key) {

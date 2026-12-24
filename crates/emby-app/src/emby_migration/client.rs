@@ -1,3 +1,4 @@
+use emby_db::repo::playstate;
 use reqwest::{Client, StatusCode, Url, header};
 
 use super::*;
@@ -31,20 +32,8 @@ pub(super) const MAX_PAGINATION_PAGES: usize = 2_000;
 
 #[derive(Debug, Clone)]
 pub(super) struct SourceUserItemState {
-    pub(super) source_item_id: String,
-    pub(super) item_type: String,
-    pub(super) path: Option<String>,
-    pub(super) provider_ids: Value,
-    pub(super) series_id: Option<String>,
-    pub(super) parent_index_number: Option<i32>,
-    pub(super) index_number: Option<i32>,
-    pub(super) played: bool,
-    pub(super) play_count: i32,
-    pub(super) playback_position_ticks: i64,
-    pub(super) is_favorite: bool,
-    pub(super) last_played_date: Option<DateTime<Utc>>,
-    pub(super) rating: Option<f32>,
-    pub(super) hide_from_resume: Option<bool>,
+    pub(super) media: SourceMediaDescriptor,
+    pub(super) watch: playstate::WatchStateSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,21 +472,9 @@ impl SourceEmby {
             // Emby may group multiple physical versions at the query layer.
             // Import each version so Linlang can rebuild the same canonical
             // work with independently addressable media sources.
-            .append_pair("GroupItems", "false")
-            .append_pair("EnableTotalRecordCount", "true")
-            .append_pair("Fields", SOURCE_ITEM_FIELDS)
-            .append_pair("StartIndex", &start_index.to_string())
-            .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string())
-            .append_pair(
-                "EnableImageTypes",
-                "Primary,Backdrop,Thumb,Logo,Banner,Art,Disc",
-            );
-        let value = self.get_json(url, "item listing").await?;
-        let items = strict_value_items(&value, "item listing")?.to_vec();
-        Ok(SourcePage {
-            total: usize_field(&value, "TotalRecordCount").filter(|t| *t > 0),
-            items,
-        })
+            .append_pair("GroupItems", "false");
+        self.finish_page(url, start_index, SOURCE_ITEM_FIELDS, "item listing")
+            .await
     }
 
     pub(super) async fn collection_page(
@@ -509,17 +486,34 @@ impl SourceEmby {
         url.query_pairs_mut()
             .append_pair("ParentId", parent_id)
             .append_pair("Recursive", "true")
-            .append_pair("IncludeItemTypes", "BoxSet")
+            .append_pair("IncludeItemTypes", "BoxSet");
+        self.finish_page(
+            url,
+            start_index,
+            SOURCE_COLLECTION_FIELDS,
+            "collection listing",
+        )
+        .await
+    }
+
+    async fn finish_page(
+        &self,
+        mut url: Url,
+        start_index: usize,
+        fields: &str,
+        operation: &str,
+    ) -> AppResult<SourcePage> {
+        url.query_pairs_mut()
             .append_pair("EnableTotalRecordCount", "true")
-            .append_pair("Fields", SOURCE_COLLECTION_FIELDS)
+            .append_pair("Fields", fields)
             .append_pair("StartIndex", &start_index.to_string())
             .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string())
             .append_pair(
                 "EnableImageTypes",
                 "Primary,Backdrop,Thumb,Logo,Banner,Art,Disc",
             );
-        let value = self.get_json(url, "collection listing").await?;
-        let items = strict_value_items(&value, "collection listing")?.to_vec();
+        let value = self.get_json(url, operation).await?;
+        let items = strict_value_items(&value, operation)?.to_vec();
         Ok(SourcePage {
             total: usize_field(&value, "TotalRecordCount").filter(|t| *t > 0),
             items,
@@ -1028,8 +1022,6 @@ pub(super) struct MigrationImportCache {
 }
 
 fn parse_source_user_item_state(item: &Value) -> Option<SourceUserItemState> {
-    let source_item_id = string_field(item, "Id")?;
-    let item_type = string_field(item, "Type").unwrap_or_else(|| "Video".into());
     let ud = item.get("UserData")?;
     let played = ud.get("Played").and_then(Value::as_bool).unwrap_or(false);
     let play_count = i32_field(ud, "PlayCount").unwrap_or(0).max(0);
@@ -1052,23 +1044,16 @@ fn parse_source_user_item_state(item: &Value) -> Option<SourceUserItemState> {
         return None;
     }
     Some(SourceUserItemState {
-        source_item_id,
-        item_type,
-        path: string_field(item, "Path"),
-        provider_ids: item
-            .get("ProviderIds")
-            .cloned()
-            .unwrap_or_else(|| json!({})),
-        series_id: string_field(item, "SeriesId"),
-        parent_index_number: i32_field(item, "ParentIndexNumber"),
-        index_number: i32_field(item, "IndexNumber"),
-        played,
-        play_count,
-        playback_position_ticks,
-        is_favorite,
-        last_played_date,
-        rating,
-        hide_from_resume,
+        media: SourceMediaDescriptor::from_value(item)?,
+        watch: playstate::WatchStateSnapshot {
+            played,
+            play_count,
+            playback_position_ticks,
+            is_favorite,
+            last_played_date,
+            rating,
+            hide_from_resume,
+        },
     })
 }
 
@@ -1135,4 +1120,27 @@ pub struct LibraryImportContext {
     pub source_series_targets: HashMap<String, i64>,
     pub source_season_targets: HashMap<String, i64>,
     pub source_series_season_targets: HashMap<(String, Option<i32>), i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_state_skips_empty_data_but_preserves_explicit_resume_visibility() {
+        let mut item = json!({
+            "Id": "42",
+            "UserData": {"PlayCount": -1, "PlaybackPositionTicks": -1}
+        });
+        assert!(parse_source_user_item_state(&item).is_none());
+        item["UserData"]["HideFromResume"] = json!(false);
+        let Some(state) = parse_source_user_item_state(&item) else {
+            panic!("explicit HideFromResume must survive");
+        };
+        assert_eq!(state.media.source_item_id, "42");
+        assert_eq!(state.media.item_type, "Video");
+        assert_eq!(state.watch.hide_from_resume, Some(false));
+        assert_eq!(state.watch.play_count, 0);
+        assert_eq!(state.watch.playback_position_ticks, 0);
+    }
 }

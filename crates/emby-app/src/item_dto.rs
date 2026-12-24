@@ -23,6 +23,27 @@ where
     })
 }
 
+fn extra_string(extra: &Value, key: &str) -> Option<String> {
+    extra.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn trimmed_extra_string(extra: &Value, key: &str) -> Option<String> {
+    extra
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn extra_or_default<T: serde::de::DeserializeOwned + Default>(extra: &Value, key: &str) -> T {
+    extra
+        .get(key)
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
 pub fn row_to_dto(row: emby_db::models::MediaItemRow) -> BaseItemDto {
     row_to_dto_with_server_id(row, None)
 }
@@ -74,110 +95,45 @@ pub fn row_to_dto_with_server_id(
     let has_primary_image = primary_image_tag.is_some();
     let backdrop_image_tags: Vec<String> =
         decode_jsonb_or_default(row_id, "backdrop_image_tags", row.backdrop_image_tags);
-    let series_name = row
-        .extra_data
-        .get("SeriesName")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    let extra = &row.extra_data;
+    let series_name = extra_string(extra, "SeriesName");
     let season_name = if item_type == "Season" {
         Some(row.name.clone())
     } else {
-        row.extra_data
-            .get("SeasonName")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
+        extra_string(extra, "SeasonName")
     };
-    let status = row
-        .extra_data
-        .get("Status")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let critic_rating = row.extra_data.get("CriticRating").and_then(|value| {
+    let status = extra_string(extra, "Status");
+    let critic_rating = extra.get("CriticRating").and_then(|value| {
         value.as_f64().map(|number| number as f32).or_else(|| {
             value
                 .as_str()
                 .and_then(|text| text.trim().parse::<f32>().ok())
         })
     });
-    let air_time = row
-        .extra_data
-        .get("AirTime")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let air_days: Vec<emby_dto::enums::DayOfWeek> = row
-        .extra_data
-        .get("AirDays")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let forced_sort_name = row
-        .extra_data
-        .get("ForcedSortName")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| row.sort_name.clone());
+    let air_time = trimmed_extra_string(extra, "AirTime");
+    let air_days: Vec<emby_dto::enums::DayOfWeek> = extra_or_default(extra, "AirDays");
+    let forced_sort_name =
+        trimmed_extra_string(extra, "ForcedSortName").or_else(|| row.sort_name.clone());
     let lock_data = row.is_locked
-        || row
-            .extra_data
+        || extra
             .get("LockData")
-            .and_then(|v| v.as_bool())
+            .and_then(Value::as_bool)
             .unwrap_or(false);
-    let series_primary_image_tag = row
-        .extra_data
-        .get("SeriesPrimaryImageTag")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let series_primary_image_item_id = row
-        .extra_data
-        .get("SeriesPrimaryImageItemId")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let parent_backdrop_item_id = row
-        .extra_data
-        .get("ParentBackdropItemId")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let parent_logo_item_id = row
-        .extra_data
-        .get("ParentLogoItemId")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let parent_logo_image_tag = row
-        .extra_data
-        .get("ParentLogoImageTag")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let parent_thumb_item_id = row
-        .extra_data
-        .get("ParentThumbItemId")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let parent_thumb_image_tag = row
-        .extra_data
-        .get("ParentThumbImageTag")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    let series_primary_image_tag = extra_string(extra, "SeriesPrimaryImageTag");
+    let series_primary_image_item_id = extra_string(extra, "SeriesPrimaryImageItemId");
+    let parent_backdrop_item_id = extra_string(extra, "ParentBackdropItemId");
+    let parent_logo_item_id = extra_string(extra, "ParentLogoItemId");
+    let parent_logo_image_tag = extra_string(extra, "ParentLogoImageTag");
+    let parent_thumb_item_id = extra_string(extra, "ParentThumbItemId");
+    let parent_thumb_image_tag = extra_string(extra, "ParentThumbImageTag");
     let (parent_thumb_item_id, parent_thumb_image_tag) = canonical_parent_thumb(
         parent_thumb_item_id,
         parent_thumb_image_tag,
         series_primary_image_tag.as_deref(),
     );
-    let parent_backdrop_image_tags: Vec<String> = row
-        .extra_data
-        .get("ParentBackdropImageTags")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let production_locations: Vec<String> = row
-        .extra_data
-        .get("ProductionLocations")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    let parent_backdrop_image_tags: Vec<String> =
+        extra_or_default(extra, "ParentBackdropImageTags");
+    let production_locations: Vec<String> = extra_or_default(extra, "ProductionLocations");
     let file_name = row.path.as_deref().and_then(|p| {
         std::path::Path::new(p)
             .file_name()
@@ -1042,4 +998,27 @@ pub fn media_mime_type(container: Option<&str>, path: Option<&str>) -> Option<&'
         return None;
     }
     known_container_mime(ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_fields_keep_distinct_string_and_typed_defaults() {
+        let extra = serde_json::json!({
+            "SeriesName": "  ",
+            "ForcedSortName": "  Title  ",
+            "AirTime": "  ",
+            "ProductionLocations": ["London", 5]
+        });
+        assert_eq!(extra_string(&extra, "SeriesName").as_deref(), Some("  "));
+        assert_eq!(
+            trimmed_extra_string(&extra, "ForcedSortName").as_deref(),
+            Some("Title")
+        );
+        assert_eq!(trimmed_extra_string(&extra, "AirTime"), None);
+        assert!(extra_or_default::<Vec<String>>(&extra, "ProductionLocations").is_empty());
+        assert!(extra_or_default::<Vec<String>>(&extra, "Missing").is_empty());
+    }
 }

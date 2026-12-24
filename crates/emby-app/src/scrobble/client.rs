@@ -102,6 +102,20 @@ impl From<BindingWriteError> for ScrobbleClientError {
 }
 
 impl ScrobbleClientError {
+    fn http_failure(status: StatusCode, body: &str) -> Self {
+        Self::Upstream {
+            status: Some(status.as_u16()),
+            message: sanitize_error_snippet(body),
+        }
+    }
+
+    fn transport(err: reqwest::Error) -> Self {
+        Self::Upstream {
+            status: None,
+            message: err.without_url().to_string(),
+        }
+    }
+
     /// Converts an upstream / client error into a safe API error that NEVER
     /// leaks an upstream HTTP 401 back to the browser (which would clear the
     /// user's Linlang login session in `admin-ui/src/api.ts`).
@@ -507,6 +521,42 @@ pub struct LastActivitiesSnapshot {
     pub episodes_paused_at: Option<String>,
 }
 
+pub(super) async fn load_enabled_account(
+    state: &AppState,
+    user_id: Uuid,
+    provider: ScrobbleProvider,
+) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
+    let account = emby_db::repo::scrobble::get(&state.db, user_id, provider.as_str())
+        .await?
+        .ok_or(ScrobbleClientError::AccountDisconnected)?;
+    if !account.enabled {
+        return Err(ScrobbleClientError::ReauthRequired(
+            "账号同步已暂停或授权已失效".into(),
+        ));
+    }
+    Ok(account)
+}
+
+/// Identifies the binding for a request without caching credentials across requests.
+#[derive(Clone, Copy)]
+pub(crate) struct ScrobbleRequestContext<'a> {
+    pub(super) state: &'a AppState,
+    pub(super) user_id: Uuid,
+    pub(super) provider: ScrobbleProvider,
+    pub(super) expected_binding_version: i64,
+    pub(super) rate_wait_budget: Duration,
+}
+
+impl ScrobbleRequestContext<'_> {
+    async fn load_bound_account(self) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
+        let account = load_enabled_account(self.state, self.user_id, self.provider).await?;
+        if account.binding_version != self.expected_binding_version {
+            return Err(ScrobbleClientError::StaleBinding);
+        }
+        Ok(account)
+    }
+}
+
 pub struct ScrobbleClient {
     overrides: ScrobbleRuntimeOverrides,
     http_client: crate::http_client::ProxyHttpClientCache,
@@ -621,10 +671,7 @@ impl ScrobbleClient {
                 .json(&json!({ "client_id": client_id }))
                 .send()
                 .await
-                .map_err(|err| ScrobbleClientError::Upstream {
-                    status: None,
-                    message: err.without_url().to_string(),
-                })?
+                .map_err(ScrobbleClientError::transport)?
         };
 
         let status = resp.status();
@@ -637,10 +684,7 @@ impl ScrobbleClient {
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(ScrobbleClientError::Upstream {
-                status: Some(status.as_u16()),
-                message: sanitize_error_snippet(&body),
-            });
+            return Err(ScrobbleClientError::http_failure(status, &body));
         }
 
         let parsed: UpstreamDeviceCodeResponse =
@@ -736,10 +780,7 @@ impl ScrobbleClient {
                 }))
                 .send()
                 .await
-                .map_err(|err| ScrobbleClientError::Upstream {
-                    status: None,
-                    message: err.without_url().to_string(),
-                })?
+                .map_err(ScrobbleClientError::transport)?
         };
 
         let status = resp.status();
@@ -850,12 +891,7 @@ impl ScrobbleClient {
             StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
                 ("not_found", Some("设备码无效或已被领取，请重新获取".into()))
             }
-            _ => {
-                return Err(ScrobbleClientError::Upstream {
-                    status: Some(status.as_u16()),
-                    message: sanitize_error_snippet(body),
-                });
-            }
+            _ => return Err(ScrobbleClientError::http_failure(status, body)),
         };
         let interval = slot.get().interval_secs;
         if result == "pending" {
@@ -939,10 +975,7 @@ impl ScrobbleClient {
             .header("Authorization", format!("Bearer {access_token}"))
             .send()
             .await
-            .map_err(|err| ScrobbleClientError::Upstream {
-                status: None,
-                message: err.without_url().to_string(),
-            })?;
+            .map_err(ScrobbleClientError::transport)?;
         if !resp.status().is_success() {
             return Ok(None);
         }
@@ -969,33 +1002,22 @@ impl ScrobbleClient {
     ///   revoked/unexpired 401s).
     /// - For DuckLog, retries once on ambiguous network timeout (60s replay
     ///   protection per DuckLog §4.3); never replays Trakt single-use tokens.
-    #[allow(clippy::too_many_arguments)]
     async fn refresh_account_token(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         failed_access_token: Option<&str>,
-        expected_binding_version: i64,
-        max_wait: Duration,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
+        let ScrobbleRequestContext {
+            state,
+            user_id,
+            provider,
+            ..
+        } = ctx;
         let lock = self.account_locks.lock_for((user_id, provider));
         let _guard = lock.lock().await;
 
-        let Some(current) =
-            emby_db::repo::scrobble::get(&state.db, user_id, provider.as_str()).await?
-        else {
-            return Err(ScrobbleClientError::AccountDisconnected);
-        };
-        if !current.enabled {
-            return Err(ScrobbleClientError::ReauthRequired(
-                "账号同步已暂停或授权已失效".into(),
-            ));
-        }
-        if current.binding_version != expected_binding_version {
-            return Err(ScrobbleClientError::StaleBinding);
-        }
+        let current = ctx.load_bound_account().await?;
 
         let refresh_needed = match failed_access_token {
             Some(used_token) => current.access_token == used_token,
@@ -1012,7 +1034,7 @@ impl ScrobbleClient {
         let rate_key =
             KeyedRateLimiter::rate_key(provider, user_id, current.remote_username.as_deref());
         self.rate_limiter
-            .acquire_read(&rate_key, max_wait, cancel_rx.as_deref_mut())
+            .acquire_read(&rate_key, ctx.rate_wait_budget, cancel_rx.as_deref_mut())
             .await?;
 
         let client = self.http_client(state).await?;
@@ -1117,10 +1139,7 @@ impl ScrobbleClient {
         }
 
         if !status.is_success() {
-            return Err(ScrobbleClientError::Upstream {
-                status: Some(status.as_u16()),
-                message: sanitize_error_snippet(&body_text),
-            });
+            return Err(ScrobbleClientError::http_failure(status, &body_text));
         }
 
         let token: UpstreamTokenResponse =
@@ -1146,48 +1165,29 @@ impl ScrobbleClient {
 
     // ── Core Authorized Request Execution ────────────────────────
 
-    #[allow(clippy::too_many_arguments)]
     async fn authorized_request(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         method: Method,
         path_and_query: &str,
         body: Option<&Value>,
         if_none_match: Option<&str>,
-        expected_binding_version: Option<i64>,
-        max_rate_wait: Duration,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<(StatusCode, reqwest::header::HeaderMap, String), ScrobbleClientError> {
+        let ScrobbleRequestContext {
+            state,
+            user_id,
+            provider,
+            ..
+        } = ctx;
         let is_write = method != Method::GET;
-        let mut account = emby_db::repo::scrobble::get(&state.db, user_id, provider.as_str())
-            .await?
-            .ok_or(ScrobbleClientError::AccountDisconnected)?;
-        if !account.enabled {
-            return Err(ScrobbleClientError::ReauthRequired(
-                "账号同步已暂停或授权已失效".into(),
-            ));
-        }
-        if let Some(expected) = expected_binding_version
-            && account.binding_version != expected
-        {
-            return Err(ScrobbleClientError::StaleBinding);
-        }
+        let mut account = ctx.load_bound_account().await?;
 
         if account.token_expires_at
             <= Utc::now() + ChronoDuration::seconds(TOKEN_PREEMPTIVE_REFRESH_MARGIN_SECS)
         {
             account = self
-                .refresh_account_token(
-                    state,
-                    user_id,
-                    provider,
-                    None,
-                    account.binding_version,
-                    max_rate_wait,
-                    cancel_rx.as_deref_mut(),
-                )
+                .refresh_account_token(ctx, None, cancel_rx.as_deref_mut())
                 .await?;
         }
 
@@ -1205,7 +1205,7 @@ impl ScrobbleClient {
 
             let rate_key =
                 KeyedRateLimiter::rate_key(provider, user_id, account.remote_username.as_deref());
-            let wait_deadline = Instant::now() + max_rate_wait;
+            let wait_deadline = Instant::now() + ctx.rate_wait_budget;
 
             // Acquire the HTTP concurrency permit FIRST, then atomically check
             // and reserve the per-account rate-limit slot. If a wait is needed,
@@ -1269,10 +1269,7 @@ impl ScrobbleClient {
                         sleep_cancellable(delay, cancel_rx.as_deref_mut()).await?;
                         continue;
                     }
-                    return Err(ScrobbleClientError::Upstream {
-                        status: None,
-                        message: err.without_url().to_string(),
-                    });
+                    return Err(ScrobbleClientError::transport(err));
                 }
             };
 
@@ -1283,15 +1280,7 @@ impl ScrobbleClient {
                 refreshed_on_401 = true;
                 let failed_token = account.access_token.clone();
                 account = self
-                    .refresh_account_token(
-                        state,
-                        user_id,
-                        provider,
-                        Some(&failed_token),
-                        account.binding_version,
-                        max_rate_wait,
-                        cancel_rx.as_deref_mut(),
-                    )
+                    .refresh_account_token(ctx, Some(&failed_token), cancel_rx.as_deref_mut())
                     .await?;
                 continue;
             }
@@ -1301,7 +1290,7 @@ impl ScrobbleClient {
                 self.rate_limiter
                     .record_retry_after(&rate_key, retry_after)
                     .await;
-                if rate_limit_retries < 2 && retry_after <= max_rate_wait {
+                if rate_limit_retries < 2 && retry_after <= ctx.rate_wait_budget {
                     rate_limit_retries += 1;
                     continue;
                 }
@@ -1322,31 +1311,15 @@ impl ScrobbleClient {
 
     // ── Scrobble & Write Sync Endpoints ──────────────────────────
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn scrobble(
+    pub(crate) async fn scrobble(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         action_path: &str,
         payload: &Value,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
     ) -> Result<ScrobbleActionResult, ScrobbleClientError> {
         let path = format!("/scrobble/{action_path}");
         let (status, _, text) = self
-            .authorized_request(
-                state,
-                user_id,
-                provider,
-                Method::POST,
-                &path,
-                Some(payload),
-                None,
-                expected_binding_version,
-                max_wait,
-                None,
-            )
+            .authorized_request(ctx, Method::POST, &path, Some(payload), None, None)
             .await?;
 
         if status == StatusCode::CONFLICT {
@@ -1355,15 +1328,7 @@ impl ScrobbleClient {
                 duplicate: true,
             });
         }
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(ScrobbleClientError::ReauthRequired("令牌校验失败".into()));
-        }
-        if !status.is_success() {
-            return Err(ScrobbleClientError::Upstream {
-                status: Some(status.as_u16()),
-                message: sanitize_error_snippet(&text),
-            });
-        }
+        ensure_success(status, &text)?;
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         let action = parsed
             .get("action")
@@ -1376,58 +1341,29 @@ impl ScrobbleClient {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn post_sync_write(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         path: &str,
         payload: &Value,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
         handle_favorites_limit: bool,
     ) -> Result<SyncWriteCounts, ScrobbleClientError> {
         let (status, _, text) = self
-            .authorized_request(
-                state,
-                user_id,
-                provider,
-                Method::POST,
-                path,
-                Some(payload),
-                None,
-                expected_binding_version,
-                max_wait,
-                cancel_rx,
-            )
+            .authorized_request(ctx, Method::POST, path, Some(payload), None, cancel_rx)
             .await?;
         if handle_favorites_limit && status.as_u16() == 420 {
             return Err(ScrobbleClientError::FavoritesLimitExceeded);
         }
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(ScrobbleClientError::ReauthRequired("令牌校验失败".into()));
-        }
-        if !status.is_success() {
-            return Err(ScrobbleClientError::Upstream {
-                status: Some(status.as_u16()),
-                message: sanitize_error_snippet(&text),
-            });
-        }
+        ensure_success(status, &text)?;
         Ok(parse_sync_write_counts(&text))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn sync_history(
+    pub(crate) async fn sync_history(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         remove: bool,
         payload: &Value,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<SyncWriteCounts, ScrobbleClientError> {
         let path = if remove {
@@ -1435,118 +1371,60 @@ impl ScrobbleClient {
         } else {
             "/sync/history"
         };
-        self.post_sync_write(
-            state,
-            user_id,
-            provider,
-            path,
-            payload,
-            expected_binding_version,
-            max_wait,
-            cancel_rx,
-            false,
-        )
-        .await
+        self.post_sync_write(ctx, path, payload, cancel_rx, false)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn sync_favorites(
+    pub(crate) async fn sync_favorites(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         remove: bool,
         payload: &Value,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
     ) -> Result<SyncWriteCounts, ScrobbleClientError> {
         let path = if remove {
             "/sync/favorites/remove"
         } else {
             "/sync/favorites"
         };
-        self.post_sync_write(
-            state,
-            user_id,
-            provider,
-            path,
-            payload,
-            expected_binding_version,
-            max_wait,
-            None,
-            true,
-        )
-        .await
+        self.post_sync_write(ctx, path, payload, None, true).await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn sync_collection_add(
+    pub(crate) async fn sync_collection_add(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         payload: &Value,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<SyncWriteCounts, ScrobbleClientError> {
-        if !provider.supports_collection() {
+        if !ctx.provider.supports_collection() {
             return Err(ScrobbleClientError::Unsupported(
                 "DuckLog 不支持 /sync/collection".into(),
             ));
         }
-        self.post_sync_write(
-            state,
-            user_id,
-            provider,
-            "/sync/collection",
-            payload,
-            expected_binding_version,
-            max_wait,
-            cancel_rx,
-            false,
-        )
-        .await
+        self.post_sync_write(ctx, "/sync/collection", payload, cancel_rx, false)
+            .await
     }
 
     // ── Read Sync Endpoints (Explicit Pagination + Conditional ETag) ─
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_last_activities(
+    pub(crate) async fn get_last_activities(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
+        ctx: ScrobbleRequestContext<'_>,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Option<LastActivitiesSnapshot>, ScrobbleClientError> {
         let (status, _, text) = self
             .authorized_request(
-                state,
-                user_id,
-                provider,
+                ctx,
                 Method::GET,
                 "/sync/last_activities",
                 None,
                 None,
-                expected_binding_version,
-                max_wait,
                 cancel_rx,
             )
             .await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(ScrobbleClientError::ReauthRequired("令牌校验失败".into()));
-        }
-        if !status.is_success() {
-            return Err(ScrobbleClientError::Upstream {
-                status: Some(status.as_u16()),
-                message: sanitize_error_snippet(&text),
-            });
-        }
+        ensure_success(status, &text)?;
         let raw: Value =
             serde_json::from_str(&text).map_err(|err| ScrobbleClientError::Upstream {
                 status: Some(status.as_u16()),
@@ -1561,90 +1439,52 @@ impl ScrobbleClient {
     }
 
     /// Fetches all pages of `/sync/watched/movies`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_watched_movies(
+    pub(crate) async fn get_watched_movies(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         saved_etags: Option<&serde_json::Map<String, Value>>,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<ConditionalFetch<WatchedSnapshot<RemoteWatchedMovie>>, ScrobbleClientError> {
         let raw_fetch = self
-            .fetch_paginated_json_array(
-                state,
-                user_id,
-                provider,
-                "/sync/watched/movies",
-                None,
-                saved_etags,
-                expected_binding_version,
-                max_wait,
-                cancel_rx,
-            )
+            .fetch_paginated_json_array(ctx, "/sync/watched/movies", None, saved_etags, cancel_rx)
             .await?;
         Ok(raw_fetch.map(parse_watched_movies))
     }
 
     /// Fetches all pages of `/sync/watched/shows` (with `extended=progress` on
     /// Trakt). Missing episode detail makes the snapshot incomplete.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_watched_shows(
+    pub(crate) async fn get_watched_shows(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         saved_etags: Option<&serde_json::Map<String, Value>>,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<ConditionalFetch<WatchedSnapshot<RemoteWatchedEpisode>>, ScrobbleClientError> {
-        let extra_query = provider
+        let extra_query = ctx
+            .provider
             .watched_shows_requires_progress_extended()
             .then_some("extended=progress");
         let raw_fetch = self
             .fetch_paginated_json_array(
-                state,
-                user_id,
-                provider,
+                ctx,
                 "/sync/watched/shows",
                 extra_query,
                 saved_etags,
-                expected_binding_version,
-                max_wait,
                 cancel_rx,
             )
             .await?;
         Ok(raw_fetch.map(parse_watched_shows))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_playback_items(
+    pub(crate) async fn get_playback_items(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         media_type: &str,
         saved_etags: Option<&serde_json::Map<String, Value>>,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<ConditionalFetch<Vec<RemotePlaybackItem>>, ScrobbleClientError> {
         let base_path = format!("/sync/playback/{media_type}");
         let raw_fetch = self
-            .fetch_paginated_json_array(
-                state,
-                user_id,
-                provider,
-                &base_path,
-                None,
-                saved_etags,
-                expected_binding_version,
-                max_wait,
-                cancel_rx,
-            )
+            .fetch_paginated_json_array(ctx, &base_path, None, saved_etags, cancel_rx)
             .await?;
         match raw_fetch {
             ConditionalFetch::NotModified => Ok(ConditionalFetch::NotModified),
@@ -1705,34 +1545,19 @@ impl ScrobbleClient {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn get_collection_ids(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         path: &str,
         item_key: &str,
         label: &str,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Vec<ExternalMediaIds>, ScrobbleClientError> {
-        if !provider.supports_collection() {
+        if !ctx.provider.supports_collection() {
             return Ok(Vec::new());
         }
         let fetched = self
-            .fetch_paginated_json_array(
-                state,
-                user_id,
-                provider,
-                path,
-                None,
-                None,
-                expected_binding_version,
-                max_wait,
-                cancel_rx,
-            )
+            .fetch_paginated_json_array(ctx, path, None, None, cancel_rx)
             .await?;
         let ConditionalFetch::Data { items, .. } = fetched else {
             return Err(ScrobbleClientError::IncompleteSnapshot(format!(
@@ -1750,65 +1575,30 @@ impl ScrobbleClient {
 
     /// Fetches full Trakt collection movie IDs (never uses `If-None-Match` so
     /// Push Diff always compares against a complete snapshot).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_collection_movies(
+    pub(crate) async fn get_collection_movies(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
+        ctx: ScrobbleRequestContext<'_>,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Vec<ExternalMediaIds>, ScrobbleClientError> {
-        self.get_collection_ids(
-            state,
-            user_id,
-            provider,
-            "/sync/collection/movies",
-            "movie",
-            "movies",
-            expected_binding_version,
-            max_wait,
-            cancel_rx,
-        )
-        .await
+        self.get_collection_ids(ctx, "/sync/collection/movies", "movie", "movies", cancel_rx)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_collection_shows(
+    pub(crate) async fn get_collection_shows(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
+        ctx: ScrobbleRequestContext<'_>,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Vec<ExternalMediaIds>, ScrobbleClientError> {
-        self.get_collection_ids(
-            state,
-            user_id,
-            provider,
-            "/sync/collection/shows",
-            "show",
-            "shows",
-            expected_binding_version,
-            max_wait,
-            cancel_rx,
-        )
-        .await
+        self.get_collection_ids(ctx, "/sync/collection/shows", "show", "shows", cancel_rx)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn fetch_paginated_json_array(
         &self,
-        state: &AppState,
-        user_id: Uuid,
-        provider: ScrobbleProvider,
+        ctx: ScrobbleRequestContext<'_>,
         base_path: &str,
         extra_query: Option<&str>,
         saved_etags: Option<&serde_json::Map<String, Value>>,
-        expected_binding_version: Option<i64>,
-        max_wait: Duration,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<ConditionalFetch<Vec<Value>>, ScrobbleClientError> {
         // Mixed or unprovable coverage consumes the only set of validators.
@@ -1824,15 +1614,11 @@ impl ScrobbleClient {
                 let validator = saved_validator(validators, &path);
                 let (status, headers, text) = self
                     .authorized_request(
-                        state,
-                        user_id,
-                        provider,
+                        ctx,
                         Method::GET,
                         &path,
                         None,
                         validator,
-                        expected_binding_version,
-                        max_wait,
                         cancel_rx.as_deref_mut(),
                     )
                     .await?;
@@ -1842,10 +1628,7 @@ impl ScrobbleClient {
                 }
                 let unchanged = status == StatusCode::NOT_MODIFIED;
                 if !unchanged && status != StatusCode::OK {
-                    return Err(ScrobbleClientError::Upstream {
-                        status: Some(status.as_u16()),
-                        message: sanitize_error_snippet(&text),
-                    });
+                    return Err(ScrobbleClientError::http_failure(status, &text));
                 }
                 if not_modified.is_some_and(|previous| previous != unchanged)
                     && validators.take().is_some()
@@ -2161,6 +1944,16 @@ fn parse_sync_write_counts(text: &str) -> SyncWriteCounts {
     }
 }
 
+fn ensure_success(status: StatusCode, body: &str) -> Result<(), ScrobbleClientError> {
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(ScrobbleClientError::ReauthRequired("令牌校验失败".into()));
+    }
+    if !status.is_success() {
+        return Err(ScrobbleClientError::http_failure(status, body));
+    }
+    Ok(())
+}
+
 fn sanitize_error_snippet(body: &str) -> String {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -2370,6 +2163,20 @@ mod tests {
             }
             other => panic!("expected RateLimited, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn success_check_distinguishes_auth_from_sanitized_http_errors() {
+        assert!(ensure_success(StatusCode::NO_CONTENT, "").is_ok());
+        assert!(matches!(
+            ensure_success(StatusCode::UNAUTHORIZED, "expired"),
+            Err(ScrobbleClientError::ReauthRequired(_))
+        ));
+        assert!(matches!(
+            ensure_success(StatusCode::BAD_GATEWAY, " bad\nresponse "),
+            Err(ScrobbleClientError::Upstream { status: Some(502), message })
+                if message == "bad response"
+        ));
     }
 
     #[test]

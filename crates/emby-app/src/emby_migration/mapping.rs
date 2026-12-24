@@ -789,6 +789,52 @@ fn prepare_media_info(
     })
 }
 
+fn media_info_for_insert(
+    source_item: &Value,
+    target_path: &Path,
+    mappings: &[PathMapping],
+) -> PreparedMediaInfo {
+    let is_strm = emby_scanner::formats::is_strm_file(target_path);
+    if let Some(mut info) = prepare_media_info(source_item, None, mappings) {
+        if is_strm && info.container.is_none() {
+            info.container = Some("strm".into());
+        }
+        return info;
+    }
+
+    // Only new items need placeholder media info when the source is incomplete.
+    let container = if is_strm {
+        Some("strm".into())
+    } else {
+        source_item
+            .get("Container")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                target_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+            })
+    };
+    PreparedMediaInfo {
+        sources: json!([]),
+        streams: json!([]),
+        video_codec: None,
+        audio_codec: None,
+        width: i32_field(source_item, "Width"),
+        height: i32_field(source_item, "Height"),
+        average_frame_rate: None,
+        container,
+        size: if is_strm {
+            Some(0)
+        } else {
+            i64_field(source_item, "Size")
+        },
+        run_time_ticks: i64_field(source_item, "RunTimeTicks"),
+    }
+}
+
 async fn resolve_strm_target_if_applicable(target_path: &Path) -> Option<String> {
     if !emby_scanner::formats::is_strm_file(target_path) {
         return None;
@@ -804,6 +850,16 @@ async fn resolve_strm_target_if_applicable(target_path: &Path) -> Option<String>
         emby_media::strm::MediaSource::Local { path } => path.to_string_lossy().into_owned(),
         emby_media::strm::MediaSource::Remote { url } => url,
     })
+}
+
+fn synthetic_folder_defaults(library_id: i64) -> items::MediaItemInsert {
+    items::MediaItemInsert {
+        library_id,
+        date_created: Utc::now(),
+        is_folder: true,
+        is_synthetic: true,
+        ..items::MediaItemInsert::empty_json_defaults()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -891,26 +947,9 @@ async fn ensure_direct_episode_hierarchy(
                 name: series_name.clone(),
                 sort_name: Some(series_name.to_lowercase()),
                 item_type: "Series".into(),
-                library_id,
                 path: insert_series_path,
-                date_created: Utc::now(),
-                is_folder: true,
-                is_synthetic: true,
-                media_sources: json!([]),
-                media_streams: json!([]),
-                provider_ids: json!({}),
-                image_tags: json!({}),
-                backdrop_image_tags: json!([]),
-                people: json!([]),
-                genres: json!([]),
-                studios: json!([]),
-                tags: json!([]),
-                chapters: json!([]),
-                external_urls: json!([]),
-                remote_trailers: json!([]),
-                locked_fields: json!([]),
                 extra_data: Value::Object(extra),
-                ..Default::default()
+                ..synthetic_folder_defaults(library_id)
             };
             items::insert(&state.db, &row).await?
         };
@@ -979,29 +1018,12 @@ async fn ensure_direct_episode_hierarchy(
                 season_name.to_lowercase()
             )),
             item_type: "Season".into(),
-            library_id,
             parent_id: Some(series_id),
             series_id: Some(series_id),
             index_number: season_number,
             path: insert_season_path,
-            date_created: Utc::now(),
-            is_folder: true,
-            is_synthetic: true,
-            media_sources: json!([]),
-            media_streams: json!([]),
-            provider_ids: json!({}),
-            image_tags: json!({}),
-            backdrop_image_tags: json!([]),
-            people: json!([]),
-            genres: json!([]),
-            studios: json!([]),
-            tags: json!([]),
-            chapters: json!([]),
-            external_urls: json!([]),
-            remote_trailers: json!([]),
-            locked_fields: json!([]),
             extra_data: extra,
-            ..Default::default()
+            ..synthetic_folder_defaults(library_id)
         };
         items::insert(&state.db, &row).await?
     };
@@ -1054,68 +1076,16 @@ pub(super) async fn import_new_physical_item(
         .unwrap_or_else(|| "未命名媒体".into());
     let sort_name = string_field(source_item, "SortName").or_else(|| Some(name.to_lowercase()));
     let strm_target = resolve_strm_target_if_applicable(target_fs_path).await;
-    let is_strm = emby_scanner::formats::is_strm_file(target_fs_path);
-    let prepared = prepare_media_info(source_item, None, mappings);
+    let media = media_info_for_insert(source_item, target_fs_path, mappings);
     let chapters = extract_sanitized_chapters(source_item).unwrap_or_else(|| json!([]));
     let people = normalized_people(source_item, source_server_id, people_cache);
     let extra_data = build_item_extra_data(source_item, source_server_id);
-    let (
-        media_sources,
-        media_streams,
-        video_codec,
-        audio_codec,
-        width,
-        height,
-        average_frame_rate,
-        container,
-        size,
-        run_time_ticks,
-    ) = if let Some(info) = prepared {
-        (
-            info.sources,
-            info.streams,
-            info.video_codec,
-            info.audio_codec,
-            info.width,
-            info.height,
-            info.average_frame_rate,
-            info.container.or_else(|| is_strm.then(|| "strm".into())),
-            info.size,
-            info.run_time_ticks
-                .or_else(|| i64_field(source_item, "RunTimeTicks")),
-        )
-    } else {
-        let fallback_container = if is_strm {
-            Some("strm".into())
-        } else {
-            source_item
-                .get("Container")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| {
-                    target_fs_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(str::to_ascii_lowercase)
-                })
-        };
-        let fallback_size = if is_strm {
-            Some(0)
-        } else {
-            i64_field(source_item, "Size")
-        };
-        (
-            json!([]),
-            json!([]),
-            None,
-            None,
-            i32_field(source_item, "Width"),
-            i32_field(source_item, "Height"),
-            None,
-            fallback_container,
-            fallback_size,
-            i64_field(source_item, "RunTimeTicks"),
-        )
+    let array_field_or_empty = |key: &str| {
+        source_item
+            .get(key)
+            .filter(|value| value.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([]))
     };
 
     let row = items::MediaItemInsert {
@@ -1135,7 +1105,7 @@ pub(super) async fn import_new_physical_item(
         date_modified: Some(Utc::now()),
         premiere_date: date_field(source_item, "PremiereDate"),
         end_date: date_field(source_item, "EndDate"),
-        run_time_ticks,
+        run_time_ticks: media.run_time_ticks,
         is_folder: false,
         is_synthetic: false,
         path: Some(target_path.to_owned()),
@@ -1143,15 +1113,15 @@ pub(super) async fn import_new_physical_item(
         library_id,
         overview: string_field(source_item, "Overview"),
         tagline: extract_tagline(source_item),
-        video_codec,
-        audio_codec,
-        width,
-        height,
-        average_frame_rate,
-        container,
-        size,
-        media_sources,
-        media_streams,
+        video_codec: media.video_codec,
+        audio_codec: media.audio_codec,
+        width: media.width,
+        height: media.height,
+        average_frame_rate: media.average_frame_rate,
+        container: media.container,
+        size: media.size,
+        media_sources: media.sources,
+        media_streams: media.streams,
         provider_ids: source_item
             .get("ProviderIds")
             .filter(|v| v.is_object())
@@ -1160,37 +1130,13 @@ pub(super) async fn import_new_physical_item(
         image_tags: json!({}),
         backdrop_image_tags: json!([]),
         people,
-        genres: source_item
-            .get("Genres")
-            .filter(|v| v.is_array())
-            .cloned()
-            .unwrap_or_else(|| json!([])),
-        studios: source_item
-            .get("Studios")
-            .filter(|v| v.is_array())
-            .cloned()
-            .unwrap_or_else(|| json!([])),
-        tags: source_item
-            .get("Tags")
-            .filter(|v| v.is_array())
-            .cloned()
-            .unwrap_or_else(|| json!([])),
+        genres: array_field_or_empty("Genres"),
+        studios: array_field_or_empty("Studios"),
+        tags: array_field_or_empty("Tags"),
         chapters,
-        external_urls: source_item
-            .get("ExternalUrls")
-            .filter(|v| v.is_array())
-            .cloned()
-            .unwrap_or_else(|| json!([])),
-        remote_trailers: source_item
-            .get("RemoteTrailers")
-            .filter(|v| v.is_array())
-            .cloned()
-            .unwrap_or_else(|| json!([])),
-        locked_fields: source_item
-            .get("LockedFields")
-            .filter(|v| v.is_array())
-            .cloned()
-            .unwrap_or_else(|| json!([])),
+        external_urls: array_field_or_empty("ExternalUrls"),
+        remote_trailers: array_field_or_empty("RemoteTrailers"),
+        locked_fields: array_field_or_empty("LockedFields"),
         extra_data: Value::Object(extra_data),
         strm_target,
         ..Default::default()
@@ -1336,6 +1282,32 @@ pub fn remap_media_stream_paths(streams: &mut Value, mappings: &[PathMapping]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_media_uses_fallbacks_only_for_inserts() {
+        let mut item = json!({"Size": 42, "RunTimeTicks": 1000, "Width": 640});
+        assert!(prepare_media_info(&item, Some(1), &[]).is_none());
+
+        let file = media_info_for_insert(&item, Path::new("video.MKV"), &[]);
+        assert_eq!(file.container.as_deref(), Some("mkv"));
+        assert_eq!(file.size, Some(42));
+        assert_eq!(file.run_time_ticks, Some(1000));
+        assert_eq!(file.width, Some(640));
+        assert_eq!(file.sources, json!([]));
+        assert_eq!(file.streams, json!([]));
+
+        item["Container"] = json!("mp4");
+        let path = Path::new("video.strm");
+        let placeholder = media_info_for_insert(&item, path, &[]);
+        assert_eq!(placeholder.container.as_deref(), Some("strm"));
+        assert_eq!(placeholder.size, Some(0));
+
+        item["Bitrate"] = json!(2000);
+        item["MediaStreams"] = json!([{"Type": "Video"}]);
+        let probed = media_info_for_insert(&item, path, &[]);
+        assert_eq!(probed.container.as_deref(), Some("mp4"));
+        assert_eq!(probed.size, Some(42));
+    }
 
     #[test]
     fn preview_normalizes_explicit_null_settings_to_objects() {

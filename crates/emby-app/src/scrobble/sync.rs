@@ -13,7 +13,7 @@
 //!   on Push Diff reads.
 
 use chrono::{DateTime, Utc};
-use emby_core::state::AppState;
+use emby_core::{concurrency::InflightGuard, state::AppState};
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::{
     RemoteResumeUpdate, RemoteUnwatchedUpdate, RemoteWatchedUpdate, SyncableEpisodeRow,
@@ -33,13 +33,54 @@ use uuid::Uuid;
 use crate::access::UserAccessContext;
 use crate::scrobble::client::{
     ConditionalFetch, LastActivitiesSnapshot, RemotePlaybackItem, RemoteWatchedEpisode,
-    RemoteWatchedMovie, ScrobbleClientError, WatchedSnapshot, is_cancelled,
+    RemoteWatchedMovie, ScrobbleClientError, ScrobbleRequestContext, WatchedSnapshot, is_cancelled,
+    load_enabled_account,
 };
 use crate::scrobble::dispatcher::{ScrobbleState, build_history_payload_chunks};
 use crate::scrobble::provider::{ExternalMediaIds, ScrobbleProvider, resolve_episode_series_ids};
 
 const SYNC_RATE_WAIT_BUDGET: Duration = Duration::from_secs(60);
 const PUSH_BATCH_CHUNK_SIZE: usize = 100;
+
+fn claim_sync(
+    state: &ScrobbleState,
+    user_id: Uuid,
+    provider: ScrobbleProvider,
+) -> Result<InflightGuard<(Uuid, ScrobbleProvider)>, ScrobbleClientError> {
+    state
+        .sync_inflight
+        .try_claim((user_id, provider))
+        .ok_or_else(|| ScrobbleClientError::Upstream {
+            status: Some(409),
+            message: "该账号已有同步任务正在进行中，请稍候".into(),
+        })
+}
+
+fn sync_request<'a>(
+    state: &'a AppState,
+    provider: ScrobbleProvider,
+    account: &UserScrobbleAccountRow,
+) -> ScrobbleRequestContext<'a> {
+    ScrobbleRequestContext {
+        state,
+        user_id: account.user_id,
+        provider,
+        expected_binding_version: account.binding_version,
+        rate_wait_budget: SYNC_RATE_WAIT_BUDGET,
+    }
+}
+
+async fn sync_access(
+    ctx: ScrobbleRequestContext<'_>,
+    account: &UserScrobbleAccountRow,
+) -> Result<UserAccessContext, ScrobbleClientError> {
+    let mut access = UserAccessContext::load(ctx.state, ctx.user_id).await?;
+    let excluded: HashSet<i64> = account.excluded_library_ids.iter().copied().collect();
+    access
+        .visible_library_ids
+        .retain(|id| !excluded.contains(id));
+    Ok(access)
+}
 
 /// Imports watched states and resume progress for one `(user_id, provider)`.
 pub async fn import_user(
@@ -50,21 +91,9 @@ pub async fn import_user(
     force_full: bool,
     mut cancel_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<ImportSyncReport, ScrobbleClientError> {
-    let Some(_inflight) = scrobble_state.sync_inflight.try_claim((user_id, provider)) else {
-        return Err(ScrobbleClientError::Upstream {
-            status: Some(409),
-            message: "该账号已有同步任务正在进行中，请稍候".into(),
-        });
-    };
-
-    let account = emby_db::repo::scrobble::get(&app_state.db, user_id, provider.as_str())
-        .await?
-        .ok_or(ScrobbleClientError::AccountDisconnected)?;
-    if !account.enabled {
-        return Err(ScrobbleClientError::ReauthRequired(
-            "账号同步已暂停或授权已失效".into(),
-        ));
-    }
+    let _inflight = claim_sync(scrobble_state, user_id, provider)?;
+    let account = load_enabled_account(app_state, user_id, provider).await?;
+    let ctx = sync_request(app_state, provider, &account);
     let binding_version = account.binding_version;
 
     if !account.import_watched_enabled && !account.import_playback_progress {
@@ -78,16 +107,8 @@ pub async fn import_user(
         return Err(ScrobbleClientError::Cancelled);
     }
 
-    let access = UserAccessContext::load(app_state, user_id).await?;
-    let excluded: HashSet<i64> = account.excluded_library_ids.iter().copied().collect();
-    let effective_libraries: Vec<i64> = access
-        .visible_library_ids
-        .iter()
-        .copied()
-        .filter(|id| !excluded.contains(id))
-        .collect();
-
-    if effective_libraries.is_empty() {
+    let access = sync_access(ctx, &account).await?;
+    if access.visible_library_ids.is_empty() {
         return Ok(ImportSyncReport {
             skipped_unchanged: true,
             ..Default::default()
@@ -108,14 +129,7 @@ pub async fn import_user(
     // incremental cursor and avoids a redundant full re-fetch on the next sync.
     let remote_activities: Option<LastActivitiesSnapshot> = scrobble_state
         .client
-        .get_last_activities(
-            app_state,
-            user_id,
-            provider,
-            Some(binding_version),
-            SYNC_RATE_WAIT_BUDGET,
-            cancel_rx.as_deref_mut(),
-        )
+        .get_last_activities(ctx, cancel_rx.as_deref_mut())
         .await?;
 
     let movies_watched_changed = account.import_watched_enabled
@@ -184,7 +198,7 @@ pub async fn import_user(
         emby_db::repo::scrobble::list_syncable_movies(
             &app_state.db,
             user_id,
-            &effective_libraries,
+            &access.visible_library_ids,
             access.parental_rating_limit,
             access.policy_tags(),
             access.policy_inclusive(),
@@ -198,7 +212,7 @@ pub async fn import_user(
         emby_db::repo::scrobble::list_syncable_episodes(
             &app_state.db,
             user_id,
-            &effective_libraries,
+            &access.visible_library_ids,
             access.parental_rating_limit,
             access.policy_tags(),
             access.policy_inclusive(),
@@ -209,10 +223,9 @@ pub async fn import_user(
     };
 
     let mut run = ImportRun {
-        app_state,
+        ctx,
         scrobble_state,
-        account: &account,
-        provider,
+        skip_unwatched_import: account.skip_unwatched_import,
         next_activities,
         next_etags,
         saved_etags: saved_etags_for_cond,
@@ -316,10 +329,9 @@ pub async fn import_user(
 /// Only completed categories advance their cursors. Resume matching uses the
 /// watched timestamps collected during this same import.
 struct ImportRun<'a> {
-    app_state: &'a AppState,
+    ctx: ScrobbleRequestContext<'a>,
     scrobble_state: &'a ScrobbleState,
-    account: &'a UserScrobbleAccountRow,
-    provider: ScrobbleProvider,
+    skip_unwatched_import: bool,
     next_activities: Map<String, Value>,
     next_etags: Map<String, Value>,
     saved_etags: Option<Map<String, Value>>,
@@ -357,24 +369,13 @@ impl ImportRun<'_> {
         remote_activities: Option<&LastActivitiesSnapshot>,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<(), ScrobbleClientError> {
-        let app_state = self.app_state;
+        let ctx = self.ctx;
         let scrobble_state = self.scrobble_state;
-        let user_id = self.account.user_id;
-        let provider = self.provider;
-        let binding_version = self.account.binding_version;
         let mut pending = PendingWatched::default();
         if movies_watched_changed {
             let fetched = scrobble_state
                 .client
-                .get_watched_movies(
-                    app_state,
-                    user_id,
-                    provider,
-                    self.saved_etags.as_ref(),
-                    Some(binding_version),
-                    SYNC_RATE_WAIT_BUDGET,
-                    cancel_rx.as_deref_mut(),
-                )
+                .get_watched_movies(ctx, self.saved_etags.as_ref(), cancel_rx.as_deref_mut())
                 .await?;
             let cursor = WatchedCursor {
                 section: "movies",
@@ -395,15 +396,7 @@ impl ImportRun<'_> {
         if episodes_watched_changed {
             let fetched = scrobble_state
                 .client
-                .get_watched_shows(
-                    app_state,
-                    user_id,
-                    provider,
-                    self.saved_etags.as_ref(),
-                    Some(binding_version),
-                    SYNC_RATE_WAIT_BUDGET,
-                    cancel_rx.as_deref_mut(),
-                )
+                .get_watched_shows(ctx, self.saved_etags.as_ref(), cancel_rx.as_deref_mut())
                 .await?;
             let cursor = WatchedCursor {
                 section: "episodes",
@@ -428,16 +421,16 @@ impl ImportRun<'_> {
         if is_cancelled(cancel_rx.as_deref()) {
             return Err(ScrobbleClientError::Cancelled);
         }
-        if pending.incomplete && !self.account.skip_unwatched_import {
+        if pending.incomplete && !self.skip_unwatched_import {
             return Err(ScrobbleClientError::IncompleteSnapshot(
                 "已看记录不完整或存在重复条目，已跳过取消已看".into(),
             ));
         }
         self.report.unmarked = emby_db::repo::scrobble::apply_remote_unwatched_batch(
-            &app_state.db,
-            user_id,
-            provider.as_str(),
-            binding_version,
+            &ctx.state.db,
+            ctx.user_id,
+            ctx.provider.as_str(),
+            ctx.expected_binding_version,
             &pending.unwatched,
         )
         .await?;
@@ -463,13 +456,13 @@ impl ImportRun<'_> {
             return Ok(0);
         };
         self.report.skipped_unchanged = false;
-        let reverse = !self.account.skip_unwatched_import;
+        let reverse = !self.skip_unwatched_import;
         let changes = match_items(&items.records, reverse && items.complete);
         let count = emby_db::repo::scrobble::apply_remote_watched_batch(
-            &self.app_state.db,
-            self.account.user_id,
-            self.provider.as_str(),
-            self.account.binding_version,
+            &self.ctx.state.db,
+            self.ctx.user_id,
+            self.ctx.provider.as_str(),
+            self.ctx.expected_binding_version,
             &changes.watched,
         )
         .await?;
@@ -515,18 +508,14 @@ impl ImportRun<'_> {
             &HashMap<String, DateTime<Utc>>,
         ) -> Vec<RemoteResumeUpdate>,
     ) -> Result<(), ScrobbleClientError> {
-        let user_id = self.account.user_id;
+        let ctx = self.ctx;
         let fetched = self
             .scrobble_state
             .client
             .get_playback_items(
-                self.app_state,
-                user_id,
-                self.provider,
+                ctx,
                 category,
                 self.saved_etags.as_ref(),
-                Some(self.account.binding_version),
-                SYNC_RATE_WAIT_BUDGET,
                 cancel_rx.as_deref_mut(),
             )
             .await?;
@@ -537,10 +526,10 @@ impl ImportRun<'_> {
             self.report.skipped_unchanged = false;
             let updates = match_items(&items, &self.watched_at_by_data_key);
             self.report.progress_updated += emby_db::repo::scrobble::apply_remote_resume_batch(
-                &self.app_state.db,
-                user_id,
-                self.provider.as_str(),
-                self.account.binding_version,
+                &ctx.state.db,
+                ctx.user_id,
+                ctx.provider.as_str(),
+                ctx.expected_binding_version,
                 &updates,
             )
             .await?;
@@ -561,40 +550,20 @@ pub async fn export_user(
     provider: ScrobbleProvider,
     mut cancel_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<ExportSyncReport, ScrobbleClientError> {
-    let Some(_inflight) = scrobble_state.sync_inflight.try_claim((user_id, provider)) else {
-        return Err(ScrobbleClientError::Upstream {
-            status: Some(409),
-            message: "该账号已有同步任务正在进行中，请稍候".into(),
-        });
-    };
-
-    let account = emby_db::repo::scrobble::get(&app_state.db, user_id, provider.as_str())
-        .await?
-        .ok_or(ScrobbleClientError::AccountDisconnected)?;
-    if !account.enabled {
-        return Err(ScrobbleClientError::ReauthRequired(
-            "账号同步已暂停或授权已失效".into(),
-        ));
-    }
+    let _inflight = claim_sync(scrobble_state, user_id, provider)?;
+    let account = load_enabled_account(app_state, user_id, provider).await?;
+    let ctx = sync_request(app_state, provider, &account);
     let binding_version = account.binding_version;
 
-    let access = UserAccessContext::load(app_state, user_id).await?;
-    let excluded: HashSet<i64> = account.excluded_library_ids.iter().copied().collect();
-    let effective_libraries: Vec<i64> = access
-        .visible_library_ids
-        .iter()
-        .copied()
-        .filter(|id| !excluded.contains(id))
-        .collect();
-
-    if effective_libraries.is_empty() {
+    let access = sync_access(ctx, &account).await?;
+    if access.visible_library_ids.is_empty() {
         return Ok(ExportSyncReport::default());
     }
 
     let local_movies = emby_db::repo::scrobble::list_syncable_movies(
         &app_state.db,
         user_id,
-        &effective_libraries,
+        &access.visible_library_ids,
         access.parental_rating_limit,
         access.policy_tags(),
         access.policy_inclusive(),
@@ -603,7 +572,7 @@ pub async fn export_user(
     let local_episodes = emby_db::repo::scrobble::list_syncable_episodes(
         &app_state.db,
         user_id,
-        &effective_libraries,
+        &access.visible_library_ids,
         access.parental_rating_limit,
         access.policy_tags(),
         access.policy_inclusive(),
@@ -615,15 +584,7 @@ pub async fn export_user(
     let remote_movies = unwrap_full_snapshot(
         scrobble_state
             .client
-            .get_watched_movies(
-                app_state,
-                user_id,
-                provider,
-                None,
-                Some(binding_version),
-                SYNC_RATE_WAIT_BUDGET,
-                cancel_rx.as_deref_mut(),
-            )
+            .get_watched_movies(ctx, None, cancel_rx.as_deref_mut())
             .await,
         scrobble_state,
         user_id,
@@ -635,15 +596,7 @@ pub async fn export_user(
     let remote_episodes = unwrap_full_snapshot(
         scrobble_state
             .client
-            .get_watched_shows(
-                app_state,
-                user_id,
-                provider,
-                None,
-                Some(binding_version),
-                SYNC_RATE_WAIT_BUDGET,
-                cancel_rx.as_deref_mut(),
-            )
+            .get_watched_shows(ctx, None, cancel_rx.as_deref_mut())
             .await,
         scrobble_state,
         user_id,
@@ -667,16 +620,7 @@ pub async fn export_user(
         }
         let counts = scrobble_state
             .client
-            .sync_history(
-                app_state,
-                user_id,
-                provider,
-                false,
-                &payload,
-                Some(binding_version),
-                SYNC_RATE_WAIT_BUDGET,
-                cancel_rx.as_deref_mut(),
-            )
+            .sync_history(ctx, false, &payload, cancel_rx.as_deref_mut())
             .await?;
         report.movies_exported += counts.added_movies as usize;
         report.episodes_exported += counts.added_episodes as usize;
@@ -686,7 +630,7 @@ pub async fn export_user(
     if provider.supports_collection() && account.sync_collection {
         let local_series = emby_db::repo::scrobble::list_syncable_series(
             &app_state.db,
-            &effective_libraries,
+            &access.visible_library_ids,
             access.parental_rating_limit,
             access.policy_tags(),
             access.policy_inclusive(),
@@ -694,25 +638,11 @@ pub async fn export_user(
         .await?;
         let remote_col_movies = scrobble_state
             .client
-            .get_collection_movies(
-                app_state,
-                user_id,
-                provider,
-                Some(binding_version),
-                SYNC_RATE_WAIT_BUDGET,
-                cancel_rx.as_deref_mut(),
-            )
+            .get_collection_movies(ctx, cancel_rx.as_deref_mut())
             .await?;
         let remote_col_shows = scrobble_state
             .client
-            .get_collection_shows(
-                app_state,
-                user_id,
-                provider,
-                Some(binding_version),
-                SYNC_RATE_WAIT_BUDGET,
-                cancel_rx.as_deref_mut(),
-            )
+            .get_collection_shows(ctx, cancel_rx.as_deref_mut())
             .await?;
 
         let col_movies = missing_collection_items(
@@ -734,15 +664,7 @@ pub async fn export_user(
             }
             let counts = scrobble_state
                 .client
-                .sync_collection_add(
-                    app_state,
-                    user_id,
-                    provider,
-                    &json!({ "movies": chunk }),
-                    Some(binding_version),
-                    SYNC_RATE_WAIT_BUDGET,
-                    cancel_rx.as_deref_mut(),
-                )
+                .sync_collection_add(ctx, &json!({ "movies": chunk }), cancel_rx.as_deref_mut())
                 .await?;
             report.collection_exported += counts.added_movies as usize;
         }
@@ -753,15 +675,7 @@ pub async fn export_user(
             }
             let counts = scrobble_state
                 .client
-                .sync_collection_add(
-                    app_state,
-                    user_id,
-                    provider,
-                    &json!({ "shows": chunk }),
-                    Some(binding_version),
-                    SYNC_RATE_WAIT_BUDGET,
-                    cancel_rx.as_deref_mut(),
-                )
+                .sync_collection_add(ctx, &json!({ "shows": chunk }), cancel_rx.as_deref_mut())
                 .await?;
             let added = if counts.added_shows > 0 {
                 counts.added_shows

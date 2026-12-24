@@ -205,6 +205,22 @@ impl ActivePlaybackTracker {
         (play_secs, pause_secs)
     }
 
+    fn duration_update(&self) -> ActivityDurationUpdate {
+        let (play_duration_secs, pause_duration_secs) = self.snapshot_at(self.last_seen_at);
+        ActivityDurationUpdate {
+            id: self.row_id,
+            play_duration_secs,
+            pause_duration_secs,
+            playback_method: Some(self.playback_method.clone()),
+            updated_at: self.last_seen_at,
+        }
+    }
+
+    fn flush_due(&self) -> bool {
+        self.last_seen_at - self.last_flushed_at
+            >= ChronoDuration::seconds(PERIODIC_FLUSH_INTERVAL_SECS)
+    }
+
     pub fn is_stale_at(&self, now: DateTime<Utc>) -> bool {
         (now - self.last_seen_at) > ChronoDuration::seconds(STALE_PLAYBACK_TIMEOUT_SECS)
     }
@@ -266,19 +282,7 @@ impl ActivePlaybackTracker {
         item_id: Option<i64>,
         play_session_id: Option<&str>,
     ) -> bool {
-        let item_matches = self.logical_item_id == logical_item_id
-            || self.item_id == logical_item_id
-            || item_id.is_some_and(|phys| self.item_id == phys || self.logical_item_id == phys);
-        if !item_matches {
-            return false;
-        }
-        match (
-            self.play_session_id.as_deref().filter(|s| !s.is_empty()),
-            play_session_id.map(str::trim).filter(|s| !s.is_empty()),
-        ) {
-            (Some(cur), Some(incoming)) => cur == incoming,
-            _ => true,
-        }
+        self.matches_stop(Some(logical_item_id), item_id, play_session_id)
     }
 
     pub fn matches_stop(
@@ -576,41 +580,13 @@ async fn sweep_stale_and_dirty_trackers(
 
     // Flush active dirty trackers whose last flush exceeds the periodic interval
     // (covers Ping-only playback as well as temporarily failed Progress flushes).
-    let due_keys: Vec<TrackerKey> = ws
+    let mut due: Vec<_> = ws
         .active
-        .iter()
-        .filter(|(_, t)| {
-            t.dirty
-                && (t.last_seen_at - t.last_flushed_at)
-                    >= ChronoDuration::seconds(PERIODIC_FLUSH_INTERVAL_SECS)
-        })
-        .map(|(k, _)| k.clone())
+        .values_mut()
+        .filter(|tracker| tracker.dirty && tracker.flush_due())
         .collect();
-    if !due_keys.is_empty() {
-        let mut updates = Vec::with_capacity(due_keys.len());
-        for key in &due_keys {
-            if let Some(tracker) = ws.active.get(key) {
-                let (play, pause) = tracker.snapshot_at(tracker.last_seen_at);
-                updates.push(ActivityDurationUpdate {
-                    id: tracker.row_id,
-                    play_duration_secs: play,
-                    pause_duration_secs: pause,
-                    playback_method: Some(tracker.playback_method.clone()),
-                    updated_at: tracker.last_seen_at,
-                });
-            }
-        }
-        if emby_db::repo::playback_reporting::update_activity_batch(pool, &updates)
-            .await
-            .is_ok()
-        {
-            for key in due_keys {
-                if let Some(tracker) = ws.active.get_mut(&key) {
-                    tracker.last_flushed_at = tracker.last_seen_at;
-                    tracker.dirty = false;
-                }
-            }
-        }
+    if !due.is_empty() {
+        let _ = persist_snapshots(pool, &mut due).await;
     }
 }
 
@@ -767,57 +743,35 @@ async fn settle_and_remove_one(
     }
 }
 
-async fn flush_tracker_if_due(pool: &PgPool, ws: &mut WorkerState, key: &TrackerKey, force: bool) {
-    let flush_update = ws.active.get(key).and_then(|tracker| {
-        let due = (tracker.last_seen_at - tracker.last_flushed_at)
-            >= ChronoDuration::seconds(PERIODIC_FLUSH_INTERVAL_SECS);
-        if force || due {
-            let (play, pause) = tracker.snapshot_at(tracker.last_seen_at);
-            Some(ActivityDurationUpdate {
-                id: tracker.row_id,
-                play_duration_secs: play,
-                pause_duration_secs: pause,
-                playback_method: Some(tracker.playback_method.clone()),
-                updated_at: tracker.last_seen_at,
-            })
-        } else {
-            None
-        }
-    });
-    if let Some(upd) = flush_update
-        && emby_db::repo::playback_reporting::update_activity_batch(pool, &[upd])
-            .await
-            .is_ok()
-        && let Some(tracker) = ws.active.get_mut(key)
-    {
+async fn persist_snapshots(
+    pool: &PgPool,
+    trackers: &mut [&mut ActivePlaybackTracker],
+) -> AppResult<()> {
+    let updates: Vec<_> = trackers
+        .iter()
+        .map(|tracker| tracker.duration_update())
+        .collect();
+    emby_db::repo::playback_reporting::update_activity_batch(pool, &updates).await?;
+    for tracker in trackers {
         tracker.last_flushed_at = tracker.last_seen_at;
         tracker.dirty = false;
+    }
+    Ok(())
+}
+
+async fn flush_tracker_if_due(pool: &PgPool, ws: &mut WorkerState, key: &TrackerKey, force: bool) {
+    if let Some(tracker) = ws.active.get_mut(key)
+        && (force || tracker.flush_due())
+    {
+        let _ = persist_snapshots(pool, &mut [tracker]).await;
     }
 }
 
 async fn flush_snapshots(pool: &PgPool, ws: &mut WorkerState) -> AppResult<()> {
     flush_pending_settlements(pool, ws).await?;
-    // Persist current snapshots of all active trackers WITHOUT closing
-    // them (so ongoing plays continue cleanly after a flush).
-    let mut updates = Vec::new();
-    for tracker in ws.active.values() {
-        let (play, pause) = tracker.snapshot_at(tracker.last_seen_at);
-        updates.push(ActivityDurationUpdate {
-            id: tracker.row_id,
-            play_duration_secs: play,
-            pause_duration_secs: pause,
-            playback_method: Some(tracker.playback_method.clone()),
-            updated_at: tracker.last_seen_at,
-        });
-    }
-    let res = emby_db::repo::playback_reporting::update_activity_batch(pool, &updates).await;
-    if res.is_ok() {
-        for tracker in ws.active.values_mut() {
-            tracker.last_flushed_at = tracker.last_seen_at;
-            tracker.dirty = false;
-        }
-    }
-    res
+    // Persist every active snapshot without closing ongoing plays.
+    let mut active: Vec<_> = ws.active.values_mut().collect();
+    persist_snapshots(pool, &mut active).await
 }
 
 async fn handle_ping(
@@ -1116,6 +1070,18 @@ mod tests {
             (20, 20)
         );
 
+        assert!(!tracker.flush_due());
+        let update = tracker.duration_update();
+        assert_eq!(update.id, 7);
+        assert_eq!(
+            (update.play_duration_secs, update.pause_duration_secs),
+            (20, 20)
+        );
+        assert_eq!(update.updated_at, t0 + ChronoDuration::seconds(20));
+        assert_eq!(update.playback_method.as_deref(), Some("DirectPlay"));
+        assert!(tracker.dirty);
+        assert_eq!(tracker.last_flushed_at, t0);
+
         // Unpause at t+20s, then check 14s / 15s / 16s net durations.
         assert!(tracker.apply_heartbeat(t0 + ChronoDuration::seconds(20), Some(false), None));
         assert_eq!(
@@ -1176,6 +1142,7 @@ mod tests {
             let at = t0 + ChronoDuration::seconds(step * 30);
             assert!(!tracker.is_stale_at(at));
             tracker.apply_heartbeat(at, None, None);
+            assert!(tracker.flush_due());
         }
         assert_eq!(
             tracker.snapshot_at(t0 + ChronoDuration::seconds(300)),

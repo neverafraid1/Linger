@@ -133,6 +133,30 @@ async fn response_text_limited(response: reqwest::Response, limit: usize) -> App
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
+async fn send_json<T: serde::de::DeserializeOwned>(
+    operation: &str,
+    request: reqwest::RequestBuilder,
+) -> AppResult<T> {
+    let response = request
+        .send()
+        .await
+        .map_err(|error| classify_opensubtitles_request_error(operation, error))?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response_text_limited(response, MAX_ERROR_RESPONSE_BYTES)
+            .await
+            .unwrap_or_else(|_| "<response body omitted>".into());
+        tracing::warn!(%status, body = %text, "OpenSubtitles {operation} returned error");
+        return Err(classify_opensubtitles_http_status(operation, status));
+    }
+    let bytes = response_bytes_limited(response, MAX_PROVIDER_RESPONSE_BYTES).await?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        opensubtitles_error(format!(
+            "OpenSubtitles {operation} response invalid: {error}"
+        ))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenSubtitlesConfig {
     pub api_key: String,
@@ -226,7 +250,7 @@ impl OpenSubtitlesClient {
             return self.search_xmlrpc(search).await;
         }
 
-        let mut req = self
+        let req = self
             .http
             .get(format!("{API_BASE}/subtitles"))
             .headers(self.base_headers(None)?);
@@ -250,25 +274,7 @@ impl OpenSubtitlesClient {
         if let Some(v) = search.tmdb_id.filter(|v| !v.is_empty()) {
             params.push(("tmdb_id", v));
         }
-        req = req.query(&params);
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| classify_opensubtitles_request_error("search", e))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = response_text_limited(resp, MAX_ERROR_RESPONSE_BYTES)
-                .await
-                .unwrap_or_else(|_| "<response body omitted>".into());
-            tracing::warn!(%status, body = %text, "OpenSubtitles search returned error");
-            return Err(classify_opensubtitles_http_status("search", status));
-        }
-
-        let bytes = response_bytes_limited(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
-        let parsed: SearchResponse = serde_json::from_slice(&bytes).map_err(|e| {
-            opensubtitles_error(format!("OpenSubtitles search response invalid: {e}"))
-        })?;
+        let parsed: SearchResponse = send_json("search", req.query(&params)).await?;
 
         Ok(parsed
             .data
@@ -289,28 +295,12 @@ impl OpenSubtitlesClient {
             .map_err(|_| AppError::ValidationError("Invalid OpenSubtitles subtitle id".into()))?;
 
         let token = self.login_token().await?;
-        let resp = self
+        let req = self
             .http
             .post(format!("{API_BASE}/download"))
             .headers(self.base_headers(token.as_deref())?)
-            .json(&json!({ "file_id": file_id }))
-            .send()
-            .await
-            .map_err(|e| classify_opensubtitles_request_error("download", e))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = response_text_limited(resp, MAX_ERROR_RESPONSE_BYTES)
-                .await
-                .unwrap_or_else(|_| "<response body omitted>".into());
-            tracing::warn!(%status, body = %text, "OpenSubtitles download returned error");
-            return Err(classify_opensubtitles_http_status("download", status));
-        }
-
-        let bytes = response_bytes_limited(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
-        let dl: DownloadResponse = serde_json::from_slice(&bytes).map_err(|e| {
-            opensubtitles_error(format!("OpenSubtitles download response invalid: {e}"))
-        })?;
+            .json(&json!({ "file_id": file_id }));
+        let dl: DownloadResponse = send_json("download", req).await?;
         let response = self
             .http
             .get(&dl.link)
@@ -336,6 +326,18 @@ impl OpenSubtitlesClient {
         })
     }
 
+    async fn post_xmlrpc(&self, operation: &str, body: String) -> AppResult<String> {
+        let response = self
+            .http
+            .post(XMLRPC_API)
+            .header(reqwest::header::CONTENT_TYPE, "text/xml")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| classify_opensubtitles_request_error(operation, error))?;
+        response_text_limited(response, MAX_PROVIDER_RESPONSE_BYTES).await
+    }
+
     async fn xmlrpc_login(&self) -> AppResult<String> {
         let Some(username) = self.config.username.as_deref().filter(|v| !v.is_empty()) else {
             return Err(AppError::ValidationError(
@@ -357,15 +359,7 @@ impl OpenSubtitlesClient {
                 opensubtitles_user_agent(),
             ],
         );
-        let login_resp = self
-            .http
-            .post(XMLRPC_API)
-            .header(reqwest::header::CONTENT_TYPE, "text/xml")
-            .body(login_body)
-            .send()
-            .await
-            .map_err(|e| classify_opensubtitles_request_error("XML-RPC login", e))?;
-        let login_text = response_text_limited(login_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        let login_text = self.post_xmlrpc("XML-RPC login", login_body).await?;
         let login_values = parse_xmlrpc_fields(login_text, &["token", "status"]).await?;
         let status = login_values.get("status").cloned().unwrap_or_default();
         if status.starts_with("401") || status.starts_with("403") {
@@ -398,16 +392,7 @@ impl OpenSubtitlesClient {
         let token = self.xmlrpc_login().await?;
 
         let download_body = xmlrpc_download_call(&token, file_id);
-        let download_resp = self
-            .http
-            .post(XMLRPC_API)
-            .header(reqwest::header::CONTENT_TYPE, "text/xml")
-            .body(download_body)
-            .send()
-            .await
-            .map_err(|e| classify_opensubtitles_request_error("XML-RPC download", e))?;
-        let download_text =
-            response_text_limited(download_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        let download_text = self.post_xmlrpc("XML-RPC download", download_body).await?;
         let download_values = parse_xmlrpc_fields(download_text, &["status", "data"]).await?;
         let status = download_values.get("status").cloned().unwrap_or_default();
         if !status.starts_with("200") {
@@ -447,15 +432,7 @@ impl OpenSubtitlesClient {
             criteria.push(("episode", episode.to_string()));
         }
         let search_body = xmlrpc_search_call(&token, &criteria);
-        let search_resp = self
-            .http
-            .post(XMLRPC_API)
-            .header(reqwest::header::CONTENT_TYPE, "text/xml")
-            .body(search_body)
-            .send()
-            .await
-            .map_err(|e| classify_opensubtitles_request_error("XML-RPC search", e))?;
-        let search_text = response_text_limited(search_resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        let search_text = self.post_xmlrpc("XML-RPC search", search_body).await?;
         let (status, subtitles) = parse_xmlrpc_search(search_text).await?;
         if !status.starts_with("200") {
             return Err(opensubtitles_error(format!(
@@ -474,26 +451,12 @@ impl OpenSubtitlesClient {
             return Ok(None);
         };
 
-        let resp = self
+        let req = self
             .http
             .post(format!("{API_BASE}/login"))
             .headers(self.base_headers(None)?)
-            .json(&json!({ "username": username, "password": password }))
-            .send()
-            .await
-            .map_err(|e| classify_opensubtitles_request_error("login", e))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = response_text_limited(resp, MAX_ERROR_RESPONSE_BYTES)
-                .await
-                .unwrap_or_else(|_| "<response body omitted>".into());
-            tracing::warn!(%status, body = %text, "OpenSubtitles login returned error");
-            return Err(classify_opensubtitles_http_status("login", status));
-        }
-        let bytes = response_bytes_limited(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
-        let parsed: LoginResponse = serde_json::from_slice(&bytes).map_err(|e| {
-            opensubtitles_error(format!("OpenSubtitles login response invalid: {e}"))
-        })?;
+            .json(&json!({ "username": username, "password": password }));
+        let parsed: LoginResponse = send_json("login", req).await?;
         Ok(parsed.token)
     }
 
