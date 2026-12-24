@@ -22,6 +22,7 @@ import {
 import { createSingleFlightPoller } from '../lib/singleFlightPoller'
 import {
   api,
+  type EmbyImportFailureItem,
   type EmbyImportJob,
   type EmbyMigrationLibrary,
   type EmbyMigrationModuleSummary,
@@ -36,8 +37,12 @@ import {
   clampTimezoneOffset,
   collectSelectedPathStatus,
   defaultPreviewOptions,
+  filterMigrationFailures,
   getDefaultHistoryDays,
   getHistoryDaysOptions,
+  getMigrationFailures,
+  getMigrationFailureStageCounts,
+  getMigrationFailureStageLabel,
   getMigrationJobBadge,
   getSourceLibraryDisplayMeta,
   hasUnmappedSameNameWarning,
@@ -119,6 +124,101 @@ function ModuleSummaryGrid({ summary }: { summary?: EmbyMigrationSummary | null 
           </div>
         </div>
       ))}
+    </div>
+  )
+}
+
+function MigrationFailureDetails({ failures, truncated }: {
+  failures: EmbyImportFailureItem[]
+  truncated: number
+}) {
+  const [selectedFailureStage, setSelectedFailureStage] = useState('all')
+  const [expanded, setExpanded] = useState(failures.length <= 20)
+  const stageCounts = getMigrationFailureStageCounts(failures)
+  const filter = stageCounts.some(({ stage }) => stage === selectedFailureStage)
+    ? selectedFailureStage
+    : 'all'
+
+  return (
+    <div className="space-y-2 border-t border-line pt-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="font-semibold text-ink">失败明细（{failures.length} 项）</h3>
+          {truncated > 0 && <Badge tone="warning">+ 另有 {truncated} 项未保存</Badge>}
+        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(open => !open)}
+        >
+          {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          {expanded ? '收起' : '展开'}
+        </Button>
+      </div>
+      {expanded && (
+        <>
+          {stageCounts.length > 1 && (
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="按失败阶段筛选">
+              {[{ stage: 'all', label: '全部', count: failures.length }, ...stageCounts].map(({ stage, label, count }) => (
+                <button
+                  key={stage}
+                  type="button"
+                  aria-pressed={filter === stage}
+                  onClick={() => setSelectedFailureStage(stage)}
+                  className={cn(
+                    'rounded-full border px-2.5 py-1 tabular-nums transition-colors',
+                    filter === stage
+                      ? 'border-accent bg-accent-soft text-accent'
+                      : 'border-line text-ink-muted hover:text-ink',
+                  )}
+                >
+                  {label} ({count})
+                </button>
+              ))}
+            </div>
+          )}
+          <div key={filter} className="max-h-72 overflow-auto rounded-lg border border-line">
+            <table className="w-full min-w-[640px] table-fixed text-left" aria-label="失败明细">
+              <thead className="sticky top-0 bg-subtle text-ink-muted">
+                <tr>
+                  <th scope="col" className="w-28 px-3 py-2 font-medium">阶段</th>
+                  <th scope="col" className="w-1/6 px-3 py-2 font-medium">媒体库</th>
+                  <th scope="col" className="w-1/3 px-3 py-2 font-medium">条目</th>
+                  <th scope="col" className="px-3 py-2 font-medium">失败原因</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line wrap-anywhere text-ink">
+                {filterMigrationFailures(failures, filter).map((item, index) => (
+                  <tr key={index} className="align-top">
+                    <td className="px-3 py-2">
+                      <Badge tone="warning">{getMigrationFailureStageLabel(item.Stage)}</Badge>
+                    </td>
+                    <td className="px-3 py-2 text-ink-muted">{item.LibraryName || '-'}</td>
+                    <td className="px-3 py-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium">{item.ItemName}</span>
+                        {item.ItemType && <Badge>{item.ItemType}</Badge>}
+                      </div>
+                      {item.Path && (
+                        <div className="mt-1 truncate font-mono text-[11px] text-ink-muted" title={item.Path}>
+                          {item.Path}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-3 py-2 leading-5 whitespace-pre-wrap">{item.Error}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {truncated > 0 && (
+            <p className="text-ink-muted">
+              仅保存前 {failures.length} 条失败明细，另有 {truncated} 条未保存（完整信息见服务端日志）。
+            </p>
+          )}
+        </>
+      )}
     </div>
   )
 }
@@ -247,6 +347,11 @@ export default function EmbyMigrationPage() {
   const activeJob = useMemo(
     () => jobs.find(j => j.Id === activeJobId) ?? null,
     [jobs, activeJobId],
+  )
+
+  const { items: failures, truncated } = useMemo(
+    () => getMigrationFailures(activeJob?.SummaryJson),
+    [activeJob?.SummaryJson],
   )
 
   const supportedLibraries = useMemo(
@@ -1142,6 +1247,13 @@ export default function EmbyMigrationPage() {
                   </Badge>
                 ))}
               </div>
+            )}
+            {failures.length > 0 ? (
+              <MigrationFailureDetails key={activeJob.Id} failures={failures} truncated={truncated} />
+            ) : activeJob.Failed > 0 && (
+              <AlertBanner tone="info" className="mb-0 text-xs">
+                该历史任务共失败 {activeJob.Failed} 项，但创建于旧版本未记录逐条失败明细。
+              </AlertBanner>
             )}
           </div>
         </SectionCard>

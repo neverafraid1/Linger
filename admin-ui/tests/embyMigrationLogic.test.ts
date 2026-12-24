@@ -1,12 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import type { EmbyImportFailureItem, EmbyMigrationSummary } from '../src/api.js'
 import {
   applyMigrationProgressEvent,
   buildMigrationRequestPayload,
   buildSubmittedPathMappings,
   defaultPreviewOptions,
+  filterMigrationFailures,
   getDefaultHistoryDays,
   getHistoryDaysOptions,
+  getMigrationFailures,
+  getMigrationFailureStageCounts,
+  getMigrationFailureStageLabel,
   getMigrationJobBadge,
   getSourceLibraryDisplayMeta,
   hasUnmappedSameNameWarning,
@@ -161,6 +166,86 @@ test('omits unchanged paths of unselected libraries and omits history fields whe
   assert.equal(payload.SourceTzOffsetMinutes, undefined)
 })
 
+const migrationFailures: EmbyImportFailureItem[] = [
+  {
+    Stage: 'metadata',
+    LibraryName: 'Movies',
+    ItemName: 'Movie A',
+    ItemType: 'Movie',
+    Path: '/movies/a.mkv',
+    Error: 'Missing metadata',
+  },
+  { Stage: 'artwork', ItemName: 'Movie B', Error: 'Image unavailable' },
+  { Stage: 'metadata', ItemName: 'Movie C', Error: 'Timeout' },
+  { Stage: 'future_stage', ItemName: 'Movie D', Error: 'Unknown error' },
+]
+
+test('getMigrationFailures handles missing, empty and legacy summaries', () => {
+  const empty = { items: [], truncated: 0 }
+  assert.deepEqual(getMigrationFailures(undefined), empty)
+  assert.deepEqual(getMigrationFailures(null), empty)
+  assert.deepEqual(getMigrationFailures({}), empty)
+  assert.deepEqual(getMigrationFailures({
+    Libraries: { Imported: 1, Linked: 0, Deferred: 0, Skipped: 0, Failed: 2 },
+  }), empty)
+  assert.deepEqual(getMigrationFailures({ Failures: migrationFailures }), {
+    items: migrationFailures,
+    truncated: 0,
+  })
+})
+
+test('getMigrationFailures ignores malformed rows and invalid truncation counts', () => {
+  const malformed = { Failures: 'invalid', FailuresTruncated: '3' } as unknown as EmbyMigrationSummary
+  assert.deepEqual(getMigrationFailures(malformed), { items: [], truncated: 0 })
+  const valid = migrationFailures[0]
+  const mixed = {
+    Failures: [null, {}, valid, { ...valid, Error: {} }, { ...valid, Path: [] }],
+    FailuresTruncated: 3,
+  } as unknown as EmbyMigrationSummary
+  assert.deepEqual(getMigrationFailures(mixed), { items: [valid], truncated: 3 })
+  for (const invalid of [-1, NaN, Infinity, -Infinity]) {
+    assert.equal(getMigrationFailures({ FailuresTruncated: invalid }).truncated, 0)
+  }
+})
+
+test('failure stage labels cover all migration stages and fall back for unknown and empty names', () => {
+  const labels = {
+    artwork: '图片',
+    metadata: '元数据',
+    people: '人物资料',
+    library: '媒体库',
+    collection: '合集',
+    user: '用户',
+    user_data: '观影与收藏',
+    playlist: '播放列表',
+    playback_history: '播放统计',
+  }
+  for (const [stage, label] of Object.entries(labels)) {
+    assert.equal(getMigrationFailureStageLabel(stage), label)
+  }
+  assert.equal(getMigrationFailureStageLabel('future_stage'), 'future_stage')
+  assert.equal(getMigrationFailureStageLabel('toString'), 'toString')
+  assert.equal(getMigrationFailureStageLabel(''), '未知阶段')
+})
+
+test('filterMigrationFailures keeps item order for all, specific and absent stages', () => {
+  assert.deepEqual(filterMigrationFailures(migrationFailures, 'all'), migrationFailures)
+  assert.deepEqual(filterMigrationFailures(migrationFailures, 'metadata'), [
+    migrationFailures[0],
+    migrationFailures[2],
+  ])
+  assert.deepEqual(filterMigrationFailures(migrationFailures, 'user'), [])
+})
+
+test('getMigrationFailureStageCounts counts each stage in first-seen order', () => {
+  assert.deepEqual(getMigrationFailureStageCounts([]), [])
+  assert.deepEqual(getMigrationFailureStageCounts(migrationFailures), [
+    { stage: 'metadata', label: '元数据', count: 2 },
+    { stage: 'artwork', label: '图片', count: 1 },
+    { stage: 'future_stage', label: 'future_stage', count: 1 },
+  ])
+})
+
 test('classifies library migration jobs, partial-failure badges, and WS progress patches consistently', () => {
   assert.equal(isLibraryMigrationJob({ Scope: 'Users' }), false)
   assert.equal(isLibraryMigrationJob({ Scope: 'UsersAndData' }), false)
@@ -198,22 +283,30 @@ test('classifies library migration jobs, partial-failure badges, and WS progress
       CurrentName: null,
       CurrentType: null,
       Processed: 10,
-      Imported: 9,
-      Failed: 1,
+      Imported: 4,
+      Failed: 6,
       SummaryJson: {
         Libraries: { Imported: 1, Linked: 0, Deferred: 0, Skipped: 0, Failed: 0 },
+        Failures: migrationFailures,
+        FailuresTruncated: 2,
       },
     },
   )
   assert.equal(updated.State, 'Completed')
   assert.equal(updated.CurrentName, null)
   assert.equal(updated.CurrentType, null)
-  assert.equal(updated.Imported, 9)
+  assert.equal(updated.Imported, 4)
   assert.equal(updated.SummaryJson?.Libraries?.Imported, 1)
+  assert.deepEqual(updated.SummaryJson?.Failures, migrationFailures)
+  assert.equal(updated.SummaryJson?.FailuresTruncated, 2)
 
   // Subsequent progress patch without SummaryJson must preserve existing SummaryJson
   const afterPartialPatch = applyMigrationProgressEvent(updated, { Message: 'done' })
   assert.equal(afterPartialPatch.SummaryJson?.Libraries?.Imported, 1)
+  assert.deepEqual(getMigrationFailures(afterPartialPatch.SummaryJson), {
+    items: migrationFailures,
+    truncated: 2,
+  })
   assert.equal(afterPartialPatch.Message, 'done')
 })
 

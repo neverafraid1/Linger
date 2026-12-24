@@ -1,4 +1,5 @@
 import type {
+  EmbyImportFailureItem,
   EmbyImportJob,
   EmbyMigrationLibrary,
   EmbyMigrationPreview,
@@ -341,6 +342,65 @@ export function getMigrationJobBadge(
     case 'Failed':
       return { label: '失败', tone: 'danger' }
   }
+}
+
+export const MIGRATION_FAILURE_STAGE_LABELS: Record<string, string> = {
+  artwork: '图片',
+  metadata: '元数据',
+  people: '人物资料',
+  library: '媒体库',
+  collection: '合集',
+  user: '用户',
+  user_data: '观影与收藏',
+  playlist: '播放列表',
+  playback_history: '播放统计',
+}
+
+export function getMigrationFailureStageLabel(stage: string): string {
+  const label = MIGRATION_FAILURE_STAGE_LABELS[stage]
+  return typeof label === 'string' ? label : stage || '未知阶段'
+}
+
+export function getMigrationFailures(
+  summary?: EmbyMigrationSummary | null,
+): { items: EmbyImportFailureItem[]; truncated: number } {
+  const failures = summary?.Failures
+  const truncated = summary?.FailuresTruncated ?? 0
+  const items = Array.isArray(failures)
+    ? failures.filter(item =>
+        typeof item?.Stage === 'string' &&
+        typeof item.ItemName === 'string' &&
+        typeof item.Error === 'string' &&
+        (item.LibraryName == null || typeof item.LibraryName === 'string') &&
+        (item.ItemType == null || typeof item.ItemType === 'string') &&
+        (item.Path == null || typeof item.Path === 'string'),
+      )
+    : []
+  return {
+    items,
+    truncated: Number.isFinite(truncated) ? Math.max(0, Math.trunc(truncated)) : 0,
+  }
+}
+
+export function filterMigrationFailures(
+  items: EmbyImportFailureItem[],
+  stage: string,
+): EmbyImportFailureItem[] {
+  return stage === 'all' ? items : items.filter(item => item.Stage === stage)
+}
+
+export function getMigrationFailureStageCounts(
+  items: EmbyImportFailureItem[],
+): Array<{ stage: string; label: string; count: number }> {
+  const counts = new Map<string, number>()
+  for (const { Stage } of items) {
+    counts.set(Stage, (counts.get(Stage) ?? 0) + 1)
+  }
+  return Array.from(counts, ([stage, count]) => ({
+    stage,
+    label: getMigrationFailureStageLabel(stage),
+    count,
+  }))
 }
 
 // Progress updates also apply to local snapshots before the first job list response.
