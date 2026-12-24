@@ -48,7 +48,8 @@ pub use emby_dto::admin::{
 use crate::playback_reporting::PlaybackReportingState;
 
 pub const MAX_RECORDED_FAILURES: usize = 500;
-const MAX_FAILURE_ERROR_CHARS: usize = 500;
+const MAX_LABEL_CHARS: usize = 256;
+const MAX_DETAIL_CHARS: usize = 500;
 const SOURCE_PAGE_SIZE: usize = 250;
 const PERSON_BATCH_SIZE: usize = 100;
 const PERSON_ITEM_BATCH_SIZE: usize = 50;
@@ -131,49 +132,56 @@ fn is_zero_usize(value: &usize) -> bool {
     *value == 0
 }
 
-fn trimmed_field(value: &str) -> Option<&str> {
-    let value = value.trim();
-    (!value.is_empty()).then_some(value)
-}
-
-fn sanitized_failure_error(error: &str) -> String {
-    let error = redact_log_text(trimmed_field(error).unwrap_or("未知错误"));
-    // Reserve the last character for the ellipsis only if more text follows.
-    let mut chars = error.char_indices();
-    if let Some((end, _)) = chars.nth(MAX_FAILURE_ERROR_CHARS - 1)
+/// Remove PostgreSQL-incompatible NULs before matching secrets. Redact the
+/// complete input before trimming or truncating any part of a credential.
+fn sanitized_display(value: &str, limit: usize) -> String {
+    let without_nuls;
+    let value = if value.contains('\0') {
+        without_nuls = value.replace('\0', "");
+        &without_nuls
+    } else {
+        value
+    };
+    let redacted = redact_log_text(value);
+    let text = redacted.trim();
+    let mut chars = text.char_indices();
+    if let Some((end, _)) = chars.nth(limit - 1)
         && chars.next().is_some()
     {
-        return format!("{}…", &error[..end]);
+        return format!("{}…", &text[..end]);
     }
-    error.into_owned()
+    text.to_owned()
 }
 
 impl MigrationSummary {
-    pub fn record_failure(&mut self, mut failure: EmbyImportFailureItem) {
+    pub fn record_failure(&mut self, failure: EmbyImportFailureItem) {
+        self.record_failure_with(|| failure);
+    }
+
+    fn record_failure_with(&mut self, build: impl FnOnce() -> EmbyImportFailureItem) {
         if self.failures.len() >= MAX_RECORDED_FAILURES {
             self.failures_truncated = self.failures_truncated.saturating_add(1);
             return;
         }
 
-        failure.item_name = trimmed_field(&failure.item_name)
-            .unwrap_or("未命名项目")
-            .to_owned();
-        failure.library_name = failure
-            .library_name
-            .as_deref()
-            .and_then(trimmed_field)
-            .map(str::to_owned);
-        failure.item_type = failure
-            .item_type
-            .as_deref()
-            .and_then(trimmed_field)
-            .map(str::to_owned);
-        failure.path = failure
-            .path
-            .as_deref()
-            .and_then(trimmed_field)
-            .map(|path| redact_log_text(path).into_owned());
-        failure.error = sanitized_failure_error(&failure.error);
+        let mut failure = build();
+        let optional = |value: Option<String>, limit| {
+            value
+                .map(|s| sanitized_display(&s, limit))
+                .filter(|s| !s.is_empty())
+        };
+        failure.stage = sanitized_display(&failure.stage, MAX_LABEL_CHARS);
+        failure.library_name = optional(failure.library_name, MAX_LABEL_CHARS);
+        failure.item_name = sanitized_display(&failure.item_name, MAX_LABEL_CHARS);
+        if failure.item_name.is_empty() {
+            failure.item_name = "未命名项目".into();
+        }
+        failure.item_type = optional(failure.item_type, MAX_LABEL_CHARS);
+        failure.path = optional(failure.path, MAX_DETAIL_CHARS);
+        failure.error = sanitized_display(&failure.error, MAX_DETAIL_CHARS);
+        if failure.error.is_empty() {
+            failure.error = "未知错误".into();
+        }
         self.failures.push(failure);
     }
 }
@@ -204,15 +212,16 @@ impl MigrationProgress {
         &mut self,
         stage: &str,
         library_name: Option<&str>,
-        item_name: &str,
+        item_name: impl ToString,
         item_type: Option<&str>,
         path: Option<&str>,
         error: impl ToString,
     ) {
-        self.summary.record_failure(EmbyImportFailureItem {
+        // Defer formatting as well as allocation until the shared cap check.
+        self.summary.record_failure_with(|| EmbyImportFailureItem {
             stage: stage.to_owned(),
             library_name: library_name.map(str::to_owned),
-            item_name: item_name.to_owned(),
+            item_name: item_name.to_string(),
             item_type: item_type.map(str::to_owned),
             path: path.map(str::to_owned),
             error: error.to_string(),
@@ -226,14 +235,18 @@ impl MigrationProgress {
         current_type: Option<&str>,
         message: impl Into<String>,
     ) {
-        self.phase = phase.into();
-        self.current_name = current_name.map(str::to_owned);
-        self.current_type = current_type.map(str::to_owned);
-        self.message = message.into();
+        self.phase = sanitized_display(phase, MAX_LABEL_CHARS);
+        self.current_name = current_name.map(|name| sanitized_display(name, MAX_LABEL_CHARS));
+        self.current_type = current_type.map(|kind| sanitized_display(kind, MAX_LABEL_CHARS));
+        self.set_message(message.into());
+    }
+
+    fn set_message(&mut self, message: String) {
+        self.message = sanitized_display(&message, MAX_DETAIL_CHARS);
     }
 
     pub fn fail(&mut self, message: impl Into<String>) {
-        let message = message.into();
+        let message = sanitized_display(&message.into(), MAX_DETAIL_CHARS);
         self.phase = "error".into();
         self.message = message.clone();
         self.error = Some(message);
@@ -655,8 +668,14 @@ mod tests {
             assert_eq!(failure.item_name, format!("item-{index}"));
         }
 
+        struct Unformattable;
+        impl std::fmt::Display for Unformattable {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                panic!("overflow must not format the error")
+            }
+        }
         progress.summary.failures_truncated = usize::MAX;
-        progress.record_failure_detail("library", None, "overflow", None, None, "missing");
+        progress.record_failure_detail("library", None, "overflow", None, None, Unformattable);
         assert_eq!(progress.summary.failures_truncated, usize::MAX);
     }
 
@@ -682,6 +701,44 @@ mod tests {
                 "Error": "GET https://***@host/image api_key=[REDACTED]"
             }])
         );
+    }
+
+    #[test]
+    fn failure_and_progress_fields_strip_nuls_and_redact_before_truncation() {
+        let mut progress = MigrationProgress::default();
+        let text = format!(
+            " \0 https://host/item?X-Amz-Signature=signed&to\0ken=private {}",
+            "集".repeat(501)
+        );
+        progress.record_failure_detail(&text, Some(&text), &text, Some(&text), Some(&text), &text);
+        progress.enter_phase(&text, Some(&text), Some(&text), &text);
+        let failure = &progress.summary.failures[0];
+        let label = "https://host/item?X-Amz-Signature=[REDACTED]&token=[REDACTED]";
+        for field in [
+            &failure.stage,
+            failure.library_name.as_ref().unwrap(),
+            &failure.item_name,
+            failure.item_type.as_ref().unwrap(),
+            &progress.phase,
+            progress.current_name.as_ref().unwrap(),
+            progress.current_type.as_ref().unwrap(),
+        ] {
+            assert!(field.starts_with(label) && field.ends_with('…'));
+            assert_eq!(field.chars().count(), 256);
+        }
+        for field in [
+            &failure.error,
+            failure.path.as_ref().unwrap(),
+            &progress.message,
+        ] {
+            assert!(field.starts_with(label) && field.ends_with('…'));
+            assert_eq!(field.chars().count(), 500);
+        }
+        progress.fail(text);
+        assert_eq!(progress.error.as_deref(), Some(progress.message.as_str()));
+        assert!(progress.message.starts_with(label));
+        assert_eq!(progress.message.chars().count(), 500);
+        assert!(!json!(progress).to_string().contains("\\u0000"));
     }
 
     #[test]

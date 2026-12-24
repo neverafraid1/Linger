@@ -433,7 +433,7 @@ pub(super) enum CanonicalResolution {
     TargetChanged,
     /// Returned when `abort_if_source_locked` is enabled and the locked source
     /// entity has `is_locked = TRUE`.
-    SourceLocked,
+    SourceLocked(i64),
 }
 
 type ExpectedTarget = (i64, Option<(i64, i32, i32)>);
@@ -664,6 +664,11 @@ async fn verify_post_lock_target(
     target: &LockedEntitySnapshot,
     expected_target: Option<ExpectedTarget>,
 ) -> AppResult<bool> {
+    // The initial provider lookup is only a plan. Series merges can reparent
+    // either season while we wait for the two entity locks.
+    if item_type == "Season" && source.series_id != target.series_id {
+        return Ok(false);
+    }
     if !target.has_provider_ids() {
         return Ok(false);
     }
@@ -688,24 +693,16 @@ async fn verify_post_lock_target(
             continue;
         }
         if !positive_match {
-            let owned_elsewhere: bool = sqlx::query_scalar(
-                r#"SELECT EXISTS (
-                       SELECT 1 FROM media_entity_provider_ids
-                        WHERE library_id = $1
-                          AND media_type = $2
-                          AND provider = $3
-                          AND external_id = $4
-                          AND entity_id <> $5
-                   )"#,
+            let owner = provider_owner_tx(
+                transaction,
+                library_id,
+                item_type,
+                provider,
+                external_id,
+                Some(source.id),
             )
-            .bind(library_id)
-            .bind(item_type)
-            .bind(provider)
-            .bind(external_id)
-            .bind(target.id)
-            .fetch_one(&mut **transaction)
             .await?;
-            if owned_elsewhere {
+            if owner.is_some_and(|id| id != target.id) {
                 return Ok(false);
             }
         }
@@ -812,25 +809,35 @@ async fn detach_or_clear_source_entity(
     Ok((presentation_id, current_entity_id))
 }
 
+/// Matching a season requires the same parent series. Binding a provider
+/// still checks the library-wide unique identity, even across series.
 async fn provider_owner_tx(
     tx: &mut Transaction<'_, Postgres>,
     library_id: i64,
     item_type: &str,
     provider: &str,
     external_id: &str,
+    match_source: Option<i64>,
 ) -> AppResult<Option<i64>> {
     let owner = sqlx::query_scalar(
-        r#"SELECT entity_id
-             FROM media_entity_provider_ids
-            WHERE library_id = $1
-              AND media_type = $2
-              AND provider = $3
-              AND external_id = $4"#,
+        r#"SELECT p.entity_id
+             FROM media_entity_provider_ids p
+            WHERE p.library_id = $1
+              AND p.media_type = $2
+              AND p.provider = $3
+              AND p.external_id = $4
+              AND ($5::bigint IS NULL OR EXISTS (
+                  SELECT 1 FROM media_entities candidate
+                  JOIN media_entities source ON source.id = $5
+                  WHERE candidate.id = p.entity_id
+                    AND candidate.series_id IS NOT DISTINCT FROM source.series_id
+              ))"#,
     )
     .bind(library_id)
     .bind(item_type)
     .bind(provider)
     .bind(external_id)
+    .bind(match_source.filter(|_| item_type == "Season"))
     .fetch_optional(&mut **tx)
     .await?;
     Ok(owner)
@@ -888,9 +895,15 @@ async fn bind_canonical_provider_ids(
                 rejected_providers.insert(provider);
                 continue;
             }
-            let identity_owner =
-                provider_owner_tx(transaction, library_id, item_type, &provider, &external_id)
-                    .await?;
+            let identity_owner = provider_owner_tx(
+                transaction,
+                library_id,
+                item_type,
+                &provider,
+                &external_id,
+                None,
+            )
+            .await?;
             if identity_owner.is_some_and(|owner| owner != entity_id) {
                 rejected_providers.insert(provider);
                 continue;
@@ -921,38 +934,23 @@ async fn bind_canonical_provider_ids(
     Ok(canonical_provider_ids)
 }
 
-pub(super) async fn canonical_entity_for_version(
-    transaction: &mut Transaction<'_, Postgres>,
-    version_id: i64,
-    provider_ids: Option<&JsonValue>,
-    replace_provider_ids: bool,
-    will_sync_key: bool,
-) -> AppResult<CanonicalResolution> {
-    canonical_entity_for_version_with_options(
-        transaction,
-        version_id,
-        provider_ids,
-        CanonicalResolveOptions {
-            replace_provider_ids,
-            write_provider_bindings: true,
-            will_sync_key,
-            expected_target: None,
-            abort_if_source_locked: false,
-            reset_before_identify: false,
-        },
-    )
-    .await
-}
-
 async fn matching_provider_owner(
     transaction: &mut Transaction<'_, Postgres>,
     library_id: i64,
     item_type: &str,
+    source_id: i64,
     identities: &[(String, String)],
 ) -> AppResult<Option<i64>> {
     for (identity_index, (provider, external_id)) in identities.iter().enumerate() {
-        let candidate =
-            provider_owner_tx(transaction, library_id, item_type, provider, external_id).await?;
+        let candidate = provider_owner_tx(
+            transaction,
+            library_id,
+            item_type,
+            provider,
+            external_id,
+            Some(source_id),
+        )
+        .await?;
         if let Some(candidate) = candidate {
             let mut compatible = true;
             for (stronger_provider, stronger_external_id) in
@@ -1257,6 +1255,7 @@ async fn resolve_without_provider_change(
     version_id: i64,
     provider_ids: Option<&JsonValue>,
     will_sync_key: bool,
+    abort_if_source_locked: bool,
 ) -> AppResult<CanonicalResolution> {
     // When updating Episode/Season coordinates (`index_number` /
     // `parent_index_number`) or `TmdbSeries` without changing normalized
@@ -1295,6 +1294,14 @@ async fn resolve_without_provider_change(
     if !version_membership_locked(transaction, &[entity_id], &locked).await? {
         return Ok(CanonicalResolution::TargetChanged);
     }
+    if abort_if_source_locked
+        && sqlx::query_scalar::<_, bool>("SELECT is_locked FROM media_entities WHERE id = $1")
+            .bind(entity_id)
+            .fetch_one(&mut **transaction)
+            .await?
+    {
+        return Ok(CanonicalResolution::SourceLocked(entity_id));
+    }
     Ok(CanonicalResolution::Resolved(CanonicalVersion {
         entity_id,
         version_id,
@@ -1331,6 +1338,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
             version_id,
             provider_ids,
             will_sync_key,
+            abort_if_source_locked,
         )
         .await;
     }
@@ -1345,8 +1353,14 @@ pub(super) async fn canonical_entity_for_version_with_options(
     // so cross-library key scopes can be locked strictly BEFORE any Tier 2 rows.
     let mut current_entity_id = required_entity_id_for_version_tx(transaction, version_id).await?;
 
-    let matching_entity_id =
-        matching_provider_owner(transaction, library_id, &item_type, &identities).await?;
+    let matching_entity_id = matching_provider_owner(
+        transaction,
+        library_id,
+        &item_type,
+        current_entity_id,
+        &identities,
+    )
+    .await?;
 
     if let Some((expected_id, _)) = expected_target
         && matching_entity_id != Some(expected_id)
@@ -1423,7 +1437,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
         return Ok(CanonicalResolution::TargetChanged);
     };
     if abort_if_source_locked && source_snapshot.is_locked {
-        return Ok(CanonicalResolution::SourceLocked);
+        return Ok(CanonicalResolution::SourceLocked(initial_entity_id));
     }
 
     let redirected_to_existing_entity =

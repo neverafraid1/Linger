@@ -125,8 +125,11 @@ pub(super) async fn import_library_artwork(
     Ok(())
 }
 
-pub fn has_uncached_people(source_items: &[Value], cache: &PersonImportCache) -> bool {
-    source_items.iter().any(|item| {
+pub fn has_uncached_people<'a>(
+    source_items: impl IntoIterator<Item = &'a Value>,
+    cache: &PersonImportCache,
+) -> bool {
+    source_items.into_iter().any(|item| {
         item.get("People")
             .and_then(Value::as_array)
             .into_iter()
@@ -158,7 +161,7 @@ async fn person_image_exists(name: &str, path: &str) -> AppResult<bool> {
 pub(super) async fn prepare_people(
     state: &AppState,
     source: &SourceEmby,
-    source_items: &[Value],
+    source_items: &[&Value],
     source_server_id: &str,
     cache: &mut PersonImportCache,
 ) -> AppResult<()> {

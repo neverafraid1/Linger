@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::versions::{
     CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, LockedReset, LockedVersion,
-    begin_version_change, canonical_entity_for_version, canonical_entity_for_version_with_options,
+    begin_version_change, canonical_entity_for_version_with_options,
     clear_entity_provider_identity_tx, create_provisional_entity, lock_entities_ordered,
     lock_presentations_ordered, lock_provider_identities, lock_reset_source, lock_source_group,
     lock_version_families, lock_version_scope_advisory, lock_versions_ordered_mixed,
@@ -465,6 +465,8 @@ fn migration_scopes(row: &MediaItemInsert, keys: &EntityUserDataKeys) -> Vec<Str
     scopes
 }
 
+/// Any existing binding requires canonical resolution, including an identity
+/// owned by another series. It must be filtered out before inserting bindings.
 async fn migration_owner_exists(
     tx: &mut Transaction<'_, Postgres>,
     row: &MediaItemInsert,
@@ -493,14 +495,43 @@ async fn migration_owner_exists(
     .await?)
 }
 
+/// Identifies the survivor of a migration write. Only a newly created version
+/// belongs to the caller for the purpose of rolling back an empty hierarchy.
+#[derive(Debug, Clone, Copy)]
+pub struct MigrationWrite {
+    pub version_id: i64,
+    pub entity_id: i64,
+    pub created: bool,
+    pub preserved_locked_target: bool,
+}
+
+impl MigrationWrite {
+    pub fn preserved(version_id: i64, entity_id: i64) -> Self {
+        Self {
+            version_id,
+            entity_id,
+            created: false,
+            preserved_locked_target: true,
+        }
+    }
+
+    fn created(version_id: i64, entity_id: i64) -> Self {
+        Self {
+            version_id,
+            entity_id,
+            created: true,
+            preserved_locked_target: false,
+        }
+    }
+}
+
 pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppResult<(i64, i64)> {
-    let (version_id, entity_id, _) = row.insert_migrated_with_status(pool).await?;
-    Ok((version_id, entity_id))
+    let result = row.insert_migrated_with_status(pool).await?;
+    Ok((result.version_id, result.entity_id))
 }
 
 impl MediaItemInsert {
-    /// Returns (version ID, entity ID, preserved a locked sibling on redirect).
-    pub async fn insert_migrated_with_status(&self, pool: &PgPool) -> AppResult<(i64, i64, bool)> {
+    pub async fn insert_migrated_with_status(&self, pool: &PgPool) -> AppResult<MigrationWrite> {
         let extracted = extract_insert_fields(self);
         let identities = user_data_key::trusted_provider_pairs_from_json(&self.provider_ids);
         let parents = parent_versions(self);
@@ -515,7 +546,7 @@ impl MediaItemInsert {
                 InsertMode::Migration,
             )
             .await?;
-            return Ok((version_id, entity_id, false));
+            return Ok(MigrationWrite::created(version_id, entity_id));
         }
         insert_migrated_with_locks(pool, self, &extracted, &identities, &parents).await
     }
@@ -529,7 +560,7 @@ async fn insert_migrated_with_locks(
     extracted: &ExtractedInsertFields,
     identities: &[(String, String)],
     parents: &[i64],
-) -> AppResult<(i64, i64, bool)> {
+) -> AppResult<MigrationWrite> {
     let providers: Vec<_> = identities.iter().map(|(p, _)| p.as_str()).collect();
     let external_ids: Vec<_> = identities.iter().map(|(_, id)| id.as_str()).collect();
     let mut scopes: Option<Vec<String>> = None;
@@ -596,7 +627,7 @@ async fn insert_migrated_with_locks(
             merge_content_keys_in_tx(&mut tx, &keys.alias_keys, &targets).await?;
         }
         tx.commit().await?;
-        return Ok((version_id, entity_id, false));
+        return Ok(MigrationWrite::created(version_id, entity_id));
     }
 
     Err(AppError::InternalError(
@@ -610,7 +641,7 @@ async fn insert_migrated_sibling(
     pool: &PgPool,
     row: &MediaItemInsert,
     extracted: &ExtractedInsertFields,
-) -> AppResult<(i64, i64, bool)> {
+) -> AppResult<MigrationWrite> {
     let mut tx = pool.begin().await?;
     lock_versions_ordered_mixed(&mut tx, &[], &parent_versions(row)).await?;
     let series = locked_series_providers(&mut tx, row).await?;
@@ -632,7 +663,29 @@ async fn insert_migrated_sibling(
         parent_index_number: row.parent_index_number,
         ..Default::default()
     };
-    update_metadata_with_status(pool, version_id, &merge_update).await
+    let result = update_metadata_with_status(pool, version_id, &merge_update, false).await;
+    match result {
+        Ok(mut outcome) => {
+            outcome.created = outcome.version_id == version_id;
+            Ok(outcome)
+        }
+        Err(error) => {
+            // The provisional version was committed before canonical locking.
+            // Failed resolution must not strand an empty synthetic container.
+            if row.is_synthetic
+                && let Err(cleanup) = delete_orphaned_synthetic_tv_containers(
+                    pool,
+                    row.library_id,
+                    &row.item_type,
+                    Some(&[version_id]),
+                )
+                .await
+            {
+                tracing::warn!(version_id, %cleanup, "Cannot remove provisional TV container");
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(super) fn normalized_community_rating(value: Option<f32>) -> Option<f32> {
@@ -766,19 +819,131 @@ async fn sync_canonical_keys_in_tx(
     .await
 }
 
+impl super::lookup::MigrationSeasonTarget {
+    /// A later episode may be the first source of a number. Upgrade the
+    /// season and its still-unnumbered children together, including children
+    /// imported on previous pages, and migrate their fallback keys once.
+    pub async fn supply_number(
+        self,
+        pool: &PgPool,
+        series_id: i64,
+        number: i32,
+    ) -> AppResult<Self> {
+        let mut tx = pool.begin().await?;
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            r#"SELECT v.id, e.user_data_key
+               FROM media_versions v JOIN media_entities e ON e.id = v.entity_id
+               WHERE v.id IN ($1, $2)
+               UNION ALL
+               SELECT v.id, e.user_data_key
+               FROM media_entities e JOIN media_versions v ON v.entity_id = e.id
+               WHERE e.type = 'Episode' AND e.season_id = $1 AND e.series_id = $2
+                 AND e.parent_index_number IS NULL AND NOT e.is_locked"#,
+        )
+        .bind(self.id)
+        .bind(series_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let scopes: Vec<_> = rows
+            .iter()
+            .filter_map(|(_, key)| user_data_key::cross_library_key_lock_scope(key))
+            .collect();
+        user_data_key::lock_udk_scopes_advisory(&mut tx, &scopes).await?;
+        let ids: Vec<_> = rows.into_iter().map(|(id, _)| id).collect();
+        let versions = lock_version_families(&mut tx, &ids, &[]).await?;
+        let entities: Vec<_> = versions.iter().map(|v| v.entity_id).collect();
+        let locked: Vec<_> = versions.iter().map(|v| v.id).collect();
+        lock_entities_ordered(&mut tx, &entities).await?;
+        if !version_membership_locked(&mut tx, &entities, &locked).await? {
+            return Err(AppError::Conflict(
+                "Season membership changed during number reconciliation".into(),
+            ));
+        }
+
+        let season = sqlx::query_scalar::<_, i64>(
+            r#"UPDATE media_entities e SET index_number = $3
+               FROM media_versions v
+               WHERE v.id = $1 AND v.is_synthetic AND e.id = v.entity_id
+                 AND e.type = 'Season' AND e.series_id = $2
+                 AND e.index_number IS NULL AND NOT e.is_locked
+               RETURNING e.id"#,
+        )
+        .bind(self.id)
+        .bind(series_id)
+        .bind(number)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let effective_number = if let Some(season) = season {
+            let mut changed: Vec<i64> = sqlx::query_scalar(
+                r#"UPDATE media_entities SET parent_index_number = $3
+                   WHERE id = ANY($4) AND type = 'Episode' AND season_id = $1 AND series_id = $2
+                     AND parent_index_number IS NULL AND NOT is_locked
+                   RETURNING id"#,
+            )
+            .bind(self.id)
+            .bind(series_id)
+            .bind(number)
+            .bind(&entities)
+            .fetch_all(&mut *tx)
+            .await?;
+            changed.push(season);
+            sync_locked_entities_user_data_keys(
+                &mut tx,
+                &changed,
+                &KeySyncExtra::default(),
+                KeySyncMode::Enrich,
+            )
+            .await?;
+            number
+        } else {
+            // A locked parent retains its catalog. A concurrently assigned
+            // number wins over the incoming hint.
+            sqlx::query_scalar::<_, i32>(
+                r#"SELECT COALESCE(e.index_number, $3)
+                   FROM media_versions v JOIN media_entities e ON e.id = v.entity_id
+                   WHERE v.id = $1 AND v.is_synthetic AND e.type = 'Season' AND e.series_id = $2"#,
+            )
+            .bind(self.id)
+            .bind(series_id)
+            .bind(number)
+            .fetch_one(&mut *tx)
+            .await?
+        };
+        tx.commit().await?;
+        Ok(Self {
+            id: self.id,
+            index_number: Some(effective_number),
+        })
+    }
+}
+
 /// Persist metadata and return the version that remains addressable after
 /// identity resolution. For normal files this is `id`; a duplicate synthetic
 /// Series/Season is collapsed into the canonical hierarchy version.
 pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> AppResult<i64> {
-    let (version_id, _, _) = update_metadata_with_status(pool, id, row).await?;
-    Ok(version_id)
+    let write = update_metadata_with_status(pool, id, row, false).await?;
+    Ok(write.version_id)
+}
+
+impl MediaItemUpdate {
+    /// Finalizing imported folders must honor locks on both a direct target
+    /// and a survivor selected under canonical provider locks.
+    pub async fn apply_migration(
+        &self,
+        pool: &PgPool,
+        id: i64,
+        hierarchy: bool,
+    ) -> AppResult<MigrationWrite> {
+        update_metadata_with_status(pool, id, self, hierarchy).await
+    }
 }
 
 async fn update_metadata_with_status(
     pool: &PgPool,
     id: i64,
     row: &MediaItemUpdate,
-) -> AppResult<(i64, i64, bool)> {
+    abort_if_source_locked: bool,
+) -> AppResult<MigrationWrite> {
     let community_rating = normalized_community_rating(row.community_rating);
     let provider_ids_obj = row.provider_ids.as_ref().filter(|v| v.is_object());
     let image_tags_obj = row.image_tags.as_ref().filter(|v| v.is_object());
@@ -837,12 +1002,17 @@ async fn update_metadata_with_status(
 
     for _attempt in 0..4 {
         let mut transaction = pool.begin().await?;
-        let canonical = match canonical_entity_for_version(
+        let canonical = match canonical_entity_for_version_with_options(
             &mut transaction,
             id,
             provider_ids_obj,
-            replace_provider_ids,
-            will_sync_key,
+            CanonicalResolveOptions {
+                replace_provider_ids,
+                write_provider_bindings: true,
+                will_sync_key,
+                abort_if_source_locked,
+                ..Default::default()
+            },
         )
         .await?
         {
@@ -851,8 +1021,9 @@ async fn update_metadata_with_status(
                 transaction.rollback().await?;
                 continue;
             }
-            CanonicalResolution::SourceLocked => {
-                unreachable!("update_metadata never sets abort_if_source_locked")
+            CanonicalResolution::SourceLocked(entity_id) => {
+                transaction.rollback().await?;
+                return Ok(MigrationWrite::preserved(id, entity_id));
             }
         };
         let entity_id = canonical.entity_id;
@@ -963,7 +1134,9 @@ async fn update_metadata_with_status(
             sync_canonical_keys_in_tx(&mut transaction, &canonical, replace_provider_ids).await?;
         }
 
-        if let Some(run_time_ticks) = row.run_time_ticks {
+        if let Some(run_time_ticks) = row.run_time_ticks
+            && !preserved_locked_target
+        {
             sqlx::query(
                 "UPDATE media_versions SET run_time_ticks = $2, date_modified = NOW() WHERE id = $1",
             )
@@ -973,7 +1146,12 @@ async fn update_metadata_with_status(
             .await?;
         }
         transaction.commit().await?;
-        return Ok((canonical.version_id, entity_id, preserved_locked_target));
+        return Ok(MigrationWrite {
+            version_id: canonical.version_id,
+            entity_id,
+            created: false,
+            preserved_locked_target,
+        });
     }
 
     Err(AppError::InternalError(
@@ -1022,7 +1200,7 @@ pub async fn apply_manual_identification(
                 transaction.rollback().await?;
                 continue;
             }
-            CanonicalResolution::SourceLocked => {
+            CanonicalResolution::SourceLocked(_) => {
                 transaction.rollback().await?;
                 return Ok(None);
             }

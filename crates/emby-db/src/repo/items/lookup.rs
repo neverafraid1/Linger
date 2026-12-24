@@ -186,25 +186,50 @@ impl MigrationSeasonTarget {
         source_server_id: &str,
         source_season_id: Option<&str>,
     ) -> AppResult<Option<Self>> {
+        Self::find_for_import(
+            pool,
+            library_id,
+            series_id,
+            source_server_id,
+            source_season_id,
+            None,
+        )
+        .await
+    }
+
+    /// An exact source identity outranks a numbered fallback, including when
+    /// the source supplies a season number for the first time on re-import.
+    pub async fn find_for_import(
+        pool: &PgPool,
+        library_id: i64,
+        series_id: i64,
+        source_server_id: &str,
+        source_season_id: Option<&str>,
+        number: Option<i32>,
+    ) -> AppResult<Option<Self>> {
         Ok(sqlx::query_as(
-            r#"SELECT v.id, e.index_number
-               FROM media_entities e
-               JOIN media_versions v ON v.entity_id = e.id
-               WHERE e.library_id = $1 AND e.type = 'Season' AND e.series_id = $2
-                 AND v.is_synthetic
-                 AND (
-                     ($4::text IS NULL AND e.index_number IS NULL
-                         AND e.extra_data->'LinlangEmbyImport'->>'ItemId' IS NULL)
-                     OR (e.extra_data->'LinlangEmbyImport'->>'ServerId' = $3
-                         AND e.extra_data->'LinlangEmbyImport'->>'ItemId' = $4)
-                 )
-               ORDER BY v.id
+            r#"WITH seasons AS (
+                   SELECT v.id, e.index_number,
+                          e.extra_data->'LinlangEmbyImport'->>'ItemId' AS source_id,
+                          e.extra_data->'LinlangEmbyImport'->>'ServerId' AS server_id
+                   FROM media_entities e
+                   JOIN media_versions v ON v.entity_id = e.id
+                   WHERE e.library_id = $1 AND e.type = 'Season' AND e.series_id = $2
+                     AND v.is_synthetic
+               )
+               SELECT id, index_number FROM seasons
+               WHERE (server_id = $3 AND source_id = $4)
+                  OR (index_number = $5 AND ($4::text IS NULL OR source_id IS NULL))
+                  OR ($4 IS NULL AND $5::integer IS NULL
+                      AND index_number IS NULL AND source_id IS NULL)
+               ORDER BY CASE WHEN server_id = $3 AND source_id = $4 THEN 0 ELSE 1 END, id
                LIMIT 1"#,
         )
         .bind(library_id)
         .bind(series_id)
         .bind(source_server_id)
         .bind(source_season_id)
+        .bind(number)
         .fetch_optional(pool)
         .await?)
     }
@@ -468,6 +493,23 @@ pub async fn get_by_path_in_library(
     .fetch_optional(pool)
     .await?;
     Ok(row)
+}
+
+/// One snapshot per finalization page, so existing episode paths and new
+/// insertions get the same cast/artwork eligibility on every import.
+pub async fn locked_hierarchy_targets(pool: &PgPool, ids: &[i64]) -> AppResult<HashMap<i64, i64>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, (i64, i64)>(
+        r#"SELECT v.id, e.id FROM media_versions v
+           JOIN media_entities e ON e.id = v.entity_id
+           WHERE v.id = ANY($1) AND e.type IN ('Series', 'Season') AND e.is_locked"#,
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Returns whether the canonical entity backing `version_id` has `is_locked = TRUE`.

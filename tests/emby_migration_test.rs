@@ -911,7 +911,10 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
         .unwrap();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0]["Stage"], "playlist");
-    assert_eq!(failures[0]["ItemName"], "Weekend Watchlist");
+    assert_eq!(
+        failures[0]["ItemName"],
+        format!("{admin_name} / Weekend Watchlist")
+    );
     assert_eq!(failures[0]["ItemType"], "Playlist");
     assert!(failures[0].get("LibraryName").is_none());
     let pl_count_after_500: i64 =
@@ -4649,9 +4652,11 @@ mod lazy_tv {
         Fresh,
         Existing,
         LockedCollision,
+        SeasonCollision,
         TwoSeasons { numbered: bool },
         MixedUnnumbered { explicit_first: bool },
         Reimport,
+        CancelAfterFailure,
         CancelPrefetch,
         FailPrefetch,
     }
@@ -4682,13 +4687,33 @@ mod lazy_tv {
             }
             if matches!(
                 self.scenario,
-                Scenario::MixedUnnumbered { .. } | Scenario::Reimport
+                Scenario::MixedUnnumbered { .. }
+                    | Scenario::Reimport
+                    | Scenario::CancelAfterFailure
             ) {
                 return vec![
                     series,
                     json!({
                         "Id": "season-u", "Type": "Season", "SeriesId": "series-a",
                         "Name": "Volume U", "Overview": "Explicit overview"
+                    }),
+                ];
+            }
+            if self.scenario == Scenario::SeasonCollision {
+                let shared = json!({"Tmdb": format!("{}:1", self.tmdb)});
+                return vec![
+                    series,
+                    json!({
+                        "Id": "season-a", "Type": "Season", "SeriesId": "series-a",
+                        "Name": "Volume A", "IndexNumber": 1, "ProviderIds": shared
+                    }),
+                    json!({
+                        "Id": "series-b", "Type": "Series", "Name": "Series B",
+                        "ProviderIds": {"Tmdb": self.tvdb}
+                    }),
+                    json!({
+                        "Id": "season-b", "Type": "Season", "SeriesId": "series-b",
+                        "Name": "Volume B", "IndexNumber": 1, "ProviderIds": shared
                     }),
                 ];
             }
@@ -4728,6 +4753,15 @@ mod lazy_tv {
             if self.scenario == Scenario::Reimport {
                 return self.reimport_episodes.lock().await.clone();
             }
+            if self.scenario == Scenario::CancelAfterFailure {
+                return vec![malformed_episode(), episode(2, "season-u", Some(7))];
+            }
+            if self.scenario == Scenario::SeasonCollision {
+                let mut second = episode(2, "season-b", Some(1));
+                second["SeriesId"] = json!("series-b");
+                second["Path"] = json!("/tv/B/Season 01/E2.mkv");
+                return vec![episode(1, "season-a", Some(1)), second];
+            }
             if let Scenario::MixedUnnumbered { explicit_first } = self.scenario {
                 let order = if explicit_first { [2, 1] } else { [1, 2] };
                 return order
@@ -4766,7 +4800,10 @@ mod lazy_tv {
         ) -> axum::response::Response {
             if let Some(ids) = query.get("Ids") {
                 source.requests.lock().await.push(format!("Ids={ids}"));
-                if source.scenario == Scenario::Fresh {
+                if matches!(
+                    source.scenario,
+                    Scenario::Fresh | Scenario::CancelAfterFailure
+                ) {
                     // Observe committed episode rows before finalization updates the parent.
                     source.paused.notify_one();
                     source.resume.notified().await;
@@ -4899,11 +4936,16 @@ mod lazy_tv {
                 .expect("the expected source request did not arrive");
         }
 
-        async fn import_episodes(&self, episodes: Vec<Value>, expected_imported: usize) {
+        async fn run_episodes(&self, episodes: Vec<Value>) -> Value {
             *self.source.reimport_episodes.lock().await = episodes;
             let id = self.start().await;
             let job = wait_for_job_done(&self.app, &self.token, &id).await;
             assert_eq!(job["State"], "Completed", "{job}");
+            job
+        }
+
+        async fn import_episodes(&self, episodes: Vec<Value>, expected_imported: usize) {
+            let job = self.run_episodes(episodes).await;
             assert_eq!(job["Failed"], 0, "{job}");
             assert_eq!(job["Imported"], expected_imported, "{job}");
         }
@@ -5139,37 +5181,169 @@ mod lazy_tv {
             format!("episode:tvdb:{}:s1:e9", f.source.tvdb)
         );
 
-        let id = f.start().await;
-        let job = wait_for_job_done(&f.app, &f.token, &id).await;
+        for _ in 0..2 {
+            f.source.requests.lock().await.clear();
+            let id = f.start().await;
+            let job = wait_for_job_done(&f.app, &f.token, &id).await;
+            assert_eq!(job["State"], "Completed", "{job}");
+            assert_eq!(job["Failed"], 0, "{job}");
+            assert_eq!(job["Total"], 7);
+            assert_eq!(job["Processed"], 7);
+            assert_eq!(job["Imported"], 5);
+            assert_eq!(job["Skipped"], 2);
+            assert_eq!(
+                *f.source.requests.lock().await,
+                ["Series,Season", "Movie,Episode,Video"],
+                "the preserved series must not fetch cast or artwork"
+            );
+            assert_eq!(f.hierarchy_counts().await, (2, 2));
+            let series = items::get_by_id(&f.pool, series_id).await.unwrap().unwrap();
+            assert_eq!(series.entity_id, entity_id);
+            assert!(series.is_locked);
+            assert_eq!(series.name, seed.name);
+            assert_eq!(series.overview, seed.overview);
+            assert_eq!(series.people, seed.people);
+            assert_eq!(series.image_tags, seed.image_tags);
+            assert_eq!(series.provider_ids, seed.provider_ids);
+            assert_eq!(f.key_and_xmin(entity_id).await, series_before);
+            assert_eq!(f.key_and_xmin(child_entity).await, child_before);
+            for n in 1..=3 {
+                let episode = f.episode_at(library, n).await;
+                assert_eq!(episode.series_id, Some(series_id));
+                assert_eq!(
+                    f.key_and_xmin(episode.entity_id).await.0,
+                    format!("episode:tvdb:{}:s1:e{n}", f.source.tvdb)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn locked_season_on_an_existing_path_preserves_curated_fields() {
+        let f = Fixture::new(Scenario::Reimport).await;
+        let episodes = vec![episode(1, "season-u", Some(7))];
+        f.import_episodes(episodes.clone(), 3).await;
+        let child = f.episode_at(f.library_id().await, 1).await;
+        let id = child.season_id.unwrap();
+        let curated = items::MediaItemUpdate {
+            name: Some("Curated Volume".into()),
+            is_locked: Some(true),
+            provider_ids: Some(json!({"Tvdb": f.source.tvdb})),
+            people: Some(json!([{"Name": "Curated Actor"}])),
+            image_tags: Some(json!({"Logo": "curated"})),
+            ..Default::default()
+        };
+        items::update_metadata(&f.pool, id, &curated).await.unwrap();
+        let before = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
+        let key = f.key_and_xmin(before.entity_id).await;
+        // The write itself must still respect a lock acquired after cast selection.
+        let write = items::MediaItemUpdate {
+            name: Some("Stale".into()),
+            ..Default::default()
+        }
+        .apply_migration(&f.pool, id, true)
+        .await
+        .unwrap();
+        assert!(write.preserved_locked_target);
+        f.import_episodes(episodes, 3).await;
+        let after = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
+        assert!(after.is_locked);
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.people, before.people);
+        assert_eq!(after.image_tags, before.image_tags);
+        assert_eq!(after.provider_ids, before.provider_ids);
+        assert_eq!(f.key_and_xmin(after.entity_id).await, key);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn finalization_redirect_to_a_locked_series_skips_artwork() {
+        let f = Fixture::new(Scenario::LockedCollision).await;
+        let library = f.seed_library().await;
+        let mut survivor = empty_media_insert("Curated".into(), "Series", library);
+        survivor.is_folder = true;
+        survivor.is_synthetic = true;
+        survivor.is_locked = true;
+        survivor.provider_ids = json!({"Tvdb": f.source.tvdb});
+        survivor.image_tags = json!({"Logo": "original"});
+        let (id, entity) = items::insert_migrated_item(&f.pool, &survivor)
+            .await
+            .unwrap();
+        let before = f.key_and_xmin(entity).await;
+        // The direct folder path wins in the physical pass. The collision
+        // becomes visible only when the placeholder receives provider IDs.
+        let mut placeholder = empty_media_insert("Scanned".into(), "Series", library);
+        placeholder.is_folder = true;
+        placeholder.is_synthetic = true;
+        placeholder.path = Some(f.root.path().join("A").to_string_lossy().into_owned());
+        items::insert(&f.pool, &placeholder).await.unwrap();
+
+        let job_id = f.start().await;
+        let job = wait_for_job_done(&f.app, &f.token, &job_id).await;
         assert_eq!(job["State"], "Completed", "{job}");
         assert_eq!(job["Failed"], 0, "{job}");
-        assert_eq!(job["Total"], 7);
-        assert_eq!(job["Processed"], 7);
-        assert_eq!(job["Imported"], 5);
-        assert_eq!(job["Skipped"], 2);
-        assert_eq!(
-            *f.source.requests.lock().await,
-            ["Series,Season", "Movie,Episode,Video"],
-            "the preserved series must not fetch cast or artwork"
-        );
+        assert!(!f.source.requests.lock().await.iter().any(|r| r == "Logo"));
         assert_eq!(f.hierarchy_counts().await, (2, 2));
-        let series = items::get_by_id(&f.pool, series_id).await.unwrap().unwrap();
-        assert_eq!(series.entity_id, entity_id);
-        assert!(series.is_locked);
-        assert_eq!(series.name, seed.name);
-        assert_eq!(series.overview, seed.overview);
-        assert_eq!(series.people, seed.people);
-        assert_eq!(series.image_tags, seed.image_tags);
-        assert_eq!(series.provider_ids, seed.provider_ids);
-        assert_eq!(f.key_and_xmin(entity_id).await, series_before);
-        assert_eq!(f.key_and_xmin(child_entity).await, child_before);
+        let actual = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
+        assert_eq!(actual.name, survivor.name);
+        assert_eq!(actual.people, survivor.people);
+        assert_eq!(actual.image_tags, survivor.image_tags);
+        assert_eq!(actual.provider_ids, survivor.provider_ids);
+        assert_eq!(f.key_and_xmin(entity).await, before);
         for n in 1..=3 {
-            let episode = f.episode_at(library, n).await;
-            assert_eq!(episode.series_id, Some(series_id));
+            let child = f.episode_at(library, n).await;
+            assert_eq!(child.series_id, Some(id));
             assert_eq!(
-                f.key_and_xmin(episode.entity_id).await.0,
+                f.key_and_xmin(child.entity_id).await.0,
                 format!("episode:tvdb:{}:s1:e{n}", f.source.tvdb)
             );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn season_provider_collision_cannot_link_episodes_across_series() {
+        let f = Fixture::new(Scenario::SeasonCollision).await;
+        let folder = f.root.path().join("B/Season 01");
+        tokio::fs::create_dir_all(&folder).await.unwrap();
+        let path = folder.join("E2.mkv");
+        tokio::fs::write(&path, b"episode B").await.unwrap();
+
+        for _ in 0..2 {
+            let id = f.start().await;
+            let job = wait_for_job_done(&f.app, &f.token, &id).await;
+            assert_eq!(job["State"], "Completed", "{job}");
+            assert_eq!(job["Failed"], 0, "{job}");
+            assert_eq!(job["Imported"], 6, "{job}");
+            assert_eq!(f.hierarchy_counts().await, (4, 4));
+            let library = f.library_id().await;
+            let a = f.episode_at(library, 1).await;
+            let b = items::get_by_path_in_library(&f.pool, library, &path.to_string_lossy())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(a.series_id, b.series_id);
+            assert_ne!(a.season_id, b.season_id);
+            for (child, suffix) in [(&a, "A"), (&b, "B")] {
+                let season = items::get_by_id(&f.pool, child.season_id.unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(child.parent_id, Some(season.id));
+                assert_eq!(season.series_id, child.series_id);
+                assert_eq!(season.parent_id, child.series_id);
+                assert_eq!(season.name, format!("Volume {suffix}"));
+                assert_eq!(
+                    season.extra_data["LinlangEmbyImport"]["ItemId"],
+                    format!("season-{}", suffix.to_lowercase())
+                );
+                if suffix == "A" {
+                    assert_eq!(season.provider_ids["Tmdb"], format!("{}:1", f.source.tmdb));
+                } else {
+                    assert!(season.provider_ids.get("Tmdb").is_none());
+                }
+            }
         }
     }
 
@@ -5358,6 +5532,194 @@ mod lazy_tv {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn explicit_reimport_adds_a_season_number_in_both_episode_orders() {
+        for existing_first in [false, true] {
+            let f = Fixture::new(Scenario::Reimport).await;
+            f.import_episodes(vec![episode(1, "season-u", None)], 3)
+                .await;
+            let series = f.series().await;
+            let first = f.episode_at(series.library_id, 1).await;
+            let season_id = first.season_id.unwrap();
+            let season = items::get_by_id(&f.pool, season_id).await.unwrap().unwrap();
+            assert_eq!(season.index_number, None);
+            assert_eq!(season.provider_ids, json!({}));
+            assert_eq!(first.parent_index_number, None);
+
+            let mut episodes = vec![
+                episode(1, "season-u", None),
+                episode(2, "season-u", Some(7)),
+                episode(3, "season-u", None),
+            ];
+            if !existing_first {
+                episodes.swap(0, 1);
+            }
+            f.import_episodes(episodes, 5).await;
+            assert_eq!(f.hierarchy_counts().await, (2, 2));
+            let updated = items::get_by_id(&f.pool, season_id).await.unwrap().unwrap();
+            assert_eq!(updated.entity_id, season.entity_id);
+            assert_eq!(updated.index_number, Some(7));
+            assert_eq!(updated.provider_ids, json!({}));
+            assert_eq!(
+                updated.extra_data["LinlangEmbyImport"],
+                json!({"ServerId": f.source.server_id, "ItemId": "season-u"})
+            );
+            assert_eq!(
+                f.key_and_xmin(updated.entity_id).await.0,
+                format!("season:tmdb:{}:s7", f.source.tmdb)
+            );
+            for n in 1..=3 {
+                let child = f.episode_at(series.library_id, n).await;
+                assert_eq!(child.parent_id, Some(season_id));
+                assert_eq!(child.season_id, Some(season_id));
+                assert_eq!(child.series_id, Some(series.id));
+                assert_eq!(child.parent_index_number, Some(7));
+                assert_eq!(
+                    f.key_and_xmin(child.entity_id).await.0,
+                    format!("episode:tmdb:{}:s7:e{n}", f.source.tmdb)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn missing_series_id_uses_the_prefetched_parent_on_insert_and_path_match() {
+        let f = Fixture::new(Scenario::Reimport).await;
+        let mut item = episode(1, "season-u", Some(7));
+        item.as_object_mut().unwrap().remove("SeriesId");
+        f.import_episodes(vec![item.clone()], 3).await;
+        let series = f.series().await;
+        let child = f.episode_at(series.library_id, 1).await;
+        assert_eq!(child.series_id, Some(series.id));
+        assert_eq!(
+            f.key_and_xmin(child.entity_id).await.0,
+            format!("episode:tmdb:{}:s7:e1", f.source.tmdb)
+        );
+        assert_eq!(series.extra_data["LinlangEmbyImport"]["ItemId"], "series-a");
+        assert_eq!(series.people[0]["Name"], "Actor A");
+
+        // A path match alone must make the unlocked series eligible again.
+        items::update_metadata(
+            &f.pool,
+            series.id,
+            &items::MediaItemUpdate {
+                name: Some("Stale".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        f.import_episodes(vec![item], 3).await;
+        let refreshed = f.series().await;
+        assert_eq!(refreshed.id, series.id);
+        assert_eq!(refreshed.name, "Series A");
+        let matched = f.episode_at(series.library_id, 1).await;
+        assert_eq!(matched.id, child.id);
+        assert_eq!(matched.series_id, child.series_id);
+        assert_eq!(matched.season_id, child.season_id);
+        assert_eq!(f.hierarchy_counts().await, (2, 2));
+    }
+
+    fn malformed_episode() -> Value {
+        let mut item = episode(1, "season-u", Some(7));
+        item["Name"] = json!("Bro\0ken smb://user:pass@host/share?token=secret");
+        item
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn nul_failure_keeps_the_terminal_summary_and_the_next_valid_episode() {
+        let f = Fixture::new(Scenario::Reimport).await;
+        let job = f
+            .run_episodes(vec![malformed_episode(), episode(2, "season-u", Some(7))])
+            .await;
+        assert_eq!(job["Failed"], 1, "{job}");
+        assert_eq!(job["Processed"], 4, "{job}");
+        assert_eq!(job["Imported"], 3, "{job}");
+        let failures = job["SummaryJson"]["Failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["Stage"], "metadata");
+        assert_eq!(
+            failures[0]["ItemName"],
+            "Broken smb://***@host/share?token=[REDACTED]"
+        );
+        let stored = job.to_string();
+        for forbidden in ["\\u0000", "user:pass", "secret"] {
+            assert!(!stored.contains(forbidden), "{stored}");
+        }
+        let series = f.series().await;
+        let valid = f.episode_at(series.library_id, 2).await;
+        assert_eq!(valid.series_id, Some(series.id));
+        assert_eq!(valid.extra_data["LinlangEmbyImport"]["ItemId"], "ep-2");
+        assert_eq!(f.hierarchy_counts().await, (2, 2));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn cancellation_after_metadata_failure_persists_the_sanitized_summary() {
+        let f = Fixture::new(Scenario::CancelAfterFailure).await;
+        let id = f.start().await;
+        f.wait_paused().await;
+        let response = f
+            .app
+            .post_auth(&format!("/Linlang/Import/Emby/{id}/Cancel"), &f.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let job = wait_for_job_done(&f.app, &f.token, &id).await;
+        f.source.resume.notify_one();
+        assert_eq!(job["State"], "Cancelled", "{job}");
+        assert_eq!(job["Failed"], 1);
+        assert_eq!(job["Imported"], 1);
+        assert_eq!(job["SummaryJson"]["Failures"][0]["Stage"], "metadata");
+        assert_eq!(
+            job["SummaryJson"]["Failures"][0]["ItemName"],
+            "Broken smb://***@host/share?token=[REDACTED]"
+        );
+        assert_eq!(f.hierarchy_counts().await, (2, 2));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn failed_first_episode_removes_new_parents_and_skips_finalization() {
+        let f = Fixture::new(Scenario::Reimport).await;
+        let job = f.run_episodes(vec![malformed_episode()]).await;
+        assert_eq!(job["Failed"], 1, "{job}");
+        assert_eq!(job["Imported"], 0, "{job}");
+        assert_eq!(job["Skipped"], 2, "{job}");
+        assert_eq!(job["Processed"], 3, "{job}");
+        assert_eq!(job["SummaryJson"]["Failures"][0]["Stage"], "metadata");
+        assert_eq!(f.hierarchy_counts().await, (0, 0));
+        assert_eq!(
+            *f.source.requests.lock().await,
+            ["Series,Season", "Movie,Episode,Video"]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn failed_first_episode_keeps_a_redirected_existing_series() {
+        let f = Fixture::new(Scenario::Reimport).await;
+        let library = f.seed_library().await;
+        let mut seed = empty_media_insert("Curated".into(), "Series", library);
+        seed.is_folder = true;
+        seed.is_synthetic = true;
+        seed.is_locked = true;
+        seed.provider_ids = json!({"Tmdb": f.source.tmdb});
+        let (id, entity) = items::insert_migrated_item(&f.pool, &seed).await.unwrap();
+        let before = f.key_and_xmin(entity).await;
+        let job = f.run_episodes(vec![malformed_episode()]).await;
+        assert_eq!(job["Failed"], 1, "{job}");
+        assert_eq!(job["Imported"], 0, "{job}");
+        assert_eq!(job["Skipped"], 2, "{job}");
+        assert_eq!(f.hierarchy_counts().await, (1, 1));
+        assert_eq!(f.series().await.id, id);
+        assert_eq!(f.key_and_xmin(entity).await, before);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

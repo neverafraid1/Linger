@@ -90,7 +90,12 @@ impl<'a> UserSyncProgress<'a> {
         self.stage.module(&mut self.progress.summary).deferred += count;
     }
 
-    fn record_failure_detail(&mut self, item_name: &str, item_type: &str, error: &AppError) {
+    fn record_failure_detail(
+        &mut self,
+        item_name: impl ToString,
+        item_type: &str,
+        error: &AppError,
+    ) {
         self.stage.module(&mut self.progress.summary).failed += 1;
         self.progress.failed += 1;
         self.progress.record_failure_detail(
@@ -101,6 +106,11 @@ impl<'a> UserSyncProgress<'a> {
             None,
             error,
         );
+    }
+
+    fn record_playlist_failure(&mut self, name: &str, error: &AppError) {
+        let owner = self.user_name;
+        self.record_failure_detail(format_args!("{owner} / {name}"), "Playlist", error);
     }
 
     fn record_playback_batch(&mut self, batch: &ImportPlaybackHistoryResult) {
@@ -521,12 +531,12 @@ pub(super) async fn sync_playlists_for_user(
             Ok(false) => return Ok(()),
             Err(error) => {
                 tracing::warn!(
-                    user = %user.target_name,
-                    playlist = %pl.name,
-                    %error,
+                    user = %sanitized_display(&user.target_name, MAX_LABEL_CHARS),
+                    playlist = %sanitized_display(&pl.name, MAX_LABEL_CHARS),
+                    error = %sanitized_display(&error.to_string(), MAX_DETAIL_CHARS),
                     "Emby migration could not sync playlist"
                 );
-                stats.record_failure_detail(&pl.name, "Playlist", &error);
+                stats.record_playlist_failure(&pl.name, &error);
             }
         }
     }
@@ -840,12 +850,12 @@ mod tests {
         first.record_imported(3);
         first.record_skipped(2);
         let error = AppError::BadGateway("playlist unavailable".into());
-        first.record_failure_detail("Weekend", "Playlist", &error);
+        first.record_playlist_failure("Weekend", &error);
         assert_eq!(first.finish(Ok(()))?.failed, 1);
         assert_eq!(progress.summary.failures.len(), 1);
         let failure = &progress.summary.failures[0];
         assert_eq!(failure.stage, "playlist");
-        assert_eq!(failure.item_name, "Weekend");
+        assert_eq!(failure.item_name, "Ada / Weekend");
         assert_eq!(failure.item_type.as_deref(), Some("Playlist"));
 
         let mut second = UserSyncProgress::new(&mut progress, UserSyncStage::Playlists, "Bo");
@@ -896,7 +906,7 @@ mod tests {
         progress.record_failure_detail("user", None, "Bo", Some("User"), None, &error);
         let mut stats = UserSyncProgress::new(&mut progress, UserSyncStage::Playlists, "Ada");
         for _ in 0..MAX_RECORDED_FAILURES {
-            stats.record_failure_detail("Weekend", "Playlist", &error);
+            stats.record_playlist_failure("Weekend", &error);
         }
         assert_eq!(stats.finish(Ok(()))?.failed, MAX_RECORDED_FAILURES);
         assert_eq!(progress.summary.failures.len(), MAX_RECORDED_FAILURES);

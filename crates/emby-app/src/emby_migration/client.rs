@@ -1122,29 +1122,40 @@ pub struct LibraryImportContext {
     pub source_series_season_targets: HashMap<(String, i32), i64>,
     /// Markerless synthetic placeholders keyed by the local series version.
     pub implicit_season_targets: HashMap<i64, i64>,
-    /// Surviving version and entity IDs for provider redirects onto locked folders.
-    pub preserved_locked_hierarchy_targets: HashMap<i64, i64>,
-    pub source_series_items: HashMap<String, Value>,
-    pub source_season_items: HashMap<String, Value>,
-    pub source_series_season_items: HashMap<(String, Option<i32>), Value>,
+    /// Explicit ownership takes precedence over a shared series/number coordinate.
+    pub explicit_season_owners: HashMap<i64, String>,
+    pub source_series_items: HashMap<String, usize>,
+    pub source_season_items: HashMap<String, usize>,
+    pub source_series_season_items: HashMap<(String, Option<i32>), usize>,
     pub prefetched_hierarchy_items: Vec<Value>,
 }
 
 impl LibraryImportContext {
+    pub(super) fn prefetched_series(&self, id: &str) -> Option<&Value> {
+        self.prefetched_hierarchy_items
+            .get(*self.source_series_items.get(id)?)
+    }
+
+    pub(super) fn prefetched_season(&self, id: &str) -> Option<&Value> {
+        self.prefetched_hierarchy_items
+            .get(*self.source_season_items.get(id)?)
+    }
+
     pub fn record_prefetched_hierarchy_item(&mut self, item: Value) {
+        let position = self.prefetched_hierarchy_items.len();
         match string_field(&item, "Type").as_deref() {
             Some("Series") => {
                 if let Some(id) = string_field(&item, "Id") {
-                    self.source_series_items.insert(id, item.clone());
+                    self.source_series_items.insert(id, position);
                 }
             }
             Some("Season") => {
                 if let Some(id) = string_field(&item, "Id") {
-                    self.source_season_items.insert(id, item.clone());
+                    self.source_season_items.insert(id, position);
                 }
                 if let Some(series_id) = string_field(&item, "SeriesId") {
                     let key = (series_id, i32_field(&item, "IndexNumber"));
-                    self.source_series_season_items.insert(key, item.clone());
+                    self.source_series_season_items.insert(key, position);
                 }
             }
             _ => {}
@@ -1168,16 +1179,15 @@ mod tests {
             context.record_prefetched_hierarchy_item(item.clone());
         }
 
-        assert_eq!(context.source_series_items["s"], series);
-        assert_eq!(context.source_season_items["a"], season);
+        assert_eq!(context.source_series_items["s"], 1);
+        assert_eq!(context.source_season_items["a"], 0);
         assert_eq!(
             context.source_series_season_items[&("s".into(), Some(0))],
-            season
+            0
         );
-        assert_eq!(
-            context.source_series_season_items[&("s".into(), None)],
-            unknown
-        );
+        assert_eq!(context.source_series_season_items[&("s".into(), None)], 2);
+        assert_eq!(context.prefetched_series("s"), Some(&series));
+        assert_eq!(context.prefetched_season("a"), Some(&season));
         assert_eq!(hierarchy_target(&series, &context), None);
         assert_eq!(hierarchy_target(&season, &context), None);
         assert_eq!(

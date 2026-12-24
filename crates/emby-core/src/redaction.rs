@@ -28,8 +28,8 @@ macro_rules! sensitive_query_keys {
         concat!(
             r"(?:api(?:[-_]|%5f|%2d)?key|x(?:[-_]|%5f|%2d)(?:emby|mediabrowser)(?:[-_]|%5f|%2d)token|",
             r"token|(?:access|refresh)(?:[-_]|%5f|%2d)?token|(?:current|new)?(?:[-_]|%5f|%2d)?(?:password|pw)|",
-            r"pin|secret|client(?:[-_]|%5f|%2d)?secret|sign|signature|auth|key|k|cookie|",
-            r"x(?:[-_]|%5f|%2d)amz(?:[-_]|%5f|%2d)(?:signature|credential|security(?:[-_]|%5f|%2d)token))"
+            r"pin|secret|client(?:[-_]|%5f|%2d)?secret|sig|sign|signature|auth|key|k|cookie|",
+            r"x(?:[-_]|%5f|%2d)(?:amz|goog)(?:[-_]|%5f|%2d)(?:signature|credential|security(?:[-_]|%5f|%2d)token))"
         )
     };
 }
@@ -92,8 +92,10 @@ pub fn redact_log_text(input: &str) -> Cow<'_, str> {
         ),
         "${1}[REDACTED]${2}"
     );
+    // Userinfo belongs to the URI authority, independent of the transport.
+    // Match through the last '@' in case a password contains an unescaped one.
     mask!(
-        r#"(?i)\b((?:https?|rtmps?|rtsps?|postgres(?:ql)?|rediss?|socks5h?|ftp)://)[^/\s@'"]*:[^/\s@'"]*@"#,
+        r#"(?i)([a-z][a-z0-9+.-]*://)(?:[^/\s"?#]*:[^/\s"]*|[^/\s"?#]+)@"#,
         "${1}***@"
     );
     mask!(r#"(?i)(/Auth/Keys/)[^/\s?&#'"]+"#, "${1}[REDACTED]");
@@ -306,6 +308,28 @@ mod tests {
                 "&k=[REDACTED]&page=2"
             )
         );
+    }
+
+    #[test]
+    fn redacts_network_media_url_userinfo_across_schemes() {
+        for scheme in [
+            "smb", "SMB", "cifs", "nfs", "ftps", "sftp", "dav", "davs", "webdav", "webdavs", "afp",
+            "ssh", "s3", "s3+https", "rtsp", "rtsps", "rtmp", "rtmps", "socks5h",
+        ] {
+            assert_eq!(
+                redact_log_text(&format!("{scheme}://user:p@ss@host/share?token=secret")),
+                format!("{scheme}://***@host/share?token=[REDACTED]")
+            );
+        }
+        assert_eq!(
+            redact_log_text("路径ssh://user@host/share"),
+            "路径ssh://***@host/share"
+        );
+        assert_eq!(
+            redact_log_text("smb://user:p#ss@host/share?sig=a&X-Goog-Signature=b"),
+            "smb://***@host/share?sig=[REDACTED]&X-Goog-Signature=[REDACTED]"
+        );
+        assert_eq!(redact_log_text("smb://host/a@b"), "smb://host/a@b");
     }
 
     #[test]
