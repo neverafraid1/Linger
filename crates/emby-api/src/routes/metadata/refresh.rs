@@ -203,7 +203,11 @@ async fn refresh_one_item_metadata(
         &scrape_opts,
     )
     .await
-    .map_err(|error| AppError::InternalError(format!("Metadata scrape failed: {error}")))?;
+    .map_err(|error| {
+        error.downcast::<AppError>().unwrap_or_else(|error| {
+            AppError::InternalError(format!("Metadata scrape failed: {error}"))
+        })
+    })?;
     Ok(())
 }
 

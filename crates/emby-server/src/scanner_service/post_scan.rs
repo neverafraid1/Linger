@@ -314,10 +314,14 @@ impl PostScan {
             defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
         scrape_opts.reuse_existing_canonical = true;
 
-        let _scrape_permit = state.metadata_scrape_gate.acquire().await;
-        if scan_is_cancelled(&self.scan.cancel_rx) {
+        let Some(_scrape_permit) = emby_core::concurrency::until_cancelled(
+            self.scan.cancel_rx.as_ref(),
+            state.metadata_scrape_gate.acquire(),
+        )
+        .await
+        else {
             return;
-        }
+        };
         match emby_metadata::scraper::scrape_item_full(
             &state.db,
             item_id,

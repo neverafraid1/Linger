@@ -253,10 +253,14 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
                 if sources.is_empty() {
                     return;
                 }
-                let _scrape_permit = scrape_gate.acquire().await;
-                if *cancel_rx.borrow() {
+                let Some(_scrape_permit) = emby_core::concurrency::until_cancelled(
+                    Some(&cancel_rx),
+                    scrape_gate.acquire(),
+                )
+                .await
+                else {
                     return;
-                }
+                };
                 let media_path = item.row.path.as_deref().map(PathBuf::from);
                 match scrape_item_full(
                     &pool,

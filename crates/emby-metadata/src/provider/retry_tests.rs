@@ -244,8 +244,16 @@ async fn cancellation_aborts_429_wait_and_preserves_shared_cooldown() {
         provider.get_collection_metadata("1", None).await
     });
     assert_eq!(server.finish().await.len(), 1);
-    // Let the client process the 429 and enter its 300ms test cooldown.
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    let sibling = bundle.tmdb.unwrap();
+    assert!(sibling.http.cancel_rx.is_none());
+    // Wait until the client records the shared 429 cooldown before cancelling.
+    timeout(TIMEOUT, async {
+        while sibling.http.rate_limiter.cooldown_remaining().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     tx.send(true).unwrap();
     let error = timeout(Duration::from_millis(100), task)
         .await
@@ -254,8 +262,7 @@ async fn cancellation_aborts_429_wait_and_preserves_shared_cooldown() {
         .unwrap_err();
     assert!(matches!(error, AppError::ServiceUnavailable(_)));
     assert!(error.to_string().contains("取消"));
-    let sibling = bundle.tmdb.unwrap();
-    assert!(sibling.http.cancel_rx.is_none());
+    assert!(sibling.http.rate_limiter.cooldown_remaining().is_some());
     let acquire = sibling.http.rate_limiter.acquire(None);
     assert!(timeout(Duration::from_millis(10), acquire).await.is_err());
 }

@@ -61,6 +61,11 @@ impl ProviderRateLimiter {
         *cooldown = (*cooldown).max(Some(until));
     }
 
+    pub fn cooldown_remaining(&self) -> Option<Duration> {
+        let until = (*lock_unpoisoned(&self.cooldown_until))?;
+        until.checked_duration_since(Instant::now())
+    }
+
     fn earliest_start(&self, next_slot: Instant) -> Instant {
         let cooldown = *lock_unpoisoned(&self.cooldown_until);
         cooldown.map_or(next_slot, |until| next_slot.max(until))
@@ -407,6 +412,7 @@ impl RemoteStrmThrottle {
 mod tests {
     use super::{
         DynamicGate, InflightClaimSet, KeyedAsyncLocks, ProviderRateLimiter, RemoteStrmThrottle,
+        until_cancelled,
     };
     use std::pin::{Pin, pin};
     use std::sync::Arc;
@@ -444,13 +450,13 @@ mod tests {
         let mut sibling = pin!(limiter.acquire(None));
         assert_pending(sibling.as_mut());
 
-        limiter.record_rate_limit(Duration::from_millis(15));
+        limiter.record_rate_limit(Duration::from_millis(80));
         drop(first);
         assert_pending(sibling.as_mut());
         assert_eq!(limiter.semaphore.available_permits(), 1);
 
         let start = Instant::now();
-        let extension = Duration::from_millis(30);
+        let extension = Duration::from_millis(120);
         limiter.record_rate_limit(extension);
         limiter.record_rate_limit(Duration::ZERO);
         drop(sibling.await.unwrap());
@@ -585,6 +591,25 @@ mod tests {
 
         // Lowering limit while active > new_limit stays safe until release.
         gate.set_limit(1);
+        drop(p1);
+        assert_eq!(gate.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn dynamic_gate_acquire_cancels_without_leaking_permit() {
+        let gate = Arc::new(DynamicGate::new(1));
+        let p1 = gate.acquire().await;
+        let (tx, rx) = watch::channel(false);
+        let mut waiter = pin!(until_cancelled(Some(&rx), gate.acquire()));
+        assert_pending(waiter.as_mut());
+        tx.send(true).unwrap();
+        assert!(
+            timeout(Duration::from_millis(100), waiter)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(gate.active(), 1);
         drop(p1);
         assert_eq!(gate.active(), 0);
     }

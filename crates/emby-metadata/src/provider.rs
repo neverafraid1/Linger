@@ -226,8 +226,10 @@ impl ProviderHttp {
             // Exercise the same retry schedule on a millisecond scale in HTTP tests.
             #[cfg(test)]
             let delay = delay / 100;
-            drop(permit);
+            // Publish the shared cooldown before releasing capacity so a queued
+            // worker cannot acquire the permit and recheck before seeing it.
             self.rate_limiter.record_rate_limit(delay);
+            drop(permit);
             tracing::warn!(
                 provider = self.name,
                 attempt = attempt + 1,
