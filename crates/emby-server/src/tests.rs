@@ -3502,15 +3502,7 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
     .await
     .unwrap();
 
-    let config =
-        emby_core::config::AppConfig::from_env().unwrap_or_else(|_| emby_core::config::AppConfig {
-            database_url: db_url.clone(),
-            data_dir: temp.path().to_path_buf(),
-            cache_dir: temp.path().join("cache"),
-            config_dir: temp.path().join("config"),
-            transcode_dir: temp.path().join("transcode"),
-            ..emby_core::config::AppConfig::from_env().unwrap()
-        });
+    let config = server_test_config(&temp.path().join("data"), db_url.clone());
     let (fs_tx, _fs_rx) = mpsc::channel(16);
     let (state, _act_rx, _prog_rx) = AppState::new(pool.clone(), config, fs_tx, None);
 
