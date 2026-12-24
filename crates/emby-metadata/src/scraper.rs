@@ -2649,7 +2649,7 @@ async fn commit_remote_image(
     image_type: &str,
     image_index: i32,
     stored: &StoredImageBlob,
-    img: &RemoteImageResult,
+    remote: &RemoteImageResult,
     options: &ScrapeOptions,
     staged_images: &mut Vec<StagedImage>,
     name: &str,
@@ -2667,7 +2667,7 @@ async fn commit_remote_image(
         .await;
     }
     if options.replace_images {
-        staged_images.push(stage_image(image_type, image_index, stored, img));
+        staged_images.push(stage_image(image_type, image_index, stored, remote));
         true
     } else if let Err(error) = upsert_image(
         pool,
@@ -2676,8 +2676,8 @@ async fn commit_remote_image(
         image_index,
         &stored.path,
         &stored.tag,
-        img.width,
-        img.height,
+        stored.width.or(remote.width),
+        stored.height.or(remote.height),
     )
     .await
     {
@@ -3368,10 +3368,10 @@ async fn refresh_collection_images(
     let images = tmdb.get_collection_images(external_id).await?;
     let client = build_http_client(proxy_url)?;
     for &image_type in missing {
-        let Some(img) = best_remote_image(&images, image_type, language, 0) else {
+        let Some(remote) = best_remote_image(&images, image_type, language, 0) else {
             continue;
         };
-        let stored = match download_image(&client, &img.url, cache_dir).await {
+        let stored = match download_image(&client, &remote.url, cache_dir).await {
             Ok(stored) => stored,
             Err(error) => {
                 warn!(%collection_id, image_type, %error, "Failed to download TMDB collection image");
@@ -3386,8 +3386,8 @@ async fn refresh_collection_images(
             0,
             &stored.path,
             &stored.tag,
-            img.width,
-            img.height,
+            stored.width.or(remote.width),
+            stored.height.or(remote.height),
         )
         .await
         {
@@ -3867,6 +3867,36 @@ mod tests {
     }
 
     #[test]
+    fn staged_image_prefers_measured_dimensions_and_falls_back_per_axis() {
+        let remote = RemoteImageResult {
+            url: "https://example.test/poster.jpg".into(),
+            thumbnail_url: None,
+            image_type: "Primary".into(),
+            width: Some(1000),
+            height: Some(1500),
+            language: None,
+            provider_name: "TheMovieDb".into(),
+            rating: None,
+            vote_count: None,
+        };
+        let mut stored = super::StoredImageBlob {
+            path: "poster.jpg".into(),
+            tag: "poster".into(),
+            width: Some(600),
+            height: Some(900),
+            size: 128,
+            format: "jpg".into(),
+            already_existed: false,
+        };
+        let staged = super::stage_image("Primary", 0, &stored, &remote);
+        assert_eq!((staged.width, staged.height), (Some(600), Some(900)));
+
+        stored.height = None;
+        let staged = super::stage_image("Primary", 0, &stored, &remote);
+        assert_eq!((staged.width, staged.height), (Some(600), Some(1500)));
+    }
+
+    #[test]
     fn image_ranking_respects_min_width_and_textless_preference() {
         let small = RemoteImageResult {
             url: "https://example.test/small.jpg".into(),
@@ -4087,13 +4117,15 @@ fn stage_image(
     stored: &StoredImageBlob,
     remote: &RemoteImageResult,
 ) -> StagedImage {
+    let width = stored.width.or(remote.width);
+    let height = stored.height.or(remote.height);
     StagedImage {
         image_type: image_type.to_owned(),
         image_index,
         path: stored.path.to_string_lossy().into_owned(),
         tag: stored.tag.clone(),
-        width: remote.width.and_then(|w| i32::try_from(w).ok()),
-        height: remote.height.and_then(|h| i32::try_from(h).ok()),
+        width: width.and_then(|w| i32::try_from(w).ok()),
+        height: height.and_then(|h| i32::try_from(h).ok()),
         format: stored.format.clone(),
         size: Some(stored.size),
     }

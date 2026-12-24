@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 
 use futures_util::{StreamExt, stream};
 use serde_json::json;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use uuid::Uuid;
 
 #[derive(Debug, sqlx::FromRow)]
@@ -305,6 +305,107 @@ pub async fn list_owner_primary_images(
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaVersionImageTarget {
+    pub entity_id: i64,
+    pub library_id: i64,
+    pub item_type: String,
+    pub image: Option<crate::models::ImageRow>,
+}
+
+#[derive(sqlx::FromRow)]
+struct MediaVersionImageTargetRow {
+    entity_id: i64,
+    library_id: i64,
+    item_type: String,
+    #[sqlx(flatten)]
+    image: JoinedImage,
+}
+
+struct JoinedImage(Option<crate::models::ImageRow>);
+
+impl sqlx::FromRow<'_, PgRow> for JoinedImage {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        // Only a NULL primary key means the left join found no image. For a
+        // match, decode each column with the same nullability as ImageRow.
+        let Some(id) = row.try_get("image_id")? else {
+            return Ok(Self(None));
+        };
+        let image = crate::models::ImageRow {
+            id,
+            item_id: row.try_get("owner_id")?,
+            owner_type: row.try_get("owner_type")?,
+            image_type: row.try_get("image_type")?,
+            image_index: row.try_get("image_index")?,
+            path: row.try_get("path")?,
+            tag: row.try_get("tag")?,
+            width: row.try_get("width")?,
+            height: row.try_get("height")?,
+            size: row.try_get("size")?,
+            format: row.try_get("format")?,
+        };
+        Ok(Self(Some(image)))
+    }
+}
+
+/// Return the version's access scope and item type even when it has no matching image.
+pub async fn get_media_version_image_target(
+    pool: &PgPool,
+    version_id: i64,
+    image_type: &str,
+    image_index: i32,
+) -> emby_core::error::AppResult<Option<MediaVersionImageTarget>> {
+    let row = sqlx::query_as::<_, MediaVersionImageTargetRow>(
+        r#"SELECT v.entity_id, e.library_id, e.type AS item_type,
+                  i.id AS image_id, i.owner_id, i.owner_type, i.image_type,
+                  i.image_index, i.path, i.tag, i.width, i.height, i.size, i.format
+           FROM media_versions v
+           JOIN media_entities e ON e.id = v.entity_id
+           LEFT JOIN images i ON i.owner_type = 'Entity'
+                             AND i.owner_id = v.entity_id
+                             AND i.image_type = $2
+                             AND i.image_index = $3
+           WHERE v.id = $1"#,
+    )
+    .bind(version_id)
+    .bind(image_type)
+    .bind(image_index)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|row| MediaVersionImageTarget {
+        entity_id: row.entity_id,
+        library_id: row.library_id,
+        item_type: row.item_type,
+        image: row.image.0,
+    }))
+}
+
+/// Fill only missing dimensions if the image still matches the inspected file.
+pub async fn backfill_dimensions_if_missing(
+    pool: &PgPool,
+    image_id: i64,
+    expected_tag: &str,
+    expected_path: &str,
+    width: i32,
+    height: i32,
+) -> emby_core::error::AppResult<bool> {
+    if width <= 0 || height <= 0 {
+        return Ok(false);
+    }
+    let result = sqlx::query(
+        r#"UPDATE images SET width = COALESCE(width, $4), height = COALESCE(height, $5)
+           WHERE id = $1 AND tag = $2 AND path = $3 AND (width IS NULL OR height IS NULL)"#,
+    )
+    .bind(image_id)
+    .bind(expected_tag)
+    .bind(expected_path)
+    .bind(width)
+    .bind(height)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn get_owner_image(

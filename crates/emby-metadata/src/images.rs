@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use emby_core::error::{AppError, AppResult};
+use image::GenericImageView;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
@@ -17,6 +18,14 @@ pub const MAX_RENDER_DIMENSION: u32 = 8192;
 // scroll retain multiple 256 MiB allocator arenas in the server process.
 const MAX_IMAGE_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 
+fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_RENDER_DIMENSION);
+    limits.max_image_height = Some(MAX_RENDER_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
+    limits
+}
+
 pub fn decode_image_with_limits(source: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
     if source.len() as u64 > MAX_STORED_IMAGE_BYTES {
         return Err(image::ImageError::IoError(std::io::Error::new(
@@ -25,11 +34,7 @@ pub fn decode_image_with_limits(source: &[u8]) -> Result<image::DynamicImage, im
         )));
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(source)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_RENDER_DIMENSION);
-    limits.max_image_height = Some(MAX_RENDER_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
-    reader.limits(limits);
+    reader.limits(image_limits());
     reader.decode()
 }
 
@@ -37,19 +42,47 @@ pub fn decode_image_with_limits(source: &[u8]) -> Result<image::DynamicImage, im
 /// buffers, while rejecting unknown formats, zero dimensions, and images
 /// exceeding `MAX_STORED_IMAGE_BYTES` or `MAX_RENDER_DIMENSION`.
 pub fn read_image_dimensions_with_limits(source: &[u8]) -> Result<(u32, u32), image::ImageError> {
-    if source.is_empty() {
+    validate_image_header_source_len(source.len() as u64)?;
+    read_image_dimensions(std::io::Cursor::new(source))
+}
+
+/// Read a stored image's header on a blocking worker without decoding its pixels.
+// runtime-guard: allow-blocking(spawn_blocking-image-header-reader)
+pub fn read_image_dimensions_from_file_with_limits(
+    path: &Path,
+) -> Result<(u32, u32), image::ImageError> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(image::ImageError::IoError(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "image path is not a regular file",
+        )));
+    }
+    validate_image_header_source_len(metadata.len())?;
+    read_image_dimensions(std::io::BufReader::new(file))
+}
+
+fn validate_image_header_source_len(len: u64) -> Result<(), image::ImageError> {
+    if len == 0 {
         return Err(image::ImageError::IoError(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "image source is empty",
         )));
     }
-    if source.len() as u64 > MAX_STORED_IMAGE_BYTES {
+    if len > MAX_STORED_IMAGE_BYTES {
         return Err(image::ImageError::IoError(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "image source exceeds the 64 MiB render limit",
         )));
     }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(source)).with_guessed_format()?;
+    Ok(())
+}
+
+fn read_image_dimensions(
+    reader: impl std::io::BufRead + std::io::Seek,
+) -> Result<(u32, u32), image::ImageError> {
+    let mut reader = image::ImageReader::new(reader).with_guessed_format()?;
     if reader.format().is_none() {
         return Err(image::ImageError::Unsupported(
             image::error::UnsupportedError::from_format_and_kind(
@@ -58,11 +91,7 @@ pub fn read_image_dimensions_with_limits(source: &[u8]) -> Result<(u32, u32), im
             ),
         ));
     }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_RENDER_DIMENSION);
-    limits.max_image_height = Some(MAX_RENDER_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
-    reader.limits(limits);
+    reader.limits(image_limits());
     let (width, height) = reader.into_dimensions()?;
     if width == 0 || height == 0 || width > MAX_RENDER_DIMENSION || height > MAX_RENDER_DIMENSION {
         return Err(image::ImageError::IoError(std::io::Error::new(
@@ -77,6 +106,8 @@ pub fn read_image_dimensions_with_limits(source: &[u8]) -> Result<(u32, u32), im
 pub struct StoredImageBlob {
     pub path: PathBuf,
     pub tag: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
     pub size: i64,
     pub format: String,
     pub already_existed: bool,
@@ -148,6 +179,8 @@ pub async fn store_image_blob(
     Ok(StoredImageBlob {
         path,
         tag,
+        width: None,
+        height: None,
         size: i64::try_from(bytes.len())
             .map_err(|_| AppError::ValidationError("Image is too large".into()))?,
         format,
@@ -288,21 +321,24 @@ pub async fn download_image(
         bytes.extend_from_slice(&chunk);
     }
 
-    let bytes = tokio::task::spawn_blocking(move || {
-        decode_image_with_limits(&bytes)
-            .map_err(|_| AppError::ValidationError("Invalid or corrupt remote image".into()))?;
-        Ok::<_, AppError>(bytes)
+    let (bytes, (width, height)) = tokio::task::spawn_blocking(move || {
+        let dimensions = decode_image_with_limits(&bytes)
+            .map_err(|_| AppError::ValidationError("Invalid or corrupt remote image".into()))?
+            .dimensions();
+        Ok::<_, AppError>((bytes, dimensions))
     })
     .await
     .map_err(|error| AppError::InternalError(format!("Image validation failed: {error}")))??;
     let format_hint = image_extension(url);
-    let stored = store_image_blob(
+    let mut stored = store_image_blob(
         cache_dir,
         &bytes,
         content_type.as_deref(),
         Some(format_hint),
     )
     .await?;
+    stored.width = Some(width);
+    stored.height = Some(height);
     debug!(path = %stored.path.display(), reused = stored.already_existed, "Stored image blob");
     Ok(stored)
 }
@@ -384,8 +420,9 @@ fn normalized_image_format(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_RENDER_DIMENSION, image_content_tag, image_extension,
-        read_image_dimensions_with_limits, store_image_blob,
+        MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES, image_content_tag, image_extension,
+        read_image_dimensions_from_file_with_limits, read_image_dimensions_with_limits,
+        store_image_blob,
     };
 
     #[test]
@@ -427,6 +464,7 @@ mod tests {
 
         assert_eq!(first.tag, image_content_tag(png));
         assert_eq!(first.path, second.path);
+        assert_eq!((first.width, first.height), (None, None));
         assert!(!first.already_existed);
         assert!(second.already_existed);
         assert_eq!(first.format, "png");
@@ -482,5 +520,52 @@ mod tests {
         let mut oversized = png_bytes.clone();
         oversized[16..20].copy_from_slice(&(MAX_RENDER_DIMENSION + 1).to_be_bytes());
         assert!(read_image_dimensions_with_limits(&oversized).is_err());
+    }
+
+    #[test]
+    fn read_image_dimensions_from_file_with_limits_handles_valid_missing_directory_and_oversized() {
+        use image::ImageError;
+        use std::io::ErrorKind;
+
+        let dir =
+            std::env::temp_dir().join(format!("linlang-image-header-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("poster.png");
+        for missing in [&path, &dir] {
+            assert!(matches!(
+                read_image_dimensions_from_file_with_limits(missing),
+                Err(ImageError::IoError(error)) if error.kind() == ErrorKind::NotFound
+            ));
+        }
+
+        image::RgbaImage::new(19, 27).save(&path).unwrap();
+        assert_eq!(
+            read_image_dimensions_from_file_with_limits(&path).unwrap(),
+            (19, 27)
+        );
+
+        let mut png = std::fs::read(&path).unwrap();
+        png[16..20].copy_from_slice(&(MAX_RENDER_DIMENSION + 1).to_be_bytes());
+        std::fs::write(&path, png).unwrap();
+        assert!(read_image_dimensions_from_file_with_limits(&path).is_err());
+        // Also exercise the dimension limit with a valid IHDR checksum.
+        image::RgbaImage::new(1, MAX_RENDER_DIMENSION + 1)
+            .save(&path)
+            .unwrap();
+        assert!(read_image_dimensions_from_file_with_limits(&path).is_err());
+
+        std::fs::write(&path, b"not an image").unwrap();
+        assert!(matches!(
+            read_image_dimensions_from_file_with_limits(&path),
+            Err(ImageError::Unsupported(_))
+        ));
+        for len in [0, MAX_STORED_IMAGE_BYTES + 1] {
+            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+            assert!(matches!(
+                read_image_dimensions_from_file_with_limits(&path),
+                Err(ImageError::IoError(error)) if error.kind() == ErrorKind::InvalidData
+            ));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

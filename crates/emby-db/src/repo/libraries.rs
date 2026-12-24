@@ -17,6 +17,13 @@ pub async fn get_all(pool: &PgPool) -> AppResult<Vec<LibraryRow>> {
     Ok(rows)
 }
 
+pub async fn list_ids(pool: &PgPool) -> AppResult<Vec<i64>> {
+    let ids = sqlx::query_scalar("SELECT id FROM libraries ORDER BY name")
+        .fetch_all(pool)
+        .await?;
+    Ok(ids)
+}
+
 pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<LibraryRow>> {
     let row = sqlx::query_as::<_, LibraryRow>(trusted_sql!(
         "SELECT {SELECT_COLS} FROM libraries WHERE id = $1"

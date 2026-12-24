@@ -47,9 +47,8 @@ impl UserAccessContext {
 
     pub async fn load_for_app_state(state: &AppState, user_id: Uuid) -> AppResult<Self> {
         if user_id.is_nil() {
-            let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
             return Ok(Self {
-                visible_library_ids: libraries.into_iter().map(|library| library.id).collect(),
+                visible_library_ids: visible_library_ids(state, user_id).await?,
                 parental_rating_limit: None,
                 tag_visibility_policy: None,
             });
@@ -144,15 +143,14 @@ fn policy_ids(policy: &Value, key: &str) -> Vec<i64> {
 /// Returns every library the user may browse. Administrators always retain
 /// access to all libraries, matching the server-side policy behavior.
 pub async fn visible_library_ids(state: &AppState, user_id: Uuid) -> AppResult<Vec<i64>> {
-    if !user_id.is_nil()
-        && let Some(library_ids) = state.cached_visible_library_ids(user_id).await
-    {
+    if let Some(library_ids) = state.cached_visible_library_ids(user_id).await {
         return Ok(library_ids);
     }
 
     if user_id.is_nil() {
-        let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-        return Ok(libraries.into_iter().map(|library| library.id).collect());
+        let ids = emby_db::repo::libraries::list_ids(&state.db).await?;
+        state.cache_visible_library_ids(user_id, ids.clone()).await;
+        return Ok(ids);
     }
 
     let policy = user_policy(state, user_id).await?;
@@ -168,8 +166,7 @@ async fn visible_library_ids_with_policy(
         return Ok(library_ids);
     }
 
-    let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    let all_ids: Vec<i64> = libraries.iter().map(|library| library.id).collect();
+    let all_ids = emby_db::repo::libraries::list_ids(&state.db).await?;
 
     if policy
         .get("IsAdministrator")

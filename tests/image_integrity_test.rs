@@ -1,4 +1,5 @@
 use crate::common::{test_pool, test_pool_with_size};
+use emby_db::repo::{images, libraries};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -388,4 +389,178 @@ async fn parent_deletions_clean_polymorphic_images_and_concurrent_image_swaps_do
         .await
         .expect("Cannot delete collection");
     assert_eq!(removed_col_paths.len(), 1);
+}
+
+async fn insert_image_test_library(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, 'movies') RETURNING id")
+        .bind(format!("Image dimensions {}", Uuid::new_v4()))
+        .fetch_one(pool)
+        .await
+        .expect("Cannot create test library")
+}
+
+async fn insert_image_test_version(
+    pool: &sqlx::PgPool,
+    library_id: i64,
+    item_type: &str,
+) -> (i64, i64) {
+    let entity_id: i64 = sqlx::query_scalar(
+        "INSERT INTO media_entities (name, type, library_id) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(format!("Image target {item_type}"))
+    .bind(item_type)
+    .bind(library_id)
+    .fetch_one(pool)
+    .await
+    .expect("Cannot create test entity");
+    let presentation_id: i64 = sqlx::query_scalar(
+        "INSERT INTO media_presentations (entity_id, library_id) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(entity_id)
+    .bind(library_id)
+    .fetch_one(pool)
+    .await
+    .expect("Cannot create test presentation");
+    let version_id = sqlx::query_scalar(
+        r#"INSERT INTO media_versions (entity_id, library_id, presentation_id, path)
+           VALUES ($1, $2, $3, $4) RETURNING id"#,
+    )
+    .bind(entity_id)
+    .bind(library_id)
+    .bind(presentation_id)
+    .bind(format!("/media/image-target-{entity_id}.mkv"))
+    .fetch_one(pool)
+    .await
+    .expect("Cannot create test version");
+    (entity_id, version_id)
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn media_version_image_target_joins_ownership_and_image_in_one_query() {
+    let pool = test_pool().await;
+    let library_id = insert_image_test_library(&pool).await;
+    let (movie_id, movie_version) = insert_image_test_version(&pool, library_id, "Movie").await;
+    let (season_id, season_version) = insert_image_test_version(&pool, library_id, "Season").await;
+    let path = format!("/cache/image-target-{movie_id}.jpg");
+    let image_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO images
+           (owner_id, owner_type, image_type, image_index, path, tag, width, height, size, format)
+           VALUES ($1, 'Entity', 'Primary', 0, $2, 'poster', 600, 900, 128, 'jpg')
+           RETURNING id"#,
+    )
+    .bind(movie_id)
+    .bind(&path)
+    .fetch_one(&pool)
+    .await
+    .expect("Cannot create movie poster");
+
+    let library_ids = libraries::list_ids(&pool).await.unwrap();
+    assert!(library_ids.contains(&library_id));
+    let movie = images::get_media_version_image_target(&pool, movie_version, "Primary", 0)
+        .await
+        .unwrap()
+        .expect("Missing movie target");
+    assert_eq!(movie.entity_id, movie_id);
+    assert_eq!(movie.library_id, library_id);
+    assert_eq!(movie.item_type, "Movie");
+    let image = movie.image.expect("Missing movie poster");
+    assert_eq!(image.id, image_id);
+    assert_eq!(image.item_id, movie_id);
+    assert_eq!(image.owner_type.as_deref(), Some("Entity"));
+    assert_eq!(image.image_type, "Primary");
+    assert_eq!(image.image_index, 0);
+    assert_eq!(image.path, path);
+    assert_eq!(image.tag, "poster");
+    assert_eq!((image.width, image.height), (Some(600), Some(900)));
+
+    let season = images::get_media_version_image_target(&pool, season_version, "Primary", 0)
+        .await
+        .unwrap()
+        .expect("Missing season target");
+    assert_eq!(season.entity_id, season_id);
+    assert_eq!(season.library_id, library_id);
+    assert_eq!(season.item_type, "Season");
+    assert!(season.image.is_none());
+    assert!(
+        images::get_media_version_image_target(&pool, -1, "Primary", 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    libraries::delete(&pool, library_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn backfill_dimensions_if_missing_updates_null_once_and_skips_concurrent_replacement() {
+    let pool = test_pool().await;
+    let library_id = insert_image_test_library(&pool).await;
+    let path = format!("/cache/image-backfill-{library_id}.jpg");
+    let image_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO images
+           (owner_id, owner_type, image_type, image_index, path, tag, width, height, size, format)
+           VALUES ($1, 'Library', 'Primary', 0, $2, 'current', NULL, NULL, 128, 'jpg')
+           RETURNING id"#,
+    )
+    .bind(library_id)
+    .bind(&path)
+    .fetch_one(&pool)
+    .await
+    .expect("Cannot create image with missing dimensions");
+    let dimensions = || {
+        sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
+            "SELECT width, height FROM images WHERE id = $1",
+        )
+        .bind(image_id)
+        .fetch_one(&pool)
+    };
+
+    for (tag, expected_path, width, height) in [
+        ("stale", path.as_str(), 1000, 1500),
+        ("current", "/cache/replaced.jpg", 1000, 1500),
+        ("current", path.as_str(), 0, 1500),
+        ("current", path.as_str(), 1000, -1),
+    ] {
+        let updated = images::backfill_dimensions_if_missing(
+            &pool,
+            image_id,
+            tag,
+            expected_path,
+            width,
+            height,
+        )
+        .await
+        .unwrap();
+        assert!(!updated);
+        assert_eq!(dimensions().await.unwrap(), (None, None));
+    }
+
+    assert!(
+        images::backfill_dimensions_if_missing(&pool, image_id, "current", &path, 1000, 1500)
+            .await
+            .unwrap()
+    );
+    assert_eq!(dimensions().await.unwrap(), (Some(1000), Some(1500)));
+    assert!(
+        !images::backfill_dimensions_if_missing(&pool, image_id, "current", &path, 500, 750)
+            .await
+            .unwrap()
+    );
+    assert_eq!(dimensions().await.unwrap(), (Some(1000), Some(1500)));
+
+    sqlx::query("UPDATE images SET height = NULL WHERE id = $1")
+        .bind(image_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        images::backfill_dimensions_if_missing(&pool, image_id, "current", &path, 500, 750)
+            .await
+            .unwrap()
+    );
+    assert_eq!(dimensions().await.unwrap(), (Some(1000), Some(750)));
+
+    libraries::delete(&pool, library_id).await.unwrap();
 }
