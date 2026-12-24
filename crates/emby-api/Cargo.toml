@@ -32,6 +32,7 @@ bytes = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
 image = { workspace = true }
+fast_image_resize = { workspace = true }
 libc = { workspace = true }
 base64 = { workspace = true }
 regex = { workspace = true }

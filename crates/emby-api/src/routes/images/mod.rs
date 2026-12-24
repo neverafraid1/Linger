@@ -47,9 +47,11 @@ pub(super) const MAX_REMOTE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_REMOTE_IMAGE_REDIRECTS: usize = 5;
 
 mod person;
+mod plan;
 mod remote;
 mod render;
 mod serve;
+mod simd;
 mod store;
 
 #[cfg(test)]

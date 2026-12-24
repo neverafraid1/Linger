@@ -82,6 +82,7 @@ quick-xml = { version = "0.41", features = ["serialize"] }
 
 # Image processing
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+fast_image_resize = { version = "6.2.0", default-features = false, features = ["image"] }
 mimalloc = { version = "0.1", default-features = false }
 libc = "0.2"
 
@@ -144,4 +145,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.dev.package.fast_image_resize]
 opt-level = 3
