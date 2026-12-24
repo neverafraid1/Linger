@@ -182,7 +182,7 @@ async fn identify_clears_stale_provider_ids_on_target_and_series_descendants() {
     let response = app
         .post(&format!("/Items/RemoteSearch/Apply/{}", locked.id))
         .header("X-Emby-Token", &token)
-        .json(&json!({ "ProviderIds": { "Tmdb": "new" } }))
+        .json(&json!({ "ProviderIds": { "Tmdb": "999999" } }))
         .send()
         .await
         .unwrap();
@@ -191,7 +191,7 @@ async fn identify_clears_stale_provider_ids_on_target_and_series_descendants() {
     let series_pub = series_id;
 
     // Apply a new TMDB-only identify result (no Tvdb/Imdb)
-    let new_tmdb = format!("888{suffix}");
+    let new_tmdb = format!("888{}", Uuid::new_v4().as_u128() % 1_000_000_000);
     let resp = app
         .post(&format!("/Items/RemoteSearch/Apply/{series_pub}"))
         .header("X-Emby-Token", &token)

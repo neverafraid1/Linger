@@ -1046,6 +1046,14 @@ pub async fn backfill_people_from_entity_credits(pool: &PgPool) -> AppResult<u64
     Ok(inserted)
 }
 
+#[derive(Debug, Default, sqlx::FromRow)]
+pub struct PortraitSnapshot {
+    pub identity_key: String,
+    image_path: Option<String>,
+    image_url: Option<String>,
+    primary_image_tag: Option<String>,
+}
+
 /// Atomically reserve missing or stale remote lookups in one batch. Concurrent
 /// title scrapes see no row returned and reuse the metadata written by the
 /// winner. Failed lookups are retried after one hour; complete profiles refresh
@@ -1053,11 +1061,11 @@ pub async fn backfill_people_from_entity_credits(pool: &PgPool) -> AppResult<u64
 pub async fn claim_metadata_refreshes(
     pool: &PgPool,
     identity_keys: &[String],
-) -> AppResult<Vec<String>> {
+) -> AppResult<Vec<PortraitSnapshot>> {
     if identity_keys.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(sqlx::query_scalar::<_, String>(
+    Ok(sqlx::query_as(
         r#"UPDATE people
            SET metadata_refresh_attempted_at = NOW(), date_modified = NOW()
            WHERE identity_key = ANY($1)
@@ -1067,13 +1075,14 @@ pub async fn claim_metadata_refreshes(
                        OR metadata_refresh_attempted_at < NOW() - INTERVAL '1 hour'))
                  OR metadata_refreshed_at < NOW() - INTERVAL '30 days'
              )
-           RETURNING identity_key"#,
+           RETURNING identity_key, image_path, image_url, primary_image_tag"#,
     )
     .bind(identity_keys)
     .fetch_all(pool)
     .await?)
 }
 
+/// Imports without a prior refresh claim can fill an empty portrait only.
 #[allow(clippy::too_many_arguments)]
 pub async fn complete_metadata_refresh(
     pool: &PgPool,
@@ -1088,9 +1097,52 @@ pub async fn complete_metadata_refresh(
     image_path: Option<&str>,
     primary_image_tag: Option<&str>,
 ) -> AppResult<()> {
-    let search_text = crate::repo::search_index::person_search_text(name);
+    let empty = PortraitSnapshot {
+        identity_key: identity_key.to_owned(),
+        ..Default::default()
+    };
+    let refresh = PersonMetadataRefresh {
+        name,
+        overview,
+        provider_ids,
+        external_urls,
+        premiere_date,
+        production_locations,
+        image_url,
+        image_path,
+        primary_image_tag,
+    };
+    complete_claimed_metadata_refresh(pool, &empty, refresh).await
+}
+
+pub struct PersonMetadataRefresh<'a> {
+    pub name: &'a str,
+    pub overview: Option<&'a str>,
+    pub provider_ids: &'a Value,
+    pub external_urls: &'a Value,
+    pub premiere_date: Option<DateTime<Utc>>,
+    pub production_locations: &'a Value,
+    pub image_url: Option<&'a str>,
+    pub image_path: Option<&'a str>,
+    pub primary_image_tag: Option<&'a str>,
+}
+
+/// Recheck the observed portrait under the row lock. An upload during the
+/// network request supersedes the artwork but leaves profile edits independent.
+pub async fn complete_claimed_metadata_refresh(
+    pool: &PgPool,
+    observed: &PortraitSnapshot,
+    refresh: PersonMetadataRefresh<'_>,
+) -> AppResult<()> {
+    let search_text = crate::repo::search_index::person_search_text(refresh.name);
     sqlx::query(
-        r#"UPDATE people SET
+        r#"WITH locked AS (
+               SELECT id, (image_path IS NOT DISTINCT FROM $12
+                       AND image_url IS NOT DISTINCT FROM $13
+                       AND primary_image_tag IS NOT DISTINCT FROM $14) AS portrait_unchanged
+               FROM people WHERE identity_key = $1 FOR UPDATE
+           )
+           UPDATE people SET
                name = $2,
                search_text = $11,
                overview = $3,
@@ -1101,24 +1153,30 @@ pub async fn complete_metadata_refresh(
                    WHEN jsonb_typeof($7) = 'array' AND jsonb_array_length($7) > 0 THEN $7
                    ELSE people.production_locations
                END,
-               image_url = COALESCE($8, people.image_url),
-               image_path = COALESCE($9, people.image_path),
-               primary_image_tag = COALESCE($10, people.primary_image_tag),
+               image_url = CASE WHEN locked.portrait_unchanged
+                   THEN COALESCE($8, people.image_url) ELSE people.image_url END,
+               image_path = CASE WHEN locked.portrait_unchanged
+                   THEN COALESCE($9, people.image_path) ELSE people.image_path END,
+               primary_image_tag = CASE WHEN locked.portrait_unchanged
+                   THEN COALESCE($10, people.primary_image_tag) ELSE people.primary_image_tag END,
                metadata_refreshed_at = NOW(),
                date_modified = NOW()
-           WHERE identity_key = $1"#,
+           FROM locked WHERE people.id = locked.id"#,
     )
-    .bind(identity_key)
-    .bind(name)
-    .bind(overview)
-    .bind(provider_ids)
-    .bind(external_urls)
-    .bind(premiere_date)
-    .bind(production_locations)
-    .bind(image_url)
-    .bind(image_path)
-    .bind(primary_image_tag)
+    .bind(&observed.identity_key)
+    .bind(refresh.name)
+    .bind(refresh.overview)
+    .bind(refresh.provider_ids)
+    .bind(refresh.external_urls)
+    .bind(refresh.premiere_date)
+    .bind(refresh.production_locations)
+    .bind(refresh.image_url)
+    .bind(refresh.image_path)
+    .bind(refresh.primary_image_tag)
     .bind(&search_text)
+    .bind(&observed.image_path)
+    .bind(&observed.image_url)
+    .bind(&observed.primary_image_tag)
     .execute(pool)
     .await?;
     Ok(())

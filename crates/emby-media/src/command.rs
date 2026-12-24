@@ -57,6 +57,8 @@ pub struct TranscodeParams {
     pub video_x264_options: Option<String>,
     /// HLS segment duration in seconds
     pub hls_segment_duration: Option<u32>,
+    /// Optional client-selected MPEG-TS PTS at the HLS seek position.
+    pub hls_timestamp_map: Option<i64>,
     /// Play session ID (used for HLS segment naming)
     pub play_session_id: Option<String>,
     /// Whether to copy timestamps from input
@@ -64,6 +66,41 @@ pub struct TranscodeParams {
 }
 
 pub const REMOTE_IO_TIMEOUT_MICROS: &str = "30000000";
+
+/// The same instant on the absolute WebVTT timeline and the 33-bit TS clock.
+/// FFmpeg input seeks and WebVTT cue times both have millisecond precision here.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HlsClock {
+    pub local_ms: u64,
+    pub mpegts: i64,
+}
+
+impl HlsClock {
+    const PTS_PER_SECOND: i64 = 90_000;
+    const PTS_WRAP: i64 = 1 << 33;
+
+    pub fn new(start_time_secs: Option<f64>, timestamp_map: Option<i64>) -> Self {
+        let local_ms = start_time_secs
+            .filter(|start| start.is_finite() && *start > 0.0)
+            .map(|start| (start * 1_000.0).round() as u64)
+            .unwrap_or_default();
+        let mpegts = timestamp_map
+            .filter(|pts| (0..Self::PTS_WRAP).contains(pts))
+            .unwrap_or_else(|| {
+                let pts = i128::from(local_ms) * i128::from(Self::PTS_PER_SECOND / 1_000);
+                (pts % i128::from(Self::PTS_WRAP)) as i64
+            });
+        Self { local_ms, mpegts }
+    }
+
+    pub fn start_time_secs(self) -> Option<f64> {
+        (self.local_ms > 0).then_some(self.local_ms as f64 / 1_000.0)
+    }
+
+    fn output_offset(self) -> String {
+        format!("{:.6}", self.mpegts as f64 / Self::PTS_PER_SECOND as f64)
+    }
+}
 
 /// Limit network reads only for supported protocols. RTMP has distinct timeout semantics.
 pub fn supports_rw_timeout(input: &str) -> bool {
@@ -218,8 +255,13 @@ pub fn build_stream_args(params: &TranscodeParams) -> Vec<String> {
 
 /// Build FFmpeg arguments for HLS segmented output.
 pub fn build_hls_args(params: &TranscodeParams, output_dir: &Path) -> Vec<String> {
+    let clock = HlsClock::new(params.start_time_secs, params.hls_timestamp_map);
     let mut args = build_stream_args(&TranscodeParams {
         container: "hls".into(),
+        start_time_secs: clock.start_time_secs(),
+        // Input -ss rebases the timestamps. Restore the presentation offset
+        // exactly once, independently of the source container's start PTS.
+        copy_timestamps: false,
         ..params.clone()
     });
 
@@ -253,7 +295,19 @@ pub fn build_hls_args(params: &TranscodeParams, output_dir: &Path) -> Vec<String
         .display()
         .to_string();
 
+    // The inner MPEG-TS muxer can independently shift negative decode
+    // timestamps (e.g. B-frames) even with zero mux delay on the HLS muxer.
     args.extend([
+        "-muxdelay".into(),
+        "0".into(),
+        "-muxpreload".into(),
+        "0".into(),
+        "-avoid_negative_ts".into(),
+        "disabled".into(),
+        "-hls_segment_options".into(),
+        "mpegts_copyts=1:avoid_negative_ts=disabled".into(),
+        "-output_ts_offset".into(),
+        clock.output_offset(),
         "-hls_time".into(),
         seg_duration.to_string(),
         "-hls_playlist_type".into(),
@@ -643,6 +697,52 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["-map", "0:a:0?"])
         );
+    }
+
+    #[test]
+    fn hls_clock_wraps_only_the_ts_timestamp() {
+        let clock = HlsClock::new(Some(96_000.125), None);
+        assert_eq!(clock.local_ms, 96_000_125);
+        assert_eq!(clock.mpegts, 8_640_011_250 - (1_i64 << 33));
+        assert_eq!(HlsClock::new(Some(f64::NAN), None), HlsClock::default());
+    }
+
+    #[test]
+    fn hls_anchors_video_pts_to_the_webvtt_clock_once() {
+        for (start, map, offset) in [
+            (None, None, "0.000000"),
+            (Some(30.0), None, "30.000000"),
+            (Some(30.0), Some(112_500), "1.250000"),
+            (Some(30.0), Some(0), "0.000000"),
+        ] {
+            let params = TranscodeParams {
+                input: "movie.mp4".into(),
+                video_codec: Some("h264".into()),
+                start_time_secs: start,
+                hls_timestamp_map: map,
+                copy_timestamps: true,
+                ..Default::default()
+            };
+            let args = build_hls_args(&params, Path::new("."));
+            let option = |flag: &str| {
+                args.windows(2)
+                    .find(|pair| pair[0] == flag)
+                    .map(|pair| pair[1].as_str())
+            };
+            assert_eq!(option("-ss"), start.map(|_| "30.000"));
+            assert_eq!(option("-muxdelay"), Some("0"));
+            assert_eq!(option("-muxpreload"), Some("0"));
+            assert_eq!(option("-avoid_negative_ts"), Some("disabled"));
+            assert_eq!(
+                option("-hls_segment_options"),
+                Some("mpegts_copyts=1:avoid_negative_ts=disabled")
+            );
+            assert_eq!(option("-output_ts_offset"), Some(offset));
+            assert!(!args.iter().any(|arg| arg == "-copyts"));
+            let direct = build_stream_args(&params);
+            assert!(direct.iter().any(|arg| arg == "-copyts"));
+            assert!(!direct.iter().any(|arg| arg == "-output_ts_offset"));
+        }
     }
 
     #[test]

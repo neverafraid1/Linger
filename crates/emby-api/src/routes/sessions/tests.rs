@@ -239,6 +239,33 @@ fn partial_queue_reports_preserve_items_and_missing_entry_ids() {
     assert_eq!(update.playlist_item_ids, ["", "73"]);
 }
 
+#[test]
+fn queue_ids_use_original_slots_and_prefer_inline_values() {
+    let report = playback_report_from_value(json!({
+        "NowPlayingQueue": [
+            null, {"Id": 101}, {}, {"Id": 102, "PlaylistItemId": "inline"},
+            false, {"Id": 101, "PlaylistItemId": null}, {"Id": null}
+        ],
+        "PlaylistItemIds": [10, 11, 12, 13, 14, 15, 16]
+    }));
+    let queue = play_queue_from_report(&report, false).unwrap();
+    assert_eq!(queue.item_ids, ["101", "102", "101"]);
+    assert_eq!(queue.playlist_item_ids, ["11", "inline", "15"]);
+}
+
+#[test]
+fn compressed_playlist_ids_do_not_shift_past_invalid_entries() {
+    for ids in [json!([41]), json!([41, 42])] {
+        let report = playback_report_from_value(json!({
+            "NowPlayingQueue": [101, null, {"Id": 102, "PlaylistItemId": 42}],
+            "PlaylistItemIds": ids
+        }));
+        let queue = play_queue_from_report(&report, false).unwrap();
+        assert_eq!(queue.item_ids, ["101", "102"]);
+        assert_eq!(queue.playlist_item_ids, ["", "42"]);
+    }
+}
+
 fn playback_snapshot(item_id: i64, ps: Option<&str>) -> PlaybackRuntimeSnapshot {
     PlaybackRuntimeSnapshot {
         item_id,
@@ -307,10 +334,12 @@ fn snapshot_selection_preserves_last_position_until_completion() {
     use PlaybackReportKind::*;
     let now = Instant::now();
     let mut runtime = playback_snapshot(101, Some("p"));
-    runtime.accept_position(Some(7_200_000_000));
-    runtime.accept_position(Some(4_200_000_000));
-    runtime.accept_position(None);
-    runtime.accept_position(Some(0));
+    let seek_at = chrono::Utc::now();
+    let later = seek_at + chrono::Duration::seconds(1);
+    runtime.accept_position(Some(7_200_000_000), seek_at - chrono::Duration::seconds(1));
+    runtime.accept_position(Some(4_200_000_000), seek_at);
+    runtime.accept_position(None, later);
+    runtime.accept_position(Some(0), later);
     runtime.media_source_id = Some("version1".into());
     let mut session = PlaybackSessionRuntime::default();
     session.activate(runtime, now);
@@ -318,7 +347,7 @@ fn snapshot_selection_preserves_last_position_until_completion() {
     for _ in 0..2 {
         let target = session.target(Stop, None, Some("p"), now).unwrap();
         let snapshot = target.cached.unwrap();
-        assert_eq!(snapshot.last_position_ticks, Some(4_200_000_000));
+        assert_eq!(snapshot.last_position, Some((4_200_000_000, seek_at)));
     }
     for first_completion in [true, false] {
         let target = session
@@ -327,7 +356,9 @@ fn snapshot_selection_preserves_last_position_until_completion() {
         let mut snapshot = target.cached.unwrap();
         assert_eq!(snapshot.media_source_id.as_deref(), Some("version1"));
         assert_eq!(snapshot.complete(), first_completion);
-        assert_eq!(snapshot.last_position_ticks, None);
+        snapshot.accept_position(Some(4_200_000_000), later);
+        assert!(snapshot.completed);
+        assert_eq!(snapshot.last_position, None);
         session.activate(snapshot, now);
     }
 }

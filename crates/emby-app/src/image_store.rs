@@ -28,7 +28,7 @@ impl ImageStoreContext for AppState {
     }
 
     async fn validate_image(&self, body: &[u8]) -> AppResult<ImageDimensions> {
-        validate_and_measure_image(body).await
+        validate_and_measure_image(body, ()).await
     }
 }
 
@@ -55,12 +55,27 @@ pub fn canonical_image_type(image_type: &str) -> String {
     }
 }
 
-pub async fn validate_and_measure_image(body: &[u8]) -> AppResult<ImageDimensions> {
+/// Dropping the request detaches a blocking task. Its decode slot must stay
+/// occupied until the worker has released the image buffers.
+pub fn spawn_image_task<T: Send + 'static>(
+    permit: impl Send + 'static,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+}
+
+pub async fn validate_and_measure_image(
+    body: &[u8],
+    permit: impl Send + 'static,
+) -> AppResult<ImageDimensions> {
     if body.is_empty() {
         return Err(AppError::ValidationError("Image payload is empty".into()));
     }
     let image_body = body.to_vec();
-    let decoded = tokio::task::spawn_blocking(move || {
+    let decoded = spawn_image_task(permit, move || {
         decode_image_with_limits(&image_body).map(|image| image.dimensions())
     })
     .await

@@ -128,6 +128,28 @@ impl PlaybackClient {
     }
 }
 
+/// Only a new Start may reassign an active instance. An administrator can
+/// omit the delegated user on continuations, including an empty Stop.
+fn bind_playback_user(
+    target: &mut PlaybackTarget,
+    kind: PlaybackReportKind,
+    user: Option<Uuid>,
+    inherit: bool,
+) -> AppResult<Option<Uuid>> {
+    if kind == PlaybackReportKind::Start {
+        target.cached = target
+            .cached
+            .take()
+            .filter(|active| active.playback_user() == user && !active.completed);
+        return Ok(user);
+    }
+    match &target.cached {
+        None => Ok(user),
+        Some(active) if inherit || active.playback_user() == user => Ok(active.playback_user()),
+        Some(_) => Err(AppError::NotFound("Playback session not found".into())),
+    }
+}
+
 /// Refreshing the physical version never resets instance-level state such
 /// as completion delivery or the last resume point.
 async fn resolve_runtime(
@@ -145,7 +167,10 @@ async fn resolve_runtime(
     let reuse = cached.as_ref().is_some_and(|snapshot| {
         source.is_none_or(|id| snapshot.media_source_id.as_deref() == Some(id))
     });
-    let mut runtime = cached.unwrap_or_default();
+    let mut runtime = cached.unwrap_or_else(|| PlaybackRuntimeSnapshot {
+        user_id: user_id.unwrap_or_default(),
+        ..Default::default()
+    });
     if !reuse {
         let item = resolve_playback_media_item(state, user_id, item_id, source).await?;
         runtime.item_id = item_id;
@@ -166,12 +191,12 @@ async fn resolve_runtime(
 async fn apply_playback_started(
     state: &ApiState,
     auth: &AuthenticatedUser,
-    playback_user: Option<Uuid>,
     mut runtime: PlaybackRuntimeSnapshot,
     report: &PlaybackProgressInfo,
     client: PlaybackClient,
     occurred_at: DateTime<Utc>,
 ) -> AppResult<()> {
+    let playback_user = runtime.playback_user();
     let item_id = runtime.item_id;
     let position_ticks = report.position_ticks;
     emby_db::repo::sessions::update_now_playing(
@@ -198,7 +223,7 @@ async fn apply_playback_started(
         &auth.device_id,
         Some(resolved_item_id),
     );
-    runtime.accept_position(position_ticks);
+    runtime.accept_position(position_ticks, occurred_at);
     state.cache_playback_runtime(&auth.session_id, runtime);
     update_playback_runtime_state(state, &auth.session_id, report, true).await?;
     state.invalidate_active_sessions_snapshot();
@@ -259,12 +284,12 @@ async fn apply_playback_started(
 async fn emit_progress_runtime_and_events(
     state: &ApiState,
     auth: &AuthenticatedUser,
-    playback_user: Option<Uuid>,
     runtime: &PlaybackRuntimeSnapshot,
     report: &PlaybackProgressInfo,
     client: PlaybackClient,
     occurred_at: DateTime<Utc>,
 ) -> AppResult<()> {
+    let playback_user = runtime.playback_user();
     let item_id = runtime.resolved_item_id;
     let pause_transition =
         update_playback_runtime_state(state, &auth.session_id, report, false).await?;
@@ -317,8 +342,7 @@ async fn emit_progress_runtime_and_events(
                 media_source_id: report.media_source_id.clone(),
             });
         if let Some(user_id) = playback_user
-            && report.played_to_completion != Some(true)
-            && !runtime.scrobble_completion_sent
+            && !runtime.completed
         {
             let scrobble_kind = match transition {
                 PauseTransition::Paused => emby_core::scrobble::ScrobblePlaybackKind::Pause,
@@ -346,20 +370,25 @@ async fn emit_progress_runtime_and_events(
 async fn apply_playback_stopped(
     state: &ApiState,
     auth: &AuthenticatedUser,
-    playback_user: Option<Uuid>,
     runtime: PlaybackRuntimeSnapshot,
     report: &PlaybackProgressInfo,
     occurred_at: DateTime<Utc>,
 ) -> AppResult<()> {
+    let playback_user = runtime.playback_user();
     let item_id = runtime.item_id;
-    let position_ticks = if report.played_to_completion == Some(true) {
-        report.position_ticks
-    } else {
-        report.position_ticks.or(runtime.last_position_ticks)
+    // A cached seek is the original observation, even if Stop arrives after
+    // a manual reset. An explicit completion is a new observation.
+    let (position_ticks, reported_at) = match (report.position_ticks, report.played_to_completion) {
+        (None, None | Some(false)) => runtime
+            .last_position
+            .map_or((None, occurred_at), |(ticks, at)| (Some(ticks), at)),
+        (position, _) => (position, occurred_at),
     };
     // The asynchronous writer only accepts positions for the active item.
     // Commit the final position before clearing that predicate.
-    if let Some(user_id) = playback_user {
+    if !runtime.completed
+        && let Some(user_id) = playback_user
+    {
         emby_db::repo::playstate::record_playback_progress(
             &state.db,
             user_id,
@@ -367,10 +396,12 @@ async fn apply_playback_stopped(
             position_ticks.unwrap_or(0),
             runtime.run_time_ticks,
             report.played_to_completion,
-            occurred_at,
+            reported_at,
         )
         .await?;
         state.invalidate_user_media_read_cache(user_id).await;
+    }
+    if let Some(user_id) = playback_user {
         activity::record_playback_event(state, auth, user_id, item_id, false).await?;
     }
     if emby_db::repo::sessions::clear_now_playing_if_matches(
@@ -404,7 +435,7 @@ async fn apply_playback_stopped(
         runtime.play_session_id.clone(),
         runtime.item_path,
     );
-    let played_to_completion = runtime.scrobble_completion_sent
+    let played_to_completion = runtime.completed
         || emby_db::repo::playstate::is_played_to_completion(
             position_ticks.unwrap_or(0),
             runtime.run_time_ticks,
@@ -436,7 +467,7 @@ async fn apply_playback_stopped(
                 occurred_at,
             });
     }
-    if !runtime.scrobble_completion_sent
+    if !runtime.completed
         && let Some(user_id) = playback_user
     {
         state
@@ -473,21 +504,30 @@ fn queue_progress(state: &ApiState, update: PlaybackProgressUpdate) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn apply_playback_progress(
+async fn persist_playback_progress(
     state: &ApiState,
     auth: &AuthenticatedUser,
-    playback_user: Option<Uuid>,
-    mut runtime: PlaybackRuntimeSnapshot,
+    runtime: &mut PlaybackRuntimeSnapshot,
     report: &PlaybackProgressInfo,
-    client: PlaybackClient,
     occurred_at: DateTime<Utc>,
     legacy: bool,
     starting: bool,
 ) -> AppResult<()> {
+    // A terminal instance can still send heartbeats while the player closes.
+    // Never queue another resume write or replay the completion.
+    if runtime.completed {
+        return Ok(());
+    }
     let pos = report.position_ticks.unwrap_or(0);
-    let completed = report.played_to_completion == Some(true);
-    if legacy || starting {
+    let completed = emby_db::repo::playstate::is_played_to_completion(
+        pos,
+        runtime.run_time_ticks,
+        report.played_to_completion,
+    );
+    // The batch writer requires sessions.user_id to match the playback user.
+    // Delegated reports must persist directly, just like legacy reports.
+    let direct = legacy || (pos > 0 && runtime.user_id != auth.user_id);
+    if direct || starting {
         emby_db::repo::sessions::update_now_playing(
             &state.db,
             &auth.session_id,
@@ -496,10 +536,9 @@ async fn apply_playback_progress(
         )
         .await?;
     }
-    // Legacy reports and completion are durable even if the lossy position
-    // channel is full. Ordinary time updates stay off the database hot path.
-    if (legacy || completed)
-        && let Some(user_id) = playback_user
+    // Completion is durable even if the lossy position channel is full.
+    if (direct || completed)
+        && let Some(user_id) = runtime.playback_user()
     {
         emby_db::repo::playstate::record_playback_progress(
             &state.db,
@@ -517,7 +556,7 @@ async fn apply_playback_progress(
             state,
             PlaybackProgressUpdate {
                 session_id: auth.session_id.clone(),
-                user_id: playback_user.unwrap_or(Uuid::nil()),
+                user_id: runtime.user_id,
                 item_id: runtime.item_id,
                 position_ticks: pos,
                 run_time_ticks: runtime.run_time_ticks,
@@ -527,10 +566,10 @@ async fn apply_playback_progress(
         );
     }
 
-    runtime.accept_position(report.position_ticks);
+    runtime.accept_position(report.position_ticks, occurred_at);
     if completed
-        && let Some(user_id) = playback_user
         && runtime.complete()
+        && let Some(user_id) = runtime.playback_user()
     {
         state
             .inner
@@ -546,7 +585,6 @@ async fn apply_playback_progress(
                 played_to_completion: true,
             });
     }
-    state.cache_playback_runtime(&auth.session_id, runtime.clone());
     trigger_clouddrive_prefetch_progress(
         state,
         &auth.session_id,
@@ -555,16 +593,7 @@ async fn apply_playback_progress(
         pos,
         runtime.run_time_ticks,
     );
-    emit_progress_runtime_and_events(
-        state,
-        auth,
-        playback_user,
-        &runtime,
-        report,
-        client,
-        occurred_at,
-    )
-    .await
+    Ok(())
 }
 
 /// Both endpoint families use the same lifecycle lock and selection rules.
@@ -578,6 +607,7 @@ async fn handle_playback_report(
     legacy_path: Option<(String, String)>,
     client: PlaybackClient,
 ) -> AppResult<StatusCode> {
+    let occurred_at = Utc::now();
     let Some(body) = parse_playback_body(body) else {
         return Ok(StatusCode::NO_CONTENT);
     };
@@ -612,8 +642,7 @@ async fn handle_playback_report(
     };
     let lifecycle_lock = state.playback_lifecycle_lock(&auth.session_id);
     let _lifecycle_guard = lifecycle_lock.lock().await;
-    let occurred_at = Utc::now();
-    let Some(target) = state.playback_target(
+    let Some(mut target) = state.playback_target(
         &auth.session_id,
         kind,
         item_id,
@@ -621,6 +650,12 @@ async fn handle_playback_report(
     ) else {
         return Ok(StatusCode::NO_CONTENT);
     };
+    let playback_user = bind_playback_user(
+        &mut target,
+        kind,
+        playback_user,
+        auth.is_admin && !legacy && query.user_id.is_none(),
+    )?;
     tracing::debug!(
         ?kind,
         item_id = target.item_id,
@@ -632,40 +667,31 @@ async fn handle_playback_report(
     let reauthorize = legacy
         || kind == PlaybackReportKind::Start
         || (kind == PlaybackReportKind::Stop && item_id.is_some());
-    let runtime = resolve_runtime(state, playback_user, target, &report, reauthorize).await?;
+    let mut runtime = resolve_runtime(state, playback_user, target, &report, reauthorize).await?;
     match kind {
         PlaybackReportKind::Start => {
             if !legacy {
                 report.position_ticks.get_or_insert(0);
             }
-            apply_playback_started(
-                state,
-                auth,
-                playback_user,
-                runtime,
-                &report,
-                client,
-                occurred_at,
-            )
-            .await?;
+            apply_playback_started(state, auth, runtime, &report, client, occurred_at).await?;
         }
         PlaybackReportKind::Progress | PlaybackReportKind::Completion => {
-            apply_playback_progress(
+            persist_playback_progress(
                 state,
                 auth,
-                playback_user,
-                runtime,
+                &mut runtime,
                 &report,
-                client,
                 occurred_at,
                 legacy,
                 starting,
             )
             .await?;
+            state.cache_playback_runtime(&auth.session_id, runtime.clone());
+            emit_progress_runtime_and_events(state, auth, &runtime, &report, client, occurred_at)
+                .await?;
         }
         PlaybackReportKind::Stop => {
-            apply_playback_stopped(state, auth, playback_user, runtime, &report, occurred_at)
-                .await?;
+            apply_playback_stopped(state, auth, runtime, &report, occurred_at).await?;
         }
     }
     Ok(StatusCode::NO_CONTENT)

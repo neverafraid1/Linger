@@ -1343,9 +1343,40 @@ async fn nested_mount_requires_its_own_sentinel_and_media() -> anyhow::Result<()
             .await
             .is_ok()
     );
-    assert!(!root_contains_media(&nested).await?);
+    let options = discovery_options(&json!({}));
+    assert!(!root_contains_media(&nested, &options).await?);
     tokio::fs::write(nested.join("empty/movie.mkv"), b"video").await?;
-    assert!(root_contains_media(&nested).await?);
+    assert!(root_contains_media(&nested, &options).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_probe_only_counts_discoverable_media() -> anyhow::Result<()> {
+    let temp = tokio::task::spawn_blocking(tempfile::tempdir).await??;
+    let root = temp.path();
+    let options = discovery_options(&json!({
+        "IgnoreHiddenFiles": true,
+        "IgnoreFileExtensions": [" .Mp4 "],
+        "SampleIgnoreSize": 8,
+    }));
+    tokio::fs::create_dir(root.join(".private")).await?;
+    tokio::fs::create_dir(root.join("Sample")).await?;
+    for name in [
+        "ignored.MP4",
+        ".hidden.mkv",
+        ".private/hidden.mkv",
+        "movie-sample.mkv",
+        "Sample/clip.mkv",
+    ] {
+        tokio::fs::write(root.join(name), b"tiny").await?;
+    }
+    assert!(!root_contains_media(root, &options).await?);
+    let clip = root.join("Sample/clip.mkv");
+    tokio::fs::write(&clip, b"12345678").await?;
+    assert!(root_contains_media(root, &options).await?);
+    tokio::fs::remove_file(clip).await?;
+    tokio::fs::write(root.join("Sample/clip.strm"), b"url").await?;
+    assert!(root_contains_media(root, &options).await?);
     Ok(())
 }
 
@@ -2212,6 +2243,180 @@ async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> any
     assert!(old.is_none());
     libraries::delete(&state.db, movie.library_id).await?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn native_media_to_non_media_rename_uses_filtered_delete_protection() -> anyhow::Result<()> {
+    let (temp, state) = mount_test_state().await?;
+    let root = temp.path().join("Movies");
+    let from = root.join("movie.mkv");
+    let to = root.join("movie.mkv.bak");
+    let keeper = root.join("keeper.mkv");
+    let options = json!({
+        "IgnoreHiddenFiles": true,
+        "IgnoreFileExtensions": ["mp4"],
+        "SampleIgnoreSize": 100,
+    });
+    // Keep two indexed rows so the independent last-item guard cannot
+    // mask a false positive in the root probe.
+    let paths = [from.clone(), keeper.clone()];
+    let id = seed_mount_test_library_and_movies(&state.db, &root, &options, &paths).await?;
+    tokio::fs::rename(&from, &to).await?;
+    tokio::fs::remove_file(&keeper).await?;
+    for name in ["ignored.mp4", ".hidden.mkv", "sample.mkv"] {
+        tokio::fs::write(root.join(name), b"tiny").await?;
+    }
+    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut retries = std::collections::VecDeque::new();
+    for populated in [false, true] {
+        if populated {
+            tokio::fs::write(&keeper, b"video").await?;
+        }
+        handle_renamed_fs_event(
+            &state,
+            id,
+            &from,
+            &to,
+            &pending,
+            &tokio::sync::Notify::new(),
+            &tx,
+            &mut retries,
+            &protection,
+            &mut std::time::Instant::now(),
+        )
+        .await;
+        let row = items::get_by_path_in_library(&state.db, id, &from.to_string_lossy()).await?;
+        assert_eq!(row.is_none(), populated);
+        assert_eq!(rx.try_recv().is_ok(), populated);
+        assert!(retries.is_empty());
+        assert!(take_scan_request(&pending).await.is_none());
+    }
+    libraries::delete(&state.db, id).await?;
+    Ok(())
+}
+
+// The walker takes one FIFO permit per directory and releases it after the
+// listing. Hand the first permit to the waiting walker, then queue directly
+// behind it on this single-threaded runtime to hold B until the move is queued.
+async fn pause_after_first_directory(
+    io: &tokio::sync::Semaphore,
+) -> anyhow::Result<tokio::sync::SemaphorePermit<'_>> {
+    loop {
+        io.add_permits(1);
+        match io.try_acquire() {
+            Ok(unclaimed) => unclaimed.forget(),
+            Err(tokio::sync::TryAcquireError::NoPermits) => break,
+            Err(error) => return Err(error.into()),
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(io.acquire().await?)
+}
+
+async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Result<()> {
+    let (temp, mut state) = mount_test_state().await?;
+    let roots = ["A", "B", "C"].map(|name| temp.path().join(name));
+    let movie = SubtitleTestMovie::seed(&state, &roots[1]).await?;
+    let id = movie.library_id;
+    let to = temp
+        .path()
+        .join(destination)
+        .join(movie.path.file_name().unwrap());
+    for (index, root) in roots.iter().enumerate() {
+        tokio::fs::create_dir_all(root).await?;
+        tokio::fs::write(root.join(format!("Keeper {index}.mkv")), b"video").await?;
+    }
+    libraries::update(&state.db, id, None, Some(&json!(roots)), None).await?;
+    // An unrelated missing row proves a full scan actually reconciled.
+    let removed = roots[1].join("Removed (2024).mkv");
+    tokio::fs::write(&removed, b"video").await?;
+    run_library_scan(&state, Some(id), None, true, false, None, None).await?;
+    assert_eq!(count_library_physical_versions(&state.db, id).await?, 5);
+    tokio::fs::remove_file(&removed).await?;
+
+    state.io_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+    let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let changed = incremental.then(|| HashSet::from(roots));
+    let scan = run_library_scan(
+        &state,
+        Some(id),
+        changed.as_ref(),
+        true,
+        false,
+        None,
+        Some(&protection),
+    );
+    let rename = async {
+        let pause = pause_after_first_directory(&state.io_semaphore).await?;
+        assert!(state.library_scan_lock(id).try_lock().is_err());
+        tokio::fs::rename(&movie.path, &to).await?;
+        let (tx, mut rx) = mpsc::channel(2);
+        let notify = tokio::sync::Notify::new();
+        let mut retries = std::collections::VecDeque::new();
+        let mut warning = std::time::Instant::now();
+        let mut migration = Box::pin(handle_renamed_fs_event(
+            &state,
+            id,
+            &movie.path,
+            &to,
+            &pending,
+            &notify,
+            &tx,
+            &mut retries,
+            &protection,
+            &mut warning,
+        ));
+        assert!(futures_util::poll!(&mut migration).is_pending());
+        assert!(protection.lock().unwrap().pending_renames.contains_key(&id));
+        drop(pause);
+        migration.await;
+        assert!(retries.is_empty() && rx.try_recv().is_err());
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::try_join!(scan, rename)
+    })
+    .await??;
+    assert!(protection.lock().unwrap().pending_renames.is_empty());
+    movie.assert_preserved(&state, &to, None).await?;
+    let original =
+        items::get_by_path_in_library(&state.db, id, &movie.path.to_string_lossy()).await?;
+    assert!(original.is_none());
+    let stale = items::get_by_path_in_library(&state.db, id, &removed.to_string_lossy()).await?;
+    assert_eq!(stale.is_some(), incremental);
+    let request = take_scan_request(&pending).await.unwrap();
+    let paths = request.incremental_paths.unwrap();
+    assert!(paths.contains(&to));
+    run_library_scan(
+        &state,
+        Some(id),
+        Some(&paths),
+        true,
+        false,
+        None,
+        Some(&protection),
+    )
+    .await?;
+    movie.assert_preserved(&state, &to, None).await?;
+    libraries::delete(&state.db, id).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn full_scan_preserves_rename_into_already_scanned_directory() -> anyhow::Result<()> {
+    move_during_scan("A", false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn full_and_incremental_scans_defer_pending_rename_destination() -> anyhow::Result<()> {
+    move_during_scan("C", false).await?;
+    move_during_scan("C", true).await
 }
 
 #[tokio::test]

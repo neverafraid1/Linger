@@ -287,6 +287,21 @@ pub(super) fn configured_source_priority(
 
 pub(super) type ManualProviderIds = std::collections::BTreeMap<&'static str, String>;
 
+fn normalize_manual_id(provider: &str, id: &str) -> AppResult<String> {
+    let invalid = || AppError::ValidationError(format!("Invalid {provider} ID"));
+    if provider != "Imdb" {
+        return emby_metadata::merge::is_numeric_provider_id(id)
+            .then(|| id.trim_start_matches('0').to_owned())
+            .ok_or_else(invalid);
+    }
+    let normalized = id.to_ascii_lowercase();
+    let digits = normalized.strip_prefix("tt").ok_or_else(invalid)?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    Ok(normalized)
+}
+
 /// Only direct identities trusted by the canonical resolver can authorize a
 /// reset. Auxiliary keys such as TmdbSeries cannot identify an item alone.
 pub(super) fn normalize_manual_identification_provider_ids(
@@ -304,13 +319,25 @@ pub(super) fn normalize_manual_identification_provider_ids(
             .ok_or_else(|| {
                 AppError::ValidationError("ProviderIds values must be non-empty strings".into())
             })?;
-        let Some(provider) = ["Tmdb", "Tvdb", "Imdb"]
-            .into_iter()
-            .find(|name| key.trim().eq_ignore_ascii_case(name))
-        else {
+        let Some(provider) = [
+            "Tmdb",
+            "Tvdb",
+            "Imdb",
+            "TmdbCollection",
+            "TmdbSeries",
+            "TvdbSeries",
+            "TvdbPerson",
+            "Douban",
+        ]
+        .into_iter()
+        .find(|name| key.trim().eq_ignore_ascii_case(name)) else {
             continue;
         };
-        if normalized.insert(provider, id.to_owned()).is_some() {
+        let id = normalize_manual_id(provider, id)?;
+        if !matches!(provider, "Tmdb" | "Tvdb" | "Imdb" | "TmdbCollection") {
+            continue;
+        }
+        if normalized.insert(provider, id).is_some() {
             return Err(AppError::ValidationError(format!(
                 "Duplicate {provider} ID"
             )));
@@ -318,10 +345,37 @@ pub(super) fn normalize_manual_identification_provider_ids(
     }
     if normalized.is_empty() {
         return Err(AppError::ValidationError(
-            "ProviderIds must include a Tmdb, Tvdb or Imdb ID".into(),
+            "ProviderIds must include a supported direct ID".into(),
         ));
     }
     Ok(normalized)
+}
+
+/// The collection fetcher uses Tmdb on disk. A collection ID cannot
+/// authorize an item reset, even when the client supplies a valid number.
+pub(super) fn manual_ids_for_target(
+    mut ids: ManualProviderIds,
+    collection: bool,
+) -> AppResult<ManualProviderIds> {
+    let collection_id = ids.remove("TmdbCollection");
+    if !collection {
+        return (!ids.is_empty()).then_some(ids).ok_or_else(|| {
+            AppError::ValidationError("A Tmdb, Tvdb or Imdb item ID is required".into())
+        });
+    }
+    match (ids.get("Tmdb"), collection_id) {
+        (Some(id), Some(alias)) if *id != alias => Err(AppError::ValidationError(
+            "Conflicting collection IDs".into(),
+        )),
+        (Some(_), _) => Ok(ids),
+        (None, Some(id)) => {
+            ids.insert("Tmdb", id);
+            Ok(ids)
+        }
+        (None, None) => Err(AppError::ValidationError(
+            "A Tmdb collection ID is required".into(),
+        )),
+    }
 }
 
 pub(super) async fn apply_search_result(
@@ -344,7 +398,9 @@ pub(super) async fn apply_search_result(
     let Some(refresh_claim) = state.try_claim_metadata_refresh(item_id) else {
         return Ok(StatusCode::CONFLICT);
     };
-    match emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
+    let collection = emby_db::repo::collections::get_by_id(&state.db, item_id).await?;
+    let provider_ids = manual_ids_for_target(provider_ids, collection.is_some())?;
+    match collection {
         Some(collection) if collection.is_locked => return Ok(StatusCode::NO_CONTENT),
         Some(mut collection) => {
             collection.provider_ids = json!(provider_ids);
@@ -564,9 +620,11 @@ pub(super) fn series_search_ids_for_child_fields(
     provider_ids: &ManualProviderIds,
 ) -> AppResult<Value> {
     let suffix = match (item_type, parent_index_number, index_number) {
-        ("Season", _, Some(season)) => format!(":{season}"),
-        ("Episode", Some(season), Some(episode)) => format!(":{season}:{episode}"),
-        ("Season", _, None) => {
+        ("Season", _, Some(season)) if season >= 0 => format!(":{season}"),
+        ("Episode", Some(season), Some(episode)) if season >= 0 && episode > 0 => {
+            format!(":{season}:{episode}")
+        }
+        ("Season", _, _) => {
             return Err(AppError::ValidationError(
                 "A season number is required to apply a series search result to a season".into(),
             ));

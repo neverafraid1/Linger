@@ -89,6 +89,22 @@ fn manual_identification_requires_usable_direct_provider_ids() {
         json!({}),
         json!({ "Tmdb": "" }),
         json!({ "Tmdb": "   " }),
+        json!({ "Tmdb": "abc" }),
+        json!({ "Tmdb": "-1" }),
+        json!({ "Tmdb": "0" }),
+        json!({ "Tmdb": "12:abc" }),
+        json!({ "Tmdb": "42:1:2" }),
+        json!({ "Tvdb": "42:1" }),
+        json!({ "Tvdb": "１２" }),
+        json!({ "Tvdb": "+12" }),
+        json!({ "TmdbCollection": "000" }),
+        json!({ "Tmdb": "123", "TmdbCollection": "abc" }),
+        json!({ "Tmdb": "123", "Tvdb": "-2" }),
+        json!({ "Tmdb": "123", "TmdbSeries": "abc" }),
+        json!({ "Imdb": "nm123" }),
+        json!({ "Imdb": "tt" }),
+        json!({ "Imdb": "tt12x" }),
+        json!({ "Imdb": "tt１２" }),
         json!({ "Unsupported": "123" }),
         json!({ "TmdbSeries": "123" }),
         json!({ "Tmdb": 123 }),
@@ -111,14 +127,32 @@ fn manual_identification_normalizes_only_trusted_direct_ids() {
     let ids = normalize_manual_identification_provider_ids(&json!({
         " TMDB ": " 79277 ",
         "tvdb": "273361",
-        "IMDB": " tt1368471 ",
+        "IMDB": " TT01368471 ",
         "Unsupported": "123"
     }))
     .unwrap();
     assert_eq!(
         json!(ids),
-        json!({ "Tmdb": "79277", "Tvdb": "273361", "Imdb": "tt1368471" })
+        json!({ "Tmdb": "79277", "Tvdb": "273361", "Imdb": "tt01368471" })
     );
+}
+
+#[test]
+fn collection_id_only_authorizes_a_collection_lookup() {
+    let ids = normalize_manual_identification_provider_ids(&json!({
+        "tmdbcollection": " 0042 "
+    }))
+    .unwrap();
+    assert!(manual_ids_for_target(ids.clone(), false).is_err());
+    assert_eq!(
+        json!(manual_ids_for_target(ids, true).unwrap()),
+        json!({"Tmdb": "42"})
+    );
+    let conflicting = normalize_manual_identification_provider_ids(&json!({
+        "TmdbCollection": "42", "Tmdb": "43"
+    }))
+    .unwrap();
+    assert!(manual_ids_for_target(conflicting, true).is_err());
 }
 
 #[test]
@@ -126,6 +160,9 @@ fn series_search_result_requires_complete_child_numbering() {
     let ids = normalize_manual_identification_provider_ids(&json!({ "Tmdb": "42" })).unwrap();
     for (kind, season, index) in [
         ("Season", None, None),
+        ("Season", None, Some(-1)),
+        ("Episode", Some(-1), Some(2)),
+        ("Episode", Some(1), Some(0)),
         ("Episode", None, None),
         ("Episode", Some(1), None),
         ("Episode", None, Some(2)),

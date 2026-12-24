@@ -253,22 +253,31 @@ pub(super) fn restore_item_credits(
 ) -> AppResult<Value> {
     let mut originals = Vec::new();
     let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut fallbacks = HashMap::new();
     for original in stored.as_array().into_iter().flatten() {
         let credit = StoredCredit::new(item_type, original);
-        let id = original["Id"].as_str().map(str::trim);
-        let wire = credit.projected.as_ref().and_then(|p| p.id.as_deref());
-        if let (Some(id), Some(wire)) = (id, wire)
-            && wire != id
-            && wire.starts_with("person-")
+        if let Some(id) = original["Id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
         {
-            fallbacks.insert(wire.to_owned(), id);
-        }
-        if let Some(id) = id {
             by_id.entry(id).or_default().push(originals.len());
         }
         originals.push(Some(credit));
     }
+
+    // GET may have preceded projection of the decimal PublicId. Recreate
+    // its fallback once per identity, including currently hidden credits.
+    let fallbacks = by_id
+        .keys()
+        .filter_map(|&id| {
+            let mut unprojected = BaseItemPerson {
+                id: Some(id.to_owned()),
+                ..Default::default()
+            };
+            emby_app::item_dto::rewrite_person_public_id(&mut unprojected);
+            Some((unprojected.id?, id))
+        })
+        .collect();
 
     let mut result = Vec::with_capacity(incoming.len());
     for entry in incoming {

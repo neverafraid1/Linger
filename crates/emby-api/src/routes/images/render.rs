@@ -352,14 +352,9 @@ pub(super) async fn render_and_cache(
     cache_path: &FsPath,
     render: impl FnOnce() -> Result<(Vec<u8>, String), image::ImageError> + Send + 'static,
 ) -> Result<(Vec<u8>, String), image::ImageError> {
-    // Cancelling the request drops the JoinHandle, but a running blocking
-    // task keeps consuming CPU and memory until the renderer returns.
-    let rendered = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        render()
-    })
-    .await
-    .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))??;
+    let rendered = emby_app::image_store::spawn_image_task(permit, render)
+        .await
+        .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))??;
 
     write_rendered_cache_file(cache_path, &rendered.0).await;
     Ok(rendered)

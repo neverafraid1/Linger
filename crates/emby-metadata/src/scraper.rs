@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::images::{StoredImageBlob, download_image};
 use crate::merge::{
-    IdentityMatch, TRUSTED_PROVIDERS, compare_identity, insert_provider_id, merge,
+    HierarchyLookup, IdentityMatch, TRUSTED_PROVIDERS, compare_identity, insert_provider_id, merge,
     merge_provider_ids,
 };
 use crate::provider::{
@@ -39,7 +39,10 @@ use emby_db::repo::{
         canonical_hierarchy_version_id, entity_id_for_version,
         find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy, update_metadata,
     },
-    people::{PersonStub, claim_metadata_refreshes, complete_metadata_refresh, upsert_stubs},
+    people::{
+        PersonMetadataRefresh, PersonStub, PortraitSnapshot, claim_metadata_refreshes,
+        complete_claimed_metadata_refresh, upsert_stubs,
+    },
 };
 use emby_scanner::nfo::{NfoMetadata, parse_file};
 use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo};
@@ -591,7 +594,14 @@ impl LocalNfoReadOutcome {
     async fn read(path: &Path) -> Self {
         match parse_file(path).await {
             Ok(metadata) => Self::Loaded(Box::new(metadata)),
-            Err(AppError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Opening follows symlinks. Only a missing directory entry is safe
+            // to replace with an automatically generated sidecar.
+            Err(AppError::IoError(error))
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && tokio::fs::symlink_metadata(path)
+                        .await
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
                 Self::Absent
             }
             Err(error) => Self::Failed {
@@ -680,10 +690,33 @@ async fn save_local_nfo(path: Option<&Path>, merged: &MetadataResult, item_type:
 /// reset discards the entire old identity, including its other aliases.
 struct IdentityResolution {
     ids: HashMap<String, String>,
+    hierarchy: HashMap<&'static str, HierarchyLookup>,
     replace_stored: bool,
 }
 
 impl IdentityResolution {
+    fn take_hierarchy(
+        ids: &mut HashMap<String, String>,
+        item_type: &str,
+    ) -> HashMap<&'static str, HierarchyLookup> {
+        let media_type = match item_type {
+            "Season" => MediaType::Season,
+            "Episode" => MediaType::Episode,
+            _ => return HashMap::new(),
+        };
+        let mut hierarchy = HashMap::new();
+        for provider in ["Tmdb", "Tvdb"] {
+            if let Some(key) = ids
+                .get(provider)
+                .and_then(|id| HierarchyLookup::parse(id, media_type))
+            {
+                ids.remove(provider);
+                hierarchy.insert(provider, key);
+            }
+        }
+        hierarchy
+    }
+
     fn new(
         stored: &serde_json::Value,
         nfo: Option<&MetadataResult>,
@@ -695,14 +728,18 @@ impl IdentityResolution {
         if let Some(nfo) = nfo {
             merge_provider_ids(&mut ids, &nfo.provider_ids);
         }
-        let stored = provider_ids_json_to_map(stored);
+        let mut stored = provider_ids_json_to_map(stored);
+        let mut hierarchy = Self::take_hierarchy(&mut stored, item_type);
         let replace_stored = options.force_title_search
             || compare_identity(&stored, &ids) == IdentityMatch::Conflict;
-        if !replace_stored {
+        if replace_stored {
+            hierarchy.clear();
+        } else {
             merge_provider_ids(&mut ids, &stored);
         }
         let mut identity = Self {
             ids,
+            hierarchy,
             replace_stored,
         };
         if options.read_local_metadata
@@ -718,9 +755,16 @@ impl IdentityResolution {
     }
 
     fn is_anchored(&self) -> bool {
-        TRUSTED_PROVIDERS
-            .iter()
-            .any(|key| self.ids.contains_key(*key))
+        !self.hierarchy.is_empty()
+            || TRUSTED_PROVIDERS
+                .iter()
+                .any(|key| self.ids.contains_key(*key))
+    }
+
+    fn replaces_bindings(&self) -> bool {
+        // Promoting even a secondary ID must replace its old normalized
+        // binding. An enrichment-only write would reject it as a conflict.
+        self.replace_stored || self.hierarchy.keys().any(|key| self.ids.contains_key(*key))
     }
 
     // Series IDs come exclusively from the accepted identity. Only child
@@ -730,20 +774,41 @@ impl IdentityResolution {
         pool: &PgPool,
         item_id: i64,
         media_type: MediaType,
-        provider: &str,
-    ) -> anyhow::Result<Option<String>> {
-        if let Some(id) = self.ids.get(provider)
-            && (provider != "Tmdb" || tmdb_id_matches_media_type(id, media_type))
-        {
-            return Ok(Some(id.clone()));
+        provider: &'static str,
+    ) -> anyhow::Result<Option<ProviderLookup>> {
+        if let Some(key) = self.hierarchy.get(provider) {
+            return Ok(Some(ProviderLookup::Hierarchy {
+                provider,
+                key: key.clone(),
+            }));
         }
-        if matches!(media_type, MediaType::Season | MediaType::Episode) {
-            return hierarchy_provider_key(pool, item_id, media_type, provider).await;
+        let child = matches!(media_type, MediaType::Season | MediaType::Episode);
+        if let Some(id) = self.ids.get(provider)
+            && !id.contains(':')
+            && (provider != "Tmdb" || !child)
+        {
+            return Ok(Some(ProviderLookup::ById(id.clone())));
+        }
+        // An explicit selection must not be redirected by an old parent.
+        if self.hierarchy.is_empty() && child {
+            let id = hierarchy_provider_key(pool, item_id, media_type, provider).await?;
+            return Ok(id
+                .and_then(|id| HierarchyLookup::parse(&id, media_type))
+                .map(|key| ProviderLookup::Hierarchy { provider, key }));
         }
         Ok(None)
     }
 
     fn accept(&mut self, lookup: &ProviderLookup, result: &MetadataResult) -> bool {
+        if let ProviderLookup::Hierarchy { provider, key } = lookup
+            && (self
+                .hierarchy
+                .get(provider)
+                .is_some_and(|expected| expected != key)
+                || !key.verifies(provider, result))
+        {
+            return false;
+        }
         let detail = compare_identity(&self.ids, &result.provider_ids);
         if detail == IdentityMatch::Conflict {
             return false;
@@ -777,6 +842,10 @@ impl IdentityResolution {
 
 enum ProviderLookup {
     ById(String),
+    Hierarchy {
+        provider: &'static str,
+        key: HierarchyLookup,
+    },
     Search {
         external_id: String,
         evidence: HashMap<String, String>,
@@ -787,6 +856,7 @@ impl ProviderLookup {
     fn external_id(&self) -> &str {
         match self {
             Self::ById(id) => id,
+            Self::Hierarchy { key, .. } => &key.external_id,
             Self::Search { external_id, .. } => external_id,
         }
     }
@@ -1013,11 +1083,11 @@ impl ScrapeSession<'_> {
     ) -> anyhow::Result<Option<ProviderLookup>> {
         let key = metadata_provider_key(source.name);
         if let Some(provider) = key
-            && let Some(id) = identity
+            && let Some(lookup) = identity
                 .lookup_key(self.pool, self.item_id, self.media_type, provider)
                 .await?
         {
-            return Ok(Some(ProviderLookup::ById(id)));
+            return Ok(Some(lookup));
         }
         if key.is_some() && matches!(self.media_type, MediaType::Season | MediaType::Episode) {
             return Ok(None);
@@ -1326,7 +1396,7 @@ pub async fn scrape_item_full(
     persist_scrape(
         &session,
         &merged,
-        identity.replace_stored,
+        identity.replaces_bindings(),
         &ordered_providers,
         &image_providers,
         local_nfo.write_path.as_deref(),
@@ -1949,7 +2019,7 @@ async fn materialize_people(
         .copied()
         .find(|source| source.name == "TheMovieDb" && source.provider.supports(MediaType::Person));
 
-    let unique_people = persist_person_stubs(pool, item_id, metadata).await;
+    let mut unique_people = persist_person_stubs(pool, item_id, metadata).await;
     let Some(tmdb_source) = tmdb_source else {
         return;
     };
@@ -1959,15 +2029,18 @@ async fn materialize_people(
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
     let claimed = match claim_metadata_refreshes(pool, &candidates).await {
-        Ok(claimed) => claimed.into_iter().collect::<HashSet<_>>(),
+        Ok(claimed) => claimed,
         Err(error) => {
             warn!(%error, "Cannot reserve person metadata refreshes");
             return;
         }
     };
-    let pending = unique_people
+    let pending = claimed
         .into_iter()
-        .filter(|(key, _)| claimed.contains(key))
+        .filter_map(|observed| {
+            let credit = unique_people.remove(&observed.identity_key)?;
+            Some((observed, credit))
+        })
         .collect::<Vec<_>>();
 
     if pending.is_empty() {
@@ -1981,14 +2054,14 @@ async fn materialize_people(
         }
     };
     stream::iter(pending)
-        .for_each_concurrent(3, |(identity_key, credit)| {
+        .for_each_concurrent(3, |(observed, credit)| {
             refresh_person(
                 pool,
                 tmdb_source,
                 &client,
                 cache_dir,
                 language,
-                identity_key,
+                observed,
                 credit,
             )
         })
@@ -2058,7 +2131,7 @@ async fn refresh_person(
     client: &reqwest::Client,
     cache_dir: &Path,
     language: &str,
-    identity_key: String,
+    observed: PortraitSnapshot,
     credit: PersonInfo,
 ) {
     let Some(tmdb_id) = credit.provider_ids.get("Tmdb") else {
@@ -2097,21 +2170,18 @@ async fn refresh_person(
     let external_urls = person_external_urls(&detail.provider_ids);
     let premiere_date = parse_metadata_date(detail.premiere_date.as_deref());
     let production_locations = serde_json::json!(detail.production_locations);
-    if let Err(error) = complete_metadata_refresh(
-        pool,
-        &identity_key,
-        detail.title.as_deref().unwrap_or(&credit.name),
-        detail.overview.as_deref(),
-        &provider_ids,
-        &external_urls,
+    let refresh = PersonMetadataRefresh {
+        name: detail.title.as_deref().unwrap_or(&credit.name),
+        overview: detail.overview.as_deref(),
+        provider_ids: &provider_ids,
+        external_urls: &external_urls,
         premiere_date,
-        &production_locations,
-        image_url.as_deref(),
-        image.0.as_deref(),
-        image.1.as_deref(),
-    )
-    .await
-    {
+        production_locations: &production_locations,
+        image_url: image_url.as_deref(),
+        image_path: image.0.as_deref(),
+        primary_image_tag: image.1.as_deref(),
+    };
+    if let Err(error) = complete_claimed_metadata_refresh(pool, &observed, refresh).await {
         warn!(%error, person = %credit.name, "Cannot store person metadata");
     }
 }
@@ -2867,14 +2937,6 @@ async fn existing_image_tags(
         })?
     };
     Ok((parsed_image_tags, parsed_backdrop_tags))
-}
-
-fn tmdb_id_matches_media_type(id: &str, media_type: MediaType) -> bool {
-    match media_type {
-        MediaType::Season => id.split(':').count() == 2,
-        MediaType::Episode => id.split(':').count() == 3,
-        _ => !id.contains(':'),
-    }
 }
 
 fn best_remote_image<'a>(
@@ -4214,6 +4276,37 @@ mod decoupling_unit_tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_nfo_symlink_blocks_automatic_write() -> anyhow::Result<()> {
+        let media = std::env::temp_dir().join(format!("linlang-{}.mkv", Uuid::new_v4()));
+        let path = media.with_extension("nfo");
+        let target = media.with_extension("missing");
+        tokio::fs::symlink(&target, &path).await?;
+        assert!(matches!(
+            LocalNfoReadOutcome::read(&path).await,
+            LocalNfoReadOutcome::Failed { .. }
+        ));
+        for read_local_metadata in [true, false] {
+            let options = ScrapeOptions {
+                read_local_metadata,
+                save_local_metadata: true,
+                ..Default::default()
+            };
+            let local = LocalNfo::prepare(Some(&media), None, "Movie", &options).await;
+            assert!(local.write_path.is_none());
+            save_local_nfo(
+                local.write_path.as_deref(),
+                &MetadataResult::default(),
+                "Movie",
+            )
+            .await;
+            assert_eq!(tokio::fs::read_link(&path).await?, target);
+        }
+        tokio::fs::remove_file(path).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn alternate_reader_cannot_bypass_failed_destination_check() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("linlang-nfo-{}", Uuid::new_v4()));
@@ -4383,6 +4476,85 @@ mod decoupling_unit_tests {
         assert_eq!(merged.title.as_deref(), Some("TheMovieDb #111"));
         assert_eq!(merged.provider_ids["Tmdb"], "111");
         assert!(!identity.ids.contains_key("Tvdb"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_child_identify_promotes_tmdb_and_tvdb_lookup_keys() -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let options = ScrapeOptions {
+            read_local_metadata: false,
+            replace_metadata: true,
+            ..Default::default()
+        };
+        for (kind, media_type, external_id, episode) in [
+            ("Season", MediaType::Season, "42:1", None),
+            ("Episode", MediaType::Episode, "42:1:2", Some(2)),
+        ] {
+            for provider in ["Tmdb", "Tvdb"] {
+                let mut stored = json!({ (provider): external_id });
+                if provider == "Tmdb" {
+                    stored["TmdbSeries"] = json!("42");
+                }
+                let mut identity = IdentityResolution::new(&stored, None, None, kind, &options);
+                assert!(identity.is_anchored());
+                assert!(!identity.ids.contains_key(provider));
+                let lookup = identity
+                    .lookup_key(&pool, 1, media_type, provider)
+                    .await?
+                    .unwrap();
+                assert_eq!(lookup.external_id(), external_id);
+                let mut detail = MetadataResult {
+                    season_number: Some(2),
+                    episode_number: episode,
+                    provider_ids: provider_ids_json_to_map(&stored),
+                    ..Default::default()
+                };
+                detail.provider_ids.insert(provider.into(), "98765".into());
+                assert!(!identity.accept(&lookup, &detail));
+                assert!(!identity.replaces_bindings());
+                detail.season_number = Some(1);
+                assert!(identity.accept(&lookup, &detail));
+                assert!(identity.replaces_bindings());
+                assert_eq!(identity.ids[provider], "98765");
+                detail.provider_ids.insert(provider.into(), "222".into());
+                assert!(!identity.accept(&lookup, &detail));
+                assert_eq!(identity.ids[provider], "98765");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cross_provider_child_ids_do_not_redirect_the_second_lookup() -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let mut identity = IdentityResolution::new(
+            &json!({"Tmdb":"42:1:2", "TmdbSeries":"42", "Tvdb":"73:1:2"}),
+            None,
+            None,
+            "Episode",
+            &ScrapeOptions::default(),
+        );
+        let mut detail = MetadataResult {
+            season_number: Some(1),
+            episode_number: Some(2),
+            provider_ids: HashMap::from([
+                ("Tmdb".into(), "111".into()),
+                ("Tvdb".into(), "222".into()),
+            ]),
+            ..Default::default()
+        };
+        for (provider, expected) in [("Tmdb", "42:1:2"), ("Tvdb", "73:1:2")] {
+            let lookup = identity
+                .lookup_key(&pool, 1, MediaType::Episode, provider)
+                .await?
+                .unwrap();
+            assert_eq!(lookup.external_id(), expected);
+            assert!(identity.accept(&lookup, &detail));
+            detail.provider_ids.insert("Tmdb".into(), "333".into());
+            assert!(!identity.accept(&lookup, &detail));
+            detail.provider_ids.insert("Tmdb".into(), "111".into());
+        }
         Ok(())
     }
 

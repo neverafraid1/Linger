@@ -9,6 +9,7 @@ use emby_db::repo::scrobble::BindingWriteError;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
@@ -1822,8 +1823,8 @@ impl ScrobbleClient {
         max_wait: Duration,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<ConditionalFetch<Vec<Value>>, ScrobbleClientError> {
-        // A mixed snapshot consumes the only set of validators. A 304 on
-        // the unconditional pass is always an error, even on the first page.
+        // Mixed or unprovable coverage consumes the only set of validators.
+        // A 304 on the unconditional pass is always an error.
         let mut validators = saved_etags;
         'attempt: loop {
             let mut pagination = Pagination::default();
@@ -1832,10 +1833,7 @@ impl ScrobbleClient {
             let mut not_modified = None;
             for page in 1..=MAX_SYNC_PAGES {
                 let path = build_paginated_path(base_path, extra_query, page, SYNC_PAGE_LIMIT);
-                let validator = validators
-                    .and_then(|map| map.get(&path))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty());
+                let validator = saved_validator(validators, &path);
                 let (status, headers, text) = self
                     .authorized_request(
                         state,
@@ -1874,14 +1872,21 @@ impl ScrobbleClient {
                     )));
                 }
                 if unchanged {
+                    // A page ETag says nothing about the rest of the category.
+                    // Earlier imports may have saved only some page ETags.
                     let next =
                         build_paginated_path(base_path, extra_query, page + 1, SYNC_PAGE_LIMIT);
-                    let more = validators.is_some_and(|map| map.contains_key(&next))
-                        || pagination.items.is_some_and(|n| n > page * SYNC_PAGE_LIMIT);
-                    if pagination.has_more(page, more) {
-                        continue;
+                    let next_saved = saved_validator(validators, &next).is_some();
+                    match pagination.pages {
+                        Some(total) if page < total && next_saved => continue,
+                        Some(total) if page >= total && !next_saved => {
+                            return Ok(ConditionalFetch::NotModified);
+                        }
+                        _ => {
+                            validators = None;
+                            continue 'attempt;
+                        }
                     }
-                    return Ok(ConditionalFetch::NotModified);
                 }
 
                 if let Some(etag) = headers
@@ -1904,7 +1909,7 @@ impl ScrobbleClient {
                     )));
                 }
                 items.extend(rows);
-                if pagination.has_more(page, len >= SYNC_PAGE_LIMIT as usize) {
+                if pagination.has_more(page, len, items.len()) {
                     continue;
                 }
                 pagination.validate_total(items.len())?;
@@ -1917,10 +1922,18 @@ impl ScrobbleClient {
     }
 }
 
+fn saved_validator<'a>(
+    etags: Option<&'a serde_json::Map<String, Value>>,
+    path: &str,
+) -> Option<&'a str> {
+    etags?.get(path)?.as_str().filter(|s| !s.trim().is_empty())
+}
+
 #[derive(Default)]
 struct Pagination {
     pages: Option<u32>,
     items: Option<u32>,
+    limit: Option<u32>,
 }
 
 impl Pagination {
@@ -1954,11 +1967,20 @@ impl Pagination {
         }
         self.pages = self.pages.or(pages);
         self.items = self.items.or(items);
+        self.limit = headers
+            .get("x-pagination-limit")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0);
         Ok(())
     }
 
-    fn has_more(&self, page: u32, fallback: bool) -> bool {
-        self.pages.map_or(fallback, |total| page < total)
+    fn has_more(&self, page: u32, page_len: usize, received: usize) -> bool {
+        match (self.pages, self.items) {
+            (Some(total), _) => page < total,
+            (None, Some(total)) => page_len > 0 && received < total as usize,
+            (None, None) => page_len >= self.limit.unwrap_or(SYNC_PAGE_LIMIT) as usize,
+        }
     }
 
     fn validate_total(&self, received: usize) -> Result<(), ScrobbleClientError> {
@@ -1971,6 +1993,27 @@ impl Pagination {
         }
         Ok(())
     }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum WatchedId {
+    Tmdb(u64),
+    Imdb(String),
+    Tvdb(u64),
+}
+
+// Track every supported alias across the concatenated pages. The same
+// record can return with additional or missing IDs after a page boundary moves.
+fn watched_ids(ids: &ExternalMediaIds) -> impl Iterator<Item = WatchedId> {
+    [
+        ids.tmdb.map(WatchedId::Tmdb),
+        ids.imdb
+            .as_ref()
+            .map(|id| WatchedId::Imdb(id.to_ascii_lowercase())),
+        ids.tvdb.map(WatchedId::Tvdb),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 fn watch_details(item: &Value, complete: &mut bool) -> (i32, Option<DateTime<Utc>>) {
@@ -1991,6 +2034,7 @@ fn watch_details(item: &Value, complete: &mut bool) -> (i32, Option<DateTime<Utc
 
 fn parse_watched_movies(rows: Vec<Value>) -> WatchedSnapshot<RemoteWatchedMovie> {
     let mut complete = true;
+    let mut seen = HashSet::new();
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let ids = parse_remote_ids(row.pointer("/movie/ids"));
@@ -1998,6 +2042,7 @@ fn parse_watched_movies(rows: Vec<Value>) -> WatchedSnapshot<RemoteWatchedMovie>
             complete = false;
             continue;
         }
+        complete &= watched_ids(&ids).all(|id| seen.insert(id));
         let (plays, last_watched_at) = watch_details(&row, &mut complete);
         items.push(RemoteWatchedMovie {
             ids,
@@ -2017,6 +2062,7 @@ fn watched_number(entry: &Value) -> Option<i32> {
 
 fn parse_watched_shows(rows: Vec<Value>) -> WatchedSnapshot<RemoteWatchedEpisode> {
     let mut complete = true;
+    let mut seen = HashSet::new();
     let mut items = Vec::new();
     for row in rows {
         let show_ids = parse_remote_ids(row.pointer("/show/ids"));
@@ -2038,6 +2084,8 @@ fn parse_watched_shows(rows: Vec<Value>) -> WatchedSnapshot<RemoteWatchedEpisode
                     complete = false;
                     continue;
                 };
+                // A show may span pages, but each episode must be distinct.
+                complete &= watched_ids(&show_ids).all(|id| seen.insert((id, season, number)));
                 let (plays, last_watched_at) = watch_details(ep, &mut complete);
                 items.push(RemoteWatchedEpisode {
                     show_ids: show_ids.clone(),
@@ -2152,8 +2200,8 @@ mod tests {
         pagination.observe(1, &headers).unwrap();
         headers.clear();
         pagination.observe(2, &headers).unwrap();
-        assert!(pagination.has_more(2, false));
-        assert!(!pagination.has_more(3, true));
+        assert!(pagination.has_more(2, 1, 3));
+        assert!(!pagination.has_more(3, 2, 5));
         assert!(pagination.validate_total(4).is_err());
         assert!(pagination.validate_total(5).is_ok());
         headers.insert("x-pagination-page-count", "2".parse().unwrap());
@@ -2161,6 +2209,39 @@ mod tests {
         headers.clear();
         headers.insert("x-pagination-item-count", "4".parse().unwrap());
         assert!(pagination.observe(3, &headers).is_err());
+    }
+
+    #[test]
+    fn pagination_uses_the_positive_response_limit_when_totals_are_missing() {
+        let mut pagination = Pagination::default();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-pagination-limit", "50".parse().unwrap());
+        pagination.observe(1, &headers).unwrap();
+        assert!(pagination.has_more(1, 50, 50));
+        assert!(!pagination.has_more(1, 49, 49));
+        headers.insert("x-pagination-limit", "0".parse().unwrap());
+        pagination.observe(2, &headers).unwrap();
+        assert!(!pagination.has_more(2, 50, 100));
+        headers.clear();
+        pagination.observe(3, &headers).unwrap();
+        assert!(pagination.has_more(3, SYNC_PAGE_LIMIT as usize, 200));
+    }
+
+    #[test]
+    fn watched_aliases_detect_overlap_without_conflating_distinct_episodes() {
+        let movies = parse_watched_movies(vec![
+            json!({"movie":{"ids":{"tmdb":1, "imdb":"tt123"}}}),
+            json!({"movie":{"ids":{"imdb":"TT123"}}}),
+        ]);
+        assert!(!movies.complete);
+        let episode = |season: i32| {
+            json!({
+                "show":{"ids":{"tvdb":42}},
+                "seasons":[{"number":season, "episodes":[{"number":1}]}]
+            })
+        };
+        assert!(parse_watched_shows(vec![episode(0), episode(1)]).complete);
+        assert!(!parse_watched_shows(vec![episode(1), episode(1)]).complete);
     }
 
     #[test]

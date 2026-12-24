@@ -12,9 +12,74 @@
 
 use std::collections::HashMap;
 
-use crate::provider::MetadataResult;
+use crate::provider::{MediaType, MetadataResult};
 
 pub(crate) const TRUSTED_PROVIDERS: [&str; 3] = ["Tmdb", "Tvdb", "Imdb"];
+
+/// Direct TMDB and TVDB identifiers are positive decimal numbers. A series
+/// lookup with child coordinates is never a direct identifier.
+pub fn is_numeric_provider_id(id: &str) -> bool {
+    id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|n| n > 0)
+}
+
+/// A provider route scoped to a series, distinct from the child's own ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HierarchyLookup {
+    pub(crate) external_id: String,
+    series_id: String,
+    season: i32,
+    episode: Option<i32>,
+}
+
+impl HierarchyLookup {
+    pub(crate) fn parse(id: &str, media_type: MediaType) -> Option<Self> {
+        fn number(part: &str) -> Option<i32> {
+            part.parse()
+                .ok()
+                .filter(|_| part.bytes().all(|b| b.is_ascii_digit()))
+        }
+
+        let mut parts = id.split(':');
+        let series = parts.next().filter(|id| is_numeric_provider_id(id))?;
+        let season = number(parts.next()?)?;
+        let episode = match media_type {
+            MediaType::Season => None,
+            MediaType::Episode => Some(number(parts.next()?).filter(|n| *n > 0)?),
+            _ => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            external_id: id.to_owned(),
+            series_id: series.to_owned(),
+            season,
+            episode,
+        })
+    }
+
+    pub(crate) fn verifies(&self, provider: &str, result: &MetadataResult) -> bool {
+        // TVDB resolves the child through the requested series route and
+        // returns only the child ID. Check the parent as well when supplied.
+        let series_key = format!("{provider}Series");
+        if result.season_number != Some(self.season) || result.episode_number != self.episode {
+            return false;
+        }
+        let mut found_child = false;
+        for (key, id) in &result.provider_ids {
+            let key = canonical_provider_key(key.trim());
+            if key.eq_ignore_ascii_case(&series_key) && id.trim() != self.series_id {
+                return false;
+            }
+            // A cross-provider alias also becomes canonical after this merge.
+            if matches!(key, "Tmdb" | "Tvdb") && !is_numeric_provider_id(id.trim()) {
+                return false;
+            }
+            found_child |= key == provider;
+        }
+        found_child
+    }
+}
 
 fn canonical_provider_key(key: &str) -> &str {
     TRUSTED_PROVIDERS
@@ -255,6 +320,55 @@ mod tests {
             merged.provider_ids.get("Imdb").map(String::as_str),
             Some("tt456")
         );
+    }
+
+    #[test]
+    fn hierarchy_lookup_requires_exact_numeric_child_coordinates() {
+        for (id, kind) in [
+            ("42", MediaType::Season),
+            ("42:1", MediaType::Movie),
+            ("42:1", MediaType::Episode),
+            ("42:1:2", MediaType::Season),
+            ("42:1:2:3", MediaType::Episode),
+            ("42:-1", MediaType::Season),
+            ("42:+1", MediaType::Season),
+            ("42:1:0", MediaType::Episode),
+            ("0:1", MediaType::Season),
+            ("abc:1", MediaType::Season),
+        ] {
+            assert!(HierarchyLookup::parse(id, kind).is_none(), "{id} {kind:?}");
+        }
+        assert!(HierarchyLookup::parse("42:0:1", MediaType::Episode).is_some());
+    }
+
+    #[test]
+    fn hierarchy_detail_must_match_parent_coordinates_and_have_a_child_id() {
+        for provider in ["Tmdb", "Tvdb"] {
+            let key = HierarchyLookup::parse("42:1:2", MediaType::Episode).unwrap();
+            let mut detail = MetadataResult {
+                season_number: Some(1),
+                episode_number: Some(2),
+                provider_ids: HashMap::from([(provider.into(), "98765".into())]),
+                ..Default::default()
+            };
+            assert!(key.verifies(provider, &detail));
+            detail.season_number = None;
+            assert!(!key.verifies(provider, &detail));
+            detail.season_number = Some(1);
+            detail.episode_number = Some(3);
+            assert!(!key.verifies(provider, &detail));
+            detail.episode_number = Some(2);
+            let parent = format!("{provider}Series");
+            detail.provider_ids.insert(parent.clone(), "43".into());
+            assert!(!key.verifies(provider, &detail));
+            detail.provider_ids.insert(parent, "42".into());
+            for malformed in ["42:1:2", "abc", "0"] {
+                detail
+                    .provider_ids
+                    .insert(provider.into(), malformed.into());
+                assert!(!key.verifies(provider, &detail));
+            }
+        }
     }
 
     #[test]

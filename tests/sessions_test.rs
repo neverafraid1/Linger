@@ -926,6 +926,25 @@ impl PlaybackFixture {
             .unwrap()
             .unwrap()
     }
+
+    async fn position_observation(
+        &self,
+        user: Uuid,
+        item: i64,
+    ) -> (i64, chrono::DateTime<chrono::Utc>) {
+        sqlx::query_as(
+            r#"SELECT u.playback_position_ticks, u.playback_position_updated_at
+               FROM media_versions v
+               JOIN media_entities e ON e.id = v.entity_id
+               JOIN user_item_data u ON u.data_key = e.user_data_key
+               WHERE v.id = $1 AND u.user_id = $2"#,
+        )
+        .bind(item)
+        .bind(user)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
 }
 
 #[tokio::test]
@@ -983,6 +1002,100 @@ async fn delayed_completion_and_stop_cannot_change_the_next_episode() {
         .unwrap();
     assert!(second.played);
     assert_eq!(f.session().await.now_playing_item_id, None);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn empty_stop_after_mark_unplayed_preserves_the_reset() {
+    let f = PlaybackFixture::new().await;
+    f.report("/Sessions/Playing", json!({"ItemId": f.a})).await;
+    f.report(
+        "/Sessions/Playing/Progress",
+        json!({"PositionTicks": 9_600_000_000_i64}),
+    )
+    .await;
+    let reset = f
+        .app
+        .delete_auth(
+            &format!("/Users/{}/PlayedItems/{}", f.user_id, f.a),
+            &f.token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), 200);
+    f.report("/Sessions/Playing/Stopped", json!({})).await;
+    let saved = emby_db::repo::playstate::get(&f.pool, f.user_id, f.a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!saved.played);
+    assert_eq!(saved.playback_position_ticks, 0);
+    assert!(saved.last_played_date.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn late_progress_cannot_reopen_explicit_or_threshold_completion() {
+    let f = PlaybackFixture::new().await;
+    for (item, completion) in [
+        (f.a, json!({"PlayedToCompletion": true})),
+        (f.b, json!({"PositionTicks": 22_800_000_000_i64})),
+    ] {
+        f.report("/Sessions/Playing", json!({"ItemId": item})).await;
+        f.report("/Sessions/Playing/Progress", completion).await;
+        f.report(
+            "/Sessions/Playing/Progress",
+            json!({"PositionTicks": 9_600_000_000_i64}),
+        )
+        .await;
+        f.report("/Sessions/Playing/Stopped", json!({})).await;
+        let saved = emby_db::repo::playstate::get(&f.pool, f.user_id, item)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saved.played);
+        assert_eq!(saved.playback_position_ticks, 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn delegated_playback_keeps_its_user_on_omitted_progress_and_stop() {
+    let f = PlaybackFixture::new().await;
+    let name = format!("delegated-{}", Uuid::new_v4().simple());
+    let (user, _, _) = f.app.create_and_login_user(&f.pool, &name, false).await;
+    let start = format!("/Sessions/Playing?UserId={user}");
+    // Start counts a play but does not itself persist the supplied resume point.
+    f.report(&start, json!({"ItemId": f.a, "PositionTicks": 600_000_000}))
+        .await;
+    f.report("/Sessions/Playing/Stopped", json!({})).await;
+    assert_eq!(f.position_observation(user, f.a).await.0, 600_000_000);
+    assert!(
+        emby_db::repo::playstate::get(&f.pool, f.user_id, f.a)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    for (item, progress_path) in [
+        (f.a, format!("/Sessions/Playing/Progress?UserId={user}")),
+        (f.b, "/Sessions/Playing/Progress".to_owned()),
+    ] {
+        f.report(&start, json!({"ItemId": item})).await;
+        f.report(&progress_path, json!({"PositionTicks": 9_600_000_000_i64}))
+            .await;
+        let progress = f.position_observation(user, item).await;
+        assert_eq!(progress.0, 9_600_000_000);
+        f.report("/Sessions/Playing/Stopped", json!({})).await;
+        assert_eq!(f.position_observation(user, item).await, progress);
+        assert!(
+            emby_db::repo::playstate::get(&f.pool, f.user_id, item)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]

@@ -7,6 +7,18 @@ cd "$REPO_ROOT"
 GENERATED_DIR=admin-ui/src/api/generated
 
 mkdir -p "$GENERATED_DIR"
+# The exporter replaces files in place. Lock the stable directory inode until
+# the shell exits, including any rollback in the EXIT trap.
+exec 9<"$GENERATED_DIR"
+if command -v flock >/dev/null 2>&1; then
+  flock -x 9
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+else
+  echo "Binding export requires flock or Python 3 for exclusive access" >&2
+  exit 1
+fi
+
 shopt -s nullglob dotglob
 originals=("$GENERATED_DIR"/*.ts)
 backup_dir="$(mktemp -d)"

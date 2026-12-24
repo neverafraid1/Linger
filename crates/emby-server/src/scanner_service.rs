@@ -3,6 +3,7 @@
 mod ingestion;
 mod post_scan;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use emby_api::state::LibraryScanRequest;
 use emby_core::jobs::CancelReason;
+use emby_core::library_options::effective_library_options;
 use emby_core::state::{AppState, EnhancementConfig, FsEvent, FsEventKind, RuntimeConfig};
 use emby_db::models::LibraryRow;
 use emby_db::repo::{items, libraries, tasks};
@@ -1384,6 +1386,54 @@ async fn sidecar_parent_exists(
     result
 }
 
+/// Publish both endpoints before waiting on a scan. The scan holds the
+/// library mutex, so these paths stay protected until it releases the lock.
+struct PendingRename<'a> {
+    protection: &'a SharedMountProtection,
+    library_id: i64,
+    paths: Arc<RenamePaths>,
+}
+
+impl<'a> PendingRename<'a> {
+    fn register(
+        protection: &'a SharedMountProtection,
+        library_id: i64,
+        from: &Path,
+        to: &Path,
+    ) -> Self {
+        let paths = Arc::new(RenamePaths {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+        with_mount_protection(protection, |guard| {
+            guard
+                .pending_renames
+                .entry(library_id)
+                .or_default()
+                .push(Arc::clone(&paths));
+        });
+        Self {
+            protection,
+            library_id,
+            paths,
+        }
+    }
+}
+
+impl Drop for PendingRename<'_> {
+    fn drop(&mut self) {
+        with_mount_protection(self.protection, |guard| {
+            let Some(moves) = guard.pending_renames.get_mut(&self.library_id) else {
+                return;
+            };
+            moves.retain(|paths| !Arc::ptr_eq(paths, &self.paths));
+            if moves.is_empty() {
+                guard.pending_renames.remove(&self.library_id);
+            }
+        });
+    }
+}
+
 enum RenameAction {
     Skip,
     DeleteSource,
@@ -1401,8 +1451,11 @@ async fn prepare_rename(
 ) -> RenameAction {
     // Serialize both native and CloudDrive migrations with the discovery
     // snapshot. Return the action before a fallback delete takes this lock.
+    let pending = PendingRename::register(mount_protection, library_id, from, to);
     let scan_lock = state.library_scan_lock(library_id);
     let _mutation = scan_lock.lock().await;
+    // Drop the registration before releasing the mutex to the next scan.
+    let _pending = pending;
     let to_meta = match probe_metadata(to).await {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return RenameAction::DeleteSource,
@@ -1425,6 +1478,12 @@ async fn prepare_rename(
     } else if emby_scanner::formats::is_media_file(to) {
         emby_db::repo::items::migrate_renamed_file_path(&state.db, library_id, &from_str, &to_str)
             .await
+    } else if emby_scanner::formats::is_media_file(from) {
+        return if is_sidecar_file(to) {
+            RenameAction::DeleteAndRescan
+        } else {
+            RenameAction::DeleteSource
+        };
     } else {
         match sidecar_parent_exists(state, library_id, from, mount_protection).await {
             Ok(true) => {
@@ -1737,6 +1796,7 @@ struct RealtimeDeleteProtection<'a> {
     library_id: i64,
     root: PathBuf,
     roots: Vec<PathBuf>,
+    scan_options: ScanOptions,
     allow_mass_delete: bool,
 }
 
@@ -1788,11 +1848,13 @@ impl<'a> RealtimeDeleteProtection<'a> {
             );
             return None;
         }
+        let options = effective_library_options(&library.options, &library.r#type);
         Some(Self {
             mount_protection,
             library_id: library.id,
             root: root.to_path_buf(),
             roots,
+            scan_options: discovery_options(&options),
             allow_mass_delete,
         })
     }
@@ -1817,7 +1879,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
     }
 
     async fn has_media(&self, root: &Path) -> Option<bool> {
-        root_contains_media(root)
+        root_contains_media(root, &self.scan_options)
             .await
             .inspect_err(|error| {
                 record_mount_failure(self.mount_protection, root);
@@ -2639,6 +2701,24 @@ async fn check_scan_mounts(
     check_backoff()
 }
 
+pub(crate) fn discovery_options(options: &serde_json::Value) -> ScanOptions {
+    ScanOptions {
+        ignore_hidden: library_option_bool(options, "IgnoreHiddenFiles", false),
+        ignore_extensions: options
+            .get("IgnoreFileExtensions")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(String::from)
+            .collect(),
+        sample_ignore_size: options
+            .get("SampleIgnoreSize")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    }
+}
+
 /// Settings shared by discovery, reconciliation and background enrichment for one library.
 struct LibraryScan {
     protection: SharedMountProtection,
@@ -2757,8 +2837,7 @@ async fn scan_single_library(
         return Ok(());
     }
 
-    let effective_options =
-        emby_core::library_options::effective_library_options(&lib.options, &lib.r#type);
+    let effective_options = effective_library_options(&lib.options, &lib.r#type);
     let scan_targets = match incremental_paths {
         Some(paths) => {
             let resolved = incremental_scan_targets_async(&library_paths, paths, protection).await;
@@ -2871,6 +2950,16 @@ impl LibraryScan {
         }
     }
 
+    fn pending_renames(&self) -> Vec<Arc<RenamePaths>> {
+        with_mount_protection(&self.protection, |guard| {
+            guard
+                .pending_renames
+                .get(&self.lib.id)
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+
     async fn discover(
         &self,
         scan_targets: Vec<ScanTarget>,
@@ -2888,27 +2977,7 @@ impl LibraryScan {
             info!("Scanning library: {} ({})", lib.name, lib.id);
         }
 
-        // 扫描选项
-        let scan_opts = ScanOptions {
-            ignore_hidden: opts
-                .get("IgnoreHiddenFiles")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            ignore_extensions: opts
-                .get("IgnoreFileExtensions")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            sample_ignore_size: opts
-                .get("SampleIgnoreSize")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-        };
+        let scan_opts = discovery_options(opts);
 
         // EnableRealtimeMonitor — 已在 watcher 里处理，这里只记录
         let realtime = opts
@@ -2969,7 +3038,21 @@ impl LibraryScan {
             if scan_is_cancelled(&self.cancel_rx) {
                 break;
             }
-            ingestion.ingest_batch(self, &mut batch).await?;
+            // The queued migration owns the destination and will rescan it.
+            // Record it for inventory without creating a competing version.
+            let moves = self.pending_renames();
+            batch.retain(|item| {
+                if moves.iter().any(|paths| paths.covers(&item.media_path)) {
+                    ingestion
+                        .scanned_paths
+                        .push(item.media_path.to_string_lossy().into_owned());
+                    return false;
+                }
+                true
+            });
+            if !batch.is_empty() {
+                ingestion.ingest_batch(self, &mut batch).await?;
+            }
         }
         drop(scan_rx);
         let mut result = scan_task
@@ -3177,7 +3260,7 @@ impl LibraryScan {
             }
             false
         };
-        if scanned_paths.is_empty() && blocked(existing) {
+        if scanned_paths.is_empty() && self.pending_renames().is_empty() && blocked(existing) {
             return Ok(None);
         }
         let mut roots = RootInventory::from_discovery(&self.library_paths, scanned_paths);
@@ -3188,8 +3271,10 @@ impl LibraryScan {
                 items::list_library_physical_paths_after(pool, lib.id, cursor, PAGE_SIZE).await?;
             cursor = page.last().map(|(id, _)| *id);
             let page_len = page.len();
+            let moves = self.pending_renames();
             for (id, path) in page {
-                let missing = scanned_paths.binary_search(&path).is_err();
+                let missing = scanned_paths.binary_search(&path).is_err()
+                    && !moves.iter().any(|paths| paths.covers(Path::new(&path)));
                 RootInventory::observe_indexed(&mut roots, Path::new(&path), missing);
                 if !missing {
                     continue;
@@ -3209,6 +3294,22 @@ impl LibraryScan {
             }
         }
         Ok(Some(ReconciliationPlan { candidates, roots }))
+    }
+
+    // A move can register during the keyset walk or the health and webhook
+    // reads. Recheck at the write boundary without copying unaffected batches.
+    fn eligible_deletions<'a>(&self, batch: &'a [(i64, String)]) -> Cow<'a, [(i64, String)]> {
+        let moves = self.pending_renames();
+        if moves.is_empty() {
+            return Cow::Borrowed(batch);
+        }
+        Cow::Owned(
+            batch
+                .iter()
+                .filter(|(_, path)| !moves.iter().any(|paths| paths.covers(Path::new(path))))
+                .cloned()
+                .collect(),
+        )
     }
 
     async fn remove_missing_items(
@@ -3263,7 +3364,8 @@ impl LibraryScan {
                 );
                 return Ok(false);
             }
-            let cleanup = items::delete_many_matching_paths(&state.db, batch).await?;
+            let eligible = self.eligible_deletions(batch);
+            let cleanup = items::delete_many_matching_paths(&state.db, &eligible).await?;
             budget.commit(batch.len(), &cleanup, &self.library_paths);
             changes.removed_count += cleanup.version_ids.len();
             let remaining =
@@ -3474,6 +3576,33 @@ pub(crate) async fn remove_orphaned_tv_hierarchy(
 mod tests {
     use super::*;
     use crate::tests::{mount_movie_paths, mount_test_state, seed_mount_test_library_and_movies};
+
+    #[test]
+    fn dropping_a_pending_rename_removes_only_its_own_registration() {
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let from = Path::new("/media/old");
+        let to = Path::new("/media/new");
+        let first = PendingRename::register(&protection, 1, from, to);
+        let second = PendingRename::register(&protection, 1, from, to);
+        let other = PendingRename::register(&protection, 2, from, to);
+        drop(first);
+        with_mount_protection(&protection, |guard| {
+            let moves = &guard.pending_renames[&1];
+            assert_eq!(moves.len(), 1);
+            assert!(moves[0].covers(&from.join("movie.mkv")));
+            assert!(moves[0].covers(&to.join("movie.mkv")));
+            assert!(!moves[0].covers(Path::new("/media/older/movie.mkv")));
+        });
+        drop(second);
+        with_mount_protection(&protection, |guard| {
+            assert!(!guard.pending_renames.contains_key(&1));
+            assert_eq!(guard.pending_renames[&2].len(), 1);
+        });
+        drop(other);
+        with_mount_protection(&protection, |guard| {
+            assert!(guard.pending_renames.is_empty())
+        });
+    }
 
     #[tokio::test]
     async fn scheduled_cleanup_has_a_deadline_only_after_shutdown() -> anyhow::Result<()> {

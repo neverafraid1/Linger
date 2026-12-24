@@ -763,6 +763,24 @@ fn people_edit_recovers_fallback_id_and_explicitly_updates_hidden_credit() {
 }
 
 #[test]
+fn people_edit_recovers_an_alias_issued_before_projection() {
+    let mut stored = json!([
+        {"Id":"tmdb-person-1","Name":"Cast","Type":"Actor","PrimaryImageTag":"old"}
+    ]);
+    let projected =
+        normalize_people_for_item("Episode", serde_json::from_value(stored.clone()).unwrap());
+    let mut posted = serde_json::to_value(&projected[0]).unwrap();
+    assert!(posted["Id"].as_str().unwrap().starts_with("person-"));
+    posted["Role"] = json!("Pilot");
+
+    stored[0]["PublicId"] = json!("51");
+    stored[0]["PrimaryImageTag"] = json!("new");
+    let restored = restore_item_credits("Episode", &stored, &[posted], &HashMap::new()).unwrap();
+    stored[0]["Role"] = json!("Pilot");
+    assert_eq!(restored, stored);
+}
+
+#[test]
 fn person_public_id_uses_cached_wire_id_without_exposing_identity() {
     let tmdb = BaseItemPerson {
         id: Some("tmdb-person-213083".into()),

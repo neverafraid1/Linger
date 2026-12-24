@@ -1767,6 +1767,20 @@ async fn bind_trakt(pool: &PgPool, user_id: Uuid) -> i64 {
     .binding_version
 }
 
+fn reverse_import_options() -> scrobble::ScrobbleAccountOptionsUpdate {
+    scrobble::ScrobbleAccountOptionsUpdate {
+        enabled: true,
+        scrobble_enabled: true,
+        sync_manual_playstate: true,
+        sync_favorites: false,
+        sync_collection: false,
+        import_watched_enabled: true,
+        import_playback_progress: false,
+        skip_unwatched_import: false,
+        excluded_library_ids: Vec::new(),
+    }
+}
+
 impl ImportFixture {
     async fn new() -> Self {
         let (app, pool, trakt, _) = build_scrobble_test_app().await;
@@ -1809,6 +1823,20 @@ impl ImportFixture {
             .status()
     }
 
+    async fn enable_reverse_import(&self) {
+        let updated = scrobble::update_options(
+            &self.pool,
+            self.user_id,
+            "trakt",
+            self.binding,
+            &reverse_import_options(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(updated.binding_version > self.binding);
+    }
+
     async fn playback(&self, version: i64) -> emby_db::models::UserItemDataRow {
         emby_db::repo::playstate::get(&self.pool, self.user_id, version)
             .await
@@ -1837,6 +1865,103 @@ impl ImportFixture {
             observed_last_played_at: local.last_played_date,
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn scrobble_write_waits_for_user_deletion_before_locking_binding() {
+    let pool = crate::common::test_pool_with_size(2).await;
+    let name = format!("sc_delete_{}", Uuid::new_v4().simple());
+    let user = emby_db::repo::users::insert(&pool, &name, "", &json!({}), &json!({}))
+        .await
+        .unwrap();
+    let binding = bind_trakt(&pool, user).await;
+    let library = insert_test_library(&pool, &name, "movies").await;
+    let tmdb = crate::common::unique_tmdb_id();
+    let updates = [RemoteWatchedUpdate {
+        version_id: insert_test_movie(&pool, library, &name, 2024, tmdb, 100_000_000_000).await,
+        expected_user_data_key: format!("movie:tmdb:{tmdb}"),
+        watched_at: Some(Utc::now()),
+        plays: 1,
+    }];
+
+    let mut deletion = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user)
+        .fetch_one(&mut *deletion)
+        .await
+        .unwrap();
+    // The only other connection is the one the remote write will use.
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let delete = async {
+        loop {
+            let waiting: bool =
+                sqlx::query_scalar("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+                    .bind(writer_pid)
+                    .fetch_one(&mut *deletion)
+                    .await
+                    .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Fail immediately if the writer already holds the child row.
+        sqlx::query("SELECT 1 FROM user_scrobble_accounts WHERE user_id = $1 FOR UPDATE NOWAIT")
+            .bind(user)
+            .fetch_one(&mut *deletion)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user)
+            .execute(&mut *deletion)
+            .await
+            .unwrap();
+        deletion.commit().await.unwrap();
+    };
+    let write = scrobble::apply_remote_watched_batch(&pool, user, "trakt", binding, &updates);
+    let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(delete, write)
+    })
+    .await
+    .expect("writer and deletion must finish without a deadlock");
+    assert!(matches!(result, Err(BindingWriteError::StaleBinding)));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn terminal_oauth_error_invalidates_pending_options_update() {
+    let f = ImportFixture::new().await;
+    scrobble::disable_with_error(
+        &f.pool,
+        f.user_id,
+        "trakt",
+        f.binding,
+        "trakt-refresh-1",
+        "invalid_grant",
+    )
+    .await
+    .unwrap();
+    let stale = scrobble::update_options(
+        &f.pool,
+        f.user_id,
+        "trakt",
+        f.binding,
+        &reverse_import_options(),
+        false,
+    )
+    .await;
+    assert!(matches!(stale, Err(BindingWriteError::StaleBinding)));
+    let account = scrobble::get(&f.pool, f.user_id, "trakt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!account.enabled);
+    assert!(account.binding_version > f.binding);
+    assert_eq!(account.last_error.as_deref(), Some("invalid_grant"));
 }
 
 #[tokio::test]
@@ -2128,21 +2253,7 @@ async fn test_scrobble_partial_pages_and_unknown_ids_never_prove_absence() {
     emby_db::repo::playstate::mark_played(&f.pool, f.user_id, played, Utc::now())
         .await
         .unwrap();
-    let options = scrobble::ScrobbleAccountOptionsUpdate {
-        enabled: true,
-        scrobble_enabled: true,
-        sync_manual_playstate: true,
-        sync_favorites: false,
-        sync_collection: false,
-        import_watched_enabled: true,
-        import_playback_progress: false,
-        skip_unwatched_import: false,
-        excluded_library_ids: Vec::new(),
-    };
-    let updated = scrobble::update_options(&f.pool, f.user_id, "trakt", f.binding, &options, true)
-        .await
-        .unwrap();
-    assert!(updated.binding_version > f.binding);
+    f.enable_reverse_import().await;
 
     // Page two is short and omits both totals. Page three still must be requested.
     f.trakt.queue_movie_page(
@@ -2174,6 +2285,119 @@ async fn test_scrobble_partial_pages_and_unknown_ids_never_prove_absence() {
         .unwrap();
     assert_eq!(account.last_activities, json!({}));
     assert_eq!(account.last_etags, json!({}));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn overlapping_movie_pages_cannot_unmark_or_advance_the_cursor() {
+    let f = ImportFixture::new().await;
+    let played = f.movie(781012).await;
+    let matched = f.movie(781013).await;
+    emby_db::repo::playstate::mark_played(&f.pool, f.user_id, played, Utc::now())
+        .await
+        .unwrap();
+    f.enable_reverse_import().await;
+
+    // Two rows satisfy the advertised count, but only one movie was seen.
+    let mut headers = HeaderMap::new();
+    headers.insert("x-pagination-page-count", "2".parse().unwrap());
+    headers.insert("x-pagination-item-count", "2".parse().unwrap());
+    headers.insert("etag", "page-one".parse().unwrap());
+    f.trakt.movie_pages.lock().unwrap().push_back((
+        StatusCode::OK,
+        headers,
+        vec![json!({"movie":{"ids":{"tmdb":781013}}})],
+    ));
+    f.trakt.queue_movie_page(
+        StatusCode::OK,
+        None,
+        vec![json!({"movie":{"ids":{"tmdb":"781013", "imdb":"tt123"}}})],
+    );
+    assert_eq!(f.import().await, StatusCode::BAD_GATEWAY);
+    assert!(f.playback(played).await.played);
+    assert!(f.playback(matched).await.played);
+    let account = scrobble::get(&f.pool, f.user_id, "trakt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(account.last_activities, json!({}));
+    assert_eq!(account.last_etags, json!({}));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn server_page_limit_without_totals_keeps_fetching_full_pages() {
+    let f = ImportFixture::new().await;
+    let matched = f.movie(781014).await;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-pagination-limit", "50".parse().unwrap());
+    let first = (1..=50)
+        .map(|id| json!({"movie":{"ids":{"tmdb":id}}}))
+        .collect();
+    f.trakt
+        .movie_pages
+        .lock()
+        .unwrap()
+        .push_back((StatusCode::OK, headers, first));
+    f.trakt.queue_movie_page(
+        StatusCode::OK,
+        None,
+        vec![json!({"movie":{"ids":{"tmdb":781014}}})],
+    );
+    assert_eq!(f.import().await, StatusCode::OK);
+    assert!(f.trakt.movie_pages.lock().unwrap().is_empty());
+    assert!(f.playback(matched).await.played);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn first_page_304_without_coverage_refetches_the_full_category() {
+    let f = ImportFixture::new().await;
+    let matched = f.movie(781015).await;
+    let page_one = "/sync/watched/movies?page=1&limit=100";
+    scrobble::update_sync_state(
+        &f.pool,
+        f.user_id,
+        "trakt",
+        f.binding,
+        &json!({}),
+        &json!({(page_one): "old-1"}),
+        Utc::now(),
+        None,
+    )
+    .await
+    .unwrap();
+    f.trakt
+        .queue_movie_page(StatusCode::NOT_MODIFIED, None, vec![]);
+    f.trakt.queue_movie_page(
+        StatusCode::OK,
+        Some(2),
+        vec![json!({"movie":{"ids":{"tmdb":1}}})],
+    );
+    f.trakt.queue_movie_page(
+        StatusCode::OK,
+        None,
+        vec![json!({"movie":{"ids":{"tmdb":781015}}})],
+    );
+    assert_eq!(f.import().await, StatusCode::OK);
+    let calls: Vec<_> = f
+        .trakt
+        .calls_snapshot()
+        .into_iter()
+        .filter(|call| call.path == "/sync/watched/movies")
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].if_none_match.as_deref(), Some("old-1"));
+    assert_eq!(calls[0].query, calls[1].query);
+    assert!(calls[2].query.contains("page=2"));
+    assert!(calls[1..].iter().all(|call| call.if_none_match.is_none()));
+    assert!(f.playback(matched).await.played);
+    let account = scrobble::get(&f.pool, f.user_id, "trakt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(account.last_activities["movies"]["watched_at"].is_string());
+    assert!(account.last_etags.get(page_one).is_none());
 }
 
 #[tokio::test]

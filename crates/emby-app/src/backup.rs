@@ -43,41 +43,30 @@ const DUMP_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Names are relative to the archive's data/ directory and to the recovery point.
 struct BackupDirectorySpec {
     name: &'static str,
-    required: bool,
+    // An omitted v1 subtitle tree does not establish that subtitles were empty.
+    preserve_if_missing: bool,
     live_path: fn(&AppConfig) -> PathBuf,
-}
-
-impl BackupDirectorySpec {
-    fn validate_presence(&self, present: bool) -> AppResult<()> {
-        if self.required && !present {
-            return Err(AppError::ValidationError(format!(
-                "Backup archive is missing data/{}",
-                self.name
-            )));
-        }
-        Ok(())
-    }
 }
 
 const BACKUP_DIRECTORIES: [BackupDirectorySpec; 4] = [
     BackupDirectorySpec {
         name: "config",
-        required: true,
+        preserve_if_missing: false,
         live_path: |config| config.config_dir.clone(),
     },
     BackupDirectorySpec {
         name: "cache",
-        required: true,
+        preserve_if_missing: false,
         live_path: |config| config.cache_dir.clone(),
     },
     BackupDirectorySpec {
         name: "images",
-        required: true,
+        preserve_if_missing: false,
         live_path: |config| config.data_dir.join("images"),
     },
     BackupDirectorySpec {
         name: "subtitles",
-        required: false,
+        preserve_if_missing: true,
         live_path: |config| config.data_dir.join("subtitles"),
     },
 ];
@@ -344,7 +333,7 @@ async fn create_archive(config: &AppConfig, staging: &Path, archive: &Path) -> A
         let target = data.join(spec.name);
         if directory_exists(&source).await? {
             copy_directory(&source, &target, Some(&mut limits)).await?;
-        } else if spec.required {
+        } else if !spec.preserve_if_missing {
             // A fresh installation may have no artwork yet.
             limits.record_entry(0)?;
             tokio::fs::create_dir(&target).await?;
@@ -377,6 +366,7 @@ pub async fn restore_backup(
 ) -> AppResult<()> {
     *restart = false;
     let archive = backup_path(&state.app, name)?;
+    let params = PgConnectionParams::parse(&state.app.config.database_url)?;
     state.set_message("Validating backup archive");
     inspect_archive(&archive).await?;
     let backups = backups_dir(&state.app);
@@ -384,7 +374,6 @@ pub async fn restore_backup(
     let result = async {
         extract_archive(&archive, &staging.path).await?;
         validate_extracted_backup(&staging.path).await?;
-        let params = PgConnectionParams::parse(&state.app.config.database_url)?;
         state.set_message("Verifying PostgreSQL backup dump");
         let incoming = verify_database_dump(&staging.path.join("database.dump")).await?;
         restore_verified_backup(state, &params, &incoming, &staging.path, restart).await
@@ -482,6 +471,7 @@ pub fn is_backup_name(name: &str) -> bool {
 struct PgConnectionParams<'a> {
     database_url: &'a str,
     host: Option<String>,
+    hostaddr: Option<String>,
     port: Option<String>,
     user: Option<String>,
     password: Option<String>,
@@ -506,25 +496,31 @@ impl<'a> PgConnectionParams<'a> {
         };
         let mut params = Self {
             database_url,
-            host: parsed.host_str().filter(|s| !s.is_empty()).map(decode),
+            host: None,
+            hostaddr: None,
             port: parsed.port().map(|port| port.to_string()),
             user: (!parsed.username().is_empty()).then(|| decode(parsed.username())),
             password: parsed.password().map(decode),
             database: decode(parsed.path().trim_start_matches('/')),
             sslmode: None,
         };
-        // As with libpq, later query parameters override the URI components.
+        if let Some(host) = parsed.host_str().filter(|s| !s.is_empty()) {
+            params.set_host(decode(host), false)?;
+        }
+        // SQLx applies host and hostaddr in query order, with an explicit
+        // Unix socket taking precedence over either TCP setting.
         for (key, value) in parsed.query_pairs() {
             match key.as_ref() {
-                "host" => params.host = Some(value.into_owned()),
-                "port" => params.port = Some(value.into_owned()),
+                "host" | "hostaddr" => params.set_host(value.into_owned(), key == "hostaddr")?,
+                "port" => params.port = Some(Self::parse_port(&value)?),
                 "user" => params.user = Some(value.into_owned()),
                 "password" => params.password = Some(value.into_owned()),
                 "dbname" => params.database = value.into_owned(),
-                "sslmode" => params.sslmode = Some(value.into_owned()),
+                "sslmode" | "ssl-mode" => params.sslmode = Some(value.into_owned()),
                 _ => {}
             }
         }
+        params.resolve_endpoint_defaults()?;
         if params.database.is_empty() {
             params.database = std::env::var("PGDATABASE")
                 .ok()
@@ -549,9 +545,52 @@ impl<'a> PgConnectionParams<'a> {
         Ok(params)
     }
 
+    fn set_host(&mut self, value: String, is_address: bool) -> AppResult<()> {
+        if value.is_empty() || value.contains(',') {
+            return Err(AppError::InternalError(
+                "Backup requires a single PostgreSQL host".into(),
+            ));
+        }
+        if is_address && value.parse::<std::net::IpAddr>().is_err() {
+            return Err(AppError::InternalError(
+                "Invalid PostgreSQL hostaddr".into(),
+            ));
+        }
+        if !value.starts_with('/') && self.host.as_deref().is_some_and(|h| h.starts_with('/')) {
+            return Ok(());
+        }
+        self.hostaddr = is_address.then(|| value.clone());
+        self.host = Some(value);
+        Ok(())
+    }
+
+    fn parse_port(value: &str) -> AppResult<String> {
+        value
+            .parse::<u16>()
+            .map(|port| port.to_string())
+            .map_err(|_| AppError::InternalError("Invalid PostgreSQL port".into()))
+    }
+
+    fn resolve_endpoint_defaults(&mut self) -> AppResult<()> {
+        if self.host.is_none() {
+            if let Ok(addr) = std::env::var("PGHOSTADDR") {
+                self.set_host(addr, true)?;
+            } else if let Ok(host) = std::env::var("PGHOST") {
+                self.set_host(host, false)?;
+            }
+        }
+        if self.port.is_none()
+            && let Ok(port) = std::env::var("PGPORT")
+        {
+            self.port = Some(Self::parse_port(&port)?);
+        }
+        Ok(())
+    }
+
     fn environment(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
             ("PGHOST", self.host.as_deref()),
+            ("PGHOSTADDR", self.hostaddr.as_deref()),
             ("PGPORT", self.port.as_deref()),
             ("PGUSER", self.user.as_deref()),
             ("PGPASSWORD", self.password.as_deref()),
@@ -564,11 +603,15 @@ impl<'a> PgConnectionParams<'a> {
 
     fn command(&self, tool: &str) -> Command {
         let mut command = Command::new(tool);
-        // pg_restore needs an explicit target to enter direct database mode.
+        // Never let an inherited libpq address override SQLx's final host.
+        // Both tools must target exactly the database and schema reset below,
+        // including when restoring older dumps that contain other schemas.
         command
+            .env_remove("PGHOSTADDR")
             .envs(self.environment())
             .arg("--dbname")
-            .arg(&self.database);
+            .arg(&self.database)
+            .arg("--schema=public");
         command
     }
 }
@@ -789,7 +832,6 @@ impl ArchiveLimits {
 struct ArchiveContents {
     manifest: bool,
     database: bool,
-    directories: [bool; BACKUP_DIRECTORIES.len()],
     limits: ArchiveLimits,
 }
 
@@ -809,12 +851,12 @@ impl ArchiveContents {
                     "Duplicate or invalid backup entry {path}"
                 )));
             }
-            _ => self.record_persistent_path(path, is_file)?,
+            _ => Self::validate_persistent_path(path, is_file)?,
         }
         Ok(())
     }
 
-    fn record_persistent_path(&mut self, value: &str, is_file: bool) -> AppResult<()> {
+    fn validate_persistent_path(value: &str, is_file: bool) -> AppResult<()> {
         let path = Path::new(value);
         if path
             .components()
@@ -835,16 +877,11 @@ impl ArchiveContents {
         let Some(directory) = relative.iter().next() else {
             return Ok(()); // The data/ directory itself.
         };
-        let index = BACKUP_DIRECTORIES
-            .iter()
-            .position(|spec| directory == spec.name)
-            .ok_or_else(|| {
-                AppError::ValidationError(
-                    "Backup archive contains an unsupported persistent directory".into(),
-                )
-            })?;
-        // A child entry also establishes its directory in archives without explicit headers.
-        self.directories[index] = true;
+        if !BACKUP_DIRECTORIES.iter().any(|spec| directory == spec.name) {
+            return Err(AppError::ValidationError(
+                "Backup archive contains an unsupported persistent directory".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -853,9 +890,6 @@ impl ArchiveContents {
             return Err(AppError::ValidationError(
                 "Backup archive is missing manifest.json or database.dump".into(),
             ));
-        }
-        for (spec, present) in BACKUP_DIRECTORIES.iter().zip(self.directories) {
-            spec.validate_presence(present)?;
         }
         Ok(())
     }
@@ -1069,12 +1103,14 @@ impl RestorePoint {
     ) -> AppResult<()> {
         for spec in &BACKUP_DIRECTORIES {
             let restored = restored_data.join(spec.name);
-            // A missing optional tree leaves the live directory untouched.
-            // An explicit empty tree clears it and can still be rolled back.
+            // Legacy v1 omitted absent trees. Materialize an empty snapshot in
+            // staging so clearing stale live files uses the usual rollback path.
             let present = directory_exists(&restored).await?;
-            spec.validate_presence(present)?;
-            if !present {
+            if !present && spec.preserve_if_missing {
                 continue;
+            }
+            if !present {
+                tokio::fs::create_dir_all(&restored).await?;
             }
             let live = (spec.live_path)(config);
             self.snapshot_directory(&live, spec.name)
@@ -1194,12 +1230,6 @@ mod tests {
         }
     }
 
-    fn create_required_directories(data: &Path) {
-        for spec in BACKUP_DIRECTORIES.iter().filter(|spec| spec.required) {
-            std::fs::create_dir_all(data.join(spec.name)).unwrap();
-        }
-    }
-
     #[test]
     fn backup_and_restore_share_a_slot_that_is_released_on_drop_or_finish() {
         let status = Arc::new(StdMutex::new(BackupStatus::default()));
@@ -1304,14 +1334,16 @@ mod tests {
     }
 
     #[test]
-    fn archive_requires_config_cache_and_images_but_accepts_implicit_directories() {
+    fn v1_requires_manifest_and_dump_but_allows_omitted_persistent_trees() {
         let mut contents = ArchiveContents::default();
-        for path in ["manifest.json", "database.dump", "data/config/server-id"] {
-            contents.validate_path(path, true, 1).unwrap();
-        }
-        contents.validate_path("data/cache/", false, 0).unwrap();
         assert!(contents.finish().is_err());
-        contents.validate_path("data/images/", false, 0).unwrap();
+        contents.validate_path("manifest.json", true, 1).unwrap();
+        assert!(contents.finish().is_err());
+        contents.validate_path("database.dump", true, 1).unwrap();
+        contents.finish().unwrap();
+        contents
+            .validate_path("data/config/server-id", true, 1)
+            .unwrap();
         contents.finish().unwrap();
     }
 
@@ -1319,18 +1351,10 @@ mod tests {
         let file = std::fs::File::create(archive_path).unwrap();
         let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         let mut archive = tar::Builder::new(encoder);
-        for spec in BACKUP_DIRECTORIES.iter().filter(|spec| spec.required) {
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Directory);
-            header.set_size(0);
-            header.set_mode(0o700);
-            header.set_cksum();
-            archive
-                .append_data(&mut header, format!("data/{}", spec.name), std::io::empty())
-                .unwrap();
-        }
+        let manifest =
+            br#"{"format":"linlang-backup","version":1,"created_at":"2025-01-01T00:00:00Z"}"#;
         for (path, bytes) in [
-            ("manifest.json", b"{}".as_slice()),
+            ("manifest.json", manifest.as_slice()),
             ("database.dump", b"dump".as_slice()),
             (entry, b"image".as_slice()),
         ] {
@@ -1489,7 +1513,51 @@ mod tests {
     }
 
     #[test]
-    fn legacy_archive_omitting_subtitles_preserves_live_subtitles_and_restores_required_dirs() {
+    fn legacy_v1_omitted_trees_restore_and_roll_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("legacy.tar.gz");
+        // No directory headers, just the original manifest, dump and one file.
+        write_archive_with_file(&archive, "data/config/server-id");
+        let staging = dir.path().join("extracted");
+        let target = test_config(&dir.path().join("live"));
+        let stale = target.data_dir.join("images/stale.jpg");
+        let subtitle = target.data_dir.join("subtitles/42/sub.srt");
+        write_fixture(&stale, b"old");
+        write_fixture(&subtitle, b"keep");
+
+        let runtime = test_runtime();
+        runtime.block_on(inspect_archive(&archive)).unwrap();
+        runtime
+            .block_on(extract_archive(&archive, &staging))
+            .unwrap();
+        runtime
+            .block_on(validate_extracted_backup(&staging))
+            .unwrap();
+        let data = staging.join("data");
+        for name in ["images", "cache", "subtitles"] {
+            assert!(!data.join(name).exists());
+        }
+        let mut point = runtime.block_on(RestorePoint::create(dir.path())).unwrap();
+        runtime
+            .block_on(point.replace_directories(&target, &data))
+            .unwrap();
+        assert_eq!(
+            std::fs::read(target.config_dir.join("server-id")).unwrap(),
+            b"image"
+        );
+        assert!(target.cache_dir.is_dir());
+        assert!(target.data_dir.join("images").is_dir());
+        assert!(!stale.exists());
+        assert_eq!(std::fs::read(&subtitle).unwrap(), b"keep");
+        runtime.block_on(point.rollback_directories()).unwrap();
+        assert_eq!(std::fs::read(&stale).unwrap(), b"old");
+        assert_eq!(std::fs::read(&subtitle).unwrap(), b"keep");
+        assert!(!target.config_dir.exists());
+        assert!(!target.cache_dir.exists());
+    }
+
+    #[test]
+    fn omitted_subtitles_preserve_live_subtitles_and_explicit_empty_dirs_clear_files() {
         let dir = tempfile::tempdir().unwrap();
         let source = test_config(&dir.path().join("source"));
         let target = test_config(&dir.path().join("target"));
@@ -1548,7 +1616,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join(".restore-test");
         let config = dir.path().join("config");
-        create_required_directories(&staging.join("data"));
+        std::fs::create_dir_all(staging.join("data/config")).unwrap();
         std::fs::create_dir(&config).unwrap();
         std::fs::write(config.join("old"), b"old").unwrap();
         let runtime = test_runtime();
@@ -1735,6 +1803,7 @@ mod tests {
             &[
                 "--dbname",
                 "linlang prod",
+                "--schema=public",
                 "--no-owner",
                 "--no-privileges",
                 "--exit-on-error",
@@ -1775,6 +1844,7 @@ mod tests {
             &[
                 "--dbname",
                 "second",
+                "--schema=public",
                 "--format=custom",
                 "--no-owner",
                 "--no-privileges",
@@ -1789,6 +1859,7 @@ mod tests {
             &[
                 "--dbname",
                 "second",
+                "--schema=public",
                 "--no-owner",
                 "--no-privileges",
                 "--exit-on-error",
@@ -1797,6 +1868,59 @@ mod tests {
             ],
             &environment,
         );
+    }
+
+    #[test]
+    fn pg_tools_follow_sqlx_hostaddr_precedence_and_public_schema_scope() {
+        use std::collections::BTreeMap;
+
+        let path = Path::new("database.dump");
+        for (query, host, address) in [
+            ("host=db&hostaddr=192.0.2.5", "192.0.2.5", Some("192.0.2.5")),
+            (
+                "hostaddr=2001%3Adb8%3A%3A1",
+                "2001:db8::1",
+                Some("2001:db8::1"),
+            ),
+            ("hostaddr=192.0.2.5&host=db", "db", None),
+            ("host=/run/pg&hostaddr=192.0.2.5", "/run/pg", None),
+        ] {
+            let url = format!("postgres://original/old?dbname=effective&{query}");
+            let params = PgConnectionParams::parse(&url).unwrap();
+            assert_eq!(params.database_url, url.as_str());
+            for command in [
+                build_pg_dump_command(&params, path),
+                build_pg_restore_command(&params, path),
+            ] {
+                let command = command.as_std();
+                let env: BTreeMap<_, _> = command
+                    .get_envs()
+                    .map(|(k, v)| (k.to_str().unwrap(), v.map(|s| s.to_str().unwrap())))
+                    .collect();
+                assert_eq!(env["PGHOST"], Some(host));
+                assert_eq!(env["PGHOSTADDR"], address);
+                let args: Vec<_> = command
+                    .get_args()
+                    .take(3)
+                    .map(|s| s.to_str().unwrap())
+                    .collect();
+                assert_eq!(args, ["--dbname", "effective", "--schema=public"]);
+            }
+        }
+    }
+
+    #[test]
+    fn pg_tools_reject_ambiguous_endpoints_before_maintenance() {
+        for url in [
+            "postgres://a,b/db",
+            "postgres://a%2Cb/db?host=override",
+            "postgres://host/db?host=a%2Cb",
+            "postgres://host/db?hostaddr=192.0.2.1,192.0.2.2",
+            "postgres://host/db?hostaddr=not-an-ip",
+            "postgres://host/db?port=5432,5433",
+        ] {
+            assert!(PgConnectionParams::parse(url).is_err(), "{url}");
+        }
     }
 
     #[test]
@@ -1832,7 +1956,7 @@ mod tests {
             .collect();
         let env: BTreeMap<_, _> = command
             .get_envs()
-            .map(|(key, value)| (key.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .filter_map(|(key, value)| Some((key.to_str()?, value?.to_str()?)))
             .collect();
         assert_eq!(command.get_program(), program);
         assert_eq!(args, expected_args);

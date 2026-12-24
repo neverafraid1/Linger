@@ -604,6 +604,9 @@ fn map_event_kind(kind: &EventKind) -> Option<FsEventKind> {
 
 struct PendingFsEvent {
     event: FsEvent,
+    // In A -> B -> C the catalog source is A, but the native Both echo
+    // for the last leg still names B.
+    via: Option<PathBuf>,
     tracker: Option<usize>,
     first_seen: Instant,
     due_at: Instant,
@@ -644,7 +647,9 @@ impl DebounceState {
             }
             let (from, to) = match (&other.event.kind, &event.kind) {
                 (FsEventKind::Deleted, FsEventKind::Created) => (path, &event.path),
-                (FsEventKind::Created, FsEventKind::Deleted) => (&event.path, path),
+                (FsEventKind::Created | FsEventKind::Renamed { .. }, FsEventKind::Deleted) => {
+                    (&event.path, path)
+                }
                 _ => return None,
             };
             Some(FsEvent {
@@ -663,7 +668,8 @@ impl DebounceState {
                 pending.event.library_id == event.library_id
                     && matches!(
                         &pending.event.kind,
-                        FsEventKind::Renamed { from } if from == &event.path
+                        FsEventKind::Renamed { from }
+                            if from == &event.path || pending.via.as_ref() == Some(&event.path)
                     )
             })
     }
@@ -680,13 +686,32 @@ impl DebounceState {
         let mut change = self
             .paired_rename(&incoming, now)
             .map_or(incoming, WatcherEvent::from);
-        if let FsEventKind::Renamed { from } = &mut change.event.kind {
+        let via = if let FsEventKind::Renamed { from } = &mut change.event.kind {
+            let reported = from.clone();
             self.consume_source(library_id, from);
-        }
+            (*from != reported).then_some(reported)
+        } else {
+            None
+        };
 
         let key = (library_id, change.event.path.clone());
+        let incoming = PendingFsEvent {
+            event: change.event,
+            via,
+            tracker: change.tracker,
+            first_seen: now,
+            due_at: now + self.quiet,
+        };
         if let Some(previous) = self.pending.get_mut(&key) {
-            previous.merge(change, now, self.quiet, self.max_wait);
+            if let Some(path) = previous.merge(incoming, self.max_wait) {
+                // Use the normal bounded queue for the displaced source.
+                let deleted = FsEvent {
+                    library_id,
+                    path,
+                    kind: FsEventKind::Deleted,
+                };
+                self.push(deleted.into(), now);
+            }
             return;
         }
         // A burst may exceed the raw queue size even when it drains promptly.
@@ -696,15 +721,7 @@ impl DebounceState {
             self.overflowed.insert(library_id, (now, now + self.quiet));
             return;
         }
-        self.pending.insert(
-            key,
-            PendingFsEvent {
-                event: change.event,
-                tracker: change.tracker,
-                first_seen: now,
-                due_at: now + self.quiet,
-            },
-        );
+        self.pending.insert(key, incoming);
     }
 
     fn consume_source(&mut self, library_id: Option<i64>, from: &mut PathBuf) {
@@ -748,14 +765,9 @@ impl DebounceState {
 }
 
 impl PendingFsEvent {
-    fn merge(
-        &mut self,
-        mut incoming: WatcherEvent,
-        now: Instant,
-        quiet: Duration,
-        max_wait: Duration,
-    ) {
-        self.due_at = (now + quiet).min(self.first_seen + max_wait);
+    fn merge(&mut self, mut incoming: Self, max_wait: Duration) -> Option<PathBuf> {
+        self.due_at = incoming.due_at.min(self.first_seen + max_wait);
+        let mut displaced = None;
         // Keep the strongest event and its cookie through writes to the same
         // destination. Inotify may deliver Both before or after its two halves.
         match (&self.event.kind, &incoming.event.kind) {
@@ -763,26 +775,37 @@ impl PendingFsEvent {
                 FsEventKind::ManualRefresh,
                 FsEventKind::Created | FsEventKind::Modified | FsEventKind::Deleted,
             )
-            | (
-                FsEventKind::Renamed { .. },
-                FsEventKind::Created | FsEventKind::Modified | FsEventKind::Renamed { .. },
-            ) => return,
+            | (FsEventKind::Renamed { .. }, FsEventKind::Modified) => return None,
+            (FsEventKind::Renamed { .. }, FsEventKind::Created) => {
+                // A second move may report To before From.
+                self.tracker = incoming.tracker.or(self.tracker);
+                return None;
+            }
+            (FsEventKind::Renamed { from }, FsEventKind::Renamed { from: next }) => {
+                if from == next || self.via.as_ref() == Some(next) {
+                    return None;
+                }
+                // A -> B, C -> B leaves C at B and removes A.
+                displaced = Some(from.clone());
+            }
             (FsEventKind::Renamed { from }, FsEventKind::Deleted) => {
                 // A -> B followed by From(B) still refers to the catalog at A.
                 // Keep B as the pending key for matching the next move.
                 incoming.event.path = from.clone();
             }
-            (_, FsEventKind::Modified) if self.tracker.is_some() => return,
+            (_, FsEventKind::Modified) if self.tracker.is_some() => return None,
             (FsEventKind::Deleted, FsEventKind::Deleted)
             | (FsEventKind::Created, FsEventKind::Created)
                 if self.tracker.is_some() && incoming.tracker.is_none() =>
             {
-                return;
+                return None;
             }
             _ => {}
         }
         self.event = incoming.event;
+        self.via = incoming.via;
         self.tracker = incoming.tracker;
+        displaced
     }
 }
 
@@ -937,6 +960,29 @@ mod tests {
         assert_one_rename(&native_burst([from.clone(), to.clone(), both.clone()]));
         assert_one_rename(&native_burst([both.clone(), from.clone(), to.clone()]));
         assert_one_rename(&native_burst([from, both, to]));
+    }
+
+    #[test]
+    fn native_second_rename_onto_same_destination_retires_first_source() {
+        let other = "/media/one/other.mkv";
+        let first = native_move(RenameMode::Both, &[OLD, NEW], 7);
+        let second = native_move(RenameMode::Both, &[other, NEW], 8);
+        let from = native_move(RenameMode::From, &[other], 8);
+        let to = native_move(RenameMode::To, &[NEW], 8);
+        for events in [
+            native_burst([first.clone(), second]),
+            native_burst([first.clone(), from.clone(), to.clone()]),
+            native_burst([first, to, from]),
+        ] {
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events[0].path, Path::new(OLD));
+            assert!(matches!(events[0].kind, FsEventKind::Deleted));
+            assert_eq!(events[1].path, Path::new(NEW));
+            assert!(matches!(
+                &events[1].kind,
+                FsEventKind::Renamed { from } if from == Path::new(other)
+            ));
+        }
     }
 
     #[test]

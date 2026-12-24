@@ -11,6 +11,8 @@
 //!    - 1c: `{library_id}:{item_type}:{provider}:{external_id}` (ascending order)
 //!    - 1d: `udk:{scope}` cross-library key scopes (ascending order, Enrich only)
 //! 2. Row locks strictly bottom-up, ascending by `id`:
+//!    - Replacement inserts take `FOR KEY SHARE` on the library before 2a
+//!      to serialize with library deletion and its cascading writes.
 //!    - 2a: `media_versions` (`ORDER BY id`, including FK parent/series/season
 //!      version rows with `FOR SHARE` alongside mutated versions with `FOR UPDATE`)
 //!    - 2b: `media_presentations` (`ORDER BY id FOR UPDATE`)
@@ -1245,35 +1247,39 @@ async fn resolve_without_provider_change(
     // `parent_index_number`) or `TmdbSeries` without changing normalized
     // `provider_ids`, still acquire Tier 1d cross-library key scopes BEFORE
     // Tier 2 row locks so concurrent upgrades share the same advisory lock.
-    if will_sync_key {
-        let probe: Option<(i64, String)> = sqlx::query_as(
+    let probed_entity = if will_sync_key {
+        let (entity_id, item_type): (i64, String) = sqlx::query_as(
             r#"SELECT v.entity_id, e.type
                  FROM media_versions v
                  JOIN media_entities e ON e.id = v.entity_id
                 WHERE v.id = $1"#,
         )
         .bind(version_id)
-        .fetch_optional(&mut **transaction)
+        .fetch_one(&mut **transaction)
         .await?;
-        if let Some((probed_entity_id, probed_type)) = probe {
-            acquire_udk_scopes_for_entity_in_tx(
-                transaction,
-                probed_entity_id,
-                None,
-                &probed_type,
-                provider_ids,
-            )
+        acquire_udk_scopes_for_entity_in_tx(transaction, entity_id, None, &item_type, provider_ids)
             .await?;
-        }
+        Some(entity_id)
+    } else {
+        None
+    };
+
+    // Even an ordinary metadata update may need a deferred FK lock on a
+    // sibling primary. Acquire the entire family before the shared entity.
+    let versions = lock_version_families(transaction, &[version_id], &[]).await?;
+    let entity_id = versions
+        .iter()
+        .find(|version| version.id == version_id)
+        .map(|version| version.entity_id)
+        .ok_or_else(|| AppError::NotFound(format!("Item {version_id} not found")))?;
+    if probed_entity.is_some_and(|id| id != entity_id) {
+        return Ok(CanonicalResolution::TargetChanged);
     }
-    // Obey bottom-up lock order (`media_versions` -> `media_entities`).
-    let entity_id: i64 =
-        sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1 FOR UPDATE")
-            .bind(version_id)
-            .fetch_one(&mut **transaction)
-            .await
-            .map_err(AppError::DatabaseError)?;
     lock_entities_ordered(transaction, &[entity_id]).await?;
+    let locked: Vec<_> = versions.iter().map(|version| version.id).collect();
+    if !version_membership_locked(transaction, &[entity_id], &locked).await? {
+        return Ok(CanonicalResolution::TargetChanged);
+    }
     Ok(CanonicalResolution::Resolved(CanonicalVersion {
         entity_id,
         version_id,

@@ -124,6 +124,15 @@ async fn insert_or_replace(
             lock_source_group(&mut tx, row.library_id, &row.item_type, group).await?;
         }
         let deletion = if let Some(id) = replace_id {
+            // Library deletion locks the parent before cascading into versions.
+            // Take the replacement's FK lock in that same order.
+            sqlx::query("SELECT 1 FROM libraries WHERE id = $1 FOR KEY SHARE")
+                .bind(row.library_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| {
+                    AppError::NotFound(format!("Library {} not found", row.library_id))
+                })?;
             lock_deletion_versions(&mut tx, &[id], None, &parents).await?
         } else {
             lock_versions_ordered_mixed(&mut tx, &[], &parents).await?;

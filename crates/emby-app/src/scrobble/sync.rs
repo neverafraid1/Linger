@@ -445,7 +445,7 @@ impl ImportRun<'_> {
         }
         if pending.incomplete && !self.account.skip_unwatched_import {
             return Err(ScrobbleClientError::IncompleteSnapshot(
-                "已看记录包含无法识别的条目，已跳过取消已看".into(),
+                "已看记录不完整或存在重复条目，已跳过取消已看".into(),
             ));
         }
         self.report.unmarked = emby_db::repo::scrobble::apply_remote_unwatched_batch(

@@ -437,6 +437,7 @@ pub async fn disable_with_error(
     let result = sqlx::query(
         r#"UPDATE user_scrobble_accounts
               SET enabled = FALSE,
+                  binding_version = nextval('public.user_scrobble_accounts_binding_version_seq'),
                   last_error = $4,
                   updated_at = NOW()
             WHERE user_id = $1 AND provider = $2 AND binding_version = $3 AND enabled
@@ -676,9 +677,9 @@ pub async fn list_syncable_series(
     Ok(rows)
 }
 
-/// Lock the binding before versions and entities. Hold all three through
-/// the playback write. A rebind invalidates the batch, a moved or reidentified
-/// version invalidates only its own snapshot entry.
+/// Lock the user before the binding, then versions and entities. User deletion
+/// locks the parent before cascading to the binding, so waiting for the
+/// user_item_data foreign key check to lock the parent can deadlock.
 async fn lock_matching_updates<'a, T>(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -687,6 +688,12 @@ async fn lock_matching_updates<'a, T>(
     updates: &'a [T],
     identity: impl Fn(&T) -> (i64, &str),
 ) -> Result<Vec<&'a T>, BindingWriteError> {
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(BindingWriteError::StaleBinding)?;
+
     sqlx::query(
         "SELECT 1 FROM user_scrobble_accounts
           WHERE user_id = $1 AND provider = $2 AND binding_version = $3 AND enabled = TRUE

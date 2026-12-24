@@ -400,6 +400,20 @@ impl WorkerState {
         }
     }
 
+    fn sweep_stale(&mut self, now: DateTime<Utc>) -> Vec<ActivePlaybackTracker> {
+        let expired: Vec<_> = self
+            .active
+            .extract_if(|_, tracker| tracker.is_stale_at(now))
+            .map(|(_, tracker)| tracker)
+            .collect();
+        // Idle expiration has no transition event. The sweep schedule must
+        // not start a new suppression window for an already idle instance.
+        for tracker in &expired {
+            self.record_stopped(tracker, tracker.last_seen_at);
+        }
+        expired
+    }
+
     fn progress_action(
         &self,
         key: &TrackerKey,
@@ -547,21 +561,13 @@ async fn sweep_stale_and_dirty_trackers(
     ws: &mut WorkerState,
     now: DateTime<Utc>,
 ) {
-    let stale_keys: Vec<TrackerKey> = ws
-        .active
-        .iter()
-        .filter(|(_, t)| t.is_stale_at(now))
-        .map(|(k, _)| k.clone())
-        .collect();
-    if !stale_keys.is_empty() {
+    let expired = ws.sweep_stale(now);
+    if !expired.is_empty() {
         let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-        let mut settlements = Vec::with_capacity(stale_keys.len());
-        for key in &stale_keys {
-            if let Some(tracker) = ws.active.remove(key) {
-                settlements.push(settle_tracker(&tracker, tracker.last_seen_at, min_secs));
-                ws.record_stopped(&tracker, now);
-            }
-        }
+        let settlements: Vec<_> = expired
+            .iter()
+            .map(|tracker| settle_tracker(tracker, tracker.last_seen_at, min_secs))
+            .collect();
         if let Err(err) = apply_settlements(pool, &settlements).await {
             warn!(error = %err, "Failed to persist stale playback trackers; queuing for retry");
             ws.pending_settlements.extend(settlements);
@@ -841,7 +847,7 @@ async fn handle_ping(
     if tracker.is_stale_at(first_occurred_at) {
         let end = tracker.last_seen_at;
         let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-        settle_and_remove_one(pool, ws, &key, end, first_occurred_at, min_secs).await;
+        settle_and_remove_one(pool, ws, &key, end, end, min_secs).await;
         return;
     }
     tracker.apply_heartbeat(occurred_at, None, None);
@@ -1232,6 +1238,45 @@ mod tests {
             Some("ps-b"),
             t0 + ChronoDuration::seconds(40)
         ));
+    }
+
+    #[test]
+    fn idle_sweep_does_not_change_restart_eligibility() {
+        let start = Utc::now();
+        let at = |secs| start + ChronoDuration::seconds(secs);
+        let key = TrackerKey {
+            session_id: "idle".into(),
+            user_id: Uuid::new_v4(),
+        };
+        let mut ws = WorkerState::default();
+        let tracker = ActivePlaybackTracker::new(
+            1,
+            key.session_id.clone(),
+            key.user_id,
+            101,
+            101,
+            Some("a".into()),
+            "DirectPlay".into(),
+            start,
+            false,
+        );
+        ws.active.insert(key.clone(), tracker);
+        let restart = |ws: &WorkerState, secs| {
+            for ps in [None, Some("a")] {
+                assert_eq!(
+                    ws.progress_action(&key, Some(101), Some(101), ps, at(secs)),
+                    ProgressAction::Begin {
+                        logical: 101,
+                        physical: 101,
+                    }
+                );
+            }
+        };
+        restart(&ws, 149);
+        assert_eq!(ws.sweep_stale(at(150)).len(), 1);
+        assert_eq!(ws.recently_stopped.len(), 2);
+        assert!(ws.recently_stopped.values().all(|at| *at == start));
+        restart(&ws, 151);
     }
 
     #[test]

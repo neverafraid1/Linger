@@ -10,7 +10,7 @@ use axum::{
 };
 use emby_core::error::{AppError, AppResult};
 use emby_media::{
-    command::TranscodeParams,
+    command::{HlsClock, TranscodeParams},
     strm::{StrmRelayHandler, redact_media_url},
     subtitle::HlsSubtitleSegment,
 };
@@ -137,11 +137,36 @@ struct StreamQuery {
     audio_channels: Option<u32>,
     #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
     audio_sample_rate: Option<u32>,
-    #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
-    start_time_ticks: Option<i64>,
+    #[serde(flatten)]
+    timing: StreamTiming,
     container: Option<String>,
     #[serde(rename = "Static")]
     static_param: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct StreamTiming {
+    #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
+    start_time_ticks: Option<i64>,
+    #[serde(
+        alias = "vttTimestampMap",
+        alias = "vtttimestampmap",
+        deserialize_with = "crate::query::empty_i64_as_none"
+    )]
+    vtt_timestamp_map: Option<i64>,
+}
+
+impl StreamTiming {
+    fn start_time_secs(&self) -> Option<f64> {
+        self.start_time_ticks
+            .filter(|ticks| *ticks > 0)
+            .map(|ticks| ticks as f64 / 10_000_000.0)
+    }
+
+    fn hls_clock(&self) -> HlsClock {
+        HlsClock::new(self.start_time_secs(), self.vtt_timestamp_map)
+    }
 }
 
 async fn video_stream(
@@ -358,6 +383,12 @@ async fn build_transcode_params(
 ) -> TranscodeParams {
     let encoder_settings = configured_software_encoder_settings(state, &video_codec).await;
     let hw_accel = configured_hardware_acceleration(state, &video_codec).await;
+    let (start_time_secs, hls_timestamp_map) = if hls_segment_duration.is_some() {
+        let clock = q.timing.hls_clock();
+        (clock.start_time_secs(), Some(clock.mpegts))
+    } else {
+        (q.timing.start_time_secs(), None)
+    };
     let mut params = TranscodeParams {
         input,
         video_codec: Some(video_codec),
@@ -369,10 +400,8 @@ async fn build_transcode_params(
         audio_channels: q.audio_channels,
         audio_sample_rate: q.audio_sample_rate,
         container,
-        start_time_secs: q
-            .start_time_ticks
-            .filter(|ticks| *ticks > 0)
-            .map(|t| t as f64 / 10_000_000.0),
+        start_time_secs,
+        hls_timestamp_map,
         video_stream_index: q.video_stream_index,
         audio_stream_index: q.audio_stream_index,
         subtitle_stream_index: q.subtitle_stream_index,
@@ -898,13 +927,38 @@ async fn hls_master(
         Ok(enabled) => enabled,
         Err(error) => return error.into_response(),
     };
-    let token = query_token(&auth);
-    let content = build_hls_master_playlist(&row, &token, video_transcoding_enabled, &q);
+    let content = build_hls_master_playlist(&row, &auth, video_transcoding_enabled, &q);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
         .body(Body::from(content))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+struct HlsPlayback {
+    session_id: String,
+    device_id: String,
+    video_codec: String,
+    audio_codec: String,
+}
+
+fn hls_playback(q: &StreamQuery, auth: &AuthenticatedUser, item_id: i64) -> HlsPlayback {
+    let device_id = q
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&auth.device_id)
+        .to_owned();
+    let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "h264");
+    let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac");
+    let session_id = hls_session_id(q, auth, item_id, &device_id, &video_codec, &audio_codec);
+    HlsPlayback {
+        session_id,
+        device_id,
+        video_codec,
+        audio_codec,
+    }
 }
 
 fn hls_session_id(
@@ -953,7 +1007,7 @@ fn hls_session_id(
         bitrate_kbps(q.audio_bit_rate),
         q.audio_channels,
         q.audio_sample_rate,
-        q.start_time_ticks.filter(|ticks| *ticks > 0),
+        q.timing.hls_clock(),
     )
         .hash(&mut key);
     format!("implicit-{:016x}", key.finish())
@@ -979,16 +1033,12 @@ async fn hls_media_playlist(
         return response;
     }
 
-    let device_id = q
-        .device_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .unwrap_or(&auth.device_id)
-        .to_owned();
-    let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "h264");
-    let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac");
-    let session_id = hls_session_id(&q, &auth, item_id, &device_id, &video_codec, &audio_codec);
+    let HlsPlayback {
+        session_id,
+        device_id,
+        video_codec,
+        audio_codec,
+    } = hls_playback(&q, &auth, item_id);
     if let Some(response) =
         transcode_policy_denial(&state, auth.user_id, &video_codec, &audio_codec).await
     {
@@ -1185,7 +1235,7 @@ async fn wait_for_playlist(
 
 fn build_hls_master_playlist(
     row: &emby_db::models::MediaItemRow,
-    token: &str,
+    auth: &AuthenticatedUser,
     video_transcoding_enabled: bool,
     q: &StreamQuery,
 ) -> String {
@@ -1202,21 +1252,26 @@ fn build_hls_master_playlist(
         Default::default()
     };
 
+    let media_url = hls_media_playlist_url(q, auth, row.id);
+    format!(
+        "#EXTM3U\n\
+         #EXT-X-VERSION:3\n\
+         #EXT-X-INDEPENDENT-SEGMENTS\n\
+         #EXT-X-STREAM-INF:BANDWIDTH={bandwidth},AVERAGE-BANDWIDTH={average_bandwidth}{direct_stream_attributes},RESOLUTION={width}x{height},FRAME-RATE={frame_rate:.3}\n\
+         {media_url}\n"
+    )
+}
+
+fn hls_media_playlist_url(q: &StreamQuery, auth: &AuthenticatedUser, item_id: i64) -> String {
+    let playback = hls_playback(q, auth, item_id);
     let mut query_parts = vec![
-        format!("api_key={token}"),
+        format!("api_key={}", query_token(auth)),
         "SegmentContainer=ts".to_string(),
+        format!(
+            "PlaySessionId={}",
+            urlencoding::encode(&playback.session_id)
+        ),
     ];
-    let play_session_id = q
-        .play_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-    query_parts.push(format!(
-        "PlaySessionId={}",
-        urlencoding::encode(&play_session_id)
-    ));
     if let Some(value) = q.device_id.as_deref().filter(|v| !v.is_empty()) {
         query_parts.push(format!("DeviceId={}", urlencoding::encode(value)));
     }
@@ -1256,18 +1311,12 @@ fn build_hls_master_playlist(
     if let Some(v) = q.audio_sample_rate {
         query_parts.push(format!("AudioSampleRate={v}"));
     }
-    if let Some(v) = q.start_time_ticks {
+    if let Some(v) = q.timing.start_time_ticks {
         query_parts.push(format!("StartTimeTicks={v}"));
     }
+    query_parts.push(format!("VttTimestampMap={}", q.timing.hls_clock().mpegts));
 
-    format!(
-        "#EXTM3U\n\
-         #EXT-X-VERSION:3\n\
-         #EXT-X-INDEPENDENT-SEGMENTS\n\
-         #EXT-X-STREAM-INF:BANDWIDTH={bandwidth},AVERAGE-BANDWIDTH={average_bandwidth}{direct_stream_attributes},RESOLUTION={width}x{height},FRAME-RATE={frame_rate:.3}\n\
-         main.m3u8?{}\n",
-        query_parts.join("&")
-    )
+    format!("main.m3u8?{}", query_parts.join("&"))
 }
 
 /// Emby advertises source codec capabilities in the HLS master only when the
@@ -1475,6 +1524,7 @@ async fn hls_subtitles_playlist(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
+    Query(timing): Query<StreamTiming>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let segment_length = match crate::query::parse_emby_optional_i32_query_parameter(
@@ -1511,15 +1561,16 @@ async fn hls_subtitles_playlist(
     let play_session_id =
         crate::query::parse_emby_string_query_parameter(raw_query.as_deref(), "PlaySessionId")
             .unwrap_or_default();
-    let playlist = hls_subtitle_playlist(
-        &media_source_id,
+    let playlist = hls_subtitle_playlist(SubtitlePlaylist {
+        media_source_id: &media_source_id,
         current_subtitle_stream_index,
-        segment_length,
-        hls_subtitle_runtime_ticks(&row, &media_source_id),
-        &manifest_subtitles,
-        &play_session_id,
-        &query_token(&auth),
-    );
+        subtitle_segment_length: segment_length,
+        runtime_ticks: hls_subtitle_runtime_ticks(&row, &media_source_id),
+        manifest_subtitles: &manifest_subtitles,
+        play_session_id: &play_session_id,
+        encoded_token: &query_token(&auth),
+        clock: timing.hls_clock(),
+    });
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
@@ -1527,17 +1578,39 @@ async fn hls_subtitles_playlist(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn hls_subtitle_playlist(
-    media_source_id: &str,
+#[derive(Default)]
+struct SubtitlePlaylist<'a> {
+    media_source_id: &'a str,
     current_subtitle_stream_index: i32,
     subtitle_segment_length: i32,
     runtime_ticks: Option<i64>,
-    manifest_subtitles: &str,
-    play_session_id: &str,
-    encoded_token: &str,
-) -> String {
+    manifest_subtitles: &'a str,
+    play_session_id: &'a str,
+    encoded_token: &'a str,
+    clock: HlsClock,
+}
+
+fn hls_subtitle_playlist(request: SubtitlePlaylist<'_>) -> String {
     const TICKS_PER_SECOND: i64 = 10_000_000;
-    let runtime_ticks = runtime_ticks.unwrap_or_default().max(0);
+    let SubtitlePlaylist {
+        media_source_id,
+        current_subtitle_stream_index,
+        subtitle_segment_length,
+        runtime_ticks,
+        manifest_subtitles,
+        play_session_id,
+        encoded_token,
+        clock,
+    } = request;
+    let start_ticks = (clock.local_ms as i64).saturating_mul(10_000);
+    let runtime_ticks = runtime_ticks
+        .unwrap_or_default()
+        .saturating_sub(start_ticks)
+        .max(0);
+    let mut timing_query = format!("VttTimestampMap={}", clock.mpegts);
+    if start_ticks > 0 {
+        timing_query.push_str(&format!("&StartTimeTicks={start_ticks}"));
+    }
     let mut playlist = String::from("#EXTM3U\n");
 
     if subtitle_segment_length <= 0 {
@@ -1553,7 +1626,7 @@ fn hls_subtitle_playlist(
              #EXT-X-MEDIA-SEQUENCE:0\n\
              #EXT-X-PLAYLIST-TYPE:VOD\n\
              #EXTINF:{duration},\n\
-             {media_source_id}/Subtitles/{current_subtitle_stream_index}/Stream.{manifest_subtitles}?AddVttTimeMap=true&VttTimestampMap=900000\n\
+             {media_source_id}/Subtitles/{current_subtitle_stream_index}/Stream.{manifest_subtitles}?AddVttTimeMap=true&{timing_query}\n\
              #EXT-X-ENDLIST\n"
         ));
         return playlist;
@@ -1569,7 +1642,7 @@ fn hls_subtitle_playlist(
     // Each segment URL must be independently usable, including on a
     // different connection from the original manifest request.
     let mut segment_query = format!(
-        "PlaySessionId={}&VttTimestampMap=900000&CurrentSubtitleStreamIndex={current_subtitle_stream_index}&SubtitleSegmentLength={subtitle_segment_length}&MediaSourceId={}",
+        "PlaySessionId={}&{timing_query}&CurrentSubtitleStreamIndex={current_subtitle_stream_index}&SubtitleSegmentLength={subtitle_segment_length}&MediaSourceId={}",
         urlencoding::encode(play_session_id),
         urlencoding::encode(media_source_id),
     );
@@ -1577,16 +1650,16 @@ fn hls_subtitle_playlist(
         segment_query.push_str("&api_key=");
         segment_query.push_str(encoded_token);
     }
-    let mut start_ticks = 0;
+    let mut remaining_ticks = runtime_ticks;
     let mut segment_index = 0_u64;
-    while start_ticks < runtime_ticks {
-        let duration_ticks = (runtime_ticks - start_ticks).min(segment_ticks);
+    while remaining_ticks > 0 {
+        let duration_ticks = remaining_ticks.min(segment_ticks);
         playlist.push_str(&format!(
             "#EXTINF:{},\n\
              hls1/subs/{segment_index}.vtt?{segment_query}\n",
             hls_subtitle_duration_text(duration_ticks),
         ));
-        start_ticks = start_ticks.saturating_add(segment_ticks);
+        remaining_ticks -= duration_ticks;
         segment_index += 1;
     }
     playlist.push_str("#EXT-X-ENDLIST\n");
@@ -1724,12 +1797,13 @@ fn subtitle_segment_window(
     segment_file: &str,
     length: i32,
     runtime_ticks: Option<i64>,
+    clock: HlsClock,
 ) -> Option<HlsSubtitleSegment> {
     let (index, extension) = split_hls_segment_file(segment_file)?;
     if !extension.eq_ignore_ascii_case("vtt") {
         return None;
     }
-    HlsSubtitleSegment::new(index.parse().ok()?, length, runtime_ticks?)
+    HlsSubtitleSegment::at_clock(index.parse().ok()?, length, runtime_ticks?, clock)
 }
 
 async fn serve_hls_subtitle_segment(
@@ -1752,7 +1826,8 @@ async fn serve_hls_subtitle_segment(
     let primary = format!("mediasource_{}", row.id);
     let source = source.unwrap_or(&primary);
     let runtime = hls_subtitle_runtime_ticks(&row, source);
-    let Some(window) = subtitle_segment_window(segment_file, length, runtime) else {
+    let Some(window) = subtitle_segment_window(segment_file, length, runtime, q.timing.hls_clock())
+    else {
         return missing_hls_subtitle_segment_response(include_body);
     };
     let index = q
@@ -1998,9 +2073,8 @@ mod tests {
     use emby_media::command::ffmpeg_container_name;
     use serde_json::json;
 
-    #[test]
-    fn direct_hls_refreshes_share_only_the_same_normalized_playback() {
-        let auth = AuthenticatedUser {
+    fn hls_auth() -> AuthenticatedUser {
+        AuthenticatedUser {
             user_id: uuid::Uuid::nil(),
             is_admin: false,
             is_api_key: false,
@@ -2008,7 +2082,42 @@ mod tests {
             client_name: None,
             token: "token".into(),
             session_id: "client".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn master_refreshes_and_direct_media_requests_share_the_same_session() {
+        let auth = hls_auth();
+        let master: StreamQuery = serde_urlencoded::from_str(
+            "VideoCodec=AVC&AudioCodec=opus&MediaSourceId=version%202&DeviceId=%20phone%20\
+             &VideoBitRate=999999&StartTimeTicks=300000000&VttTimestampMap=112500",
+        )
+        .unwrap();
+        let direct: StreamQuery = serde_urlencoded::from_str(
+            "MediaSourceId=version%202&AudioCodec=libopus&VideoBitRate=1000000\
+             &StartTimeTicks=300000000&VttTimestampMap=112500",
+        )
+        .unwrap();
+        let expected = hls_playback(&direct, &auth, 42).session_id;
+        assert!(expected.starts_with("implicit-"));
+        for _ in 0..2 {
+            let url = hls_media_playlist_url(&master, &auth, 42);
+            let query = url.strip_prefix("main.m3u8?").unwrap();
+            let mut media: StreamQuery = serde_urlencoded::from_str(query).unwrap();
+            assert_eq!(media.play_session_id.take().unwrap(), expected);
+            assert_eq!(
+                media.timing.hls_clock(),
+                HlsClock::new(Some(30.0), Some(112_500))
+            );
+            assert_eq!(hls_playback(&media, &auth, 42).session_id, expected);
+            media.timing.vtt_timestamp_map = None;
+            assert_ne!(hls_playback(&media, &auth, 42).session_id, expected);
+        }
+    }
+
+    #[test]
+    fn direct_hls_refreshes_share_only_the_same_normalized_playback() {
+        let auth = hls_auth();
         let key = |item, device, query: &str| {
             let q: StreamQuery = serde_urlencoded::from_str(query).unwrap();
             hls_session_id(
@@ -2101,8 +2210,15 @@ mod tests {
     #[tokio::test]
     async fn hls_subtitle_urls_serve_the_advertised_vtt_windows() {
         let runtime = Some(125_120_000);
-        let manifest =
-            hls_subtitle_playlist("source & 1", 3, 4, runtime, "", "session + 1", "token");
+        let manifest = hls_subtitle_playlist(SubtitlePlaylist {
+            media_source_id: "source & 1",
+            current_subtitle_stream_index: 3,
+            subtitle_segment_length: 4,
+            runtime_ticks: runtime,
+            play_session_id: "session + 1",
+            encoded_token: "token",
+            ..Default::default()
+        });
         let urls: Vec<_> = manifest
             .lines()
             .filter(|line| !line.starts_with('#'))
@@ -2140,6 +2256,7 @@ mod tests {
                 file_name,
                 parsed.subtitle_segment_length.unwrap(),
                 runtime,
+                parsed.timing.hls_clock(),
             )
             .unwrap();
             let response = subtitles::serve_subtitle_file(
@@ -2157,9 +2274,7 @@ mod tests {
                 .await
                 .unwrap();
             let text = std::str::from_utf8(&bytes).unwrap();
-            assert!(
-                text.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n")
-            );
+            assert!(text.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n"));
             let actual: Vec<_> = text
                 .split("\n\n")
                 .filter(|block| block.contains("-->"))
@@ -2170,34 +2285,55 @@ mod tests {
                 assert!(text.contains("00:00:03.500 --> 00:00:05.000"));
             }
         }
-        assert!(subtitle_segment_window("4.vtt", 4, runtime).is_none());
-        assert!(subtitle_segment_window("18446744073709551615.vtt", 4, runtime).is_none());
+        for missing in ["4.vtt", "18446744073709551615.vtt"] {
+            assert!(subtitle_segment_window(missing, 4, runtime, HlsClock::default()).is_none());
+        }
         tokio::fs::remove_file(file).await.unwrap();
+    }
+
+    #[test]
+    fn hls_subtitle_seek_advertises_the_remaining_windows_and_their_clock() {
+        let timing: StreamTiming = serde_urlencoded::from_str("StartTimeTicks=300000000").unwrap();
+        let manifest = hls_subtitle_playlist(SubtitlePlaylist {
+            media_source_id: "source",
+            subtitle_segment_length: 3,
+            runtime_ticks: Some(345_000_000),
+            clock: timing.hls_clock(),
+            ..Default::default()
+        });
+        assert_eq!(manifest.matches("#EXTINF:").count(), 2);
+        assert!(manifest.contains("#EXTINF:1.5,"));
+        assert_eq!(
+            manifest
+                .matches("VttTimestampMap=2700000&StartTimeTicks=300000000")
+                .count(),
+            2
+        );
     }
 
     #[test]
     fn hls_subtitle_manifest_includes_source_and_positive_segment_lengths() {
         assert_eq!(
-            hls_subtitle_playlist(
-                "mediasource_42",
-                3,
-                6,
-                Some(125_120_000),
-                "vtt",
-                "play-session",
-                "",
-            ),
+            hls_subtitle_playlist(SubtitlePlaylist {
+                media_source_id: "mediasource_42",
+                current_subtitle_stream_index: 3,
+                subtitle_segment_length: 6,
+                runtime_ticks: Some(125_120_000),
+                manifest_subtitles: "vtt",
+                play_session_id: "play-session",
+                ..Default::default()
+            }),
             "#EXTM3U\n\
              #EXT-X-TARGETDURATION:6\n\
              #EXT-X-VERSION:3\n\
              #EXT-X-MEDIA-SEQUENCE:0\n\
              #EXT-X-PLAYLIST-TYPE:VOD\n\
              #EXTINF:6,\n\
-             hls1/subs/0.vtt?PlaySessionId=play-session&VttTimestampMap=900000&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&MediaSourceId=mediasource_42\n\
+             hls1/subs/0.vtt?PlaySessionId=play-session&VttTimestampMap=0&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&MediaSourceId=mediasource_42\n\
              #EXTINF:6,\n\
-             hls1/subs/1.vtt?PlaySessionId=play-session&VttTimestampMap=900000&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&MediaSourceId=mediasource_42\n\
+             hls1/subs/1.vtt?PlaySessionId=play-session&VttTimestampMap=0&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&MediaSourceId=mediasource_42\n\
              #EXTINF:0.512,\n\
-             hls1/subs/2.vtt?PlaySessionId=play-session&VttTimestampMap=900000&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&MediaSourceId=mediasource_42\n\
+             hls1/subs/2.vtt?PlaySessionId=play-session&VttTimestampMap=0&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&MediaSourceId=mediasource_42\n\
              #EXT-X-ENDLIST\n"
         );
     }
@@ -2205,22 +2341,22 @@ mod tests {
     #[test]
     fn hls_subtitle_manifest_uses_direct_relative_stream_for_non_positive_lengths() {
         assert_eq!(
-            hls_subtitle_playlist(
-                "mediasource_42",
-                3,
-                -1,
-                Some(15_725_120_000),
-                "vtt",
-                "ignored",
-                "",
-            ),
+            hls_subtitle_playlist(SubtitlePlaylist {
+                media_source_id: "mediasource_42",
+                current_subtitle_stream_index: 3,
+                subtitle_segment_length: -1,
+                runtime_ticks: Some(15_725_120_000),
+                manifest_subtitles: "vtt",
+                clock: HlsClock::new(None, Some(112_500)),
+                ..Default::default()
+            }),
             "#EXTM3U\n\
              #EXT-X-TARGETDURATION:1573\n\
              #EXT-X-VERSION:3\n\
              #EXT-X-MEDIA-SEQUENCE:0\n\
              #EXT-X-PLAYLIST-TYPE:VOD\n\
              #EXTINF:1573,\n\
-             mediasource_42/Subtitles/3/Stream.vtt?AddVttTimeMap=true&VttTimestampMap=900000\n\
+             mediasource_42/Subtitles/3/Stream.vtt?AddVttTimeMap=true&VttTimestampMap=112500\n\
              #EXT-X-ENDLIST\n"
         );
         assert_eq!(hls_subtitle_duration_text(12_500_000), "1.25");

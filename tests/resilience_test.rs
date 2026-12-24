@@ -35,10 +35,11 @@ async fn segmented_subtitle_playlist_serves_its_urls_and_rejects_missing_segment
     ]);
     let id = emby_db::repo::items::insert(&pool, &movie).await.unwrap();
     let base = format!("/Videos/{id}");
+    let playlist_url = format!(
+        "{base}/subtitles.m3u8?MediaSourceId=mediasource_{id}&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&ManifestSubtitles=vtt"
+    );
     let manifest = app
-        .get(&format!(
-            "{base}/subtitles.m3u8?MediaSourceId=mediasource_{id}&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&ManifestSubtitles=vtt"
-        ))
+        .get(&playlist_url)
         .header("X-Emby-Token", &token)
         .send()
         .await
@@ -61,13 +62,38 @@ async fn segmented_subtitle_playlist_serves_its_urls_and_rejects_missing_segment
     assert_eq!(head.headers()["content-type"], "text/vtt; charset=utf-8");
     assert!(head.bytes().await.unwrap().is_empty());
     for (index, url) in urls.iter().enumerate() {
+        assert!(url.contains("VttTimestampMap=0&"));
         let segment = app.get(url).send().await.unwrap();
         assert_eq!(segment.status(), 200);
         assert_eq!(segment.headers()["content-type"], "text/vtt; charset=utf-8");
         let text = segment.text().await.unwrap();
-        assert!(text.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n"));
+        assert!(text.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n"));
         assert_eq!(text.contains("First"), index == 0);
         assert_eq!(text.contains("Second"), index == 1);
+    }
+    for (extra, pts) in [("", 540_000), ("&VttTimestampMap=112500", 112_500)] {
+        let response = app
+            .get(&format!("{playlist_url}&StartTimeTicks=60000000{extra}"))
+            .header("X-Emby-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let manifest = response.text().await.unwrap();
+        assert_eq!(manifest.matches("#EXTINF:").count(), 2);
+        let first = manifest
+            .lines()
+            .find(|url| url.starts_with("hls1/"))
+            .unwrap();
+        assert!(first.contains(&format!("VttTimestampMap={pts}&StartTimeTicks=60000000")));
+        let segment = app.get(&format!("{base}/{first}")).send().await.unwrap();
+        assert_eq!(segment.status(), 200);
+        let text = segment.text().await.unwrap();
+        assert!(text.starts_with(&format!(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{pts},LOCAL:00:00:06.000\n\n"
+        )));
+        assert!(!text.contains("First"));
+        assert!(text.contains("00:00:06.000 --> 00:00:07.000\nSecond"));
     }
     let beyond_end = urls[0].replace("/0.vtt?", "/3.vtt?");
     assert_eq!(app.get(&beyond_end).send().await.unwrap().status(), 404);

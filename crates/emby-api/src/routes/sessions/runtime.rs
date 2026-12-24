@@ -309,6 +309,7 @@ pub(super) fn play_queue_runtime(row: &emby_db::models::SessionRow) -> PlayQueue
 pub(super) fn queue_item_id_to_string(value: &Value) -> Option<String> {
     value
         .as_str()
+        .filter(|id| !id.trim().is_empty())
         .map(str::to_string)
         .or_else(|| value.as_i64().map(|id| id.to_string()))
         .or_else(|| value.as_u64().map(|id| id.to_string()))
@@ -328,25 +329,23 @@ pub(super) fn play_queue_from_report(
 ) -> Option<PlayQueueUpdate> {
     let mut item_ids = Vec::new();
     let mut playlist_item_ids = Vec::new();
-    // Prefer IDs embedded in the entries. A second, compressed list cannot
-    // reliably fill gaps between them.
-    let inline_ids = report
-        .now_playing_queue
-        .iter()
-        .any(|entry| entry.playlist_item_id.is_some());
+    // A compressed list cannot reliably fill gaps, even if its length
+    // happens to match the number of valid entries.
+    let positional = (report.playlist_item_ids.len() == report.now_playing_queue.len())
+        .then_some(&report.playlist_item_ids);
     for (index, entry) in report.now_playing_queue.iter().enumerate() {
         let Some(item_id) = queue_item_id_to_string(&entry.id) else {
             continue;
         };
         item_ids.push(item_id);
-        let playlist_id = if inline_ids {
-            entry.playlist_item_id.as_ref()
-        } else {
-            report.playlist_item_ids.get(index)
-        };
+        let playlist_id = entry
+            .playlist_item_id
+            .as_ref()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| positional.and_then(|ids| ids.get(index)));
         playlist_item_ids.push(playlist_id.cloned().unwrap_or_default());
     }
-    if item_ids.is_empty() {
+    if report.now_playing_queue.is_empty() {
         playlist_item_ids = report.playlist_item_ids.clone();
     }
     if item_ids.is_empty()

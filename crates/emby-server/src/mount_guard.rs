@@ -3,7 +3,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use emby_scanner::scanner::{ScanOptions, ScanTarget, scan_targets_stream_with_options_cancelable};
 
 pub(crate) const MOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MOUNT_PROBE_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
@@ -40,6 +43,20 @@ pub(crate) struct MountProtectionState {
     pub(crate) delete_settings_ready: bool,
     pub(crate) probe_backoff: MountProbeBackoff,
     pub(crate) delete_breaker: RealtimeDeleteCircuitBreaker,
+    pub(crate) pending_renames: HashMap<i64, Vec<Arc<RenamePaths>>>,
+}
+
+pub(crate) struct RenamePaths {
+    pub(crate) from: PathBuf,
+    pub(crate) to: PathBuf,
+}
+
+impl RenamePaths {
+    // A directory move protects its descendants too. Path::starts_with
+    // compares whole components, so sibling names cannot match by accident.
+    pub(crate) fn covers(&self, path: &Path) -> bool {
+        path.starts_with(&self.from) || path.starts_with(&self.to)
+    }
 }
 
 impl MountProtectionState {
@@ -52,6 +69,7 @@ impl MountProtectionState {
             delete_settings_ready,
             probe_backoff: MountProbeBackoff::new(),
             delete_breaker: RealtimeDeleteCircuitBreaker::new(),
+            pending_renames: HashMap::new(),
         }
     }
 }
@@ -541,27 +559,31 @@ pub(crate) async fn check_library_mount_health_with_timeout(
     Ok(())
 }
 
-/// A sentinel, sidecars or empty subdirectories alone cannot confirm that
-/// indexed media is still mounted. Stop at the first media entry and apply a
-/// single deadline to the entire probe. Never descend into symlinked folders.
-pub(crate) async fn root_contains_media(root: &Path) -> io::Result<bool> {
+/// Use the same traversal and file classifier as discovery. Race the first
+/// eligible item against completion under one deadline, without spawning a
+/// detached walker or collecting the library in memory.
+pub(crate) async fn root_contains_media(root: &Path, options: &ScanOptions) -> io::Result<bool> {
     run_mount_probe_with_timeout(MOUNT_PROBE_TIMEOUT, "root media probe", async {
-        let mut stack = vec![tokio::fs::read_dir(root).await?];
-        while let Some(dir) = stack.last_mut() {
-            let Some(entry) = dir.next_entry().await? else {
-                stack.pop();
-                continue;
-            };
-            let kind = entry.file_type().await?;
-            if kind.is_dir() {
-                stack.push(tokio::fs::read_dir(entry.path()).await?);
-            } else if (kind.is_file() || kind.is_symlink())
-                && emby_scanner::formats::is_media_file(&entry.path())
-            {
-                return Ok(true);
+        let targets = [ScanTarget::RecursiveDir(root.to_owned())];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let walk = scan_targets_stream_with_options_cancelable(
+            &targets,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            options,
+            &tx,
+            None,
+        );
+        tokio::select! {
+            item = rx.recv() => Ok(item.is_some()),
+            result = walk => {
+                let scan = result.map_err(io::Error::other)?;
+                if let Some(error) = scan.errors.into_iter().next() {
+                    return Err(io::Error::other(error));
+                }
+                // A single-item walk can send and finish in the same poll.
+                Ok(!rx.is_empty())
             }
         }
-        Ok(false)
     })
     .await
 }

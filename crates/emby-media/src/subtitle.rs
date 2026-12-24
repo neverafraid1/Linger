@@ -5,6 +5,8 @@
 
 use emby_core::error::{AppError, AppResult};
 
+use crate::command::HlsClock;
+
 /// Supported subtitle formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubtitleFormat {
@@ -115,12 +117,24 @@ pub fn convert_file(data: Vec<u8>, path: &str, requested: &str) -> AppResult<Vec
 pub struct HlsSubtitleSegment {
     start_ms: u64,
     end_ms: u64,
+    clock: HlsClock,
 }
 
 impl HlsSubtitleSegment {
     pub fn new(index: u64, length_seconds: i32, runtime_ticks: i64) -> Option<Self> {
+        Self::at_clock(index, length_seconds, runtime_ticks, HlsClock::default())
+    }
+
+    pub fn at_clock(
+        index: u64,
+        length_seconds: i32,
+        runtime_ticks: i64,
+        clock: HlsClock,
+    ) -> Option<Self> {
         let duration_ms = u64::try_from(length_seconds).ok()? * 1_000;
-        let start_ms = index.checked_mul(duration_ms)?;
+        let start_ms = clock
+            .local_ms
+            .checked_add(index.checked_mul(duration_ms)?)?;
         let runtime_ms = u64::try_from(runtime_ticks).ok()?.div_ceil(10_000);
         if duration_ms == 0 || start_ms >= runtime_ms {
             return None;
@@ -128,6 +142,7 @@ impl HlsSubtitleSegment {
         Some(Self {
             start_ms,
             end_ms: (start_ms + duration_ms).min(runtime_ms),
+            clock,
         })
     }
 
@@ -141,8 +156,12 @@ impl HlsSubtitleSegment {
         cues.retain(|cue| {
             cue.start_ms < cue.end_ms && cue.start_ms < self.end_ms && cue.end_ms > self.start_ms
         });
-        let header = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n";
-        Ok(render_vtt(&cues, header).into_bytes())
+        let header = format!(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{},LOCAL:{}\n\n",
+            self.clock.mpegts,
+            ms_to_vtt_ts(self.clock.local_ms)
+        );
+        Ok(render_vtt(&cues, &header).into_bytes())
     }
 }
 
@@ -617,6 +636,27 @@ mod tests {
     use super::*;
 
     const SAMPLE_SRT: &str = "1\n00:00:01,000 --> 00:00:03,500\nHello, world!\n\n2\n00:00:05,000 --> 00:00:07,000\nSecond line\n";
+
+    #[test]
+    fn hls_segments_keep_absolute_cues_and_one_clock_across_a_seek() {
+        let data = b"1\n00:00:01,000 --> 00:00:03,500\nBefore\n\n\
+                     2\n00:00:29,500 --> 00:00:34,000\nAcross\n";
+        let runtime = 345_000_000;
+        for (map, pts) in [(None, 2_700_000), (Some(112_500), 112_500), (Some(0), 0)] {
+            let clock = HlsClock::new(Some(30.0), map);
+            for index in 0..2 {
+                let segment = HlsSubtitleSegment::at_clock(index, 3, runtime, clock).unwrap();
+                let bytes = segment.render_file("test.srt", data).unwrap();
+                let vtt = std::str::from_utf8(&bytes).unwrap();
+                assert!(vtt.starts_with(&format!(
+                    "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{pts},LOCAL:00:00:30.000\n\n"
+                )));
+                assert!(!vtt.contains("Before"));
+                assert!(vtt.contains("00:00:29.500 --> 00:00:34.000\nAcross"));
+            }
+            assert!(HlsSubtitleSegment::at_clock(2, 3, runtime, clock).is_none());
+        }
+    }
 
     #[test]
     fn passthrough_formats_cannot_be_relabelled_or_extracted() {

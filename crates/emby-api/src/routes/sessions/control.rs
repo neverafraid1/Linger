@@ -317,28 +317,17 @@ pub(super) fn parse_queue_items(value: Option<&Value>) -> Vec<QueueItem> {
     };
     items
         .iter()
-        .filter_map(|item| {
-            if item.is_object() {
-                let id = json_field(item, "Id")
+        // Keep one slot per input entry until positional IDs have been matched.
+        .map(|item| QueueItem {
+            id: if item.is_object() {
+                json_field(item, "Id")
                     .or_else(|| json_field(item, "ItemId"))
                     .cloned()
-                    .unwrap_or(Value::Null);
-                if id.is_null() {
-                    return None;
-                }
-                return Some(QueueItem {
-                    id,
-                    playlist_item_id: json_string(json_field(item, "PlaylistItemId")),
-                });
-            }
-            if item.is_null() {
-                None
+                    .unwrap_or(Value::Null)
             } else {
-                Some(QueueItem {
-                    id: item.clone(),
-                    playlist_item_id: None,
-                })
-            }
+                item.clone()
+            },
+            playlist_item_id: json_string(json_field(item, "PlaylistItemId")),
         })
         .collect()
 }

@@ -399,11 +399,12 @@ def first_user_id(base: str, token: str) -> str | None:
     return None
 
 
-def ensure_local_library(
-    admin_token: str, media_dir: pathlib.Path, *, allow_destructive_setup: bool = False
-) -> str | None:
-    folders = get_json(LOCAL_URL, "/Library/VirtualFolders/Query", admin_token)["Items"]
-    target = media_dir.resolve()
+def fixture_folder(
+    admin_token: str, target: pathlib.Path, allow_destructive_setup: bool
+) -> tuple[dict[str, Any], list[pathlib.Path]] | None:
+    folders = get_json(LOCAL_URL, "/Library/VirtualFolders/Query", admin_token).get("Items")
+    if not isinstance(folders, list):
+        raise SetupError("Cannot query local libraries. Aborting setup.")
     matches = []
     for folder in folders:
         locations = [pathlib.Path(path).resolve() for path in folder.get("Locations") or []]
@@ -420,19 +421,33 @@ def ensure_local_library(
 
     if len(matches) > 1:
         raise SetupError("Multiple libraries match LOCAL_LIBRARY_NAME. Choose a unique fixture name.")
-    if matches:
-        folder, locations = matches[0]
+    return matches[0] if matches else None
+
+
+def require_library_id(value: str | int | None) -> str:
+    library_id = str(value or "").strip()
+    if not library_id:
+        raise SetupError("Cannot resolve the fixture library ID. Aborting setup.")
+    return library_id
+
+
+def ensure_local_library(
+    admin_token: str, media_dir: pathlib.Path, *, allow_destructive_setup: bool = False
+) -> str:
+    target = media_dir.resolve()
+    match = fixture_folder(admin_token, target, allow_destructive_setup)
+    if match:
+        folder, locations = match
         lib_id = folder.get("Id") or folder.get("ItemId")
         if folder.get("CollectionType") == "tvshows" and locations == [target]:
-            return lib_id
+            return require_library_id(lib_id)
         if not allow_destructive_setup:
             raise SetupError(
                 f"Refusing to delete conflicting library {folder['Name']!r}. "
                 "Choose a different LOCAL_LIBRARY_NAME or use --allow-destructive-setup "
                 "to replace a disposable library."
             )
-        if not lib_id:
-            raise SetupError("Cannot replace a library without an ID. Choose a new LOCAL_LIBRARY_NAME.")
+        lib_id = require_library_id(lib_id)
         url = api_url(
             LOCAL_URL,
             f"/Library/VirtualFolders?{urlencode({'Id': lib_id, 'RefreshLibrary': 'false'})}",
@@ -453,11 +468,11 @@ def ensure_local_library(
         },
     )
     resp.raise_for_status()
-    folders = get_json(LOCAL_URL, "/Library/VirtualFolders/Query", admin_token).get("Items", [])
-    for folder in folders:
-        if folder.get("Name") == LOCAL_LIBRARY_NAME:
-            return folder.get("Id") or folder.get("ItemId")
-    return None
+    match = fixture_folder(admin_token, target, allow_destructive_setup)
+    if not match or match[0].get("CollectionType") != "tvshows" or match[1] != [target]:
+        raise SetupError("Cannot resolve the newly created fixture library. Aborting setup.")
+    folder, _ = match
+    return require_library_id(folder.get("Id") or folder.get("ItemId"))
 
 
 def media_episode_hint() -> tuple[int, int] | None:
@@ -488,8 +503,9 @@ def item_match_score(item: dict[str, Any], episode_hint: tuple[int, int] | None)
     return score, len(media_sources), str(item.get("Name") or "")
 
 
-def trigger_scan(admin_token: str) -> None:
-    url = api_url(LOCAL_URL, "/Library/Refresh", admin_token)
+def trigger_scan(admin_token: str, library_id: str) -> None:
+    query = urlencode({"LibraryId": require_library_id(library_id)})
+    url = api_url(LOCAL_URL, f"/Library/Refresh?{query}", admin_token)
     resp = requests.post(url, **request_kwargs(LOCAL_URL))
     if resp.status_code not in (200, 204):
         resp.raise_for_status()
@@ -700,15 +716,15 @@ def run_comparison(*, allow_destructive_setup: bool) -> int:
     library_id = ensure_local_library(
         local_admin_token, MEDIA_DIR, allow_destructive_setup=allow_destructive_setup
     )
-    setup_notes.append(f"Ensured local test library {LOCAL_LIBRARY_NAME} ({library_id or 'unknown id'})")
+    setup_notes.append(f"Ensured local test library {LOCAL_LIBRARY_NAME} ({library_id})")
     link_media_sample()
     setup_notes.append(f"Prepared local media directory {MEDIA_DIR}")
 
     test_user_id = ensure_local_test_user(local_admin_token)
     setup_notes.append(f"Ensured local test user {LOCAL_TEST_USER} ({test_user_id}) through API")
 
-    trigger_scan(local_admin_token)
-    setup_notes.append("Triggered local library refresh")
+    trigger_scan(local_admin_token, library_id)
+    setup_notes.append(f"Triggered refresh for fixture library {library_id}")
 
     local_item = wait_for_local_item(local_admin_token)
     setup_notes.append(

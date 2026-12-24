@@ -1,5 +1,6 @@
 //! Extended application state for emby-api, wrapping AppState with TranscodeManager.
 
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 pub use emby_app::http_client::{ProxyClientBuildError, ProxyHttpClientCache};
 pub use emby_app::types::{BackupStatus, EMBY_COMPAT_VERSION, ServerControl, emby_date};
@@ -288,18 +289,23 @@ impl ActiveSessionSnapshot {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PlaybackRuntimeSnapshot {
+    pub(crate) user_id: Uuid,
     pub(crate) item_id: i64,
     pub(crate) resolved_item_id: i64,
     pub(crate) library_id: Option<i64>,
     pub(crate) media_source_id: Option<String>,
     pub(crate) play_session_id: Option<String>,
-    pub(crate) last_position_ticks: Option<i64>,
+    pub(crate) last_position: Option<(i64, DateTime<Utc>)>,
     pub(crate) run_time_ticks: Option<i64>,
     pub(crate) item_path: Option<String>,
-    pub(crate) scrobble_completion_sent: bool,
+    pub(crate) completed: bool,
 }
 
 impl PlaybackRuntimeSnapshot {
+    pub(crate) fn playback_user(&self) -> Option<Uuid> {
+        (!self.user_id.is_nil()).then_some(self.user_id)
+    }
+
     fn matches(&self, item_id: Option<i64>, play_session_id: Option<&str>) -> bool {
         item_id.is_none_or(|id| id == self.item_id)
             && self
@@ -309,17 +315,23 @@ impl PlaybackRuntimeSnapshot {
                 .is_none_or(|(a, b)| a == b)
     }
 
-    pub(crate) fn accept_position(&mut self, position_ticks: Option<i64>) {
-        if let Some(position) = position_ticks.filter(|pos| *pos > 0) {
-            self.last_position_ticks = Some(position);
+    pub(crate) fn accept_position(
+        &mut self,
+        position_ticks: Option<i64>,
+        reported_at: DateTime<Utc>,
+    ) {
+        if !self.completed
+            && let Some(position) = position_ticks.filter(|pos| *pos > 0)
+        {
+            self.last_position = Some((position, reported_at));
         }
     }
 
     /// Completion supersedes any queued resume point. Only the first report
     /// for this instance should dispatch a scrobble stop.
     pub(crate) fn complete(&mut self) -> bool {
-        self.last_position_ticks = None;
-        !std::mem::replace(&mut self.scrobble_completion_sent, true)
+        self.last_position = None;
+        !std::mem::replace(&mut self.completed, true)
     }
 }
 

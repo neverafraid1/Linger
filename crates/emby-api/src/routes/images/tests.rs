@@ -130,6 +130,47 @@ async fn cancelled_request_keeps_permit_until_blocking_render_finishes() {
 }
 
 #[test]
+fn cancelled_validation_keeps_permit_until_blocking_decode_finishes() {
+    use emby_app::image_store::ImageStoreContext;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let root = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let state = render_test_state(root.path());
+        state.set_image_render_concurrency(1);
+        let body = test_jpeg(16, 16);
+        // Hold the sole blocking thread so the real validation task cannot
+        // finish before its caller is cancelled, regardless of image size.
+        let (started, entered) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            paused.blocking_recv().unwrap();
+        });
+        entered.await.unwrap();
+        let mut validation = Box::pin(state.validate_image(&body));
+        assert!(futures_util::poll!(validation.as_mut()).is_pending());
+        drop(validation);
+
+        let next = state.acquire_image_render_permit();
+        tokio::pin!(next);
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+        resume.send(()).unwrap();
+        worker.await.unwrap();
+        let _permit = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
 fn max_width_preserves_image_aspect_ratio() {
     let query = ImageQuery {
         max_width: Some(100),
