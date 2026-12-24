@@ -355,10 +355,12 @@ impl RenderedImageMemoryCache {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn current_bytes(&self) -> usize {
         lock_unpoisoned(&self.lru).current_bytes
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         lock_unpoisoned(&self.lru).index.len()
     }
@@ -408,6 +410,7 @@ impl ImageDimensionCache {
         cache.entries.insert(source_tag, dimensions);
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         lock_unpoisoned(&self.inner).entries.len()
     }
@@ -931,8 +934,6 @@ pub struct ApiState {
     /// completes. RAII guards keep one worker per target without leaking claims.
     metadata_refresh_pending: Arc<InflightClaimSet<i64>>,
     remote_image_download_pending: Arc<InflightClaimSet<String>>,
-    /// Collapses cache misses for the same rendered artwork variant.
-    rendered_image_locks: Arc<KeyedAsyncLocks<String>>,
     rendered_image_memory_cache: Arc<RenderedImageMemoryCache>,
     image_dimension_cache: Arc<ImageDimensionCache>,
     inflight_renders: Arc<DashMap<String, Arc<InflightRenderJob>>>,
@@ -1020,7 +1021,6 @@ impl ApiState {
             media_info_probe_pending: Arc::new(InflightClaimSet::new()),
             metadata_refresh_pending: Arc::new(InflightClaimSet::new()),
             remote_image_download_pending: Arc::new(InflightClaimSet::new()),
-            rendered_image_locks: Arc::new(KeyedAsyncLocks::default()),
             rendered_image_memory_cache: Arc::new(RenderedImageMemoryCache::new(
                 rendered_image_memory_cache_bytes(),
                 MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES,
@@ -1060,6 +1060,7 @@ impl ApiState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_rendered_image_memory_cache_budget(mut self, max_bytes: usize) -> Self {
         self.rendered_image_memory_cache = Arc::new(RenderedImageMemoryCache::new(
             max_bytes,
@@ -1201,10 +1202,6 @@ impl ApiState {
         key: String,
     ) -> Option<InflightGuard<String>> {
         self.remote_image_download_pending.try_claim(key)
-    }
-
-    pub(crate) fn rendered_image_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
-        self.rendered_image_locks.lock_for(cache_key)
     }
 
     pub(crate) fn get_cached_rendered_image(

@@ -1,6 +1,10 @@
 use super::*;
-use crate::media_io::{LocalFileProbe, probe_local_file};
+use crate::media_io::{LocalFileProbe, image_unavailable_response, probe_local_file};
+use crate::state::SharedRenderError;
+use emby_core::state::MediaResourceKind;
 use emby_db::models::ImageRow;
+use emby_db::repo::images;
+use std::io::{self, ErrorKind};
 
 pub(super) async fn list_item_images(
     State(state): State<ApiState>,
@@ -11,7 +15,7 @@ pub(super) async fn list_item_images(
         return list_person_images(&state, auth.user_id, &id).await;
     };
     if resolve_media_resource_kind_cached(&state.inner, request_id).await?
-        == Some(emby_core::state::MediaResourceKind::Person)
+        == Some(MediaResourceKind::Person)
     {
         return list_person_images(&state, auth.user_id, &id).await;
     }
@@ -225,7 +229,7 @@ pub(super) async fn serve_item_image_with_params(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     headers: HeaderMap,
-    Path((id, image_type, index, _tag, format, max_width, max_height, _pct, _unplayed)): Path<
+    Path((id, image_type, index, tag, format, max_width, max_height, _pct, _unplayed)): Path<
         ImageParamsPath,
     >,
     Query(q): Query<ImageQuery>,
@@ -236,7 +240,7 @@ pub(super) async fn serve_item_image_with_params(
         &id,
         &image_type,
         index,
-        q.with_path_options(format, max_width, max_height),
+        q.with_path_options(tag, format, max_width, max_height),
         &headers,
         method != Method::HEAD,
     )
@@ -248,7 +252,7 @@ pub(super) async fn serve_item_image_with_played_percentage(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     headers: HeaderMap,
-    Path((id, image_type, index, _tag, format, max_width, max_height, _pct, _unplayed, _played)): Path<
+    Path((id, image_type, index, tag, format, max_width, max_height, _pct, _unplayed, _played)): Path<
         ImagePlayedPercentagePath,
     >,
     Query(q): Query<ImageQuery>,
@@ -259,7 +263,7 @@ pub(super) async fn serve_item_image_with_played_percentage(
         &id,
         &image_type,
         index,
-        q.with_path_options(format, max_width, max_height),
+        q.with_path_options(tag, format, max_width, max_height),
         &headers,
         method != Method::HEAD,
     )
@@ -282,8 +286,8 @@ pub(super) async fn serve_image(
         return serve_unresolved_item_image(state, user_id, id, include_body, &q, request_headers)
             .await;
     };
-    match resolve_media_resource_kind_cached(&state.inner, item_id).await {
-        Ok(Some(emby_core::state::MediaResourceKind::Person)) | Ok(None) => {
+    let kind = match resolve_media_resource_kind_cached(&state.inner, item_id).await {
+        Ok(Some(MediaResourceKind::Person) | None) => {
             return serve_unresolved_item_image(
                 state,
                 user_id,
@@ -294,183 +298,145 @@ pub(super) async fn serve_image(
             )
             .await;
         }
-        Ok(Some(_)) => {}
-        Err(error) => return error.into_response(),
-    }
-
-    let owner = match require_image_owner_access(state, user_id, item_id).await {
-        Ok(owner) => owner,
+        Ok(Some(kind)) => kind,
         Err(error) => return error.into_response(),
     };
 
-    if owner.is_item() && image_type.eq_ignore_ascii_case("Chapter") {
-        match serve_chapter_image(
-            state,
-            user_id,
-            item_id,
+    let image_type = canonical_image_type(image_type);
+    let request = ItemImageRequest {
+        state,
+        user_id,
+        q: &q,
+        request_headers,
+        include_body,
+    };
+    let result = if kind == MediaResourceKind::MediaVersion {
+        request
+            .serve_media_version(item_id, id, &image_type, index)
+            .await
+    } else {
+        request
+            .serve_owner(kind, item_id, id, &image_type, index)
+            .await
+    };
+    result.unwrap_or_else(IntoResponse::into_response)
+}
+
+struct ItemImageRequest<'a> {
+    state: &'a ApiState,
+    user_id: Uuid,
+    q: &'a ImageQuery,
+    request_headers: &'a HeaderMap,
+    include_body: bool,
+}
+
+impl ItemImageRequest<'_> {
+    async fn serve_media_version(
+        &self,
+        item_id: i64,
+        id: &str,
+        image_type: &str,
+        index: i32,
+    ) -> AppResult<Response> {
+        let not_found = || AppError::NotFound(format!("Item or library {item_id} not found"));
+        let target =
+            images::get_media_version_image_target(&self.state.db, item_id, image_type, index)
+                .await?
+                .ok_or_else(not_found)?;
+        if !can_access_library(self.state, self.user_id, target.library_id).await? {
+            return Err(not_found());
+        }
+        if image_type.eq_ignore_ascii_case("Chapter")
+            && let Some(response) = serve_chapter_image(
+                self.state,
+                self.user_id,
+                item_id,
+                index,
+                self.q,
+                self.request_headers,
+                self.include_body,
+            )
+            .await?
+        {
+            return Ok(response);
+        }
+        if let Some(img) = target.image
+            && let Some(response) = self.serve_row("Entity", &img).await
+        {
+            return Ok(response);
+        }
+        Ok(missing_owned_image_response_for_type(
+            "Item",
+            Some(&target.item_type),
+            id,
+            image_type,
+            self.include_body,
+        ))
+    }
+
+    async fn serve_owner(
+        &self,
+        kind: MediaResourceKind,
+        item_id: i64,
+        id: &str,
+        image_type: &str,
+        index: i32,
+    ) -> AppResult<Response> {
+        let owner =
+            require_image_owner_access_for_kind(self.state, self.user_id, item_id, Some(kind))
+                .await?;
+        let row = images::get_owner_image(
+            &self.state.db,
+            owner.storage_type,
+            owner.storage_id,
+            image_type,
             index,
-            &q,
-            request_headers,
-            include_body,
+        )
+        .await?;
+        if let Some(img) = row {
+            if let Some(response) = self.serve_row(owner.storage_type, &img).await {
+                return Ok(response);
+            }
+        } else if kind == MediaResourceKind::Library {
+            if index != 0 || !image_type.eq_ignore_ascii_case("Primary") {
+                return Ok(missing_image_response(id, image_type, self.include_body));
+            }
+            return Ok(fallback_library_image_response(
+                self.state,
+                self.user_id,
+                item_id,
+                self.include_body,
+                self.q,
+                self.request_headers,
+            )
+            .await);
+        }
+        Ok(missing_owned_image_response_for_type(
+            owner.storage_type,
+            None,
+            id,
+            image_type,
+            self.include_body,
+        ))
+    }
+
+    async fn serve_row(&self, owner_type: &'static str, img: &ImageRow) -> Option<Response> {
+        match serve_stored_image_row(
+            self.state,
+            self.user_id,
+            img,
+            self.q,
+            self.request_headers,
+            self.include_body,
         )
         .await
         {
-            Ok(Some(response)) => return response,
-            Ok(None) => {}
-            Err(error) => return error.into_response(),
-        }
-    }
-
-    let image_type = canonical_image_type(image_type);
-    let image_type = image_type.as_str();
-    let row = match emby_db::repo::images::get_owner_image(
-        &state.db,
-        owner.storage_type,
-        owner.storage_id,
-        image_type,
-        index,
-    )
-    .await
-    {
-        Ok(row) => row,
-        Err(error) => return error.into_response(),
-    };
-
-    match row {
-        Some(img) => {
-            if let Some(response) = not_modified_image_response(request_headers, &img.tag) {
-                return response;
-            }
-            let source_mime = img
-                .format
-                .as_deref()
-                .map(format_to_mime)
-                .unwrap_or("image/jpeg");
-            let source_path = FsPath::new(&img.path);
-            if !q.needs_render() {
-                if !include_body {
-                    let metadata = match crate::media_io::probe_local_file(source_path).await {
-                        crate::media_io::LocalFileProbe::File(metadata) => metadata,
-                        crate::media_io::LocalFileProbe::Missing => {
-                            cleanup_missing_image_record(state, owner.storage_type, &img).await;
-                            return missing_owned_image_response(
-                                state, owner, id, image_type, false,
-                            )
-                            .await;
-                        }
-                        crate::media_io::LocalFileProbe::Unavailable(error) => {
-                            return crate::media_io::image_unavailable_response(
-                                &img.path,
-                                "head_metadata",
-                                &error,
-                            );
-                        }
-                    };
-                    let content_length = img
-                        .size
-                        .filter(|size| *size >= 0)
-                        .map(|size| size as u64)
-                        .unwrap_or_else(|| metadata.len());
-                    return image_response_builder(source_mime, &img.tag, Some(content_length))
-                        .body(Body::empty())
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-                }
-                let file = match tokio::fs::File::open(source_path).await {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        cleanup_missing_image_record(state, owner.storage_type, &img).await;
-                        return missing_owned_image_response(state, owner, id, image_type, true)
-                            .await;
-                    }
-                    Err(error) => {
-                        return crate::media_io::image_unavailable_response(
-                            &img.path, "open", &error,
-                        );
-                    }
-                };
-                // Images written by Linlang record their immutable byte length
-                // with the content tag. Reusing it avoids a second filesystem
-                // metadata lookup for the common poster GET path. Older rows
-                // without a size retain the validation and fallback behavior.
-                let content_length = match img.size.filter(|size| *size >= 0) {
-                    Some(size) => size as u64,
-                    None => match file.metadata().await {
-                        Ok(metadata) if metadata.is_file() => metadata.len(),
-                        Ok(_) => {
-                            cleanup_missing_image_record(state, owner.storage_type, &img).await;
-                            return missing_owned_image_response(
-                                state, owner, id, image_type, true,
-                            )
-                            .await;
-                        }
-                        Err(error) => {
-                            return crate::media_io::image_unavailable_response(
-                                &img.path, "fstat", &error,
-                            );
-                        }
-                    },
-                };
-                return image_response_builder(source_mime, &img.tag, Some(content_length))
-                    .body(Body::from_stream(ReaderStream::new(file)))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            }
-
-            // Do not read (and subsequently decode) the original poster when
-            // its requested representation is already on disk.  A virtualized
-            // library revisits the same image URLs frequently while scrolling;
-            // checking the rendered cache first keeps that hot path to one
-            // small filesystem read instead of a potentially huge allocation.
-            if let Some((data, mime)) =
-                read_cached_rendered_image_for_source(state, &img.tag, source_mime, &q).await
-            {
-                return image_bytes_response(data, &mime, &img.tag, include_body);
-            }
-
-            match crate::media_io::probe_local_file(source_path).await {
-                crate::media_io::LocalFileProbe::File(_) => {}
-                crate::media_io::LocalFileProbe::Missing => {
-                    cleanup_missing_image_record(state, owner.storage_type, &img).await;
-                    return missing_owned_image_response(
-                        state,
-                        owner,
-                        id,
-                        image_type,
-                        include_body,
-                    )
-                    .await;
-                }
-                crate::media_io::LocalFileProbe::Unavailable(error) => {
-                    return crate::media_io::image_unavailable_response(
-                        &img.path, "metadata", &error,
-                    );
-                }
-            }
-            match render_cached_stored_image_from_path(
-                state,
-                user_id,
-                &img.tag,
-                source_path,
-                source_mime,
-                &q,
-            )
-            .await
-            {
-                Ok((data, mime)) => image_bytes_response(data, &mime, &img.tag, include_body),
-                Err(error) => crate::media_io::image_render_error_response(&img.path, error),
+            StoredImageOutcome::Served(response) => Some(response),
+            StoredImageOutcome::Missing => {
+                cleanup_missing_image_record(self.state, owner_type, img).await;
+                None
             }
         }
-        None if owner.storage_type == "Library" => fallback_library_image_response(
-            state,
-            item_id,
-            image_type,
-            index,
-            include_body,
-            &q,
-            request_headers,
-        )
-        .await
-        .unwrap_or_else(|| missing_image_response(id, image_type, include_body)),
-        None => missing_owned_image_response(state, owner, id, image_type, include_body).await,
     }
 }
 
@@ -489,80 +455,259 @@ pub(super) async fn serve_unresolved_item_image(
     response
 }
 
+pub(crate) enum StoredImageOutcome {
+    Served(Response),
+    Missing,
+}
+
+pub(super) enum LocalImageOutcome {
+    Served(Response),
+    Missing,
+    Unavailable(io::Error),
+}
+
+pub(crate) async fn serve_stored_image_row(
+    state: &ApiState,
+    user_id: Uuid,
+    img: &ImageRow,
+    q: &ImageQuery,
+    request_headers: &HeaderMap,
+    include_body: bool,
+) -> StoredImageOutcome {
+    let source = ImageFile {
+        path: FsPath::new(&img.path),
+        tag: &img.tag,
+        mime: img
+            .format
+            .as_deref()
+            .map(format_to_mime)
+            .unwrap_or("image/jpeg"),
+        row: Some(img),
+    };
+    match source
+        .serve(state, user_id, q, request_headers, include_body)
+        .await
+    {
+        LocalImageOutcome::Served(response) => StoredImageOutcome::Served(response),
+        LocalImageOutcome::Missing => StoredImageOutcome::Missing,
+        LocalImageOutcome::Unavailable(error) => StoredImageOutcome::Served(
+            image_unavailable_response(&img.path, "original_read", &error),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_local_image_file(
     state: &ApiState,
     user_id: Uuid,
     path: &FsPath,
     tag: &str,
-    source_mime: &str,
+    source_mime: &'static str,
     include_body: bool,
     q: &ImageQuery,
     request_headers: &HeaderMap,
-) -> Option<Response> {
-    if let Some(response) = not_modified_image_response(request_headers, tag) {
-        return Some(response);
+) -> LocalImageOutcome {
+    ImageFile {
+        path,
+        tag,
+        mime: source_mime,
+        row: None,
     }
-    let path_display = path.to_string_lossy();
-    if !q.needs_render() {
-        if !include_body {
-            let metadata = match crate::media_io::probe_local_file(path).await {
-                crate::media_io::LocalFileProbe::File(metadata) => metadata,
-                crate::media_io::LocalFileProbe::Missing => return None,
-                crate::media_io::LocalFileProbe::Unavailable(error) => {
-                    return Some(crate::media_io::image_unavailable_response(
-                        &path_display,
-                        "metadata",
-                        &error,
-                    ));
-                }
-            };
-            return Some(
-                image_response_builder(source_mime, tag, Some(metadata.len()))
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-            );
+    .serve(state, user_id, q, request_headers, include_body)
+    .await
+}
+
+struct ImageFile<'a> {
+    path: &'a FsPath,
+    tag: &'a str,
+    mime: &'static str,
+    row: Option<&'a ImageRow>,
+}
+
+pub(super) fn positive_dimensions(width: Option<i32>, height: Option<i32>) -> Option<(u32, u32)> {
+    width
+        .zip(height)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .map(|(w, h)| (w as u32, h as u32))
+}
+
+impl ImageFile<'_> {
+    async fn dimensions(
+        &self,
+        state: &ApiState,
+        q: &ImageQuery,
+    ) -> Result<Option<(u32, u32)>, image::ImageError> {
+        let stored = self
+            .row
+            .and_then(|row| positive_dimensions(row.width, row.height));
+        if stored.is_some() || !query_has_dimension_bounds(q) {
+            return Ok(stored);
         }
-        let file = match tokio::fs::File::open(path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(error) => {
-                return Some(crate::media_io::image_unavailable_response(
-                    &path_display,
-                    "open",
-                    &error,
-                ));
+        if let Some(dims) = state.cached_image_dimensions(self.tag) {
+            return Ok(Some(dims));
+        }
+
+        let path = self.path.to_path_buf();
+        let dims = tokio::task::spawn_blocking(move || {
+            emby_metadata::images::read_image_dimensions_from_file_with_limits(&path)
+        })
+        .await
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))??;
+        state.cache_image_dimensions(self.tag.to_owned(), dims);
+        if let Some(row) = self.row {
+            backfill_dimensions(state, row, dims);
+        }
+        Ok(Some(dims))
+    }
+
+    fn header_error(&self, error: image::ImageError) -> LocalImageOutcome {
+        match error {
+            image::ImageError::IoError(error) if error.kind() == ErrorKind::NotFound => {
+                LocalImageOutcome::Missing
+            }
+            image::ImageError::IoError(error) if error.kind() != ErrorKind::InvalidData => {
+                match self.row {
+                    Some(row) => LocalImageOutcome::Served(image_unavailable_response(
+                        &row.path,
+                        "header_read",
+                        &error,
+                    )),
+                    None => LocalImageOutcome::Unavailable(error),
+                }
+            }
+            error => LocalImageOutcome::Served(crate::media_io::image_render_error_response(
+                &self.path.to_string_lossy(),
+                error,
+            )),
+        }
+    }
+
+    async fn serve(
+        &self,
+        state: &ApiState,
+        user_id: Uuid,
+        q: &ImageQuery,
+        request_headers: &HeaderMap,
+        include_body: bool,
+    ) -> LocalImageOutcome {
+        let dims = match self.dimensions(state, q).await {
+            Ok(dims) => dims,
+            Err(error) => return self.header_error(error),
+        };
+        let plan = plan_render(dims, self.mime, q).unwrap_or(RenderPlan::Original);
+        let etag_tag = effective_etag_tag(self.tag, plan);
+        let cache_control = image_cache_control(q.tag.as_deref(), self.tag);
+        if let Some(response) = not_modified_image_response_with_cache_control(
+            request_headers,
+            &etag_tag,
+            cache_control,
+        ) {
+            return LocalImageOutcome::Served(response);
+        }
+
+        let Some(key) = canonical_v2_cache_key(self.tag, plan) else {
+            return self.original(&etag_tag, cache_control, include_body).await;
+        };
+        let path = self.path.to_path_buf();
+        let source_mime = self.mime;
+        let result = render_or_fetch_cached_variant(
+            state,
+            user_id,
+            key,
+            plan.output_mime(source_mime),
+            include_body,
+            move || {
+                let source = read_image_source_for_render_blocking(&path)?;
+                render_bytes_with_plan(source, source_mime, plan)
+            },
+        )
+        .await;
+        match result {
+            Ok(hit) => LocalImageOutcome::Served(hit.into_image_response(
+                &etag_tag,
+                cache_control,
+                include_body,
+            )),
+            Err(SharedRenderError::NotFound) => LocalImageOutcome::Missing,
+            Err(SharedRenderError::Unavailable { kind, message }) if self.row.is_none() => {
+                LocalImageOutcome::Unavailable(io::Error::new(kind, message))
+            }
+            Err(error) => LocalImageOutcome::Served(shared_render_error_response(
+                &self.path.to_string_lossy(),
+                error,
+            )),
+        }
+    }
+
+    async fn original(
+        &self,
+        etag_tag: &str,
+        cache_control: &'static str,
+        include_body: bool,
+    ) -> LocalImageOutcome {
+        let size = self
+            .row
+            .and_then(|row| row.size)
+            .and_then(|n| u64::try_from(n).ok());
+        let (body, length) = if include_body {
+            match stream_original(self.path, size).await {
+                Ok(stream) => stream,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) =>
+                {
+                    return LocalImageOutcome::Missing;
+                }
+                Err(error) => return LocalImageOutcome::Unavailable(error),
+            }
+        } else {
+            match probe_local_file(self.path).await {
+                LocalFileProbe::File(meta) => (Body::empty(), size.unwrap_or(meta.len())),
+                LocalFileProbe::Missing => return LocalImageOutcome::Missing,
+                LocalFileProbe::Unavailable(error) => return LocalImageOutcome::Unavailable(error),
             }
         };
-        let metadata = match file.metadata().await {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return None,
-            Err(error) => {
-                return Some(crate::media_io::image_unavailable_response(
-                    &path_display,
-                    "fstat",
-                    &error,
-                ));
+        let response = image_response_builder(self.mime, etag_tag, cache_control, Some(length))
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        LocalImageOutcome::Served(response)
+    }
+}
+
+async fn stream_original(path: &FsPath, size: Option<u64>) -> io::Result<(Body, u64)> {
+    let file = tokio::fs::File::open(path).await?;
+    let length = match size {
+        Some(size) => size,
+        None => {
+            let meta = file.metadata().await?;
+            if !meta.is_file() {
+                return Err(ErrorKind::NotFound.into());
             }
-        };
-        return Some(
-            image_response_builder(source_mime, tag, Some(metadata.len()))
-                .body(Body::from_stream(ReaderStream::new(file)))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        );
-    }
-    if let Some((data, mime)) =
-        read_cached_rendered_image_for_source(state, tag, source_mime, q).await
-    {
-        return Some(image_bytes_response(data, &mime, tag, include_body));
-    }
-    match render_cached_stored_image_from_path(state, user_id, tag, path, source_mime, q).await {
-        Ok((data, mime)) => Some(image_bytes_response(data, &mime, tag, include_body)),
-        Err(error) => Some(crate::media_io::image_render_error_response(
-            &path_display,
-            error,
-        )),
-    }
+            meta.len()
+        }
+    };
+    // An open directory can look like a file on Unix. Read the first chunk
+    // before sending 200 so the stored-size path needs no extra metadata call.
+    let mut stream = ReaderStream::with_capacity(file, 64 * 1024);
+    let first = stream.next().await.transpose()?;
+    let body = Body::from_stream(futures_util::stream::iter(first.map(Ok)).chain(stream));
+    Ok((body, length))
+}
+
+fn backfill_dimensions(state: &ApiState, row: &ImageRow, (w, h): (u32, u32)) {
+    let (Ok(width), Ok(height)) = (i32::try_from(w), i32::try_from(h)) else {
+        return;
+    };
+    let db = state.db.clone();
+    let id = row.id;
+    let tag = row.tag.clone();
+    let path = row.path.clone();
+    tokio::spawn(async move {
+        if let Err(error) =
+            images::backfill_dimensions_if_missing(&db, id, &tag, &path, width, height).await
+        {
+            tracing::debug!(image_id = id, %error, "Cannot backfill image dimensions");
+        }
+    });
 }
 
 pub(super) struct ChapterImageAsset {
@@ -582,7 +727,7 @@ pub(super) async fn serve_chapter_image(
     let Some(asset) = chapter_image_asset(state, item_id, index).await? else {
         return Ok(None);
     };
-    Ok(serve_local_image_file(
+    let outcome = serve_local_image_file(
         state,
         user_id,
         &asset.path,
@@ -592,7 +737,16 @@ pub(super) async fn serve_chapter_image(
         q,
         request_headers,
     )
-    .await)
+    .await;
+    Ok(match outcome {
+        LocalImageOutcome::Served(response) => Some(response),
+        LocalImageOutcome::Missing => None,
+        LocalImageOutcome::Unavailable(error) => Some(image_unavailable_response(
+            &asset.path.to_string_lossy(),
+            "chapter_read",
+            &error,
+        )),
+    })
 }
 
 pub(super) async fn chapter_image_asset(
@@ -647,32 +801,6 @@ pub(super) fn missing_image_response(
     plain_image_error_response(
         StatusCode::NOT_FOUND,
         format!("{owner_id} does not have an image of type {image_type}"),
-        include_body,
-    )
-}
-
-pub(super) async fn missing_owned_image_response(
-    state: &ApiState,
-    owner: ImageOwner,
-    owner_id_text: &str,
-    image_type: &str,
-    include_body: bool,
-) -> Response {
-    let item_type = if let Some(item_id) = owner.item_id {
-        match emby_db::repo::items::get_by_id(&state.db, item_id).await {
-            Ok(Some(item)) => Some(item.r#type),
-            Ok(None) => None,
-            Err(error) => return error.into_response(),
-        }
-    } else {
-        None
-    };
-
-    missing_owned_image_response_for_type(
-        owner.response_type(),
-        item_type.as_deref(),
-        owner_id_text,
-        image_type,
         include_body,
     )
 }

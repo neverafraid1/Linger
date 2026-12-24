@@ -1,5 +1,8 @@
 use super::*;
-use crate::state::ImageRenderPermit;
+use crate::media_io::image_unavailable_response;
+use crate::state::{CachedRenderedImage, InflightRenderJob, InflightRenderJoin, SharedRenderError};
+use bytes::Bytes;
+use std::io::ErrorKind;
 
 pub(crate) fn format_to_mime(format: &str) -> &'static str {
     match format.to_lowercase().as_str() {
@@ -12,20 +15,21 @@ pub(crate) fn format_to_mime(format: &str) -> &'static str {
     }
 }
 
-pub(crate) fn quoted_etag(tag: &str) -> String {
+pub(super) fn quoted_etag(tag: &str) -> String {
     format!("\"{tag}\"")
 }
 
 pub(super) fn image_response_builder(
     content_type: &str,
-    tag: &str,
+    etag_tag: &str,
+    cache_control: &'static str,
     content_length: Option<u64>,
 ) -> axum::http::response::Builder {
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::ETAG, quoted_etag(tag))
-        .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL)
+        .header(header::ETAG, quoted_etag(etag_tag))
+        .header(header::CACHE_CONTROL, cache_control)
         .header(header::ACCEPT_RANGES, "bytes");
     if let Some(len) = content_length {
         builder = builder.header(header::CONTENT_LENGTH, len.to_string());
@@ -34,12 +38,13 @@ pub(super) fn image_response_builder(
 }
 
 pub(super) fn image_bytes_response(
-    data: Vec<u8>,
+    data: Bytes,
     mime: &str,
-    tag: &str,
+    etag_tag: &str,
+    cache_control: &'static str,
     include_body: bool,
 ) -> Response {
-    image_response_builder(mime, tag, Some(data.len() as u64))
+    image_response_builder(mime, etag_tag, cache_control, Some(data.len() as u64))
         .body(if include_body {
             Body::from(data)
         } else {
@@ -48,130 +53,28 @@ pub(super) fn image_bytes_response(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-pub(crate) fn not_modified_image_response(headers: &HeaderMap, tag: &str) -> Option<Response> {
-    let expected = quoted_etag(tag);
-    let matches = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .any(|candidate| candidate == "*" || candidate == expected)
-        });
-    matches.then(|| {
-        Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, expected)
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    })
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum RenderImageFormat {
-    Jpeg,
-    Png,
-    WebP,
-}
-
-impl RenderImageFormat {
-    pub(super) fn from_request(requested: Option<&str>, source_mime: &str) -> Self {
-        match requested
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("png") => Self::Png,
-            Some("webp") => Self::WebP,
-            Some("jpg" | "jpeg") => Self::Jpeg,
-            _ => match format_from_content_type(source_mime) {
-                Some("png") => Self::Png,
-                Some("webp") => Self::WebP,
-                _ => Self::Jpeg,
-            },
-        }
-    }
-
-    pub(super) fn mime(self) -> &'static str {
-        match self {
-            Self::Jpeg => "image/jpeg",
-            Self::Png => "image/png",
-            Self::WebP => "image/webp",
-        }
-    }
-}
-
-/// Emby uses Width/Height as an exact output box and MaxWidth/MaxHeight as
-/// aspect-preserving limits. Rendering here keeps the same rule for item,
-/// library, and person images rather than making the clients resize originals.
-pub(crate) fn render_image_bytes(
-    source: Vec<u8>,
-    source_mime: &str,
-    q: &ImageQuery,
-) -> Result<(Vec<u8>, String), image::ImageError> {
-    let q = q.clone().normalized();
-    if !q.needs_render() {
-        return Ok((source, source_mime.to_string()));
-    }
-
-    let mut image = decode_image_with_limits(&source)?;
-    match (q.width, q.height) {
-        (Some(width), Some(height)) => {
-            image = image.resize_to_fill(width, height, FilterType::Lanczos3);
-        }
-        _ => {
-            let width = q.width.or(q.max_width).unwrap_or(image.width());
-            let height = q.height.or(q.max_height).unwrap_or(image.height());
-            image = image.resize(width, height, FilterType::Lanczos3);
-        }
-    }
-
-    let format = RenderImageFormat::from_request(q.format.as_deref(), source_mime);
-    let mut output = Vec::new();
-    match format {
-        RenderImageFormat::Jpeg => {
-            let quality = q.quality.unwrap_or(90).clamp(1, 100) as u8;
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, quality)
-                .encode_image(&image)?;
-        }
-        RenderImageFormat::Png => {
-            image.write_to(
-                &mut std::io::Cursor::new(&mut output),
-                image::ImageFormat::Png,
-            )?;
-        }
-        RenderImageFormat::WebP => {
-            image.write_to(
-                &mut std::io::Cursor::new(&mut output),
-                image::ImageFormat::WebP,
-            )?;
-        }
-    }
-    Ok((output, format.mime().to_string()))
-}
-
-pub(crate) async fn read_image_source_for_render(path: &FsPath) -> std::io::Result<Vec<u8>> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || read_image_source_for_render_blocking(&path))
-        .await
-        .map_err(|error| std::io::Error::other(format!("Image read task failed: {error}")))?
-}
-
 // runtime-guard: allow-blocking(spawn_blocking-image-reader)
 pub(super) fn read_image_source_for_render_blocking(path: &FsPath) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_STORED_IMAGE_BYTES {
+    if !metadata.is_file() {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+            ErrorKind::NotFound,
+            "image path is not a regular file",
+        ));
+    }
+    if metadata.len() > MAX_STORED_IMAGE_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
             "image source exceeds the 64 MiB render limit",
         ));
     }
     let capacity = usize::try_from(metadata.len()).unwrap_or(MAX_STORED_IMAGE_BYTES as usize);
     let mut data = Vec::with_capacity(capacity);
-    file.read_to_end(&mut data)?;
+    // The file may grow between metadata and the read.
+    (&mut file)
+        .take(MAX_STORED_IMAGE_BYTES + 1)
+        .read_to_end(&mut data)?;
 
     // Source artwork can total many gigabytes.  A resize needs the bytes only
     // for this request, so do not let a fast scroll pin every full-resolution
@@ -184,180 +87,192 @@ pub(super) fn read_image_source_for_render_blocking(path: &FsPath) -> std::io::R
 
     if data.len() as u64 > MAX_STORED_IMAGE_BYTES {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+            ErrorKind::InvalidData,
             "image source exceeds the 64 MiB render limit",
         ));
     }
     Ok(data)
 }
 
-pub(super) fn rendered_image_cache_path(
-    state: &ApiState,
-    source_tag: &str,
-    source_mime: &str,
-    q: &ImageQuery,
-) -> PathBuf {
-    let q = q.clone().normalized();
-    let format = RenderImageFormat::from_request(q.format.as_deref(), source_mime);
-    let extension = match format {
-        RenderImageFormat::Jpeg => "jpg",
-        RenderImageFormat::Png => "png",
-        RenderImageFormat::WebP => "webp",
-    };
-    // The source tag changes whenever the original bytes change. Hash it once
-    // more so database-provided tags never become cache path components.
-    let source_key = stable_tag(source_tag);
+pub(super) fn rendered_image_cache_path(state: &ApiState, canonical_key: &str) -> PathBuf {
     state
         .config
         .cache_dir
         .join("images")
         .join("rendered")
-        .join(format!(
-            "{source_key}_{}-{}-{}-{}-{}.{}",
-            q.width.unwrap_or(0),
-            q.height.unwrap_or(0),
-            q.max_width.unwrap_or(0),
-            q.max_height.unwrap_or(0),
-            q.quality.unwrap_or(0),
-            extension,
-        ))
+        .join(canonical_key)
 }
 
-/// Looks up a rendered variant for a known source MIME type so a cached
-/// explicit format (e.g. `?format=jpg`) never cross-contaminates a default
-/// request for a different source format (e.g. a transparent PNG logo).
-pub(super) async fn read_cached_rendered_image_for_source(
-    state: &ApiState,
-    source_tag: &str,
-    source_mime: &str,
-    q: &ImageQuery,
-) -> Option<(Vec<u8>, String)> {
-    if !q.needs_render() {
-        return None;
-    }
-    let path = rendered_image_cache_path(state, source_tag, source_mime, q);
-    let data = tokio::fs::read(path).await.ok()?;
-    let mime = RenderImageFormat::from_request(q.format.as_deref(), source_mime)
-        .mime()
-        .to_string();
-    Some((data, mime))
+#[derive(Debug)]
+pub(super) enum CachedVariantHit {
+    Bytes(CachedRenderedImage),
+    HeadOnly {
+        content_length: u64,
+        mime: &'static str,
+    },
 }
 
-/// Looks up a rendered variant when the remote source MIME is not yet known.
-/// Only unambiguous requests with an explicit `format` can safely bypass the
-/// upstream MIME check; requests without `format` wait for the persisted local
-/// copy (which carries the exact source MIME) to avoid format cross-contamination.
-pub(super) async fn read_cached_rendered_image_for_unknown_remote(
-    state: &ApiState,
-    source_tag: &str,
-    q: &ImageQuery,
-) -> Option<(Vec<u8>, String)> {
-    if !q.needs_render() || !image_format_is_supported(q.format.as_deref()) {
-        return None;
+impl CachedVariantHit {
+    pub(super) fn into_image_response(
+        self,
+        etag_tag: &str,
+        cache_control: &'static str,
+        include_body: bool,
+    ) -> Response {
+        match self {
+            Self::Bytes(cached) => image_bytes_response(
+                cached.bytes,
+                cached.mime,
+                etag_tag,
+                cache_control,
+                include_body,
+            ),
+            Self::HeadOnly {
+                content_length,
+                mime,
+            } => image_response_builder(mime, etag_tag, cache_control, Some(content_length))
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        }
     }
-    read_cached_rendered_image_for_source(state, source_tag, "image/jpeg", q).await
 }
 
-pub(crate) async fn render_cached_stored_image(
-    state: &ApiState,
-    source_tag: &str,
-    source: Vec<u8>,
-    source_mime: &str,
-    q: &ImageQuery,
-) -> Result<(Vec<u8>, String), image::ImageError> {
-    if !q.needs_render() {
-        return Ok((source, source_mime.to_string()));
+fn shared_render_error(error: image::ImageError) -> SharedRenderError {
+    let image::ImageError::IoError(error) = error else {
+        return SharedRenderError::Failed(error.to_string());
+    };
+    match error.kind() {
+        ErrorKind::NotFound => SharedRenderError::NotFound,
+        ErrorKind::InvalidData | ErrorKind::Other => {
+            SharedRenderError::InvalidData(error.to_string())
+        }
+        kind => SharedRenderError::Unavailable {
+            kind,
+            message: error.to_string(),
+        },
     }
-
-    let q = q.clone().normalized();
-    let target_mime = RenderImageFormat::from_request(q.format.as_deref(), source_mime)
-        .mime()
-        .to_string();
-    let cache_path = rendered_image_cache_path(state, source_tag, source_mime, &q);
-    if let Ok(data) = tokio::fs::read(&cache_path).await {
-        return Ok((data, target_mime));
-    }
-
-    // Coalesce identical variant misses BEFORE acquiring a scarce global decode
-    // lane so duplicate concurrent requests wait on the per-variant lock and
-    // hit the warm disk cache instead of starving unrelated artwork.
-    let render_lock = state.rendered_image_lock(cache_path.to_string_lossy().into_owned());
-    let _render_guard = render_lock.lock().await;
-    if let Ok(data) = tokio::fs::read(&cache_path).await {
-        return Ok((data, target_mime));
-    }
-
-    let permit = state
-        .acquire_image_render_permit()
-        .await
-        .map_err(|error| image::ImageError::IoError(std::io::Error::other(error.to_string())))?;
-    let source_mime = source_mime.to_owned();
-    render_and_cache(permit, &cache_path, move || {
-        render_image_bytes(source, &source_mime, &q)
-    })
-    .await
 }
 
-/// Read and render a disk-backed image in one bounded lane.
-///
-/// Lock order is strictly: per-variant `rendered_image_lock` -> global
-/// `ImageRenderPermit` -> read source file -> decode & write cache. This
-/// prevents concurrent requests for the same cold poster from occupying every
-/// global lane or reading duplicate full-size copies into RAM.
-pub(super) async fn render_cached_stored_image_from_path(
+pub(super) fn shared_render_error_response(path: &str, error: SharedRenderError) -> Response {
+    match error {
+        SharedRenderError::NotFound => (StatusCode::NOT_FOUND, "Image not found").into_response(),
+        SharedRenderError::Unavailable { kind, message } => {
+            image_unavailable_response(path, "render_read", &std::io::Error::new(kind, message))
+        }
+        SharedRenderError::InvalidData(message) | SharedRenderError::Failed(message) => {
+            tracing::warn!(path, error = %message, "Cannot render image");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image").into_response()
+        }
+    }
+}
+
+impl RenderPlan {
+    pub(super) fn output_mime(self, original: &'static str) -> &'static str {
+        match self {
+            Self::Original => original,
+            Self::EncodeOnly { format, .. } | Self::Resize { format, .. } => format.mime(),
+        }
+    }
+}
+
+type RenderResult = Result<(Vec<u8>, &'static str), image::ImageError>;
+
+pub(super) async fn render_or_fetch_cached_variant(
     state: &ApiState,
     user_id: Uuid,
-    source_tag: &str,
-    path: &FsPath,
-    source_mime: &str,
-    q: &ImageQuery,
-) -> Result<(Vec<u8>, String), image::ImageError> {
-    if !q.needs_render() {
-        let source = read_image_source_for_render(path)
-            .await
-            .map_err(image::ImageError::IoError)?;
-        return Ok((source, source_mime.to_string()));
+    canonical_key: String,
+    expected_mime: &'static str,
+    include_body: bool,
+    render_fn: impl FnOnce() -> RenderResult + Send + 'static,
+) -> Result<CachedVariantHit, SharedRenderError> {
+    if let Some(cached) = state.get_cached_rendered_image(&canonical_key) {
+        return Ok(CachedVariantHit::Bytes(cached));
+    }
+    let disk_path = rendered_image_cache_path(state, &canonical_key);
+    if !include_body {
+        if let Ok(meta) = tokio::fs::metadata(&disk_path).await
+            && meta.is_file()
+        {
+            return Ok(CachedVariantHit::HeadOnly {
+                content_length: meta.len(),
+                mime: expected_mime,
+            });
+        }
+    } else if let Ok(data) = tokio::fs::read(&disk_path).await {
+        let cached = CachedRenderedImage {
+            bytes: Bytes::from(data),
+            mime: expected_mime,
+        };
+        state.insert_cached_rendered_image(canonical_key, cached.clone());
+        return Ok(CachedVariantHit::Bytes(cached));
     }
 
-    let q = q.clone().normalized();
-    let target_mime = RenderImageFormat::from_request(q.format.as_deref(), source_mime)
-        .mime()
-        .to_string();
-    let cache_path = rendered_image_cache_path(state, source_tag, source_mime, &q);
-    if let Ok(data) = tokio::fs::read(&cache_path).await {
-        return Ok((data, target_mime));
-    }
-
-    let render_lock = state.rendered_image_lock(cache_path.to_string_lossy().into_owned());
-    let _render_guard = render_lock.lock().await;
-    if let Ok(data) = tokio::fs::read(&cache_path).await {
-        return Ok((data, target_mime));
-    }
-
-    let permit = state
-        .acquire_image_render_permit_for_user(user_id)
-        .await
-        .map_err(|error| image::ImageError::IoError(std::io::Error::other(error.to_string())))?;
-    let path = path.to_path_buf();
-    let source_mime = source_mime.to_owned();
-    render_and_cache(permit, &cache_path, move || {
-        let source = read_image_source_for_render_blocking(&path)?;
-        render_image_bytes(source, &source_mime, &q)
-    })
-    .await
+    // Only the HTTP future holds a waiter. The owner outlives its initiating
+    // request once it starts, including when the result is too large for RAM.
+    let (job, _waiter) = match state.join_or_start_inflight_render(canonical_key.clone()) {
+        InflightRenderJoin::Leader { job, waiter, entry } => {
+            let state = state.clone();
+            let owner = job.clone();
+            tokio::spawn(async move {
+                run_inflight_render(
+                    &state,
+                    user_id,
+                    &owner,
+                    canonical_key,
+                    &disk_path,
+                    render_fn,
+                )
+                .await;
+                drop(entry);
+            });
+            (job, waiter)
+        }
+        InflightRenderJoin::Follower { job, waiter } => (job, waiter),
+    };
+    job.wait_result().await.map(CachedVariantHit::Bytes)
 }
 
-pub(super) async fn render_and_cache(
-    permit: ImageRenderPermit,
-    cache_path: &FsPath,
-    render: impl FnOnce() -> Result<(Vec<u8>, String), image::ImageError> + Send + 'static,
-) -> Result<(Vec<u8>, String), image::ImageError> {
-    let rendered = emby_app::image_store::spawn_image_task(permit, render)
+async fn run_inflight_render(
+    state: &ApiState,
+    user_id: Uuid,
+    job: &InflightRenderJob,
+    canonical_key: String,
+    disk_path: &FsPath,
+    render_fn: impl FnOnce() -> RenderResult + Send + 'static,
+) {
+    let permit = tokio::select! {
+        biased;
+        permit = state.acquire_image_render_permit_for_user(user_id) => permit,
+        _ = job.wait_until_cancelled() => return,
+    };
+    let permit = match permit {
+        Ok(permit) => permit,
+        Err(error) => {
+            job.finish(Err(SharedRenderError::Failed(error.to_string())));
+            return;
+        }
+    };
+    if !job.begin_running() {
+        return;
+    }
+    let result = emby_app::image_store::spawn_image_task(permit, render_fn)
         .await
-        .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))??;
+        .map_err(|error| SharedRenderError::Failed(error.to_string()))
+        .and_then(|result| result.map_err(shared_render_error));
+    match result {
+        Ok((bytes, mime)) => {
+            let cached = CachedRenderedImage {
+                bytes: Bytes::from(bytes),
+                mime,
+            };
+            state.insert_cached_rendered_image(canonical_key, cached.clone());
+            job.finish(Ok(cached.clone()));
 
-    write_rendered_cache_file(cache_path, &rendered.0).await;
-    Ok(rendered)
+            let _disk_permit = state.acquire_rendered_image_disk_write_permit().await;
+            write_rendered_cache_file(disk_path, &cached.bytes).await;
+        }
+        Err(error) => job.finish(Err(error)),
+    }
 }
 
 async fn write_rendered_cache_file(cache_path: &FsPath, data: &[u8]) {
@@ -385,41 +300,42 @@ pub(super) enum PlaceholderImage {
     Person(String),
 }
 
-/// Generate fallback artwork in the same bounded, coalesced cache lane as
-/// stored artwork.  Placeholder generation itself encodes PNG data, so it
-/// must not run on an async request worker during a cold-library burst.
 pub(super) async fn render_cached_placeholder_image(
     state: &ApiState,
-    source_tag: &str,
+    user_id: Uuid,
     placeholder: PlaceholderImage,
+    tag: &str,
     q: &ImageQuery,
-) -> Result<(Vec<u8>, String), image::ImageError> {
-    let q = q.clone().normalized();
-    let target_mime = RenderImageFormat::from_request(q.format.as_deref(), "image/png")
-        .mime()
-        .to_string();
-    let cache_path = rendered_image_cache_path(state, source_tag, "image/png", &q);
-    if let Ok(data) = tokio::fs::read(&cache_path).await {
-        return Ok((data, target_mime));
+    request_headers: &HeaderMap,
+    include_body: bool,
+) -> Response {
+    let dims = match placeholder {
+        PlaceholderImage::Library(_) => (512, 288),
+        PlaceholderImage::Person(_) => (300, 450),
+    };
+    let plan = plan_render(Some(dims), "image/png", q).unwrap_or(RenderPlan::Original);
+    let etag_tag = effective_etag_tag(tag, plan);
+    let cache_control = image_cache_control(q.tag.as_deref(), tag);
+    if let Some(response) =
+        not_modified_image_response_with_cache_control(request_headers, &etag_tag, cache_control)
+    {
+        return response;
     }
-
-    let render_lock = state.rendered_image_lock(cache_path.to_string_lossy().into_owned());
-    let _render_guard = render_lock.lock().await;
-    if let Ok(data) = tokio::fs::read(&cache_path).await {
-        return Ok((data, target_mime));
+    let key = canonical_placeholder_v2_cache_key(tag, plan);
+    let mime = plan.output_mime("image/png");
+    let result =
+        render_or_fetch_cached_variant(state, user_id, key, mime, include_body, move || {
+            let image = match placeholder {
+                PlaceholderImage::Library(id) => build_library_placeholder_image(id),
+                PlaceholderImage::Person(seed) => build_person_placeholder_image(&seed),
+            };
+            render_dynamic_image_with_plan(image, plan)
+        })
+        .await;
+    match result {
+        Ok(hit) => hit.into_image_response(&etag_tag, cache_control, include_body),
+        Err(error) => shared_render_error_response("placeholder", error),
     }
-    let permit = state
-        .acquire_image_render_permit()
-        .await
-        .map_err(|error| image::ImageError::IoError(std::io::Error::other(error.to_string())))?;
-    render_and_cache(permit, &cache_path, move || {
-        let source = match placeholder {
-            PlaceholderImage::Library(library_id) => build_library_placeholder_png(library_id),
-            PlaceholderImage::Person(seed) => build_person_placeholder_png(&seed),
-        };
-        render_image_bytes(source, "image/png", &q)
-    })
-    .await
 }
 
 pub(super) fn has_image_signature(body: &[u8]) -> bool {
@@ -481,79 +397,25 @@ pub async fn library_primary_image_tags(
 
 pub(super) async fn fallback_library_image_response(
     state: &ApiState,
+    user_id: Uuid,
     library_id: i64,
-    image_type: &str,
-    index: i32,
     include_body: bool,
     q: &ImageQuery,
     request_headers: &HeaderMap,
-) -> Option<Response> {
-    if index != 0 || !image_type.eq_ignore_ascii_case("Primary") {
-        return None;
-    }
+) -> Response {
     let tag = library_fallback_primary_image_tag(library_id);
-    if let Some(response) = not_modified_image_response(request_headers, &tag) {
-        return Some(response);
-    }
-    let (data, mime) = match render_cached_placeholder_image(
+    render_cached_placeholder_image(
         state,
-        &tag,
+        user_id,
         PlaceholderImage::Library(library_id),
+        &tag,
         q,
+        request_headers,
+        include_body,
     )
     .await
-    {
-        Ok(rendered) => rendered,
-        Err(error) => {
-            tracing::warn!(%error, "Cannot render library placeholder image");
-            return Some(
-                (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image").into_response(),
-            );
-        }
-    };
-    Some(image_bytes_response(data, &mime, &tag, include_body))
 }
 
 pub(super) fn library_fallback_primary_image_tag(library_id: i64) -> String {
     stable_tag(&format!("library-primary:{library_id}"))
-}
-
-pub(super) fn build_library_placeholder_png(library_id: i64) -> Vec<u8> {
-    let tag = library_fallback_primary_image_tag(library_id);
-    let bytes = tag.as_bytes();
-    let width = 512;
-    let height = 288;
-    let byte = |idx: usize| bytes.get(idx).copied().unwrap_or(b'0');
-    let base = [
-        36 + (byte(0) % 80),
-        48 + (byte(5) % 80),
-        60 + (byte(10) % 80),
-    ];
-    let accent = [
-        96 + (byte(3) % 120),
-        96 + (byte(8) % 120),
-        96 + (byte(13) % 120),
-    ];
-    let img = image::ImageBuffer::from_fn(width, height, |x, y| {
-        let mix = (((x * 255) / width + (y * 255) / height) / 2) as u8;
-        let band = if x > width / 7 && x < width / 7 + 18 {
-            34
-        } else {
-            0
-        };
-        image::Rgba([
-            base[0].saturating_add(((accent[0] as u16 * mix as u16) / 512) as u8),
-            base[1].saturating_add(((accent[1] as u16 * mix as u16) / 512) as u8),
-            base[2].saturating_add(((accent[2] as u16 * mix as u16) / 512) as u8),
-            255u8.saturating_sub(band),
-        ])
-    });
-    let mut cursor = std::io::Cursor::new(Vec::new());
-    if image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut cursor, image::ImageFormat::Png)
-        .is_ok()
-    {
-        return cursor.into_inner();
-    }
-    Vec::new()
 }

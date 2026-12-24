@@ -10,11 +10,8 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose};
 use emby_core::error::{AppError, AppResult};
-use emby_metadata::images::{
-    MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES, decode_image_with_limits,
-};
+use emby_metadata::images::{MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES};
 use futures_util::StreamExt;
-use image::imageops::FilterType;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
@@ -35,12 +32,6 @@ use crate::routes::access::can_access_library;
 use crate::routes::items::find_person_record_for_user;
 use crate::state::ApiState;
 
-// Match Emby's cache directive.  Artwork URLs include an image tag, and
-// conditional requests use the ETag below when a client revalidates.
-// Every image URL emitted by Linlang carries the content tag.  A changed image
-// gets a new tag, so the old representation is safe to cache without asking
-// the server again while a client scrolls back through a library.
-pub(super) const IMAGE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// A remote metadata image should be far smaller than a video asset. Bound
 /// administrator URL imports so a bad upstream cannot allocate unbounded RAM.
 pub(super) const MAX_REMOTE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -58,27 +49,23 @@ mod store;
 mod tests;
 
 use person::*;
+use plan::*;
 use remote::*;
 use render::*;
 use serve::*;
+use simd::*;
 use store::*;
 
-pub(crate) use emby_app::image_store::{
-    canonical_image_type, remove_unreferenced_image_paths, save_image_bytes,
-};
+pub(crate) use emby_app::image_store::remove_unreferenced_image_paths;
 use emby_app::image_store::{
-    cleanup_missing_image_record, delete_image_rows, format_from_content_type, infer_image_format,
+    canonical_image_type, cleanup_missing_image_record, delete_image_rows,
+    format_from_content_type, infer_image_format, save_image_bytes,
 };
 pub(crate) use person::serve_person_image;
-pub(crate) use remote::{
-    proxy_remote_image_response, read_remote_image_bytes, save_remote_image,
-    send_remote_image_request,
-};
+pub(crate) use remote::{proxy_remote_image_response, save_remote_image};
+pub(crate) use render::format_to_mime;
 pub use render::library_primary_image_tags;
-pub(crate) use render::{
-    format_to_mime, not_modified_image_response, quoted_etag, read_image_source_for_render,
-    render_cached_stored_image,
-};
+pub(crate) use serve::{StoredImageOutcome, serve_stored_image_row};
 
 /// Base64-encoded 64 MiB uploads expand by ~33% over the wire, so allow up to
 /// 90 MiB on the image upload routes while `save_image_bytes` enforces the
@@ -182,15 +169,6 @@ impl<'de> Deserialize<'de> for ImageQuery {
 }
 
 impl ImageQuery {
-    pub(crate) fn needs_render(&self) -> bool {
-        self.max_width.is_some()
-            || self.max_height.is_some()
-            || self.width.is_some()
-            || self.height.is_some()
-            || self.quality.is_some()
-            || image_format_is_supported(self.format.as_deref())
-    }
-
     pub(crate) fn normalized(mut self) -> Self {
         self.max_width = bounded_image_dimension(self.max_width);
         self.max_height = bounded_image_dimension(self.max_height);
@@ -205,10 +183,15 @@ impl ImageQuery {
 
     pub(super) fn with_path_options(
         mut self,
+        tag: String,
         format: String,
         max_width: String,
         max_height: String,
     ) -> Self {
+        let tag = tag.trim();
+        if self.tag.is_none() && !tag.is_empty() {
+            self.tag = Some(tag.to_owned());
+        }
         if !format.is_empty() {
             self.format = Some(format);
         }
@@ -267,19 +250,4 @@ pub(super) struct ImageUrlQuery {
 pub(super) struct ImageOwner {
     pub(super) storage_type: &'static str,
     pub(super) storage_id: i64,
-    pub(super) item_id: Option<i64>,
-}
-
-impl ImageOwner {
-    pub(super) fn is_item(self) -> bool {
-        self.item_id.is_some()
-    }
-
-    pub(super) fn response_type(self) -> &'static str {
-        if self.is_item() {
-            "Item"
-        } else {
-            self.storage_type
-        }
-    }
 }

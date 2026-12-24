@@ -19,8 +19,7 @@ use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_optional_parent_id;
 use crate::routes::access::parse_emby_query_user_id;
 use crate::routes::images::{
-    ImageQuery, format_to_mime, not_modified_image_response, quoted_etag,
-    read_image_source_for_render, render_cached_stored_image, serve_person_image,
+    ImageQuery, StoredImageOutcome, serve_person_image, serve_stored_image_row,
 };
 use crate::routes::items::{
     ItemProjection, attach_user_data, default_user_data_json, default_user_data_with_favorite,
@@ -987,7 +986,7 @@ async fn get_person_image(
         auth.user_id,
         &name,
         method != Method::HEAD,
-        &q,
+        &q.normalized(),
         &headers,
     )
     .await
@@ -1009,7 +1008,7 @@ async fn get_person_image_by_index(
         auth.user_id,
         &name,
         method != Method::HEAD,
-        &q,
+        &q.normalized(),
         &headers,
     )
     .await
@@ -1141,10 +1140,9 @@ async fn serve_genre_image(
     let Some(img) = row else {
         return missing_genre_image_response(name, image_type, include_body);
     };
-    if let Some(response) = not_modified_image_response(request_headers, &img.tag) {
-        return response;
-    }
-    if let Some(response) = stored_genre_image_response(state, &img, include_body, &q).await {
+    if let StoredImageOutcome::Served(response) =
+        serve_stored_image_row(state, auth.user_id, &img, &q, request_headers, include_body).await
+    {
         return response;
     }
 
@@ -1167,72 +1165,6 @@ async fn serve_genre_image(
         }
     }
     missing_genre_image_response(name, image_type, include_body)
-}
-
-/// Only a confirmed missing file may signal cleanup to the caller.
-async fn stored_genre_image_response(
-    state: &ApiState,
-    img: &emby_db::models::ImageRow,
-    include_body: bool,
-    q: &ImageQuery,
-) -> Option<Response> {
-    let path = std::path::Path::new(&img.path);
-    let source_mime = img
-        .format
-        .as_deref()
-        .map(format_to_mime)
-        .unwrap_or("image/jpeg");
-    let (body, mime, length) = if include_body || q.needs_render() {
-        let source = match read_image_source_for_render(path).await {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(error) => {
-                tracing::warn!(path = %img.path, %error, "Cannot read stored genre image");
-                return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            }
-        };
-        let (data, mime) = match render_cached_stored_image(state, &img.tag, source, source_mime, q)
-            .await
-        {
-            Ok(rendered) => rendered,
-            Err(error) => {
-                tracing::warn!(path = %img.path, %error, "Cannot render stored genre image");
-                return Some(
-                    (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image").into_response(),
-                );
-            }
-        };
-        let length = data.len() as u64;
-        let body = if include_body {
-            Body::from(data)
-        } else {
-            Body::empty()
-        };
-        (body, mime, length)
-    } else {
-        match crate::media_io::probe_local_file(path).await {
-            crate::media_io::LocalFileProbe::File(metadata) => {
-                (Body::empty(), source_mime.to_string(), metadata.len())
-            }
-            crate::media_io::LocalFileProbe::Missing => return None,
-            crate::media_io::LocalFileProbe::Unavailable(error) => {
-                return Some(crate::media_io::image_unavailable_response(
-                    &img.path, "metadata", &error,
-                ));
-            }
-        }
-    };
-    Some(
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::ETAG, quoted_etag(&img.tag))
-            .header(header::CACHE_CONTROL, "public")
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, length.to_string())
-            .body(body)
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-    )
 }
 
 fn known_image_type(image_type: &str) -> bool {

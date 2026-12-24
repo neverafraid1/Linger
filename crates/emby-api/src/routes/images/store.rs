@@ -25,28 +25,23 @@ pub(super) async fn resolve_image_owner_result(state: &ApiState, id: i64) -> App
             Ok(ImageOwner {
                 storage_type: "Entity",
                 storage_id: item.entity_id,
-                item_id: Some(id),
             })
         }
         Some(emby_core::state::MediaResourceKind::Library) => Ok(ImageOwner {
             storage_type: "Library",
             storage_id: id,
-            item_id: None,
         }),
         Some(emby_core::state::MediaResourceKind::Collection) => Ok(ImageOwner {
             storage_type: "Collection",
             storage_id: id,
-            item_id: None,
         }),
         Some(emby_core::state::MediaResourceKind::Genre) => Ok(ImageOwner {
             storage_type: "Genre",
             storage_id: id,
-            item_id: None,
         }),
         Some(emby_core::state::MediaResourceKind::Person) => Ok(ImageOwner {
             storage_type: "Person",
             storage_id: id,
-            item_id: None,
         }),
         Some(emby_core::state::MediaResourceKind::Playlist) | None => Err(not_found()),
     }
@@ -63,7 +58,6 @@ pub(super) async fn resolve_image_owner_from_str(
         return Ok(ImageOwner {
             storage_type: "Person",
             storage_id: person.id,
-            item_id: None,
         });
     }
     Err(AppError::ValidationError("Invalid item ID".into()))
@@ -78,9 +72,17 @@ pub(super) async fn require_image_owner_access(
     user_id: Uuid,
     id: i64,
 ) -> AppResult<ImageOwner> {
-    let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
     let kind = resolve_media_resource_kind_cached(&state.inner, id).await?;
+    require_image_owner_access_for_kind(state, user_id, id, kind).await
+}
 
+pub(super) async fn require_image_owner_access_for_kind(
+    state: &ApiState,
+    user_id: Uuid,
+    id: i64,
+    kind: Option<emby_core::state::MediaResourceKind>,
+) -> AppResult<ImageOwner> {
+    let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
     match kind {
         Some(emby_core::state::MediaResourceKind::MediaVersion) => {
             let item = emby_db::repo::items::get_by_id(&state.db, id)
@@ -90,7 +92,6 @@ pub(super) async fn require_image_owner_access(
                 Ok(ImageOwner {
                     storage_type: "Entity",
                     storage_id: item.entity_id,
-                    item_id: Some(id),
                 })
             } else {
                 Err(not_found())
@@ -101,7 +102,6 @@ pub(super) async fn require_image_owner_access(
                 Ok(ImageOwner {
                     storage_type: "Library",
                     storage_id: id,
-                    item_id: None,
                 })
             } else {
                 Err(not_found())
@@ -118,7 +118,6 @@ pub(super) async fn require_image_owner_access(
                 Ok(ImageOwner {
                     storage_type: "Collection",
                     storage_id: id,
-                    item_id: None,
                 })
             } else {
                 Err(not_found())
@@ -127,7 +126,6 @@ pub(super) async fn require_image_owner_access(
         Some(emby_core::state::MediaResourceKind::Genre) => Ok(ImageOwner {
             storage_type: "Genre",
             storage_id: id,
-            item_id: None,
         }),
         Some(
             emby_core::state::MediaResourceKind::Playlist
