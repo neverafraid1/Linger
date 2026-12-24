@@ -5,6 +5,7 @@ use serde_json::Value;
 
 pub mod backups;
 pub mod clouddrive;
+pub mod direct_link;
 pub mod enhancements;
 pub mod import_emby;
 pub mod playback_stats;
@@ -13,6 +14,7 @@ pub mod webhooks_and_metadata;
 
 pub use backups::*;
 pub use clouddrive::*;
+pub use direct_link::*;
 pub use enhancements::*;
 pub use import_emby::*;
 pub use playback_stats::*;
@@ -23,24 +25,41 @@ fn default_true() -> bool {
     true
 }
 
-// Both webhook and scrobble requests accept a single ID, a list, or null.
-// Keep the same integer-only conversion as resource_ids::deserialize_media_id_vec.
+// Keep the same integer-only conversion as resource_ids::deserialize_media_id_str.
+fn media_id<E: serde::de::Error>(value: Value) -> Result<String, E> {
+    match value {
+        Value::String(id) => Ok(id),
+        Value::Number(id) if id.is_i64() || id.is_u64() => Ok(id.to_string()),
+        _ => Err(E::custom("expected a media ID string or integer")),
+    }
+}
+
+fn deserialize_opt_media_id_str<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<Value>::deserialize(deserializer)?
+        .map(media_id)
+        .transpose()
+}
+
 fn deserialize_media_id_vec<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
-    fn media_id<E: serde::de::Error>(value: Value) -> Result<String, E> {
-        match value {
-            Value::String(id) => Ok(id),
-            Value::Number(id) if id.is_i64() || id.is_u64() => Ok(id.to_string()),
-            _ => Err(E::custom("expected a media ID string or integer")),
-        }
-    }
-
     match Value::deserialize(deserializer)? {
         Value::Null => Ok(Vec::new()),
         Value::Array(ids) => ids.into_iter().map(media_id).collect(),
         id => Ok(vec![media_id::<D::Error>(id)?]),
     }
+}
+
+fn deserialize_opt_media_id_vec<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    // Let Option handle null before the list deserializer converts it to an empty list.
+    #[derive(Deserialize)]
+    struct MediaIds(#[serde(deserialize_with = "deserialize_media_id_vec")] Vec<String>);
+
+    Ok(Option::<MediaIds>::deserialize(deserializer)?.map(|ids| ids.0))
 }
 
 #[cfg(test)]
@@ -102,6 +121,12 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         CloudDriveConfigView,
         UpdateCloudDriveConfigPayload,
         CloudDriveTestResult,
+        DirectLinkConfigView,
+        UpdateDirectLinkConfigPayload,
+        DirectLinkTestRequest,
+        DirectLinkTestResult,
+        DirectLinkLogEntry,
+        DirectLinkCacheClearResult,
         EnhancementsPayload,
         UpdateEnhancementsRequest,
         BackgroundTriggerResponse,
