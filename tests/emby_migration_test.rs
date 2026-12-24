@@ -5722,6 +5722,81 @@ mod lazy_tv {
         assert_eq!(f.key_and_xmin(entity).await, before);
     }
 
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn locked_physical_redirect_preserves_entity_but_imports_version_media_and_chapters() {
+        let f = Fixture::new(Scenario::Reimport).await;
+        let library = f.seed_library().await;
+        let ep_tmdb = unique_tmdb().to_string();
+
+        // Seed an existing locked Episode entity backed by a 1080p physical file.
+        let existing_path = f.root.path().join("A/Season 01/E1-1080p.mkv");
+        tokio::fs::write(&existing_path, b"1080p").await.unwrap();
+        let mut seed = empty_media_insert("Curated Ep 1".into(), "Episode", library);
+        seed.is_locked = true;
+        seed.path = Some(existing_path.to_string_lossy().into_owned());
+        seed.provider_ids = json!({"Tmdb": ep_tmdb});
+        seed.run_time_ticks = Some(18_000_000_000);
+        let (locked_ver_id, locked_entity_id) =
+            items::insert_migrated_item(&f.pool, &seed).await.unwrap();
+        let before_entity = f.key_and_xmin(locked_entity_id).await;
+
+        // Migrate a second physical version (4K) matching the same TMDB ID with
+        // full media streams, chapters, runtime, and conflicting catalog metadata.
+        let incoming = json!({
+            "Id": "ep-4k",
+            "Name": "Incoming Overwrite Title",
+            "Type": "Episode",
+            "SeriesId": "series-a",
+            "SeriesName": "Alpha",
+            "ParentId": "season-u",
+            "SeasonName": "Season 1",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 1,
+            "Path": "/tv/A/Season 01/E1.mkv",
+            "ProviderIds": {"Tmdb": ep_tmdb, "Tvdb": "999999"},
+            "RunTimeTicks": 27_000_000_000_i64,
+            "ImageTags": {"Primary": "incoming-ep-tag"},
+            "MediaSources": [{
+                "Path": "/tv/A/Season 01/E1.mkv",
+                "Container": "mkv",
+                "Size": 4096,
+                "Bitrate": 25_000_000,
+                "RunTimeTicks": 27_000_000_000_i64,
+                "MediaStreams": [
+                    {"Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160, "Index": 0},
+                    {"Type": "Audio", "Codec": "aac", "Index": 1}
+                ]
+            }],
+            "Chapters": [
+                {"Name": "Opening", "StartPositionTicks": 0}
+            ]
+        });
+        f.import_episodes(vec![incoming], 3).await;
+
+        let incoming_row = f.episode_at(library, 1).await;
+        assert_ne!(incoming_row.id, locked_ver_id);
+        assert_eq!(incoming_row.entity_id, locked_entity_id);
+        // Locked entity catalog metadata, provider IDs, canonical key, and artwork stay untouched.
+        assert_eq!(incoming_row.name, "Curated Ep 1");
+        assert!(incoming_row.is_locked);
+        assert_eq!(incoming_row.provider_ids, json!({"Tmdb": ep_tmdb}));
+        assert_eq!(incoming_row.image_tags, json!({}));
+        assert_eq!(f.key_and_xmin(locked_entity_id).await.0, before_entity.0);
+        // Incoming physical version receives its own runtime, streams, and chapters.
+        assert_eq!(incoming_row.run_time_ticks, Some(27_000_000_000));
+        assert_eq!(incoming_row.video_codec.as_deref(), Some("hevc"));
+        assert_eq!(incoming_row.width, Some(3840));
+        assert_eq!(incoming_row.media_streams.as_array().map(Vec::len), Some(2));
+        assert_eq!(incoming_row.chapters.as_array().map(Vec::len), Some(1));
+        // Original locked version keeps its own runtime untouched.
+        let locked_ver = items::get_by_id(&f.pool, locked_ver_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(locked_ver.run_time_ticks, Some(18_000_000_000));
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum PreviousSeason {
         Marked,

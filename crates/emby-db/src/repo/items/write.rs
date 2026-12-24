@@ -1135,7 +1135,7 @@ async fn update_metadata_with_status(
         }
 
         if let Some(run_time_ticks) = row.run_time_ticks
-            && !preserved_locked_target
+            && (!preserved_locked_target || canonical.version_id == id)
         {
             sqlx::query(
                 "UPDATE media_versions SET run_time_ticks = $2, date_modified = NOW() WHERE id = $1",

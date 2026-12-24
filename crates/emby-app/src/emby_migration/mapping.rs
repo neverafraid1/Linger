@@ -1466,7 +1466,7 @@ pub(super) async fn import_source_item(
     let write = update
         .apply_migration(&state.db, target.id, target.hierarchy)
         .await?;
-    if write.preserved_locked_target {
+    if write.preserved_locked_target && target.hierarchy {
         return Ok(write);
     }
     let surviving_target_id = write.version_id;
