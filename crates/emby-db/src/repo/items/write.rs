@@ -493,33 +493,52 @@ async fn migration_owner_exists(
     .await?)
 }
 
+pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppResult<(i64, i64)> {
+    let (version_id, entity_id, _) = row.insert_migrated_with_status(pool).await?;
+    Ok((version_id, entity_id))
+}
+
+impl MediaItemInsert {
+    /// Returns (version ID, entity ID, preserved a locked sibling on redirect).
+    pub async fn insert_migrated_with_status(&self, pool: &PgPool) -> AppResult<(i64, i64, bool)> {
+        let extracted = extract_insert_fields(self);
+        let identities = user_data_key::trusted_provider_pairs_from_json(&self.provider_ids);
+        let parents = parent_versions(self);
+        if identities.is_empty() && parents.is_empty() {
+            let keys = insert_keys(self, &self.provider_ids, None);
+            let (version_id, entity_id) = insert_new_entity(
+                pool,
+                self,
+                &extracted,
+                &self.provider_ids,
+                &keys.canonical_key,
+                InsertMode::Migration,
+            )
+            .await?;
+            return Ok((version_id, entity_id, false));
+        }
+        insert_migrated_with_locks(pool, self, &extracted, &identities, &parents).await
+    }
+}
+
 /// Probe only to plan advisory locks. Both the key written to the entity and
 /// every alias used for migration must come from the locked series snapshot.
-pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppResult<(i64, i64)> {
-    let extracted = extract_insert_fields(row);
-    let identities = user_data_key::trusted_provider_pairs_from_json(&row.provider_ids);
-    let parents = parent_versions(row);
-    if identities.is_empty() && parents.is_empty() {
-        let keys = insert_keys(row, &row.provider_ids, None);
-        return insert_new_entity(
-            pool,
-            row,
-            &extracted,
-            &row.provider_ids,
-            &keys.canonical_key,
-            InsertMode::Migration,
-        )
-        .await;
-    }
+async fn insert_migrated_with_locks(
+    pool: &PgPool,
+    row: &MediaItemInsert,
+    extracted: &ExtractedInsertFields,
+    identities: &[(String, String)],
+    parents: &[i64],
+) -> AppResult<(i64, i64, bool)> {
     let providers: Vec<_> = identities.iter().map(|(p, _)| p.as_str()).collect();
     let external_ids: Vec<_> = identities.iter().map(|(_, id)| id.as_str()).collect();
     let mut scopes: Option<Vec<String>> = None;
     for _ in 0..4 {
         let mut tx = pool.begin().await?;
-        lock_provider_identities(&mut tx, row.library_id, &row.item_type, &identities).await?;
+        lock_provider_identities(&mut tx, row.library_id, &row.item_type, identities).await?;
         if migration_owner_exists(&mut tx, row, &providers, &external_ids).await? {
             tx.rollback().await?;
-            return insert_migrated_sibling(pool, row, &extracted).await;
+            return insert_migrated_sibling(pool, row, extracted).await;
         }
         let planned = if let Some(scopes) = scopes.take() {
             scopes
@@ -538,7 +557,7 @@ pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppRe
             migration_scopes(row, &insert_keys(row, &row.provider_ids, probe.as_ref()))
         };
         user_data_key::lock_udk_scopes_advisory(&mut tx, &planned).await?;
-        lock_versions_ordered_mixed(&mut tx, &[], &parents).await?;
+        lock_versions_ordered_mixed(&mut tx, &[], parents).await?;
         let series = locked_series_providers(&mut tx, row).await?;
         let keys = insert_keys(row, &row.provider_ids, series.as_ref());
         let required = migration_scopes(row, &keys);
@@ -551,7 +570,7 @@ pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppRe
         let (version_id, entity_id) = insert_new_entity(
             &mut *tx,
             row,
-            &extracted,
+            extracted,
             &row.provider_ids,
             &keys.canonical_key,
             InsertMode::Migration,
@@ -577,7 +596,7 @@ pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppRe
             merge_content_keys_in_tx(&mut tx, &keys.alias_keys, &targets).await?;
         }
         tx.commit().await?;
-        return Ok((version_id, entity_id));
+        return Ok((version_id, entity_id, false));
     }
 
     Err(AppError::InternalError(
@@ -591,13 +610,13 @@ async fn insert_migrated_sibling(
     pool: &PgPool,
     row: &MediaItemInsert,
     extracted: &ExtractedInsertFields,
-) -> AppResult<(i64, i64)> {
+) -> AppResult<(i64, i64, bool)> {
     let mut tx = pool.begin().await?;
     lock_versions_ordered_mixed(&mut tx, &[], &parent_versions(row)).await?;
     let series = locked_series_providers(&mut tx, row).await?;
     let empty_providers = serde_json::json!({});
     let keys = insert_keys(row, &empty_providers, series.as_ref());
-    let (version_id, fallback_entity_id) = insert_new_entity(
+    let (version_id, _) = insert_new_entity(
         &mut *tx,
         row,
         extracted,
@@ -613,11 +632,7 @@ async fn insert_migrated_sibling(
         parent_index_number: row.parent_index_number,
         ..Default::default()
     };
-    let surviving_version_id = update_metadata(pool, version_id, &merge_update).await?;
-    let surviving_entity_id = super::entity_id_for_version(pool, surviving_version_id)
-        .await?
-        .unwrap_or(fallback_entity_id);
-    Ok((surviving_version_id, surviving_entity_id))
+    update_metadata_with_status(pool, version_id, &merge_update).await
 }
 
 pub(super) fn normalized_community_rating(value: Option<f32>) -> Option<f32> {
@@ -755,6 +770,15 @@ async fn sync_canonical_keys_in_tx(
 /// identity resolution. For normal files this is `id`; a duplicate synthetic
 /// Series/Season is collapsed into the canonical hierarchy version.
 pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> AppResult<i64> {
+    let (version_id, _, _) = update_metadata_with_status(pool, id, row).await?;
+    Ok(version_id)
+}
+
+async fn update_metadata_with_status(
+    pool: &PgPool,
+    id: i64,
+    row: &MediaItemUpdate,
+) -> AppResult<(i64, i64, bool)> {
     let community_rating = normalized_community_rating(row.community_rating);
     let provider_ids_obj = row.provider_ids.as_ref().filter(|v| v.is_object());
     let image_tags_obj = row.image_tags.as_ref().filter(|v| v.is_object());
@@ -838,8 +862,10 @@ pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> A
         // provider_ids (and never mutate a locked target entity at all!).
         let effective_replace_provider_ids =
             replace_provider_ids && !canonical.redirected_to_existing_entity;
+        let preserved_locked_target =
+            canonical.redirected_to_existing_entity && canonical.target_is_locked;
         let updated_fields: Option<(String, Option<String>, Option<String>, JsonValue)> =
-            if canonical.redirected_to_existing_entity && canonical.target_is_locked {
+            if preserved_locked_target {
                 None
             } else {
                 sqlx::query_as(
@@ -947,7 +973,7 @@ pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> A
             .await?;
         }
         transaction.commit().await?;
-        return Ok(canonical.version_id);
+        return Ok((canonical.version_id, entity_id, preserved_locked_target));
     }
 
     Err(AppError::InternalError(

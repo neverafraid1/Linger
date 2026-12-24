@@ -2361,6 +2361,12 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
     assert_eq!(failure["LibraryName"], "BrokenPathLib");
     assert_eq!(failure["ItemName"], "BrokenPathLib");
     assert_eq!(failure["ItemType"], "Library");
+    assert!(
+        failure["Error"]
+            .as_str()
+            .unwrap()
+            .contains("/nonexistent/linlang/path/definitely_missing_xyz")
+    );
 
     // Run 2: same two events returned in REVERSED order [90, 30]
     reverse_order.store(true, Ordering::Relaxed);
@@ -4642,6 +4648,8 @@ mod lazy_tv {
     enum Scenario {
         Fresh,
         Existing,
+        LockedCollision,
+        TwoSeasons { numbered: bool },
         CancelPrefetch,
         FailPrefetch,
     }
@@ -4649,6 +4657,7 @@ mod lazy_tv {
     struct TvSource {
         server_id: String,
         tmdb: String,
+        tvdb: String,
         scenario: Scenario,
         requests: Mutex<Vec<String>>,
         paused: Notify,
@@ -4662,8 +4671,25 @@ mod lazy_tv {
                 "Overview": "Imported overview", "ProviderIds": {"Tmdb": self.tmdb},
                 "People": [{"Id": "actor-a", "Name": "Actor A", "Type": "Actor"}]
             });
-            if self.scenario == Scenario::Fresh {
+            if self.scenario == Scenario::LockedCollision {
+                series["ProviderIds"]["Tvdb"] = json!(self.tvdb);
+            }
+            if matches!(self.scenario, Scenario::Fresh | Scenario::LockedCollision) {
                 series["ImageTags"] = json!({"Logo": "corrupt"});
+            }
+            if let Scenario::TwoSeasons { numbered } = self.scenario {
+                let mut items = vec![series];
+                for n in 1..=2 {
+                    let mut season = json!({
+                        "Id": format!("season-{n}"), "Type": "Season", "SeriesId": "series-a",
+                        "Name": format!("Volume {n}"), "Overview": format!("Overview {n}")
+                    });
+                    if numbered {
+                        season["IndexNumber"] = json!(n);
+                    }
+                    items.push(season);
+                }
+                return items;
             }
             vec![
                 series,
@@ -4681,6 +4707,32 @@ mod lazy_tv {
                     "SeriesId": "series-b", "IndexNumber": 1
                 }),
             ]
+        }
+
+        fn episodes(&self) -> Vec<Value> {
+            if matches!(self.scenario, Scenario::TwoSeasons { .. }) {
+                // Share the folder so only ParentId identifies the season.
+                return (1..=2)
+                    .map(|n| {
+                        json!({
+                            "Id": format!("ep-{n}"), "Type": "Episode", "SeriesId": "series-a",
+                            "ParentId": format!("season-{n}"), "IndexNumber": 1,
+                            "Path": format!("/tv/A/Season 01/E{n}.mkv")
+                        })
+                    })
+                    .collect();
+            }
+            (1..=3)
+                .map(|n| {
+                    json!({
+                        "Id": format!("ep-{n}"), "Name": format!("Episode {n}"),
+                        "Type": "Episode", "SeriesId": "series-a", "SeriesName": "A",
+                        "ParentId": if n == 1 { "series-a" } else { "season-a" },
+                        "ParentIndexNumber": 1, "IndexNumber": n,
+                        "Path": format!("/tv/A/Season 01/E{n}.mkv")
+                    })
+                })
+                .collect()
         }
 
         async fn page(
@@ -4720,18 +4772,8 @@ mod lazy_tv {
                     Json(json!({"Items": items, "TotalRecordCount": total})).into_response()
                 }
                 "Movie,Episode,Video" => {
-                    let items: Vec<_> = (1..=3)
-                        .map(|n| {
-                            json!({
-                                "Id": format!("ep-{n}"), "Name": format!("Episode {n}"),
-                                "Type": "Episode", "SeriesId": "series-a", "SeriesName": "A",
-                                "ParentId": if n == 1 { "series-a" } else { "season-a" },
-                                "ParentIndexNumber": 1, "IndexNumber": n,
-                                "Path": format!("/tv/A/Season 01/E{n}.mkv")
-                            })
-                        })
-                        .collect();
-                    Json(json!({"Items": items, "TotalRecordCount": 3})).into_response()
+                    let items = source.episodes();
+                    Json(json!({"Items": items, "TotalRecordCount": items.len()})).into_response()
                 }
                 _ => StatusCode::BAD_REQUEST.into_response(),
             }
@@ -4763,6 +4805,7 @@ mod lazy_tv {
             let source = Arc::new(TvSource {
                 server_id,
                 tmdb: unique_tmdb().to_string(),
+                tvdb: unique_tmdb().to_string(),
                 scenario,
                 requests: Mutex::default(),
                 paused: Notify::new(),
@@ -4798,7 +4841,8 @@ mod lazy_tv {
                 .route("/Items", get(TvSource::page))
                 .route(
                     "/Items/series-a/Images/Logo",
-                    get(|| async {
+                    get(|State(s): State<Arc<TvSource>>| async move {
+                        s.requests.lock().await.push("Logo".into());
                         ([(axum::http::header::CONTENT_TYPE, "image/png")], "bad png")
                     }),
                 )
@@ -4827,6 +4871,18 @@ mod lazy_tv {
             tokio::time::timeout(Duration::from_secs(5), self.source.paused.notified())
                 .await
                 .expect("the expected source request did not arrive");
+        }
+
+        async fn seed_library(&self) -> i64 {
+            libraries::insert(
+                &self.pool,
+                &self.source.server_id,
+                "tvshows",
+                &json!([self.root.path()]),
+                &json!({}),
+            )
+            .await
+            .unwrap()
         }
 
         async fn library_id(&self) -> i64 {
@@ -4863,6 +4919,24 @@ mod lazy_tv {
             )
             .await
             .unwrap()
+            .unwrap()
+        }
+
+        async fn episode_at(&self, library_id: i64, n: i32) -> MediaItemRow {
+            let path = self.root.path().join(format!("A/Season 01/E{n}.mkv"));
+            items::get_by_path_in_library(&self.pool, library_id, &path.to_string_lossy())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn key_and_xmin(&self, entity_id: i64) -> (String, i64) {
+            sqlx::query_as(
+                "SELECT user_data_key, xmin::text::bigint FROM media_entities WHERE id = $1",
+            )
+            .bind(entity_id)
+            .fetch_one(&self.pool)
+            .await
             .unwrap()
         }
 
@@ -4923,7 +4997,12 @@ mod lazy_tv {
         assert_eq!(empty_folders, 0);
         assert_eq!(
             *f.source.requests.lock().await,
-            ["Series,Season", "Movie,Episode,Video", "Ids=actor-a"]
+            [
+                "Series,Season",
+                "Movie,Episode,Video",
+                "Ids=actor-a",
+                "Logo"
+            ]
         );
 
         let finalized = f.series().await;
@@ -4957,15 +5036,7 @@ mod lazy_tv {
 
     async fn import_over_existing_series(same_provider: bool) {
         let f = Fixture::new(Scenario::Existing).await;
-        let library = libraries::insert(
-            &f.pool,
-            &f.source.server_id,
-            "tvshows",
-            &json!([f.root.path()]),
-            &json!({}),
-        )
-        .await
-        .unwrap();
+        let library = f.seed_library().await;
         let mut seed = empty_media_insert("Original".into(), "Series", library);
         seed.is_folder = true;
         seed.is_synthetic = true;
@@ -5001,6 +5072,120 @@ mod lazy_tv {
     #[ignore = "requires a disposable PostgreSQL 18 test database"]
     async fn provider_collision_links_children_to_the_surviving_series_version() {
         import_over_existing_series(true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn locked_tvdb_collision_preserves_metadata_artwork_and_episode_keys() {
+        let f = Fixture::new(Scenario::LockedCollision).await;
+        let library = f.seed_library().await;
+        let mut seed = empty_media_insert("Curated Locked Show".into(), "Series", library);
+        seed.is_folder = true;
+        seed.is_synthetic = true;
+        seed.is_locked = true;
+        seed.overview = Some("Curated overview".into());
+        seed.people = json!([{"Id": "curated", "Name": "Curated Actor", "Type": "Actor"}]);
+        seed.image_tags = json!({"Logo": "curated-logo"});
+        seed.provider_ids = json!({"Tvdb": f.source.tvdb});
+        let (series_id, entity_id) = items::insert_migrated_item(&f.pool, &seed).await.unwrap();
+
+        let mut child = empty_media_insert("Existing episode".into(), "Episode", library);
+        child.series_id = Some(series_id);
+        child.parent_index_number = Some(1);
+        child.index_number = Some(9);
+        let path = f.root.path().join("A/Existing.mkv");
+        child.path = Some(path.to_string_lossy().into_owned());
+        let (_, child_entity) = items::insert_migrated_item(&f.pool, &child).await.unwrap();
+        let series_before = f.key_and_xmin(entity_id).await;
+        let child_before = f.key_and_xmin(child_entity).await;
+        assert_eq!(series_before.0, format!("series:tvdb:{}", f.source.tvdb));
+        assert_eq!(
+            child_before.0,
+            format!("episode:tvdb:{}:s1:e9", f.source.tvdb)
+        );
+
+        let id = f.start().await;
+        let job = wait_for_job_done(&f.app, &f.token, &id).await;
+        assert_eq!(job["State"], "Completed", "{job}");
+        assert_eq!(job["Failed"], 0, "{job}");
+        assert_eq!(job["Total"], 7);
+        assert_eq!(job["Processed"], 7);
+        assert_eq!(job["Imported"], 5);
+        assert_eq!(job["Skipped"], 2);
+        assert_eq!(
+            *f.source.requests.lock().await,
+            ["Series,Season", "Movie,Episode,Video"],
+            "the preserved series must not fetch cast or artwork"
+        );
+        assert_eq!(f.hierarchy_counts().await, (2, 2));
+        let series = items::get_by_id(&f.pool, series_id).await.unwrap().unwrap();
+        assert_eq!(series.entity_id, entity_id);
+        assert!(series.is_locked);
+        assert_eq!(series.name, seed.name);
+        assert_eq!(series.overview, seed.overview);
+        assert_eq!(series.people, seed.people);
+        assert_eq!(series.image_tags, seed.image_tags);
+        assert_eq!(series.provider_ids, seed.provider_ids);
+        assert_eq!(f.key_and_xmin(entity_id).await, series_before);
+        assert_eq!(f.key_and_xmin(child_entity).await, child_before);
+        for n in 1..=3 {
+            let episode = f.episode_at(library, n).await;
+            assert_eq!(episode.series_id, Some(series_id));
+            assert_eq!(
+                f.key_and_xmin(episode.entity_id).await.0,
+                format!("episode:tvdb:{}:s1:e{n}", f.source.tvdb)
+            );
+        }
+    }
+
+    async fn assert_distinct_seasons(numbered: bool) {
+        let f = Fixture::new(Scenario::TwoSeasons { numbered }).await;
+        let id = f.start().await;
+        let job = wait_for_job_done(&f.app, &f.token, &id).await;
+        assert_eq!(job["State"], "Completed", "{job}");
+        assert_eq!(job["Failed"], 0, "{job}");
+        assert_eq!(job["Imported"], 5, "{job}");
+        assert_eq!(f.hierarchy_counts().await, (3, 3));
+        let series = f.series().await;
+        let mut season_ids = Vec::new();
+        for n in 1..=2 {
+            let episode = f.episode_at(series.library_id, n).await;
+            let season_id = episode.season_id.unwrap();
+            season_ids.push(season_id);
+            assert_eq!(episode.parent_id, Some(season_id));
+            assert_eq!(episode.series_id, Some(series.id));
+            assert_eq!(episode.parent_index_number, numbered.then_some(n));
+            let season = items::get_by_id(&f.pool, season_id).await.unwrap().unwrap();
+            assert_eq!(season.r#type, "Season");
+            assert_eq!(season.series_id, Some(series.id));
+            assert_eq!(season.parent_id, Some(series.id));
+            assert_eq!(season.index_number, numbered.then_some(n));
+            assert_eq!(season.name, format!("Volume {n}"));
+            assert_eq!(season.overview, Some(format!("Overview {n}")));
+            assert_eq!(
+                season.extra_data["LinlangEmbyImport"]["ItemId"],
+                format!("season-{n}")
+            );
+            if numbered {
+                assert_eq!(
+                    f.key_and_xmin(episode.entity_id).await.0,
+                    format!("episode:tmdb:{}:s{n}:e1", f.source.tmdb)
+                );
+            }
+        }
+        assert_ne!(season_ids[0], season_ids[1]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn explicit_parents_use_distinct_prefetched_season_numbers() {
+        assert_distinct_seasons(true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn explicit_parents_keep_unnumbered_seasons_distinct() {
+        assert_distinct_seasons(false).await;
     }
 
     #[tokio::test]

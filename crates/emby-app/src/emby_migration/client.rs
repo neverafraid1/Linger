@@ -1120,6 +1120,8 @@ pub struct LibraryImportContext {
     pub source_series_targets: HashMap<String, i64>,
     pub source_season_targets: HashMap<String, i64>,
     pub source_series_season_targets: HashMap<(String, Option<i32>), i64>,
+    /// Surviving version and entity IDs for provider redirects onto locked folders.
+    pub preserved_locked_hierarchy_targets: HashMap<i64, i64>,
     pub source_series_items: HashMap<String, Value>,
     pub source_season_items: HashMap<String, Value>,
     pub source_series_season_items: HashMap<(String, Option<i32>), Value>,

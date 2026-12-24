@@ -814,11 +814,12 @@ async fn fail_library_early(
     source_library: &SourceLibrary,
     progress_message: String,
     db_reason: &str,
+    detail_error: impl ToString,
     reporter: &mut ProgressReporter<'_>,
 ) {
     reporter
         .progress
-        .record_library_failure("library", source_library, db_reason);
+        .record_library_failure("library", source_library, detail_error);
     reporter.progress.summary.libraries.failed += 1;
     reporter.progress.processed += 1;
     reporter.progress.message = progress_message;
@@ -870,15 +871,18 @@ impl MediaTarget<'_> {
             let Some(id) = hierarchy_target(item, &self.context) else {
                 return Ok(None);
             };
+            // Keep the mapping for later collection and user imports without
+            // updating a locked sibling as if it were a direct match.
+            if let Some(&entity_id) = self.context.preserved_locked_hierarchy_targets.get(&id) {
+                return Ok(Some((id, entity_id)));
+            }
             (id, None)
         } else {
             let Some(path) = info.path.as_deref() else {
                 return Ok(None);
             };
             let Some(existing) = existing_by_path.get(path) else {
-                return self
-                    .import_new(item, &info.item_type, path, existing_by_path, people)
-                    .await;
+                return self.import_new(item, path, existing_by_path, people).await;
             };
             if existing.item_type == "Episode" {
                 record_episode_hierarchy_context(
@@ -906,7 +910,6 @@ impl MediaTarget<'_> {
     async fn import_new(
         &mut self,
         item: &Value,
-        item_type: &str,
         path: &str,
         existing_by_path: &mut HashMap<String, ExistingPhysicalTarget>,
         people: &PersonImportCache,
@@ -918,7 +921,7 @@ impl MediaTarget<'_> {
         {
             return Ok(None);
         }
-        let (id, entity_id) = import_new_physical_item(
+        let target = import_new_physical_item(
             self.state,
             self.library_id,
             item,
@@ -930,32 +933,9 @@ impl MediaTarget<'_> {
             &mut self.context,
         )
         .await?;
-        let (series_id, season_id) = if item_type == "Episode" {
-            let series = string_field(item, "SeriesId");
-            let series_id = series
-                .as_ref()
-                .and_then(|sid| self.context.source_series_targets.get(sid).copied());
-            let season_id = string_field(item, "ParentId")
-                .and_then(|pid| self.context.source_season_targets.get(&pid).copied())
-                .or_else(|| {
-                    let key = (series?, i32_field(item, "ParentIndexNumber"));
-                    self.context.source_series_season_targets.get(&key).copied()
-                });
-            (series_id, season_id)
-        } else {
-            (None, None)
-        };
-        existing_by_path.insert(
-            path.to_owned(),
-            ExistingPhysicalTarget {
-                id,
-                entity_id,
-                item_type: item_type.to_owned(),
-                series_id,
-                season_id,
-            },
-        );
-        Ok(Some((id, entity_id)))
+        let ids = (target.id, target.entity_id);
+        existing_by_path.insert(path.to_owned(), target);
+        Ok(Some(ids))
     }
 }
 
@@ -976,12 +956,14 @@ async fn resolve_media_target_paths(
             library = %source_library.name,
             "Emby import skipped source library without a media path"
         );
+        let reason = "源媒体库未配置路径";
         fail_library_early(
             state,
             job_id,
             source_library,
-            format!("跳过媒体库 {}：源媒体库未配置路径", source_library.name),
-            "源媒体库未配置路径",
+            format!("跳过媒体库 {}：{reason}", source_library.name),
+            reason,
+            reason,
             reporter,
         )
         .await;
@@ -1000,6 +982,7 @@ async fn resolve_media_target_paths(
             source_library,
             format!("跳过媒体库 {}：{}", source_library.name, error),
             "Linlang 目标路径无效或不可访问",
+            error,
             reporter,
         )
         .await;
@@ -1050,6 +1033,7 @@ async fn prepare_media_target<'a>(
                 source_library,
                 format!("媒体库 {} 创建失败：{}", source_library.name, error),
                 "无法创建或更新媒体库",
+                error,
                 reporter,
             )
             .await;
@@ -1364,7 +1348,12 @@ async fn import_media_page_item(
                 "已导入：{name}（{} / {pass_total}）",
                 global_index.min(pass_total)
             );
-            if image_descriptors(&source_item).is_empty() {
+            let preserved = hierarchy
+                && target
+                    .context
+                    .preserved_locked_hierarchy_targets
+                    .contains_key(&surviving_target_id);
+            if preserved || image_descriptors(&source_item).is_empty() {
                 progress
                     .budget
                     .record_item_processed(&mut reporter.progress);
@@ -1429,14 +1418,21 @@ async fn import_media_page(
     else {
         return false;
     };
-    // Only materialized folders need cast lookups. Keep the full page in order
-    // for skip accounting, metadata finalization and artwork.
+    // Only folders receiving metadata need cast lookups. Keep the full page
+    // for progress accounting and source-to-target mappings.
     let people_page = hierarchy.then(|| PrefetchedSourcePage {
         start,
         items: page
             .items
             .iter()
-            .filter(|item| hierarchy_target(item, &target.context).is_some())
+            .filter(|item| {
+                hierarchy_target(item, &target.context).is_some_and(|id| {
+                    !target
+                        .context
+                        .preserved_locked_hierarchy_targets
+                        .contains_key(&id)
+                })
+            })
             .filter_map(|item| item.get("People"))
             .map(|people| json!({ "People": people }))
             .collect(),
