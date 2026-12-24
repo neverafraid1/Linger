@@ -7,6 +7,7 @@ pub mod browse;
 pub mod clouddrive;
 pub mod collections;
 pub mod devices;
+pub mod direct_link;
 pub mod display;
 pub mod emby_migration;
 pub mod encoding;

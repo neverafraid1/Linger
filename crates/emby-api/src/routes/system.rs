@@ -29,6 +29,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::middleware::auth::AuthenticatedUser;
+use crate::routes::access::{client_network_settings, is_in_local_network, resolve_client_ip};
 use crate::routes::library::emby_date;
 use crate::state::{ApiState, ServerControl, WsConnectionGuard, normalize_log_level};
 use std::{
@@ -754,13 +755,9 @@ async fn get_endpoint_info(
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> AppResult<impl IntoResponse> {
-    let settings = emby_db::repo::settings::get_all(&state.db).await?;
+    let (is_behind_proxy, local_networks) = client_network_settings(&state).await?;
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let is_behind_proxy = settings
-        .get("is_behind_proxy")
-        .is_some_and(|value| value == "true");
-    let client_ip = endpoint_client_ip(&headers, peer_ip, is_behind_proxy);
-    let local_networks = configured_local_networks(&settings);
+    let client_ip = resolve_client_ip(&headers, peer_ip, is_behind_proxy);
 
     Ok(Json(endpoint_info(client_ip, &local_networks)))
 }
@@ -1886,101 +1883,15 @@ async fn get_release_notes_versions(
     }]))
 }
 
-fn endpoint_client_ip(
-    headers: &HeaderMap,
-    peer_ip: Option<IpAddr>,
-    is_behind_proxy: bool,
-) -> Option<IpAddr> {
-    if is_behind_proxy {
-        for header_name in ["X-Forwarded-For", "X-Real-IP", "X-Client-IP"] {
-            if let Some(ip) = headers
-                .get(header_name)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(',').next())
-                .and_then(|value| value.trim().parse::<IpAddr>().ok())
-            {
-                return Some(ip);
-            }
-        }
-    }
-    peer_ip
-}
-
-fn configured_local_networks(settings: &std::collections::HashMap<String, String>) -> Vec<String> {
-    ["local_network_addresses", "local_network_subnets"]
-        .into_iter()
-        .filter_map(|key| settings.get(key))
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
 fn endpoint_info(client_ip: Option<IpAddr>, local_networks: &[String]) -> Value {
-    let is_local = client_ip.is_some_and(|ip| ip.is_loopback());
-    let is_in_network = client_ip.is_some_and(|ip| {
-        is_local_network_address(ip)
-            || local_networks
-                .iter()
-                .any(|network| ip_matches_network(ip, network))
-    });
+    let is_local = client_ip.is_some_and(|ip| ip.to_canonical().is_loopback());
+    let is_in_network = is_in_local_network(client_ip, local_networks);
 
     // `Net.EndPointInfo` deliberately contains only these two booleans.
     json!({
         "IsLocal": is_local,
         "IsInNetwork": is_in_network,
     })
-}
-
-fn is_local_network_address(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
-    }
-}
-
-fn ip_matches_network(ip: IpAddr, configured: &str) -> bool {
-    let (network, prefix) = configured.split_once('/').unwrap_or((configured, ""));
-    let Ok(network) = network.trim().parse::<IpAddr>() else {
-        return false;
-    };
-
-    match (ip, network) {
-        (IpAddr::V4(ip), IpAddr::V4(network)) => {
-            if prefix.is_empty() {
-                return ip == network;
-            }
-            let Ok(prefix) = prefix.parse::<u32>() else {
-                return false;
-            };
-            if prefix > 32 {
-                return false;
-            }
-            if prefix == 0 {
-                return true;
-            }
-            u32::from(ip) >> (32 - prefix) == u32::from(network) >> (32 - prefix)
-        }
-        (IpAddr::V6(ip), IpAddr::V6(network)) => {
-            if prefix.is_empty() {
-                return ip == network;
-            }
-            let Ok(prefix) = prefix.parse::<u32>() else {
-                return false;
-            };
-            if prefix > 128 {
-                return false;
-            }
-            if prefix == 0 {
-                return true;
-            }
-            let ip = u128::from_be_bytes(ip.octets());
-            let network = u128::from_be_bytes(network.octets());
-            ip >> (128 - prefix) == network >> (128 - prefix)
-        }
-        _ => false,
-    }
 }
 
 #[derive(Deserialize, Default)]
@@ -2141,9 +2052,8 @@ fn default_image_options(include_disc: bool) -> Vec<serde_json::Value> {
 mod tests {
     use super::{
         config_section_defaults, config_section_setting_key, config_value_matches_default,
-        default_library_options, effective_library_options, endpoint_info, ip_matches_network,
-        normalize_mac_address, resolved_hardware_acceleration_setting,
-        server_feature_denied_message, stage_bounded_i64,
+        default_library_options, effective_library_options, endpoint_info, normalize_mac_address,
+        resolved_hardware_acceleration_setting, server_feature_denied_message, stage_bounded_i64,
     };
     use emby_core::error::AppError;
     use serde_json::json;
@@ -2273,19 +2183,10 @@ mod tests {
     }
 
     #[test]
-    fn configured_endpoint_networks_support_exact_and_cidr_addresses() {
-        assert!(ip_matches_network(
-            "192.168.50.10".parse().unwrap(),
-            "192.168.50.0/24"
-        ));
-        assert!(!ip_matches_network(
-            "192.168.51.10".parse().unwrap(),
-            "192.168.50.0/24"
-        ));
-        assert!(ip_matches_network(
-            "2001:db8::1".parse().unwrap(),
-            "2001:db8::/64"
-        ));
+    fn endpoint_info_recognizes_mapped_loopback() -> Result<(), std::net::AddrParseError> {
+        let mapped = endpoint_info(Some("::ffff:127.0.0.1".parse()?), &[]);
+        assert_eq!(mapped, json!({ "IsLocal": true, "IsInNetwork": true }));
+        Ok(())
     }
 
     #[test]

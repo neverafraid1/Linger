@@ -439,6 +439,10 @@ async fn main() {
         .map(|raw| emby_clouddrive::CloudDriveConfig::from_json_str(raw))
         .unwrap_or_default();
     let clouddrive_service = emby_clouddrive::CloudDriveService::new(clouddrive_config);
+    let direct_link_config = settings
+        .get(emby_app::direct_link::DIRECT_LINK_SETTING_KEY)
+        .map(|raw| emby_app::direct_link::DirectLinkConfig::from_json_str(raw))
+        .unwrap_or_default();
 
     // 9. Build ApiState & single shared ScrobbleState (shared across API,
     // real-time dispatcher, and scheduled sync tasks).
@@ -461,6 +465,7 @@ async fn main() {
         .with_clouddrive(Arc::clone(&clouddrive_service))
         .with_scrobble(Arc::clone(&scrobble_state))
         .with_playback_reporting(Arc::clone(&playback_reporting_state));
+    api_state.direct_link.apply_config(direct_link_config);
     let image_render_concurrency = settings
         .get("image_render_concurrency")
         .and_then(|value| value.parse::<usize>().ok())

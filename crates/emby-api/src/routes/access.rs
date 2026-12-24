@@ -1,10 +1,13 @@
-//! Emby user ID parsing and shared access checks.
+//! Emby user ID parsing, shared access checks and client network classification.
 
-use axum::http::StatusCode;
+use std::{collections::HashMap, net::IpAddr};
+
+use axum::http::{HeaderMap, StatusCode};
 use emby_core::error::{AppError, AppResult};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
+use crate::state::ApiState;
 
 pub use emby_app::access::*;
 
@@ -13,6 +16,99 @@ pub fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
     Ok(())
+}
+
+pub(crate) fn resolve_client_ip(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    is_behind_proxy: bool,
+) -> Option<IpAddr> {
+    if is_behind_proxy {
+        for header_name in ["X-Forwarded-For", "X-Real-IP", "X-Client-IP"] {
+            if let Some(ip) = headers
+                .get(header_name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(',').next())
+                .and_then(|value| value.trim().parse::<IpAddr>().ok())
+            {
+                return Some(ip.to_canonical());
+            }
+        }
+    }
+    peer_ip.map(|ip| ip.to_canonical())
+}
+
+pub(crate) fn configured_local_networks(settings: &HashMap<String, String>) -> Vec<String> {
+    ["local_network_addresses", "local_network_subnets"]
+        .into_iter()
+        .filter_map(|key| settings.get(key))
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) async fn client_network_settings(state: &ApiState) -> AppResult<(bool, Vec<String>)> {
+    let settings = emby_db::repo::settings::get_all(&state.db).await?;
+    let is_behind_proxy = settings
+        .get("is_behind_proxy")
+        .is_some_and(|value| value == "true");
+    Ok((is_behind_proxy, configured_local_networks(&settings)))
+}
+
+pub(crate) async fn resolve_client_network(
+    state: &ApiState,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> (Option<IpAddr>, bool) {
+    // Without settings, trust only the socket peer and the built-in LAN ranges.
+    let (is_behind_proxy, local_networks) =
+        client_network_settings(state).await.unwrap_or_default();
+    let client_ip = resolve_client_ip(headers, peer_ip, is_behind_proxy);
+    (client_ip, is_in_local_network(client_ip, &local_networks))
+}
+
+pub(crate) fn is_in_local_network(client_ip: Option<IpAddr>, local_networks: &[String]) -> bool {
+    client_ip.is_some_and(|ip| {
+        let ip = ip.to_canonical();
+        is_local_network_address(ip)
+            || local_networks
+                .iter()
+                .any(|network| ip_matches_network(ip, network))
+    })
+}
+
+fn is_local_network_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+fn ip_matches_network(ip: IpAddr, configured: &str) -> bool {
+    let (network, prefix) = configured.split_once('/').unwrap_or((configured, ""));
+    let Ok(network) = network.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return ip == network.to_canonical();
+    }
+    let Ok(prefix) = prefix.parse::<u32>() else {
+        return false;
+    };
+
+    // The common prefix can never exceed the address width. A mapped IPv6
+    // subnet still uses its original 128-bit prefix length.
+    let common_bits = match (ip, network) {
+        (IpAddr::V4(ip), IpAddr::V4(network)) => (ip.to_bits() ^ network.to_bits()).leading_zeros(),
+        (IpAddr::V6(ip), IpAddr::V6(network)) => (ip.to_bits() ^ network.to_bits()).leading_zeros(),
+        (IpAddr::V4(ip), IpAddr::V6(network)) if network.to_ipv4_mapped().is_some() => {
+            (ip.to_ipv6_mapped().to_bits() ^ network.to_bits()).leading_zeros()
+        }
+        _ => return false,
+    };
+    prefix <= common_bits
 }
 
 pub fn emby_guid_format_error() -> AppError {
@@ -62,6 +158,84 @@ pub fn authorized_item_path_user_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
+    use std::net::AddrParseError;
+
+    #[test]
+    fn forwarding_headers_require_proxy_mode_and_use_the_first_client() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 10.0.0.1"),
+        );
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.7"));
+        let peer = Some(IpAddr::from([192, 168, 1, 50]));
+        assert_eq!(resolve_client_ip(&headers, peer, false), peer);
+        assert_eq!(resolve_client_ip(&headers, None, false), None);
+        assert_eq!(
+            resolve_client_ip(&headers, peer, true),
+            Some(IpAddr::from([203, 0, 113, 9]))
+        );
+    }
+
+    #[test]
+    fn proxy_fallbacks_preserve_header_order_and_canonicalize_the_ip() {
+        let mut headers = HeaderMap::new();
+        let peer = Some(IpAddr::from([10, 0, 0, 1]));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("unknown"));
+        assert_eq!(resolve_client_ip(&headers, peer, true), peer);
+        headers.insert("x-client-ip", HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(
+            resolve_client_ip(&headers, peer, true),
+            Some(IpAddr::from([198, 51, 100, 7]))
+        );
+        headers.insert("x-real-ip", HeaderValue::from_static("::ffff:192.168.1.50"));
+        assert_eq!(
+            resolve_client_ip(&headers, peer, true),
+            Some(IpAddr::from([192, 168, 1, 50]))
+        );
+    }
+
+    #[test]
+    fn mapped_ipv4_peers_use_ipv4_lan_and_cidr_rules() -> Result<(), AddrParseError> {
+        let headers = HeaderMap::new();
+        let lan = Some("::ffff:192.168.1.50".parse()?);
+        let wan = Some("::ffff:203.0.113.9".parse()?);
+        assert_eq!(
+            resolve_client_ip(&headers, lan, false),
+            Some(IpAddr::from([192, 168, 1, 50]))
+        );
+        assert!(is_in_local_network(lan, &[]));
+        assert!(!is_in_local_network(wan, &[]));
+        assert!(!is_in_local_network(None, &[]));
+
+        let settings = HashMap::from([
+            ("local_network_addresses".into(), " 198.51.100.7, ".into()),
+            ("local_network_subnets".into(), "203.0.113.0/24, ::1".into()),
+        ]);
+        let networks = configured_local_networks(&settings);
+        assert_eq!(networks, ["198.51.100.7", "203.0.113.0/24", "::1"]);
+        assert!(is_in_local_network(wan, &networks));
+        assert!(is_in_local_network(wan, &["::ffff:203.0.113.0/120".into()]));
+        Ok(())
+    }
+
+    #[test]
+    fn configured_networks_support_exact_and_cidr_addresses() -> Result<(), AddrParseError> {
+        let v4 = "192.168.50.10".parse()?;
+        let other_subnet = "192.168.51.10".parse()?;
+        let v6 = "2001:db8::1".parse()?;
+        assert!(ip_matches_network(v4, "192.168.50.10"));
+        assert!(ip_matches_network(v4, "192.168.50.0/24"));
+        assert!(!ip_matches_network(other_subnet, "192.168.50.0/24"));
+        assert!(ip_matches_network(v6, "2001:db8::/64"));
+        assert!(ip_matches_network(v4, "0.0.0.0/0"));
+        assert!(ip_matches_network(v6, "::/0"));
+        assert!(!ip_matches_network(v4, "::/0"));
+        assert!(!ip_matches_network(v4, "192.168.50.10/33"));
+        assert!(!ip_matches_network(v6, "2001:db8::1/129"));
+        Ok(())
+    }
 
     #[test]
     fn query_user_id_matches_emby_empty_and_invalid_value_rules() {
