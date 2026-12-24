@@ -18,6 +18,7 @@ pub fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
     Ok(())
 }
 
+/// Preserve the address family for Emby's /System/Endpoint response.
 pub(crate) fn resolve_client_ip(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
@@ -31,11 +32,11 @@ pub(crate) fn resolve_client_ip(
                 .and_then(|value| value.split(',').next())
                 .and_then(|value| value.trim().parse::<IpAddr>().ok())
             {
-                return Some(ip.to_canonical());
+                return Some(ip);
             }
         }
     }
-    peer_ip.map(|ip| ip.to_canonical())
+    peer_ip
 }
 
 pub(crate) fn configured_local_networks(settings: &HashMap<String, String>) -> Vec<String> {
@@ -65,17 +66,41 @@ pub(crate) async fn resolve_client_network(
     // Without settings, trust only the socket peer and the built-in LAN ranges.
     let (is_behind_proxy, local_networks) =
         client_network_settings(state).await.unwrap_or_default();
-    let client_ip = resolve_client_ip(headers, peer_ip, is_behind_proxy);
+    let client_ip =
+        resolve_client_ip(headers, peer_ip, is_behind_proxy).map(|ip| ip.to_canonical());
     (client_ip, is_in_local_network(client_ip, &local_networks))
 }
 
+/// Emby treats IPv4-mapped addresses as IPv6 for both built-in and configured ranges.
+pub(super) fn is_in_endpoint_network(client_ip: Option<IpAddr>, local_networks: &[String]) -> bool {
+    matches_local_networks(client_ip, local_networks, NetworkMatch::SameFamily)
+}
+
+/// Direct links use IPv4 LAN rules for mapped clients on dual-stack sockets.
 pub(crate) fn is_in_local_network(client_ip: Option<IpAddr>, local_networks: &[String]) -> bool {
+    matches_local_networks(
+        client_ip.map(|ip| ip.to_canonical()),
+        local_networks,
+        NetworkMatch::AllowMappedIpv4,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum NetworkMatch {
+    SameFamily,
+    AllowMappedIpv4,
+}
+
+fn matches_local_networks(
+    client_ip: Option<IpAddr>,
+    local_networks: &[String],
+    mode: NetworkMatch,
+) -> bool {
     client_ip.is_some_and(|ip| {
-        let ip = ip.to_canonical();
         is_local_network_address(ip)
             || local_networks
                 .iter()
-                .any(|network| ip_matches_network(ip, network))
+                .any(|network| ip_matches_network(ip, network, mode))
     })
 }
 
@@ -86,26 +111,32 @@ fn is_local_network_address(ip: IpAddr) -> bool {
     }
 }
 
-fn ip_matches_network(ip: IpAddr, configured: &str) -> bool {
+fn ip_matches_network(ip: IpAddr, configured: &str, mode: NetworkMatch) -> bool {
     let (network, prefix) = configured.split_once('/').unwrap_or((configured, ""));
     let Ok(network) = network.trim().parse::<IpAddr>() else {
         return false;
     };
+    // Only direct links compare canonical IPv4 clients with explicitly mapped
+    // IPv6 networks. Keep the network's original 128-bit prefix length.
+    let ip = match (mode, ip, network) {
+        (NetworkMatch::AllowMappedIpv4, IpAddr::V4(ip), IpAddr::V6(net))
+            if net.to_ipv4_mapped().is_some() =>
+        {
+            IpAddr::V6(ip.to_ipv6_mapped())
+        }
+        _ => ip,
+    };
     if prefix.is_empty() {
-        return ip == network.to_canonical();
+        return ip == network;
     }
     let Ok(prefix) = prefix.parse::<u32>() else {
         return false;
     };
 
-    // The common prefix can never exceed the address width. A mapped IPv6
-    // subnet still uses its original 128-bit prefix length.
+    // The common prefix can never exceed the address width.
     let common_bits = match (ip, network) {
         (IpAddr::V4(ip), IpAddr::V4(network)) => (ip.to_bits() ^ network.to_bits()).leading_zeros(),
         (IpAddr::V6(ip), IpAddr::V6(network)) => (ip.to_bits() ^ network.to_bits()).leading_zeros(),
-        (IpAddr::V4(ip), IpAddr::V6(network)) if network.to_ipv4_mapped().is_some() => {
-            (ip.to_ipv6_mapped().to_bits() ^ network.to_bits()).leading_zeros()
-        }
         _ => return false,
     };
     prefix <= common_bits
@@ -159,7 +190,7 @@ pub fn authorized_item_path_user_id(
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
-    use std::net::AddrParseError;
+    use std::{error::Error, net::AddrParseError};
 
     #[test]
     fn forwarding_headers_require_proxy_mode_and_use_the_first_client() {
@@ -179,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn proxy_fallbacks_preserve_header_order_and_canonicalize_the_ip() {
+    fn proxy_fallbacks_preserve_header_order_and_address_family() -> Result<(), AddrParseError> {
         let mut headers = HeaderMap::new();
         let peer = Some(IpAddr::from([10, 0, 0, 1]));
         headers.insert("x-forwarded-for", HeaderValue::from_static("unknown"));
@@ -192,8 +223,9 @@ mod tests {
         headers.insert("x-real-ip", HeaderValue::from_static("::ffff:192.168.1.50"));
         assert_eq!(
             resolve_client_ip(&headers, peer, true),
-            Some(IpAddr::from([192, 168, 1, 50]))
+            Some("::ffff:192.168.1.50".parse()?)
         );
+        Ok(())
     }
 
     #[test]
@@ -201,12 +233,10 @@ mod tests {
         let headers = HeaderMap::new();
         let lan = Some("::ffff:192.168.1.50".parse()?);
         let wan = Some("::ffff:203.0.113.9".parse()?);
-        assert_eq!(
-            resolve_client_ip(&headers, lan, false),
-            Some(IpAddr::from([192, 168, 1, 50]))
-        );
+        assert_eq!(resolve_client_ip(&headers, lan, false), lan);
         assert!(is_in_local_network(lan, &[]));
         assert!(!is_in_local_network(wan, &[]));
+        assert!(!is_in_local_network(wan, &["::/0".into()]));
         assert!(!is_in_local_network(None, &[]));
 
         let settings = HashMap::from([
@@ -217,6 +247,49 @@ mod tests {
         assert_eq!(networks, ["198.51.100.7", "203.0.113.0/24", "::1"]);
         assert!(is_in_local_network(wan, &networks));
         assert!(is_in_local_network(wan, &["::ffff:203.0.113.0/120".into()]));
+        assert!(is_in_local_network(wan, &["::ffff:203.0.113.9".into()]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_client_network_canonicalizes_peers() -> Result<(), Box<dyn Error>> {
+        use emby_core::{config::AppConfig, state::AppState};
+        use emby_media::transcode::TranscodeManager;
+        use std::sync::Arc;
+
+        let config = AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            redis_url: None,
+            redis_key_prefix: "test".into(),
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "client-network-test".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url)?;
+        pool.close().await;
+        let transcode =
+            TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (app, _, _) = AppState::new(pool, config, tx, None);
+        let state = ApiState::new(app, Arc::new(transcode));
+        let headers = HeaderMap::new();
+        for (peer, canonical, is_lan) in [
+            ("::ffff:192.168.1.50", "192.168.1.50", true),
+            ("::ffff:203.0.113.9", "203.0.113.9", false),
+        ] {
+            assert_eq!(
+                resolve_client_network(&state, &headers, Some(peer.parse()?)).await,
+                (Some(canonical.parse()?), is_lan)
+            );
+        }
         Ok(())
     }
 
@@ -225,15 +298,16 @@ mod tests {
         let v4 = "192.168.50.10".parse()?;
         let other_subnet = "192.168.51.10".parse()?;
         let v6 = "2001:db8::1".parse()?;
-        assert!(ip_matches_network(v4, "192.168.50.10"));
-        assert!(ip_matches_network(v4, "192.168.50.0/24"));
-        assert!(!ip_matches_network(other_subnet, "192.168.50.0/24"));
-        assert!(ip_matches_network(v6, "2001:db8::/64"));
-        assert!(ip_matches_network(v4, "0.0.0.0/0"));
-        assert!(ip_matches_network(v6, "::/0"));
-        assert!(!ip_matches_network(v4, "::/0"));
-        assert!(!ip_matches_network(v4, "192.168.50.10/33"));
-        assert!(!ip_matches_network(v6, "2001:db8::1/129"));
+        let matches = |ip, network| ip_matches_network(ip, network, NetworkMatch::SameFamily);
+        assert!(matches(v4, "192.168.50.10"));
+        assert!(matches(v4, "192.168.50.0/24"));
+        assert!(!matches(other_subnet, "192.168.50.0/24"));
+        assert!(matches(v6, "2001:db8::/64"));
+        assert!(matches(v4, "0.0.0.0/0"));
+        assert!(matches(v6, "::/0"));
+        assert!(!matches(v4, "::/0"));
+        assert!(!matches(v4, "192.168.50.10/33"));
+        assert!(!matches(v6, "2001:db8::1/129"));
         Ok(())
     }
 

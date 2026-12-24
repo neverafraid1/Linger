@@ -29,7 +29,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::access::{client_network_settings, is_in_local_network, resolve_client_ip};
+use crate::routes::access::{client_network_settings, is_in_endpoint_network, resolve_client_ip};
 use crate::routes::library::emby_date;
 use crate::state::{ApiState, ServerControl, WsConnectionGuard, normalize_log_level};
 use std::{
@@ -1884,8 +1884,8 @@ async fn get_release_notes_versions(
 }
 
 fn endpoint_info(client_ip: Option<IpAddr>, local_networks: &[String]) -> Value {
-    let is_local = client_ip.is_some_and(|ip| ip.to_canonical().is_loopback());
-    let is_in_network = is_in_local_network(client_ip, local_networks);
+    let is_local = client_ip.is_some_and(|ip| ip.is_loopback());
+    let is_in_network = is_in_endpoint_network(client_ip, local_networks);
 
     // `Net.EndPointInfo` deliberately contains only these two booleans.
     json!({
@@ -2053,8 +2053,10 @@ mod tests {
     use super::{
         config_section_defaults, config_section_setting_key, config_value_matches_default,
         default_library_options, effective_library_options, endpoint_info, normalize_mac_address,
-        resolved_hardware_acceleration_setting, server_feature_denied_message, stage_bounded_i64,
+        resolve_client_ip, resolved_hardware_acceleration_setting, server_feature_denied_message,
+        stage_bounded_i64,
     };
+    use axum::http::{HeaderMap, HeaderValue};
     use emby_core::error::AppError;
     use serde_json::json;
     use std::collections::HashMap;
@@ -2183,9 +2185,29 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_info_recognizes_mapped_loopback() -> Result<(), std::net::AddrParseError> {
-        let mapped = endpoint_info(Some("::ffff:127.0.0.1".parse()?), &[]);
-        assert_eq!(mapped, json!({ "IsLocal": true, "IsInNetwork": true }));
+    fn endpoint_info_preserves_address_family() -> Result<(), std::net::AddrParseError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("::ffff:127.0.0.1"),
+        );
+        let peer = Some("::ffff:203.0.113.9".parse()?);
+        let forwarded = resolve_client_ip(&headers, peer, true);
+        let mapped = resolve_client_ip(&headers, peer, false);
+        let ipv4 = Some("203.0.113.9".parse()?);
+        let mapped_subnet = ["::ffff:203.0.113.0/120".into()];
+        let mapped_host = ["::ffff:203.0.113.9".into()];
+        let outside = json!({ "IsLocal": false, "IsInNetwork": false });
+        let inside = json!({ "IsLocal": false, "IsInNetwork": true });
+
+        assert_eq!(forwarded, Some("::ffff:127.0.0.1".parse()?));
+        assert_eq!(endpoint_info(forwarded, &[]), outside);
+        assert_eq!(endpoint_info(ipv4, &mapped_subnet), outside);
+        assert_eq!(endpoint_info(mapped, &mapped_subnet), inside);
+        assert_eq!(endpoint_info(mapped, &["::/0".into()]), inside);
+        assert_eq!(endpoint_info(mapped, &["203.0.113.0/24".into()]), outside);
+        assert_eq!(endpoint_info(mapped, &mapped_host), inside);
+        assert_eq!(endpoint_info(ipv4, &mapped_host), outside);
         Ok(())
     }
 
