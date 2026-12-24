@@ -657,7 +657,7 @@ impl<'a> EpisodeSeason<'a> {
                 .source_season_targets
                 .insert(parent_id.clone(), target);
         }
-        if let (Some(series), Some(number)) = (self.source_series_id, target.index_number) {
+        if let (Some(series), Some(number)) = (self.source_series_id, self.number) {
             context
                 .source_series_season_targets
                 .insert((series.to_owned(), number), target.id);
@@ -1634,8 +1634,31 @@ mod tests {
         assert_eq!(later.cached_target(10, &context), Some(matched));
         let numbered =
             EpisodeSeason::resolve(&json!({"ParentIndexNumber": 0}), Some("s"), &context);
-        assert_eq!(numbered.cached_target(10, &context), Some(matched));
+        assert_eq!(numbered.cached_target(10, &context), None);
         assert!(context.implicit_season_targets.is_empty());
+    }
+
+    #[test]
+    fn recovered_season_number_does_not_target_an_unrelated_prefetched_season() {
+        let mut context = LibraryImportContext::default();
+        let season_a = json!({"Type": "Season", "Id": "src-season-a", "SeriesId": "s"});
+        let season_b = json!({
+            "Type": "Season", "Id": "src-season-b", "SeriesId": "s", "IndexNumber": 7
+        });
+        context.record_prefetched_hierarchy_item(season_a.clone());
+        context.record_prefetched_hierarchy_item(season_b.clone());
+
+        let existing = json!({"Id": "ep-1", "SeriesId": "s", "ParentId": "src-season-a"});
+        let resolved = EpisodeSeason::resolve(&existing, Some("s"), &context);
+        assert_eq!(resolved.number, None);
+        let target = season_target(12, Some(7));
+        resolved.record_source_target(target, &mut context);
+
+        let episode = json!({"Id": "ep-2", "SeriesId": "s", "ParentId": "src-season-a"});
+        let later = EpisodeSeason::resolve(&episode, Some("s"), &context);
+        assert_eq!(later.cached_target(10, &context), Some(target));
+        assert_eq!(hierarchy_target(&season_a, &context), Some(target.id));
+        assert_eq!(hierarchy_target(&season_b, &context), None);
     }
 
     #[tokio::test]
