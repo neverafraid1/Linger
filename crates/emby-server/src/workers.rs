@@ -719,23 +719,6 @@ pub(crate) async fn flush_session_activity(
     }
 }
 
-async fn dispatch_due_tasks(
-    state: &AppState,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> emby_core::error::AppResult<()> {
-    // One query claims the entire batch. Cover it until every row has its
-    // own queue guard, including rows still waiting for channel capacity.
-    let _claiming = state.track_active_job();
-    let due = emby_db::repo::tasks::take_due_tasks(&state.db, shutdown_rx).await?;
-    for task in due {
-        let key = task.key;
-        if let Err(error) = emby_db::repo::tasks::enqueue_claimed_task(state, &key).await {
-            warn!("Cannot queue scheduled task {key}: {error}");
-        }
-    }
-    Ok(())
-}
-
 /// Runs persisted ScheduledTaskService entries with interval, daily, weekly,
 /// or startup triggers. Actual work still goes through the same serialized
 /// scanner and marker paths used by the rest of the server, so a scheduled
@@ -745,20 +728,6 @@ pub(crate) fn start_scheduled_task_runner(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if *shutdown_rx.borrow() {
-            return;
-        }
-        if let Err(error) = emby_db::repo::tasks::ensure_builtin_tasks(&state.db).await {
-            warn!("Cannot initialize scheduled tasks: {error}");
-            return;
-        }
-        if let Err(error) = emby_db::repo::tasks::recover_interrupted_tasks(&state.db).await {
-            warn!("Cannot recover interrupted scheduled tasks: {error}");
-        }
-        if let Err(error) = emby_db::repo::tasks::initialize_next_runs(&state.db).await {
-            warn!("Cannot initialize scheduled task due times: {error}");
-        }
-
         const MAX_SCHEDULE_SLEEP: Duration = Duration::from_secs(3_600);
         const ERROR_RETRY_DELAY: Duration = Duration::from_secs(15);
 
@@ -773,8 +742,10 @@ pub(crate) fn start_scheduled_task_runner(
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if let Err(error) = dispatch_due_tasks(&state, &mut shutdown_rx).await {
-                warn!("Cannot retrieve due scheduled tasks: {error}");
+            if let Err(error) =
+                emby_db::repo::tasks::dispatch_due_tasks(&state, &mut shutdown_rx).await
+            {
+                warn!("Cannot dispatch due scheduled tasks: {error}");
                 tokio::select! {
                     _ = wait_for_shutdown(&mut shutdown_rx) => break,
                     _ = notified => {}

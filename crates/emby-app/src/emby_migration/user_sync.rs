@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveTime, 
 use emby_core::error::AppResult;
 use emby_db::repo::{
     collections, items,
-    playback_reporting::{ImportedPlaybackActivity, uuid_to_raw},
+    playback_reporting::{ImportPlaybackHistoryResult, ImportedPlaybackActivity, uuid_to_raw},
     playlists,
     playstate::{self, ImportedUserItemData},
     user_data_key::ResolvedMediaRef,
@@ -27,6 +27,66 @@ pub(super) struct ResolvedMigrationUser {
     pub(super) source_user_id: String,
     pub(super) target_user_id: Uuid,
     pub(super) target_name: String,
+}
+
+/// Shutdown can drop the sync future at any await. Keep both sets of counters
+/// live and use the starting snapshot only for the per-user completion message.
+pub(super) struct UserSyncProgress<'a> {
+    before: ModuleSummary,
+    module: &'a mut ModuleSummary,
+    imported: &'a mut usize,
+    skipped: &'a mut usize,
+    failed: &'a mut usize,
+}
+
+impl<'a> UserSyncProgress<'a> {
+    pub(super) fn new(
+        progress: &'a mut MigrationProgress,
+        select: impl FnOnce(&mut MigrationSummary) -> &mut ModuleSummary,
+    ) -> Self {
+        let module = select(&mut progress.summary);
+        Self {
+            before: module.clone(),
+            module,
+            imported: &mut progress.imported,
+            skipped: &mut progress.skipped,
+            failed: &mut progress.failed,
+        }
+    }
+
+    fn record_imported(&mut self, count: usize) {
+        self.module.imported += count;
+        *self.imported += count;
+    }
+
+    fn record_skipped(&mut self, count: usize) {
+        self.module.skipped += count;
+        *self.skipped += count;
+    }
+
+    fn record_failure(&mut self) {
+        self.module.failed += 1;
+        *self.failed += 1;
+    }
+
+    fn record_playback_batch(&mut self, batch: &ImportPlaybackHistoryResult) {
+        self.record_imported(batch.inserted + batch.updated);
+        self.record_skipped(batch.conflict_skipped);
+    }
+
+    pub(super) fn finish(mut self, result: AppResult<()>) -> AppResult<ModuleSummary> {
+        if let Err(error) = result {
+            self.record_failure();
+            return Err(error);
+        }
+        Ok(ModuleSummary {
+            imported: self.module.imported - self.before.imported,
+            linked: self.module.linked - self.before.linked,
+            deferred: self.module.deferred - self.before.deferred,
+            skipped: self.module.skipped - self.before.skipped,
+            failed: self.module.failed - self.before.failed,
+        })
+    }
 }
 
 fn merge_source_user_item_states(
@@ -96,7 +156,7 @@ pub(super) async fn sync_user_data_for_user(
     source_library_targets: &HashMap<String, i64>,
     import_cache: &mut MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
-    stats: &mut ModuleSummary,
+    stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<()> {
     let mut by_source_id: HashMap<String, SourceUserItemState> = HashMap::new();
 
@@ -161,7 +221,7 @@ pub(super) async fn sync_user_data_for_user(
 
         for (item, maybe_ref) in chunk.iter().zip(resolved) {
             let Some(media_ref) = maybe_ref else {
-                stats.skipped += 1;
+                stats.record_skipped(1);
                 continue;
             };
             let group_key = logical_media_group_key(&media_ref, &local_udks);
@@ -218,9 +278,9 @@ pub(super) async fn sync_user_data_for_user(
         let batch_stats =
             playstate::merge_imported_user_data_batch(&state.db, user.target_user_id, &batch)
                 .await?;
-        stats.imported += batch_stats.merged;
-        stats.deferred += batch_stats.deferred;
-        stats.skipped += batch_stats.skipped;
+        stats.record_imported(batch_stats.merged);
+        stats.module.deferred += batch_stats.deferred;
+        stats.record_skipped(batch_stats.skipped);
         idx = end;
     }
 
@@ -243,7 +303,7 @@ async fn sync_favorite_collections(
     source_server_id: &str,
     import_cache: &MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
-    stats: &mut ModuleSummary,
+    stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<()> {
     // Separate BoxSet favorite query (safe against mixed-type Emby/Linlang query semantics).
     let favorites = source.user_favorite_boxset_ids(&user.source_user_id);
@@ -272,9 +332,9 @@ async fn sync_favorite_collections(
                 if let Some(collection_id) = target_collection_id {
                     collections::set_favorite(&state.db, user.target_user_id, collection_id, true)
                         .await?;
-                    stats.imported += 1;
+                    stats.record_imported(1);
                 } else {
-                    stats.skipped += 1;
+                    stats.record_skipped(1);
                 }
             }
         }
@@ -284,7 +344,7 @@ async fn sync_favorite_collections(
                 %error,
                 "Emby migration could not load user favorite collections"
             );
-            stats.failed += 1;
+            stats.record_failure();
         }
     }
 
@@ -306,14 +366,14 @@ async fn sync_single_playlist_for_user(
     replace_existing_playlists: bool,
     import_cache: &mut MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
-    stats: &mut ModuleSummary,
+    stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<bool> {
     if pl
         .media_type
         .as_deref()
         .is_some_and(|mt| mt.eq_ignore_ascii_case("Audio"))
     {
-        stats.skipped += 1;
+        stats.record_skipped(1);
         return Ok(true);
     }
 
@@ -325,7 +385,7 @@ async fn sync_single_playlist_for_user(
     )
     .await?;
     if existing.is_some() && !replace_existing_playlists {
-        stats.skipped += 1;
+        stats.record_skipped(1);
         return Ok(true);
     }
 
@@ -342,7 +402,7 @@ async fn sync_single_playlist_for_user(
                 %error,
                 "Emby migration could not fetch playlist items; preserving existing playlist"
             );
-            stats.failed += 1;
+            stats.record_failure();
             return Ok(true);
         }
     };
@@ -355,7 +415,7 @@ async fn sync_single_playlist_for_user(
         .collect();
     if descriptors.is_empty() && malformed_members == 0 && had_members {
         // Non-video (e.g., music/photo) playlist without explicit MediaType="Audio".
-        stats.skipped += 1;
+        stats.record_skipped(1);
         return Ok(true);
     }
     let providers =
@@ -370,7 +430,7 @@ async fn sync_single_playlist_for_user(
             %error,
             "Emby migration could not fetch parent series IDs for playlist; preserving existing playlist"
         );
-        stats.failed += 1;
+        stats.record_failure();
         return Ok(true);
     }
     let resolved = resolve_media_batch(
@@ -402,13 +462,13 @@ async fn sync_single_playlist_for_user(
             unresolved,
             "Refusing to overwrite existing playlist because some source items could not be resolved"
         );
-        stats.skipped += 1;
+        stats.record_skipped(1);
         return Ok(true);
     }
 
     // Avoid creating a brand-new empty playlist when every source item failed resolution.
     if existing.is_none() && (!descriptors.is_empty() || malformed_members > 0) && refs.is_empty() {
-        stats.skipped += 1;
+        stats.record_skipped(1);
         return Ok(true);
     }
 
@@ -428,14 +488,14 @@ async fn sync_single_playlist_for_user(
     match outcome {
         playlists::PlaylistUpsertOutcome::Created { deferred_count, .. }
         | playlists::PlaylistUpsertOutcome::Replaced { deferred_count, .. } => {
-            stats.imported += 1;
+            stats.record_imported(1);
             if deferred_count > 0 {
-                stats.deferred += 1;
+                stats.module.deferred += 1;
             }
         }
         playlists::PlaylistUpsertOutcome::SkippedExisting { .. }
         | playlists::PlaylistUpsertOutcome::PreservedIncomplete { .. } => {
-            stats.skipped += 1;
+            stats.record_skipped(1);
         }
     }
     Ok(true)
@@ -455,7 +515,7 @@ pub(super) async fn sync_playlists_for_user(
     replace_existing_playlists: bool,
     import_cache: &mut MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
-    stats: &mut ModuleSummary,
+    stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<()> {
     let query = source.user_playlists(&user.source_user_id);
     let Some(source_playlists) = until_cancelled(cancel_rx, query).await.transpose()? else {
@@ -593,7 +653,7 @@ pub(super) async fn sync_playback_history_for_user(
     source_tz_offset_minutes: Option<i32>,
     import_cache: &MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
-    stats: &mut ModuleSummary,
+    stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<()> {
     let tz_mins = source_tz_offset_minutes
         .unwrap_or_else(|| Local::now().offset().local_minus_utc() / 60)
@@ -625,13 +685,13 @@ pub(super) async fn sync_playback_history_for_user(
         let mut valid_rows: Vec<(SourcePlaybackHistoryRow, DateTime<Utc>)> = Vec::new();
         for row in rows {
             if normalize_raw_uid(&row.user_id) != norm_source_uid {
-                stats.skipped += 1;
+                stats.record_skipped(1);
                 continue;
             }
             let Some((_, started_at)) =
                 parse_local_playback_timestamp(&row.date, &row.time, tz_mins)
             else {
-                stats.skipped += 1;
+                stats.record_skipped(1);
                 continue;
             };
             valid_rows.push((row, started_at));
@@ -740,8 +800,7 @@ pub(super) async fn sync_playback_history_for_user(
                 &state.db, chunk,
             )
             .await?;
-            stats.imported += res.inserted + res.updated;
-            stats.skipped += res.conflict_skipped;
+            stats.record_playback_batch(&res);
             if res.conflict_skipped > 0 {
                 tracing::warn!(
                     user = %user.target_name,
@@ -759,6 +818,67 @@ pub(super) async fn sync_playback_history_for_user(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_during_next_playback_window_preserves_committed_batch() {
+        let mut progress = MigrationProgress::default();
+        let (shutdown, mut cancel_rx) = tokio::sync::watch::channel(None);
+        let sync = async {
+            let mut stats = UserSyncProgress::new(&mut progress, |s| &mut s.playback_history);
+            stats.record_playback_batch(&ImportPlaybackHistoryResult {
+                inserted: 3,
+                updated: 2,
+                conflict_skipped: 1,
+            });
+            let _ = shutdown.send_replace(Some(CancelReason::ServerShutdown));
+            let next = std::future::pending::<ImportPlaybackHistoryResult>().await;
+            stats.record_playback_batch(&next);
+            stats.finish(Ok(()))
+        };
+
+        assert!(until_cancelled(&mut cancel_rx, sync).await.is_none());
+        progress.cancel(CancelReason::ServerShutdown);
+        let history = &progress.summary.playback_history;
+        assert_eq!((history.imported, history.skipped), (5, 1));
+        assert_eq!((progress.imported, progress.skipped), (5, 1));
+        assert_eq!((progress.failed, progress.processed), (0, 0));
+    }
+
+    #[test]
+    fn user_sync_completion_reports_only_this_user_without_recounting() -> AppResult<()> {
+        let mut progress = MigrationProgress::default();
+        let mut first = UserSyncProgress::new(&mut progress, |s| &mut s.playlists);
+        first.record_imported(3);
+        first.record_skipped(2);
+        first.record_failure();
+        first.finish(Ok(()))?;
+
+        let mut second = UserSyncProgress::new(&mut progress, |s| &mut s.playlists);
+        second.record_imported(1);
+        second.module.deferred += 1;
+        second.record_skipped(1);
+        let delta = second.finish(Ok(()))?;
+        assert_eq!((delta.imported, delta.deferred), (1, 1));
+        assert_eq!((delta.skipped, delta.failed), (1, 0));
+        let playlists = &progress.summary.playlists;
+        assert_eq!((playlists.imported, playlists.deferred), (4, 1));
+        assert_eq!((playlists.skipped, playlists.failed), (3, 1));
+        assert_eq!(progress.imported, 4);
+        assert_eq!((progress.skipped, progress.failed), (3, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_user_sync_keeps_prior_writes_and_counts_the_error_once() {
+        let mut progress = MigrationProgress::default();
+        let mut stats = UserSyncProgress::new(&mut progress, |s| &mut s.user_data);
+        stats.record_imported(2);
+        let error = AppError::ValidationError("source unavailable".into());
+        assert!(stats.finish(Err(error)).is_err());
+        let data = &progress.summary.user_data;
+        assert_eq!((data.imported, data.failed), (2, 1));
+        assert_eq!((progress.imported, progress.failed), (2, 1));
+    }
 
     #[test]
     fn closed_date_windows_do_not_overlap_or_skip_days() -> Result<(), chrono::ParseError> {

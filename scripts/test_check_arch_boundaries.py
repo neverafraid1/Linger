@@ -7,6 +7,7 @@ import io
 import pathlib
 import sys
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -97,14 +98,14 @@ axum = []
         self.assert_violation(path, 1, "emby-app-manifest")
 
     def test_dockerfile_requires_each_crate_manifest_and_placeholder(self) -> None:
-        self.write("Cargo.toml", f'[workspace]\nmembers = ["{APP}", "crates/server", "tests"]')
+        self.write("Cargo.toml", f'[workspace]\nmembers = ["{APP}", "crates/server"]')
         self.assert_clean()  # A workspace without a Dockerfile has no cache layer.
         server = '''COPY crates/server/Cargo.toml crates/server/
 RUN mkdir -p crates/server/src && \\
     echo "fn main() {}" > crates/server/src/main.rs'''
         copy = f"COPY {APP}/Cargo.toml {APP}/"
         stub = f'RUN echo "pub fn placeholder() {{}}" > {APP}/src/lib.rs'
-        self.write(DOCKERFILE, f"{server}\n{copy}\n{stub}")
+        self.write(DOCKERFILE, f"{server}\n{copy}\n{stub}\nRUN cargo build")
         self.assert_clean()
 
         for missing, source in (
@@ -113,31 +114,83 @@ RUN mkdir -p crates/server/src && \\
             ("placeholder", f'{server}\n{copy}\n# {stub}\nRUN echo "> {APP}/src/lib.rs"'),
         ):
             with self.subTest(source=source):
-                self.write(DOCKERFILE, source)
+                self.write(DOCKERFILE, f"{source}\nRUN cargo build")
                 status, output = self.run_guard()
                 self.assertEqual(status, 1, output)
                 self.assertIn(f"{DOCKERFILE}:1: {DOCKER_RULE}: missing {missing}", output)
                 self.assertIn(APP, output)
                 self.assertIn("1 violations", output)
 
-        self.write(DOCKERFILE, server)
+        self.write(DOCKERFILE, f"{server}\nRUN cargo build")
         status, output = self.run_guard()
         self.assertEqual(status, 1, output)
         self.assertEqual(output.count(f": {DOCKER_RULE}: "), 2, output)
         self.assertIn(f"{APP}/Cargo.toml", output)
         self.assertIn(f"{APP}/src/lib.rs", output)
 
+    def test_dockerfile_requires_tests_manifest_and_integration_placeholder(self) -> None:
+        self.write("Cargo.toml", '[workspace]\nmembers = ["tests"]')
+        copy = "COPY tests/Cargo.toml tests/"
+        stub = 'echo "" > tests/integration.rs'
+        self.write(DOCKERFILE, f"{copy}\nRUN {stub} && cargo build")
+        self.assert_clean()
+        for missing, source in (
+            ("tests/Cargo.toml", f"RUN {stub} && cargo build"),
+            ("tests/integration.rs", f"{copy}\nRUN cargo build"),
+            ("tests/integration.rs", f"{copy}\nRUN cargo build && {stub}"),
+        ):
+            with self.subTest(source=source):
+                self.write(DOCKERFILE, source)
+                status, output = self.run_guard()
+                self.assertEqual(status, 1, output)
+                self.assertIn(f"{DOCKER_RULE}: missing", output)
+                self.assertIn(missing, output)
+                self.assertIn("1 violations", output)
+
+    def test_dockerfile_only_counts_copies_in_stage_before_first_build(self) -> None:
+        self.write("Cargo.toml", f'[workspace]\nmembers = ["{APP}"]')
+        copy = f"COPY {APP}/Cargo.toml {APP}/"
+        builder = f'FROM rust AS builder\nRUN echo "" > {APP}/src/lib.rs && cargo build'
+        for source in (
+            f"{builder}\n{copy}\nRUN cargo build --release",
+            f"{builder}\nFROM scratch AS runtime\n{copy}",
+            f"FROM node AS web-builder\n{copy}\n{builder}",
+        ):
+            with self.subTest(source=source):
+                self.write(DOCKERFILE, source)
+                status, output = self.run_guard()
+                self.assertEqual(status, 1, output)
+                self.assertIn(f"{DOCKER_RULE}: missing {copy}", output)
+                self.assertIn("1 violations", output)
+
+    def test_repository_dockerfile_covers_workspace_before_first_build(self) -> None:
+        root = self.guard.ROOT
+        self.assertTrue((root / DOCKERFILE).is_file())
+        workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+        self.assertEqual(list(self.guard.dockerfile_violations(root, workspace)), [])
+
+    def test_dockerfile_without_build_has_no_cache_stage(self) -> None:
+        self.write("Cargo.toml", f'[workspace]\nmembers = ["{APP}"]')
+        self.write(DOCKERFILE, f'''FROM rust AS builder
+COPY {APP}/Cargo.toml {APP}/
+RUN echo "" > {APP}/src/lib.rs
+# RUN cargo build
+RUN echo "cargo build"''')
+        self.assert_violation(DOCKERFILE, 1, DOCKER_RULE)
+
     def test_dockerfile_expands_workspace_globs_and_exclusions(self) -> None:
-        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\nexclude = ["crates/emby-db"]')
+        self.write("Cargo.toml", """[workspace]
+members = ["crates/*", "tools/*"]
+exclude = ["crates/emby-db"]""")
         cache = "\n".join(
             f"COPY {member}/Cargo.toml {member}/\n"
             f"RUN echo 'pub fn placeholder() {{}}' > {member}/src/lib.rs"
             for member in (APP, API)
         )
-        self.write(DOCKERFILE, cache)
+        self.write(DOCKERFILE, f"{cache}\nRUN cargo build")
         self.assert_clean()
-        self.write("crates/new/Cargo.toml", "[dependencies]")
-        self.write(DOCKERFILE, f"{cache}\nCOPY crates/new/Cargo.toml crates/new/")
+        self.write("tools/new/Cargo.toml", "[dependencies]")
+        self.write(DOCKERFILE, f"{cache}\nCOPY tools/new/Cargo.toml tools/new/\nRUN cargo build")
         self.assert_violation(DOCKERFILE, 1, DOCKER_RULE)
 
     def test_app_manifest_rejects_http_and_upper_layers(self) -> None:

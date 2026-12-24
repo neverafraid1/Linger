@@ -73,11 +73,9 @@ def dependencies(manifest: dict, inherited: dict):
                 yield (*prefix, table, name), package
 
 
-def workspace_crates(root: Path, patterns: list[str]):
+def workspace_members(root: Path, patterns: list[str]):
     for pattern in patterns:
         member = Path(pattern).as_posix()
-        if not member.startswith("crates/"):
-            continue
         if any(char in member for char in "*?["):
             for manifest in root.glob(f"{member}/Cargo.toml"):
                 yield manifest.parent.relative_to(root).as_posix()
@@ -85,11 +83,8 @@ def workspace_crates(root: Path, patterns: list[str]):
             yield member
 
 
-def dockerfile_violations(root: Path, workspace: dict):
-    path = root / "docker/Dockerfile"
-    if not path.is_file():
-        return
-
+def docker_cache_inputs(path: Path):
+    """Collect inputs from the stage running the first cargo build."""
     # Join Docker continuations before parsing shell redirections. A comment
     # or a quoted example of a stub must not satisfy the cache layer check.
     lines = path.read_text(encoding="utf-8").splitlines()
@@ -100,22 +95,46 @@ def dockerfile_violations(root: Path, workspace: dict):
         if len(fields) != 2:
             continue
         instruction, args = fields
-        if instruction.upper() == "COPY":
+        if instruction.upper() == "FROM":
+            copies.clear()
+            stubs.clear()
+        elif instruction.upper() == "COPY":
             copies.add(tuple(shlex.split(args)))
         elif instruction.upper() == "RUN":
             shell = shlex.shlex(args, posix=True, punctuation_chars=True)
             shell.whitespace_split = True
-            stubs.update(target for op, target in pairwise(shell) if op == ">")
+            # The final stubs and the first build can share one RUN.
+            for op, target in pairwise(shell):
+                if (op, target) == ("cargo", "build"):
+                    return copies, stubs
+                if op == ">":
+                    stubs.add(target)
+    return None
+
+
+def dockerfile_violations(root: Path, workspace: dict):
+    path = root / "docker/Dockerfile"
+    if not path.is_file():
+        return
 
     rule = "dockerfile-workspace-members"
-    members = set(workspace_crates(root, workspace.get("members", [])))
-    members.difference_update(workspace_crates(root, workspace.get("exclude", [])))
+    inputs = docker_cache_inputs(path)
+    if inputs is None:
+        yield path, 1, rule, "missing cargo build for dependency cache"
+        return
+    copies, stubs = inputs
+    members = set(workspace_members(root, workspace.get("members", [])))
+    members.difference_update(workspace_members(root, workspace.get("exclude", [])))
     for member in sorted(members):
         manifest = (f"{member}/Cargo.toml", f"{member}/")
         if manifest not in copies:
-            yield path, 1, rule, f"missing COPY {manifest[0]} {manifest[1]}"
-        if not stubs.intersection({f"{member}/src/lib.rs", f"{member}/src/main.rs"}):
-            yield path, 1, rule, f"missing placeholder for {member}/src/lib.rs or main.rs"
+            yield path, 1, rule, f"missing COPY {manifest[0]} {manifest[1]} before first cargo build"
+        targets = [f"{member}/src/lib.rs", f"{member}/src/main.rs"]
+        if member == "tests":
+            targets = ["tests/integration.rs"]
+        if stubs.isdisjoint(targets):
+            expected = " or ".join(targets)
+            yield path, 1, rule, f"missing placeholder for {expected} before first cargo build"
 
 
 def manifest_violations(root: Path):

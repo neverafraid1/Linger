@@ -5,6 +5,7 @@ use emby_core::error::{AppError, AppResult};
 use emby_core::state::{AppState, FsEvent, FsEventKind};
 use serde_json::{Value, json};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use tokio::sync::{mpsc, watch};
 
 pub const REFRESH_LIBRARY_TASK_KEY: &str = "RefreshLibrary";
 pub const INTRO_MARKERS_TASK_KEY: &str = "markers";
@@ -305,84 +306,48 @@ async fn start_returning_key(pool: &PgPool, id: &str) -> AppResult<StartTaskKeyR
     })
 }
 
-/// Send an already-claimed scheduled task (`state = 'Running'`) onto the task
-/// runner channel, rolling the persisted row back via [`finish_by_key`] if the
-/// channel is closed so the task never strands in `Running`.
-pub async fn enqueue_claimed_task(state: &AppState, key: &str) -> AppResult<()> {
-    state.track_claimed_task(key);
-    let mut shutdown = state.subscribe_job_shutdown();
-    let event = FsEvent {
-        library_id: None,
-        path: std::path::PathBuf::from("/"),
-        kind: FsEventKind::RunScheduledTask {
-            key: key.to_string(),
-        },
-    };
-    let sent = tokio::select! {
+async fn reserve_task_slot<'a>(
+    state: &'a AppState,
+    shutdown: &mut watch::Receiver<bool>,
+) -> AppResult<Option<mpsc::Permit<'a, FsEvent>>> {
+    tokio::select! {
         biased;
-        // Shutdown takes queued claims directly, even if this channel is full.
-        _ = shutdown.wait_for(|&stopping| stopping) => return Ok(()),
-        sent = state.fs_event_tx.send(event) => sent,
-    };
-    if sent.is_err() {
-        let Some(_claim) = state.take_claimed_task(key) else {
-            return Ok(());
-        };
-        match finish_by_key(
-            &state.db,
-            key,
-            Some("Scheduled task worker is unavailable."),
-        )
-        .await
-        {
-            Ok(Some(completion)) => {
-                state.emit_webhook(emby_core::webhook::WebhookEvent::ScheduledTask {
-                    kind: match completion.status {
-                        TaskCompletionStatus::Completed => {
-                            emby_core::webhook::TaskWebhookKind::Completed
-                        }
-                        TaskCompletionStatus::Failed => emby_core::webhook::TaskWebhookKind::Failed,
-                        TaskCompletionStatus::Cancelled => {
-                            emby_core::webhook::TaskWebhookKind::Cancelled
-                        }
-                    },
-                    task_id: completion.id,
-                    task_name: completion.name,
-                    task_key: completion.key,
-                    error_message: completion.error_message,
-                });
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(task_key = %key, %error, "Cannot record scheduled task enqueue failure");
-            }
-        }
-        state.notify_scheduled_tasks();
-        return Err(AppError::InternalError(
-            "Scheduled task worker is unavailable".into(),
-        ));
+        _ = shutdown.wait_for(|&stopping| stopping) => Ok(None),
+        permit = state.fs_event_tx.reserve() => permit.map(Some).map_err(|_| {
+            AppError::InternalError("Scheduled task worker is unavailable".into())
+        }),
     }
-    Ok(())
 }
 
-/// Atomically ensure built-in tasks exist, claim the task row as `Running`
-/// (`UPDATE ... RETURNING key`), and enqueue it onto the runner with automatic
-/// rollback if enqueue fails.
+// No suspension point between a successful claim and publishing its event.
+fn enqueue_claimed_task(state: &AppState, key: String, permit: mpsc::Permit<'_, FsEvent>) {
+    state.track_claimed_task(&key);
+    permit.send(FsEvent {
+        library_id: None,
+        path: std::path::PathBuf::from("/"),
+        kind: FsEventKind::RunScheduledTask { key },
+    });
+}
+
+/// Wait for queue capacity before a manual start can change the task state.
 pub async fn dispatch_by_id(state: &AppState, id: &str) -> AppResult<StartTaskResult> {
+    let mut shutdown = state.subscribe_job_shutdown();
+    let stopping = || AppError::ServiceUnavailable("Server is shutting down".into());
+    let permit = reserve_task_slot(state, &mut shutdown)
+        .await?
+        .ok_or_else(stopping)?;
     ensure_builtin_tasks(&state.db).await?;
     // Cover the claim query until enqueue installs the per-key guard.
     let _claiming = state.track_active_job();
-    if *state.subscribe_job_shutdown().borrow() {
-        return Err(AppError::ServiceUnavailable(
-            "Server is shutting down".into(),
-        ));
+    if *shutdown.borrow() {
+        return Err(stopping());
     }
     let key = match start_returning_key(&state.db, id).await? {
         StartTaskKeyResult::Started(key) => key,
         StartTaskKeyResult::NotFound => return Ok(StartTaskResult::NotFound),
         StartTaskKeyResult::NotIdle => return Ok(StartTaskResult::NotIdle),
     };
-    enqueue_claimed_task(state, &key).await?;
+    enqueue_claimed_task(state, key, permit);
     Ok(StartTaskResult::Started)
 }
 
@@ -633,16 +598,41 @@ pub async fn recover_interrupted_tasks(pool: &PgPool) -> AppResult<()> {
     Ok(())
 }
 
-pub async fn take_due_tasks(
+/// Claim at most one batch of due tasks, with a reserved slot for every row.
+pub async fn dispatch_due_tasks(
+    state: &AppState,
+    shutdown: &mut watch::Receiver<bool>,
+) -> AppResult<()> {
+    let Some(first) = reserve_task_slot(state, shutdown).await? else {
+        return Ok(());
+    };
+    // Never wait for additional capacity while holding a slot. The next
+    // scheduler pass picks up any remaining due rows.
+    let mut permits = vec![first];
+    while permits.len() < BUILTIN_TASKS.len()
+        && let Ok(permit) = state.fs_event_tx.try_reserve()
+    {
+        permits.push(permit);
+    }
+    let _claiming = state.track_active_job();
+    let keys = take_due_tasks(&state.db, shutdown, permits.len() as i64).await?;
+    for (key, permit) in keys.into_iter().zip(permits) {
+        enqueue_claimed_task(state, key, permit);
+    }
+    Ok(())
+}
+
+async fn take_due_tasks(
     pool: &PgPool,
-    shutdown: &mut tokio::sync::watch::Receiver<bool>,
-) -> AppResult<Vec<ScheduledTaskRow>> {
+    shutdown: &mut watch::Receiver<bool>,
+    limit: i64,
+) -> AppResult<Vec<String>> {
     // Dropping an autocommit UPDATE could leave Running rows without their
     // returned keys. Allow shutdown to roll back only before COMMIT begins.
     let (tx, started) = tokio::select! {
         biased;
         _ = shutdown.wait_for(|&stopping| stopping) => return Ok(Vec::new()),
-        result = claim_due_tasks(pool) => result?,
+        result = claim_due_tasks(pool, limit) => result?,
     };
     tx.commit().await?;
     Ok(started)
@@ -650,26 +640,25 @@ pub async fn take_due_tasks(
 
 async fn claim_due_tasks(
     pool: &PgPool,
-) -> AppResult<(Transaction<'static, Postgres>, Vec<ScheduledTaskRow>)> {
+    limit: i64,
+) -> AppResult<(Transaction<'static, Postgres>, Vec<String>)> {
     let mut tx = pool.begin().await?;
-    // Claim all currently due idle tasks in one atomic statement so a transient
-    // database error mid-loop can never strand earlier claimed tasks in Running.
-    let started: Vec<ScheduledTaskRow> = sqlx::query_as(
+    let started = sqlx::query_scalar(
         r#"WITH claimed AS (
                SELECT id
                FROM scheduled_tasks
                WHERE state = 'Idle' AND next_run_at <= NOW()
                ORDER BY next_run_at, id
+               LIMIT $1
                FOR UPDATE SKIP LOCKED
            )
            UPDATE scheduled_tasks target
            SET state = 'Running', current_progress = 0, started_at = NOW(), next_run_at = NULL
            FROM claimed
            WHERE target.id = claimed.id
-           RETURNING target.id, target.key, target.name, target.description, target.category,
-                     target.state, target.current_progress, target.last_execution_result,
-                     target.triggers, target.is_hidden, target.started_at, target.next_run_at"#,
+           RETURNING target.key"#,
     )
+    .bind(limit)
     .fetch_all(&mut *tx)
     .await?;
     Ok((tx, started))
@@ -818,7 +807,7 @@ mod tests {
         let pool = PgPool::connect_lazy("postgres://localhost:1/unused")?;
         pool.close().await;
         let (_tx, mut shutdown) = tokio::sync::watch::channel(true);
-        assert!(take_due_tasks(&pool, &mut shutdown).await?.is_empty());
+        assert!(take_due_tasks(&pool, &mut shutdown, 1).await?.is_empty());
         Ok(())
     }
 

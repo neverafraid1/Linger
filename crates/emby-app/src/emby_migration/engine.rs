@@ -2045,27 +2045,14 @@ async fn begin_user_sync_step(
 
 async fn finish_user_sync_step(
     reporter: &mut ProgressReporter<'_>,
-    select_summary: impl FnOnce(&mut MigrationSummary) -> &mut ModuleSummary,
     user_name: &str,
-    stats: &ModuleSummary,
     result: AppResult<String>,
     err_label: &str,
     warn_msg: &str,
 ) {
-    reporter.progress.imported += stats.imported;
-    reporter.progress.skipped += stats.skipped;
-    reporter.progress.failed += stats.failed;
-    let summary = select_summary(&mut reporter.progress.summary);
-    summary.imported += stats.imported;
-    summary.linked += stats.linked;
-    summary.deferred += stats.deferred;
-    summary.skipped += stats.skipped;
-    summary.failed += stats.failed;
     match result {
         Ok(ok_message) => reporter.progress.message = ok_message,
         Err(error) => {
-            reporter.progress.failed += 1;
-            summary.failed += 1;
             reporter.progress.message = format!("用户 {user_name} {err_label}：{error}");
             tracing::warn!(user = %user_name, %error, "{warn_msg}");
         }
@@ -2100,7 +2087,7 @@ async fn run_user_sync_stages(
                 format!("正在同步观影记录与收藏：{}", user.target_name),
             )
             .await;
-            let mut stats = ModuleSummary::default();
+            let mut stats = UserSyncProgress::new(&mut reporter.progress, |s| &mut s.user_data);
             let sync_res = sync_user_data_for_user(
                 state,
                 source,
@@ -2116,12 +2103,11 @@ async fn run_user_sync_stages(
             if is_cancelled(cancel_rx) {
                 return;
             }
+            let result = stats.finish(sync_res);
             finish_user_sync_step(
                 reporter,
-                |s| &mut s.user_data,
                 &user.target_name,
-                &stats,
-                sync_res.map(|()| {
+                result.map(|stats| {
                     format!(
                         "观影状态已同步（{}）：合并 {}，待后续匹配 {}，跳过 {}",
                         user.target_name, stats.imported, stats.deferred, stats.skipped
@@ -2147,7 +2133,7 @@ async fn run_user_sync_stages(
                 format!("正在同步播放列表：{}", user.target_name),
             )
             .await;
-            let mut stats = ModuleSummary::default();
+            let mut stats = UserSyncProgress::new(&mut reporter.progress, |s| &mut s.playlists);
             let sync_res = sync_playlists_for_user(
                 state,
                 source,
@@ -2164,12 +2150,11 @@ async fn run_user_sync_stages(
             if is_cancelled(cancel_rx) {
                 return;
             }
+            let result = stats.finish(sync_res);
             finish_user_sync_step(
                 reporter,
-                |s| &mut s.playlists,
                 &user.target_name,
-                &stats,
-                sync_res.map(|()| {
+                result.map(|stats| {
                     format!(
                         "播放列表已同步（{}）：成功 {}，跳过 {}，失败 {}",
                         user.target_name, stats.imported, stats.skipped, stats.failed
@@ -2196,7 +2181,8 @@ async fn run_user_sync_stages(
                 format!("正在导入播放统计历史：{}", user.target_name),
             )
             .await;
-            let mut stats = ModuleSummary::default();
+            let mut stats =
+                UserSyncProgress::new(&mut reporter.progress, |s| &mut s.playback_history);
             let sync_res = sync_playback_history_for_user(
                 state,
                 source,
@@ -2212,12 +2198,11 @@ async fn run_user_sync_stages(
             if is_cancelled(cancel_rx) {
                 return;
             }
+            let result = stats.finish(sync_res);
             finish_user_sync_step(
                 reporter,
-                |s| &mut s.playback_history,
                 &user.target_name,
-                &stats,
-                sync_res.map(|()| {
+                result.map(|stats| {
                     format!(
                         "播放统计历史已导入（{}）：写入/更新 {}，跳过 {}",
                         user.target_name, stats.imported, stats.skipped

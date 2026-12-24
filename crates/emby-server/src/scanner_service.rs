@@ -261,7 +261,16 @@ where
         return;
     };
     tokio::spawn(async move {
-        let outcome = run_scheduled_worker(&key, task_fut, &mut claim.cancel_rx).await;
+        let mut shutdown_rx = state.subscribe_job_shutdown();
+        let outcome = run_scheduled_worker(
+            &key,
+            task_fut,
+            &mut claim.cancel_rx,
+            &mut shutdown_rx,
+            tokio::time::sleep,
+        )
+        .await;
+        // The first cancellation determines the persisted reason and webhook.
         let reason = *claim.cancel_rx.borrow();
         finish_scheduled_task(&state, &key, outcome, reason).await;
         drop(claim);
@@ -286,30 +295,40 @@ pub(crate) fn cancel_queued_scheduled_tasks(state: &AppState) {
     }
 }
 
-async fn run_scheduled_worker<F>(
+const SCHEDULED_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+async fn run_scheduled_worker<F, S>(
     key: &str,
     task_fut: F,
     cancel_rx: &mut watch::Receiver<Option<CancelReason>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    sleep: impl FnOnce(Duration) -> S,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    S: std::future::Future<Output = ()>,
 {
     if cancel_rx.borrow().is_some() {
         return Ok(());
     }
     let mut handle = tokio::spawn(task_fut);
+    let force_abort = async {
+        let _ = cancel_rx.changed().await;
+        // A manual cancellation still needs to refresh counts and invalidate
+        // caches. Only shutdown puts a deadline on that cooperative cleanup.
+        if *cancel_rx.borrow() == Some(CancelReason::UserRequested) {
+            let _ = shutdown_rx.wait_for(|&stopping| stopping).await;
+        }
+        sleep(SCHEDULED_TASK_SHUTDOWN_GRACE).await;
+    };
     let result = tokio::select! {
         biased;
-        _ = cancel_rx.changed() => {
-            // Allow cooperative cleanup, but reserve most of the shutdown window
-            // for the terminal write even when a worker is blocked on I/O.
-            if tokio::time::timeout(Duration::from_secs(1), &mut handle).await.is_err() {
-                handle.abort();
-                let _ = handle.await;
-            }
+        result = &mut handle => result,
+        _ = force_abort => {
+            handle.abort();
+            let _ = handle.await;
             return Ok(());
         }
-        result = &mut handle => result,
     };
     result.map_err(|join_err| {
         let msg = if join_err.is_panic() {
@@ -3355,6 +3374,71 @@ pub(crate) async fn remove_orphaned_tv_hierarchy(
 mod tests {
     use super::*;
     use crate::tests::{mount_movie_paths, mount_test_state, seed_mount_test_library_and_movies};
+
+    #[tokio::test]
+    async fn scheduled_cleanup_has_a_deadline_only_after_shutdown() -> anyhow::Result<()> {
+        use emby_core::jobs::JobCancellationRegistry;
+        use futures_util::poll;
+
+        let key = tasks::REFRESH_LIBRARY_TASK_KEY;
+        for (reason, shutdown_at) in [
+            (CancelReason::UserRequested, None),
+            (CancelReason::ServerShutdown, Some(Duration::ZERO)),
+            (CancelReason::UserRequested, Some(Duration::from_secs(2))),
+        ] {
+            let jobs = JobCancellationRegistry::new();
+            let (mut cancel_rx, _guard) = jobs.register(key);
+            let first_reason = cancel_rx.clone();
+            let mut shutdown_rx = jobs.subscribe_shutdown();
+            // Drive both timers with one virtual clock, without wall-clock sleeps.
+            let (clock, mut now) = watch::channel(Duration::ZERO);
+            let mut worker_clock = now.clone();
+            let mut worker_cancel = cancel_rx.clone();
+            let (cleaning, started) = oneshot::channel();
+            let (cleaned, completed) = oneshot::channel();
+            let cleanup_time = Duration::from_secs(4);
+            let worker = async move {
+                let _ = worker_cancel.wait_for(Option::is_some).await;
+                let _ = cleaning.send(());
+                let _ = worker_clock.wait_for(|&time| time >= cleanup_time).await;
+                let _ = cleaned.send(());
+                Ok(())
+            };
+            let sleep = |delay: Duration| {
+                assert_eq!(shutdown_at, Some(*now.borrow()));
+                assert_eq!(delay, Duration::from_secs(1));
+                let deadline = *now.borrow() + delay;
+                async move {
+                    let _ = now.wait_for(|&time| time >= deadline).await;
+                }
+            };
+            let supervisor =
+                run_scheduled_worker(key, worker, &mut cancel_rx, &mut shutdown_rx, sleep);
+            tokio::pin!(supervisor);
+            assert!(poll!(&mut supervisor).is_pending());
+            assert!(jobs.cancel(key, reason));
+            assert!(poll!(&mut supervisor).is_pending());
+            started.await?;
+
+            if let Some(at) = shutdown_at {
+                clock.send_replace(at);
+                jobs.cancel_all(CancelReason::ServerShutdown);
+                assert!(poll!(&mut supervisor).is_pending());
+                clock.send_replace(at + Duration::from_millis(999));
+                assert!(poll!(&mut supervisor).is_pending());
+                clock.send_replace(at + Duration::from_secs(1));
+            } else {
+                clock.send_replace(Duration::from_secs(2));
+                assert!(poll!(&mut supervisor).is_pending());
+                clock.send_replace(cleanup_time);
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(1), supervisor).await?;
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(completed.await.is_ok(), shutdown_at.is_none());
+            assert_eq!(*first_reason.borrow(), Some(reason));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cancelled_global_refresh_still_scans_coalesced_filesystem_work() {

@@ -2219,29 +2219,138 @@ async fn shutdown_waits_for_scheduler_and_final_webhook_before_flushing() -> any
     Ok(())
 }
 
+// Startup recovery and due-task claims scan the whole table. Keep these tests
+// isolated from other concurrent tests with a session-local copy of its schema.
+async fn scheduled_task_test_state() -> anyhow::Result<(AppState, mpsc::Receiver<FsEvent>)> {
+    let (url, _) = disposable_test_pool().await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query(
+                    "CREATE TEMP TABLE scheduled_tasks (LIKE public.scheduled_tasks INCLUDING ALL)",
+                )
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    let config = server_test_config(Path::new("."), url);
+    let (tx, events) = mpsc::channel(1);
+    let (state, _, _) = AppState::new(pool, config, tx, None);
+    Ok((state, events))
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 database"]
+async fn dropped_manual_dispatch_on_full_queue_leaves_task_idle() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use emby_db::repo::tasks;
+
+    let (state, mut events) = scheduled_task_test_state().await?;
+    tasks::ensure_builtin_tasks(&state.db).await?;
+    let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+    for release_slot in [false, true] {
+        state.fs_event_tx.try_send(FsEvent {
+            library_id: None,
+            path: PathBuf::from("/"),
+            kind: emby_core::state::FsEventKind::ManualRefresh,
+        })?;
+        let mut dispatch = Box::pin(tasks::dispatch_by_id(&state, id));
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        if release_slot {
+            // Confirm the pending future was waiting on the channel. A freed
+            // slot goes directly to the waiter until it is polled or dropped.
+            events.try_recv()?;
+            assert_eq!(state.fs_event_tx.capacity(), 0);
+        }
+        drop(dispatch);
+        if !release_slot {
+            events.try_recv()?;
+        }
+        assert_eq!(state.fs_event_tx.capacity(), 1);
+        let row = tasks::get_by_id(&state.db, id)
+            .await?
+            .context("missing task")?;
+        assert_eq!(row.state, "Idle");
+        assert!(row.started_at.is_none());
+        assert!(state.claimed_task_keys().is_empty());
+        assert!(!state.cancel_running_task(&row.key));
+        assert!(state.wait_for_active_jobs(Duration::ZERO).await);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL 18 database"]
+async fn startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots()
+-> anyhow::Result<()> {
+    use anyhow::Context;
+    use emby_core::state::FsEventKind;
+    use emby_db::repo::tasks;
+
+    let (state, mut events) = scheduled_task_test_state().await?;
+    sqlx::query(
+        r#"INSERT INTO scheduled_tasks (id, key, name, state, started_at, triggers)
+           SELECT key, key, key, state, NOW(), '[{"Type":"StartupTrigger"}]'::jsonb
+           FROM (VALUES ('a', 'Running'), ('b', 'Cancelling')) AS jobs(key, state)"#,
+    )
+    .execute(&state.db)
+    .await?;
+    initialize_scheduled_tasks(&state.db).await?;
+    assert!(
+        tasks::get_by_key(&state.db, tasks::REFRESH_LIBRARY_TASK_KEY)
+            .await?
+            .is_some()
+    );
+    for key in ["a", "b"] {
+        let row = tasks::get_by_key(&state.db, key)
+            .await?
+            .context("missing task")?;
+        assert_eq!(row.state, "Idle");
+        assert!(row.next_run_at.is_some());
+        let result = row.last_execution_result.context("missing result")?;
+        assert_eq!(result["Status"], "Cancelled");
+    }
+
+    let (_stop, mut shutdown) = watch::channel(false);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tasks::dispatch_due_tasks(&state, &mut shutdown),
+    )
+    .await??;
+    let FsEventKind::RunScheduledTask { key } = events.try_recv()?.kind else {
+        anyhow::bail!("expected a scheduled task");
+    };
+    assert_eq!(state.claimed_task_keys(), vec![key.clone()]);
+    for id in ["a", "b"] {
+        let row = tasks::get_by_id(&state.db, id)
+            .await?
+            .context("missing task")?;
+        assert_eq!(row.state, if id == key { "Running" } else { "Idle" });
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "Requires a disposable PostgreSQL 18 database"]
 async fn shutdown_settles_claims_still_in_the_event_queue() -> anyhow::Result<()> {
     use anyhow::Context;
     use emby_db::repo::tasks;
 
-    let (_temp, mut state) = mount_test_state().await?;
-    let (tx, mut events) = mpsc::channel(1);
-    state.fs_event_tx = tx;
-    let key = format!("queued-test-{}", uuid::Uuid::new_v4());
-    sqlx::query(
-        "INSERT INTO scheduled_tasks (id, name, key, state, started_at)
-         VALUES ($1, 'Queued task', $1, 'Running', NOW())",
-    )
-    .bind(&key)
-    .execute(&state.db)
-    .await?;
-    tasks::enqueue_claimed_task(&state, &key).await?;
+    let (state, mut events) = scheduled_task_test_state().await?;
+    let key = tasks::REFRESH_RECENT_EPISODES_TASK_KEY;
+    assert!(matches!(
+        tasks::dispatch_by_id(&state, tasks::REFRESH_RECENT_EPISODES_TASK_ID).await?,
+        tasks::StartTaskResult::Started
+    ));
     assert!(!state.wait_for_active_jobs(Duration::ZERO).await);
     assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 1);
     cancel_queued_scheduled_tasks(&state);
     assert!(state.wait_for_active_jobs(Duration::from_secs(3)).await);
-    let task = tasks::get_by_key(&state.db, &key)
+    let task = tasks::get_by_key(&state.db, key)
         .await?
         .context("missing task")?;
     assert_eq!(task.state, "Idle");
@@ -2253,11 +2362,7 @@ async fn shutdown_settles_claims_still_in_the_event_queue() -> anyhow::Result<()
             .is_some_and(|s| s.starts_with("SERVER_SHUTDOWN:"))
     );
     assert!(events.try_recv().is_ok());
-    assert!(state.take_claimed_task(&key).is_none());
-    sqlx::query("DELETE FROM scheduled_tasks WHERE key = $1")
-        .bind(&key)
-        .execute(&state.db)
-        .await?;
+    assert!(state.take_claimed_task(key).is_none());
     Ok(())
 }
 
@@ -2269,23 +2374,26 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
     use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
     use emby_db::repo::tasks;
 
-    let (_temp, state) = mount_test_state().await?;
-    let (tx, mut events) = mpsc::channel(8);
-    let state = state.with_webhook_sender(tx);
-    for reason in [CancelReason::UserRequested, CancelReason::ServerShutdown] {
-        let key = format!("shutdown-test-{}", uuid::Uuid::new_v4());
-        sqlx::query(
-            "INSERT INTO scheduled_tasks (id, name, key, state, started_at)
-             VALUES ($1, 'Cancellation test', $1, 'Running', NOW())",
-        )
-        .bind(&key)
-        .execute(&state.db)
-        .await?;
+    for (reason, shutdown_after_cancel) in [
+        (CancelReason::UserRequested, false),
+        (CancelReason::UserRequested, true),
+        (CancelReason::ServerShutdown, false),
+    ] {
+        let (state, mut queue) = scheduled_task_test_state().await?;
+        let (tx, mut events) = mpsc::channel(8);
+        let state = state.with_webhook_sender(tx);
+        let id = tasks::REFRESH_RECENT_EPISODES_TASK_ID;
+        assert!(matches!(
+            tasks::dispatch_by_id(&state, id).await?,
+            tasks::StartTaskResult::Started
+        ));
+        let emby_core::state::FsEventKind::RunScheduledTask { key } = queue.try_recv()?.kind else {
+            anyhow::bail!("expected a scheduled task");
+        };
 
         let (started, ready) = tokio::sync::oneshot::channel();
         let worker = state.clone();
         let worker_key = key.clone();
-        state.track_claimed_task(&key);
         spawn_supervised_scheduled_task(state.clone(), key.clone(), async move {
             let (mut rx, _guard) = worker.register_task_cancellation(worker_key);
             let _ = started.send(());
@@ -2297,10 +2405,13 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
         match reason {
             CancelReason::UserRequested => {
                 assert!(matches!(
-                    tasks::request_cancel(&state.db, &key).await?,
+                    tasks::request_cancel(&state.db, id).await?,
                     tasks::CancelTaskResult::CancelRequested(_)
                 ));
                 assert!(state.cancel_running_task(&key));
+                if shutdown_after_cancel {
+                    assert_eq!(state.cancel_all_jobs(CancelReason::ServerShutdown), 0);
+                }
             }
             CancelReason::ServerShutdown => assert_eq!(state.cancel_all_jobs(reason), 1),
         }
@@ -2333,10 +2444,6 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
             }
         }
         assert!(events.is_empty());
-        sqlx::query("DELETE FROM scheduled_tasks WHERE id = $1")
-            .bind(&key)
-            .execute(&state.db)
-            .await?;
     }
     Ok(())
 }
