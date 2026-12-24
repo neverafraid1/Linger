@@ -852,6 +852,76 @@ async fn resolve_strm_target_if_applicable(target_path: &Path) -> Option<String>
     })
 }
 
+fn build_migrated_metadata(
+    source_item: &Value,
+    source_server_id: &str,
+    name: String,
+) -> items::MediaItemInsert {
+    let array_field_or_empty = |key: &str| {
+        source_item
+            .get(key)
+            .filter(|value| value.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([]))
+    };
+    items::MediaItemInsert {
+        sort_name: string_field(source_item, "SortName").or_else(|| Some(name.to_lowercase())),
+        name,
+        original_title: string_field(source_item, "OriginalTitle"),
+        production_year: i32_field(source_item, "ProductionYear"),
+        community_rating: f32_field(source_item, "CommunityRating"),
+        official_rating: string_field(source_item, "OfficialRating"),
+        date_created: date_field(source_item, "DateCreated").unwrap_or_else(Utc::now),
+        date_modified: Some(Utc::now()),
+        premiere_date: date_field(source_item, "PremiereDate"),
+        end_date: date_field(source_item, "EndDate"),
+        overview: string_field(source_item, "Overview"),
+        tagline: extract_tagline(source_item),
+        provider_ids: source_item
+            .get("ProviderIds")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        genres: array_field_or_empty("Genres"),
+        studios: array_field_or_empty("Studios"),
+        tags: array_field_or_empty("Tags"),
+        external_urls: array_field_or_empty("ExternalUrls"),
+        remote_trailers: array_field_or_empty("RemoteTrailers"),
+        locked_fields: array_field_or_empty("LockedFields"),
+        extra_data: Value::Object(build_item_extra_data(source_item, source_server_id)),
+        ..items::MediaItemInsert::empty_json_defaults()
+    }
+}
+
+fn build_prefetched_hierarchy_insert(
+    library_id: i64,
+    source_item: &Value,
+    source_server_id: &str,
+    path: Option<String>,
+    series_id: Option<i64>,
+    season_number: Option<i32>,
+    fallback_name: &str,
+) -> items::MediaItemInsert {
+    let name = string_field(source_item, "Name").unwrap_or_else(|| fallback_name.to_owned());
+    let item_type = if series_id.is_some() {
+        "Season"
+    } else {
+        "Series"
+    };
+    items::MediaItemInsert {
+        library_id,
+        item_type: item_type.into(),
+        is_folder: true,
+        is_synthetic: true,
+        parent_id: series_id,
+        series_id,
+        index_number: i32_field(source_item, "IndexNumber").or(season_number),
+        path,
+        run_time_ticks: i64_field(source_item, "RunTimeTicks"),
+        ..build_migrated_metadata(source_item, source_server_id, name)
+    }
+}
+
 fn synthetic_folder_defaults(library_id: i64) -> items::MediaItemInsert {
     items::MediaItemInsert {
         library_id,
@@ -860,6 +930,48 @@ fn synthetic_folder_defaults(library_id: i64) -> items::MediaItemInsert {
         is_synthetic: true,
         ..items::MediaItemInsert::empty_json_defaults()
     }
+}
+
+async fn match_direct_series(
+    state: &AppState,
+    library_id: i64,
+    source_server_id: &str,
+    source_series_id: Option<&str>,
+    insert_path: &mut Option<String>,
+) -> AppResult<Option<i64>> {
+    if let Some(id) = source_series_id {
+        let candidates =
+            items::version_candidates_by_emby_import(&state.db, source_server_id, &[id.to_owned()])
+                .await?;
+        if let Some(existing) = candidates.get(id).and_then(|list| {
+            list.iter()
+                .find(|c| c.library_id == library_id && c.media_type == "Series")
+        }) {
+            return Ok(Some(existing.version_id));
+        }
+    }
+    let Some(path) = insert_path.as_deref() else {
+        return Ok(None);
+    };
+    if let Some(existing) =
+        items::find_synthetic_series_by_path(&state.db, library_id, path).await?
+    {
+        let marker = existing
+            .extra_data
+            .get("LinlangEmbyImport")
+            .and_then(|m| m.get("ItemId"))
+            .and_then(Value::as_str);
+        if marker.is_none() || marker == source_series_id {
+            return Ok(Some(existing.id));
+        }
+        *insert_path = None;
+    } else if items::get_by_path_in_library(&state.db, library_id, path)
+        .await?
+        .is_some()
+    {
+        *insert_path = None;
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -893,48 +1005,33 @@ async fn ensure_direct_episode_hierarchy(
     {
         sid
     } else {
-        let mut matched_series = None;
-        if let Some(src_sid) = source_series_id.as_deref() {
-            let candidates = items::version_candidates_by_emby_import(
-                &state.db,
-                source_server_id,
-                &[src_sid.to_owned()],
-            )
-            .await?;
-            matched_series = candidates
-                .get(src_sid)
-                .and_then(|list| {
-                    list.iter()
-                        .find(|c| c.library_id == library_id && c.media_type == "Series")
-                })
-                .map(|c| c.version_id);
-        }
-        let mut insert_series_path = series_folder_path.clone();
-        if matched_series.is_none()
-            && let Some(path) = insert_series_path.as_deref()
-        {
-            if let Some(existing_series) =
-                items::find_synthetic_series_by_path(&state.db, library_id, path).await?
-            {
-                let existing_src_id = existing_series
-                    .extra_data
-                    .get("LinlangEmbyImport")
-                    .and_then(|m| m.get("ItemId"))
-                    .and_then(Value::as_str);
-                if existing_src_id.is_none() || existing_src_id == source_series_id.as_deref() {
-                    matched_series = Some(existing_series.id);
-                } else {
-                    insert_series_path = None;
-                }
-            } else if items::get_by_path_in_library(&state.db, library_id, path)
-                .await?
-                .is_some()
-            {
-                insert_series_path = None;
-            }
-        }
+        let mut insert_series_path = series_folder_path;
+        let matched_series = match_direct_series(
+            state,
+            library_id,
+            source_server_id,
+            source_series_id.as_deref(),
+            &mut insert_series_path,
+        )
+        .await?;
         let series_id = if let Some(id) = matched_series {
             id
+        } else if let Some(series) = source_series_id
+            .as_ref()
+            .and_then(|id| context.source_series_items.get(id))
+        {
+            // Episodes derive their initial key from the locked parent providers.
+            let row = build_prefetched_hierarchy_insert(
+                library_id,
+                series,
+                source_server_id,
+                insert_series_path,
+                None,
+                None,
+                &series_name,
+            );
+            let (surviving_version_id, _) = items::insert_migrated_item(&state.db, &row).await?;
+            surviving_version_id
         } else {
             let mut extra = Map::new();
             if let Some(src_sid) = source_series_id.as_deref() {
@@ -961,18 +1058,18 @@ async fn ensure_direct_episode_hierarchy(
         series_id
     };
 
-    let cached_season = source_parent_id
+    let source_season_id = source_parent_id
         .as_deref()
-        .filter(|pid| source_series_id.as_deref() != Some(*pid))
-        .and_then(|pid| context.source_season_targets.get(pid).copied())
+        .filter(|pid| source_series_id.as_deref() != Some(*pid));
+    let season_key = source_series_id.map(|id| (id, season_number));
+    let cached_season = source_season_id
+        .and_then(|id| context.source_season_targets.get(id))
         .or_else(|| {
-            source_series_id.as_ref().and_then(|sid| {
-                context
-                    .source_series_season_targets
-                    .get(&(sid.clone(), season_number))
-                    .copied()
-            })
-        });
+            context
+                .source_series_season_targets
+                .get(season_key.as_ref()?)
+        })
+        .copied();
 
     let season_id = if let Some(sid) = cached_season {
         sid
@@ -996,36 +1093,46 @@ async fn ensure_direct_episode_hierarchy(
         } else {
             None
         };
-        let mut extra = json!({
-            "SeriesName": series_name,
-            "SeasonName": season_name,
-        });
-        if let Some(pid) = source_parent_id
-            .as_deref()
-            .filter(|pid| source_series_id.as_deref() != Some(*pid))
-            && let Some(obj) = extra.as_object_mut()
-        {
-            obj.insert(
-                "LinlangEmbyImport".into(),
-                json!({ "ServerId": source_server_id, "ItemId": pid }),
+        let prefetched = source_season_id
+            .and_then(|id| context.source_season_items.get(id))
+            .or_else(|| context.source_series_season_items.get(season_key.as_ref()?));
+        if let Some(season) = prefetched {
+            let row = build_prefetched_hierarchy_insert(
+                library_id,
+                season,
+                source_server_id,
+                insert_season_path,
+                Some(series_id),
+                season_number,
+                &season_name,
             );
+            let (surviving_version_id, _) = items::insert_migrated_item(&state.db, &row).await?;
+            surviving_version_id
+        } else {
+            let mut extra = json!({
+                "SeriesName": series_name,
+                "SeasonName": season_name,
+            });
+            if let Some(pid) = source_season_id {
+                extra["LinlangEmbyImport"] = json!({ "ServerId": source_server_id, "ItemId": pid });
+            }
+            let row = items::MediaItemInsert {
+                sort_name: Some(format!(
+                    "{:04}-{}",
+                    season_number.unwrap_or(-1),
+                    season_name.to_lowercase()
+                )),
+                name: season_name,
+                item_type: "Season".into(),
+                parent_id: Some(series_id),
+                series_id: Some(series_id),
+                index_number: season_number,
+                path: insert_season_path,
+                extra_data: extra,
+                ..synthetic_folder_defaults(library_id)
+            };
+            items::insert(&state.db, &row).await?
         }
-        let row = items::MediaItemInsert {
-            name: season_name.clone(),
-            sort_name: Some(format!(
-                "{:04}-{}",
-                season_number.unwrap_or(-1),
-                season_name.to_lowercase()
-            )),
-            item_type: "Season".into(),
-            parent_id: Some(series_id),
-            series_id: Some(series_id),
-            index_number: season_number,
-            path: insert_season_path,
-            extra_data: extra,
-            ..synthetic_folder_defaults(library_id)
-        };
-        items::insert(&state.db, &row).await?
     };
 
     record_episode_hierarchy_context(source_item, Some(series_id), Some(season_id), context);
@@ -1074,45 +1181,20 @@ pub(super) async fn import_new_physical_item(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "未命名媒体".into());
-    let sort_name = string_field(source_item, "SortName").or_else(|| Some(name.to_lowercase()));
     let strm_target = resolve_strm_target_if_applicable(target_fs_path).await;
     let media = media_info_for_insert(source_item, target_fs_path, mappings);
     let chapters = extract_sanitized_chapters(source_item).unwrap_or_else(|| json!([]));
     let people = normalized_people(source_item, source_server_id, people_cache);
-    let extra_data = build_item_extra_data(source_item, source_server_id);
-    let array_field_or_empty = |key: &str| {
-        source_item
-            .get(key)
-            .filter(|value| value.is_array())
-            .cloned()
-            .unwrap_or_else(|| json!([]))
-    };
-
     let row = items::MediaItemInsert {
-        name,
-        original_title: string_field(source_item, "OriginalTitle"),
-        sort_name,
+        library_id,
         item_type: item_type.to_owned(),
         parent_id,
         series_id,
         season_id,
         index_number: i32_field(source_item, "IndexNumber"),
         parent_index_number: i32_field(source_item, "ParentIndexNumber"),
-        production_year: i32_field(source_item, "ProductionYear"),
-        community_rating: f32_field(source_item, "CommunityRating"),
-        official_rating: string_field(source_item, "OfficialRating"),
-        date_created: date_field(source_item, "DateCreated").unwrap_or_else(Utc::now),
-        date_modified: Some(Utc::now()),
-        premiere_date: date_field(source_item, "PremiereDate"),
-        end_date: date_field(source_item, "EndDate"),
         run_time_ticks: media.run_time_ticks,
-        is_folder: false,
-        is_synthetic: false,
         path: Some(target_path.to_owned()),
-        source_group: None,
-        library_id,
-        overview: string_field(source_item, "Overview"),
-        tagline: extract_tagline(source_item),
         video_codec: media.video_codec,
         audio_codec: media.audio_codec,
         width: media.width,
@@ -1122,24 +1204,10 @@ pub(super) async fn import_new_physical_item(
         size: media.size,
         media_sources: media.sources,
         media_streams: media.streams,
-        provider_ids: source_item
-            .get("ProviderIds")
-            .filter(|v| v.is_object())
-            .cloned()
-            .unwrap_or_else(|| json!({})),
-        image_tags: json!({}),
-        backdrop_image_tags: json!([]),
         people,
-        genres: array_field_or_empty("Genres"),
-        studios: array_field_or_empty("Studios"),
-        tags: array_field_or_empty("Tags"),
         chapters,
-        external_urls: array_field_or_empty("ExternalUrls"),
-        remote_trailers: array_field_or_empty("RemoteTrailers"),
-        locked_fields: array_field_or_empty("LockedFields"),
-        extra_data: Value::Object(extra_data),
         strm_target,
-        ..Default::default()
+        ..build_migrated_metadata(source_item, source_server_id, name)
     };
     items::insert_migrated_item(&state.db, &row).await
 }
@@ -1282,6 +1350,86 @@ pub fn remap_media_stream_paths(streams: &mut Value, mappings: &[PathMapping]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetched_series_insert_has_provider_identity_and_core_metadata_before_people() {
+        let source = json!({
+            "Id": "series", "Type": "Series", "Name": "Series A",
+            "ProviderIds": {"Tmdb": "123"}, "OriginalTitle": "Original", "SortName": "A",
+            "ProductionYear": 2022, "CommunityRating": 8.5, "OfficialRating": "TV-14",
+            "DateCreated": "2022-01-01T00:00:00Z", "PremiereDate": "2022-02-01T00:00:00Z",
+            "EndDate": "2023-01-01T00:00:00Z", "Overview": "Overview", "Taglines": ["First"],
+            "Genres": ["Drama"], "Studios": [{"Name": "Studio"}], "Tags": ["Tag"],
+            "ExternalUrls": [{"Url": "link"}], "RemoteTrailers": [{"Url": "trailer"}],
+            "LockedFields": ["Name"], "Status": "Ended", "People": [{"Id": "actor"}]
+        });
+        let row = build_prefetched_hierarchy_insert(
+            7,
+            &source,
+            "server",
+            Some("/tv/A".into()),
+            None,
+            None,
+            "Fallback",
+        );
+        assert!(row.is_synthetic && row.is_folder);
+        assert_eq!(row.library_id, 7);
+        assert_eq!(row.path.as_deref(), Some("/tv/A"));
+        assert_eq!(
+            (row.parent_id, row.series_id, row.index_number),
+            (None, None, None)
+        );
+        assert_eq!(row.item_type, "Series");
+        assert_eq!(row.name, "Series A");
+        assert_eq!(row.original_title.as_deref(), Some("Original"));
+        assert_eq!(row.sort_name.as_deref(), Some("A"));
+        assert_eq!(row.production_year, Some(2022));
+        assert_eq!(row.community_rating, Some(8.5));
+        assert_eq!(row.official_rating.as_deref(), Some("TV-14"));
+        assert_eq!(Some(row.date_created), date_field(&source, "DateCreated"));
+        assert_eq!(row.premiere_date, date_field(&source, "PremiereDate"));
+        assert_eq!(row.end_date, date_field(&source, "EndDate"));
+        assert_eq!(row.overview.as_deref(), Some("Overview"));
+        assert_eq!(row.tagline.as_deref(), Some("First"));
+        assert_eq!(row.provider_ids, source["ProviderIds"]);
+        assert_eq!(row.genres, source["Genres"]);
+        assert_eq!(row.studios, source["Studios"]);
+        assert_eq!(row.tags, source["Tags"]);
+        assert_eq!(row.external_urls, source["ExternalUrls"]);
+        assert_eq!(row.remote_trailers, source["RemoteTrailers"]);
+        assert_eq!(row.locked_fields, source["LockedFields"]);
+        assert_eq!(row.people, json!([]));
+        assert_eq!(row.extra_data["Status"], "Ended");
+        assert_eq!(
+            row.extra_data["LinlangEmbyImport"],
+            json!({"ServerId": "server", "ItemId": "series"})
+        );
+    }
+
+    #[test]
+    fn prefetched_season_uses_surviving_parent_and_safe_defaults() {
+        let source = json!({
+            "Id": "season", "Type": "Season", "SeriesId": "series", "IndexNumber": 0,
+            "ProviderIds": null, "Genres": "invalid"
+        });
+        let row = build_prefetched_hierarchy_insert(
+            7,
+            &source,
+            "server",
+            None,
+            Some(19),
+            None,
+            "Specials",
+        );
+        assert!(row.is_synthetic && row.is_folder);
+        assert_eq!(row.item_type, "Season");
+        assert_eq!(row.name, "Specials");
+        assert_eq!((row.parent_id, row.series_id), (Some(19), Some(19)));
+        assert_eq!(row.index_number, Some(0));
+        assert_eq!(row.provider_ids, json!({}));
+        assert_eq!(row.genres, json!([]));
+        assert_eq!(row.extra_data["LinlangEmbyImport"]["ItemId"], "season");
+    }
 
     #[test]
     fn incomplete_media_uses_fallbacks_only_for_inserts() {

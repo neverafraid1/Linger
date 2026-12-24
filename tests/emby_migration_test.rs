@@ -896,7 +896,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
         .await
         .unwrap();
     assert_eq!(fail_pl_resp.status(), StatusCode::ACCEPTED);
-    let _ = wait_for_job_done(
+    let failed_playlist = wait_for_job_done(
         &app,
         &admin_token,
         fail_pl_resp.json::<Value>().await.unwrap()["Id"]
@@ -904,6 +904,16 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
             .unwrap(),
     )
     .await;
+    assert_eq!(failed_playlist["Failed"], 1);
+    assert_eq!(failed_playlist["SummaryJson"]["Playlists"]["Failed"], 1);
+    let failures = failed_playlist["SummaryJson"]["Failures"]
+        .as_array()
+        .unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["Stage"], "playlist");
+    assert_eq!(failures[0]["ItemName"], "Weekend Watchlist");
+    assert_eq!(failures[0]["ItemType"], "Playlist");
+    assert!(failures[0].get("LibraryName").is_none());
     let pl_count_after_500: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = $1")
             .bind(user_playlists[0].id)
@@ -2346,6 +2356,11 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
         Some(1),
         "invalid library target path must increment SummaryJson.Libraries.Failed"
     );
+    let failure = &job1["SummaryJson"]["Failures"][0];
+    assert_eq!(failure["Stage"], "library");
+    assert_eq!(failure["LibraryName"], "BrokenPathLib");
+    assert_eq!(failure["ItemName"], "BrokenPathLib");
+    assert_eq!(failure["ItemType"], "Library");
 
     // Run 2: same two events returned in REVERSED order [90, 30]
     reverse_order.store(true, Ordering::Relaxed);
@@ -2973,6 +2988,11 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
         Some(1),
         "collection page HTTP 500 must increment SummaryJson.Collections.Failed"
     );
+    let failure = &job1["SummaryJson"]["Failures"][0];
+    assert_eq!(failure["Stage"], "collection");
+    assert_eq!(failure["LibraryName"], "BrokenBoxSets");
+    assert_eq!(failure["ItemName"], "BrokenBoxSets");
+    assert_eq!(failure["ItemType"], "CollectionLibrary");
 
     // Verify happy-path playlist replacement (4 -> 3 items in exact order [tmdb1, tmdb2, tmdb1])
     let pl_keys: Vec<String> = sqlx::query_scalar(
@@ -3573,6 +3593,11 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
         job2["SummaryJson"]["Collections"]["Failed"].as_u64(),
         Some(1)
     );
+    let failure = &job2["SummaryJson"]["Failures"][0];
+    assert_eq!(failure["Stage"], "collection");
+    assert_eq!(failure["LibraryName"], "Collections");
+    assert_eq!(failure["ItemName"], "Curated Saga");
+    assert_eq!(failure["ItemType"], "BoxSet");
     let count_after_500: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM collection_items WHERE collection_id = $1")
             .bind(col_id)
@@ -4601,6 +4626,429 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     release_image_stall.notify_waiters();
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+mod lazy_tv {
+    use super::*;
+    use crate::common::empty_media_insert;
+    use emby_db::{
+        PgPool,
+        models::MediaItemRow,
+        repo::{items, libraries},
+    };
+    use tokio::sync::{Mutex, Notify};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scenario {
+        Fresh,
+        Existing,
+        CancelPrefetch,
+        FailPrefetch,
+    }
+
+    struct TvSource {
+        server_id: String,
+        tmdb: String,
+        scenario: Scenario,
+        requests: Mutex<Vec<String>>,
+        paused: Notify,
+        resume: Notify,
+    }
+
+    impl TvSource {
+        fn hierarchy(&self) -> Vec<Value> {
+            let mut series = json!({
+                "Id": "series-a", "Name": "Series A", "Type": "Series", "Path": "/tv/A",
+                "Overview": "Imported overview", "ProviderIds": {"Tmdb": self.tmdb},
+                "People": [{"Id": "actor-a", "Name": "Actor A", "Type": "Actor"}]
+            });
+            if self.scenario == Scenario::Fresh {
+                series["ImageTags"] = json!({"Logo": "corrupt"});
+            }
+            vec![
+                series,
+                json!({
+                    "Id": "season-a", "Name": "First season", "Type": "Season",
+                    "SeriesId": "series-a", "IndexNumber": 1,
+                    "ProviderIds": {"Tmdb": format!("{}:1", self.tmdb)}
+                }),
+                json!({
+                    "Id": "series-b", "Name": "Series B", "Type": "Series",
+                    "People": [{"Id": "actor-b", "Name": "Actor B", "Type": "Actor"}]
+                }),
+                json!({
+                    "Id": "season-b", "Name": "Empty season", "Type": "Season",
+                    "SeriesId": "series-b", "IndexNumber": 1
+                }),
+            ]
+        }
+
+        async fn page(
+            State(source): State<Arc<Self>>,
+            Query(query): Query<HashMap<String, String>>,
+        ) -> axum::response::Response {
+            if let Some(ids) = query.get("Ids") {
+                source.requests.lock().await.push(format!("Ids={ids}"));
+                if source.scenario == Scenario::Fresh {
+                    // Observe committed episode rows before finalization updates the parent.
+                    source.paused.notify_one();
+                    source.resume.notified().await;
+                }
+                return Json(json!({"Items": [{"Id": "actor-a", "Name": "Actor A"}]}))
+                    .into_response();
+            }
+            let types = query.get("IncludeItemTypes").cloned().unwrap_or_default();
+            source.requests.lock().await.push(types.clone());
+            match types.as_str() {
+                "Series,Season" => {
+                    let mut items = source.hierarchy();
+                    let total = items.len();
+                    if matches!(
+                        source.scenario,
+                        Scenario::CancelPrefetch | Scenario::FailPrefetch
+                    ) {
+                        if query["StartIndex"] == "0" {
+                            items.truncate(2);
+                        } else if source.scenario == Scenario::FailPrefetch {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        } else {
+                            source.paused.notify_one();
+                            source.resume.notified().await;
+                            items = items.split_off(2);
+                        }
+                    }
+                    Json(json!({"Items": items, "TotalRecordCount": total})).into_response()
+                }
+                "Movie,Episode,Video" => {
+                    let items: Vec<_> = (1..=3)
+                        .map(|n| {
+                            json!({
+                                "Id": format!("ep-{n}"), "Name": format!("Episode {n}"),
+                                "Type": "Episode", "SeriesId": "series-a", "SeriesName": "A",
+                                "ParentId": if n == 1 { "series-a" } else { "season-a" },
+                                "ParentIndexNumber": 1, "IndexNumber": n,
+                                "Path": format!("/tv/A/Season 01/E{n}.mkv")
+                            })
+                        })
+                        .collect();
+                    Json(json!({"Items": items, "TotalRecordCount": 3})).into_response()
+                }
+                _ => StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+    }
+
+    struct Fixture {
+        app: TestApp,
+        pool: PgPool,
+        token: String,
+        root: tempfile::TempDir,
+        source: Arc<TvSource>,
+    }
+
+    impl Fixture {
+        async fn new(scenario: Scenario) -> Self {
+            let app = TestApp::spawn().await;
+            let pool = test_pool().await;
+            let server_id = format!("lazy-tv-{}", Uuid::new_v4().simple());
+            let (_, token) = create_and_login_admin(&app, &pool, &server_id).await;
+            let root = tempfile::tempdir().unwrap();
+            let season = root.path().join("A/Season 01");
+            tokio::fs::create_dir_all(&season).await.unwrap();
+            for n in 1..=3 {
+                tokio::fs::write(season.join(format!("E{n}.mkv")), b"episode")
+                    .await
+                    .unwrap();
+            }
+            let source = Arc::new(TvSource {
+                server_id,
+                tmdb: unique_tmdb().to_string(),
+                scenario,
+                requests: Mutex::default(),
+                paused: Notify::new(),
+                resume: Notify::new(),
+            });
+            Self {
+                app,
+                pool,
+                token,
+                root,
+                source,
+            }
+        }
+
+        async fn start(&self) -> String {
+            let router = Router::new()
+                .route(
+                    "/System/Info",
+                    get(|State(s): State<Arc<TvSource>>| async move {
+                        Json(json!({"Id": s.server_id, "ServerName": "TV source"}))
+                    }),
+                )
+                .route(
+                    "/Library/VirtualFolders",
+                    get(|| async {
+                        Json(json!([{
+                            "Id": "tv", "Name": "TV library", "CollectionType": "tvshows",
+                            "Locations": ["/tv"]
+                        }]))
+                    }),
+                )
+                .route("/Users/Query", get(|| async { Json(json!({"Items": []})) }))
+                .route("/Items", get(TvSource::page))
+                .route(
+                    "/Items/series-a/Images/Logo",
+                    get(|| async {
+                        ([(axum::http::header::CONTENT_TYPE, "image/png")], "bad png")
+                    }),
+                )
+                .with_state(Arc::clone(&self.source));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let response = self
+                .app
+                .post_auth("/Linlang/Import/Emby", &self.token)
+                .json(&json!({
+                    "ServerUrl": url, "ApiKey": "mock-key", "LibraryIds": ["tv"],
+                    "PathMappings": [{"From": "/tv", "To": self.root.path()}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            response.json::<Value>().await.unwrap()["Id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+
+        async fn wait_paused(&self) {
+            tokio::time::timeout(Duration::from_secs(5), self.source.paused.notified())
+                .await
+                .expect("the expected source request did not arrive");
+        }
+
+        async fn library_id(&self) -> i64 {
+            sqlx::query_scalar(
+                "SELECT id FROM libraries WHERE options->'LinlangEmbyImport'->>'ServerId' = $1",
+            )
+            .bind(&self.source.server_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+        }
+
+        async fn hierarchy_counts(&self) -> (i64, i64) {
+            sqlx::query_as(
+                r#"SELECT
+                    (SELECT count(*) FROM media_entities
+                     WHERE library_id = $1 AND type IN ('Series', 'Season')),
+                    (SELECT count(*) FROM media_versions
+                     WHERE library_id = $1 AND is_synthetic)"#,
+            )
+            .bind(self.library_id().await)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+        }
+
+        async fn series(&self) -> MediaItemRow {
+            items::find_canonical_entity_row_by_provider(
+                &self.pool,
+                self.library_id().await,
+                "Series",
+                "Tmdb",
+                &self.source.tmdb,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        }
+
+        async fn episodes(&self, series_id: i64) -> Vec<(i64, String, i64)> {
+            let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+                r#"SELECT id, user_data_key, xmin::text::bigint FROM media_entities
+                   WHERE series_id = $1 AND type = 'Episode' ORDER BY index_number"#,
+            )
+            .bind(series_id)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 3);
+            for (offset, (_, key, _)) in rows.iter().enumerate() {
+                assert_eq!(
+                    key,
+                    &format!("episode:tmdb:{}:s1:e{}", self.source.tmdb, offset + 1)
+                );
+            }
+            rows
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn fresh_import_finalizes_series_without_rewriting_episode_keys() {
+        let f = Fixture::new(Scenario::Fresh).await;
+        let id = f.start().await;
+        f.wait_paused().await;
+        let series = f.series().await;
+        assert_eq!(series.overview.as_deref(), Some("Imported overview"));
+        assert_eq!(series.people, json!([]));
+        let season =
+            items::find_synthetic_season_by_number(&f.pool, series.library_id, series.id, Some(1))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(season.name, "First season");
+        assert_eq!(season.provider_ids["Tmdb"], format!("{}:1", f.source.tmdb));
+        let before = f.episodes(series.id).await;
+        f.source.resume.notify_one();
+
+        let job = wait_for_job_done(&f.app, &f.token, &id).await;
+        assert_eq!(job["State"], "Completed", "{job}");
+        assert_eq!(job["Total"], 7);
+        assert_eq!(job["Processed"], 7);
+        assert_eq!(job["Imported"], 5);
+        assert_eq!(job["Skipped"], 2, "empty series and season");
+        assert_eq!(f.hierarchy_counts().await, (2, 2));
+        let empty_folders: i64 = sqlx::query_scalar(
+            r#"SELECT count(*) FROM media_entities
+               WHERE library_id = $1 AND name IN ('Series B', 'Empty season')"#,
+        )
+        .bind(series.library_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(empty_folders, 0);
+        assert_eq!(
+            *f.source.requests.lock().await,
+            ["Series,Season", "Movie,Episode,Video", "Ids=actor-a"]
+        );
+
+        let finalized = f.series().await;
+        assert_eq!(finalized.people[0]["Name"], "Actor A");
+        let series_xmin: i64 =
+            sqlx::query_scalar("SELECT xmin::text::bigint FROM media_entities WHERE id = $1")
+                .bind(finalized.entity_id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        let after = f.episodes(finalized.id).await;
+        assert_eq!(
+            before, after,
+            "episode IDs, keys and xmin must stay unchanged"
+        );
+        for (_, _, episode_xmin) in after {
+            assert!(episode_xmin < series_xmin);
+        }
+
+        assert_eq!(job["Failed"], 1, "{job}");
+        let failures = job["SummaryJson"]["Failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        let failure = &failures[0];
+        assert_eq!(failure["Stage"], "artwork");
+        assert_eq!(failure["LibraryName"], "TV library");
+        assert_eq!(failure["ItemName"], "Series A");
+        assert_eq!(failure["ItemType"], "Series");
+        assert_eq!(failure["Path"], json!(f.root.path().join("A")));
+        assert!(failure["Error"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+
+    async fn import_over_existing_series(same_provider: bool) {
+        let f = Fixture::new(Scenario::Existing).await;
+        let library = libraries::insert(
+            &f.pool,
+            &f.source.server_id,
+            "tvshows",
+            &json!([f.root.path()]),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+        let mut seed = empty_media_insert("Original".into(), "Series", library);
+        seed.is_folder = true;
+        seed.is_synthetic = true;
+        let survivor = if same_provider {
+            seed.provider_ids = json!({"Tmdb": f.source.tmdb});
+            items::insert_migrated_item(&f.pool, &seed).await.unwrap().0
+        } else {
+            seed.path = Some(f.root.path().join("A").to_string_lossy().into_owned());
+            items::insert(&f.pool, &seed).await.unwrap()
+        };
+
+        let id = f.start().await;
+        let job = wait_for_job_done(&f.app, &f.token, &id).await;
+        assert_eq!(job["State"], "Completed", "{job}");
+        assert_eq!(job["Failed"], 0, "{job}");
+        let series = f.series().await;
+        assert_eq!(series.id, survivor);
+        assert_eq!(series.provider_ids["Tmdb"], f.source.tmdb);
+        assert_eq!(series.name, "Series A");
+        assert_eq!(series.overview.as_deref(), Some("Imported overview"));
+        assert_eq!(series.people[0]["Name"], "Actor A");
+        assert_eq!(f.hierarchy_counts().await, (2, 2));
+        f.episodes(survivor).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn reimport_upgrades_a_scanner_placeholder_in_place() {
+        import_over_existing_series(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn provider_collision_links_children_to_the_surviving_series_version() {
+        import_over_existing_series(true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn cancellation_on_second_prefetch_page_leaves_no_hierarchy() {
+        let f = Fixture::new(Scenario::CancelPrefetch).await;
+        let id = f.start().await;
+        f.wait_paused().await;
+        let response = f
+            .app
+            .post_auth(&format!("/Linlang/Import/Emby/{id}/Cancel"), &f.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let job = wait_for_job_done(&f.app, &f.token, &id).await;
+        f.source.resume.notify_one();
+        assert_eq!(job["State"], "Cancelled", "{job}");
+        assert_eq!(job["Processed"], 0);
+        assert_eq!(job["Total"], 1);
+        assert_eq!(
+            *f.source.requests.lock().await,
+            ["Series,Season", "Series,Season"]
+        );
+        assert_eq!(f.hierarchy_counts().await, (0, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn failed_prefetch_page_records_one_error_and_finalizes_the_first_page() {
+        let f = Fixture::new(Scenario::FailPrefetch).await;
+        let id = f.start().await;
+        let job = wait_for_job_done(&f.app, &f.token, &id).await;
+        assert_eq!(job["State"], "Completed", "{job}");
+        assert_eq!(job["Failed"], 1, "{job}");
+        assert_eq!(job["Total"], 5);
+        assert_eq!(job["Processed"], 5);
+        let failures = job["SummaryJson"]["Failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["Stage"], "library");
+        assert_eq!(failures[0]["LibraryName"], "TV library");
+        assert_eq!(failures[0]["ItemName"], "TV library");
+        assert_eq!(failures[0]["ItemType"], "Library");
+        assert!(failures[0]["Error"].as_str().unwrap().contains("500"));
+        let series = f.series().await;
+        assert_eq!(series.people[0]["Name"], "Actor A");
+        f.episodes(series.id).await;
+    }
 }
 
 mod verified_playback {

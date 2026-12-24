@@ -1120,11 +1120,67 @@ pub struct LibraryImportContext {
     pub source_series_targets: HashMap<String, i64>,
     pub source_season_targets: HashMap<String, i64>,
     pub source_series_season_targets: HashMap<(String, Option<i32>), i64>,
+    pub source_series_items: HashMap<String, Value>,
+    pub source_season_items: HashMap<String, Value>,
+    pub source_series_season_items: HashMap<(String, Option<i32>), Value>,
+    pub prefetched_hierarchy_items: Vec<Value>,
+}
+
+impl LibraryImportContext {
+    pub fn record_prefetched_hierarchy_item(&mut self, item: Value) {
+        match string_field(&item, "Type").as_deref() {
+            Some("Series") => {
+                if let Some(id) = string_field(&item, "Id") {
+                    self.source_series_items.insert(id, item.clone());
+                }
+            }
+            Some("Season") => {
+                if let Some(id) = string_field(&item, "Id") {
+                    self.source_season_items.insert(id, item.clone());
+                }
+                if let Some(series_id) = string_field(&item, "SeriesId") {
+                    let key = (series_id, i32_field(&item, "IndexNumber"));
+                    self.source_series_season_items.insert(key, item.clone());
+                }
+            }
+            _ => {}
+        }
+        // Keep source order and account for every item, including skipped folders.
+        self.prefetched_hierarchy_items.push(item);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_indexes_hierarchy_without_creating_targets_or_reordering_items() {
+        let mut context = LibraryImportContext::default();
+        let series = json!({"Type": "Series", "Id": "s"});
+        let season = json!({"Type": "Season", "Id": "a", "SeriesId": "s", "IndexNumber": "0"});
+        let unknown = json!({"Type": "Season", "Id": "b", "SeriesId": "s"});
+        for item in [&season, &series, &unknown] {
+            context.record_prefetched_hierarchy_item(item.clone());
+        }
+
+        assert_eq!(context.source_series_items["s"], series);
+        assert_eq!(context.source_season_items["a"], season);
+        assert_eq!(
+            context.source_series_season_items[&("s".into(), Some(0))],
+            season
+        );
+        assert_eq!(
+            context.source_series_season_items[&("s".into(), None)],
+            unknown
+        );
+        assert_eq!(hierarchy_target(&series, &context), None);
+        assert_eq!(hierarchy_target(&season, &context), None);
+        assert_eq!(
+            context.prefetched_hierarchy_items,
+            [season, series, unknown]
+        );
+    }
 
     #[test]
     fn user_state_skips_empty_data_but_preserves_explicit_resume_visibility() {
