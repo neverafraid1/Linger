@@ -8,6 +8,7 @@ use emby_clouddrive::{CloudDriveConfig, CloudDriveService};
 use emby_core::{
     concurrency::{
         DynamicGate, DynamicGatePermit, InflightClaimSet, InflightGuard, KeyedAsyncLocks,
+        lock_unpoisoned,
     },
     config::{
         MAX_IMAGE_RENDER_CONCURRENCY, MAX_ITEM_DTO_CONCURRENCY,
@@ -231,10 +232,6 @@ pub(crate) enum SharedRenderError {
         message: String,
     },
     Failed(String),
-}
-
-fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(crate) struct RenderedImageMemoryCache {

@@ -249,6 +249,13 @@ pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> Ap
 }
 
 pub async fn update_policy(pool: &PgPool, id: Uuid, policy: &JsonValue) -> AppResult<()> {
+    persist_policy(pool, id, policy).await
+}
+
+async fn persist_policy<'e, E>(executor: E, id: Uuid, policy: &JsonValue) -> AppResult<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     sqlx::query(
         r#"UPDATE users
            SET policy = $2,
@@ -261,7 +268,7 @@ pub async fn update_policy(pool: &PgPool, id: Uuid, policy: &JsonValue) -> AppRe
     )
     .bind(id)
     .bind(policy)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -276,6 +283,30 @@ pub enum DeleteUserResult {
     Deleted(Vec<String>),
     NotFound,
     LastActiveAdmin,
+}
+
+const INITIAL_ADMIN_LOCK_ID: i64 = 5_274_103_641_991;
+
+async fn begin_admin_transaction(
+    pool: &PgPool,
+) -> AppResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(INITIAL_ADMIN_LOCK_ID)
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+async fn locked_user_policy(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> AppResult<Option<(bool, JsonValue)>> {
+    let row = sqlx::query_as("SELECT is_disabled, policy FROM users WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row)
 }
 
 fn user_is_active_admin(is_disabled: bool, policy: &JsonValue) -> bool {
@@ -317,20 +348,7 @@ async fn apply_policy_and_revoke_sessions_in_tx(
     revoke_all_tokens: bool,
     enabled_devices: Option<&[String]>,
 ) -> AppResult<()> {
-    sqlx::query(
-        r#"UPDATE users
-           SET policy = $2,
-               is_disabled = CASE
-                   WHEN jsonb_typeof($2->'IsDisabled') = 'boolean'
-                   THEN ($2->>'IsDisabled')::boolean
-                   ELSE FALSE
-               END
-           WHERE id = $1"#,
-    )
-    .bind(id)
-    .bind(policy)
-    .execute(&mut **tx)
-    .await?;
+    persist_policy(&mut **tx, id, policy).await?;
 
     if revoke_all_tokens {
         sqlx::query(
@@ -385,17 +403,8 @@ pub async fn update_policy_and_revoke_sessions_guarded(
     revoke_all_tokens: bool,
     enabled_devices: Option<&[String]>,
 ) -> AppResult<UpdateUserPolicyResult> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(INITIAL_ADMIN_LOCK_ID)
-        .execute(&mut *tx)
-        .await?;
-    let Some((current_disabled, current_policy)): Option<(bool, JsonValue)> =
-        sqlx::query_as("SELECT is_disabled, policy FROM users WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-    else {
+    let mut tx = begin_admin_transaction(pool).await?;
+    let Some((current_disabled, current_policy)) = locked_user_policy(&mut tx, id).await? else {
         tx.rollback().await?;
         return Ok(UpdateUserPolicyResult::NotFound);
     };
@@ -494,17 +503,8 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<Vec<String>> {
 /// Atomically delete a user and its polymorphic `images` rows while refusing to
 /// remove the server's last remaining active administrator.
 pub async fn delete_guarded(pool: &PgPool, id: Uuid) -> AppResult<DeleteUserResult> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(INITIAL_ADMIN_LOCK_ID)
-        .execute(&mut *tx)
-        .await?;
-    let Some((is_disabled, policy)): Option<(bool, JsonValue)> =
-        sqlx::query_as("SELECT is_disabled, policy FROM users WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-    else {
+    let mut tx = begin_admin_transaction(pool).await?;
+    let Some((is_disabled, policy)) = locked_user_policy(&mut tx, id).await? else {
         tx.rollback().await?;
         return Ok(DeleteUserResult::NotFound);
     };
@@ -516,8 +516,6 @@ pub async fn delete_guarded(pool: &PgPool, id: Uuid) -> AppResult<DeleteUserResu
     tx.commit().await?;
     Ok(DeleteUserResult::Deleted(removed_images))
 }
-
-const INITIAL_ADMIN_LOCK_ID: i64 = 5_274_103_641_991;
 
 pub enum InitialAdminCreateResult {
     Created(Uuid),
@@ -662,11 +660,7 @@ pub async fn create_initial_admin(
     policy: &JsonValue,
     configuration: &JsonValue,
 ) -> AppResult<InitialAdminCreateResult> {
-    let mut transaction = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(INITIAL_ADMIN_LOCK_ID)
-        .execute(&mut *transaction)
-        .await?;
+    let mut transaction = begin_admin_transaction(pool).await?;
     let has_existing_user: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users)")
         .fetch_one(&mut *transaction)
         .await?;

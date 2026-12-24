@@ -16,43 +16,34 @@ pub struct CloudDriveConfigView {
     pub path_prefix_overrides: String,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase", default)]
 pub struct UpdateCloudDriveConfigPayload {
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub cloud_drive_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub api_token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub clear_api_token: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub username: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub password: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub clear_password: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub enable_library_refresh: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub enable_playback_prefetch: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub prefetch_head_megabytes: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub path_prefix_overrides: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
 pub struct CloudDrivePathMapping {

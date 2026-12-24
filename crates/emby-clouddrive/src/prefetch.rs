@@ -290,6 +290,34 @@ impl PrefetchState {
         (generation, released)
     }
 
+    fn release_keys<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a PlaybackInstanceKey>,
+    ) -> Vec<String> {
+        let candidates = keys
+            .into_iter()
+            .filter_map(|key| self.instances.remove(key)?.cloud_path)
+            .collect();
+        self.collect_unreferenced(candidates)
+    }
+
+    fn release_session_instances(
+        &mut self,
+        auth_session_id: &str,
+        canon_path: Option<&str>,
+    ) -> Vec<String> {
+        let keys: Vec<_> = self
+            .instances
+            .iter()
+            .filter(|(key, inst)| {
+                key.auth_session_id == auth_session_id
+                    && canon_path.is_none_or(|path| inst.canon_server_path == path)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.release_keys(&keys)
+    }
+
     fn release_stopped(
         &mut self,
         key: &PlaybackInstanceKey,
@@ -307,78 +335,20 @@ impl PrefetchState {
             }
         }
 
-        let mut candidate_clouds = Vec::new();
-        if !key.play_session_id.is_empty() {
-            if let Some(removed) = self.instances.remove(key)
-                && let Some(cp) = removed.cloud_path
-            {
-                candidate_clouds.push(cp);
-            }
-            // Compatibility: if a client started without PlaySessionId (or via
-            // Progress-only) and sent PlaySessionId on Stop, also release the
-            // matching empty-PlaySessionId entry for the same path.
-            if let Some(path) = canon_path {
-                let fallback_key = PlaybackInstanceKey {
-                    auth_session_id: key.auth_session_id.clone(),
-                    play_session_id: String::new(),
-                };
-                let matches_fallback = self
-                    .instances
-                    .get(&fallback_key)
-                    .is_some_and(|inst| inst.canon_server_path == path);
-                if matches_fallback
-                    && let Some(removed) = self.instances.remove(&fallback_key)
-                    && let Some(cp) = removed.cloud_path
-                {
-                    candidate_clouds.push(cp);
-                }
-            }
-        } else {
-            let matching_keys: Vec<PlaybackInstanceKey> = self
-                .instances
-                .iter()
-                .filter_map(|(k, inst)| {
-                    let same_session = k.auth_session_id == key.auth_session_id;
-                    let same_path = canon_path.is_none_or(|p| inst.canon_server_path == p);
-                    (same_session && same_path).then(|| k.clone())
-                })
-                .collect();
-            for matching_key in matching_keys {
-                if let Some(removed) = self.instances.remove(&matching_key)
-                    && let Some(cp) = removed.cloud_path
-                {
-                    candidate_clouds.push(cp);
-                }
-            }
+        if key.play_session_id.is_empty() {
+            return self.release_session_instances(&key.auth_session_id, canon_path);
         }
 
-        self.collect_unreferenced(candidate_clouds)
-    }
-
-    /// Detach ONLY active server-served instances belonging to `auth_session_id`
-    /// on `canon_path`, leaving other users' / sessions' active playback intact.
-    fn detach_session_path_for_direct(
-        &mut self,
-        auth_session_id: &str,
-        canon_path: &str,
-    ) -> Vec<String> {
-        let matching_keys: Vec<PlaybackInstanceKey> = self
-            .instances
-            .iter()
-            .filter(|&(k, inst)| {
-                k.auth_session_id == auth_session_id && inst.canon_server_path == canon_path
-            })
-            .map(|(k, _inst)| k.clone())
-            .collect();
-        let mut candidate_clouds = Vec::new();
-        for key in matching_keys {
-            if let Some(removed) = self.instances.remove(&key)
-                && let Some(cp) = removed.cloud_path
-            {
-                candidate_clouds.push(cp);
-            }
-        }
-        self.collect_unreferenced(candidate_clouds)
+        // Always release the explicit ID first. A client may also have started
+        // without a PlaySessionId and supplied one only on Stop.
+        let fallback = canon_path.and_then(|path| {
+            let fallback = PlaybackInstanceKey::new(&key.auth_session_id, None);
+            self.instances
+                .get(&fallback)
+                .is_some_and(|inst| inst.canon_server_path == path)
+                .then_some(fallback)
+        });
+        self.release_keys(std::iter::once(key).chain(fallback.as_ref()))
     }
 
     fn sweep_stale(&mut self, now: Instant) -> Vec<String> {
@@ -389,15 +359,7 @@ impl PrefetchState {
             .filter(|&(_k, inst)| now.saturating_duration_since(inst.last_seen) > STALE_SESSION_TTL)
             .map(|(k, _inst)| k.clone())
             .collect();
-        let mut candidate_clouds = Vec::new();
-        for key in expired_keys {
-            if let Some(removed) = self.instances.remove(&key)
-                && let Some(cp) = removed.cloud_path
-            {
-                candidate_clouds.push(cp);
-            }
-        }
-        self.collect_unreferenced(candidate_clouds)
+        self.release_keys(&expired_keys)
     }
 
     fn drain_all_cloud_paths(&mut self) -> Vec<String> {
@@ -494,13 +456,11 @@ impl PlaybackPrefetchService {
                 .direct
                 .insert((auth_session_id.to_string(), canon.clone()), now);
             guard.record(format!("direct {canon}"));
-            guard.detach_session_path_for_direct(auth_session_id, &canon)
+            guard.release_session_instances(auth_session_id, Some(&canon))
         };
 
         if let Some(client) = client {
-            for cloud_path in released_clouds {
-                self.cancel_and_close_if_unused(client, &cloud_path).await;
-            }
+            self.complete_stopped(client, released_clouds).await;
         }
 
         DirectPlaybackResultDto {
@@ -1092,6 +1052,28 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn stop_releases_explicit_id_then_only_the_matching_fallback() {
+        let mut state = PrefetchState::default();
+        let now = Instant::now();
+        let explicit = PlaybackInstanceKey::new("session", Some("old"));
+        let fallback = PlaybackInstanceKey::new("session", None);
+        let other = PlaybackInstanceKey::new("session", Some("new"));
+        for (key, path, cloud) in [
+            (&explicit, "/old", "/a"),
+            (&fallback, "/new", "/b"),
+            (&other, "/new", "/c"),
+        ] {
+            state.insert_or_replace_instance(key.clone(), path.into(), now);
+            state.instances.get_mut(key).unwrap().cloud_path = Some(cloud.into());
+        }
+
+        assert_eq!(state.release_stopped(&explicit, Some("/new")), ["/a", "/b"]);
+        assert!(state.instances.contains_key(&other));
+        assert!(state.release_stopped(&fallback, Some("/old")).is_empty());
+        assert_eq!(state.release_stopped(&fallback, None), ["/c"]);
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ use std::sync::{
 use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
+use crate::concurrency::lock_unpoisoned;
 use crate::error::AppResult;
 
 pub const PLAYBACK_REPORTING_SETTING_KEY: &str = "playback_reporting_config";
@@ -266,11 +267,7 @@ impl PlaybackReportingQueue {
     /// Enqueues an event without blocking. Returns `false` if the queue is
     /// closed or an incoming event had to be dropped under saturation.
     pub fn enqueue(&self, event: PlaybackReportingEvent) -> bool {
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = lock_unpoisoned(&self.inner.state);
         if guard.closed {
             if let PlaybackReportingEvent::Flush(tx) = event {
                 let _ = tx.send(Ok(()));
@@ -334,11 +331,7 @@ impl PlaybackReportingQueue {
 
     /// Pops up to `max` queued events. Returns `(events, closed_and_empty)`.
     pub fn pop_batch(&self, max: usize) -> (Vec<PlaybackReportingEvent>, bool) {
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = lock_unpoisoned(&self.inner.state);
         let take = guard.events.len().min(max.max(1));
         let mut out = Vec::with_capacity(take);
         for _ in 0..take {
@@ -355,11 +348,7 @@ impl PlaybackReportingQueue {
     }
 
     pub fn close(&self) {
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = lock_unpoisoned(&self.inner.state);
         guard.closed = true;
         drop(guard);
         self.inner.notify.notify_waiters();

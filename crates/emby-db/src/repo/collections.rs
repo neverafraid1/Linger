@@ -49,17 +49,11 @@ pub async fn list_filtered(
 }
 
 fn push_search_predicate(qb: &mut QueryBuilder<Postgres>, term: &str, chinese: bool) {
-    let mut terms = Vec::new();
-    if chinese {
-        let normalized = emby_core::chinese::normalize_search_query(term);
-        let compact = emby_core::chinese::compact_search_query(term);
-        if !normalized.is_empty() {
-            terms.push(normalized);
-        }
-        if !compact.is_empty() && !terms.contains(&compact) {
-            terms.push(compact);
-        }
-    }
+    let terms: Vec<_> = super::chinese_search_terms(term, chinese)
+        .into_iter()
+        .flatten()
+        .collect();
+    // Collections suppress the raw branch if either spelling matches.
     let include_raw = !terms.contains(&term.to_lowercase());
     qb.push("(c.search_text <> '' AND (");
     for (index, query) in terms.iter().enumerate() {
@@ -160,10 +154,15 @@ pub async fn insert(
     Ok(id)
 }
 
-fn ordered_unique_keys_for_items(
+async fn resolve_ordered_unique_keys_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
     item_ids: &[i64],
-    key_map: &std::collections::HashMap<i64, String>,
-) -> Vec<String> {
+) -> AppResult<Vec<String>> {
+    if item_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key_map =
+        crate::repo::user_data_key::resolve_version_data_keys_locked(tx, item_ids).await?;
     let mut keys = Vec::with_capacity(item_ids.len());
     let mut seen = std::collections::HashSet::with_capacity(item_ids.len());
     for item_id in item_ids {
@@ -173,7 +172,7 @@ fn ordered_unique_keys_for_items(
             keys.push(key.clone());
         }
     }
-    keys
+    Ok(keys)
 }
 
 pub async fn insert_with_items(
@@ -190,10 +189,7 @@ pub async fn insert_with_items(
         crate::repo::search_index::collection_search_and_sort_keys(name);
     let mut transaction = pool.begin().await?;
     // Tier 2a -> Tier 2c BEFORE Tier 3 (`collections`, `collection_items`).
-    let key_map =
-        crate::repo::user_data_key::resolve_version_data_keys_locked(&mut transaction, item_ids)
-            .await?;
-    let data_keys = ordered_unique_keys_for_items(item_ids, &key_map);
+    let data_keys = resolve_ordered_unique_keys_tx(&mut transaction, item_ids).await?;
 
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO collections (name, user_id, is_locked, search_text, pinyin_sort_name) VALUES ($1,$2,$3,$4,$5) RETURNING id",
@@ -502,10 +498,7 @@ pub async fn add_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> A
     }
     let mut transaction = pool.begin().await?;
     // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3 collection lock.
-    let key_map =
-        crate::repo::user_data_key::resolve_version_data_keys_locked(&mut transaction, item_ids)
-            .await?;
-    let data_keys = ordered_unique_keys_for_items(item_ids, &key_map);
+    let data_keys = resolve_ordered_unique_keys_tx(&mut transaction, item_ids).await?;
     if data_keys.is_empty() {
         transaction.commit().await?;
         return Ok(());
@@ -530,10 +523,7 @@ pub async fn remove_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -
     let mut transaction = pool.begin().await?;
     // Tier 2a -> Tier 2c shared locks prevent concurrent key migration from
     // moving a target out from under the delete.
-    let key_map =
-        crate::repo::user_data_key::resolve_version_data_keys_locked(&mut transaction, item_ids)
-            .await?;
-    let data_keys = ordered_unique_keys_for_items(item_ids, &key_map);
+    let data_keys = resolve_ordered_unique_keys_tx(&mut transaction, item_ids).await?;
     if !data_keys.is_empty() {
         // Tier 3b: lock parent collection row BEFORE mutating collection_items.
         sqlx::query("SELECT id FROM collections WHERE id = $1 FOR UPDATE")
@@ -825,13 +815,7 @@ pub async fn upsert_tmdb_collection(
         .execute(&mut *tx)
         .await?;
 
-    let data_keys = if !item_ids.is_empty() {
-        let key_map =
-            crate::repo::user_data_key::resolve_version_data_keys_locked(&mut tx, item_ids).await?;
-        ordered_unique_keys_for_items(item_ids, &key_map)
-    } else {
-        Vec::new()
-    };
+    let data_keys = resolve_ordered_unique_keys_tx(&mut tx, item_ids).await?;
 
     // Tier 3b: lock existing parent collection row FOR UPDATE before reading
     // MAX(sort_order) and inserting `collection_items` so concurrent `add_items`

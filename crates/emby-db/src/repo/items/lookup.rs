@@ -206,12 +206,8 @@ pub async fn version_candidates_by_emby_import(
     #[derive(sqlx::FromRow)]
     struct Row {
         source_item_id: String,
-        version_id: i64,
-        entity_id: i64,
-        library_id: i64,
-        media_type: String,
-        user_data_key: String,
-        provider_ids: serde_json::Value,
+        #[sqlx(flatten)]
+        candidate: MigrationMediaCandidate,
     }
     let rows = sqlx::query_as::<_, Row>(
         r#"SELECT e.extra_data->'LinlangEmbyImport'->>'ItemId' AS source_item_id,
@@ -233,17 +229,10 @@ pub async fn version_candidates_by_emby_import(
     .await?;
 
     let mut map: HashMap<String, Vec<MigrationMediaCandidate>> = HashMap::new();
-    for r in rows {
-        map.entry(r.source_item_id)
+    for row in rows {
+        map.entry(row.source_item_id)
             .or_default()
-            .push(MigrationMediaCandidate {
-                version_id: r.version_id,
-                entity_id: r.entity_id,
-                library_id: r.library_id,
-                media_type: r.media_type,
-                user_data_key: r.user_data_key,
-                provider_ids: r.provider_ids,
-            });
+            .push(row.candidate);
     }
     Ok(map)
 }
@@ -261,12 +250,8 @@ pub async fn version_candidates_by_paths(
     #[derive(sqlx::FromRow)]
     struct Row {
         path: String,
-        version_id: i64,
-        entity_id: i64,
-        library_id: i64,
-        media_type: String,
-        user_data_key: String,
-        provider_ids: serde_json::Value,
+        #[sqlx(flatten)]
+        candidate: MigrationMediaCandidate,
     }
     let rows = sqlx::query_as::<_, Row>(
         r#"SELECT v.path,
@@ -286,17 +271,8 @@ pub async fn version_candidates_by_paths(
     .await?;
 
     let mut map: HashMap<String, Vec<MigrationMediaCandidate>> = HashMap::new();
-    for r in rows {
-        map.entry(r.path)
-            .or_default()
-            .push(MigrationMediaCandidate {
-                version_id: r.version_id,
-                entity_id: r.entity_id,
-                library_id: r.library_id,
-                media_type: r.media_type,
-                user_data_key: r.user_data_key,
-                provider_ids: r.provider_ids,
-            });
+    for row in rows {
+        map.entry(row.path).or_default().push(row.candidate);
     }
     Ok(map)
 }
@@ -315,14 +291,10 @@ pub async fn entity_candidates_by_providers(
     let ext_ids: Vec<String> = queries.iter().map(|(_, _, e)| e.clone()).collect();
     #[derive(sqlx::FromRow)]
     struct Row {
-        media_type: String,
         provider: String,
         external_id: String,
-        version_id: i64,
-        entity_id: i64,
-        library_id: i64,
-        user_data_key: String,
-        provider_ids: serde_json::Value,
+        #[sqlx(flatten)]
+        candidate: MigrationMediaCandidate,
     }
     let rows = sqlx::query_as::<_, Row>(
         r#"SELECT q.media_type,
@@ -349,20 +321,13 @@ pub async fn entity_candidates_by_providers(
     .await?;
 
     let mut map: HashMap<(String, String, String), Vec<MigrationMediaCandidate>> = HashMap::new();
-    for r in rows {
+    for row in rows {
         let key = (
-            r.media_type.clone(),
-            r.provider.to_ascii_lowercase(),
-            r.external_id.to_ascii_lowercase(),
+            row.candidate.media_type.clone(),
+            row.provider.to_ascii_lowercase(),
+            row.external_id.to_ascii_lowercase(),
         );
-        map.entry(key).or_default().push(MigrationMediaCandidate {
-            version_id: r.version_id,
-            entity_id: r.entity_id,
-            library_id: r.library_id,
-            media_type: r.media_type,
-            user_data_key: r.user_data_key,
-            provider_ids: r.provider_ids,
-        });
+        map.entry(key).or_default().push(row.candidate);
     }
     Ok(map)
 }
@@ -678,38 +643,7 @@ pub async fn get_episode_ids_by_series(
     pool: &PgPool,
     series_ids: &[i64],
 ) -> AppResult<HashMap<i64, Vec<i64>>> {
-    if series_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows = sqlx::query_as::<_, (i64, Vec<i64>)>(
-        r#"WITH logical_episodes AS (
-               SELECT DISTINCT ON (entity.series_id, entity.user_data_key)
-                      entity.series_id,
-                      entity.primary_version_id,
-                      entity.parent_index_number,
-                      entity.index_number,
-                      entity.sort_name,
-                      entity.name,
-                      entity.id
-                 FROM media_entities entity
-                WHERE entity.type = 'Episode'
-                  AND entity.series_id = ANY($1)
-                  AND entity.primary_version_id IS NOT NULL
-                ORDER BY entity.series_id, entity.user_data_key, entity.date_created ASC, entity.id ASC
-           )
-           SELECT series_id, ARRAY_AGG(primary_version_id ORDER BY
-                    parent_index_number NULLS LAST,
-                    index_number NULLS LAST,
-                    sort_name NULLS LAST,
-                    name,
-                    id)
-             FROM logical_episodes
-            GROUP BY series_id"#,
-    )
-    .bind(series_ids)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().collect())
+    ordered_episode_ids(pool, series_ids, EpisodeParent::Series).await
 }
 
 /// Ordered primary episode version IDs grouped by `season_id` (one entry per
@@ -718,33 +652,56 @@ pub async fn get_episode_ids_by_seasons(
     pool: &PgPool,
     season_ids: &[i64],
 ) -> AppResult<HashMap<i64, Vec<i64>>> {
-    if season_ids.is_empty() {
+    ordered_episode_ids(pool, season_ids, EpisodeParent::Season).await
+}
+
+enum EpisodeParent {
+    Series,
+    Season,
+}
+
+async fn ordered_episode_ids(
+    pool: &PgPool,
+    parent_ids: &[i64],
+    parent: EpisodeParent,
+) -> AppResult<HashMap<i64, Vec<i64>>> {
+    if parent_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = sqlx::query_as::<_, (i64, Vec<i64>)>(
+    let (column, season_projection, season_order) = match parent {
+        EpisodeParent::Series => (
+            "series_id",
+            "entity.parent_index_number,",
+            "parent_index_number NULLS LAST,",
+        ),
+        EpisodeParent::Season => ("season_id", "", ""),
+    };
+    let rows = sqlx::query_as::<_, (i64, Vec<i64>)>(trusted_sql!(
         r#"WITH logical_episodes AS (
-               SELECT DISTINCT ON (entity.season_id, entity.user_data_key)
-                      entity.season_id,
+               SELECT DISTINCT ON (entity.{column}, entity.user_data_key)
+                      entity.{column},
                       entity.primary_version_id,
+                      {season_projection}
                       entity.index_number,
                       entity.sort_name,
                       entity.name,
                       entity.id
                  FROM media_entities entity
                 WHERE entity.type = 'Episode'
-                  AND entity.season_id = ANY($1)
+                  AND entity.{column} = ANY($1)
                   AND entity.primary_version_id IS NOT NULL
-                ORDER BY entity.season_id, entity.user_data_key, entity.date_created ASC, entity.id ASC
+                ORDER BY entity.{column}, entity.user_data_key, entity.date_created ASC, entity.id ASC
            )
-           SELECT season_id, ARRAY_AGG(primary_version_id ORDER BY
+           SELECT {column}, ARRAY_AGG(primary_version_id ORDER BY
+                    {season_order}
                     index_number NULLS LAST,
                     sort_name NULLS LAST,
                     name,
                     id)
              FROM logical_episodes
-            GROUP BY season_id"#,
-    )
-    .bind(season_ids)
+            GROUP BY {column}"#
+    ))
+    .bind(parent_ids)
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().collect())
@@ -766,15 +723,8 @@ pub async fn get_similar_items(
     if visible_libraries.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let policy_filter = crate::repo::policy_filter_sql(
-        "media_items",
-        "$5",
-        "$6",
-        "$7",
-        normalized_tags.is_some(),
-        policy_inclusive,
-    );
+    let (normalized_tags, policy_filter) =
+        crate::repo::positional_policy_filter("media_items", 5, policy_tags, policy_inclusive);
     let partial_genres_guard = if matches!(item_type, "Movie" | "Series") {
         "AND media_items.type = ANY(ARRAY['Movie'::text, 'Series'::text]) \
          AND jsonb_typeof(media_items.genres) = 'array' \

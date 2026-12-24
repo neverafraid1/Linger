@@ -14,7 +14,7 @@ use emby_core::{
 };
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::ScrobbleMediaTarget;
-use serde::Serialize;
+pub use emby_dto::admin::ScrobbleLogEntry;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -35,16 +35,6 @@ const MAX_CONCURRENT_ACCOUNTS: usize = 4;
 const REALTIME_RATE_WAIT_BUDGET: Duration = Duration::from_secs(30);
 const SHUTDOWN_RATE_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const SYNC_BATCH_CHUNK_SIZE: usize = 100;
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct ScrobbleLogEntry {
-    pub timestamp: DateTime<Utc>,
-    pub provider: String,
-    pub action: String,
-    pub success: bool,
-    pub detail: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedAccountPolicy {

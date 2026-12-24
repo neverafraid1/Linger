@@ -15,17 +15,7 @@ pub enum ServerControl {
 /// Progress for the administrator-triggered full backup or restore operation.
 /// Both operations are deliberately serialized: a database dump must describe
 /// one coherent server state, and a restore must not race a new backup.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "PascalCase")]
-#[derive(Default)]
-pub struct BackupStatus {
-    pub running: bool,
-    pub operation: Option<String>,
-    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub backup_name: Option<String>,
-    pub message: Option<String>,
-}
+pub use emby_dto::admin::BackupStatus;
 
 pub fn emby_date(dt: chrono::DateTime<chrono::Utc>) -> String {
     format!(

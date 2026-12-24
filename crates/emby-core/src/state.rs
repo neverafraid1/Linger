@@ -25,6 +25,7 @@ use uuid::Uuid;
 // minute).  Keep their invalidation indexes longer than any payload so a
 // library scan cannot leave a still-live value behind merely because a newer,
 // shorter-lived key reset the set expiry.
+const MEDIA_READ_INDEX_KEY: &str = "media-read-keys";
 const MEDIA_READ_INDEX_TTL: Duration = Duration::from_secs(300);
 const LOCAL_SHARED_SESSION_TTL: Duration = Duration::from_secs(5);
 const LOCAL_SESSION_CACHE_LIMIT: usize = 16_384;
@@ -181,85 +182,9 @@ pub enum MediaResourceKind {
 
 pub const ENHANCEMENTS_SETTING_KEY: &str = "linlang_enhancements_v1";
 
-/// Where probed technical media info should be persisted as `-mediainfo.json`
-/// (StrmAssistant / Emby compatible format).
-#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MediaInfoPersistMode {
-    /// Do not write `-mediainfo.json` files.
-    #[default]
-    Off,
-    /// Mirror `-mediainfo.json` under `{data_dir}/mediainfo/...` (safe for read-only media mounts).
-    Central,
-    /// Write `<stem>-mediainfo.json` alongside each media / `.strm` file (StrmAssistant / Symedia compatible).
-    Alongside,
-}
-
-/// Global media-enhancement / background-automation policy (shared across all libraries).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct EnhancementConfig {
-    /// 全局后台媒体信息探测最大并发数 (1..=16)
-    pub media_info_concurrency: usize,
-    /// 全局后台元数据刮削最大并发数 (1..=16)
-    pub metadata_scrape_concurrency: usize,
-    /// 全局片头片尾/缩略图 FFmpeg 最大并发数 (1..=4)
-    pub marker_detection_concurrency: usize,
-    /// 入库扫描时是否允许主动探测远程 STRM 媒体信息（受并发与间隔限流保护，默认关闭）
-    pub extract_remote_strm_media_info: bool,
-    /// 远程 STRM 探测最小请求间隔（毫秒，0..=60000，防网盘风控）
-    pub remote_strm_probe_interval_ms: u64,
-    /// 优先读取旁路或集中目录中的 `-mediainfo.json` 缓存（免重复探测）
-    pub prefer_strm_mediainfo_sidecar: bool,
-    /// 探测成功后是否将媒体信息持久化为 `-mediainfo.json`（默认关闭）
-    pub persist_media_info_mode: MediaInfoPersistMode,
-    /// 启用中文拼音全拼、首字母缩写及简繁混搜（默认开启）
-    pub enable_chinese_search: bool,
-    /// 启用中文按拼音首字母排序与客户端 A–Z 索引条定位（默认开启）
-    pub enable_pinyin_sort: bool,
-    /// 启用近期连载剧集定时追更元数据刷新（默认关闭）
-    pub enable_episode_catch_up: bool,
-    /// 追更刷新回溯天数（最近入库或播出的单集，范围 1..=90，默认 14）
-    pub episode_catch_up_lookback_days: u32,
-    /// 媒体库首选中文时，自动尝试补全不含中文字符的单集标题（默认开启）
-    pub episode_catch_up_refresh_non_chinese_titles: bool,
-}
-
-impl Default for EnhancementConfig {
-    fn default() -> Self {
-        Self {
-            media_info_concurrency: 2,
-            metadata_scrape_concurrency: 3,
-            marker_detection_concurrency: 1,
-            extract_remote_strm_media_info: false,
-            remote_strm_probe_interval_ms: 1000,
-            prefer_strm_mediainfo_sidecar: true,
-            persist_media_info_mode: MediaInfoPersistMode::Off,
-            enable_chinese_search: true,
-            enable_pinyin_sort: true,
-            enable_episode_catch_up: false,
-            episode_catch_up_lookback_days: 14,
-            episode_catch_up_refresh_non_chinese_titles: true,
-        }
-    }
-}
-
-impl EnhancementConfig {
-    pub fn sanitized(mut self) -> Self {
-        self.media_info_concurrency = self.media_info_concurrency.clamp(1, 16);
-        self.metadata_scrape_concurrency = self.metadata_scrape_concurrency.clamp(1, 16);
-        self.marker_detection_concurrency = self.marker_detection_concurrency.clamp(1, 4);
-        self.remote_strm_probe_interval_ms = self.remote_strm_probe_interval_ms.min(60_000);
-        self.episode_catch_up_lookback_days = self.episode_catch_up_lookback_days.clamp(1, 90);
-        self
-    }
-
-    pub fn from_json_str(raw: &str) -> Self {
-        serde_json::from_str::<Self>(raw)
-            .unwrap_or_default()
-            .sanitized()
-    }
-}
+pub use emby_dto::admin::enhancements::{
+    EnhancementGlobalConfig as EnhancementConfig, MediaInfoPersistMode,
+};
 
 /// 运行时可修改的配置（通过 API 写入数据库，热更新无需重启）
 #[derive(Debug, Clone)]
@@ -1072,6 +997,19 @@ impl AppState {
         }
     }
 
+    async fn evict_sessions_where(&self, predicate: impl Fn(&SessionCache) -> bool) {
+        // Release all DashMap guards before removing sessions or awaiting Redis.
+        let tokens: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|entry| predicate(entry.value()))
+            .map(|entry| entry.key().clone())
+            .collect();
+        for token in tokens {
+            self.remove_cached_session(&token).await;
+        }
+    }
+
     /// Evict cached sessions matching any of the given session IDs (used when
     /// inactive sessions are timed out in PostgreSQL) and drop their WebSocket
     /// channels so timed-out sessions cannot stay cached in memory.
@@ -1084,15 +1022,8 @@ impl AppState {
         for sid in session_ids {
             self.ws_connections.remove(sid);
         }
-        let tokens: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|entry| id_set.contains(entry.value().session_id.as_str()))
-            .map(|entry| entry.key().clone())
-            .collect();
-        for token in tokens {
-            self.remove_cached_session(&token).await;
-        }
+        self.evict_sessions_where(|session| id_set.contains(session.session_id.as_str()))
+            .await;
     }
 
     /// Clear all process-local and shared access/read caches (used after full
@@ -1116,15 +1047,8 @@ impl AppState {
     pub async fn remove_cached_device_sessions(&self, device_id: &str) {
         self.ws_connections
             .retain(|_, conn| conn.device_id != device_id);
-        let tokens: Vec<_> = self
-            .sessions
-            .iter()
-            .filter(|entry| entry.value().device_id == device_id)
-            .map(|entry| entry.key().clone())
-            .collect();
-        for token in tokens {
-            self.remove_cached_session(&token).await;
-        }
+        self.evict_sessions_where(|session| session.device_id == device_id)
+            .await;
         if let Some(redis) = &self.redis {
             let index_key = device_session_index_key(device_id);
             let _ = redis.delete_indexed_members_critical(&index_key, &[]).await;
@@ -1134,15 +1058,8 @@ impl AppState {
     pub async fn remove_cached_user_sessions(&self, user_id: Uuid) {
         self.ws_connections
             .retain(|_, conn| conn.user_id != user_id);
-        let tokens: Vec<_> = self
-            .sessions
-            .iter()
-            .filter(|entry| entry.value().user_id == user_id)
-            .map(|entry| entry.key().clone())
-            .collect();
-        for token in tokens {
-            self.remove_cached_session(&token).await;
-        }
+        self.evict_sessions_where(|session| session.user_id == user_id)
+            .await;
 
         if let Some(redis) = &self.redis {
             let index_key = user_session_index_key(user_id);
@@ -1362,18 +1279,37 @@ impl AppState {
             .await
     }
 
+    async fn cache_indexed_media_read_json(
+        &self,
+        user_id: Option<Uuid>,
+        item_id: Option<i64>,
+        key: &str,
+        value: &serde_json::Value,
+        ttl: Duration,
+    ) {
+        let Some(redis) = &self.redis else { return };
+        let scoped_key = user_id.map(|id| user_media_read_cache_key(id, key));
+        let key = scoped_key.as_deref().unwrap_or(key);
+        let user_index = user_id.map(user_media_read_index_key);
+        let item_index = item_id.map(item_detail_index_key);
+
+        // The global index always comes first, followed by user and item when present.
+        let mut indexes = [(MEDIA_READ_INDEX_KEY, MEDIA_READ_INDEX_TTL); 3];
+        let mut count = 1;
+        for index in user_index.iter().chain(&item_index) {
+            indexes[count].0 = index;
+            count += 1;
+        }
+        redis
+            .set_json_indexed(key, value, ttl, &indexes[..count])
+            .await;
+    }
+
     /// Store a response that is independent of an individual user's playback
     /// state and authorization.  It still participates in the global media
     /// invalidation set used after library and metadata changes.
     pub async fn cache_media_read_json(&self, key: &str, value: &serde_json::Value, ttl: Duration) {
-        let Some(redis) = &self.redis else { return };
-        redis
-            .set_json_indexed(
-                key,
-                value,
-                ttl,
-                &[("media-read-keys", MEDIA_READ_INDEX_TTL)],
-            )
+        self.cache_indexed_media_read_json(None, None, key, value, ttl)
             .await;
     }
 
@@ -1387,19 +1323,7 @@ impl AppState {
         value: &serde_json::Value,
         ttl: Duration,
     ) {
-        let Some(redis) = &self.redis else { return };
-        let key = user_media_read_cache_key(user_id, key);
-        let user_index = format!("user-media-read-keys:{user_id}");
-        redis
-            .set_json_indexed(
-                &key,
-                value,
-                ttl,
-                &[
-                    ("media-read-keys", MEDIA_READ_INDEX_TTL),
-                    (&user_index, MEDIA_READ_INDEX_TTL),
-                ],
-            )
+        self.cache_indexed_media_read_json(Some(user_id), None, key, value, ttl)
             .await;
     }
 
@@ -1414,18 +1338,7 @@ impl AppState {
         value: &serde_json::Value,
         ttl: Duration,
     ) {
-        let Some(redis) = &self.redis else { return };
-        let item_index = item_detail_index_key(item_id);
-        redis
-            .set_json_indexed(
-                key,
-                value,
-                ttl,
-                &[
-                    ("media-read-keys", MEDIA_READ_INDEX_TTL),
-                    (&item_index, MEDIA_READ_INDEX_TTL),
-                ],
-            )
+        self.cache_indexed_media_read_json(None, Some(item_id), key, value, ttl)
             .await;
     }
 
@@ -1439,54 +1352,53 @@ impl AppState {
         value: &serde_json::Value,
         ttl: Duration,
     ) {
+        self.cache_indexed_media_read_json(Some(user_id), Some(item_id), key, value, ttl)
+            .await;
+    }
+
+    async fn invalidate_media_read_scopes<K: Copy + Eq + std::hash::Hash>(
+        &self,
+        ids: &[K],
+        scopes: impl FnOnce(&mut LocalItemDetailCache) -> &mut HashMap<K, CacheScope>,
+        index_key: impl Fn(K) -> String,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        {
+            let mut cache = self.local_item_cache_mut();
+            let epoch = self.advance_media_read_cache_epoch();
+            let scopes = scopes(&mut cache);
+            for id in ids {
+                if let Some(scope) = scopes.get_mut(id) {
+                    scope.invalidated_at = epoch;
+                }
+            }
+        }
         let Some(redis) = &self.redis else { return };
-        let key = user_media_read_cache_key(user_id, key);
-        let user_index = format!("user-media-read-keys:{user_id}");
-        let item_index = item_detail_index_key(item_id);
+        let indexes: Vec<_> = ids.iter().copied().map(index_key).collect();
         redis
-            .set_json_indexed(
-                &key,
-                value,
-                ttl,
-                &[
-                    ("media-read-keys", MEDIA_READ_INDEX_TTL),
-                    (&user_index, MEDIA_READ_INDEX_TTL),
-                    (&item_index, MEDIA_READ_INDEX_TTL),
-                ],
-            )
+            .delete_indexed_members_batch(&indexes, &[MEDIA_READ_INDEX_KEY])
             .await;
     }
 
     /// Invalidate cached detail payloads for a specific set of item IDs
     /// without clearing unrelated items or global browse/home read caches.
     pub async fn invalidate_item_detail_caches(&self, item_ids: &[i64]) {
-        if item_ids.is_empty() {
-            return;
-        }
-        {
-            let mut cache = self.local_item_cache_mut();
-            let epoch = self.advance_media_read_cache_epoch();
-            for id in item_ids {
-                if let Some(scope) = cache.items.get_mut(id) {
-                    scope.invalidated_at = epoch;
-                }
-            }
-        }
-        let Some(redis) = &self.redis else { return };
-        let indexes: Vec<_> = item_ids
-            .iter()
-            .copied()
-            .map(item_detail_index_key)
-            .collect();
-        redis
-            .delete_indexed_members_batch(&indexes, &["media-read-keys"])
-            .await;
+        self.invalidate_media_read_scopes(
+            item_ids,
+            |cache| &mut cache.items,
+            item_detail_index_key,
+        )
+        .await;
     }
 
     pub async fn invalidate_media_read_cache(&self) {
         self.clear_local_media_read_cache();
         let Some(redis) = &self.redis else { return };
-        redis.delete_indexed_members("media-read-keys", &[]).await;
+        redis
+            .delete_indexed_members(MEDIA_READ_INDEX_KEY, &[])
+            .await;
     }
 
     pub async fn invalidate_user_media_read_cache(&self, user_id: Uuid) {
@@ -1494,26 +1406,12 @@ impl AppState {
     }
 
     pub async fn invalidate_users_media_read_cache(&self, user_ids: &[Uuid]) {
-        if user_ids.is_empty() {
-            return;
-        }
-        {
-            let mut cache = self.local_item_cache_mut();
-            let epoch = self.advance_media_read_cache_epoch();
-            for id in user_ids {
-                if let Some(scope) = cache.users.get_mut(id) {
-                    scope.invalidated_at = epoch;
-                }
-            }
-        }
-        let Some(redis) = &self.redis else { return };
-        let indexes: Vec<_> = user_ids
-            .iter()
-            .map(|id| format!("user-media-read-keys:{id}"))
-            .collect();
-        redis
-            .delete_indexed_members_batch(&indexes, &["media-read-keys"])
-            .await;
+        self.invalidate_media_read_scopes(
+            user_ids,
+            |cache| &mut cache.users,
+            user_media_read_index_key,
+        )
+        .await;
     }
 
     pub async fn invalidate_user_authorization_cache(&self, user_id: Uuid) {
@@ -1643,6 +1541,10 @@ fn device_session_index_key(device_id: &str) -> String {
 
 fn user_media_read_cache_key(user_id: Uuid, key: &str) -> String {
     format!("user-media:{user_id}:{key}")
+}
+
+fn user_media_read_index_key(user_id: Uuid) -> String {
+    format!("user-media-read-keys:{user_id}")
 }
 
 fn item_detail_index_key(item_id: i64) -> String {
@@ -1942,6 +1844,9 @@ mod tests {
             put(key);
         }
         let before = reader.media_read_cache_epoch();
+        state.invalidate_item_detail_caches(&[]).await;
+        state.invalidate_users_media_read_cache(&[]).await;
+        assert_eq!(reader.media_read_cache_epoch(), before);
         state.invalidate_users_media_read_cache(&users[..2]).await;
         assert_eq!(reader.media_read_cache_epoch(), before + 1);
         assert!(!hit(&keys[0]) && !hit(&keys[1]));
@@ -1951,8 +1856,9 @@ mod tests {
         state.invalidate_user_media_read_cache(users[2]).await;
         assert_eq!(reader.media_read_cache_epoch(), before + 2);
         assert!(!hit(&keys[2]) && hit(&keys[0]));
-        state.invalidate_item_detail_caches(&[42]).await;
+        state.invalidate_item_detail_caches(&[42, 42, 999]).await;
         assert_eq!(reader.media_read_cache_epoch(), before + 3);
+        assert!(!state.local_item_cache_mut().items.contains_key(&999));
         assert!(!hit(&keys[0]) && !hit(shared) && hit(other));
         put(shared);
         assert!(hit(shared) && !hit(&keys[0]));

@@ -10,9 +10,10 @@ use tracing::{debug, info, warn};
 
 use crate::{
     client::CloudDriveClient,
+    grpc_web::GrpcWebStream,
     models::ChangeMonitorStatusDto,
     path::PathResolver,
-    proto::{FileSystemChange, FileSystemChangeType},
+    proto::{CloudDrivePushMessage, FileSystemChange, FileSystemChangeType},
     service::RuntimeSnapshot,
 };
 
@@ -148,19 +149,14 @@ impl FileSystemChangeMonitor {
         }
     }
 
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "subproject-3: separate cloud drive reconnect and event handling"
-    )]
     pub(crate) async fn run(
         self: Arc<Self>,
         mut snapshot_rx: watch::Receiver<Arc<RuntimeSnapshot>>,
         tx: mpsc::Sender<CloudFsChange>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
-        let mut backoff = self.initial_backoff;
-
-        loop {
+        let mut next_delay = Some(self.initial_backoff);
+        while let Some(delay) = next_delay {
             if *shutdown_rx.borrow() {
                 break;
             }
@@ -169,15 +165,10 @@ impl FileSystemChangeMonitor {
             let cfg = &snapshot.config;
             if !cfg.enable_library_refresh || !cfg.is_configured() {
                 self.set_idle(cfg.enable_library_refresh);
-                backoff = self.initial_backoff;
-                tokio::select! {
-                    _ = wait_shutdown(&mut shutdown_rx) => break,
-                    changed = snapshot_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                }
+                next_delay = tokio::select! {
+                    _ = wait_shutdown(&mut shutdown_rx) => None,
+                    changed = snapshot_rx.changed() => changed.ok().map(|_| self.initial_backoff),
+                };
                 continue;
             }
 
@@ -187,12 +178,9 @@ impl FileSystemChangeMonitor {
                 Ok(client) => Arc::clone(client),
                 Err(error) => {
                     self.set_disconnected(Some(error.clone()));
-                    match wait_backoff_or_signal(backoff, &mut snapshot_rx, &mut shutdown_rx).await
-                    {
-                        BackoffWake::Shutdown => break,
-                        BackoffWake::Reconfigured => backoff = self.initial_backoff,
-                        BackoffWake::Elapsed => backoff = (backoff * 2).min(self.max_backoff),
-                    }
+                    next_delay = self
+                        .wait_backoff_or_signal(delay, &mut snapshot_rx, &mut shutdown_rx)
+                        .await;
                     continue;
                 }
             };
@@ -204,112 +192,115 @@ impl FileSystemChangeMonitor {
             let stream_result = tokio::select! {
                 _ = wait_shutdown(&mut shutdown_rx) => break,
                 changed = snapshot_rx.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    backoff = self.initial_backoff;
+                    next_delay = changed.ok().map(|_| self.initial_backoff);
                     continue;
                 }
                 res = client.open_push_stream() => res,
             };
 
-            let (mut stream, used_token) = match stream_result {
-                Ok((stream, used_token)) => {
-                    // Only mark connected AFTER HTTP/gRPC-Web headers succeeded.
-                    // Defer resetting backoff until a real push message arrives or
-                    // the stream stays alive long enough to rule out immediate trailer errors.
-                    self.set_connected();
-                    info!(url = %cfg.redacted_url(), "Connected to CloudDrive2 file-system change stream");
-                    (stream, used_token)
-                }
+            let connection = match stream_result {
+                Ok(connection) => connection,
                 Err(error) => {
                     let message = error.to_string();
-                    warn!(%message, backoff_secs = backoff.as_secs(), "CloudDrive2 push stream connect failed");
+                    warn!(
+                        %message,
+                        backoff_secs = delay.as_secs(),
+                        "CloudDrive2 push stream connect failed"
+                    );
                     self.set_disconnected(Some(message));
-                    match wait_backoff_or_signal(backoff, &mut snapshot_rx, &mut shutdown_rx).await
-                    {
-                        BackoffWake::Shutdown => break,
-                        BackoffWake::Reconfigured => backoff = self.initial_backoff,
-                        BackoffWake::Elapsed => backoff = (backoff * 2).min(self.max_backoff),
-                    }
+                    next_delay = self
+                        .wait_backoff_or_signal(delay, &mut snapshot_rx, &mut shutdown_rx)
+                        .await;
                     continue;
                 }
             };
 
-            let connected_at = Instant::now();
-            let mut received_any_message = false;
-            let mut reconfigured = false;
-            let mut shutdown_requested = false;
-
-            loop {
-                tokio::select! {
-                    _ = wait_shutdown(&mut shutdown_rx) => {
-                        shutdown_requested = true;
-                        break;
-                    }
-                    changed = snapshot_rx.changed() => {
-                        if changed.is_err() {
-                            shutdown_requested = true;
-                        } else {
-                            reconfigured = true;
-                        }
-                        break;
-                    }
-                    msg = stream.next_message() => {
-                        match msg {
-                            Ok(Some(push_msg)) => {
-                                if !received_any_message {
-                                    received_any_message = true;
-                                    backoff = self.initial_backoff;
-                                }
-                                if push_msg.is_file_system_change()
-                                    && let Some(change) = push_msg.file_system_change
-                                {
-                                    self.handle_change(&client, change, &tx).await;
-                                }
-                            }
-                            Ok(None) => {
-                                debug!("CloudDrive2 push stream closed by server; will reconnect");
-                                self.set_disconnected(None);
-                                break;
-                            }
-                            Err(error) => {
-                                if error.is_auth_failure() {
-                                    client.invalidate_jwt_if_matches(&used_token).await;
-                                }
-                                let message = error.to_string();
-                                warn!(%message, "CloudDrive2 push stream error; will reconnect");
-                                self.set_disconnected(Some(message));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if shutdown_requested {
-                break;
-            }
-            if reconfigured {
-                self.set_disconnected(None);
-                backoff = self.initial_backoff;
-                continue;
-            }
-
-            if received_any_message || connected_at.elapsed() >= self.stable_connection_duration {
-                backoff = self.initial_backoff;
-            }
-
-            match wait_backoff_or_signal(backoff, &mut snapshot_rx, &mut shutdown_rx).await {
-                BackoffWake::Shutdown => break,
-                BackoffWake::Reconfigured => backoff = self.initial_backoff,
-                BackoffWake::Elapsed => backoff = (backoff * 2).min(self.max_backoff),
-            }
+            self.set_connected();
+            info!(url = %cfg.redacted_url(), "Connected to CloudDrive2 file-system change stream");
+            next_delay = self
+                .monitor_stream(
+                    &client,
+                    connection,
+                    delay,
+                    &tx,
+                    &mut snapshot_rx,
+                    &mut shutdown_rx,
+                )
+                .await;
         }
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.running = false;
         guard.connected = false;
+    }
+
+    async fn monitor_stream(
+        &self,
+        client: &CloudDriveClient,
+        (mut stream, used_token): (GrpcWebStream<CloudDrivePushMessage>, String),
+        mut delay: Duration,
+        tx: &mpsc::Sender<CloudFsChange>,
+        snapshot_rx: &mut watch::Receiver<Arc<RuntimeSnapshot>>,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Option<Duration> {
+        let connected_at = Instant::now();
+        let mut received_any_message = false;
+        loop {
+            let msg = tokio::select! {
+                _ = wait_shutdown(shutdown_rx) => return None,
+                changed = snapshot_rx.changed() => {
+                    changed.ok()?;
+                    self.set_disconnected(None);
+                    return Some(self.initial_backoff);
+                }
+                msg = stream.next_message() => msg,
+            };
+            match msg {
+                Ok(Some(push_msg)) => {
+                    received_any_message = true;
+                    if push_msg.is_file_system_change()
+                        && let Some(change) = push_msg.file_system_change
+                    {
+                        self.handle_change(client, change, tx).await;
+                    }
+                }
+                Ok(None) => {
+                    debug!("CloudDrive2 push stream closed by server; will reconnect");
+                    self.set_disconnected(None);
+                    break;
+                }
+                Err(error) => {
+                    if error.is_auth_failure() {
+                        client.invalidate_jwt_if_matches(&used_token).await;
+                    }
+                    let message = error.to_string();
+                    warn!(%message, "CloudDrive2 push stream error; will reconnect");
+                    self.set_disconnected(Some(message));
+                    break;
+                }
+            }
+        }
+
+        // An immediate trailer error after successful headers must not reset backoff.
+        if received_any_message || connected_at.elapsed() >= self.stable_connection_duration {
+            delay = self.initial_backoff;
+        }
+        self.wait_backoff_or_signal(delay, snapshot_rx, shutdown_rx)
+            .await
+    }
+
+    /// A reconfiguration resets the delay. A closed watch ends the monitor.
+    async fn wait_backoff_or_signal(
+        &self,
+        delay: Duration,
+        snapshot_rx: &mut watch::Receiver<Arc<RuntimeSnapshot>>,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Option<Duration> {
+        tokio::select! {
+            _ = wait_shutdown(shutdown_rx) => None,
+            changed = snapshot_rx.changed() => changed.ok().map(|_| self.initial_backoff),
+            _ = tokio::time::sleep(delay) => Some((delay * 2).min(self.max_backoff)),
+        }
     }
 
     async fn handle_change(
@@ -394,34 +385,6 @@ async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
         if *shutdown_rx.borrow() {
             return;
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackoffWake {
-    Shutdown,
-    Reconfigured,
-    Elapsed,
-}
-
-/// Sleeps for `delay` unless snapshot changes or shutdown fires. Distinguishes
-/// live reconfiguration from timer expiry because `watch::Receiver::changed`
-/// marks the snapshot seen before returning.
-async fn wait_backoff_or_signal(
-    delay: Duration,
-    snapshot_rx: &mut watch::Receiver<Arc<RuntimeSnapshot>>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> BackoffWake {
-    tokio::select! {
-        _ = wait_shutdown(shutdown_rx) => BackoffWake::Shutdown,
-        changed = snapshot_rx.changed() => {
-            if changed.is_err() {
-                BackoffWake::Shutdown
-            } else {
-                BackoffWake::Reconfigured
-            }
-        }
-        _ = tokio::time::sleep(delay) => BackoffWake::Elapsed,
     }
 }
 

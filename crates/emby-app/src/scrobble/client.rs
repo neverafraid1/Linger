@@ -6,6 +6,7 @@ use dashmap::{DashMap, mapref::entry::Entry};
 use emby_core::{concurrency::KeyedAsyncLocks, error::AppError, state::AppState};
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::BindingWriteError;
+pub use emby_dto::admin::ScrobbleDeviceCodeStart as DeviceCodeStartDto;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -381,16 +382,6 @@ pub struct PendingDeviceFlow {
     pub expires_at: Instant,
     pub interval_secs: u64,
     pub next_poll_at: Instant,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct DeviceCodeStartDto {
-    pub user_code: String,
-    pub verification_url: String,
-    pub activate_url: String,
-    pub expires_in: u64,
-    pub interval: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

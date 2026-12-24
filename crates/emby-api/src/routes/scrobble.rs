@@ -171,13 +171,7 @@ async fn start_device_code(
         .start_device_flow(&state.inner, user_id, provider)
         .await
         .map_err(|err| err.into_api_error())?;
-    Ok(Json(ScrobbleDeviceCodeStart {
-        user_code: dto.user_code,
-        verification_url: dto.verification_url,
-        activate_url: dto.activate_url,
-        expires_in: dto.expires_in,
-        interval: dto.interval,
-    }))
+    Ok(Json(dto))
 }
 
 async fn poll_device_code(
@@ -369,13 +363,7 @@ async fn trigger_import(
     )
     .await
     .map_err(|err| err.into_api_error())?;
-    Ok(Json(ScrobbleImportReport {
-        movies_marked: report.movies_marked,
-        episodes_marked: report.episodes_marked,
-        unmarked: report.unmarked,
-        progress_updated: report.progress_updated,
-        skipped_unchanged: report.skipped_unchanged,
-    }))
+    Ok(Json(report))
 }
 
 async fn trigger_export(
@@ -389,11 +377,7 @@ async fn trigger_export(
     let report = export_user(&state.inner, &state.scrobble, user_id, provider, None)
         .await
         .map_err(|err| err.into_api_error())?;
-    Ok(Json(ScrobbleExportReport {
-        movies_exported: report.movies_exported,
-        episodes_exported: report.episodes_exported,
-        collection_exported: report.collection_exported,
-    }))
+    Ok(Json(report))
 }
 
 async fn get_logs(
@@ -403,19 +387,7 @@ async fn get_logs(
 ) -> AppResult<Json<Vec<ScrobbleLogEntry>>> {
     let provider = parse_provider(&provider_raw)?;
     let user_id = require_interactive_user(&auth)?;
-    let logs = state
-        .scrobble
-        .get_logs(user_id, provider)
-        .into_iter()
-        .map(|entry| ScrobbleLogEntry {
-            timestamp: entry.timestamp,
-            provider: entry.provider,
-            action: entry.action,
-            success: entry.success,
-            detail: entry.detail,
-        })
-        .collect();
-    Ok(Json(logs))
+    Ok(Json(state.scrobble.get_logs(user_id, provider)))
 }
 
 async fn clear_logs(

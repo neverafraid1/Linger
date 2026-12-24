@@ -20,12 +20,12 @@ use tokio_util::io::ReaderStream;
 use emby_app::{
     backup::{self, BackupContext},
     temp_file::TempFileGuard,
-    types::{BackupStatus as OperationStatus, ServerControl},
+    types::ServerControl,
 };
 use emby_core::error::{AppError, AppResult};
 use emby_dto::admin::{BackupListResponse, BackupStatus, UploadedBackup};
 
-use crate::{middleware::auth::AuthenticatedUser, state::ApiState};
+use crate::{middleware::auth::AuthenticatedUser, routes::access::require_admin, state::ApiState};
 
 const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
@@ -64,17 +64,6 @@ fn restore_context(state: ApiState) -> BackupContext {
     context
 }
 
-fn status_dto(status: OperationStatus) -> BackupStatus {
-    BackupStatus {
-        running: status.running,
-        operation: status.operation,
-        started_at: status.started_at,
-        completed_at: status.completed_at,
-        backup_name: status.backup_name,
-        message: status.message,
-    }
-}
-
 async fn get_backups(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -83,7 +72,7 @@ async fn get_backups(
     let context = backup_context(&state);
     let backups = backup::list_backups(&context.app).await?;
     Ok(Json(BackupListResponse {
-        status: status_dto(context.status_snapshot()),
+        status: context.status_snapshot(),
         backups,
     }))
 }
@@ -94,7 +83,7 @@ async fn start_backup(
 ) -> AppResult<(StatusCode, Json<BackupStatus>)> {
     require_admin(&auth)?;
     let status = backup::spawn_backup_job(backup_context(&state))?;
-    Ok((StatusCode::ACCEPTED, Json(status_dto(status))))
+    Ok((StatusCode::ACCEPTED, Json(status)))
 }
 
 async fn upload_backup(
@@ -211,15 +200,7 @@ async fn start_restore(
 ) -> AppResult<(StatusCode, Json<BackupStatus>)> {
     require_admin(&auth)?;
     let status = backup::spawn_restore_job(restore_context(state), name).await?;
-    Ok((StatusCode::ACCEPTED, Json(status_dto(status))))
-}
-
-fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
-    if auth.is_admin {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden("Admin access required".into()))
-    }
+    Ok((StatusCode::ACCEPTED, Json(status)))
 }
 
 #[cfg(test)]

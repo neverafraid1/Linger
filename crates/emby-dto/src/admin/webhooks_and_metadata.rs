@@ -65,21 +65,21 @@ pub struct UserNotificationInfo {
     pub custom_header_names: Vec<String>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
 pub struct WebhookTestResult {
     pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub status_code: Option<u16>,
     #[cfg_attr(feature = "ts-bindings", ts(type = "number"))]
     pub latency_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub error: Option<String>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
@@ -89,13 +89,11 @@ pub struct WebhookDeliveryRecord {
     pub endpoint_name: String,
     pub target_host: String,
     pub event: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub status_code: Option<u16>,
     pub success: bool,
     #[cfg_attr(feature = "ts-bindings", ts(type = "number"))]
     pub latency_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub error: Option<String>,
 }
@@ -121,29 +119,23 @@ pub struct MetadataProviderSettings {
 }
 
 /// Writable provider fields currently posted as part of /System/Configuration.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase", default)]
 pub struct UpdateMetadataProviderSettingsPayload {
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub tmdb_api_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub tvdb_api_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub fanart_api_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub open_subtitles_api_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub open_subtitles_username: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub open_subtitles_password: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub http_proxy: Option<String>,
 }

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::repo::escape_like;
+use crate::repo::{escape_like, escape_like_substring};
 
 pub const MIN_TZ_OFFSET_MINS: i32 = -720;
 pub const MAX_TZ_OFFSET_MINS: i32 = 840;
@@ -1315,7 +1315,7 @@ fn push_history_extra_where(qb: &mut QueryBuilder<Postgres>, filter: &PlaybackHi
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let pat = format!("%{}%", escape_like(search));
+        let pat = escape_like_substring(search);
         qb.push(" AND (pa.item_name ILIKE ")
             .push_bind(pat.clone())
             .push(" ESCAPE '\\' OR COALESCE(pa.series_name, '') ILIKE ")
@@ -1324,38 +1324,18 @@ fn push_history_extra_where(qb: &mut QueryBuilder<Postgres>, filter: &PlaybackHi
             .push_bind(pat)
             .push(" ESCAPE '\\')");
     }
-    if let Some(client) = filter
-        .client_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let pat = format!("%{}%", escape_like(client));
-        qb.push(" AND pa.client_name ILIKE ")
-            .push_bind(pat)
-            .push(" ESCAPE '\\'");
-    }
-    if let Some(device) = filter
-        .device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let pat = format!("%{}%", escape_like(device));
-        qb.push(" AND pa.device_name ILIKE ")
-            .push_bind(pat)
-            .push(" ESCAPE '\\'");
-    }
-    if let Some(ip) = filter
-        .remote_address
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let pat = format!("%{}%", escape_like(ip));
-        qb.push(" AND pa.remote_address ILIKE ")
-            .push_bind(pat)
-            .push(" ESCAPE '\\'");
+    for (column, value) in [
+        ("pa.client_name", filter.client_name.as_deref()),
+        ("pa.device_name", filter.device_name.as_deref()),
+        ("pa.remote_address", filter.remote_address.as_deref()),
+    ] {
+        if let Some(term) = value.map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND ")
+                .push(column)
+                .push(" ILIKE ")
+                .push_bind(escape_like_substring(term))
+                .push(" ESCAPE '\\'");
+        }
     }
 }
 

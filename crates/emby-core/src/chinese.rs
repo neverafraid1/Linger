@@ -265,61 +265,45 @@ fn pinyin_variants(simplified: &str) -> Vec<(String, String, String)> {
     let mut variants: Vec<(String, String, String)> =
         vec![(String::new(), String::new(), String::new())];
 
+    fn append_token((compact, spaced, initials): &mut (String, String, String), token: &str) {
+        compact.push_str(token);
+        if !spaced.is_empty() {
+            spaced.push(' ');
+        }
+        spaced.push_str(token);
+        if let Some(first) = token.chars().next() {
+            initials.push(first);
+        }
+    }
+
     for unit in &units {
-        match unit {
-            Unit::AsciiWord(word) => {
-                let first_char = word.chars().next();
-                for (compact, spaced, initials) in &mut variants {
-                    compact.push_str(word);
-                    if !spaced.is_empty() {
-                        spaced.push(' ');
-                    }
-                    spaced.push_str(word);
-                    if let Some(first) = first_char {
-                        initials.push(first);
-                    }
-                }
+        let token = match unit {
+            Unit::AsciiWord(word) => word.as_str(),
+            Unit::Hanzi(readings)
+                if readings.len() == 1 || variants.len() >= MAX_POLYPHONIC_VARIANTS =>
+            {
+                readings[0]
             }
             Unit::Hanzi(readings) => {
-                if readings.len() == 1 || variants.len() >= MAX_POLYPHONIC_VARIANTS {
-                    let reading = readings[0];
-                    let initial = reading.chars().next();
-                    for (compact, spaced, initials) in &mut variants {
-                        compact.push_str(reading);
-                        if !spaced.is_empty() {
-                            spaced.push(' ');
+                let mut next_variants = Vec::with_capacity(
+                    (variants.len() * readings.len()).min(MAX_POLYPHONIC_VARIANTS),
+                );
+                'outer: for variant in &variants {
+                    for &reading in readings {
+                        if next_variants.len() >= MAX_POLYPHONIC_VARIANTS {
+                            break 'outer;
                         }
-                        spaced.push_str(reading);
-                        if let Some(first) = initial {
-                            initials.push(first);
-                        }
+                        let mut next = variant.clone();
+                        append_token(&mut next, reading);
+                        next_variants.push(next);
                     }
-                } else {
-                    let mut next_variants = Vec::with_capacity(
-                        (variants.len() * readings.len()).min(MAX_POLYPHONIC_VARIANTS),
-                    );
-                    'outer: for (compact, spaced, initials) in &variants {
-                        for &reading in readings {
-                            if next_variants.len() >= MAX_POLYPHONIC_VARIANTS {
-                                break 'outer;
-                            }
-                            let mut c = compact.clone();
-                            c.push_str(reading);
-                            let mut s = spaced.clone();
-                            if !s.is_empty() {
-                                s.push(' ');
-                            }
-                            s.push_str(reading);
-                            let mut i = initials.clone();
-                            if let Some(first) = reading.chars().next() {
-                                i.push(first);
-                            }
-                            next_variants.push((c, s, i));
-                        }
-                    }
-                    variants = next_variants;
                 }
+                variants = next_variants;
+                continue;
             }
+        };
+        for variant in &mut variants {
+            append_token(variant, token);
         }
     }
 

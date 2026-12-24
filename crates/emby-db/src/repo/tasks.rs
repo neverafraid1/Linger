@@ -29,6 +29,9 @@ const CLEAN_PLAYBACK_REPORTING_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770009
 const CATCH_UP_DEFAULT_INTERVAL_TICKS: i64 = 432_000_000_000; // 12 hours
 const TICKS_PER_DAY: i64 = 864_000_000_000;
 
+const TASK_SELECT_COLS: &str = "id, key, name, description, category, state, current_progress, \
+    last_execution_result, triggers, is_hidden, started_at, next_run_at";
+
 #[derive(Debug, Clone, FromRow)]
 pub struct ScheduledTaskRow {
     pub id: String,
@@ -226,14 +229,13 @@ pub async fn list(
     // example, Detect Episode Intros); Linlang currently has no disabled task
     // state, so only an explicit false excludes the built-in tasks.
     let include_enabled_tasks = is_enabled_filter_includes_builtin_tasks(is_enabled);
-    let rows = sqlx::query_as(
-        r#"SELECT id, key, name, description, category, state, current_progress,
-                  last_execution_result, triggers, is_hidden, started_at, next_run_at
+    let rows = sqlx::query_as(trusted_sql!(
+        r#"SELECT {TASK_SELECT_COLS}
            FROM scheduled_tasks
            WHERE ($1::BOOLEAN IS NULL OR is_hidden = $1)
              AND $2::BOOLEAN
-           ORDER BY name, id"#,
-    )
+           ORDER BY name, id"#
+    ))
     .bind(is_hidden)
     .bind(include_enabled_tasks)
     .fetch_all(pool)
@@ -246,11 +248,10 @@ fn is_enabled_filter_includes_builtin_tasks(is_enabled: Option<bool>) -> bool {
 }
 
 pub async fn get_by_id(pool: &PgPool, id: &str) -> AppResult<Option<ScheduledTaskRow>> {
-    let row = sqlx::query_as(
-        r#"SELECT id, key, name, description, category, state, current_progress,
-                  last_execution_result, triggers, is_hidden, started_at, next_run_at
-           FROM scheduled_tasks WHERE id = $1"#,
-    )
+    let row = sqlx::query_as(trusted_sql!(
+        r#"SELECT {TASK_SELECT_COLS}
+           FROM scheduled_tasks WHERE id = $1"#
+    ))
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -258,11 +259,10 @@ pub async fn get_by_id(pool: &PgPool, id: &str) -> AppResult<Option<ScheduledTas
 }
 
 pub async fn get_by_key(pool: &PgPool, key: &str) -> AppResult<Option<ScheduledTaskRow>> {
-    let row = sqlx::query_as(
-        r#"SELECT id, key, name, description, category, state, current_progress,
-                  last_execution_result, triggers, is_hidden, started_at, next_run_at
-           FROM scheduled_tasks WHERE key = $1"#,
-    )
+    let row = sqlx::query_as(trusted_sql!(
+        r#"SELECT {TASK_SELECT_COLS}
+           FROM scheduled_tasks WHERE key = $1"#
+    ))
     .bind(key)
     .fetch_optional(pool)
     .await?;
@@ -733,13 +733,12 @@ async fn finish_task(
     force_cancel: bool,
 ) -> AppResult<Option<TaskCompletion>> {
     let mut tx = pool.begin().await?;
-    let Some(task) = sqlx::query_as::<_, ScheduledTaskRow>(
-        r#"SELECT id, key, name, description, category, state, current_progress,
-                  last_execution_result, triggers, is_hidden, started_at, next_run_at
+    let Some(task) = sqlx::query_as::<_, ScheduledTaskRow>(trusted_sql!(
+        r#"SELECT {TASK_SELECT_COLS}
            FROM scheduled_tasks
            WHERE key = $1
-           FOR UPDATE"#,
-    )
+           FOR UPDATE"#
+    ))
     .bind(key)
     .fetch_optional(&mut *tx)
     .await?

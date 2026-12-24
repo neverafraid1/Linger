@@ -71,6 +71,7 @@ pub enum ScrobbleDevicePollStatus {
     Error,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
@@ -78,10 +79,8 @@ pub struct ScrobbleDevicePollResult {
     pub status: ScrobbleDevicePollStatus,
     #[cfg_attr(feature = "ts-bindings", ts(type = "number"))]
     pub interval: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub remote_username: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub error: Option<String>,
 }

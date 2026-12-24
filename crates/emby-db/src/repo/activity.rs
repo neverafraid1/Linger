@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::models::ActivityLogRow;
@@ -157,54 +157,19 @@ pub async fn get_entries(
             .await?
     };
 
-    let rows = match (min_date, limit) {
-        (Some(min_date), Some(limit)) => {
-            sqlx::query_as::<_, ActivityLogRow>(trusted_sql!(
-                "SELECT {SELECT_COLS}
-                 FROM activity_log entry
-                 WHERE entry.date >= $1
-                 ORDER BY entry.date DESC, entry.id DESC LIMIT $2 OFFSET $3"
-            ))
-            .bind(min_date)
-            .bind(limit)
-            .bind(start_index)
-            .fetch_all(pool)
-            .await?
-        }
-        (Some(min_date), None) => {
-            sqlx::query_as::<_, ActivityLogRow>(trusted_sql!(
-                "SELECT {SELECT_COLS}
-                 FROM activity_log entry
-                 WHERE entry.date >= $1
-                 ORDER BY entry.date DESC, entry.id DESC OFFSET $2"
-            ))
-            .bind(min_date)
-            .bind(start_index)
-            .fetch_all(pool)
-            .await?
-        }
-        (None, Some(limit)) => {
-            sqlx::query_as::<_, ActivityLogRow>(trusted_sql!(
-                "SELECT {SELECT_COLS}
-                 FROM activity_log entry
-                 ORDER BY entry.date DESC, entry.id DESC LIMIT $1 OFFSET $2"
-            ))
-            .bind(limit)
-            .bind(start_index)
-            .fetch_all(pool)
-            .await?
-        }
-        (None, None) => {
-            sqlx::query_as::<_, ActivityLogRow>(trusted_sql!(
-                "SELECT {SELECT_COLS}
-                 FROM activity_log entry
-                 ORDER BY entry.date DESC, entry.id DESC OFFSET $1"
-            ))
-            .bind(start_index)
-            .fetch_all(pool)
-            .await?
-        }
-    };
-
+    let mut query = QueryBuilder::<Postgres>::new("SELECT ");
+    query.push(SELECT_COLS).push(" FROM activity_log entry");
+    if let Some(min_date) = min_date {
+        query.push(" WHERE entry.date >= ").push_bind(min_date);
+    }
+    query.push(" ORDER BY entry.date DESC, entry.id DESC");
+    if let Some(limit) = limit {
+        query.push(" LIMIT ").push_bind(limit);
+    }
+    query.push(" OFFSET ").push_bind(start_index);
+    let rows = query
+        .build_query_as::<ActivityLogRow>()
+        .fetch_all(pool)
+        .await?;
     Ok((rows, total))
 }

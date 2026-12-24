@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Row};
 
-use super::{VisibilityPolicy, items::PagedResult, normalize_policy_tags, policy_filter_sql};
+use super::{VisibilityPolicy, items::PagedResult, positional_policy_filter};
 
 #[derive(Debug, Clone)]
 pub struct RemoteEpisodeCatalogEntry {
@@ -126,13 +126,10 @@ pub async fn virtual_episode_page(
     start_index: i64,
     limit: Option<i64>,
 ) -> AppResult<PagedResult<VirtualEpisode>> {
-    let tags = normalize_policy_tags(policy.blocked_tags);
-    let visibility = policy_filter_sql(
+    let (tags, visibility) = positional_policy_filter(
         "series",
-        "$3",
-        "$4",
-        "$5",
-        tags.is_some(),
+        3,
+        policy.blocked_tags,
         policy.tag_blocking_mode_inclusive,
     );
     let comparison = match kind {

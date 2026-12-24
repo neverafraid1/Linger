@@ -205,12 +205,7 @@ async fn admin_test_webhook(
     };
     let config = build_test_config(&state, &auth, &body).await?;
     let result = state.webhooks.send_test(&state.inner, &config).await;
-    Ok(Json(WebhookTestResult {
-        ok: result.ok,
-        status_code: result.status_code,
-        latency_ms: result.latency_ms,
-        error: result.error,
-    }))
+    Ok(Json(result))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -310,23 +305,7 @@ async fn list_webhook_deliveries(
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<Json<Vec<WebhookDeliveryRecord>>> {
     require_admin(&auth)?;
-    let deliveries = state
-        .webhooks
-        .deliveries()
-        .into_iter()
-        .map(|record| WebhookDeliveryRecord {
-            timestamp: record.timestamp,
-            endpoint_id: record.endpoint_id,
-            endpoint_name: record.endpoint_name,
-            target_host: record.target_host,
-            event: record.event,
-            status_code: record.status_code,
-            success: record.success,
-            latency_ms: record.latency_ms,
-            error: record.error,
-        })
-        .collect();
-    Ok(Json(deliveries))
+    Ok(Json(state.webhooks.deliveries()))
 }
 
 async fn clear_webhook_deliveries(

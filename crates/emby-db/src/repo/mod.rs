@@ -1,3 +1,5 @@
+use sqlx::{Postgres, QueryBuilder, Transaction};
+
 // SQLx 0.9 requires an explicit audit boundary around dynamically assembled
 // SQL. This macro is only for repository-owned column lists and allowlisted
 // clauses; request values must continue to use bind parameters.
@@ -42,6 +44,47 @@ pub(crate) fn escape_like(value: &str) -> String {
 /// match (`%escaped%` with `ESCAPE '\'`).
 pub(crate) fn escape_like_substring(value: &str) -> String {
     format!("%{}%", escape_like(value))
+}
+
+fn chinese_search_terms(term: &str, enabled: bool) -> [Option<String>; 2] {
+    if !enabled {
+        return [None, None];
+    }
+    let normalized = emby_core::chinese::normalize_search_query(term);
+    let compact = emby_core::chinese::compact_search_query(term);
+    let distinct_compact = !compact.is_empty() && compact != normalized;
+    [
+        (!normalized.is_empty()).then_some(normalized),
+        distinct_compact.then_some(compact),
+    ]
+}
+
+struct SearchPattern {
+    term: String,
+    pattern: String,
+    raw: bool,
+}
+
+/// Emit normalized, distinct compact, then (unless normalized already matches)
+/// raw text. Items lowercase LIKE patterns while people preserve case for ILIKE.
+fn search_patterns(
+    term: &str,
+    chinese: bool,
+    escape: fn(&str) -> String,
+) -> impl Iterator<Item = SearchPattern> {
+    let [normalized, compact] = chinese_search_terms(term, chinese);
+    let include_raw = normalized.as_deref() != Some(term.to_lowercase().as_str());
+    let raw = include_raw.then(|| term.to_owned());
+    normalized
+        .into_iter()
+        .chain(compact)
+        .map(|value| (value, false))
+        .chain(raw.map(|value| (value, true)))
+        .map(move |(term, raw)| SearchPattern {
+            pattern: escape(&term),
+            term,
+            raw,
+        })
 }
 
 /// Builds a parameterized SQL predicate enforcing `BlockedTags` (absent,
@@ -94,6 +137,76 @@ pub(crate) fn policy_filter_sql(
         "({rating_param}::INTEGER IS NULL OR ({rating_param}::INTEGER >= 0 AND ({rating_expression}) <= {rating_param})) \
          AND {tag_filter}"
     )
+}
+
+/// Bind the rating, normalized tags and inclusive flag in consecutive slots.
+pub(crate) fn positional_policy_filter(
+    alias: &'static str,
+    first_param: usize,
+    tags: Option<&[String]>,
+    inclusive: bool,
+) -> (Option<Vec<String>>, String) {
+    let tags = normalize_policy_tags(tags);
+    let predicate = policy_filter_sql(
+        alias,
+        &format!("${first_param}"),
+        &format!("${}", first_param + 1),
+        &format!("${}", first_param + 2),
+        tags.is_some(),
+        inclusive,
+    );
+    (tags, predicate)
+}
+
+pub(crate) fn push_parental_rating_filter(
+    qb: &mut QueryBuilder<Postgres>,
+    alias: &'static str,
+    limit: Option<i32>,
+) {
+    if let Some(limit) = limit {
+        if limit < 0 {
+            qb.push(" AND FALSE");
+        } else {
+            qb.push(" AND (")
+                .push(items::inherited_parental_rating_value_sql(alias))
+                .push(") <= ")
+                .push_bind(limit);
+        }
+    }
+}
+
+pub(crate) fn push_normalized_tag_filter(
+    qb: &mut QueryBuilder<Postgres>,
+    alias: &'static str,
+    tags: Option<Vec<String>>,
+    inclusive: bool,
+) {
+    let Some(tags) = tags else { return };
+    // Keep both partial GIN predicates visible to generic plans.
+    if inclusive {
+        qb.push(format!(
+            " AND jsonb_typeof({alias}.tags) = 'array' AND {alias}.tags <> '[]'::jsonb \
+             AND linlang_normalized_text_array({alias}.tags) ?| "
+        ))
+        .push_bind(tags);
+    } else {
+        qb.push(format!(
+            " AND NOT (linlang_normalized_text_array({alias}.tags) ?| "
+        ))
+        .push_bind(tags)
+        .push(")");
+    }
+}
+
+pub(crate) async fn lock_text_advisory_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Matches items directly under `$parent` (including library-root Movies and

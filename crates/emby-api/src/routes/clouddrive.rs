@@ -16,13 +16,11 @@ use emby_core::{
     error::{AppError, AppResult},
     linlang_version,
 };
-use emby_dto::admin::{
-    CloudDriveConfigView, CloudDrivePathMapping, CloudDriveTestResult,
-    UpdateCloudDriveConfigPayload,
-};
+use emby_dto::admin::{CloudDriveConfigView, CloudDriveTestResult, UpdateCloudDriveConfigPayload};
 use serde_json::Value;
 
 use crate::middleware::auth::AuthenticatedUser;
+use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
 const EMBY_SERVER_KIND: &str = "Emby";
@@ -254,9 +252,7 @@ async fn get_config(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<Json<CloudDriveConfigView>> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let cfg = state.clouddrive.config();
     Ok(Json(config_view(&cfg)))
 }
@@ -266,9 +262,7 @@ async fn update_config(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(patch): Json<UpdateCloudDriveConfigPayload>,
 ) -> AppResult<Json<CloudDriveConfigView>> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let _update_guard = state.clouddrive.config_update_lock().lock().await;
     let current = state.clouddrive.config();
     let next = merge_config_update(&current, patch).map_err(AppError::ValidationError)?;
@@ -305,31 +299,9 @@ async fn test_connection(
     Extension(auth): Extension<AuthenticatedUser>,
     body: Bytes,
 ) -> AppResult<Json<CloudDriveTestResult>> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     let draft = test_config_draft(state.clouddrive.config(), &body)?;
-    let result = CloudDriveService::test_connection(draft).await;
-    Ok(Json(CloudDriveTestResult {
-        ok: result.ok,
-        connected: result.connected,
-        authenticated: result.authenticated,
-        system_ready: result.system_ready,
-        account_name: result.account_name,
-        mount_count: result.mount_count,
-        mappings: result
-            .mappings
-            .into_iter()
-            .map(|mapping| CloudDrivePathMapping {
-                server_prefix: mapping.server_prefix,
-                cloud_path: mapping.cloud_path,
-                is_mounted: mapping.is_mounted,
-                local_mount: mapping.local_mount,
-                read_only: mapping.read_only,
-            })
-            .collect(),
-        error: result.error,
-    }))
+    Ok(Json(CloudDriveService::test_connection(draft).await))
 }
 
 #[cfg(test)]

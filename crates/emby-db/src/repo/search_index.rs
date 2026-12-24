@@ -72,6 +72,17 @@ pub async fn backfill_search_indexes(
         return Ok(stats);
     }
 
+    let missing_search_or_sort = if force_all {
+        ""
+    } else {
+        "AND BTRIM(name) <> '' AND (pinyin_sort_name = '' OR search_text = '')"
+    };
+    let missing_search = if force_all {
+        ""
+    } else {
+        "AND BTRIM(name) <> '' AND search_text = ''"
+    };
+
     // 1. media_entities
     let mut last_entity_id: Option<i64> = None;
     loop {
@@ -84,33 +95,18 @@ pub async fn backfill_search_indexes(
             extra_data: Value,
         }
 
-        let rows: Vec<EntityRow> = if force_all {
-            sqlx::query_as(
-                r#"SELECT id, name, original_title, sort_name, extra_data
-                   FROM media_entities
-                   WHERE ($1::bigint IS NULL OR id > $1)
-                   ORDER BY id
-                   LIMIT $2"#,
-            )
-            .bind(last_entity_id)
-            .bind(BACKFILL_BATCH_SIZE)
-            .fetch_all(pool)
-            .await?
-        } else {
-            sqlx::query_as(
-                r#"SELECT id, name, original_title, sort_name, extra_data
-                   FROM media_entities
-                   WHERE ($1::bigint IS NULL OR id > $1)
-                     AND BTRIM(name) <> ''
-                     AND (pinyin_sort_name = '' OR search_text = '')
-                   ORDER BY id
-                   LIMIT $2"#,
-            )
-            .bind(last_entity_id)
-            .bind(BACKFILL_BATCH_SIZE)
-            .fetch_all(pool)
-            .await?
-        };
+        let rows: Vec<EntityRow> = sqlx::query_as(trusted_sql!(
+            r#"SELECT id, name, original_title, sort_name, extra_data
+               FROM media_entities
+               WHERE ($1::bigint IS NULL OR id > $1)
+                 {missing_search_or_sort}
+               ORDER BY id
+               LIMIT $2"#
+        ))
+        .bind(last_entity_id)
+        .bind(BACKFILL_BATCH_SIZE)
+        .fetch_all(pool)
+        .await?;
         if rows.is_empty() {
             break;
         }
@@ -213,33 +209,18 @@ pub async fn backfill_search_indexes(
             name: String,
         }
 
-        let rows: Vec<PersonLite> = if force_all {
-            sqlx::query_as(
-                r#"SELECT id, name
-                   FROM people
-                   WHERE ($1::bigint IS NULL OR id > $1)
-                   ORDER BY id
-                   LIMIT $2"#,
-            )
-            .bind(last_person_id)
-            .bind(BACKFILL_BATCH_SIZE)
-            .fetch_all(pool)
-            .await?
-        } else {
-            sqlx::query_as(
-                r#"SELECT id, name
-                   FROM people
-                   WHERE ($1::bigint IS NULL OR id > $1)
-                     AND BTRIM(name) <> ''
-                     AND search_text = ''
-                   ORDER BY id
-                   LIMIT $2"#,
-            )
-            .bind(last_person_id)
-            .bind(BACKFILL_BATCH_SIZE)
-            .fetch_all(pool)
-            .await?
-        };
+        let rows: Vec<PersonLite> = sqlx::query_as(trusted_sql!(
+            r#"SELECT id, name
+               FROM people
+               WHERE ($1::bigint IS NULL OR id > $1)
+                 {missing_search}
+               ORDER BY id
+               LIMIT $2"#
+        ))
+        .bind(last_person_id)
+        .bind(BACKFILL_BATCH_SIZE)
+        .fetch_all(pool)
+        .await?;
         if rows.is_empty() {
             break;
         }
@@ -284,33 +265,18 @@ pub async fn backfill_search_indexes(
             name: String,
         }
 
-        let rows: Vec<CollectionLite> = if force_all {
-            sqlx::query_as(
-                r#"SELECT id, name
-                   FROM collections
-                   WHERE ($1::bigint IS NULL OR id > $1)
-                   ORDER BY id
-                   LIMIT $2"#,
-            )
-            .bind(last_collection_id)
-            .bind(BACKFILL_BATCH_SIZE)
-            .fetch_all(pool)
-            .await?
-        } else {
-            sqlx::query_as(
-                r#"SELECT id, name
-                   FROM collections
-                   WHERE ($1::bigint IS NULL OR id > $1)
-                     AND BTRIM(name) <> ''
-                     AND (pinyin_sort_name = '' OR search_text = '')
-                   ORDER BY id
-                   LIMIT $2"#,
-            )
-            .bind(last_collection_id)
-            .bind(BACKFILL_BATCH_SIZE)
-            .fetch_all(pool)
-            .await?
-        };
+        let rows: Vec<CollectionLite> = sqlx::query_as(trusted_sql!(
+            r#"SELECT id, name
+               FROM collections
+               WHERE ($1::bigint IS NULL OR id > $1)
+                 {missing_search_or_sort}
+               ORDER BY id
+               LIMIT $2"#
+        ))
+        .bind(last_collection_id)
+        .bind(BACKFILL_BATCH_SIZE)
+        .fetch_all(pool)
+        .await?;
         if rows.is_empty() {
             break;
         }

@@ -1,8 +1,8 @@
 //! PostgreSQL repository for Trakt & DuckLog per-user bindings and sync state.
 
 use crate::models::UserScrobbleAccountRow;
+use crate::repo::positional_policy_filter;
 use crate::repo::user_data_key::resolve_version_data_keys_locked;
-use crate::repo::{normalize_policy_tags, policy_filter_sql};
 use chrono::{DateTime, Utc};
 use emby_core::error::{AppError, AppResult};
 use serde_json::Value as JsonValue;
@@ -520,51 +520,16 @@ pub async fn list_syncable_movies(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
 ) -> AppResult<Vec<SyncableMovieRow>> {
-    if effective_library_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let normalized_tags = normalize_policy_tags(policy_tags);
-    let policy_sql = policy_filter_sql(
-        "e",
-        "$3",
-        "$4",
-        "$5",
-        normalized_tags.is_some(),
+    list_syncable_videos(
+        pool,
+        user_id,
+        effective_library_ids,
+        parental_rating_limit,
+        policy_tags,
         policy_inclusive,
-    );
-    let sql = trusted_sql!(
-        "SELECT DISTINCT ON (e.user_data_key)
-                v.id AS version_id,
-                e.library_id,
-                e.user_data_key AS data_key,
-                e.name,
-                e.production_year,
-                e.provider_ids,
-                v.run_time_ticks,
-                COALESCE(u.played, FALSE) AS played,
-                COALESCE(u.play_count, 0) AS play_count,
-                u.last_played_date,
-                COALESCE(u.playback_position_ticks, 0) AS playback_position_ticks,
-                u.playback_position_updated_at
-           FROM media_entities e
-           JOIN media_versions v ON v.id = e.primary_version_id
-           LEFT JOIN user_item_data u
-             ON u.user_id = $1 AND u.data_key = e.user_data_key
-          WHERE e.type = 'Movie'
-            AND e.primary_version_id IS NOT NULL
-            AND e.library_id = ANY($2)
-            AND {policy_sql}
-          ORDER BY e.user_data_key, e.date_created ASC, e.id ASC"
-    );
-    let rows = sqlx::query_as(sql)
-        .bind(user_id)
-        .bind(effective_library_ids)
-        .bind(parental_rating_limit)
-        .bind(normalized_tags)
-        .bind(policy_inclusive)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
+        SyncableVideo::Movie,
+    )
+    .await
 }
 
 /// Lists deduplicated local episodes accessible to `user_id` under their
@@ -578,30 +543,61 @@ pub async fn list_syncable_episodes(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
 ) -> AppResult<Vec<SyncableEpisodeRow>> {
+    list_syncable_videos(
+        pool,
+        user_id,
+        effective_library_ids,
+        parental_rating_limit,
+        policy_tags,
+        policy_inclusive,
+        SyncableVideo::Episode,
+    )
+    .await
+}
+
+enum SyncableVideo {
+    Movie,
+    Episode,
+}
+
+async fn list_syncable_videos<T>(
+    pool: &PgPool,
+    user_id: Uuid,
+    effective_library_ids: &[i64],
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    kind: SyncableVideo,
+) -> AppResult<Vec<T>>
+where
+    T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
+{
     if effective_library_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let normalized_tags = normalize_policy_tags(policy_tags);
-    let policy_sql = policy_filter_sql(
-        "e",
-        "$3",
-        "$4",
-        "$5",
-        normalized_tags.is_some(),
-        policy_inclusive,
-    );
+    let (normalized_tags, policy_sql) =
+        positional_policy_filter("e", 3, policy_tags, policy_inclusive);
+    let (item_type, fields, series_joins) = match kind {
+        SyncableVideo::Movie => ("Movie", "e.production_year, e.provider_ids", ""),
+        SyncableVideo::Episode => (
+            "Episode",
+            "e.parent_index_number AS season_number,
+             e.index_number AS episode_number,
+             se.name AS series_name,
+             se.production_year AS series_year,
+             se.provider_ids AS series_provider_ids,
+             e.provider_ids AS episode_provider_ids",
+            "LEFT JOIN media_versions sv ON sv.id = e.series_id
+             LEFT JOIN media_entities se ON se.id = sv.entity_id",
+        ),
+    };
     let sql = trusted_sql!(
         "SELECT DISTINCT ON (e.user_data_key)
                 v.id AS version_id,
                 e.library_id,
                 e.user_data_key AS data_key,
                 e.name,
-                e.parent_index_number AS season_number,
-                e.index_number AS episode_number,
-                se.name AS series_name,
-                se.production_year AS series_year,
-                se.provider_ids AS series_provider_ids,
-                e.provider_ids AS episode_provider_ids,
+                {fields},
                 v.run_time_ticks,
                 COALESCE(u.played, FALSE) AS played,
                 COALESCE(u.play_count, 0) AS play_count,
@@ -610,11 +606,10 @@ pub async fn list_syncable_episodes(
                 u.playback_position_updated_at
            FROM media_entities e
            JOIN media_versions v ON v.id = e.primary_version_id
-           LEFT JOIN media_versions sv ON sv.id = e.series_id
-           LEFT JOIN media_entities se ON se.id = sv.entity_id
+           {series_joins}
            LEFT JOIN user_item_data u
              ON u.user_id = $1 AND u.data_key = e.user_data_key
-          WHERE e.type = 'Episode'
+          WHERE e.type = '{item_type}'
             AND e.primary_version_id IS NOT NULL
             AND e.library_id = ANY($2)
             AND {policy_sql}
@@ -642,15 +637,8 @@ pub async fn list_syncable_series(
     if effective_library_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let normalized_tags = normalize_policy_tags(policy_tags);
-    let policy_sql = policy_filter_sql(
-        "e",
-        "$2",
-        "$3",
-        "$4",
-        normalized_tags.is_some(),
-        policy_inclusive,
-    );
+    let (normalized_tags, policy_sql) =
+        positional_policy_filter("e", 2, policy_tags, policy_inclusive);
     let sql = trusted_sql!(
         "SELECT DISTINCT ON (e.user_data_key)
                 v.id AS version_id,

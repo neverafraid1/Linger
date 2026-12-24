@@ -79,6 +79,14 @@ fn normalized_provider_id(provider_ids: &JsonValue, provider: &str) -> Option<St
     })
 }
 
+fn trusted_provider_ids(value: &JsonValue) -> impl Iterator<Item = (&'static str, String)> {
+    ["tmdb", "tvdb", "imdb"]
+        .into_iter()
+        .filter_map(move |provider| {
+            normalized_provider_id(value, provider).map(|id| (provider, id))
+        })
+}
+
 fn push_unique(candidates: &mut Vec<String>, seen: &mut HashSet<String>, key: String) {
     if seen.insert(key.clone()) {
         candidates.push(key);
@@ -104,114 +112,65 @@ pub fn derive_entity_user_data_keys(
     let mut seen = HashSet::new();
 
     match item_type {
-        "Movie" => {
-            for provider in ["Tmdb", "Imdb", "Tvdb"] {
-                if let Some(id) = normalized_provider_id(provider_ids, provider) {
-                    push_unique(
-                        &mut candidates,
-                        &mut seen,
-                        format!("movie:{}:{id}", provider.to_ascii_lowercase()),
-                    );
-                }
-            }
-        }
         "Series" => {
-            for provider in ["Tmdb", "Tvdb", "Imdb"] {
-                if let Some(id) = normalized_provider_id(provider_ids, provider) {
+            for (provider, id) in trusted_provider_ids(provider_ids) {
+                push_unique(
+                    &mut candidates,
+                    &mut seen,
+                    format!("series:{provider}:{id}"),
+                );
+            }
+        }
+        "Season" | "Episode" => {
+            let (prefix, suffix) = if item_type == "Season" {
+                ("season", index_number.map(|season| format!("s{season}")))
+            } else {
+                (
+                    "episode",
+                    parent_index_number
+                        .zip(index_number)
+                        .map(|(season, episode)| format!("s{season}:e{episode}")),
+                )
+            };
+            if let Some(suffix) = suffix {
+                for (provider, series_id) in series_provider_ids
+                    .into_iter()
+                    .flat_map(trusted_provider_ids)
+                {
                     push_unique(
                         &mut candidates,
                         &mut seen,
-                        format!("series:{}:{id}", provider.to_ascii_lowercase()),
+                        format!("{prefix}:{provider}:{series_id}:{suffix}"),
                     );
                 }
-            }
-        }
-        "Season" => {
-            if let Some(season_number) = index_number {
-                let mut from_parent = false;
-                if let Some(series_ids) = series_provider_ids {
-                    for provider in ["Tmdb", "Tvdb", "Imdb"] {
-                        if let Some(series_id) = normalized_provider_id(series_ids, provider) {
-                            from_parent = true;
-                            push_unique(
-                                &mut candidates,
-                                &mut seen,
-                                format!(
-                                    "season:{}:{series_id}:s{season_number}",
-                                    provider.to_ascii_lowercase()
-                                ),
-                            );
-                        }
-                    }
-                }
-                if !from_parent
+                if candidates.is_empty()
                     && let Some(series_tmdb) = normalized_provider_id(provider_ids, "TmdbSeries")
                 {
                     push_unique(
                         &mut candidates,
                         &mut seen,
-                        format!("season:tmdb:{series_tmdb}:s{season_number}"),
+                        format!("{prefix}:tmdb:{series_tmdb}:{suffix}"),
                     );
                 }
             }
-            for provider in ["Tmdb", "Tvdb", "Imdb"] {
-                if let Some(id) = normalized_provider_id(provider_ids, provider) {
-                    push_unique(
-                        &mut candidates,
-                        &mut seen,
-                        format!("season:{}_id:{id}", provider.to_ascii_lowercase()),
-                    );
-                }
-            }
-        }
-        "Episode" => {
-            if let (Some(season_number), Some(episode_number)) = (parent_index_number, index_number)
-            {
-                let mut from_parent = false;
-                if let Some(series_ids) = series_provider_ids {
-                    for provider in ["Tmdb", "Tvdb", "Imdb"] {
-                        if let Some(series_id) = normalized_provider_id(series_ids, provider) {
-                            from_parent = true;
-                            push_unique(
-                                &mut candidates,
-                                &mut seen,
-                                format!(
-                                    "episode:{}:{series_id}:s{season_number}:e{episode_number}",
-                                    provider.to_ascii_lowercase()
-                                ),
-                            );
-                        }
-                    }
-                }
-                if !from_parent
-                    && let Some(series_tmdb) = normalized_provider_id(provider_ids, "TmdbSeries")
-                {
-                    push_unique(
-                        &mut candidates,
-                        &mut seen,
-                        format!("episode:tmdb:{series_tmdb}:s{season_number}:e{episode_number}"),
-                    );
-                }
-            }
-            for provider in ["Tmdb", "Tvdb", "Imdb"] {
-                if let Some(id) = normalized_provider_id(provider_ids, provider) {
-                    push_unique(
-                        &mut candidates,
-                        &mut seen,
-                        format!("episode:{}_id:{id}", provider.to_ascii_lowercase()),
-                    );
-                }
+            for (provider, id) in trusted_provider_ids(provider_ids) {
+                push_unique(
+                    &mut candidates,
+                    &mut seen,
+                    format!("{prefix}:{provider}_id:{id}"),
+                );
             }
         }
         other => {
+            // Movies and other non-TV items prefer IMDb over TVDB.
             let prefix = other.trim().to_ascii_lowercase();
             if !prefix.is_empty() {
-                for provider in ["Tmdb", "Imdb", "Tvdb"] {
+                for provider in ["tmdb", "imdb", "tvdb"] {
                     if let Some(id) = normalized_provider_id(provider_ids, provider) {
                         push_unique(
                             &mut candidates,
                             &mut seen,
-                            format!("{prefix}:{}:{id}", provider.to_ascii_lowercase()),
+                            format!("{prefix}:{provider}:{id}"),
                         );
                     }
                 }
@@ -354,10 +313,7 @@ pub async fn lock_udk_scopes_advisory(
     sorted.sort();
     sorted.dedup();
     for scope in &sorted {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(scope)
-            .execute(&mut **tx)
-            .await?;
+        crate::repo::lock_text_advisory_tx(tx, scope).await?;
     }
     Ok(())
 }
@@ -465,20 +421,9 @@ pub async fn resolve_single_version_data_key_locked(
 /// Extracts normalized `(provider_lower, external_id_lower)` pairs for trusted
 /// external providers (`Tmdb`, `Tvdb`, `Imdb`) from a `provider_ids` JSON object.
 pub fn trusted_provider_pairs_from_json(value: &serde_json::Value) -> Vec<(String, String)> {
-    let Some(obj) = value.as_object() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for canonical in ["tmdb", "tvdb", "imdb"] {
-        if let Some(raw) = obj.iter().find_map(|(k, v)| {
-            k.eq_ignore_ascii_case(canonical)
-                .then(|| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .flatten()
-        }) {
-            out.push((canonical.to_owned(), raw.to_ascii_lowercase()));
-        }
-    }
-    out
+    trusted_provider_ids(value)
+        .map(|(provider, id)| (provider.to_owned(), id))
+        .collect()
 }
 
 /// A supplied identity needs positive evidence. Extra providers are fine, but

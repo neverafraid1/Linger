@@ -5,70 +5,58 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase", default)]
 pub struct PlaybackStatsSummaryQuery {
     #[serde(alias = "days")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub days: Option<i32>,
     #[serde(alias = "userId", alias = "user_id")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub user_id: Option<String>,
     #[serde(alias = "itemType", alias = "item_type")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub item_type: Option<String>,
     #[serde(alias = "tzOffsetMinutes", alias = "tz_offset_minutes")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub tz_offset_minutes: Option<i32>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase", default)]
 pub struct PlaybackHistoryQuery {
     #[serde(alias = "days")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub days: Option<i32>,
     #[serde(alias = "userId", alias = "user_id")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub user_id: Option<String>,
     #[serde(alias = "itemType", alias = "item_type")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub item_type: Option<String>,
     #[serde(alias = "search")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub search: Option<String>,
     #[serde(alias = "client")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub client: Option<String>,
     #[serde(alias = "device")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub device: Option<String>,
     #[serde(alias = "remoteAddress", alias = "remote_address")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub remote_address: Option<String>,
     #[serde(alias = "tzOffsetMinutes", alias = "tz_offset_minutes")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub tz_offset_minutes: Option<i32>,
     #[serde(alias = "startIndex", alias = "start_index")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional, type = "number | null"))]
     pub start_index: Option<i64>,
     #[serde(alias = "limit")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional, type = "number | null"))]
     pub limit: Option<i64>,
 }

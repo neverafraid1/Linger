@@ -14,17 +14,17 @@ use axum::{
 use emby_core::{
     error::{AppError, AppResult},
     library_options::effective_library_options,
-    state::{ENHANCEMENTS_SETTING_KEY, EnhancementConfig, MediaInfoPersistMode},
+    state::ENHANCEMENTS_SETTING_KEY,
 };
 use emby_dto::admin::{
-    BackgroundTriggerResponse, EnhancementGlobalConfig, EnhancementsPayload,
-    LibraryEnhancementEntry, LibraryEnhancementPatch, MediaInfoPersistMode as PersistModeDto,
-    UpdateEnhancementsRequest,
+    BackgroundTriggerResponse, EnhancementsPayload, LibraryEnhancementEntry,
+    LibraryEnhancementPatch, UpdateEnhancementsRequest,
 };
 use serde_json::{Value, json};
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::parse_media_id;
+use crate::routes::access::require_admin;
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -41,50 +41,6 @@ pub fn router() -> Router<ApiState> {
             "/Linlang/Enhancements/CatchUpRefresh",
             post(trigger_catch_up_refresh),
         )
-}
-
-fn global_config_view(cfg: &EnhancementConfig) -> EnhancementGlobalConfig {
-    EnhancementGlobalConfig {
-        media_info_concurrency: cfg.media_info_concurrency,
-        metadata_scrape_concurrency: cfg.metadata_scrape_concurrency,
-        marker_detection_concurrency: cfg.marker_detection_concurrency,
-        extract_remote_strm_media_info: cfg.extract_remote_strm_media_info,
-        remote_strm_probe_interval_ms: cfg.remote_strm_probe_interval_ms,
-        prefer_strm_mediainfo_sidecar: cfg.prefer_strm_mediainfo_sidecar,
-        persist_media_info_mode: match cfg.persist_media_info_mode {
-            MediaInfoPersistMode::Off => PersistModeDto::Off,
-            MediaInfoPersistMode::Central => PersistModeDto::Central,
-            MediaInfoPersistMode::Alongside => PersistModeDto::Alongside,
-        },
-        enable_chinese_search: cfg.enable_chinese_search,
-        enable_pinyin_sort: cfg.enable_pinyin_sort,
-        enable_episode_catch_up: cfg.enable_episode_catch_up,
-        episode_catch_up_lookback_days: cfg.episode_catch_up_lookback_days,
-        episode_catch_up_refresh_non_chinese_titles: cfg
-            .episode_catch_up_refresh_non_chinese_titles,
-    }
-}
-
-fn runtime_config(cfg: EnhancementGlobalConfig) -> EnhancementConfig {
-    EnhancementConfig {
-        media_info_concurrency: cfg.media_info_concurrency,
-        metadata_scrape_concurrency: cfg.metadata_scrape_concurrency,
-        marker_detection_concurrency: cfg.marker_detection_concurrency,
-        extract_remote_strm_media_info: cfg.extract_remote_strm_media_info,
-        remote_strm_probe_interval_ms: cfg.remote_strm_probe_interval_ms,
-        prefer_strm_mediainfo_sidecar: cfg.prefer_strm_mediainfo_sidecar,
-        persist_media_info_mode: match cfg.persist_media_info_mode {
-            PersistModeDto::Off => MediaInfoPersistMode::Off,
-            PersistModeDto::Central => MediaInfoPersistMode::Central,
-            PersistModeDto::Alongside => MediaInfoPersistMode::Alongside,
-        },
-        enable_chinese_search: cfg.enable_chinese_search,
-        enable_pinyin_sort: cfg.enable_pinyin_sort,
-        enable_episode_catch_up: cfg.enable_episode_catch_up,
-        episode_catch_up_lookback_days: cfg.episode_catch_up_lookback_days,
-        episode_catch_up_refresh_non_chinese_titles: cfg
-            .episode_catch_up_refresh_non_chinese_titles,
-    }
 }
 
 fn build_library_entry(lib: &emby_db::models::LibraryRow) -> LibraryEnhancementEntry {
@@ -110,7 +66,7 @@ fn build_library_entry(lib: &emby_db::models::LibraryRow) -> LibraryEnhancementE
 }
 
 async fn load_enhancements_payload(state: &ApiState) -> AppResult<EnhancementsPayload> {
-    let global = global_config_view(&state.runtime_config.read().await.enhancements);
+    let global = state.runtime_config.read().await.enhancements.clone();
     let libs = emby_db::repo::libraries::get_all(&state.db).await?;
     let libraries = libs.iter().map(build_library_entry).collect();
     Ok(EnhancementsPayload { global, libraries })
@@ -120,9 +76,7 @@ async fn get_enhancements(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<Json<EnhancementsPayload>> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     Ok(Json(load_enhancements_payload(&state).await?))
 }
 
@@ -131,9 +85,7 @@ async fn update_enhancements(
     Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UpdateEnhancementsRequest>,
 ) -> AppResult<Json<EnhancementsPayload>> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
 
     // Resolve library IDs up front before opening the transaction so missing
     // target libraries fail cleanly and no cache lookup sits inside a DB tx.
@@ -152,7 +104,7 @@ async fn update_enhancements(
 
     let global_update = match body.global {
         Some(global) => {
-            let sanitized = runtime_config(global).sanitized();
+            let sanitized = global.sanitized();
             let serialized = serde_json::to_string(&sanitized).map_err(|e| {
                 AppError::InternalError(format!("Failed to serialize enhancements: {e}"))
             })?;
@@ -285,9 +237,7 @@ async fn rebuild_search_index(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<Json<BackgroundTriggerResponse>> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     if state
         .search_index_rebuild_running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -334,9 +284,7 @@ async fn trigger_catch_up_refresh(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> AppResult<Json<BackgroundTriggerResponse>> {
-    if !auth.is_admin {
-        return Err(AppError::Forbidden("Admin access required".into()));
-    }
+    require_admin(&auth)?;
     match emby_db::repo::tasks::dispatch_by_id(
         &state.inner,
         emby_db::repo::tasks::REFRESH_RECENT_EPISODES_TASK_ID,
@@ -360,25 +308,34 @@ async fn trigger_catch_up_refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emby_core::state::EnhancementConfig;
 
     #[test]
-    fn global_dto_preserves_runtime_defaults_and_persistence_modes() -> serde_json::Result<()> {
+    fn partial_global_updates_keep_defaults_and_sanitize_on_save() -> serde_json::Result<()> {
         for mode in ["off", "central", "alongside"] {
             let partial = json!({
                 "PersistMediaInfoMode": mode,
                 "MediaInfoConcurrency": 25,
                 "EnablePinyinSort": false,
             });
-            let original: EnhancementConfig = serde_json::from_value(partial.clone())?;
-            let dto: EnhancementGlobalConfig = serde_json::from_value(partial)?;
-            let config = runtime_config(dto);
-            assert_eq!(config, original);
+            let update: UpdateEnhancementsRequest =
+                serde_json::from_value(json!({"Global": partial}))?;
+            let Some(config) = update.global else {
+                panic!("missing global update");
+            };
+            assert_eq!(config.media_info_concurrency, 25);
             let saved = config.sanitized();
-            assert_eq!(
-                serde_json::to_value(global_config_view(&saved))?,
-                serde_json::to_value(saved)?
-            );
+            assert_eq!(saved.media_info_concurrency, 16);
+            assert_eq!(saved.metadata_scrape_concurrency, 3);
+            assert!(!saved.enable_pinyin_sort);
+            assert_eq!(serde_json::to_value(&saved)?["PersistMediaInfoMode"], mode);
+            let raw = serde_json::to_string(&saved)?;
+            assert_eq!(EnhancementConfig::from_json_str(&raw), saved);
         }
+        assert_eq!(
+            EnhancementConfig::from_json_str("invalid"),
+            EnhancementConfig::default()
+        );
         Ok(())
     }
 }

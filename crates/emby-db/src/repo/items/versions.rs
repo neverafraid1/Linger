@@ -34,10 +34,7 @@ pub(super) async fn lock_source_group(
     source_group: &str,
 ) -> AppResult<()> {
     let lock_key = format!("source-group:{library_id}:{item_type}:{source_group}");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(lock_key)
-        .execute(&mut **transaction)
-        .await?;
+    crate::repo::lock_text_advisory_tx(transaction, &lock_key).await?;
     Ok(())
 }
 
@@ -45,9 +42,7 @@ pub(super) async fn lock_presentation(
     transaction: &mut Transaction<'_, Postgres>,
     presentation_id: i64,
 ) -> AppResult<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("presentation:{presentation_id}"))
-        .execute(&mut **transaction)
+    crate::repo::lock_text_advisory_tx(transaction, &format!("presentation:{presentation_id}"))
         .await?;
     Ok(())
 }
@@ -63,10 +58,7 @@ pub(super) async fn lock_provider_identities(
     lock_identities.dedup();
     for (provider, external_id) in &lock_identities {
         let lock_key = format!("{library_id}:{item_type}:{provider}:{external_id}");
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(lock_key)
-            .execute(&mut **transaction)
-            .await?;
+        crate::repo::lock_text_advisory_tx(transaction, &lock_key).await?;
     }
     Ok(())
 }
@@ -733,6 +725,39 @@ async fn verify_post_lock_target(
     Ok(true)
 }
 
+pub(super) async fn required_entity_id_for_version_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    version_id: i64,
+) -> AppResult<i64> {
+    let id = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
+        .bind(version_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(id)
+}
+
+pub(super) async fn clear_entity_provider_identity_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    entity_id: i64,
+) -> AppResult<()> {
+    sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = $1")
+        .bind(entity_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        r#"UPDATE media_entities
+              SET provider_ids = '{}'::jsonb,
+                  tmdb_collection_id = NULL,
+                  tmdb_collection_name = NULL,
+                  date_modified = NOW()
+            WHERE id = $1"#,
+    )
+    .bind(entity_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Detach or clear `current_entity_id` before re-binding or redirecting:
 /// - If `split_multi_version_on_conflict` is true and the presentation has >1
 ///   version, split ONLY `version_id` into a singleton presentation.
@@ -783,17 +808,55 @@ async fn detach_or_clear_source_entity(
         return Ok((presentation_id, provisional_entity_id));
     }
 
-    sqlx::query("DELETE FROM media_entity_provider_ids WHERE entity_id = $1")
-        .bind(current_entity_id)
-        .execute(&mut **transaction)
-        .await?;
-    sqlx::query(
-        "UPDATE media_entities SET provider_ids = '{}'::jsonb, tmdb_collection_id = NULL, tmdb_collection_name = NULL, date_modified = NOW() WHERE id = $1",
-    )
-    .bind(current_entity_id)
-    .execute(&mut **transaction)
-    .await?;
+    clear_entity_provider_identity_tx(transaction, current_entity_id).await?;
     Ok((presentation_id, current_entity_id))
+}
+
+async fn provider_owner_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    library_id: i64,
+    item_type: &str,
+    provider: &str,
+    external_id: &str,
+) -> AppResult<Option<i64>> {
+    let owner = sqlx::query_scalar(
+        r#"SELECT entity_id
+             FROM media_entity_provider_ids
+            WHERE library_id = $1
+              AND media_type = $2
+              AND provider = $3
+              AND external_id = $4"#,
+    )
+    .bind(library_id)
+    .bind(item_type)
+    .bind(provider)
+    .bind(external_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(owner)
+}
+
+async fn provider_conflict_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    entity_id: i64,
+    provider: &str,
+    external_id: &str,
+) -> AppResult<bool> {
+    let conflict = sqlx::query_scalar(
+        r#"SELECT EXISTS (
+               SELECT 1
+                 FROM media_entity_provider_ids
+                WHERE entity_id = $1
+                  AND provider = $2
+                  AND external_id <> $3
+           )"#,
+    )
+    .bind(entity_id)
+    .bind(provider)
+    .bind(external_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(conflict)
 }
 
 /// Persist non-conflicting normalized `media_entity_provider_ids` bindings for
@@ -819,38 +882,15 @@ async fn bind_canonical_provider_ids(
                 .await?;
         }
         for (provider, external_id) in identities {
-            let target_conflict = sqlx::query_scalar::<_, bool>(
-                r#"SELECT EXISTS (
-                       SELECT 1
-                         FROM media_entity_provider_ids
-                        WHERE entity_id = $1
-                          AND provider = $2
-                          AND external_id <> $3
-                   )"#,
-            )
-            .bind(entity_id)
-            .bind(&provider)
-            .bind(&external_id)
-            .fetch_one(&mut **transaction)
-            .await?;
+            let target_conflict =
+                provider_conflict_tx(transaction, entity_id, &provider, &external_id).await?;
             if target_conflict {
                 rejected_providers.insert(provider);
                 continue;
             }
-            let identity_owner = sqlx::query_scalar::<_, i64>(
-                r#"SELECT entity_id
-                     FROM media_entity_provider_ids
-                    WHERE library_id = $1
-                      AND media_type = $2
-                      AND provider = $3
-                      AND external_id = $4"#,
-            )
-            .bind(library_id)
-            .bind(item_type)
-            .bind(&provider)
-            .bind(&external_id)
-            .fetch_optional(&mut **transaction)
-            .await?;
+            let identity_owner =
+                provider_owner_tx(transaction, library_id, item_type, &provider, &external_id)
+                    .await?;
             if identity_owner.is_some_and(|owner| owner != entity_id) {
                 rejected_providers.insert(provider);
                 continue;
@@ -911,38 +951,19 @@ async fn matching_provider_owner(
     identities: &[(String, String)],
 ) -> AppResult<Option<i64>> {
     for (identity_index, (provider, external_id)) in identities.iter().enumerate() {
-        let candidate = sqlx::query_scalar::<_, i64>(
-            r#"SELECT entity_id
-                 FROM media_entity_provider_ids
-                WHERE library_id = $1
-                  AND media_type = $2
-                  AND provider = $3
-                  AND external_id = $4"#,
-        )
-        .bind(library_id)
-        .bind(item_type)
-        .bind(provider)
-        .bind(external_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
+        let candidate =
+            provider_owner_tx(transaction, library_id, item_type, provider, external_id).await?;
         if let Some(candidate) = candidate {
             let mut compatible = true;
             for (stronger_provider, stronger_external_id) in
                 identities.iter().take(identity_index + 1)
             {
-                let conflict = sqlx::query_scalar::<_, bool>(
-                    r#"SELECT EXISTS (
-                           SELECT 1
-                             FROM media_entity_provider_ids
-                            WHERE entity_id = $1
-                              AND provider = $2
-                              AND external_id <> $3
-                       )"#,
+                let conflict = provider_conflict_tx(
+                    transaction,
+                    candidate,
+                    stronger_provider,
+                    stronger_external_id,
                 )
-                .bind(candidate)
-                .bind(stronger_provider)
-                .bind(stronger_external_id)
-                .fetch_one(&mut **transaction)
                 .await?;
                 if conflict {
                     compatible = false;
@@ -1095,10 +1116,7 @@ async fn lock_canonical_rows(
     if !version_membership_locked(transaction, &[current_entity_id], &locked_ids).await? {
         return Ok(None);
     }
-    let live: i64 = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
-        .bind(version_id)
-        .fetch_one(&mut **transaction)
-        .await?;
+    let live = required_entity_id_for_version_tx(transaction, version_id).await?;
     if live != current_entity_id {
         return Ok(None);
     }
@@ -1124,10 +1142,7 @@ pub(super) async fn lock_reset_source(pool: &PgPool, version_id: i64) -> AppResu
         let mut transaction = pool.begin().await?;
         let (presentation_id, _, item_type, is_synthetic) =
             lock_version_scope_advisory(&mut transaction, version_id).await?;
-        let entity_id = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
-            .bind(version_id)
-            .fetch_one(&mut *transaction)
-            .await?;
+        let entity_id = required_entity_id_for_version_tx(&mut transaction, version_id).await?;
         let plan = CanonicalLockPlan {
             version_id,
             presentation_id,
@@ -1328,11 +1343,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
 
     // Resolve current entity & candidate target under Tier 1a-1c before Tier 1d
     // so cross-library key scopes can be locked strictly BEFORE any Tier 2 rows.
-    let mut current_entity_id: i64 =
-        sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
-            .bind(version_id)
-            .fetch_one(&mut **transaction)
-            .await?;
+    let mut current_entity_id = required_entity_id_for_version_tx(transaction, version_id).await?;
 
     let matching_entity_id =
         matching_provider_owner(transaction, library_id, &item_type, &identities).await?;

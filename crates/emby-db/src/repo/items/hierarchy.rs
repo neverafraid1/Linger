@@ -167,13 +167,10 @@ pub async fn get_tv_folder_counts(
     policy: crate::repo::VisibilityPolicy<'_>,
 ) -> AppResult<HashMap<i64, TvFolderCountRow>> {
     let mut results = HashMap::with_capacity(series_ids.len() + season_ids.len());
-    let normalized_tags = crate::repo::normalize_policy_tags(policy.blocked_tags);
-    let policy_filter = crate::repo::policy_filter_sql(
+    let (normalized_tags, policy_filter) = crate::repo::positional_policy_filter(
         "entity",
-        "$3",
-        "$4",
-        "$5",
-        normalized_tags.is_some(),
+        3,
+        policy.blocked_tags,
         policy.tag_blocking_mode_inclusive,
     );
 
@@ -260,13 +257,10 @@ pub async fn get_library_root_entity_counts(
     if library_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let normalized_tags = crate::repo::normalize_policy_tags(policy.blocked_tags);
-    let policy_filter = crate::repo::policy_filter_sql(
+    let (normalized_tags, policy_filter) = crate::repo::positional_policy_filter(
         "entity",
-        "$2",
-        "$3",
-        "$4",
-        normalized_tags.is_some(),
+        2,
+        policy.blocked_tags,
         policy.tag_blocking_mode_inclusive,
     );
     let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(trusted_sql!(
@@ -305,17 +299,10 @@ pub async fn get_next_up_for_series(
     start_index: i64,
     limit: i64,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
-    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let (normalized_tags, candidate_policy_filter) =
+        crate::repo::positional_policy_filter("media_items", 4, policy_tags, policy_inclusive);
     let watched_tag_filter = crate::repo::tag_policy_filter_sql(
         "media_items",
-        "$5",
-        "$6",
-        normalized_tags.is_some(),
-        policy_inclusive,
-    );
-    let candidate_policy_filter = crate::repo::policy_filter_sql(
-        "media_items",
-        "$4",
         "$5",
         "$6",
         normalized_tags.is_some(),
@@ -419,17 +406,10 @@ pub async fn get_next_up_global(
     start_index: i64,
     limit: i64,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
-    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
+    let (normalized_tags, candidate_policy_filter) =
+        crate::repo::positional_policy_filter("m", 3, policy_tags, policy_inclusive);
     let watched_tag_filter = crate::repo::tag_policy_filter_sql(
         "m",
-        "$4",
-        "$5",
-        normalized_tags.is_some(),
-        policy_inclusive,
-    );
-    let candidate_policy_filter = crate::repo::policy_filter_sql(
-        "m",
-        "$3",
         "$4",
         "$5",
         normalized_tags.is_some(),

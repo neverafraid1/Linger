@@ -15,6 +15,11 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
+/// Recover the guarded state if a previous holder panicked.
+pub fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Tracks keys that currently have an in-flight background or asynchronous
 /// operation, preventing duplicate concurrent work for the same key.
 ///
@@ -151,10 +156,7 @@ where
     /// The internal map lock is held only for the in-memory lookup/insert and
     /// never across an `.await`.
     pub fn lock_for(&self, key: K) -> Arc<AsyncMutex<()>> {
-        let mut locks = self
-            .locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut locks = lock_unpoisoned(&self.locks);
         if let Some(existing) = locks.entries.get(&key).and_then(Weak::upgrade) {
             return existing;
         }
@@ -179,10 +181,7 @@ where
 
     /// Number of currently live (upgradable) locks tracked in the table.
     pub fn active_count(&self) -> usize {
-        let locks = self
-            .locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let locks = lock_unpoisoned(&self.locks);
         locks
             .entries
             .values()
@@ -217,17 +216,11 @@ impl DynamicGate {
     }
 
     pub fn limit(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .limit
+        lock_unpoisoned(&self.state).limit
     }
 
     pub fn active(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .active
+        lock_unpoisoned(&self.state).active
     }
 
     /// Update the maximum concurrency limit. If capacity increased, wakes all
@@ -235,10 +228,7 @@ impl DynamicGate {
     pub fn set_limit(&self, new_limit: usize) {
         let new_limit = new_limit.max(1);
         let grew = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_unpoisoned(&self.state);
             let prev = state.limit;
             state.limit = new_limit;
             new_limit > prev
@@ -250,10 +240,7 @@ impl DynamicGate {
 
     /// Non-blocking permit acquisition: succeeds immediately when `active < limit`.
     pub fn try_acquire(self: &Arc<Self>) -> Option<DynamicGatePermit> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = lock_unpoisoned(&self.state);
         if state.active < state.limit {
             state.active += 1;
             Some(DynamicGatePermit {
@@ -298,11 +285,7 @@ pub struct DynamicGatePermit {
 impl Drop for DynamicGatePermit {
     fn drop(&mut self) {
         {
-            let mut state = self
-                .gate
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_unpoisoned(&self.gate.state);
             state.active = state.active.saturating_sub(1);
         }
         self.gate.notify.notify_one();

@@ -70,25 +70,8 @@ pub async fn count_by_type_for_user_in_libraries(
             .push_bind(library_ids.to_vec())
             .push(")");
     }
-    if let Some(limit) = parental_rating_limit {
-        query
-            .push(" AND (")
-            .push(super::inherited_parental_rating_value_sql("mi"))
-            .push(") <= ")
-            .push_bind(limit);
-    }
-    if let Some(tags) = normalized_tags {
-        if policy_inclusive {
-            query
-                .push(" AND jsonb_typeof(mi.tags) = 'array' AND mi.tags <> '[]'::jsonb AND linlang_normalized_text_array(mi.tags) ?| ")
-                .push_bind(tags);
-        } else {
-            query
-                .push(" AND NOT (linlang_normalized_text_array(mi.tags) ?| ")
-                .push_bind(tags)
-                .push(")");
-        }
-    }
+    crate::repo::push_parental_rating_filter(&mut query, "mi", parental_rating_limit);
+    crate::repo::push_normalized_tag_filter(&mut query, "mi", normalized_tags, policy_inclusive);
     if let (Some(expected_favorite), Some(user_id)) = (is_favorite, user_id) {
         query.push(" AND ");
         if !expected_favorite {

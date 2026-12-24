@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex as StdMutex};
 
-use serde::Serialize;
+pub use emby_dto::admin::clouddrive::CloudDriveTestResult as TestConnectionResult;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
 use crate::{
@@ -11,27 +11,11 @@ use crate::{
     config::CloudDriveConfig,
     models::{
         ChangeMonitorStatusDto, CloudAccountsDto, CloudDriveInfoDto, DirectPlaybackResultDto,
-        NotifyFolderResultDto, PathMappingDto, PathMappingsDto, PrefetchStatusDto,
-        ResolveResultDto,
+        NotifyFolderResultDto, PathMappingsDto, PrefetchStatusDto, ResolveResultDto,
     },
     monitor::{CloudFsChange, FileSystemChangeMonitor},
-    path::apply_prefix_overrides,
     prefetch::{PlaybackInstanceKey, PlaybackPrefetchService},
 };
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct TestConnectionResult {
-    pub ok: bool,
-    pub connected: bool,
-    pub authenticated: bool,
-    pub system_ready: bool,
-    pub account_name: String,
-    pub mount_count: usize,
-    pub mappings: Vec<PathMappingDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
 
 /// Atomic runtime bundle published through a single `watch` channel so config,
 /// HTTP client, and prefetch state never skew across live reloads.
@@ -199,41 +183,23 @@ impl CloudDriveService {
 
     pub async fn resolve_path(&self, server_path: &str) -> ResolveResultDto {
         if server_path.trim().is_empty() {
-            return ResolveResultDto {
-                found: false,
-                cloud_path: None,
-                size: 0,
-                error: Some("Path is required.".into()),
-            };
+            return ResolveResultDto::failed("Path is required.");
         }
         let snap = self.snapshot();
         match &snap.client {
             Ok(client) => client.resolve_path(server_path).await,
-            Err(error) => ResolveResultDto {
-                found: false,
-                cloud_path: None,
-                size: 0,
-                error: Some(error.clone()),
-            },
+            Err(error) => ResolveResultDto::failed(error),
         }
     }
 
     pub async fn notify_folder_changed(&self, path: &str) -> NotifyFolderResultDto {
         if path.trim().is_empty() {
-            return NotifyFolderResultDto {
-                refreshed: false,
-                cloud_path: None,
-                error: Some("Path is required.".into()),
-            };
+            return NotifyFolderResultDto::failed("Path is required.");
         }
         let snap = self.snapshot();
         match &snap.client {
             Ok(client) => client.notify_folder_changed(path).await,
-            Err(error) => NotifyFolderResultDto {
-                refreshed: false,
-                cloud_path: None,
-                error: Some(error.clone()),
-            },
+            Err(error) => NotifyFolderResultDto::failed(error),
         }
     }
 
@@ -368,17 +334,7 @@ impl CloudDriveService {
                 result.authenticated = true;
                 result.ok = true;
                 result.mount_count = mounts.len();
-                result.mappings = mounts
-                    .into_iter()
-                    .filter(|m| !m.mount_path.is_empty() && !m.source_dir.is_empty())
-                    .map(|m| PathMappingDto {
-                        server_prefix: apply_prefix_overrides(&m.mount_path, client.overrides()),
-                        cloud_path: m.source_dir,
-                        is_mounted: m.is_mounted,
-                        local_mount: m.local_mount,
-                        read_only: m.read_only,
-                    })
-                    .collect();
+                result.mappings = client.map_mounts(mounts);
             }
             Err(error) => {
                 result.error = Some(error.to_string());
@@ -423,6 +379,7 @@ mod tests {
         let live_cfg = CloudDriveConfig {
             cloud_drive_url: server.url.clone(),
             api_token: "valid-api-token".into(),
+            path_prefix_overrides: "/CloudNAS=>/media".into(),
             enable_library_refresh: true,
             enable_playback_prefetch: true,
             ..Default::default()
@@ -445,11 +402,29 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
+        assert_eq!(service.get_path_mappings().await.mappings.len(), 1);
+        state.mounts.lock().unwrap().extend([
+            MountPoint {
+                mount_path: "/missing-source".into(),
+                ..Default::default()
+            },
+            MountPoint {
+                mount_path: "/CloudNAS/Archive".into(),
+                source_dir: "/archive".into(),
+                is_mounted: false,
+                ..Default::default()
+            },
+        ]);
         let tested = CloudDriveService::test_connection(live_cfg).await;
         assert!(tested.ok);
         assert!(tested.connected);
         assert!(tested.authenticated);
-        assert_eq!(tested.mount_count, 1);
+        assert_eq!(tested.mount_count, 3);
+        assert_eq!(tested.mappings.len(), 2);
+        assert_eq!(tested.mappings[0].server_prefix, "/media");
+        assert_eq!(tested.mappings[1].server_prefix, "/media/Archive");
+        assert!(!tested.mappings[1].is_mounted);
+        assert_eq!(service.get_path_mappings().await.mappings, tested.mappings);
 
         let _ = shut_tx.send(true);
         let _ = handle.await;

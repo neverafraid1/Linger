@@ -1,7 +1,7 @@
 //! Webhook configuration cache, URL/header security validation, GroupItems
 //! batching, per-endpoint FIFO ordered HTTP delivery, retries, and ring log.
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use emby_core::{
     error::AppResult,
     state::AppState,
@@ -11,8 +11,8 @@ use emby_core::{
     },
 };
 use emby_db::models::{MediaItemRow, UserNotificationRow};
+pub use emby_dto::admin::{WebhookDeliveryRecord, WebhookTestResult};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -188,33 +188,6 @@ impl WebhookConfig {
                 .is_some_and(|ev_device| self.device_ids.contains(ev_device));
         !device_blocked
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct WebhookDeliveryRecord {
-    pub timestamp: DateTime<Utc>,
-    pub endpoint_id: String,
-    pub endpoint_name: String,
-    pub target_host: String,
-    pub event: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status_code: Option<u16>,
-    pub success: bool,
-    pub latency_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct WebhookTestResult {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status_code: Option<u16>,
-    pub latency_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 #[derive(Default)]

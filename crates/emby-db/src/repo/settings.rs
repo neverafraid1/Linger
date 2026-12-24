@@ -22,31 +22,27 @@ pub async fn get_all(pool: &PgPool) -> AppResult<HashMap<String, String>> {
     Ok(rows.into_iter().collect())
 }
 
+const SET_SQL: &str = r#"INSERT INTO server_settings (key, value, updated_at)
+    VALUES ($1, $2, NOW())
+    ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()"#;
+
 /// Upsert a single setting.
 pub async fn set(pool: &PgPool, key: &str, value: &str) -> AppResult<()> {
-    sqlx::query(
-        r#"INSERT INTO server_settings (key, value, updated_at)
-           VALUES ($1, $2, NOW())
-           ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()"#,
-    )
-    .bind(key)
-    .bind(value)
-    .execute(pool)
-    .await?;
+    sqlx::query(SET_SQL)
+        .bind(key)
+        .bind(value)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
 /// Upsert a single setting inside an existing database transaction.
 pub async fn set_tx(tx: &mut Transaction<'_, Postgres>, key: &str, value: &str) -> AppResult<()> {
-    sqlx::query(
-        r#"INSERT INTO server_settings (key, value, updated_at)
-           VALUES ($1, $2, NOW())
-           ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()"#,
-    )
-    .bind(key)
-    .bind(value)
-    .execute(&mut **tx)
-    .await?;
+    sqlx::query(SET_SQL)
+        .bind(key)
+        .bind(value)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
@@ -59,15 +55,7 @@ pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> App
     let mut tx = pool.begin().await?;
     for &(key, value) in updates {
         if let Some(value) = value {
-            sqlx::query(
-                r#"INSERT INTO server_settings (key, value, updated_at)
-                   VALUES ($1, $2, NOW())
-                   ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()"#,
-            )
-            .bind(key)
-            .bind(value)
-            .execute(&mut *tx)
-            .await?;
+            set_tx(&mut tx, key, value).await?;
         } else {
             sqlx::query("DELETE FROM server_settings WHERE key = $1")
                 .bind(key)

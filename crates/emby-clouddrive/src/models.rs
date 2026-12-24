@@ -1,5 +1,6 @@
 //! Emby-compatible JSON response DTOs mirroring official `ApiModels.cs` 1:1.
 
+pub use emby_dto::admin::clouddrive::CloudDrivePathMapping as PathMappingDto;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,16 +15,6 @@ pub struct CloudDriveInfoDto {
     pub account_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct PathMappingDto {
-    pub server_prefix: String,
-    pub cloud_path: String,
-    pub is_mounted: bool,
-    pub local_mount: bool,
-    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +93,15 @@ pub struct NotifyFolderResultDto {
     pub error: Option<String>,
 }
 
+impl NotifyFolderResultDto {
+    pub(crate) fn failed(error: impl Into<String>) -> Self {
+        Self {
+            error: Some(error.into()),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ResolveResultDto {
@@ -111,4 +111,13 @@ pub struct ResolveResultDto {
     pub size: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl ResolveResultDto {
+    pub(crate) fn failed(error: impl Into<String>) -> Self {
+        Self {
+            error: Some(error.into()),
+            ..Self::default()
+        }
+    }
 }

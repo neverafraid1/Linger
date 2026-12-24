@@ -19,7 +19,9 @@ use emby_db::repo::scrobble::{
     RemoteResumeUpdate, RemoteUnwatchedUpdate, RemoteWatchedUpdate, SyncableEpisodeRow,
     SyncableMovieRow,
 };
-use serde::Serialize;
+pub use emby_dto::admin::{
+    ScrobbleExportReport as ExportSyncReport, ScrobbleImportReport as ImportSyncReport,
+};
 use serde_json::{Map, Value, json};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -38,24 +40,6 @@ use crate::scrobble::provider::{ExternalMediaIds, ScrobbleProvider, resolve_epis
 
 const SYNC_RATE_WAIT_BUDGET: Duration = Duration::from_secs(60);
 const PUSH_BATCH_CHUNK_SIZE: usize = 100;
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct ImportSyncReport {
-    pub movies_marked: usize,
-    pub episodes_marked: usize,
-    pub unmarked: usize,
-    pub progress_updated: usize,
-    pub skipped_unchanged: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct ExportSyncReport {
-    pub movies_exported: usize,
-    pub episodes_exported: usize,
-    pub collection_exported: usize,
-}
 
 /// Imports watched states and resume progress for one `(user_id, provider)`.
 pub async fn import_user(

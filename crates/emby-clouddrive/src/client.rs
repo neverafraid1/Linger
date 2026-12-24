@@ -21,7 +21,7 @@ use crate::{
         CancelFilePrefetchRequest, CloudDriveFile, CloudDrivePushMessage, CloudDriveSystemInfo,
         EmptyReply, EmptyRequest, FileRequest, FindFileByPathRequest, GetMountPointsResult,
         GetTokenRequest, JwtToken, ListSubFileRequest, MountPoint, PrefetchFileRangesReply,
-        PrefetchFileRangesRequest, SubFilesReply,
+        PrefetchFileRangesRequest, ProtoDecode, ProtoEncode, SubFilesReply,
     },
 };
 
@@ -152,6 +152,22 @@ impl CloudDriveClient {
         Ok(token)
     }
 
+    async fn refresh_token_for_retry(
+        &self,
+        error: GrpcWebError,
+        rejected_token: &str,
+    ) -> Result<String, GrpcWebError> {
+        match error {
+            GrpcWebError::Grpc {
+                status: GrpcStatus::Unauthenticated,
+                ..
+            } if self.config.api_token.is_empty() => {
+                self.resolve_bearer_token(Some(rejected_token)).await
+            }
+            other => Err(other),
+        }
+    }
+
     async fn with_auth_retry<F, Fut, T>(&self, mut call: F) -> Result<T, GrpcWebError>
     where
         F: FnMut(String) -> Fut,
@@ -160,20 +176,24 @@ impl CloudDriveClient {
         let token = self.resolve_bearer_token(None).await?;
         match call(token.clone()).await {
             Ok(value) => Ok(value),
-            Err(err)
-                if matches!(
-                    err,
-                    GrpcWebError::Grpc {
-                        status: GrpcStatus::Unauthenticated,
-                        ..
-                    }
-                ) && self.config.api_token.is_empty() =>
-            {
-                let refreshed = self.resolve_bearer_token(Some(&token)).await?;
+            Err(err) => {
+                let refreshed = self.refresh_token_for_retry(err, &token).await?;
                 call(refreshed).await
             }
-            Err(err) => Err(err),
         }
+    }
+
+    async fn authenticated_unary<Req: ProtoEncode, Rep: ProtoDecode>(
+        &self,
+        method: &str,
+        request: &Req,
+    ) -> Result<Rep, GrpcWebError> {
+        self.with_auth_retry(|token| async move {
+            self.channel
+                .unary(CLOUDDRIVE_SERVICE, method, request, Some(&token))
+                .await
+        })
+        .await
     }
 
     /// Public call — verifies reachability without credentials.
@@ -221,17 +241,8 @@ impl CloudDriveClient {
     }
 
     async fn fetch_mount_points_inner(&self) -> Result<Vec<MountPoint>, GrpcWebError> {
-        let res: Result<GetMountPointsResult, GrpcWebError> = self
-            .with_auth_retry(|token| async move {
-                self.channel
-                    .unary(
-                        CLOUDDRIVE_SERVICE,
-                        "GetMountPoints",
-                        &EmptyRequest,
-                        Some(&token),
-                    )
-                    .await
-            })
+        let res: Result<GetMountPointsResult, _> = self
+            .authenticated_unary("GetMountPoints", &EmptyRequest)
             .await;
         match res {
             Ok(result) => {
@@ -256,15 +267,7 @@ impl CloudDriveClient {
             parent_path: String::new(),
             path: path.to_string(),
         };
-        self.with_auth_retry(|token| {
-            let req = req.clone();
-            async move {
-                self.channel
-                    .unary(CLOUDDRIVE_SERVICE, "FindFileByPath", &req, Some(&token))
-                    .await
-            }
-        })
-        .await
+        self.authenticated_unary("FindFileByPath", &req).await
     }
 
     /// Incrementally stream `GetSubFiles`, invoking `on_file` for each child
@@ -285,20 +288,11 @@ impl CloudDriveClient {
         let token = self.resolve_bearer_token(None).await?;
         match self.stream_sub_files_once(&req, &token, &mut on_file).await {
             Ok(()) => Ok(()),
-            Err(err)
-                if matches!(
-                    err,
-                    GrpcWebError::Grpc {
-                        status: GrpcStatus::Unauthenticated,
-                        ..
-                    }
-                ) && self.config.api_token.is_empty() =>
-            {
-                let refreshed = self.resolve_bearer_token(Some(&token)).await?;
+            Err(err) => {
+                let refreshed = self.refresh_token_for_retry(err, &token).await?;
                 self.stream_sub_files_once(&req, &refreshed, &mut on_file)
                     .await
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -350,31 +344,15 @@ impl CloudDriveClient {
         &self,
         request: &PrefetchFileRangesRequest,
     ) -> Result<PrefetchFileRangesReply, GrpcWebError> {
-        self.with_auth_retry(|token| {
-            let req = request.clone();
-            async move {
-                self.channel
-                    .unary(CLOUDDRIVE_SERVICE, "PrefetchFileRanges", &req, Some(&token))
-                    .await
-            }
-        })
-        .await
+        self.authenticated_unary("PrefetchFileRanges", request)
+            .await
     }
 
     pub async fn cancel_file_prefetch(&self, path: &str) -> Result<(), GrpcWebError> {
         let req = CancelFilePrefetchRequest {
             path: path.to_string(),
         };
-        let _: EmptyReply = self
-            .with_auth_retry(|token| {
-                let req = req.clone();
-                async move {
-                    self.channel
-                        .unary(CLOUDDRIVE_SERVICE, "CancelFilePrefetch", &req, Some(&token))
-                        .await
-                }
-            })
-            .await?;
+        let _: EmptyReply = self.authenticated_unary("CancelFilePrefetch", &req).await?;
         Ok(())
     }
 
@@ -382,16 +360,7 @@ impl CloudDriveClient {
         let req = FileRequest {
             path: path.to_string(),
         };
-        let _: EmptyReply = self
-            .with_auth_retry(|token| {
-                let req = req.clone();
-                async move {
-                    self.channel
-                        .unary(CLOUDDRIVE_SERVICE, "CloseFileReader", &req, Some(&token))
-                        .await
-                }
-            })
-            .await?;
+        let _: EmptyReply = self.authenticated_unary("CloseFileReader", &req).await?;
         Ok(())
     }
 
@@ -427,25 +396,26 @@ impl CloudDriveClient {
         info
     }
 
+    pub(crate) fn map_mounts(&self, mounts: Vec<MountPoint>) -> Vec<PathMappingDto> {
+        mounts
+            .into_iter()
+            .filter(|m| !m.mount_path.is_empty() && !m.source_dir.is_empty())
+            .map(|m| PathMappingDto {
+                server_prefix: apply_prefix_overrides(&m.mount_path, &self.overrides),
+                cloud_path: m.source_dir,
+                is_mounted: m.is_mounted,
+                local_mount: m.local_mount,
+                read_only: m.read_only,
+            })
+            .collect()
+    }
+
     pub async fn get_path_mappings(&self) -> PathMappingsDto {
         match self.get_mount_points_fresh().await {
-            Ok(mounts) => {
-                let mappings = mounts
-                    .into_iter()
-                    .filter(|m| !m.mount_path.is_empty() && !m.source_dir.is_empty())
-                    .map(|m| PathMappingDto {
-                        server_prefix: apply_prefix_overrides(&m.mount_path, &self.overrides),
-                        cloud_path: m.source_dir,
-                        is_mounted: m.is_mounted,
-                        local_mount: m.local_mount,
-                        read_only: m.read_only,
-                    })
-                    .collect();
-                PathMappingsDto {
-                    mappings,
-                    error: None,
-                }
-            }
+            Ok(mounts) => PathMappingsDto {
+                mappings: self.map_mounts(mounts),
+                error: None,
+            },
             Err(err) => PathMappingsDto {
                 mappings: Vec::new(),
                 error: Some(err.to_string()),
@@ -544,25 +514,13 @@ impl CloudDriveClient {
     pub async fn resolve_path(&self, server_path: &str) -> ResolveResultDto {
         let mounts = match self.get_mount_points_cached().await {
             Ok(mounts) => mounts,
-            Err(err) => {
-                return ResolveResultDto {
-                    found: false,
-                    cloud_path: None,
-                    size: 0,
-                    error: Some(err.to_string()),
-                };
-            }
+            Err(err) => return ResolveResultDto::failed(err.to_string()),
         };
 
         let Some(cloud_path) =
             PathResolver::server_path_to_cloud_path(server_path, &mounts, &self.overrides)
         else {
-            return ResolveResultDto {
-                found: false,
-                cloud_path: None,
-                size: 0,
-                error: Some("No CloudDrive mount covers this path.".into()),
-            };
+            return ResolveResultDto::failed("No CloudDrive mount covers this path.");
         };
 
         match self.find_file_by_path(&cloud_path).await {
@@ -572,25 +530,14 @@ impl CloudDriveClient {
                 size: file.size,
                 error: None,
             },
-            Err(err) => ResolveResultDto {
-                found: false,
-                cloud_path: None,
-                size: 0,
-                error: Some(err.to_string()),
-            },
+            Err(err) => ResolveResultDto::failed(err.to_string()),
         }
     }
 
     pub async fn notify_folder_changed(&self, path: &str) -> NotifyFolderResultDto {
         let mounts = match self.get_mount_points_cached().await {
             Ok(mounts) => mounts,
-            Err(err) => {
-                return NotifyFolderResultDto {
-                    refreshed: false,
-                    cloud_path: None,
-                    error: Some(err.to_string()),
-                };
-            }
+            Err(err) => return NotifyFolderResultDto::failed(err.to_string()),
         };
 
         // Shared longest-prefix resolution; if the caller passed a CloudDrive
@@ -605,11 +552,7 @@ impl CloudDriveClient {
                 cloud_path: Some(cloud_path),
                 error: None,
             },
-            Err(err) => NotifyFolderResultDto {
-                refreshed: false,
-                cloud_path: None,
-                error: Some(err.to_string()),
-            },
+            Err(err) => NotifyFolderResultDto::failed(err.to_string()),
         }
     }
 }
@@ -653,6 +596,11 @@ mod tests {
         client.invalidate_mount_cache().await;
         let _ = client.get_mount_points_cached().await.unwrap();
         assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 2);
+
+        state.push_fail_auth_count.store(1, Ordering::SeqCst);
+        assert!(client.open_push_stream().await.is_err());
+        assert_eq!(state.push_stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -678,8 +626,33 @@ mod tests {
 
         // Revoke jwt-1 on server side -> open_push_stream must re-mint jwt-2 and succeed!
         state.valid_tokens.lock().unwrap().clear();
-        let _stream = client.open_push_stream().await.unwrap();
+        let (_stream, used_token) = client.open_push_stream().await.unwrap();
+        assert_eq!(used_token, "jwt-2");
         assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 2);
+
+        let denied = GrpcWebError::Grpc {
+            status: GrpcStatus::PermissionDenied,
+            message: "Permission denied".into(),
+        };
+        assert!(matches!(
+            client.refresh_token_for_retry(denied, &used_token).await,
+            Err(GrpcWebError::Grpc {
+                status: GrpcStatus::PermissionDenied,
+                ..
+            })
+        ));
+
+        state.valid_tokens.lock().unwrap().clear();
+        client
+            .stream_sub_files("/", false, |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 3);
+
+        state.push_fail_auth_count.store(2, Ordering::SeqCst);
+        assert!(client.open_push_stream().await.is_err());
+        assert_eq!(state.push_stream_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]

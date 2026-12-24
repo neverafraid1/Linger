@@ -6,10 +6,10 @@ use uuid::Uuid;
 
 use super::{
     ENTITY_SEARCH_TEXT_SQL, MEDIA_ITEM_FROM, SELECT_COLS, inherited_official_rating_sql,
-    inherited_parental_rating_value_sql,
     sort::{SortDirection, SortSpec, SqlSortTerm},
 };
 use crate::models::MediaItemRow;
+use crate::repo::{normalize_policy_tags, push_normalized_tag_filter, push_parental_rating_filter};
 
 // Real Emby accepts five-digit Items pages (verified through 12,000 rows).
 // Keep a high finite ceiling so one authenticated request cannot force an
@@ -435,28 +435,6 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 }
             }
             if let Some(ref v) = q.name_contains {
-                let raw_lower = v.to_lowercase();
-                let pattern = escaped_substring_pattern(v);
-                let normalized_chinese = if q.enable_chinese_search {
-                    let norm = emby_core::chinese::normalize_search_query(v);
-                    (!norm.is_empty()).then_some(norm)
-                } else {
-                    None
-                };
-                let compact_chinese = if q.enable_chinese_search {
-                    let compact = emby_core::chinese::compact_search_query(v);
-                    (!compact.is_empty()
-                        && normalized_chinese.as_deref() != Some(compact.as_str()))
-                    .then_some(compact)
-                } else {
-                    None
-                };
-                let normalized_pattern = normalized_chinese
-                    .as_deref()
-                    .map(escaped_substring_pattern);
-                let compact_pattern = compact_chinese
-                    .as_deref()
-                    .map(escaped_substring_pattern);
                 // Build a narrow candidate set from the unified `search_text` GIN
                 // index before joining the wide API projection. When searching
                 // top-level catalog items (Movie/Series), narrow onto the compact
@@ -475,40 +453,23 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 };
                 let entity_union_prefix =
                     " UNION SELECT search_entity.id FROM media_entities search_entity WHERE ";
-                let mut emitted = false;
-                let include_raw_branch = !q.enable_chinese_search
-                    || normalized_chinese.as_deref() != Some(raw_lower.as_str());
-
-                if let (Some(term), Some(term_pattern)) = (normalized_chinese, normalized_pattern) {
-                    $qb.push(if emitted { entity_union_prefix } else { outer_prefix })
+                for (index, search) in crate::repo::search_patterns(
+                    v,
+                    q.enable_chinese_search,
+                    escaped_substring_pattern,
+                )
+                .enumerate()
+                {
+                    $qb.push(if index == 0 { outer_prefix } else { entity_union_prefix })
                         .push(entity_scope_clause)
                         .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
-                        .push_bind(term)
-                        .push(") AND search_entity.search_text LIKE ")
-                        .push_bind(term_pattern)
-                        .push(" ESCAPE '\\'");
-                    emitted = true;
-                }
-                if let (Some(term), Some(term_pattern)) = (compact_chinese, compact_pattern) {
-                    $qb.push(if emitted { entity_union_prefix } else { outer_prefix })
-                        .push(entity_scope_clause)
-                        .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
-                        .push_bind(term)
-                        .push(") AND search_entity.search_text LIKE ")
-                        .push_bind(term_pattern)
-                        .push(" ESCAPE '\\'");
-                    emitted = true;
-                }
-                if include_raw_branch || !emitted {
-                    $qb.push(if emitted { entity_union_prefix } else { outer_prefix })
-                        .push(entity_scope_clause)
-                        .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
-                        .push_bind(v.clone())
-                        .push(") AND LOWER(")
-                        .push(ENTITY_SEARCH_TEXT_SQL)
-                        .push(") LIKE ")
-                        .push_bind(pattern)
-                        .push(" ESCAPE '\\'");
+                        .push_bind(search.term);
+                    if search.raw {
+                        $qb.push(") AND LOWER(").push(ENTITY_SEARCH_TEXT_SQL).push(") LIKE ");
+                    } else {
+                        $qb.push(") AND search_entity.search_text LIKE ");
+                    }
+                    $qb.push_bind(search.pattern).push(" ESCAPE '\\'");
                 }
                 $qb.push(")");
             }
@@ -675,16 +636,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 $qb.push(" AND media_items.premiere_date IS NOT NULL AND (media_items.premiere_date > NOW()) = ")
                     .push_bind(expected);
             }
-            if let Some(limit) = q.parental_rating_limit {
-                if limit < 0 {
-                    $qb.push(" AND FALSE");
-                } else {
-                    $qb.push(" AND (")
-                        .push(inherited_parental_rating_value_sql("media_items"))
-                        .push(") <= ")
-                        .push_bind(limit);
-                }
-            }
+            push_parental_rating_filter(&mut $qb, "media_items", q.parental_rating_limit);
             if let Some(v) = q.min_premiere_date {
                 $qb.push(" AND media_items.premiere_date >= ").push_bind(v);
             }
@@ -827,30 +779,26 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 }
                 $qb.push(")");
             }
-            if let Some(ref genres) = q.genres {
-                let lowered: Vec<String> = genres
+            for (column, alias, values) in [
+                ("genres", "g", q.genres.as_deref()),
+                ("studios", "s", q.studios.as_deref()),
+            ] {
+                let Some(values) = values else { continue };
+                let lowered: Vec<String> = values
                     .iter()
-                    .map(|g| g.trim().to_lowercase())
-                    .filter(|g| !g.is_empty())
+                    .map(|value| value.trim().to_lowercase())
+                    .filter(|value| !value.is_empty())
                     .collect();
                 if !lowered.is_empty() {
-                    $qb.push(
-                        " AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(media_items.genres) = 'array' THEN media_items.genres ELSE '[]'::jsonb END) AS g(value) WHERE LOWER(BTRIM(CASE WHEN jsonb_typeof(g.value) = 'string' THEN g.value #>> '{}' WHEN jsonb_typeof(g.value) = 'object' THEN COALESCE(g.value->>'Name', g.value->>'name', '') ELSE '' END)) = ANY(",
-                    )
-                    .push_bind(lowered)
-                    .push("))");
-                }
-            }
-            if let Some(ref studios) = q.studios {
-                let lowered: Vec<String> = studios
-                    .iter()
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !lowered.is_empty() {
-                    $qb.push(
-                        " AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(media_items.studios) = 'array' THEN media_items.studios ELSE '[]'::jsonb END) AS s(value) WHERE LOWER(BTRIM(CASE WHEN jsonb_typeof(s.value) = 'string' THEN s.value #>> '{}' WHEN jsonb_typeof(s.value) = 'object' THEN COALESCE(s.value->>'Name', s.value->>'name', '') ELSE '' END)) = ANY(",
-                    )
+                    $qb.push(format!(
+                        " AND EXISTS (SELECT 1 FROM jsonb_array_elements(\
+                         CASE WHEN jsonb_typeof(media_items.{column}) = 'array' \
+                         THEN media_items.{column} ELSE '[]'::jsonb END) AS {alias}(value) \
+                         WHERE LOWER(BTRIM(CASE WHEN jsonb_typeof({alias}.value) = 'string' \
+                         THEN {alias}.value #>> '{{}}' WHEN jsonb_typeof({alias}.value) = 'object' \
+                         THEN COALESCE({alias}.value->>'Name', {alias}.value->>'name', '') \
+                         ELSE '' END)) = ANY("
+                    ))
                     .push_bind(lowered)
                     .push("))");
                 }
@@ -868,17 +816,12 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                         .push(")");
                 }
             }
-            if let Some(tags) = crate::repo::normalize_policy_tags(q.policy_blocked_tags.as_deref())
-            {
-                if q.policy_tag_blocking_mode_inclusive {
-                    $qb.push(" AND jsonb_typeof(media_items.tags) = 'array' AND media_items.tags <> '[]'::jsonb AND linlang_normalized_text_array(media_items.tags) ?| ")
-                        .push_bind(tags);
-                } else {
-                    $qb.push(" AND NOT (linlang_normalized_text_array(media_items.tags) ?| ")
-                        .push_bind(tags)
-                        .push(")");
-                }
-            }
+            push_normalized_tag_filter(
+                &mut $qb,
+                "media_items",
+                normalize_policy_tags(q.policy_blocked_tags.as_deref()),
+                q.policy_tag_blocking_mode_inclusive,
+            );
         };
     }
 
@@ -907,27 +850,13 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     }
     macro_rules! push_ep_policy_filters {
         ($qb:expr) => {
-            if let Some(limit) = q.parental_rating_limit {
-                if limit < 0 {
-                    $qb.push(" AND FALSE");
-                } else {
-                    $qb.push(" AND (")
-                        .push(super::inherited_parental_rating_value_sql("ep"))
-                        .push(") <= ")
-                        .push_bind(limit);
-                }
-            }
-            if let Some(tags) = crate::repo::normalize_policy_tags(q.policy_blocked_tags.as_deref())
-            {
-                if q.policy_tag_blocking_mode_inclusive {
-                    $qb.push(" AND jsonb_typeof(ep.tags) = 'array' AND ep.tags <> '[]'::jsonb AND linlang_normalized_text_array(ep.tags) ?| ")
-                        .push_bind(tags);
-                } else {
-                    $qb.push(" AND NOT (linlang_normalized_text_array(ep.tags) ?| ")
-                        .push_bind(tags)
-                        .push(")");
-                }
-            }
+            push_parental_rating_filter(&mut $qb, "ep", q.parental_rating_limit);
+            push_normalized_tag_filter(
+                &mut $qb,
+                "ep",
+                normalize_policy_tags(q.policy_blocked_tags.as_deref()),
+                q.policy_tag_blocking_mode_inclusive,
+            );
         };
     }
     macro_rules! push_user_filters {

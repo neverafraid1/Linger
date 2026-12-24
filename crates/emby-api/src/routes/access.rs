@@ -4,7 +4,30 @@ use axum::http::StatusCode;
 use emby_core::error::{AppError, AppResult};
 use uuid::Uuid;
 
+use crate::middleware::auth::AuthenticatedUser;
+
 pub use emby_app::access::*;
+
+pub fn require_admin(auth: &AuthenticatedUser) -> AppResult<()> {
+    if !auth.is_admin {
+        return Err(AppError::Forbidden("Admin access required".into()));
+    }
+    Ok(())
+}
+
+pub fn emby_guid_format_error() -> AppError {
+    AppError::PlainText {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "Unrecognized Guid format.".into(),
+    }
+}
+
+pub fn emby_object_ref_error() -> AppError {
+    AppError::PlainText {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "Object reference not set to an instance of an object.".into(),
+    }
+}
 
 /// Parses an optional `UserId` query value with the observable Emby rules.
 ///
@@ -20,10 +43,20 @@ pub fn parse_emby_query_user_id(requested: Option<&str>) -> AppResult<Option<Uui
 
 /// Parses a required user identifier from an Emby URL path.
 pub fn parse_emby_path_user_id(value: &str) -> AppResult<Uuid> {
-    Uuid::parse_str(value).map_err(|_| AppError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Unrecognized Guid format.".into(),
-    })
+    Uuid::parse_str(value).map_err(|_| emby_guid_format_error())
+}
+
+pub fn authorized_item_path_user_id(
+    auth: &AuthenticatedUser,
+    raw_user_id: &str,
+) -> AppResult<Uuid> {
+    let user_id = parse_emby_path_user_id(raw_user_id)?;
+    if !auth.is_admin && auth.user_id != user_id {
+        return Err(AppError::Forbidden(
+            "Cannot access another user's items".into(),
+        ));
+    }
+    Ok(user_id)
 }
 
 #[cfg(test)]
@@ -57,5 +90,38 @@ mod tests {
             }
             error => panic!("expected Emby GUID error, got {error:?}"),
         }
+    }
+
+    #[test]
+    fn item_paths_allow_the_owner_or_an_admin_after_parsing() -> AppResult<()> {
+        let mut auth = AuthenticatedUser {
+            user_id: Uuid::new_v4(),
+            is_admin: false,
+            is_api_key: false,
+            device_id: String::new(),
+            client_name: None,
+            token: String::new(),
+            session_id: String::new(),
+        };
+        let own = auth.user_id.simple().to_string();
+        let other = Uuid::new_v4();
+        let path = other.to_string();
+        assert_eq!(authorized_item_path_user_id(&auth, &own)?, auth.user_id);
+        assert!(matches!(
+            authorized_item_path_user_id(&auth, "invalid"),
+            Err(AppError::PlainText { .. })
+        ));
+        assert!(matches!(
+            authorized_item_path_user_id(&auth, &path),
+            Err(AppError::Forbidden(message)) if message == "Cannot access another user's items"
+        ));
+        assert!(matches!(
+            require_admin(&auth),
+            Err(AppError::Forbidden(message)) if message == "Admin access required"
+        ));
+        auth.is_admin = true;
+        require_admin(&auth)?;
+        assert_eq!(authorized_item_path_user_id(&auth, &path)?, other);
+        Ok(())
     }
 }

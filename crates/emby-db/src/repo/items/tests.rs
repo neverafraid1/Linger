@@ -15,6 +15,67 @@ fn search_patterns_treat_sql_wildcards_as_literal_text() {
 }
 
 #[test]
+fn raw_search_keeps_bigrams_verbatim_and_escapes_each_like_pattern() {
+    let term = r"100%_A\B";
+    for (escape, expected) in [
+        (
+            escaped_substring_pattern as fn(&str) -> String,
+            r"%100\%\_a\\b%",
+        ),
+        (crate::repo::escape_like_substring, r"%100\%\_A\\B%"),
+    ] {
+        let mut patterns = crate::repo::search_patterns(term, false, escape);
+        let first = patterns.next().map(|p| (p.term, p.pattern, p.raw));
+        assert_eq!(first, Some((term.to_owned(), expected.to_owned(), true)));
+        assert!(patterns.next().is_none());
+    }
+}
+
+#[test]
+fn positional_policy_keeps_slots_and_inclusive_index_guards() {
+    use crate::repo::positional_policy_filter;
+
+    let input = ["  Family ".to_owned(), " ".to_owned()];
+    let (tags, inclusive) = positional_policy_filter("ep", 8, Some(&input), true);
+    assert_eq!(tags, Some(vec!["family".to_owned()]));
+    assert!(inclusive.contains("$8::INTEGER"));
+    assert!(inclusive.contains("$10::BOOLEAN"));
+    assert!(inclusive.contains("jsonb_typeof(ep.tags) = 'array'"));
+    assert!(inclusive.contains("ep.tags <> '[]'::jsonb"));
+    assert!(inclusive.contains("linlang_normalized_text_array(ep.tags) ?| $9"));
+
+    let (_, exclusive) = positional_policy_filter("ep", 8, Some(&input), false);
+    assert!(exclusive.contains("NOT (linlang_normalized_text_array(ep.tags) ?| $9)"));
+    let (tags, absent) = positional_policy_filter("ep", 8, Some(&input[1..]), true);
+    assert!(tags.is_none());
+    assert!(absent.contains("$9::TEXT[] IS NULL"));
+    assert!(absent.contains("$10::BOOLEAN"));
+}
+
+#[test]
+fn insert_json_defaults_keep_lists_maps_and_extra_data_distinct() {
+    let item = super::MediaItemInsert::empty_json_defaults();
+    for list in [
+        item.media_sources,
+        item.media_streams,
+        item.backdrop_image_tags,
+        item.people,
+        item.genres,
+        item.studios,
+        item.tags,
+        item.chapters,
+        item.external_urls,
+        item.remote_trailers,
+        item.locked_fields,
+    ] {
+        assert_eq!(list, serde_json::json!([]));
+    }
+    assert_eq!(item.provider_ids, serde_json::json!({}));
+    assert_eq!(item.image_tags, serde_json::json!({}));
+    assert!(item.extra_data.is_null());
+}
+
+#[test]
 fn item_query_omits_limit_when_the_client_did_not_page() {
     let mut query = ItemQuery {
         limit: Some(12_000),

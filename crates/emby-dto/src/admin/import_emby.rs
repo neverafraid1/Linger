@@ -214,26 +214,21 @@ pub struct EmbyImportJobLibrary {
 }
 
 /// Newly queued jobs have an empty JSON object until the first progress update.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
 pub struct EmbyMigrationSummary {
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub libraries: Option<EmbyMigrationModuleSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub collections: Option<EmbyMigrationModuleSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub users: Option<EmbyMigrationModuleSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub user_data: Option<EmbyMigrationModuleSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub playlists: Option<EmbyMigrationModuleSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub playback_history: Option<EmbyMigrationModuleSummary>,
 }

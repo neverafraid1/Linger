@@ -147,11 +147,7 @@ async fn lock_entity_images_advisory(
     transaction: &mut Transaction<'_, Postgres>,
     entity_id: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("entity-images:{entity_id}"))
-        .execute(&mut **transaction)
-        .await?;
-    Ok(())
+    crate::repo::lock_text_advisory_tx(transaction, &format!("entity-images:{entity_id}")).await
 }
 
 /// Serialize mutations before reading indices, always locking the owner before its images.
@@ -169,11 +165,11 @@ async fn lock_image_owner(
         "Library" => "SELECT id FROM libraries WHERE id = $1 FOR NO KEY UPDATE",
         "Genre" => "SELECT id FROM taxonomy_items WHERE id = $1 FOR NO KEY UPDATE",
         _ => {
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(format!("owner-images:{owner_type}:{owner_id}"))
-                .execute(&mut **tx)
-                .await?;
-            return Ok(());
+            return crate::repo::lock_text_advisory_tx(
+                tx,
+                &format!("owner-images:{owner_type}:{owner_id}"),
+            )
+            .await;
         }
     };
     sqlx::query(sql).bind(owner_id).fetch_one(&mut **tx).await?;
@@ -299,23 +295,10 @@ impl sqlx::FromRow<'_, PgRow> for JoinedImage {
     fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
         // Only a NULL primary key means the left join found no image. For a
         // match, decode each column with the same nullability as ImageRow.
-        let Some(id) = row.try_get("image_id")? else {
+        if row.try_get::<Option<i64>, _>("id")?.is_none() {
             return Ok(Self(None));
-        };
-        let image = crate::models::ImageRow {
-            id,
-            item_id: row.try_get("owner_id")?,
-            owner_type: row.try_get("owner_type")?,
-            image_type: row.try_get("image_type")?,
-            image_index: row.try_get("image_index")?,
-            path: row.try_get("path")?,
-            tag: row.try_get("tag")?,
-            width: row.try_get("width")?,
-            height: row.try_get("height")?,
-            size: row.try_get("size")?,
-            format: row.try_get("format")?,
-        };
-        Ok(Self(Some(image)))
+        }
+        Ok(Self(Some(crate::models::ImageRow::from_row(row)?)))
     }
 }
 
@@ -328,7 +311,7 @@ pub async fn get_media_version_image_target(
 ) -> emby_core::error::AppResult<Option<MediaVersionImageTarget>> {
     let row = sqlx::query_as::<_, MediaVersionImageTargetRow>(
         r#"SELECT v.entity_id, e.library_id, e.type AS item_type,
-                  i.id AS image_id, i.owner_id, i.owner_type, i.image_type,
+                  i.id AS id, i.owner_id, i.owner_type, i.image_type,
                   i.image_index, i.path, i.tag, i.width, i.height, i.size, i.format
            FROM media_versions v
            JOIN media_entities e ON e.id = v.entity_id
@@ -453,6 +436,27 @@ pub async fn list_owner_images_ordered(
     Ok(rows)
 }
 
+async fn move_image_index_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_type: &str,
+    owner_id: i64,
+    image_type: &str,
+    from: i32,
+    to: i32,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE images SET image_index = $5 WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 AND image_index = $4",
+    )
+    .bind(owner_type)
+    .bind(owner_id)
+    .bind(image_type)
+    .bind(from)
+    .bind(to)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 pub async fn swap_owner_image_index(
     pool: &PgPool,
     owner_type: &str,
@@ -476,42 +480,18 @@ pub async fn swap_owner_image_index(
     .fetch_all(&mut *tx)
     .await?;
 
-    let updated = sqlx::query(
-        "UPDATE images SET image_index = $5 WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 AND image_index = $4",
-    )
-    .bind(owner_type)
-    .bind(owner_id)
-    .bind(image_type)
-    .bind(index)
-    .bind(temp_index)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    let updated =
+        move_image_index_tx(&mut tx, owner_type, owner_id, image_type, index, temp_index).await?;
     if updated == 0 {
         tx.rollback().await?;
         return Ok(false);
     }
     if index != new_index {
-        sqlx::query(
-            "UPDATE images SET image_index = $5 WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 AND image_index = $4",
-        )
-        .bind(owner_type)
-        .bind(owner_id)
-        .bind(image_type)
-        .bind(new_index)
-        .bind(index)
-        .execute(&mut *tx)
-        .await?;
+        move_image_index_tx(&mut tx, owner_type, owner_id, image_type, new_index, index).await?;
     }
-    sqlx::query(
-        "UPDATE images SET image_index = $5 WHERE owner_type = $1 AND owner_id = $2 AND image_type = $3 AND image_index = $4",
+    move_image_index_tx(
+        &mut tx, owner_type, owner_id, image_type, temp_index, new_index,
     )
-    .bind(owner_type)
-    .bind(owner_id)
-    .bind(image_type)
-    .bind(temp_index)
-    .bind(new_index)
-    .execute(&mut *tx)
     .await?;
     if owner_type == "Entity" {
         sync_entity_image_tags_in_transaction(&mut tx, owner_id).await?;

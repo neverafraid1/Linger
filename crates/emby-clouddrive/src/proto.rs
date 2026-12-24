@@ -271,6 +271,24 @@ impl ProtoEncode for ListSubFileRequest {
     }
 }
 
+macro_rules! impl_proto_decode {
+    ($message:ty, |$out:ident, $r:ident| { $($arms:tt)* }) => {
+        impl ProtoDecode for $message {
+            fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+                let mut $out = Self::default();
+                let mut $r = ProtoReader::new(bytes);
+                while let Some((field, wire)) = $r.read_tag()? {
+                    match (field, wire) {
+                        $($arms)*
+                        _ => $r.skip_field(wire)?,
+                    }
+                }
+                Ok($out)
+            }
+        }
+    };
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CloudDriveSystemInfo {
     pub is_login: bool,
@@ -278,21 +296,11 @@ pub struct CloudDriveSystemInfo {
     pub system_ready: bool,
 }
 
-impl ProtoDecode for CloudDriveSystemInfo {
-    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut out = Self::default();
-        let mut r = ProtoReader::new(bytes);
-        while let Some((field, wire)) = r.read_tag()? {
-            match (field, wire) {
-                (1, WireType::Varint) => out.is_login = r.read_bool()?,
-                (2, WireType::LengthDelimited) => out.user_name = r.read_string()?,
-                (3, WireType::Varint) => out.system_ready = r.read_bool()?,
-                _ => r.skip_field(wire)?,
-            }
-        }
-        Ok(out)
-    }
-}
+impl_proto_decode!(CloudDriveSystemInfo, |out, r| {
+    (1, WireType::Varint) => out.is_login = r.read_bool()?,
+    (2, WireType::LengthDelimited) => out.user_name = r.read_string()?,
+    (3, WireType::Varint) => out.system_ready = r.read_bool()?,
+});
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct JwtToken {
@@ -301,21 +309,11 @@ pub struct JwtToken {
     pub token: String,
 }
 
-impl ProtoDecode for JwtToken {
-    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut out = Self::default();
-        let mut r = ProtoReader::new(bytes);
-        while let Some((field, wire)) = r.read_tag()? {
-            match (field, wire) {
-                (1, WireType::Varint) => out.success = r.read_bool()?,
-                (2, WireType::LengthDelimited) => out.error_message = r.read_string()?,
-                (3, WireType::LengthDelimited) => out.token = r.read_string()?,
-                _ => r.skip_field(wire)?,
-            }
-        }
-        Ok(out)
-    }
-}
+impl_proto_decode!(JwtToken, |out, r| {
+    (1, WireType::Varint) => out.success = r.read_bool()?,
+    (2, WireType::LengthDelimited) => out.error_message = r.read_string()?,
+    (3, WireType::LengthDelimited) => out.token = r.read_string()?,
+});
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MountPoint {
@@ -326,45 +324,25 @@ pub struct MountPoint {
     pub is_mounted: bool,
 }
 
-impl ProtoDecode for MountPoint {
-    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut out = Self::default();
-        let mut r = ProtoReader::new(bytes);
-        while let Some((field, wire)) = r.read_tag()? {
-            match (field, wire) {
-                (1, WireType::LengthDelimited) => out.mount_path = r.read_string()?,
-                (2, WireType::LengthDelimited) => out.source_dir = r.read_string()?,
-                (3, WireType::Varint) => out.local_mount = r.read_bool()?,
-                (4, WireType::Varint) => out.read_only = r.read_bool()?,
-                (9, WireType::Varint) => out.is_mounted = r.read_bool()?,
-                _ => r.skip_field(wire)?,
-            }
-        }
-        Ok(out)
-    }
-}
+impl_proto_decode!(MountPoint, |out, r| {
+    (1, WireType::LengthDelimited) => out.mount_path = r.read_string()?,
+    (2, WireType::LengthDelimited) => out.source_dir = r.read_string()?,
+    (3, WireType::Varint) => out.local_mount = r.read_bool()?,
+    (4, WireType::Varint) => out.read_only = r.read_bool()?,
+    (9, WireType::Varint) => out.is_mounted = r.read_bool()?,
+});
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GetMountPointsResult {
     pub mount_points: Vec<MountPoint>,
 }
 
-impl ProtoDecode for GetMountPointsResult {
-    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut out = Self::default();
-        let mut r = ProtoReader::new(bytes);
-        while let Some((field, wire)) = r.read_tag()? {
-            match (field, wire) {
-                (1, WireType::LengthDelimited) => {
-                    let slice = r.read_bytes()?;
-                    out.mount_points.push(MountPoint::decode(slice)?);
-                }
-                _ => r.skip_field(wire)?,
-            }
-        }
-        Ok(out)
+impl_proto_decode!(GetMountPointsResult, |out, r| {
+    (1, WireType::LengthDelimited) => {
+        let slice = r.read_bytes()?;
+        out.mount_points.push(MountPoint::decode(slice)?);
     }
-}
+});
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CloudApi {
@@ -373,21 +351,11 @@ pub struct CloudApi {
     pub nick_name: String,
 }
 
-impl ProtoDecode for CloudApi {
-    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut out = Self::default();
-        let mut r = ProtoReader::new(bytes);
-        while let Some((field, wire)) = r.read_tag()? {
-            match (field, wire) {
-                (1, WireType::LengthDelimited) => out.name = r.read_string()?,
-                (2, WireType::LengthDelimited) => out.user_name = r.read_string()?,
-                (3, WireType::LengthDelimited) => out.nick_name = r.read_string()?,
-                _ => r.skip_field(wire)?,
-            }
-        }
-        Ok(out)
-    }
-}
+impl_proto_decode!(CloudApi, |out, r| {
+    (1, WireType::LengthDelimited) => out.name = r.read_string()?,
+    (2, WireType::LengthDelimited) => out.user_name = r.read_string()?,
+    (3, WireType::LengthDelimited) => out.nick_name = r.read_string()?,
+});
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CloudDriveFile {
@@ -398,48 +366,28 @@ pub struct CloudDriveFile {
     pub cloud_api: Option<CloudApi>,
 }
 
-impl ProtoDecode for CloudDriveFile {
-    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut out = Self::default();
-        let mut r = ProtoReader::new(bytes);
-        while let Some((field, wire)) = r.read_tag()? {
-            match (field, wire) {
-                (2, WireType::LengthDelimited) => out.name = r.read_string()?,
-                (3, WireType::LengthDelimited) => out.full_path_name = r.read_string()?,
-                (4, WireType::Varint) => out.size = r.read_i64()?,
-                (9, WireType::LengthDelimited) => {
-                    let slice = r.read_bytes()?;
-                    out.cloud_api = Some(CloudApi::decode(slice)?);
-                }
-                (30, WireType::Varint) => out.is_directory = r.read_bool()?,
-                _ => r.skip_field(wire)?,
-            }
-        }
-        Ok(out)
+impl_proto_decode!(CloudDriveFile, |out, r| {
+    (2, WireType::LengthDelimited) => out.name = r.read_string()?,
+    (3, WireType::LengthDelimited) => out.full_path_name = r.read_string()?,
+    (4, WireType::Varint) => out.size = r.read_i64()?,
+    (9, WireType::LengthDelimited) => {
+        let slice = r.read_bytes()?;
+        out.cloud_api = Some(CloudApi::decode(slice)?);
     }
-}
+    (30, WireType::Varint) => out.is_directory = r.read_bool()?,
+});
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SubFilesReply {
     pub sub_files: Vec<CloudDriveFile>,
 }
 
-impl ProtoDecode for SubFilesReply {
-    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut out = Self::default();
-        let mut r = ProtoReader::new(bytes);
-        while let Some((field, wire)) = r.read_tag()? {
-            match (field, wire) {
-                (1, WireType::LengthDelimited) => {
-                    let slice = r.read_bytes()?;
-                    out.sub_files.push(CloudDriveFile::decode(slice)?);
-                }
-                _ => r.skip_field(wire)?,
-            }
-        }
-        Ok(out)
+impl_proto_decode!(SubFilesReply, |out, r| {
+    (1, WireType::LengthDelimited) => {
+        let slice = r.read_bytes()?;
+        out.sub_files.push(CloudDriveFile::decode(slice)?);
     }
-}
+});
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum FileSystemChangeType {
@@ -467,24 +415,14 @@ pub struct FileSystemChange {
     pub new_path: Option<String>,
 }
 
-impl ProtoDecode for FileSystemChange {
-    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut out = Self::default();
-        let mut r = ProtoReader::new(bytes);
-        while let Some((field, wire)) = r.read_tag()? {
-            match (field, wire) {
-                (1, WireType::Varint) => {
-                    out.change_type = FileSystemChangeType::from_i64(r.read_i64()?)
-                }
-                (2, WireType::Varint) => out.is_directory = r.read_bool()?,
-                (3, WireType::LengthDelimited) => out.path = r.read_string()?,
-                (4, WireType::LengthDelimited) => out.new_path = Some(r.read_string()?),
-                _ => r.skip_field(wire)?,
-            }
-        }
-        Ok(out)
+impl_proto_decode!(FileSystemChange, |out, r| {
+    (1, WireType::Varint) => {
+        out.change_type = FileSystemChangeType::from_i64(r.read_i64()?)
     }
-}
+    (2, WireType::Varint) => out.is_directory = r.read_bool()?,
+    (3, WireType::LengthDelimited) => out.path = r.read_string()?,
+    (4, WireType::LengthDelimited) => out.new_path = Some(r.read_string()?),
+});
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CloudDrivePushMessage {
@@ -500,23 +438,13 @@ impl CloudDrivePushMessage {
     }
 }
 
-impl ProtoDecode for CloudDrivePushMessage {
-    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut out = Self::default();
-        let mut r = ProtoReader::new(bytes);
-        while let Some((field, wire)) = r.read_tag()? {
-            match (field, wire) {
-                (1, WireType::Varint) => out.message_type = r.read_i64()? as i32,
-                (5, WireType::LengthDelimited) => {
-                    let slice = r.read_bytes()?;
-                    out.file_system_change = Some(FileSystemChange::decode(slice)?);
-                }
-                _ => r.skip_field(wire)?,
-            }
-        }
-        Ok(out)
+impl_proto_decode!(CloudDrivePushMessage, |out, r| {
+    (1, WireType::Varint) => out.message_type = r.read_i64()? as i32,
+    (5, WireType::LengthDelimited) => {
+        let slice = r.read_bytes()?;
+        out.file_system_change = Some(FileSystemChange::decode(slice)?);
     }
-}
+});
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {
@@ -562,21 +490,11 @@ pub struct PrefetchFileRangesReply {
     pub rejected_range_count: u32,
 }
 
-impl ProtoDecode for PrefetchFileRangesReply {
-    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut out = Self::default();
-        let mut r = ProtoReader::new(bytes);
-        while let Some((field, wire)) = r.read_tag()? {
-            match (field, wire) {
-                (1, WireType::Varint) => out.hint_id = r.read_varint()?,
-                (2, WireType::Varint) => out.accepted_range_count = r.read_varint()? as u32,
-                (3, WireType::Varint) => out.rejected_range_count = r.read_varint()? as u32,
-                _ => r.skip_field(wire)?,
-            }
-        }
-        Ok(out)
-    }
-}
+impl_proto_decode!(PrefetchFileRangesReply, |out, r| {
+    (1, WireType::Varint) => out.hint_id = r.read_varint()?,
+    (2, WireType::Varint) => out.accepted_range_count = r.read_varint()? as u32,
+    (3, WireType::Varint) => out.rejected_range_count = r.read_varint()? as u32,
+});
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CancelFilePrefetchRequest {

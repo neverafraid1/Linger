@@ -83,6 +83,10 @@ fn env_string(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn env_path_or_else(key: &str, fallback: impl FnOnce() -> PathBuf) -> PathBuf {
+    env_string(key).map(PathBuf::from).unwrap_or_else(fallback)
+}
+
 fn env_parsed<T: std::str::FromStr>(key: &str, default: T) -> Result<T, String>
 where
     T::Err: std::fmt::Display,
@@ -152,27 +156,16 @@ impl AppConfig {
                 .clamp(MIN_DATABASE_MAX_CONNECTIONS, MAX_DATABASE_MAX_CONNECTIONS);
         let redis_url = env_string("REDIS_URL");
         let redis_key_prefix =
-            env_string("REDIS_KEY_PREFIX").unwrap_or_else(default_redis_key_prefix);
-        let server_host = env_string("SERVER_HOST").unwrap_or_else(default_host);
-        let server_port = env_parsed("SERVER_PORT", default_port())?;
-        let ffmpeg_path = env_string("FFMPEG_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_ffmpeg_path);
-        let ffprobe_path = env_string("FFPROBE_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_ffprobe_path);
-        let transcode_dir = env_string("TRANSCODE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_transcode_dir);
-        let cache_dir = env_string("CACHE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_cache_dir);
-        let config_dir = env_string("CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_config_dir);
-        let data_dir = env_string("DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_data_dir);
+            env_string("REDIS_KEY_PREFIX").unwrap_or_else(|| "linlang:v1".into());
+        let server_host = env_string("SERVER_HOST").unwrap_or_else(|| "0.0.0.0".into());
+        let server_port = env_parsed("SERVER_PORT", 8096)?;
+        let ffmpeg_path = env_path_or_else("FFMPEG_PATH", || resolve_default_binary("ffmpeg"));
+        let ffprobe_path = env_path_or_else("FFPROBE_PATH", || resolve_default_binary("ffprobe"));
+        let transcode_dir =
+            env_path_or_else("TRANSCODE_DIR", || PathBuf::from("/tmp/linlang/transcodes"));
+        let cache_dir = env_path_or_else("CACHE_DIR", || PathBuf::from("/tmp/linlang/cache"));
+        let config_dir = env_path_or_else("CONFIG_DIR", || PathBuf::from("/tmp/linlang/config"));
+        let data_dir = env_path_or_else("DATA_DIR", || PathBuf::from("/tmp/linlang/data"));
         let server_id = env_string("SERVER_ID")
             .or_else(|| load_or_create_server_id(&config_dir))
             .unwrap_or_else(default_server_id);
@@ -320,12 +313,6 @@ fn read_server_id(path: &Path) -> Option<String> {
     (!existing.is_empty()).then(|| canonical_server_id(existing.to_string()))
 }
 
-fn default_host() -> String {
-    "0.0.0.0".to_string()
-}
-fn default_port() -> u16 {
-    8096
-}
 pub fn database_max_connections_env_override() -> Option<u32> {
     env_string("DATABASE_MAX_CONNECTIONS")
         .and_then(|raw| raw.parse::<u32>().ok())
@@ -355,9 +342,7 @@ pub fn default_item_dto_concurrency() -> usize {
 pub fn default_password_verification_concurrency() -> usize {
     available_logical_cpus().clamp(1, 4)
 }
-fn default_redis_key_prefix() -> String {
-    "linlang:v1".to_string()
-}
+
 fn resolve_default_binary(name: &str) -> PathBuf {
     for dir in ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"] {
         let candidate = Path::new(dir).join(name);
@@ -367,24 +352,6 @@ fn resolve_default_binary(name: &str) -> PathBuf {
         }
     }
     PathBuf::from(name)
-}
-fn default_ffmpeg_path() -> PathBuf {
-    resolve_default_binary("ffmpeg")
-}
-fn default_ffprobe_path() -> PathBuf {
-    resolve_default_binary("ffprobe")
-}
-fn default_transcode_dir() -> PathBuf {
-    PathBuf::from("/tmp/linlang/transcodes")
-}
-fn default_cache_dir() -> PathBuf {
-    PathBuf::from("/tmp/linlang/cache")
-}
-fn default_config_dir() -> PathBuf {
-    PathBuf::from("/tmp/linlang/config")
-}
-fn default_data_dir() -> PathBuf {
-    PathBuf::from("/tmp/linlang/data")
 }
 
 /// Return the CPU capacity available to this process. `available_parallelism`
