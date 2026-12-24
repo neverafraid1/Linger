@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { Check, History, Link2, SlidersHorizontal } from 'lucide-react'
-import { api, type DirectLinkConfigView, type DirectLinkTestResult } from '../api'
+import { api, type DirectLinkConfigView } from '../api'
 import { useFeedback } from '../components/Feedback'
 import { Button, RefreshButton } from '../components/ui/button'
 import { Field, Input, NumericInput, Textarea } from '../components/ui/input'
@@ -13,10 +13,19 @@ import { cn } from '../lib/utils'
 import {
   buildDirectLinkTest,
   buildDirectLinkUpdate,
+  createDirectLinkForm,
+  DIRECT_LINK_TIMEOUT_MAX_MS,
+  DIRECT_LINK_TIMEOUT_MIN_MS,
   directLinkLibraries,
   directLinkTargetHost,
+  finishDirectLinkTest,
+  refreshDirectLinkConfig,
+  resolverNeedsSync,
   resolverOriginChanged,
+  syncDirectLinkResolver,
   type DirectLinkDraft,
+  type DirectLinkForm,
+  type DirectLinkTestRun,
 } from './directLinkLogic'
 
 function OutcomeBadge({ outcome }: { outcome: string }) {
@@ -157,7 +166,7 @@ function ConfigFields({ config, draft, edit }: {
         <div className="grid gap-3 sm:grid-cols-3">
           <Field label="超时（ms）">
             <NumericInput
-              aria-label="超时（ms）" min={500} max={30000}
+              aria-label="超时（ms）" min={DIRECT_LINK_TIMEOUT_MIN_MS} max={DIRECT_LINK_TIMEOUT_MAX_MS}
               value={draft.TimeoutMs ?? config.TimeoutMs}
               onValueChange={value => edit({ TimeoutMs: value })}
             />
@@ -220,39 +229,20 @@ function ConfigFields({ config, draft, edit }: {
   )
 }
 
-function TestPanel({ config, saving }: { config: DirectLinkConfigView; saving: boolean }) {
+function TestPanel({ run, saving, onTest, resetResult }: {
+  run?: DirectLinkTestRun
+  saving: boolean
+  onTest: (source: string, type: 'stream' | 'download') => void
+  resetResult: () => void
+}) {
   const [source, setSource] = useState('')
   const [requestType, setRequestType] = useState<'stream' | 'download'>('stream')
-  const [testing, setTesting] = useState(false)
-  const [result, setResult] = useState<DirectLinkTestResult | null>(null)
-  const [error, setError] = useState('')
-  const sequence = useRef(0)
+  const { pending: testing, result, error } = run ?? {}
 
-  function resetResult() {
-    setResult(null)
-    setError('')
-  }
-
-  useEffect(() => {
-    sequence.current++
-    setTesting(false)
-    resetResult()
-  }, [config])
-
-  async function test(event: FormEvent) {
+  function test(event: FormEvent) {
     event.preventDefault()
     if (testing || saving || !source.trim()) return
-    const current = ++sequence.current
-    setTesting(true)
-    resetResult()
-    try {
-      const response = await api.testDirectLink(buildDirectLinkTest(source, requestType))
-      if (current === sequence.current) setResult(response)
-    } catch (reason) {
-      if (current === sequence.current) setError(reason instanceof Error ? reason.message : '测试解析失败')
-    } finally {
-      if (current === sequence.current) setTesting(false)
-    }
+    onTest(source, requestType)
   }
 
   return (
@@ -365,74 +355,22 @@ function ResolutionLogs() {
 
 function DirectLinkSettings() {
   const { toast } = useFeedback()
-  const [config, setConfig] = useState<DirectLinkConfigView | null>(null)
-  const [draft, setDraft] = useState<DirectLinkDraft>({})
+  const [form, setForm] = useState<DirectLinkForm | null>(null)
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const [saving, setSaving] = useState(false)
   const [clearing, setClearing] = useState(false)
-  const dirty = Object.keys(draft).length > 0
 
   useEffect(() => {
     let cancelled = false
     setError('')
     void api.getDirectLinkConfig()
-      .then(view => { if (!cancelled) setConfig(view) })
+      .then(view => { if (!cancelled) setForm(createDirectLinkForm(view)) })
       .catch(reason => {
         if (!cancelled) setError(reason instanceof Error ? reason.message : '加载直链配置失败')
       })
     return () => { cancelled = true }
   }, [attempt])
-
-  function edit(changes: DirectLinkDraft) {
-    setDraft(current => {
-      const next = { ...current, ...changes }
-      if (changes.AuthToken === '') delete next.AuthToken
-      if (changes.CustomHeaders === '') delete next.CustomHeaders
-      return next
-    })
-  }
-
-  async function save(event: FormEvent) {
-    event.preventDefault()
-    if (!config || !dirty || saving || clearing) return
-    try {
-      const payload = buildDirectLinkUpdate(config, draft)
-      if (Object.keys(payload).length) {
-        setSaving(true)
-        const saved = await api.updateDirectLinkConfig(payload)
-        setConfig(saved)
-        toast.success(payload.TimeoutMs !== undefined && payload.TimeoutMs !== saved.TimeoutMs
-          ? `直链配置已保存，服务器已将超时调整为 ${saved.TimeoutMs} ms`
-          : '直链配置已保存并生效')
-      }
-      setDraft({})
-    } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '保存直链配置失败')
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  async function clearCache() {
-    if (!config || saving || clearing) return
-    setClearing(true)
-    try {
-      await api.clearDirectLinkCache()
-      const refreshed = await api.getDirectLinkConfig().catch(() => null)
-      if (refreshed) {
-        setConfig(dirty ? { ...config, CacheEntryCount: refreshed.CacheEntryCount } : refreshed)
-        toast.success('缓存已清空')
-      } else {
-        setConfig({ ...config, CacheEntryCount: 0 })
-        toast.error('缓存已清空，但刷新条目数失败')
-      }
-    } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '清空缓存失败')
-    } finally {
-      setClearing(false)
-    }
-  }
 
   if (error) {
     return (
@@ -441,7 +379,79 @@ function DirectLinkSettings() {
       </AlertBanner>
     )
   }
-  if (!config) return <LoadingState />
+  if (!form) return <LoadingState />
+
+  const { saved: config, draft, baseResolverUrl } = form
+  const dirty = Object.keys(draft).length > 0
+  const needsSync = resolverNeedsSync(config, draft, baseResolverUrl)
+
+  function updateForm(update: (current: DirectLinkForm) => DirectLinkForm) {
+    setForm(current => current && update(current))
+  }
+
+  function edit(changes: DirectLinkDraft) {
+    updateForm(current => {
+      const next = { ...current.draft, ...changes }
+      if (changes.AuthToken === '') delete next.AuthToken
+      if (changes.CustomHeaders === '') delete next.CustomHeaders
+      return {
+        ...current,
+        draft: next,
+        baseResolverUrl: Object.keys(next).length ? current.baseResolverUrl : current.saved.ResolverUrl,
+      }
+    })
+  }
+
+  function discardDraft() {
+    updateForm(current => ({ ...current, draft: {}, baseResolverUrl: current.saved.ResolverUrl }))
+  }
+
+  async function save(event: FormEvent) {
+    event.preventDefault()
+    if (!dirty || needsSync || saving || clearing) return
+    try {
+      const payload = buildDirectLinkUpdate(config, draft, baseResolverUrl)
+      if (Object.keys(payload).length) {
+        setSaving(true)
+        const saved = await api.updateDirectLinkConfig(payload)
+        // A successful save can change credentials or query parameters hidden by the view.
+        setForm(createDirectLinkForm(saved))
+        toast.success('直链配置已保存并生效')
+      } else discardDraft()
+    } catch (reason) {
+      toast.error(reason instanceof Error ? reason.message : '保存直链配置失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function clearCache() {
+    if (saving || clearing) return
+    setClearing(true)
+    try {
+      await api.clearDirectLinkCache()
+      const refreshed = await api.getDirectLinkConfig().catch(() => null)
+      updateForm(current => refreshDirectLinkConfig(current, refreshed ?? { ...current.saved, CacheEntryCount: 0 }))
+      if (refreshed) toast.success('缓存已清空')
+      else toast.error('缓存已清空，但刷新条目数失败')
+    } catch (reason) {
+      toast.error(reason instanceof Error ? reason.message : '清空缓存失败')
+    } finally {
+      setClearing(false)
+    }
+  }
+
+  async function testResolver(source: string, type: 'stream' | 'download') {
+    const pending = { pending: true }
+    updateForm(current => ({ ...current, test: pending }))
+    let outcome: DirectLinkTestRun
+    try {
+      outcome = { result: await api.testDirectLink(buildDirectLinkTest(source, type)) }
+    } catch (reason) {
+      outcome = { error: reason instanceof Error ? reason.message : '测试解析失败' }
+    }
+    updateForm(current => finishDirectLinkTest(current, pending, outcome))
+  }
 
   return (
     <>
@@ -461,10 +471,25 @@ function DirectLinkSettings() {
               </label>
             }
           >
-            <ConfigFields config={config} draft={draft} edit={edit} />
+            {needsSync && (
+              <AlertBanner
+                className="flex-wrap"
+                action={<Button size="sm" onClick={() => updateForm(syncDirectLinkResolver)}>同步最新地址</Button>}
+              >
+                <span role="alert">
+                  服务器的解析地址已变更为 <strong className="break-all">{config.ResolverUrl || '（未设置）'}</strong>。
+                  请先同步最新地址或手动指定解析地址，再保存更改。同步会保留草稿中的令牌和请求头。
+                </span>
+              </AlertBanner>
+            )}
+            <ConfigFields
+              config={config}
+              draft={needsSync ? { ...draft, ResolverUrl: baseResolverUrl } : draft}
+              edit={edit}
+            />
             <div className="mt-5 flex items-center justify-end gap-3 border-t border-line pt-4">
-              {dirty && <Button variant="ghost" onClick={() => setDraft({})}>放弃更改</Button>}
-              <Button type="submit" variant="primary" disabled={!dirty || saving || clearing}>
+              {dirty && <Button variant="ghost" onClick={discardDraft}>放弃更改</Button>}
+              <Button type="submit" variant="primary" disabled={!dirty || needsSync || saving || clearing}>
                 {saving ? '保存中…' : '保存更改'}
               </Button>
             </div>
@@ -475,7 +500,12 @@ function DirectLinkSettings() {
         <span>当前缓存条目：{config.CacheEntryCount}</span>
         <Button size="sm" onClick={clearCache} disabled={clearing || saving}>清空缓存</Button>
       </Card>
-      <TestPanel config={config} saving={saving} />
+      <TestPanel
+        run={form.test}
+        saving={saving}
+        onTest={testResolver}
+        resetResult={() => updateForm(current => ({ ...current, test: undefined }))}
+      />
     </>
   )
 }

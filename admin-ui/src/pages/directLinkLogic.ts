@@ -1,9 +1,13 @@
 import type {
   DirectLinkConfigView,
   DirectLinkTestRequest,
+  DirectLinkTestResult,
   Library,
   UpdateDirectLinkConfigPayload,
 } from '../api'
+
+export const DIRECT_LINK_TIMEOUT_MIN_MS = 500
+export const DIRECT_LINK_TIMEOUT_MAX_MS = 15000
 
 export type DirectLinkDraft = Partial<Pick<DirectLinkConfigView,
   | 'Enabled' | 'ResolverUrl' | 'TimeoutMs' | 'DefaultCacheTtlSeconds' | 'MaxCacheTtlSeconds'
@@ -22,6 +26,52 @@ export function resolverOriginChanged(savedUrl: string, draftUrl?: string): bool
   } catch {
     return true
   }
+}
+
+export type DirectLinkTestRun = {
+  pending?: boolean
+  result?: DirectLinkTestResult
+  error?: string
+}
+
+export type DirectLinkForm = {
+  saved: DirectLinkConfigView
+  baseResolverUrl: string
+  draft: DirectLinkDraft
+  test?: DirectLinkTestRun
+}
+
+export function createDirectLinkForm(saved: DirectLinkConfigView): DirectLinkForm {
+  return { saved, baseResolverUrl: saved.ResolverUrl, draft: {} }
+}
+
+export function directLinkConfigSignature({ CacheEntryCount, ...settings }: DirectLinkConfigView) {
+  return JSON.stringify(settings, Object.keys(settings).sort())
+}
+
+export function refreshDirectLinkConfig(form: DirectLinkForm, saved: DirectLinkConfigView): DirectLinkForm {
+  const unchanged = directLinkConfigSignature(form.saved) === directLinkConfigSignature(saved)
+  return {
+    ...form,
+    saved,
+    baseResolverUrl: Object.keys(form.draft).length ? form.baseResolverUrl : saved.ResolverUrl,
+    test: unchanged ? form.test : undefined,
+  }
+}
+
+export function finishDirectLinkTest(form: DirectLinkForm, pending: DirectLinkTestRun, outcome: DirectLinkTestRun) {
+  // Only the run that still belongs to the saved configuration may publish a result.
+  return form.test === pending ? { ...form, test: outcome } : form
+}
+
+export function resolverNeedsSync(saved: DirectLinkConfigView, draft: DirectLinkDraft, baseResolverUrl: string) {
+  return (draft.ResolverUrl === undefined || draft.ResolverUrl.trim() === baseResolverUrl)
+    && resolverOriginChanged(baseResolverUrl, saved.ResolverUrl)
+}
+
+export function syncDirectLinkResolver(form: DirectLinkForm): DirectLinkForm {
+  const { ResolverUrl, ...draft } = form.draft
+  return { ...form, baseResolverUrl: form.saved.ResolverUrl, draft }
 }
 
 function parseHeaders(text: string): Record<string, string> {
@@ -47,7 +97,16 @@ function parseHeaders(text: string): Record<string, string> {
 export function buildDirectLinkUpdate(
   saved: DirectLinkConfigView,
   draft: DirectLinkDraft,
+  baseResolverUrl = saved.ResolverUrl,
 ): UpdateDirectLinkConfigPayload {
+  if (resolverNeedsSync(saved, draft, baseResolverUrl)) {
+    throw new Error('服务器的解析地址已变更，请先同步最新地址或指定新的解析地址')
+  }
+  const timeout = draft.TimeoutMs
+  if (timeout !== undefined && (!Number.isInteger(timeout)
+    || timeout < DIRECT_LINK_TIMEOUT_MIN_MS || timeout > DIRECT_LINK_TIMEOUT_MAX_MS)) {
+    throw new Error(`超时须为 ${DIRECT_LINK_TIMEOUT_MIN_MS} 至 ${DIRECT_LINK_TIMEOUT_MAX_MS} 毫秒的整数`)
+  }
   const { ResolverUrl, AuthToken, CustomHeaders, PathPrefixes, ...settings } = draft
   const payload: UpdateDirectLinkConfigPayload = { ...settings }
   // GET hides query parameters. Sending its URL back would discard them.

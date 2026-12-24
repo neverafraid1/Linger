@@ -1,12 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { formatVersionBadge, type DirectLinkConfigView } from '../src/api.js'
+import { commitNumericDraft, parseLiveIntegerDraft } from '../src/lib/numericInput.js'
 import {
   buildDirectLinkTest,
   buildDirectLinkUpdate,
+  createDirectLinkForm,
+  DIRECT_LINK_TIMEOUT_MAX_MS,
+  DIRECT_LINK_TIMEOUT_MIN_MS,
   directLinkLibraries,
   directLinkTargetHost,
+  finishDirectLinkTest,
+  refreshDirectLinkConfig,
+  resolverNeedsSync,
   resolverOriginChanged,
+  syncDirectLinkResolver,
 } from '../src/pages/directLinkLogic.js'
 
 const saved: DirectLinkConfigView = {
@@ -25,6 +33,21 @@ const saved: DirectLinkConfigView = {
   PathPrefixes: ['/media'],
   CacheEntryCount: 3,
 }
+
+test('direct-link timeouts accept 500 and 15000 ms and reject 15001 ms', () => {
+  const min = DIRECT_LINK_TIMEOUT_MIN_MS
+  const max = DIRECT_LINK_TIMEOUT_MAX_MS
+  for (const value of [500, 15000]) {
+    assert.equal(parseLiveIntegerDraft(String(value), min, max), value)
+    assert.equal(commitNumericDraft(String(value), min, max, saved.TimeoutMs), value)
+    assert.equal(buildDirectLinkUpdate(saved, { TimeoutMs: value }).TimeoutMs, value)
+  }
+  for (const [value, bound] of [[499, 500], [15001, 15000]]) {
+    assert.equal(parseLiveIntegerDraft(String(value), min, max), null)
+    assert.equal(commitNumericDraft(String(value), min, max, saved.TimeoutMs), bound)
+    assert.throws(() => buildDirectLinkUpdate(saved, { TimeoutMs: value }), /超时/)
+  }
+})
 
 test('direct-link updates omit untouched secrets, view fields and the redacted resolver URL', () => {
   assert.deepEqual(buildDirectLinkUpdate(saved, {}), {})
@@ -56,6 +79,38 @@ test('direct-link secret warnings follow origin changes, ignoring paths and defa
   for (const changed of ['http://resolver.example', 'https://other.example', 'https://resolver.example:9443', '']) {
     assert.equal(resolverOriginChanged(url, changed), true)
   }
+})
+
+test('direct-link origin drift preserves edits and blocks credentials until sync', () => {
+  const draft = { AuthToken: 'replacement', CustomHeaders: 'X-Source: media', AllowFallback: false }
+  const latest = { ...saved, ResolverUrl: 'https://other.example/resolve', CacheEntryCount: 0 }
+  const form = refreshDirectLinkConfig({ ...createDirectLinkForm(saved), draft }, latest)
+  assert.deepEqual(form.saved, latest)
+  assert.deepEqual(form.draft, draft)
+  assert.equal(form.baseResolverUrl, saved.ResolverUrl)
+  const again = refreshDirectLinkConfig(form, { ...latest, CacheEntryCount: 2 })
+  assert.ok(resolverNeedsSync(again.saved, again.draft, again.baseResolverUrl))
+  for (const patch of [{ AuthToken: 'new' }, { CustomHeaders: 'X-Key: new' }, draft]) {
+    assert.throws(() => buildDirectLinkUpdate(again.saved, patch, again.baseResolverUrl), /同步最新地址/)
+  }
+  const synced = syncDirectLinkResolver(again)
+  assert.equal(resolverNeedsSync(synced.saved, synced.draft, synced.baseResolverUrl), false)
+  assert.deepEqual(buildDirectLinkUpdate(synced.saved, synced.draft, synced.baseResolverUrl), {
+    AuthToken: 'replacement', CustomHeaders: { 'X-Source': 'media' }, AllowFallback: false,
+  })
+})
+
+test('direct-link refresh respects clean forms, same-origin changes and explicit destinations', () => {
+  const latest = { ...saved, ResolverUrl: 'https://other.example/resolve' }
+  const clean = refreshDirectLinkConfig(createDirectLinkForm(saved), latest)
+  assert.equal(clean.baseResolverUrl, latest.ResolverUrl)
+  const form = { ...createDirectLinkForm(saved), draft: { AllowFallback: false } }
+  const same = refreshDirectLinkConfig(form, { ...saved, ResolverUrl: 'https://resolver.example:443/new' })
+  assert.equal(resolverNeedsSync(same.saved, same.draft, same.baseResolverUrl), false)
+  const drift = refreshDirectLinkConfig(form, latest)
+  assert.ok(resolverNeedsSync(drift.saved, { ResolverUrl: ` ${saved.ResolverUrl} ` }, drift.baseResolverUrl))
+  const explicit = { ...form.draft, ResolverUrl: 'https://chosen.example/resolve', AuthToken: 'new' }
+  assert.deepEqual(buildDirectLinkUpdate(drift.saved, explicit, drift.baseResolverUrl), explicit)
 })
 
 test('direct-link origin changes only send newly supplied credentials and split headers at the first colon', () => {
@@ -105,6 +160,38 @@ test('direct-link tests send exactly one source with the requested operation', (
     Path: '/media/42.mkv', RequestType: 'download',
   })
   assert.throws(() => buildDirectLinkTest(' ', 'stream'), /条目 ID 或路径/)
+})
+
+const pending = { pending: true }
+const testing = { ...createDirectLinkForm(saved), test: pending }
+const completed = { result: { Ok: true, Outcome: 'redirected', LatencyMs: 12 } }
+const cleared = { ...saved, CacheEntryCount: 0 }
+
+test('direct-link cache clear finishing first preserves the pending resolver test', () => {
+  const refreshed = refreshDirectLinkConfig(testing, cleared)
+  assert.equal(refreshed.test, pending)
+  const finished = finishDirectLinkTest(refreshed, pending, completed)
+  assert.deepEqual(finished.test, completed)
+  assert.equal(finished.saved.CacheEntryCount, 0)
+})
+
+test('direct-link resolver test finishing first keeps its result after cache clear', () => {
+  const finished = finishDirectLinkTest(testing, pending, completed)
+  const refreshed = refreshDirectLinkConfig(finished, cleared)
+  assert.deepEqual(refreshed.test, completed)
+  assert.equal(refreshed.saved.CacheEntryCount, 0)
+})
+
+test('direct-link config changes invalidate completed and in-flight resolver tests', () => {
+  const changed = { ...saved, TimeoutMs: 500 }
+  const finished = finishDirectLinkTest(testing, pending, completed)
+  assert.equal(refreshDirectLinkConfig(finished, changed).test, undefined)
+  const refreshed = refreshDirectLinkConfig(testing, changed)
+  assert.equal(finishDirectLinkTest(refreshed, pending, completed).test, undefined)
+  const replacement = { ...refreshed, test: { pending: true } }
+  assert.equal(finishDirectLinkTest(replacement, pending, completed), replacement)
+  // A credential-only save can return exactly the same redacted view.
+  assert.equal(finishDirectLinkTest(createDirectLinkForm(saved), pending, completed).test, undefined)
 })
 
 test('direct-link targets expose only the host and optional port', () => {
