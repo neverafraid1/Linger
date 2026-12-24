@@ -23,6 +23,7 @@ mod auth_test;
 mod client_compat_test;
 // Items / UserLibrary
 mod db_multiversion_test;
+mod high_value_contracts_test;
 mod image_integrity_test;
 mod images_test;
 mod items_test;
