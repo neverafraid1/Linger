@@ -130,6 +130,7 @@ pub struct ItemQuery {
     /// `HasImdbId`. Requirements combine with AND semantics.
     pub provider_id_presence: Vec<(String, bool)>,
     pub has_overview: Option<bool>,
+    pub issue_filter: Option<crate::repo::scrape_tracking::MetadataIssue>,
     pub has_official_rating: Option<bool>,
     /// `HasParentalRating` considers an episode or season's inherited series
     /// rating when its direct OfficialRating is absent.
@@ -637,6 +638,9 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 .push_bind(provider_name.to_lowercase())
                 .push(" AND BTRIM(provider.external_id) <> '')) = ")
                 .push_bind(*expected_present);
+            }
+            if let Some(issue) = q.issue_filter {
+                $qb.push(issue.predicate());
             }
             if let Some(expected) = q.has_overview {
                 $qb.push(" AND (COALESCE(BTRIM(media_items.overview), '') <> '') = ")
@@ -1265,6 +1269,7 @@ pub(super) fn compact_library_total_type(q: &ItemQuery) -> Option<&str> {
         || q.any_provider_id_equals.is_some()
         || !q.provider_id_presence.is_empty()
         || q.has_overview.is_some()
+        || q.issue_filter.is_some()
         || q.has_official_rating.is_some()
         || q.has_parental_rating.is_some()
         || q.is_special_season.is_some()

@@ -1299,6 +1299,7 @@ pub async fn list_recent_episodes_for_catch_up_page(
              AND entity.type = 'Episode'
              AND entity.primary_version_id IS NOT NULL
              AND NOT entity.is_locked
+             AND (entity.scrape_next_retry_at IS NULL OR entity.scrape_next_retry_at <= NOW())
              AND (
                  entity.date_created >= NOW() - make_interval(days => $2)
                  OR (

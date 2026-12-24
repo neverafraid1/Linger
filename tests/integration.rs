@@ -32,6 +32,7 @@ mod metadata_test;
 mod module4_metadata_images_test;
 mod module5_compat_backup_test;
 mod person_credits_test;
+mod scrape_governance_test;
 // Sessions / Playstate / Auth Keys
 mod sessions_test;
 // Library / VirtualFolders / Browse / Views

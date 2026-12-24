@@ -1,6 +1,11 @@
 import { type ChangeEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FolderPlus, ImagePlus, Lock, LockOpen, PenLine, Search, Trash2, Upload } from 'lucide-react'
-import { api, type BaseItem, type ItemMetadataUpdate, type Library } from '../api'
+import {
+  api, type BaseItem, type ItemMetadataUpdate, type Library,
+  type MetadataIssueFilter, type MetadataIssueItem, type MetadataIssuePage,
+} from '../api'
+import { issueFilters, scrapeBadge } from './metadataIssues'
+import ItemDetailModal from '../components/ItemDetailModal'
 import { selectedRows } from './metadataSelection'
 import ItemThumbnail from '../components/ItemThumbnail'
 import SafeImage from '../components/SafeImage'
@@ -19,11 +24,6 @@ import { cn } from '../lib/utils'
 
 const METADATA_CACHE_KEY = 'page:metadata:default'
 const METADATA_LIBS_CACHE_KEY = 'page:metadata:libraries'
-
-interface MetadataListCache {
-  items: BaseItem[]
-  total: number
-}
 
 type ImageEntry = { ImageType: string; ImageIndex?: number; Width?: number; Height?: number }
 type RemoteImage = { Url: string; ThumbnailUrl?: string; Type: string; ProviderName?: string; Width?: number; Height?: number; Language?: string }
@@ -427,17 +427,38 @@ function ItemEditor({
   )
 }
 
+function ScrapeStatus({ item }: { item: MetadataIssueItem }) {
+  const badge = scrapeBadge(item)
+  const locked = itemIsLocked(item)
+  return (
+    <div className="min-w-24 max-w-52 space-y-1">
+      <div className="flex flex-wrap gap-1">
+        {badge && <Badge tone={badge.tone}>{badge.label}</Badge>}
+        {locked && <Badge tone="warning"><Lock className="h-3 w-3" />已锁定</Badge>}
+        {!locked && !badge && <span className="text-xs text-ink-faint">可更新</span>}
+      </div>
+      {badge?.detail && (
+        <div title={badge.detail} className="truncate text-xs text-ink-muted">{badge.detail}</div>
+      )}
+    </div>
+  )
+}
+
 export default function MetadataManagerPage() {
-  const { toast, prompt } = useFeedback()
-  const cachedList = getCachedView<MetadataListCache>(METADATA_CACHE_KEY)
+  const { toast, prompt, confirm } = useFeedback()
+  const cachedList = getCachedView<MetadataIssuePage>(METADATA_CACHE_KEY)
   const [libraries, setLibraries] = useState<Library[]>(() => getCachedView<Library[]>(METADATA_LIBS_CACHE_KEY) || [])
   const [libraryId, setLibraryId] = useState('')
   const [itemType, setItemType] = useState('')
   const [search, setSearch] = useState('')
   const [genre, setGenre] = useState('')
   const [studio, setStudio] = useState('')
-  const [items, setItems] = useState<BaseItem[]>(() => cachedList?.items || [])
-  const [total, setTotal] = useState(() => cachedList?.total || 0)
+  const [issueFilter, setIssueFilter] = useState<MetadataIssueFilter>('all')
+  const [identifying, setIdentifying] = useState<MetadataIssueItem | null>(null)
+  const [list, setList] = useState<MetadataIssuePage>(() => cachedList ?? {
+    Items: [], TotalRecordCount: 0, PendingQueueCount: 0, FailedCount: 0, NoMatchCount: 0,
+  })
+  const { Items: items, TotalRecordCount: total } = list
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -446,7 +467,7 @@ export default function MetadataManagerPage() {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const loadRequest = useRef(0)
-  const filterKey = JSON.stringify([libraryId, itemType, search, genre, studio, page])
+  const filterKey = JSON.stringify([libraryId, itemType, issueFilter, search, genre, studio, page])
   const activeFilterKeyRef = useRef<string | null>(null)
   const [loadedFilterKey, setLoadedFilterKey] = useState(cachedList ? filterKey : null)
   const rowsCurrent = loadedFilterKey === filterKey
@@ -466,29 +487,27 @@ export default function MetadataManagerPage() {
     setLoading(true)
     setError('')
     try {
-      const result = await api.getItems({
-        UserId: api.getCurrentUserId(),
-        ParentId: libraryId || undefined,
-        IncludeItemTypes: itemType || 'Movie,Series,Season,Episode',
+      const result = await api.getMetadataIssues({
+        LibraryId: libraryId || undefined,
+        ItemType: itemType || undefined,
+        IssueFilter: issueFilter,
         SearchTerm: search || undefined,
         Genres: genre || undefined,
         Studios: studio || undefined,
-        Recursive: true,
-        SortBy: 'SortName',
         StartIndex: page * PAGE_SIZE,
         Limit: PAGE_SIZE,
-        Fields: 'Overview,ProviderIds,Genres,Tags,LockedFields,LockData,CommunityRating,ProductionYear',
       })
       if (requestId === loadRequest.current) {
-        const nextItems = result.Items || []
-        const nextTotal = result.TotalRecordCount || 0
+        if (page > 0 && !result.Items.length) {
+          setPage(Math.max(0, Math.ceil(result.TotalRecordCount / PAGE_SIZE) - 1))
+          return
+        }
         setLoadedFilterKey(filterKey)
-        setSelected(current => new Set(selectedRows(nextItems, current).map(item => item.Id)))
-        setItems(nextItems)
-        setTotal(nextTotal)
+        setSelected(current => new Set(selectedRows(result.Items, current).map(item => item.Id)))
+        setList(result)
         setHasLoaded(true)
-        if (!libraryId && !itemType && !search && !genre && !studio && page === 0) {
-          setCachedView<MetadataListCache>(METADATA_CACHE_KEY, { items: nextItems, total: nextTotal })
+        if (issueFilter === 'all' && !libraryId && !itemType && !search && !genre && !studio && page === 0) {
+          setCachedView(METADATA_CACHE_KEY, result)
         }
       }
     } catch (err) {
@@ -496,7 +515,7 @@ export default function MetadataManagerPage() {
     } finally {
       if (requestId === loadRequest.current) setLoading(false)
     }
-  }, [libraryId, itemType, search, genre, studio, page, filterKey])
+  }, [libraryId, itemType, issueFilter, search, genre, studio, page, filterKey])
 
   useEffect(() => {
     api.getLibraries()
@@ -530,6 +549,35 @@ export default function MetadataManagerPage() {
     const timer = window.setTimeout(() => { void load() }, delay)
     return () => window.clearTimeout(timer)
   }, [load, search, genre, studio])
+
+  useEffect(() => {
+    if (!rowsCurrent || loading || !list.PendingQueueCount || identifying || editingId) return
+    const timer = window.setTimeout(() => { void load() }, 15_000)
+    return () => window.clearTimeout(timer)
+  }, [list, rowsCurrent, loading, identifying, editingId, load])
+
+  async function retryIssues(filter: 'failed' | 'no_match') {
+    const scope = libraries.find(l => l.Id === libraryId)?.Name || '全部媒体库'
+    const label = filter === 'failed' ? '刮削失败' : '无结果'
+    const count = filter === 'failed' ? list.FailedCount : list.NoMatchCount
+    const accepted = await confirm({
+      title: '重新刮削',
+      description: `将重试「${scope}」中全部 ${count} 个${label}的项目，不受当前搜索条件限制。已锁定的项目将跳过。`,
+      confirmLabel: '重试',
+    })
+    if (!accepted || activeFilterKeyRef.current !== filterKey) return
+    setBusy('retry')
+    try {
+      const result = await api.retryFailedMetadata({ LibraryId: libraryId || undefined, IssueFilter: filter })
+      toast.success(`已提交 ${result.EnqueuedCount} 项重试`)
+      invalidateViewCache(['page:metadata:'])
+      void load()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '提交重试失败')
+    } finally {
+      setBusy('')
+    }
+  }
 
   const selectedItems = useMemo(
     () => rowsCurrent ? selectedRows(items, selected) : [],
@@ -604,7 +652,20 @@ export default function MetadataManagerPage() {
         title="元数据"
         count={total}
         actions={
-          <RefreshButton onClick={() => void load()} />
+          <div className="flex flex-wrap items-center gap-2">
+            {rowsCurrent && list.PendingQueueCount > 0 && <Badge tone="accent">待刮削 {list.PendingQueueCount}</Badge>}
+            {rowsCurrent && list.FailedCount > 0 && (
+              <Button variant="ghost" size="sm" disabled={!!busy || loading} onClick={() => void retryIssues('failed')}>
+                重试失败项
+              </Button>
+            )}
+            {rowsCurrent && issueFilter === 'no_match' && list.NoMatchCount > 0 && (
+              <Button variant="ghost" size="sm" disabled={!!busy || loading} onClick={() => void retryIssues('no_match')}>
+                重试无结果项
+              </Button>
+            )}
+            <RefreshButton spinning={loading} onClick={() => void load()} />
+          </div>
         }
       />
 
@@ -618,9 +679,23 @@ export default function MetadataManagerPage() {
             options={[{ value: '', label: '全部媒体库' }, ...libraries.map(l => ({ value: l.Id, label: l.Name }))]}
           />
           <Select value={itemType} onValueChange={updateFilter(setItemType)} options={VIDEO_TYPES} />
-          <Input value={search} onChange={e => updateFilter(setSearch)(e.target.value)} placeholder="搜索标题 / 路径" />
+          <Input value={search} onChange={e => updateFilter(setSearch)(e.target.value)} placeholder="搜索标题" />
           <Input value={genre} onChange={e => updateFilter(setGenre)(e.target.value)} placeholder="类型" />
           <Input value={studio} onChange={e => updateFilter(setStudio)(e.target.value)} placeholder="制片公司" />
+        </div>
+        <div className="mt-3 flex flex-wrap gap-1.5" role="group" aria-label="元数据问题">
+          {issueFilters.map(({ value, label }) => (
+            <Button
+              key={value}
+              variant={issueFilter === value ? 'primary' : 'ghost'}
+              size="sm"
+              className="rounded-full"
+              aria-pressed={issueFilter === value}
+              onClick={() => updateFilter<MetadataIssueFilter>(setIssueFilter)(value)}
+            >
+              {label}
+            </Button>
+          ))}
         </div>
       </Card>
 
@@ -673,8 +748,9 @@ export default function MetadataManagerPage() {
                   <th className="px-4 py-3">媒体</th>
                   <th className="px-4 py-3">类型</th>
                   <th className="px-4 py-3">年份</th>
-                  <th className="px-4 py-3">TMDB / TVDB</th>
+                  <th className="px-4 py-3">来源 ID</th>
                   <th className="px-4 py-3">状态</th>
+                  <th className="px-4 py-3">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line text-[13.5px]">
@@ -707,17 +783,22 @@ export default function MetadataManagerPage() {
                     <td className="px-4 py-2.5 text-xs text-ink-muted">{VIDEO_TYPE_LABELS[item.Type] || item.Type}</td>
                     <td className="px-4 py-2.5 text-xs text-ink-muted tabular-nums">{item.ProductionYear || '-'}</td>
                     <td className="px-4 py-2.5 font-mono text-xs text-ink-faint">
-                      {item.ProviderIds?.Tmdb || item.ProviderIds?.Tvdb || '-'}
+                      {item.ProviderIds.Tmdb || item.ProviderIds.Tvdb || item.ProviderIds.Imdb || '-'}
                     </td>
                     <td className="px-4 py-2.5">
-                      {itemIsLocked(item) ? (
-                        <Badge tone="warning">
-                          <Lock className="h-3 w-3" />
-                          已锁定
-                        </Badge>
-                      ) : (
-                        <span className="text-xs text-ink-faint">可更新</span>
-                      )}
+                      <ScrapeStatus item={item} />
+                    </td>
+                    <td className="px-4 py-2.5" onClick={event => event.stopPropagation()}>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={itemIsLocked(item) || !rowsCurrent || loading}
+                        onClick={() => setIdentifying(item)}
+                        aria-label={`识别 ${item.Name}`}
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                        识别
+                      </Button>
                     </td>
                   </tr>
                 ))}
@@ -735,6 +816,18 @@ export default function MetadataManagerPage() {
         onChange={setPage}
       />
 
+      {identifying && (
+        <ItemDetailModal
+          itemId={identifying.Id}
+          initialItem={identifying}
+          initialTab="scrape"
+          onClose={() => setIdentifying(null)}
+          onRefresh={() => {
+            invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])
+            void load()
+          }}
+        />
+      )}
       {editingId && (
         <ItemEditor itemId={editingId} onClose={() => setEditingId(null)} onSaved={() => void load()} />
       )}

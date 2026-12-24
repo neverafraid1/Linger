@@ -399,3 +399,33 @@ pub struct UserScrobbleAccountRow {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct EntityScrapeState {
+    pub status: Option<String>,
+    pub error: Option<String>,
+    pub attempted_at: Option<DateTime<Utc>>,
+    pub next_retry_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, FromRow)]
+pub struct ScrapeQueueItem {
+    pub item_id: i64,
+    pub library_id: i64,
+    pub item_type: String,
+    pub name: String,
+    pub production_year: Option<i32>,
+    pub media_path: Option<String>,
+    pub nfo_path: Option<String>,
+    #[sqlx(json)]
+    pub image_paths: Vec<String>,
+    pub force_title_search: bool,
+    pub is_new: bool,
+    // Only the repository advances retry state. Rescans cannot reset it.
+    #[serde(skip)]
+    pub attempts: i32,
+    #[serde(skip)]
+    pub next_retry_at: DateTime<Utc>,
+    #[serde(skip)]
+    pub last_error: Option<String>,
+}

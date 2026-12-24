@@ -8,6 +8,7 @@ pub mod clouddrive;
 pub mod direct_link;
 pub mod enhancements;
 pub mod import_emby;
+pub mod metadata_issues;
 pub mod playback_stats;
 pub mod posterizarr;
 pub mod scrobble;
@@ -18,6 +19,7 @@ pub use clouddrive::*;
 pub use direct_link::*;
 pub use enhancements::*;
 pub use import_emby::*;
+pub use metadata_issues::*;
 pub use playback_stats::*;
 pub use posterizarr::*;
 pub use scrobble::*;
@@ -142,6 +144,13 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         UserNotificationInfo,
         WebhookTestResult,
         WebhookDeliveryRecord,
+        MetadataIssueFilter,
+        MetadataScrapeStatus,
+        MetadataIssueQuery,
+        MetadataIssueItem,
+        MetadataIssuePage,
+        MetadataRetryRequest,
+        MetadataRetryResult,
         MetadataProviderSettings,
         UpdateMetadataProviderSettingsPayload,
     );

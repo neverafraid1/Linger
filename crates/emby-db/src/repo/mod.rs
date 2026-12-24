@@ -261,6 +261,7 @@ pub mod playlists;
 pub mod playstate;
 pub mod posterizarr;
 pub mod resource_ids;
+pub mod scrape_tracking;
 pub mod scrobble;
 pub mod search_index;
 pub mod sessions;

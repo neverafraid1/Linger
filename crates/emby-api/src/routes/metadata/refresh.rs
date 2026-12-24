@@ -1,4 +1,5 @@
 use super::*;
+use emby_app::metadata_scrape::ScrapeRequest;
 
 /// 手动触发单个媒体项的刮削
 pub(super) async fn refresh_item_metadata(
@@ -188,31 +189,21 @@ async fn refresh_one_item_metadata(
         return Ok(());
     }
 
-    let _scrape_permit = state.metadata_scrape_gate.acquire().await;
-    let outcome = emby_metadata::scraper::scrape_item_full(
-        pool,
+    ScrapeRequest {
         item_id,
-        &name,
+        name: &name,
         year,
-        &item_type,
-        &sources,
-        mpath.as_deref(),
-        nfo_path.as_deref(),
-        &image_paths,
-        &state.config.cache_dir,
-        Some(&provider_cfg.language),
-        provider_cfg.proxy_url.as_deref(),
-        &scrape_opts,
-    )
+        item_type: &item_type,
+        sources: &sources,
+        media_path: mpath.as_deref(),
+        nfo_path: nfo_path.as_deref(),
+        image_paths: &image_paths,
+        language: &provider_cfg.language,
+        proxy_url: provider_cfg.proxy_url.as_deref(),
+        options: &scrape_opts,
+    }
+    .manual(state)
     .await
-    .map_err(|error| {
-        error.downcast::<AppError>().unwrap_or_else(|error| {
-            AppError::InternalError(format!("Metadata scrape failed: {error}"))
-        })
-    })?;
-    emby_app::posterizarr::dispatcher::emit_for_outcome(state, item_id, &outcome, replace_images)
-        .await;
-    Ok(())
 }
 
 async fn refresh_item_media_info(

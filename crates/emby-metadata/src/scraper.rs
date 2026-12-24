@@ -45,6 +45,7 @@ use emby_db::repo::{
         PersonMetadataRefresh, PersonStub, PortraitSnapshot, complete_claimed_metadata_refresh,
         upsert_stubs,
     },
+    scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error},
 };
 use emby_scanner::nfo::{NfoMetadata, field_locked, parse_file};
 use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo};
@@ -1116,7 +1117,7 @@ impl ScrapeSession<'_> {
     }
 
     async fn reuse_target(
-        &self,
+        &mut self,
         target_row: &MediaItemRow,
         incoming_provider_ids: &HashMap<String, String>,
         expected_episode_coords: Option<(i64, i32, i32)>,
@@ -1166,6 +1167,7 @@ impl ScrapeSession<'_> {
                 return Ok(None);
             }
         };
+        self.item_id = bound_id;
         if target_row.is_locked() {
             info!(
                 item_id = %bound_id,
@@ -1220,6 +1222,7 @@ impl ScrapeSession<'_> {
             Ok(Some(hit)) => hit,
             Ok(None) => return Ok(None),
             Err(error) => {
+                let error = sanitize_scrape_error(&error.to_string());
                 warn!("{} search failed for '{}': {error}", source.name, self.name);
                 *last_error = Some(format!("{} search failed: {error}", source.name));
                 return Ok(None);
@@ -1253,6 +1256,7 @@ impl ScrapeSession<'_> {
                 None
             }
             Err(error) => {
+                let error = sanitize_scrape_error(&error.to_string());
                 warn!("{} get_metadata failed for {id}: {error}", source.name);
                 *last_error = Some(format!("{} get_metadata failed: {error}", source.name));
                 None
@@ -1422,6 +1426,56 @@ pub async fn scrape_item_full(
     proxy_url: Option<&str>,
     options: &ScrapeOptions,
 ) -> anyhow::Result<ScrapeOutcome> {
+    // Merging a duplicate synthetic series or season deletes the original
+    // version. Persist the outcome against the surviving hierarchy version.
+    let mut version_id = item_id;
+    let result = scrape_version(
+        pool,
+        &mut version_id,
+        name,
+        year,
+        item_type,
+        providers,
+        media_path,
+        nfo_path,
+        local_image_paths,
+        cache_dir,
+        language,
+        proxy_url,
+        options,
+    )
+    .await;
+    let error;
+    let status = match &result {
+        Ok(ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting) => ScrapeResult::Ok,
+        Ok(ScrapeOutcome::NoMatch) => ScrapeResult::NoMatch,
+        Ok(ScrapeOutcome::SkippedLocked) => ScrapeResult::Locked,
+        Err(err) => {
+            error = err.to_string();
+            ScrapeResult::Failed(&error)
+        }
+    };
+    finish_scrape_attempt(pool, version_id, status).await?;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scrape_version(
+    pool: &PgPool,
+    version_id: &mut i64,
+    name: &str,
+    year: Option<i32>,
+    item_type: &str,
+    providers: &[ScrapeSource<'_>],
+    media_path: Option<&Path>,
+    nfo_path: Option<&Path>,
+    local_image_paths: &[PathBuf],
+    cache_dir: &Path,
+    language: Option<&str>,
+    proxy_url: Option<&str>,
+    options: &ScrapeOptions,
+) -> anyhow::Result<ScrapeOutcome> {
+    let item_id = *version_id;
     let initial_row = match emby_db::repo::items::get_by_id(pool, item_id).await? {
         Some(row) => row,
         None => {
@@ -1523,45 +1577,50 @@ pub async fn scrape_item_full(
         item_type,
         options,
     );
-    if let Some(outcome) = session.reuse_local(&identity).await? {
-        return Ok(outcome);
-    }
-    if !lock_data
-        && let Some(outcome) = session
-            .resolve_providers(
-                &ordered_providers,
-                year,
-                &mut identity,
-                &mut all_results,
-                &image_providers,
-            )
-            .await?
-    {
-        return Ok(outcome);
-    }
+    let result = async {
+        if let Some(outcome) = session.reuse_local(&identity).await? {
+            return Ok(outcome);
+        }
+        if !lock_data
+            && let Some(outcome) = session
+                .resolve_providers(
+                    &ordered_providers,
+                    year,
+                    &mut identity,
+                    &mut all_results,
+                    &image_providers,
+                )
+                .await?
+        {
+            return Ok(outcome);
+        }
 
-    // ── Step 3: 合并所有结果 ──────────────────────────────────────────
-    let mut merged = merge(&all_results);
-    // A path tag can guide lookup, but only a verified provider or local
-    // metadata may persist it. Preserve aliases from the accepted DB identity.
-    if !identity.replace_stored {
-        let stored = provider_ids_json_to_map(&current_row.provider_ids);
-        merge_provider_ids(&mut merged.provider_ids, &stored);
-    }
+        // ── Step 3: 合并所有结果 ──────────────────────────────────────────
+        let mut merged = merge(&all_results);
+        // A path tag can guide lookup, but only a verified provider or local
+        // metadata may persist it. Preserve aliases from the accepted DB identity.
+        if !identity.replace_stored {
+            let stored = provider_ids_json_to_map(&current_row.provider_ids);
+            merge_provider_ids(&mut merged.provider_ids, &stored);
+        }
 
-    persist_scrape(
-        &session,
-        &merged,
-        identity.replaces_bindings(),
-        &ordered_providers,
-        &image_providers,
-        local_nfo.write_path.as_deref(),
-    )
-    .await
+        persist_scrape(
+            &mut session,
+            &merged,
+            identity.replaces_bindings(),
+            &ordered_providers,
+            &image_providers,
+            local_nfo.write_path.as_deref(),
+        )
+        .await
+    }
+    .await;
+    *version_id = session.item_id;
+    result
 }
 
 async fn persist_scrape(
-    session: &ScrapeSession<'_>,
+    session: &mut ScrapeSession<'_>,
     merged: &MetadataResult,
     replace_provider_ids: bool,
     ordered_providers: &[&ScrapeSource<'_>],
@@ -1591,6 +1650,7 @@ async fn persist_scrape(
         },
     )
     .await?;
+    session.item_id = item_id;
     let existing_row = emby_db::repo::items::get_by_id(pool, item_id)
         .await?
         .ok_or_else(|| {
@@ -1630,6 +1690,7 @@ async fn persist_scrape(
         replace_provider_ids,
     );
     let metadata_item_id = update_metadata(pool, item_id, &update).await?;
+    session.item_id = metadata_item_id;
     let hierarchy_item_id = canonical_hierarchy_version_id(pool, metadata_item_id)
         .await?
         .unwrap_or(metadata_item_id);

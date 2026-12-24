@@ -1,4 +1,5 @@
 use super::*;
+use emby_app::metadata_scrape::ScrapeRequest;
 
 pub(super) async fn search_remote_handler(
     State(state): State<ApiState>,
@@ -450,7 +451,6 @@ pub(super) async fn apply_search_result(
     let _ = emby_db::repo::items::refresh_library_item_counts(&state.db, row.library_id).await;
     state.invalidate_media_read_cache().await;
 
-    let cache_dir = state.config.cache_dir.clone();
     let pool = state.db.clone();
     let cache_state = state.clone();
     let item_type = row.r#type.clone();
@@ -475,7 +475,6 @@ pub(super) async fn apply_search_result(
         .clone_from(&provider_cfg.library_name);
     scrape_opts.replace_metadata = true;
     scrape_opts.replace_images = q.replace_all_images.unwrap_or(false);
-    let metadata_scrape_gate = Arc::clone(&state.metadata_scrape_gate);
 
     tokio::spawn(async move {
         let _refresh_claim = refresh_claim;
@@ -487,36 +486,27 @@ pub(super) async fn apply_search_result(
             }
         };
         let sources = provider_cfg.sources(&scrape_opts);
-        let _scrape_permit = metadata_scrape_gate.acquire().await;
-        let result = emby_metadata::scraper::scrape_item_full(
-            &pool,
+        let result = ScrapeRequest {
             item_id,
-            &selected_name,
-            selected_year,
-            &item_type,
-            &sources,
-            media_path.as_deref(),
-            None,
-            &[],
-            &cache_dir,
-            Some(&provider_cfg.language),
-            provider_cfg.proxy_url.as_deref(),
-            &scrape_opts,
-        )
+            name: &selected_name,
+            year: selected_year,
+            item_type: &item_type,
+            sources: &sources,
+            media_path: media_path.as_deref(),
+            nfo_path: None,
+            image_paths: &[],
+            language: &provider_cfg.language,
+            proxy_url: provider_cfg.proxy_url.as_deref(),
+            options: &scrape_opts,
+        }
+        .manual(&cache_state)
         .await;
         match result {
             Err(e) => {
                 tracing::warn!("Apply search result failed: {e}");
                 broadcast_refresh_failure(&cache_state, item_id, &e);
             }
-            Ok(outcome) => {
-                emby_app::posterizarr::dispatcher::emit_for_outcome(
-                    &cache_state,
-                    item_id,
-                    &outcome,
-                    scrape_opts.replace_images,
-                )
-                .await;
+            Ok(()) => {
                 // When re-identifying a Series, propagate the new identity down
                 // to its Seasons and Episodes so their titles, overviews, and
                 // artwork match the newly identified show.
@@ -538,33 +528,21 @@ pub(super) async fn apply_search_result(
                     child_opts.replace_metadata = true;
                     child_opts.replace_images = scrape_opts.replace_images;
                     let child_sources = provider_cfg.sources(&child_opts);
-                    match emby_metadata::scraper::scrape_item_full(
-                        &pool,
-                        child.id,
-                        &child.name,
-                        child.production_year,
-                        &child.r#type,
-                        &child_sources,
-                        child.path.as_deref().map(FsPath::new),
-                        None,
-                        &[],
-                        &cache_dir,
-                        Some(&provider_cfg.language),
-                        provider_cfg.proxy_url.as_deref(),
-                        &child_opts,
-                    )
-                    .await
-                    {
-                        Ok(outcome) => {
-                            emby_app::posterizarr::dispatcher::emit_for_outcome(
-                                &cache_state,
-                                child.id,
-                                &outcome,
-                                child_opts.replace_images,
-                            )
-                            .await;
-                            updated_ids.push(child.id.to_string());
-                        }
+                    let request = ScrapeRequest {
+                        item_id: child.id,
+                        name: &child.name,
+                        year: child.production_year,
+                        item_type: &child.r#type,
+                        sources: &child_sources,
+                        media_path: child.path.as_deref().map(FsPath::new),
+                        nfo_path: None,
+                        image_paths: &[],
+                        language: &provider_cfg.language,
+                        proxy_url: provider_cfg.proxy_url.as_deref(),
+                        options: &child_opts,
+                    };
+                    match request.manual(&cache_state).await {
+                        Ok(()) => updated_ids.push(child.id.to_string()),
                         Err(err) => {
                             tracing::warn!(
                                 series_id = %item_id,

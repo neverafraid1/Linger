@@ -13,6 +13,7 @@ mod clouddrive_bridge;
 mod discovery;
 mod media_parser;
 mod metadata_queue;
+mod metadata_resume;
 mod mount_guard;
 mod scanner_service;
 mod workers;
@@ -651,7 +652,12 @@ async fn main() {
         api_state.posterizarr.clone(),
         worker_shutdown_rx.clone(),
     ));
+    let scrape_resume = tokio::spawn(metadata_resume::metadata_scrape_resume_worker(
+        app_state.clone(),
+        worker_shutdown_rx.clone(),
+    ));
     let flush_handles = [
+        ("metadata_scrape_resume_worker", scrape_resume),
         ("deleted_media_refresher", deleted_media_handle),
         ("activity_updater", activity_handle),
         ("playback_progress_updater", progress_handle),

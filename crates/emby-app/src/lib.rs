@@ -10,6 +10,7 @@ pub mod http_client;
 pub mod image_store;
 pub mod item_dto;
 pub mod library_helpers;
+pub mod metadata_scrape;
 pub mod opensubtitles;
 pub mod playback_reporting;
 pub mod posterizarr;

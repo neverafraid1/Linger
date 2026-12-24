@@ -2846,27 +2846,14 @@ impl LibraryScan {
                 .await
                 .unwrap_or(false);
 
-        // 元数据语言与分级地区：媒体库 > 服务器全局 > 默认值
-        let metadata_lang = opts
-            .get("PreferredMetadataLanguage")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| rt.preferred_metadata_language.as_deref().unwrap_or("zh-CN"))
-            .to_string();
-        let metadata_country = opts
-            .get("MetadataCountryCode")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_uppercase())
-            .unwrap_or_else(|| rt.effective_metadata_country().to_string());
-        let provider_bundle =
-            ProviderBundle::from_app_state(state, rt, &metadata_lang, &metadata_country)
-                .with_cancellation(
-                    cancel_rx
-                        .clone()
-                        .unwrap_or_else(|| state.subscribe_job_shutdown()),
-                );
+        let (metadata_lang, provider_bundle) = crate::metadata_resume::scan_providers(
+            state,
+            rt,
+            opts,
+            cancel_rx
+                .clone()
+                .unwrap_or_else(|| state.subscribe_job_shutdown()),
+        );
         let read_series_local_metadata =
             scrape_options_for_item(opts, "Series").read_local_metadata;
         Self {

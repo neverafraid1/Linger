@@ -30,6 +30,7 @@ use crate::routes::access::{
 use crate::routes::images::save_remote_image;
 use crate::state::ApiState;
 
+mod governance;
 mod refresh;
 mod remote_images;
 mod search;
@@ -43,6 +44,14 @@ use search::*;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
+        .route(
+            "/Linlang/Metadata/Issues",
+            get(governance::list_metadata_issues),
+        )
+        .route(
+            "/Linlang/Metadata/RetryFailed",
+            post(governance::retry_failed),
+        )
         .route("/Items/{id}/ExternalIdInfos", get(get_external_id_infos))
         .route("/Items/{id}/MetadataEditor", get(get_metadata_editor))
         .route("/Items/{id}/RemoteImages", get(get_remote_images))

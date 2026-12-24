@@ -2481,41 +2481,99 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
     let (admin_id, admin_token) =
         create_and_login_admin(&app, &pool, &format!("mig_direp_{suffix}")).await;
 
-    // 1. Verify PostgreSQL planner CAN use `media_entities_emby_import_idx`
-    //    for `version_candidates_by_emby_import`'s query (disabling seq/bitmap
-    //    scans so tiny test tables deterministically pick an index scan).
-    let mut explain_tx = pool.begin().await.unwrap();
-    sqlx::query("SET LOCAL enable_seqscan = off")
-        .execute(&mut *explain_tx)
+    // 1. Verify PostgreSQL planner uses `media_entities_emby_import_idx`
+    //    for `version_candidates_by_emby_import`'s query on an isolated DB with
+    //    deterministic planner statistics (avoiding shared-DB tie-breaks under
+    //    parallel integration tests).
+    {
+        let isolated_name = format!("linlang_emby_idx_test_{}", Uuid::new_v4().simple());
+        let mut isolated_url = reqwest::Url::parse(&crate::common::test_database_url()).unwrap();
+        isolated_url.set_path(&isolated_name);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {isolated_name}"
+        )))
+        .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("SET LOCAL enable_bitmapscan = off")
-        .execute(&mut *explain_tx)
+
+        let check_result = tokio::spawn(async move {
+            let iso_pool = emby_db::pool::create_pool(isolated_url.as_str(), 2)
+                .await
+                .unwrap();
+            emby_db::pool::run_migrations(&iso_pool).await.unwrap();
+            let iso_lib = emby_db::repo::libraries::insert(
+                &iso_pool,
+                "IdxCheckLib",
+                "movies",
+                &json!(["/tmp/idx-check"]),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+            for i in 0..100 {
+                let mut row = crate::common::empty_media_insert(
+                    format!("IdxCheckMovie_{i}"),
+                    "Movie",
+                    iso_lib,
+                );
+                row.path = Some(format!("/tmp/idx-check/movie_{i}.mkv"));
+                row.extra_data = json!({
+                    "LinlangEmbyImport": {
+                        "ServerId": "srv-idx-check",
+                        "ItemId": format!("item-{i}"),
+                    }
+                });
+                emby_db::repo::items::insert(&iso_pool, &row).await.unwrap();
+            }
+            sqlx::query("ANALYZE media_entities")
+                .execute(&iso_pool)
+                .await
+                .unwrap();
+            let mut explain_tx = iso_pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL enable_seqscan = off")
+                .execute(&mut *explain_tx)
+                .await
+                .unwrap();
+            sqlx::query("SET LOCAL enable_bitmapscan = off")
+                .execute(&mut *explain_tx)
+                .await
+                .unwrap();
+            let plan_rows: Vec<(String,)> = sqlx::query_as(
+                r#"EXPLAIN SELECT e.extra_data->'LinlangEmbyImport'->>'ItemId' AS source_item_id,
+                                  e.primary_version_id AS version_id
+                             FROM media_entities e
+                            WHERE e.primary_version_id IS NOT NULL
+                              AND e.extra_data->'LinlangEmbyImport'->>'ServerId' = $1
+                              AND e.extra_data->'LinlangEmbyImport'->>'ItemId' = ANY($2)"#,
+            )
+            .bind("srv-idx-check")
+            .bind(vec!["item-1".to_string()])
+            .fetch_all(&mut *explain_tx)
+            .await
+            .unwrap();
+            explain_tx.rollback().await.unwrap();
+            let plan_text: String = plan_rows
+                .into_iter()
+                .map(|(line,)| line)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                plan_text.contains("media_entities_emby_import_idx"),
+                "PostgreSQL planner must use media_entities_emby_import_idx, got:\n{plan_text}"
+            );
+        })
+        .await;
+
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {isolated_name} WITH (FORCE)"
+        )))
+        .execute(&pool)
         .await
         .unwrap();
-    let plan_rows: Vec<(String,)> = sqlx::query_as(
-        r#"EXPLAIN SELECT e.extra_data->'LinlangEmbyImport'->>'ItemId' AS source_item_id,
-                          e.primary_version_id AS version_id
-                     FROM media_entities e
-                    WHERE e.primary_version_id IS NOT NULL
-                      AND e.extra_data->'LinlangEmbyImport'->>'ServerId' = $1
-                      AND e.extra_data->'LinlangEmbyImport'->>'ItemId' = ANY($2)"#,
-    )
-    .bind("srv-idx-check")
-    .bind(vec!["item-1".to_string()])
-    .fetch_all(&mut *explain_tx)
-    .await
-    .unwrap();
-    explain_tx.rollback().await.unwrap();
-    let plan_text: String = plan_rows
-        .into_iter()
-        .map(|(line,)| line)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        plan_text.contains("media_entities_emby_import_idx"),
-        "PostgreSQL planner must be able to use media_entities_emby_import_idx, got:\n{plan_text}"
-    );
+        if let Err(error) = check_result {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
 
     // 2. Seed local Series + Season 1 + Episode S01E01 carrying BOTH parent Series Tmdb
     //    and direct Episode Tmdb (synced via update_metadata into media_entity_provider_ids).

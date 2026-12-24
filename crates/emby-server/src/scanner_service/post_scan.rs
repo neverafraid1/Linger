@@ -7,8 +7,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
+use emby_core::concurrency::until_cancelled;
 use emby_db::models::MediaItemRow;
 use emby_db::repo::items;
+use emby_metadata::scraper::ScrapeOutcome;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -77,11 +80,28 @@ impl LibraryScan {
 }
 
 impl PostScan {
-    async fn process_work(self: &Arc<Self>, work: MetadataWork) -> anyhow::Result<()> {
+    async fn process_work(self: &Arc<Self>, mut work: MetadataWork) -> anyhow::Result<()> {
         let state = &self.scan.state;
         let cancel_rx = &self.scan.cancel_rx;
+        let lock = crate::metadata_resume::LIBRARY_SCRAPES.lock_for(self.scan.lib.id);
+        let guard = if self.scan.refresh_metadata {
+            let Some(guard) = until_cancelled(cancel_rx.as_ref(), lock.lock()).await else {
+                return Ok(());
+            };
+            work.persist_scrapes(
+                &state.db,
+                self.scan.lib.id,
+                !self.scan.provider_bundle.scrape_sources().is_empty(),
+                cancel_rx.as_ref(),
+            )
+            .await?;
+            Some(guard)
+        } else {
+            None
+        };
         self.process_hierarchy(&work.hierarchy_items).await;
         self.process_media(work.media_items, work.spool).await?;
+        drop(guard);
         if self.metadata_updated.load(Ordering::Relaxed) {
             items::refresh_library_item_counts(&state.db, self.scan.lib.id).await?;
         }
@@ -315,45 +335,28 @@ impl PostScan {
             defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
         scrape_opts.reuse_existing_canonical = true;
 
-        let Some(_scrape_permit) = emby_core::concurrency::until_cancelled(
-            self.scan.cancel_rx.as_ref(),
-            state.metadata_scrape_gate.acquire(),
-        )
-        .await
-        else {
-            return;
-        };
-        let result = emby_metadata::scraper::scrape_item_full(
-            &state.db,
+        let request = ScrapeRequest {
             item_id,
             name,
-            queued.year,
+            year: queued.year,
             item_type,
-            &sources,
-            mpath,
-            queued.nfo_path.as_deref(),
-            &queued.image_paths,
-            &state.config.cache_dir,
-            Some(&self.scan.metadata_lang),
-            self.scan.proxy_url.as_deref(),
-            &scrape_opts,
-        )
-        .await;
-        if let Ok(outcome) = &result {
-            emby_app::posterizarr::dispatcher::emit_for_outcome(
-                state,
-                item_id,
-                outcome,
-                scrape_opts.replace_images,
-            )
-            .await;
-        }
-        match result {
-            Ok(emby_metadata::scraper::ScrapeOutcome::Updated {
+            sources: &sources,
+            media_path: mpath,
+            nfo_path: queued.nfo_path.as_deref(),
+            image_paths: &queued.image_paths,
+            language: &self.scan.metadata_lang,
+            proxy_url: self.scan.proxy_url.as_deref(),
+            options: &scrape_opts,
+        };
+        match request
+            .run(state, ScrapeMode::Queued, self.scan.cancel_rx.as_ref())
+            .await
+        {
+            Ok(Some(ScrapeOutcome::Updated {
                 tmdb_collection_id,
                 tmdb_collection_name,
                 ..
-            }) => {
+            })) => {
                 self.metadata_updated.store(true, Ordering::Relaxed);
                 if let Some(collection_id) = tmdb_collection_id.filter(|_| {
                     defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie")
@@ -373,10 +376,10 @@ impl PostScan {
             // existing complete/locked entity without
             // writing new metadata; invalidate read cache
             // so the new MediaSource is immediately visible.
-            Ok(emby_metadata::scraper::ScrapeOutcome::ReusedExisting) => {
+            Ok(Some(ScrapeOutcome::ReusedExisting)) => {
                 self.metadata_updated.store(true, Ordering::Relaxed);
             }
-            Ok(emby_metadata::scraper::ScrapeOutcome::SkippedLocked) if !stored_row.is_locked() => {
+            Ok(Some(ScrapeOutcome::SkippedLocked)) if !stored_row.is_locked() => {
                 self.metadata_updated.store(true, Ordering::Relaxed);
             }
             Ok(_) => {}

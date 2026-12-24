@@ -2,8 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
+use emby_db::models::ScrapeQueueItem;
 use emby_db::repo::items::MediaItemInsert;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use emby_db::repo::scrape_tracking::enqueue_scrape_queue_items;
+use tokio::io::{AsyncBufReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
 
 use crate::mount_guard::{ScanReadError, probe_path_exists};
 
@@ -72,6 +75,87 @@ pub(crate) struct MetadataWork {
     pub(crate) media_items: Vec<QueuedMetadataItem>,
     pub(crate) spool: Option<tokio::fs::File>,
     pub(crate) captured_ids: Option<Vec<i64>>,
+}
+
+impl QueuedMetadataItem {
+    fn durable_scrape(&self, library_id: i64) -> ScrapeQueueItem {
+        ScrapeQueueItem {
+            item_id: self.id,
+            library_id,
+            name: self.name.clone(),
+            item_type: self.item_type.clone(),
+            production_year: self.year,
+            media_path: self
+                .media_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            nfo_path: self
+                .nfo_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            image_paths: self
+                .image_paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            force_title_search: self.force_title_search,
+            is_new: self.is_new,
+            ..Default::default()
+        }
+    }
+}
+
+impl MetadataWork {
+    /// Persist the whole scan before the first provider call, including the
+    /// cold portion of large scans. Rewind for normal probe/notification work.
+    pub(crate) async fn persist_scrapes(
+        &mut self,
+        pool: &emby_db::PgPool,
+        library_id: i64,
+        has_sources: bool,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> anyhow::Result<()> {
+        let cancelled = || cancel.is_some_and(|rx| *rx.borrow());
+        let eligible = |item: &QueuedMetadataItem| {
+            has_sources || item.nfo_path.is_some() || !item.image_paths.is_empty()
+        };
+        const BATCH: usize = 256;
+        for chunk in self
+            .hierarchy_items
+            .chunks(BATCH)
+            .chain(self.media_items.chunks(BATCH))
+        {
+            if cancelled() {
+                return Ok(());
+            }
+            let items: Vec<_> = chunk
+                .iter()
+                .filter(|item| eligible(item))
+                .map(|item| item.durable_scrape(library_id))
+                .collect();
+            enqueue_scrape_queue_items(pool, &items).await?;
+        }
+        if let Some(file) = &mut self.spool {
+            let mut lines = BufReader::new(&mut *file).lines();
+            let mut batch = Vec::with_capacity(BATCH);
+            while let Some(line) = lines.next_line().await? {
+                if cancelled() {
+                    return Ok(());
+                }
+                let item: QueuedMetadataItem = serde_json::from_str(&line)?;
+                if eligible(&item) {
+                    batch.push(item.durable_scrape(library_id));
+                }
+                if batch.len() == BATCH {
+                    enqueue_scrape_queue_items(pool, &batch).await?;
+                    batch.clear();
+                }
+            }
+            enqueue_scrape_queue_items(pool, &batch).await?;
+            file.rewind().await?;
+        }
+        Ok(())
+    }
 }
 
 impl MetadataWorkQueue {

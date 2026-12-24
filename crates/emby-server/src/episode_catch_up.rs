@@ -14,13 +14,14 @@ use std::sync::{
 };
 
 use anyhow::{Result, bail};
+use emby_app::metadata_scrape::{ScrapeMode, ScrapeRequest};
 use emby_core::state::AppState;
 use emby_db::repo::{
     items::{CatchUpEpisodeRow, list_recent_episodes_for_catch_up_page},
     libraries, tasks,
 };
 use emby_metadata::scraper::{
-    ProviderBundle, ScrapeOptions, ScrapeOutcome, is_placeholder_episode_title, scrape_item_full,
+    ProviderBundle, ScrapeOptions, ScrapeOutcome, is_placeholder_episode_title,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
@@ -277,16 +278,12 @@ async fn refresh_queued_episodes(
     let failed = Arc::new(AtomicUsize::new(0));
     let progress_throttle = ProgressThrottle::new();
     let pool = state.db.clone();
-    let cache_dir = state.config.cache_dir.clone();
-    let scrape_gate = Arc::clone(&state.metadata_scrape_gate);
 
     stream::iter(work)
         .map(|item| {
             let pool = pool.clone();
-            let cache_dir = cache_dir.clone();
             let proxy_url = proxy_url.clone();
             let cancel_rx = cancel_rx.clone();
-            let scrape_gate = Arc::clone(&scrape_gate);
             let completed = Arc::clone(&completed);
             let updated = Arc::clone(&updated);
             let no_match = Arc::clone(&no_match);
@@ -302,48 +299,34 @@ async fn refresh_queued_episodes(
                 if sources.is_empty() {
                     return;
                 }
-                let Some(_scrape_permit) = emby_core::concurrency::until_cancelled(
-                    Some(&cancel_rx),
-                    scrape_gate.acquire(),
-                )
-                .await
-                else {
-                    return;
-                };
                 let media_path = item.row.path.as_deref().map(PathBuf::from);
-                match scrape_item_full(
-                    &pool,
-                    item.row.id,
-                    &item.row.name,
-                    item.row.production_year,
-                    "Episode",
-                    &sources,
-                    media_path.as_deref(),
-                    None,
-                    &[],
-                    &cache_dir,
-                    Some(&item.lang),
-                    proxy_url.as_deref(),
-                    &item.scrape_opts,
-                )
-                .await
+                let request = ScrapeRequest {
+                    item_id: item.row.id,
+                    name: &item.row.name,
+                    year: item.row.production_year,
+                    item_type: "Episode",
+                    sources: &sources,
+                    media_path: media_path.as_deref(),
+                    nfo_path: None,
+                    image_paths: &[],
+                    language: &item.lang,
+                    proxy_url: proxy_url.as_deref(),
+                    options: &item.scrape_opts,
+                };
+                match request
+                    .run(state, ScrapeMode::CatchUp, Some(&cancel_rx))
+                    .await
                 {
-                    Ok(outcome @ ScrapeOutcome::Updated { .. }) => {
-                        emby_app::posterizarr::dispatcher::emit_for_outcome(
-                            state,
-                            item.row.id,
-                            &outcome,
-                            false,
-                        )
-                        .await;
+                    Ok(Some(ScrapeOutcome::Updated { .. })) => {
                         updated.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok(ScrapeOutcome::NoMatch) => {
+                    Ok(Some(ScrapeOutcome::NoMatch)) => {
                         no_match.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok(ScrapeOutcome::ReusedExisting | ScrapeOutcome::SkippedLocked) => {
+                    Ok(Some(ScrapeOutcome::ReusedExisting | ScrapeOutcome::SkippedLocked)) => {
                         skipped_locked.fetch_add(1, Ordering::Relaxed);
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         failed.fetch_add(1, Ordering::Relaxed);
                         warn!(

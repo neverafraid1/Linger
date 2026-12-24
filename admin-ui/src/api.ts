@@ -23,7 +23,11 @@ import type {
   EmbyMigrationPreviewRequest,
   EmbyMigrationRequest,
   EnhancementsPayload,
+  MetadataIssuePage,
+  MetadataIssueQuery,
   MetadataProviderSettings,
+  MetadataRetryRequest,
+  MetadataRetryResult,
   PlaybackHistoryEntry,
   PlaybackHistoryPage,
   PlaybackHistoryQuery,
@@ -989,6 +993,12 @@ export const api = {
     const suffix = index === undefined ? '' : `/${index}`
     return request('DELETE', `/Items/${id}/Images/${imageType}${suffix}`)
   },
+
+  getMetadataIssues(params: MetadataIssueQuery) {
+    return request<MetadataIssuePage>('GET', `/Linlang/Metadata/Issues${queryString(params)}`)
+  },
+
+  retryFailedMetadata: postBody<MetadataRetryRequest, MetadataRetryResult>('/Linlang/Metadata/RetryFailed'),
 
   async updateItemMetadata(id: string, item: ItemMetadataUpdate): Promise<void> {
     return request('POST', `/Items/${id}`, item)
