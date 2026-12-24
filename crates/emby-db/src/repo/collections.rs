@@ -8,7 +8,8 @@ use uuid::Uuid;
 use crate::models::CollectionRow;
 use crate::repo::items::{PagedResult, SortKey, SortSpec};
 use crate::repo::{
-    VisibilityPolicy, escape_like_substring, normalize_policy_tags, policy_filter_sql,
+    VisibilityPolicy, can_use_bigram_index, chinese_search_terms, escape_like_substring,
+    normalize_policy_tags, patterns_from_terms, policy_filter_sql,
 };
 
 const COLLECTION_SELECT: &str = "id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, pinyin_sort_name";
@@ -49,32 +50,31 @@ pub async fn list_filtered(
 }
 
 fn push_search_predicate(qb: &mut QueryBuilder<Postgres>, term: &str, chinese: bool) {
-    let terms: Vec<_> = super::chinese_search_terms(term, chinese)
-        .into_iter()
-        .flatten()
-        .collect();
+    let terms = chinese_search_terms(term, chinese);
     // Collections suppress the raw branch if either spelling matches.
-    let include_raw = !terms.contains(&term.to_lowercase());
+    let lower = term.to_lowercase();
+    let include_raw = !terms.iter().flatten().any(|value| value == &lower);
+    let raw = include_raw.then(|| term.to_owned());
+    let patterns: Vec<_> = patterns_from_terms(terms, raw, escape_like_substring).collect();
+    let use_bigram_index = can_use_bigram_index(&patterns);
     qb.push("(c.search_text <> '' AND (");
-    for (index, query) in terms.iter().enumerate() {
+    for (index, search) in patterns.into_iter().enumerate() {
         if index > 0 {
             qb.push(" OR ");
         }
-        qb.push("(linlang_search_bigrams(c.search_text) @> linlang_search_bigrams(")
-            .push_bind(query.clone())
-            .push(") AND c.search_text LIKE ")
-            .push_bind(escape_like_substring(query))
-            .push(" ESCAPE E'\\\\')");
-    }
-    if include_raw {
-        if !terms.is_empty() {
-            qb.push(" OR ");
+        qb.push("(");
+        if use_bigram_index {
+            qb.push("linlang_search_bigrams(c.search_text) @> linlang_search_bigrams(")
+                .push_bind(search.term)
+                .push(") AND ");
         }
-        qb.push("(linlang_search_bigrams(c.search_text) @> linlang_search_bigrams(")
-            .push_bind(term.to_owned())
-            .push(") AND c.name ILIKE ")
-            .push_bind(escape_like_substring(term))
-            .push(" ESCAPE E'\\\\')");
+        qb.push(if search.raw {
+            "c.name ILIKE "
+        } else {
+            "c.search_text LIKE "
+        })
+        .push_bind(search.pattern)
+        .push(" ESCAPE E'\\\\')");
     }
     qb.push("))");
 }

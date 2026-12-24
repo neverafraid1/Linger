@@ -5,7 +5,8 @@ use emby_core::error::AppResult;
 use sqlx::PgPool;
 
 use crate::repo::{
-    escape_like_substring, parent_scope_sql, positional_policy_filter, search_patterns,
+    can_use_bigram_index, escape_like_substring, parent_scope_sql, positional_policy_filter,
+    search_patterns,
 };
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -260,21 +261,30 @@ pub async fn list_person_page(
     let mut binds = Vec::new();
     let search = search.map(str::trim).filter(|value| !value.is_empty());
     let (matched_people_cte, credit_source) = if let Some(term) = search {
+        let patterns: Vec<_> =
+            search_patterns(term, enable_chinese_search, escape_like_substring).collect();
+        let use_bigram_index = can_use_bigram_index(&patterns);
         let mut predicates = Vec::new();
-        for search in search_patterns(term, enable_chinese_search, escape_like_substring) {
-            let param = 9 + binds.len();
+        for search in patterns {
+            let bigram = if use_bigram_index {
+                let param = 9 + binds.len();
+                binds.push(search.term);
+                format!(
+                    "linlang_search_bigrams(person.search_text) \
+                     @> linlang_search_bigrams(${param}) AND "
+                )
+            } else {
+                String::new()
+            };
             let comparison = if search.raw {
                 "person.name ILIKE"
             } else {
                 "person.search_text LIKE"
             };
+            let param = 9 + binds.len();
             predicates.push(format!(
-                "(person.search_text <> '' \
-                 AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams(${param}) \
-                 AND {comparison} ${} ESCAPE '\\')",
-                param + 1
+                "(person.search_text <> '' AND {bigram}{comparison} ${param} ESCAPE '\\')"
             ));
-            binds.push(search.term);
             binds.push(search.pattern);
         }
         (

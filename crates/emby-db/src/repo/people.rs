@@ -9,8 +9,9 @@ use uuid::Uuid;
 use emby_core::error::{AppError, AppResult};
 
 use crate::repo::{
-    VisibilityPolicy, escape_like_substring, normalize_policy_tags, positional_policy_filter,
-    push_normalized_tag_filter, push_parental_rating_filter, search_patterns,
+    VisibilityPolicy, can_use_bigram_index, escape_like_substring, normalize_policy_tags,
+    positional_policy_filter, push_normalized_tag_filter, push_parental_rating_filter,
+    search_patterns,
 };
 
 const PERSON_SELECT: &str = r#"id, identity_key, name, overview, provider_ids, external_urls,
@@ -119,22 +120,24 @@ fn push_people_where(
     qb.push(")");
 
     if let Some(term) = search_term.map(str::trim).filter(|v| !v.is_empty()) {
+        let patterns: Vec<_> =
+            search_patterns(term, enable_chinese_search, escape_like_substring).collect();
+        let use_bigram_index = can_use_bigram_index(&patterns);
         qb.push(" AND (");
-        for (index, search) in
-            search_patterns(term, enable_chinese_search, escape_like_substring).enumerate()
-        {
+        for (index, search) in patterns.into_iter().enumerate() {
             if index > 0 {
                 qb.push(" OR ");
             }
-            qb.push(
-                "(person.search_text <> '' \
-                 AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams(",
-            )
-            .push_bind(search.term)
-            .push(if search.raw {
-                ") AND person.name ILIKE "
+            qb.push("(person.search_text <> '' AND ");
+            if use_bigram_index {
+                qb.push("linlang_search_bigrams(person.search_text) @> linlang_search_bigrams(")
+                    .push_bind(search.term)
+                    .push(") AND ");
+            }
+            qb.push(if search.raw {
+                "person.name ILIKE "
             } else {
-                ") AND person.search_text LIKE "
+                "person.search_text LIKE "
             })
             .push_bind(search.pattern)
             .push(" ESCAPE '\\')");

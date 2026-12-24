@@ -1,15 +1,18 @@
 //! Dynamic Emby catalog query builder and compact index fast paths.
 
 use emby_core::error::{AppError, AppResult};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use super::{
-    ENTITY_SEARCH_TEXT_SQL, MEDIA_ITEM_FROM, SELECT_COLS, inherited_official_rating_sql,
+    MEDIA_ITEM_FROM, SELECT_COLS, entity_search_text_sql, inherited_official_rating_sql,
     sort::{SortDirection, SortSpec, SqlSortTerm},
 };
 use crate::models::MediaItemRow;
-use crate::repo::{normalize_policy_tags, push_normalized_tag_filter, push_parental_rating_filter};
+use crate::repo::{
+    SearchPattern, can_use_bigram_index, normalize_policy_tags, push_normalized_tag_filter,
+    push_parental_rating_filter, search_patterns,
+};
 
 // Real Emby accepts five-digit Items pages (verified through 12,000 rows).
 // Keep a high finite ceiling so one authenticated request cannot force an
@@ -19,6 +22,62 @@ pub(super) const MAX_ITEM_QUERY_LIMIT: i64 = 100_000;
 
 pub(super) fn escaped_substring_pattern(value: &str) -> String {
     crate::repo::escape_like_substring(&value.to_lowercase())
+}
+
+fn push_item_search_filter(
+    qb: &mut QueryBuilder<Postgres>,
+    patterns: &[SearchPattern],
+    entity_fast_path: bool,
+    catalog_only: bool,
+) {
+    let use_bigram_index = can_use_bigram_index(patterns);
+    let alias = if use_bigram_index {
+        qb.push(if entity_fast_path {
+            " AND media_items.id IN ("
+        } else {
+            " AND version.entity_id IN ("
+        });
+        "search_entity"
+    } else {
+        // Match the scoped rows directly. The indexed query also excludes
+        // empty search_text for raw metadata matches.
+        if catalog_only && !entity_fast_path {
+            qb.push(" AND media_items.primary_version_id IS NOT NULL");
+        }
+        qb.push(" AND (media_items.search_text <> '' AND (");
+        "media_items"
+    };
+
+    for (index, search) in patterns.iter().enumerate() {
+        if index > 0 {
+            qb.push(if use_bigram_index { " UNION " } else { " OR " });
+        }
+        if use_bigram_index {
+            qb.push("SELECT search_entity.id FROM media_entities search_entity WHERE ");
+            // Keep the partial catalog GIN predicate visible in every branch.
+            if catalog_only {
+                qb.push(
+                    "search_entity.type IN ('Movie', 'Series') \
+                     AND search_entity.primary_version_id IS NOT NULL AND ",
+                );
+            }
+            qb.push(
+                "search_entity.search_text <> '' \
+                 AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(",
+            )
+            .push_bind(&search.term)
+            .push(") AND ");
+        }
+        if search.raw {
+            qb.push("LOWER(")
+                .push(entity_search_text_sql(alias))
+                .push(") LIKE ");
+        } else {
+            qb.push(alias).push(".search_text LIKE ");
+        }
+        qb.push_bind(&search.pattern).push(" ESCAPE '\\'");
+    }
+    qb.push(if use_bigram_index { ")" } else { "))" });
 }
 
 pub(super) fn effective_item_query_limit(query: &ItemQuery) -> Option<i64> {
@@ -204,8 +263,6 @@ fn expand_container_aliases(containers: &[String]) -> Vec<String> {
     reason = "subproject-3: split item query filters and pagination"
 )]
 pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<MediaItemRow>> {
-    use sqlx::QueryBuilder;
-
     let mut normalized_query = q.clone();
     if let Some(ref mut item_type) = normalized_query.item_type {
         *item_type = canonical_item_type(item_type);
@@ -240,6 +297,9 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     let sort_spec = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
     let entity_fast_path = can_use_entity_primary_version_fast_path(q, collapse_media_versions);
     let catalog_only = item_query_is_catalog_only(q);
+    let name_patterns: Option<Vec<_>> = q.name_contains.as_deref().map(|term| {
+        search_patterns(term, q.enable_chinese_search, escaped_substring_pattern).collect()
+    });
     // A user browsing a movie or episode library normally needs a single
     // representative version for each playback group.  Selecting the full
     // JSON-heavy DTO before DISTINCT ON makes PostgreSQL carry every media
@@ -287,7 +347,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     } else {
         "CASE WHEN media_items.type IN ('Series', 'Season') AND version.is_synthetic THEN media_items.id ELSE version.id END"
     };
-    let mut select_qb: QueryBuilder<sqlx::Postgres> = if entity_fast_path {
+    let mut select_qb: QueryBuilder<Postgres> = if entity_fast_path {
         QueryBuilder::new(format!(
             "WITH page AS (\
                  SELECT media_items.id AS _selected_entity_id, \
@@ -434,44 +494,8 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                         .push(")");
                 }
             }
-            if let Some(ref v) = q.name_contains {
-                // Build a narrow candidate set from the unified `search_text` GIN
-                // index before joining the wide API projection. When searching
-                // top-level catalog items (Movie/Series), narrow onto the compact
-                // partial GIN index so Episode rows are never scanned and discarded.
-                // Aligns with native Emby behavior: SearchTerm matches metadata
-                // titles/names/pinyin only, never raw `media_versions.path`.
-                let entity_scope_clause = if catalog_only {
-                    "search_entity.type IN ('Movie', 'Series') AND search_entity.primary_version_id IS NOT NULL AND "
-                } else {
-                    ""
-                };
-                let outer_prefix = if entity_fast_path {
-                    " AND media_items.id IN (SELECT search_entity.id FROM media_entities search_entity WHERE "
-                } else {
-                    " AND version.entity_id IN (SELECT search_entity.id FROM media_entities search_entity WHERE "
-                };
-                let entity_union_prefix =
-                    " UNION SELECT search_entity.id FROM media_entities search_entity WHERE ";
-                for (index, search) in crate::repo::search_patterns(
-                    v,
-                    q.enable_chinese_search,
-                    escaped_substring_pattern,
-                )
-                .enumerate()
-                {
-                    $qb.push(if index == 0 { outer_prefix } else { entity_union_prefix })
-                        .push(entity_scope_clause)
-                        .push("search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams(")
-                        .push_bind(search.term);
-                    if search.raw {
-                        $qb.push(") AND LOWER(").push(ENTITY_SEARCH_TEXT_SQL).push(") LIKE ");
-                    } else {
-                        $qb.push(") AND search_entity.search_text LIKE ");
-                    }
-                    $qb.push_bind(search.pattern).push(" ESCAPE '\\'");
-                }
-                $qb.push(")");
+            if let Some(patterns) = &name_patterns {
+                push_item_search_filter(&mut $qb, patterns, entity_fast_path, catalog_only);
             }
             let effective_sort_key_sql = if q.enable_pinyin_sort {
                 "COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name)))"
@@ -1071,7 +1095,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
         if let Some(total) = compact {
             total
         } else {
-            let mut count_qb: QueryBuilder<sqlx::Postgres> = if entity_fast_path {
+            let mut count_qb: QueryBuilder<Postgres> = if entity_fast_path {
                 QueryBuilder::new(
                     "SELECT COUNT(*) FROM media_entities media_items WHERE media_items.primary_version_id IS NOT NULL",
                 )

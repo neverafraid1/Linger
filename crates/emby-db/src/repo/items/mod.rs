@@ -64,14 +64,18 @@ pub(super) const MEDIA_ITEM_FROM: &str = r#"
     JOIN media_entities media_items ON media_items.id = version.entity_id
 "#;
 
-pub(super) const ENTITY_SEARCH_TEXT_SQL: &str = r#"
-COALESCE(search_entity.name, '') || E'\n' ||
-COALESCE(search_entity.original_title, '') || E'\n' ||
-COALESCE(search_entity.sort_name, '') || E'\n' ||
-COALESCE(search_entity.extra_data->>'SeriesName', '') || E'\n' ||
-COALESCE(search_entity.extra_data->>'SeasonName', '') || E'\n' ||
-COALESCE(search_entity.extra_data->>'ParsedName', '')
-"#;
+fn entity_search_text_sql(alias: &'static str) -> String {
+    format!(
+        r#"
+COALESCE({alias}.name, '') || E'\n' ||
+COALESCE({alias}.original_title, '') || E'\n' ||
+COALESCE({alias}.sort_name, '') || E'\n' ||
+COALESCE({alias}.extra_data->>'SeriesName', '') || E'\n' ||
+COALESCE({alias}.extra_data->>'SeasonName', '') || E'\n' ||
+COALESCE({alias}.extra_data->>'ParsedName', '')
+"#
+    )
+}
 
 pub(super) const SELECT_COLS: &str = r#"
     version.id, version.entity_id, version.presentation_id,

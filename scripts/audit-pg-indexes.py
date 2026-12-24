@@ -561,7 +561,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="search_catalog_chinese_disabled",
         source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="ENTITY_SEARCH_TEXT_SQL",
+        sql_anchor="entity_search_text_sql",
         sql="""
             SELECT media_items.id, media_items.name
             FROM media_entities media_items

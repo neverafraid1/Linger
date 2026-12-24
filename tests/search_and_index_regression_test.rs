@@ -3,13 +3,15 @@
 //!    (Traditional/Simplified/Pinyin/1-character titles/raw-SQL fallback/no path matching).
 //! 2. Trigger-maintained `media_versions.has_subtitles` across all stream mutation paths.
 //! 3. PG18 planner verification for pruned & partialized indexes (and 0 GIN on `media_versions`).
+//! 4. Short and mixed-length search branches across items, people, taxonomy and collections.
 
 use serde_json::json;
+use sqlx::Connection;
 use uuid::Uuid;
 
-use crate::common::{TestApp, test_pool};
+use crate::common::{TestApp, test_database_url, test_pool};
 use emby_db::repo::VisibilityPolicy;
-use emby_db::repo::items::{ItemQuery, MediaItemInsert};
+use emby_db::repo::items::{self, ItemQuery, MediaItemInsert};
 
 async fn explain_plan(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, sql: &str) -> String {
     let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
@@ -488,6 +490,207 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     assert_eq!(http_resp["Items"].as_array().unwrap().len(), 0);
 }
 
+// pg_prepared_statements is session-local. Keep the repository calls and SQL
+// inspection on one connection, independent of the app's background work.
+async fn search_query_pool() -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&test_database_url())
+        .await
+        .unwrap()
+}
+
+async fn clear_search_statements(pool: &sqlx::PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    conn.clear_cached_statements().await.unwrap();
+}
+
+fn catalog_search_query(library_id: i64, term: &str, chinese: bool, limit: i64) -> ItemQuery {
+    ItemQuery {
+        library_id: Some(library_id),
+        item_type: Some("Movie".into()),
+        name_contains: Some(term.into()),
+        enable_chinese_search: chinese,
+        collapse_media_versions: true,
+        limit: Some(limit),
+        ..Default::default()
+    }
+}
+
+fn sorted_names(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut names: Vec<_> = names.collect();
+    names.sort_unstable();
+    names
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_pg18_short_search_across_repositories() {
+    use emby_db::repo::{collections, libraries, people, taxonomy};
+
+    let _app = TestApp::spawn().await;
+    let pool = search_query_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let library_id = libraries::insert(
+        &pool,
+        &format!("ShortSearch_{suffix}"),
+        "movies",
+        &json!([format!("/tmp/short_search_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+
+    let mut collection_ids = Vec::new();
+    for (i, name) in ["D", "D.", "谍影", "龙", "龍", "X"].into_iter().enumerate() {
+        let key = format!("short-search-{suffix}-{i}");
+        let id = items::insert(
+            &pool,
+            &movie_insert(
+                library_id,
+                name,
+                format!("/tmp/short_search_{suffix}/d.{i}.mkv"),
+                json!([]),
+                json!([{"Id": key, "Name": name, "Type": "Actor"}]),
+            ),
+        )
+        .await
+        .unwrap();
+        people::materialize_item_credits(&pool, id).await.unwrap();
+        collection_ids.push(collections::insert(&pool, name, None, false).await.unwrap());
+    }
+
+    // list_values supplies the unfiltered, library-scoped names. The searchable
+    // people taxonomy uses list_person_page and its matched_people CTE.
+    let mut values = taxonomy::list_values(
+        &pool,
+        taxonomy::TaxonomyKind::People,
+        &["Movie"],
+        &[library_id],
+        None,
+        None,
+        true,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    values.sort_unstable();
+    assert_eq!(values, vec!["D", "D.", "X", "谍影", "龍", "龙"]);
+
+    for (term, chinese, expected, indexed_branches) in [
+        ("d", true, vec!["D", "D.", "谍影"], 0_usize),
+        ("d.", true, vec!["D", "D.", "谍影"], 0),
+        ("Ｄ.", true, vec!["D", "D.", "谍影"], 0),
+        ("龙", true, vec!["龍", "龙"], 0),
+        ("d", false, vec!["D", "D."], 0),
+        ("d.", false, vec!["D."], 1),
+        ("龙", false, vec!["龙"], 0),
+        ("谍影", true, vec!["谍影"], 1),
+        ("谍.影", true, vec!["谍影"], 2),
+    ] {
+        let case = format!("term={term:?} chinese={chinese}");
+        clear_search_statements(&pool).await;
+
+        // A full page also exercises the separate count query.
+        let query = catalog_search_query(library_id, term, chinese, expected.len() as i64);
+        let page = items::query_items(&pool, &query).await.unwrap();
+        assert_eq!(page.total_count, expected.len() as i64, "items {case}");
+        let names = sorted_names(page.items.into_iter().map(|row| row.name));
+        assert_eq!(names, expected, "items {case}");
+
+        let rows = people::list_page_in_libraries(
+            &pool,
+            &[library_id],
+            VisibilityPolicy::default(),
+            Some(term),
+            chinese,
+            false,
+            false,
+            0,
+            20,
+        )
+        .await
+        .unwrap();
+        let names = sorted_names(rows.into_iter().map(|row| row.name));
+        assert_eq!(names, expected, "people {case}");
+
+        let filtered_values: Vec<_> = values
+            .iter()
+            .map(String::as_str)
+            .filter(|&name| {
+                if chinese {
+                    emby_core::chinese::matches_chinese_search(&[Some(name)], term)
+                } else {
+                    name.to_lowercase().contains(&term.to_lowercase())
+                }
+            })
+            .collect();
+        assert_eq!(filtered_values, expected, "taxonomy list_values {case}");
+        let rows = taxonomy::list_person_page(
+            &pool,
+            &["Movie"],
+            &[library_id],
+            None,
+            None,
+            true,
+            None,
+            None,
+            false,
+            Some(term),
+            chinese,
+            false,
+            0,
+            20,
+        )
+        .await
+        .unwrap();
+        let names = sorted_names(rows.into_iter().filter_map(|(name, total)| {
+            assert_eq!(total, expected.len() as i64, "taxonomy {case}");
+            name
+        }));
+        assert_eq!(names, expected, "taxonomy {case}");
+
+        let rows = collections::list_filtered(&pool, Some(term), chinese)
+            .await
+            .unwrap();
+        let names = sorted_names(
+            rows.into_iter()
+                .filter(|row| collection_ids.contains(&row.id))
+                .map(|row| row.name),
+        );
+        assert_eq!(names, expected, "collections {case}");
+
+        let statements: Vec<String> = sqlx::query_scalar(
+            "SELECT statement FROM pg_prepared_statements
+             WHERE statement LIKE '%search_text%'
+               AND statement NOT LIKE '%pg_prepared_statements%'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(statements.len(), 5, "{case}: {statements:#?}");
+        for sql in statements {
+            // Each indexed branch calls the function on both the column and the term.
+            assert_eq!(
+                sql.matches("linlang_search_bigrams(").count(),
+                2 * indexed_branches,
+                "{case}: {sql}"
+            );
+            if indexed_branches == 0 {
+                assert!(!sql.contains("search_entity"), "{case}: {sql}");
+                if sql.contains("media_items.primary_version_id") {
+                    assert!(
+                        sql.contains("media_items.search_text <> ''"),
+                        "{case}: {sql}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn test_has_subtitles_trigger_sync_and_filter() {
@@ -626,6 +829,49 @@ async fn test_has_subtitles_trigger_sync_and_filter() {
     assert!(!flag);
 }
 
+// Capture the actual count query from query_items, then plan it in the
+// transaction containing the planner test's analyzed catalog.
+async fn assert_catalog_search_plans(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    library_id: i64,
+) {
+    let pool = search_query_pool().await;
+    for (term, binds) in [
+        ("d", vec!["%d%"]),
+        ("d.", vec!["%d.%", "%d%"]),
+        ("谍影", vec!["谍影", "%谍影%"]),
+    ] {
+        clear_search_statements(&pool).await;
+        let query = catalog_search_query(library_id, term, true, 0);
+        items::query_items(&pool, &query).await.unwrap();
+        let sql: String = sqlx::query_scalar(
+            "SELECT statement FROM pg_prepared_statements
+             WHERE statement LIKE 'SELECT COUNT(*) FROM media_entities media_items %'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let explain_sql = sqlx::AssertSqlSafe(format!("EXPLAIN {sql}"));
+        let mut explain = sqlx::query_scalar::<_, String>(explain_sql).bind(library_id);
+        for value in binds {
+            explain = explain.bind(value);
+        }
+        let plan = explain.fetch_all(&mut **tx).await.unwrap().join("\n");
+        if term == "谍影" {
+            assert!(
+                plan.contains("media_entities_catalog_chinese_search_bigram_idx")
+                    || plan.contains("media_entities_chinese_search_bigram_idx"),
+                "expected GIN for {term:?}, got:\n{plan}"
+            );
+        } else {
+            assert!(
+                !plan.contains("linlang_search_bigrams") && !plan.contains("search_entity"),
+                "expected direct LIKE for {term:?}, got:\n{plan}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn test_pg18_planner_uses_pruned_partial_indexes() {
@@ -757,6 +1003,8 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
         .execute(&mut *tx)
         .await
         .unwrap();
+
+    assert_catalog_search_plans(&mut tx, lib_id).await;
 
     // Catalog search (both chinese=true and chinese=false shapes use catalog partial GIN)
     let p_cat_on = explain_plan(

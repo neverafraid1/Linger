@@ -65,6 +65,18 @@ struct SearchPattern {
     raw: bool,
 }
 
+impl SearchPattern {
+    fn has_bigrams(&self) -> bool {
+        self.term.chars().nth(1).is_some()
+    }
+}
+
+// A single short branch can make PostgreSQL evaluate the other branches'
+// bigram expressions row by row. Decide once for the whole OR or UNION.
+fn can_use_bigram_index(patterns: &[SearchPattern]) -> bool {
+    !patterns.is_empty() && patterns.iter().all(SearchPattern::has_bigrams)
+}
+
 /// Emit normalized, distinct compact, then (unless normalized already matches)
 /// raw text. Items lowercase LIKE patterns while people preserve case for ILIKE.
 fn search_patterns(
@@ -72,12 +84,19 @@ fn search_patterns(
     chinese: bool,
     escape: fn(&str) -> String,
 ) -> impl Iterator<Item = SearchPattern> {
-    let [normalized, compact] = chinese_search_terms(term, chinese);
-    let include_raw = normalized.as_deref() != Some(term.to_lowercase().as_str());
-    let raw = include_raw.then(|| term.to_owned());
-    normalized
+    let terms = chinese_search_terms(term, chinese);
+    let include_raw = terms[0].as_deref() != Some(term.to_lowercase().as_str());
+    patterns_from_terms(terms, include_raw.then(|| term.to_owned()), escape)
+}
+
+fn patterns_from_terms(
+    terms: [Option<String>; 2],
+    raw: Option<String>,
+    escape: fn(&str) -> String,
+) -> impl Iterator<Item = SearchPattern> {
+    terms
         .into_iter()
-        .chain(compact)
+        .flatten()
         .map(|value| (value, false))
         .chain(raw.map(|value| (value, true)))
         .map(move |(term, raw)| SearchPattern {
@@ -249,3 +268,36 @@ pub mod tasks;
 pub mod taxonomy;
 pub mod user_data_key;
 pub mod users;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bigram_index_requires_two_characters_in_every_search_branch() {
+        assert!(!can_use_bigram_index(&[]));
+        for (term, expected_terms, indexed) in [
+            ("d", vec!["d"], false),
+            ("d.", vec!["d.", "d"], false),
+            ("复", vec!["复"], false),
+            ("dy", vec!["dy"], true),
+            ("谍影", vec!["谍影"], true),
+            ("谍.影", vec!["谍.影", "谍影"], true),
+        ] {
+            let patterns: Vec<_> = search_patterns(term, true, escape_like_substring).collect();
+            let terms: Vec<_> = patterns.iter().map(|p| p.term.as_str()).collect();
+            assert_eq!(terms, expected_terms, "{term}");
+            assert_eq!(can_use_bigram_index(&patterns), indexed, "{term}");
+        }
+    }
+
+    #[test]
+    fn raw_search_checks_the_unescaped_term_without_compacting_it() {
+        for (term, indexed) in [("d", false), ("%", false), ("龙", false), ("d.", true)] {
+            let patterns: Vec<_> = search_patterns(term, false, escape_like_substring).collect();
+            assert_eq!(patterns.len(), 1);
+            assert!(patterns[0].raw);
+            assert_eq!(can_use_bigram_index(&patterns), indexed, "{term}");
+        }
+    }
+}
