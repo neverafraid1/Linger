@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use emby_core::concurrency::lock_unpoisoned;
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use super::{DirectLinkConfig, DirectLinkContext, DirectLinkRequestType, Redirect, ResolverResult};
 
@@ -17,6 +18,7 @@ pub(super) fn clamped_ttl(config: &DirectLinkConfig, ttl: Option<u64>) -> u64 {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct CacheKey {
+    pub user_id: Uuid,
     item_id: Option<i64>,
     path: String,
     request_type: DirectLinkRequestType,
@@ -27,6 +29,7 @@ pub(super) struct CacheKey {
 impl From<&DirectLinkContext> for CacheKey {
     fn from(ctx: &DirectLinkContext) -> Self {
         Self {
+            user_id: ctx.user_id,
             item_id: ctx.item_id,
             path: ctx.path.clone(),
             request_type: ctx.request_type,
@@ -182,6 +185,7 @@ mod tests {
 
     fn key(id: i64) -> CacheKey {
         CacheKey {
+            user_id: Uuid::nil(),
             item_id: Some(id),
             path: "/media/movie.mkv".into(),
             request_type: DirectLinkRequestType::Stream,

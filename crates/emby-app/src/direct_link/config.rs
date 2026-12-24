@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use emby_core::error::{AppError, AppResult};
 use emby_dto::admin::{
     DirectLinkConfigView, DirectLinkNetworkPolicy, UpdateDirectLinkConfigPayload,
 };
@@ -57,10 +58,19 @@ impl fmt::Debug for DirectLinkConfig {
 }
 
 impl DirectLinkConfig {
+    pub fn parse_json_str(raw: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str::<Self>(raw).map(Self::sanitized)
+    }
+
     pub fn from_json_str(raw: &str) -> Self {
-        serde_json::from_str::<Self>(raw)
+        Self::parse_json_str(raw).unwrap_or_default()
+    }
+
+    pub fn resolver_origin(&self) -> String {
+        http_url(&self.resolver_url)
+            .ok()
+            .map(|url| url.origin().ascii_serialization())
             .unwrap_or_default()
-            .sanitized()
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -83,7 +93,26 @@ impl DirectLinkConfig {
         self
     }
 
-    pub fn merge_update(&self, patch: UpdateDirectLinkConfigPayload) -> Result<Self, String> {
+    pub fn merge_update(&self, patch: UpdateDirectLinkConfigPayload) -> AppResult<Self> {
+        if let Some(expected) = patch.expected_resolver_origin.as_deref().map(str::trim) {
+            let current = self.resolver_origin();
+            let matches = if expected.is_empty() {
+                current.is_empty()
+            } else {
+                http_url(expected).is_ok_and(|url| url.origin().ascii_serialization() == current)
+            };
+            if !matches {
+                return Err(AppError::Conflict(
+                    "Direct-link resolver origin has changed on the server; \
+                     refresh and reconcile before saving"
+                        .into(),
+                ));
+            }
+        }
+        self.merge_fields(patch).map_err(AppError::ValidationError)
+    }
+
+    fn merge_fields(&self, patch: UpdateDirectLinkConfigPayload) -> Result<Self, String> {
         let enabled = patch.enabled.unwrap_or(self.enabled);
         let resolver_url = patch
             .resolver_url
@@ -301,6 +330,7 @@ mod tests {
 
     #[test]
     fn persisted_defaults_limits_and_redacted_views() {
+        assert!(DirectLinkConfig::parse_json_str("{").is_err());
         let defaults = DirectLinkConfig::from_json_str("{");
         assert!(!defaults.enabled);
         assert!(defaults.enable_for_download && defaults.allow_fallback);
@@ -340,6 +370,41 @@ mod tests {
             .unwrap();
         assert_eq!(disabled_cache.timeout_ms, 15_000);
         assert_eq!(disabled_cache.max_cache_ttl_seconds, 0);
+    }
+
+    #[test]
+    fn expected_origin_guards_initial_setup_and_credential_updates() {
+        let empty = DirectLinkConfig::default();
+        let patch = |expected: &str| UpdateDirectLinkConfigPayload {
+            expected_resolver_origin: Some(expected.into()),
+            auth_token: Some("replacement".into()),
+            ..Default::default()
+        };
+        assert_eq!(empty.resolver_origin(), "");
+        let config = empty
+            .merge_update(UpdateDirectLinkConfigPayload {
+                resolver_url: Some("https://RESOLVER.example/path?opaque=secret".into()),
+                auth_token: None,
+                ..patch("")
+            })
+            .unwrap();
+        assert_eq!(config.resolver_origin(), "https://resolver.example");
+        let same = config
+            .merge_update(patch(" https://Resolver.example:443 "))
+            .unwrap();
+        assert_eq!(same.auth_token, "replacement");
+        for (current, expected) in [
+            (&empty, "invalid"),
+            (&empty, "https://resolver.example"),
+            (&config, ""),
+            (&config, "https://other.example"),
+            (&config, "https://resolver.example:9443"),
+        ] {
+            assert!(matches!(
+                current.merge_update(patch(expected)),
+                Err(AppError::Conflict(_))
+            ));
+        }
     }
 
     #[test]
@@ -459,7 +524,7 @@ mod tests {
                 ..Default::default()
             };
             let error = configured().merge_update(patch).unwrap_err();
-            assert!(!error.contains("secret"));
+            assert!(!error.to_string().contains("secret"));
         }
         let patch = UpdateDirectLinkConfigPayload {
             auth_token: Some("secret\r\n".into()),

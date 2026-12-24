@@ -11,6 +11,15 @@ use std::sync::Arc;
 pub use client::DirectLinkService;
 pub use config::{DIRECT_LINK_SETTING_KEY, DirectLinkConfig};
 
+pub const CONFIG_UNAVAILABLE: &str =
+    "Direct-link configuration is unavailable; check server settings";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectLinkLoadFailure {
+    DatabaseUnavailable,
+    MalformedJson,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DirectLinkRequestType {
     Stream,

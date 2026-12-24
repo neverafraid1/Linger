@@ -419,6 +419,34 @@ impl PlaybackPrefetchService {
         }
     }
 
+    /// Publish the marker and detach matching instances in one critical section.
+    /// None indicates an invalid path. Only the returned cloud paths need RPCs.
+    pub(crate) fn begin_mark_direct(
+        &self,
+        auth_session_id: &str,
+        server_path: &str,
+        direct: bool,
+    ) -> Option<Vec<String>> {
+        let canon = PathFormat::canonical(server_path);
+        if canon.is_empty() {
+            return None;
+        }
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (auth_session_id.to_string(), canon.clone());
+        if !direct {
+            guard.direct.remove(&key);
+            guard.record(format!("direct off {canon}"));
+            return Some(Vec::new());
+        }
+
+        let now = Instant::now();
+        guard.sweep_direct(now);
+        guard.direct.insert(key, now);
+        guard.record(format!("direct {canon}"));
+        Some(guard.release_session_instances(auth_session_id, Some(&canon)))
+    }
+
     pub async fn mark_direct(
         &self,
         client: Option<&CloudDriveClient>,
@@ -426,46 +454,19 @@ impl PlaybackPrefetchService {
         server_path: &str,
         direct: bool,
     ) -> DirectPlaybackResultDto {
-        let canon = PathFormat::canonical(server_path);
-        if canon.is_empty() {
+        let Some(released) = self.begin_mark_direct(auth_session_id, server_path, direct) else {
             return DirectPlaybackResultDto {
                 accepted: false,
                 direct,
                 error: Some("Path is required.".into()),
             };
-        }
-
-        if !direct {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .direct
-                .remove(&(auth_session_id.to_string(), canon.clone()));
-            guard.record(format!("direct off {canon}"));
-            return DirectPlaybackResultDto {
-                accepted: true,
-                direct: false,
-                error: None,
-            };
-        }
-
-        let released_clouds = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            guard.sweep_direct(now);
-            guard
-                .direct
-                .insert((auth_session_id.to_string(), canon.clone()), now);
-            guard.record(format!("direct {canon}"));
-            guard.release_session_instances(auth_session_id, Some(&canon))
         };
-
         if let Some(client) = client {
-            self.complete_stopped(client, released_clouds).await;
+            self.complete_stopped(client, released).await;
         }
-
         DirectPlaybackResultDto {
             accepted: true,
-            direct: true,
+            direct,
             error: None,
         }
     }
@@ -1119,6 +1120,65 @@ mod tests {
         assert_eq!(
             state.closed_readers.lock().unwrap().as_slice(),
             &["/115/Movies/Movie.mkv".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_mark_direct_detaches_active_start_before_slow_reader_cleanup() {
+        let state = base_state();
+        let cloud_path = "/115/Movies/Race.mkv";
+        state.files.lock().unwrap().push(MockCloudFile {
+            name: "Race.mkv".into(),
+            full_path: cloud_path.into(),
+            size: 50 * 1024 * 1024,
+            is_dir: false,
+            cloud_api: None,
+        });
+        state.cancel_delay_ms.store(300, Ordering::SeqCst);
+        let server = MockServer::start(state.clone()).await;
+        let service = crate::CloudDriveService::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            ..Default::default()
+        });
+        let path = "/CloudNAS/115/Movies/Race.mkv";
+        let key = PlaybackInstanceKey::new("session", Some("play"));
+        let snap = service.snapshot();
+        snap.prefetch
+            .on_playback_start(
+                snap.client.as_ref().unwrap(),
+                &snap.config,
+                key.clone(),
+                path,
+            )
+            .await;
+        assert_eq!(service.prefetch_status().starts, 1);
+        {
+            let guard = snap.prefetch.state.lock().unwrap();
+            assert!(guard.instances.contains_key(&key));
+        }
+
+        let started = Instant::now();
+        service.spawn_mark_direct("session", path, true);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(service.prefetch_status().direct_paths, 1);
+        assert!(snap.prefetch.state.lock().unwrap().instances.is_empty());
+        assert!(state.closed_readers.lock().unwrap().is_empty());
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while service.prefetch_status().readers_closed == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            state.cancelled_prefetches.lock().unwrap().as_slice(),
+            &[cloud_path]
+        );
+        assert_eq!(
+            state.closed_readers.lock().unwrap().as_slice(),
+            &[cloud_path]
         );
     }
 

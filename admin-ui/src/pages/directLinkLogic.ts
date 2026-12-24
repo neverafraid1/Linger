@@ -108,7 +108,10 @@ export function buildDirectLinkUpdate(
     throw new Error(`超时须为 ${DIRECT_LINK_TIMEOUT_MIN_MS} 至 ${DIRECT_LINK_TIMEOUT_MAX_MS} 毫秒的整数`)
   }
   const { ResolverUrl, AuthToken, CustomHeaders, PathPrefixes, ...settings } = draft
-  const payload: UpdateDirectLinkConfigPayload = { ...settings }
+  const payload: UpdateDirectLinkConfigPayload = {
+    ...settings,
+    ExpectedResolverOrigin: saved.ResolverUrl ? new URL(saved.ResolverUrl).origin : '',
+  }
   // GET hides query parameters. Sending its URL back would discard them.
   if (ResolverUrl !== undefined && ResolverUrl.trim() !== saved.ResolverUrl) {
     payload.ResolverUrl = ResolverUrl.trim()

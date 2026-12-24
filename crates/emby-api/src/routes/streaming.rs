@@ -14,7 +14,7 @@ use emby_app::direct_link::DirectLinkRequestType;
 use emby_core::error::{AppError, AppResult};
 use emby_media::{
     command::{HlsClock, TranscodeParams},
-    strm::{StrmRelayHandler, redact_media_url},
+    strm::{MediaSource, StrmRelayHandler, redact_media_url},
     subtitle::HlsSubtitleSegment,
 };
 use serde::Deserialize;
@@ -35,10 +35,17 @@ fn query_token(auth: &AuthenticatedUser) -> String {
     urlencoding::encode(&auth.token).into_owned()
 }
 
-/// 从 media_items 行解析出实际播放路径。
-/// strm 文件的真实路径/URL 存在 extra_data.StrmTarget，普通文件直接用 path。
 fn resolve_play_path(row: &emby_db::models::MediaItemRow) -> Option<String> {
     row.play_path().map(str::to_string)
+}
+
+/// Direct markers and playback reports must refer to the same local STRM target.
+pub(crate) fn clouddrive_local_media_path(row: &emby_db::models::MediaItemRow) -> Option<String> {
+    row.play_path().and_then(local_clouddrive_target)
+}
+
+fn local_clouddrive_target(path: &str) -> Option<String> {
+    (!MediaSource::from_resolved_strm_target(path).is_remote()).then(|| path.to_owned())
 }
 
 fn bitrate_kbps(bits_per_second: Option<u32>) -> Option<u32> {
@@ -565,11 +572,12 @@ async fn stream_item(
             )
             .await
         {
-            if response.status() == StatusCode::FOUND && !is_remote_play_path(&path) {
+            if response.status() == StatusCode::FOUND
+                && let Some(cd_path) = clouddrive_local_media_path(&row)
+            {
                 state
                     .clouddrive
-                    .mark_direct(&auth.session_id, &path, true)
-                    .await;
+                    .spawn_mark_direct(&auth.session_id, &cd_path, true);
             }
             return response;
         }
@@ -2030,6 +2038,28 @@ mod tests {
     use super::*;
     use emby_media::command::ffmpeg_container_name;
     use serde_json::json;
+
+    #[test]
+    fn clouddrive_excludes_remote_targets_and_preserves_local_paths() {
+        for remote in [
+            "ftp://example.com/a.mkv",
+            "mms://example.com/a.mkv",
+            "s3://bucket/a.mkv",
+            "http://example.com/a.mkv",
+            "https://example.com/a.mkv",
+            "rtmp://example.com/a.mkv",
+            "rtsp://example.com/a.mkv",
+        ] {
+            assert_eq!(local_clouddrive_target(remote), None, "{remote}");
+        }
+        for local in [
+            "/CloudNAS/movie.mkv",
+            r"C:\media\movie.mkv",
+            r"\\nas\share\movie.mkv",
+        ] {
+            assert_eq!(local_clouddrive_target(local).as_deref(), Some(local));
+        }
+    }
 
     #[tokio::test]
     async fn file_and_bif_byte_ranges_match() -> Result<(), Box<dyn std::error::Error>> {

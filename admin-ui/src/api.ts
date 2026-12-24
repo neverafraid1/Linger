@@ -721,18 +721,25 @@ function clearStoredAuth() {
   localStorage.removeItem(USER_SUMMARY_KEY)
 }
 
-async function responseError(res: Response): Promise<Error> {
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+async function responseError(res: Response): Promise<ApiError> {
   const text = await res.text().catch(() => '')
   if (text) {
     try {
       const body = JSON.parse(text) as Record<string, unknown>
       const message = body.message ?? body.Message ?? body.error ?? body.Error
-      if (typeof message === 'string' && message.trim()) return new Error(message)
+      if (typeof message === 'string' && message.trim()) return new ApiError(res.status, message)
     } catch {
-      return new Error(text)
+      return new ApiError(res.status, text)
     }
   }
-  return new Error(res.statusText || `HTTP ${res.status}`)
+  return new ApiError(res.status, res.statusText || `HTTP ${res.status}`)
 }
 
 function handleUnauthorized(res: Response, path: string) {

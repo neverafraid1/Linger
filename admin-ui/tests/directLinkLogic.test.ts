@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { formatVersionBadge, type DirectLinkConfigView } from '../src/api.js'
+import { api, ApiError, formatVersionBadge, type DirectLinkConfigView } from '../src/api.js'
 import { commitNumericDraft, parseLiveIntegerDraft } from '../src/lib/numericInput.js'
 import {
   buildDirectLinkTest,
@@ -33,6 +33,7 @@ const saved: DirectLinkConfigView = {
   PathPrefixes: ['/media'],
   CacheEntryCount: 3,
 }
+const expected = { ExpectedResolverOrigin: 'https://resolver.example' }
 
 test('direct-link timeouts accept 500 and 15000 ms and reject 15001 ms', () => {
   const min = DIRECT_LINK_TIMEOUT_MIN_MS
@@ -50,26 +51,71 @@ test('direct-link timeouts accept 500 and 15000 ms and reject 15001 ms', () => {
 })
 
 test('direct-link updates omit untouched secrets, view fields and the redacted resolver URL', () => {
-  assert.deepEqual(buildDirectLinkUpdate(saved, {}), {})
-  assert.deepEqual(buildDirectLinkUpdate(saved, { AllowFallback: false }), { AllowFallback: false })
+  assert.deepEqual(buildDirectLinkUpdate(saved, {}), expected)
+  assert.deepEqual(buildDirectLinkUpdate(saved, { AllowFallback: false }), { ...expected, AllowFallback: false })
   assert.deepEqual(buildDirectLinkUpdate(saved, {
     ResolverUrl: ` ${saved.ResolverUrl} `,
     AuthToken: '  ',
     CustomHeaders: '\r\n\t',
     EnableForDownload: false,
     MaxCacheTtlSeconds: 0,
-  }), { EnableForDownload: false, MaxCacheTtlSeconds: 0 })
+  }), { ...expected, EnableForDownload: false, MaxCacheTtlSeconds: 0 })
 })
 
 test('direct-link clear actions are independent and never submit replacement values for cleared fields', () => {
-  assert.deepEqual(buildDirectLinkUpdate(saved, { AuthToken: null }), { ClearAuthToken: true })
-  assert.deepEqual(buildDirectLinkUpdate(saved, { CustomHeaders: null }), { ClearCustomHeaders: true })
+  assert.deepEqual(buildDirectLinkUpdate(saved, { AuthToken: null }), { ...expected, ClearAuthToken: true })
+  assert.deepEqual(buildDirectLinkUpdate(saved, { CustomHeaders: null }), { ...expected, ClearCustomHeaders: true })
   assert.deepEqual(buildDirectLinkUpdate(saved, { AuthToken: null, CustomHeaders: null }), {
-    ClearAuthToken: true, ClearCustomHeaders: true,
+    ...expected, ClearAuthToken: true, ClearCustomHeaders: true,
   })
   assert.deepEqual(buildDirectLinkUpdate(saved, { AuthToken: ' new ', CustomHeaders: null }), {
-    AuthToken: 'new', ClearCustomHeaders: true,
+    ...expected, AuthToken: 'new', ClearCustomHeaders: true,
   })
+})
+
+test('direct-link updates guard the original empty or canonical saved origin even when replacing the URL', () => {
+  const draft = { ResolverUrl: 'https://next.example/resolve', AuthToken: 'replacement' }
+  for (const [ResolverUrl, ExpectedResolverOrigin] of [
+    ['', ''],
+    ['https://RESOLVER.example:443/a', 'https://resolver.example'],
+    ['http://[::1]:9090/r', 'http://[::1]:9090'],
+  ]) {
+    assert.deepEqual(buildDirectLinkUpdate({ ...saved, ResolverUrl }, draft), {
+      ...draft, ExpectedResolverOrigin,
+    })
+  }
+})
+
+test('a stale credential-only save exposes HTTP 409 and refresh preserves the draft for reconciliation', async () => {
+  const originalFetch = globalThis.fetch
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const latest = { ...saved, ResolverUrl: 'https://other.example/new' }
+  const draft = { AuthToken: 'replacement' }
+  try {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true, value: { getItem: () => 'test' },
+    })
+    globalThis.fetch = async (_, init) => {
+      if (init?.method === 'GET') return new Response(JSON.stringify(latest))
+      assert.deepEqual(JSON.parse(String(init?.body)), { ...expected, ...draft })
+      return new Response(JSON.stringify({ error_code: 'Conflict', message: 'changed' }), { status: 409 })
+    }
+    await assert.rejects(api.updateDirectLinkConfig(buildDirectLinkUpdate(saved, draft)),
+      reason => reason instanceof ApiError && reason.status === 409 && reason.message === 'changed')
+    const form = refreshDirectLinkConfig({ ...createDirectLinkForm(saved), draft }, await api.getDirectLinkConfig())
+    assert.deepEqual(form.draft, draft)
+    assert.equal(form.saved.ResolverUrl, latest.ResolverUrl)
+    assert.ok(resolverNeedsSync(form.saved, form.draft, form.baseResolverUrl))
+    assert.throws(() => buildDirectLinkUpdate(form.saved, form.draft, form.baseResolverUrl), /同步最新地址/)
+    const synced = syncDirectLinkResolver(form)
+    assert.deepEqual(buildDirectLinkUpdate(synced.saved, synced.draft, synced.baseResolverUrl), {
+      ExpectedResolverOrigin: 'https://other.example', ...draft,
+    })
+  } finally {
+    globalThis.fetch = originalFetch
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  }
 })
 
 test('direct-link secret warnings follow origin changes, ignoring paths and default ports', () => {
@@ -96,6 +142,7 @@ test('direct-link origin drift preserves edits and blocks credentials until sync
   const synced = syncDirectLinkResolver(again)
   assert.equal(resolverNeedsSync(synced.saved, synced.draft, synced.baseResolverUrl), false)
   assert.deepEqual(buildDirectLinkUpdate(synced.saved, synced.draft, synced.baseResolverUrl), {
+    ExpectedResolverOrigin: 'https://other.example',
     AuthToken: 'replacement', CustomHeaders: { 'X-Source': 'media' }, AllowFallback: false,
   })
 })
@@ -110,18 +157,22 @@ test('direct-link refresh respects clean forms, same-origin changes and explicit
   const drift = refreshDirectLinkConfig(form, latest)
   assert.ok(resolverNeedsSync(drift.saved, { ResolverUrl: ` ${saved.ResolverUrl} ` }, drift.baseResolverUrl))
   const explicit = { ...form.draft, ResolverUrl: 'https://chosen.example/resolve', AuthToken: 'new' }
-  assert.deepEqual(buildDirectLinkUpdate(drift.saved, explicit, drift.baseResolverUrl), explicit)
+  assert.deepEqual(buildDirectLinkUpdate(drift.saved, explicit, drift.baseResolverUrl), {
+    ExpectedResolverOrigin: 'https://other.example', ...explicit,
+  })
 })
 
 test('direct-link origin changes only send newly supplied credentials and split headers at the first colon', () => {
   const resolverUrl = 'https://other.example:9443/resolve'
-  assert.deepEqual(buildDirectLinkUpdate(saved, { ResolverUrl: resolverUrl }), { ResolverUrl: resolverUrl })
+  assert.deepEqual(buildDirectLinkUpdate(saved, { ResolverUrl: resolverUrl }), {
+    ...expected, ResolverUrl: resolverUrl,
+  })
   assert.deepEqual(buildDirectLinkUpdate(saved, {
     ResolverUrl: ` ${resolverUrl} `,
     AuthToken: 'replacement',
     CustomHeaders: ' X-Api-Key: new-key \r\n\r\nX-Source : https://example.org:443/a:b ',
   }), {
-    ResolverUrl: resolverUrl,
+    ...expected, ResolverUrl: resolverUrl,
     AuthToken: 'replacement',
     CustomHeaders: { 'X-Api-Key': 'new-key', 'X-Source': 'https://example.org:443/a:b' },
   })
@@ -146,9 +197,9 @@ test('direct-link scope preserves decimal string IDs, trims each path and can re
   assert.deepEqual([...names], [[largeId, '电影'], ['42', '剧集']])
   assert.deepEqual(buildDirectLinkUpdate(saved, {
     LibraryIds: [...names.keys()], PathPrefixes: '  /media/movies  \r\n\n /mnt/tv shows \n',
-  }), { LibraryIds: [largeId, '42'], PathPrefixes: ['/media/movies', '/mnt/tv shows'] })
+  }), { ...expected, LibraryIds: [largeId, '42'], PathPrefixes: ['/media/movies', '/mnt/tv shows'] })
   assert.deepEqual(buildDirectLinkUpdate(saved, { LibraryIds: [], PathPrefixes: ' \n' }), {
-    LibraryIds: [], PathPrefixes: [],
+    ...expected, LibraryIds: [], PathPrefixes: [],
   })
 })
 
@@ -166,6 +217,17 @@ const pending = { pending: true }
 const testing = { ...createDirectLinkForm(saved), test: pending }
 const completed = { result: { Ok: true, Outcome: 'redirected', LatencyMs: 12 } }
 const cleared = { ...saved, CacheEntryCount: 0 }
+
+test('log refresh updates cache counts while preserving credentials and pending or completed tests', () => {
+  const draft = { AuthToken: 'unsaved', CustomHeaders: 'X-Source: pending' }
+  for (const run of [pending, completed]) {
+    const form = refreshDirectLinkConfig({ ...testing, draft, test: run }, { ...saved, CacheEntryCount: 9 })
+    assert.equal(form.saved.CacheEntryCount, 9)
+    assert.equal(form.draft, draft)
+    assert.equal(form.test, run)
+    assert.equal(form.baseResolverUrl, saved.ResolverUrl)
+  }
+})
 
 test('direct-link cache clear finishing first preserves the pending resolver test', () => {
   const refreshed = refreshDirectLinkConfig(testing, cleared)

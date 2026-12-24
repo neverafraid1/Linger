@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Check, History, Link2, SlidersHorizontal } from 'lucide-react'
-import { api, type DirectLinkConfigView } from '../api'
+import { api, ApiError, type DirectLinkConfigView } from '../api'
 import { useFeedback } from '../components/Feedback'
 import { Button, RefreshButton } from '../components/ui/button'
 import { Field, Input, NumericInput, Textarea } from '../components/ui/input'
@@ -297,7 +297,7 @@ function TestPanel({ run, saving, onTest, resetResult }: {
   )
 }
 
-function ResolutionLogs() {
+function ResolutionLogs({ refreshConfig, busy }: { refreshConfig: () => void; busy: boolean }) {
   const { items, hasLoaded, loading, load, error } = useCachedList('direct-link:logs', {
     fetchList: api.getDirectLinkLogs,
   })
@@ -306,7 +306,16 @@ function ResolutionLogs() {
     <SectionCard
       title="302 解析记录"
       icon={<History className="h-4 w-4" />}
-      action={<RefreshButton onClick={load} spinning={loading} disabled={loading} />}
+      action={
+        <RefreshButton
+          onClick={() => {
+            void load()
+            refreshConfig()
+          }}
+          spinning={loading}
+          disabled={loading || busy}
+        />
+      }
     >
       {error && <AlertBanner>{error}</AlertBanner>}
       {loading && !hasLoaded && <LoadingState />}
@@ -360,6 +369,8 @@ function DirectLinkSettings() {
   const [attempt, setAttempt] = useState(0)
   const [saving, setSaving] = useState(false)
   const [clearing, setClearing] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const busy = saving || clearing || refreshing
 
   useEffect(() => {
     let cancelled = false
@@ -372,14 +383,19 @@ function DirectLinkSettings() {
     return () => { cancelled = true }
   }, [attempt])
 
-  if (error) {
+  const logs = <ResolutionLogs key="logs" refreshConfig={refreshCacheCount} busy={busy} />
+  if (!form) {
     return (
-      <AlertBanner action={<Button size="sm" onClick={() => setAttempt(value => value + 1)}>重试</Button>}>
-        {error}
-      </AlertBanner>
+      <>
+        {error ? (
+          <AlertBanner action={<Button size="sm" onClick={() => setAttempt(value => value + 1)}>重试</Button>}>
+            {error}
+          </AlertBanner>
+        ) : <LoadingState />}
+        {logs}
+      </>
     )
   }
-  if (!form) return <LoadingState />
 
   const { saved: config, draft, baseResolverUrl } = form
   const dirty = Object.keys(draft).length > 0
@@ -387,6 +403,26 @@ function DirectLinkSettings() {
 
   function updateForm(update: (current: DirectLinkForm) => DirectLinkForm) {
     setForm(current => current && update(current))
+  }
+
+  async function refreshSavedConfig() {
+    const refreshed = await api.getDirectLinkConfig()
+    updateForm(current => refreshDirectLinkConfig(current, refreshed))
+  }
+
+  async function refreshCacheCount() {
+    if (!form) {
+      setAttempt(value => value + 1)
+      return
+    }
+    setRefreshing(true)
+    try {
+      await refreshSavedConfig()
+    } catch {
+      toast.error('刷新缓存条目数失败，请重试')
+    } finally {
+      setRefreshing(false)
+    }
   }
 
   function edit(changes: DirectLinkDraft) {
@@ -408,10 +444,10 @@ function DirectLinkSettings() {
 
   async function save(event: FormEvent) {
     event.preventDefault()
-    if (!dirty || needsSync || saving || clearing) return
+    if (!dirty || needsSync || busy) return
     try {
       const payload = buildDirectLinkUpdate(config, draft, baseResolverUrl)
-      if (Object.keys(payload).length) {
+      if (Object.keys(payload).some(key => key !== 'ExpectedResolverOrigin')) {
         setSaving(true)
         const saved = await api.updateDirectLinkConfig(payload)
         // A successful save can change credentials or query parameters hidden by the view.
@@ -419,14 +455,23 @@ function DirectLinkSettings() {
         toast.success('直链配置已保存并生效')
       } else discardDraft()
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '保存直链配置失败')
+      if (reason instanceof ApiError && reason.status === 409) {
+        try {
+          await refreshSavedConfig()
+          toast.error('解析地址已变更，已保留草稿。请确认解析地址后再保存。')
+        } catch {
+          toast.error('解析地址已变更，刷新配置失败。请刷新解析记录后确认地址，草稿已保留。')
+        }
+      } else {
+        toast.error(reason instanceof Error ? reason.message : '保存直链配置失败')
+      }
     } finally {
       setSaving(false)
     }
   }
 
   async function clearCache() {
-    if (saving || clearing) return
+    if (busy) return
     setClearing(true)
     try {
       await api.clearDirectLinkCache()
@@ -471,14 +516,15 @@ function DirectLinkSettings() {
               </label>
             }
           >
-            {needsSync && (
+            {resolverOriginChanged(baseResolverUrl, config.ResolverUrl) && (
               <AlertBanner
                 className="flex-wrap"
                 action={<Button size="sm" onClick={() => updateForm(syncDirectLinkResolver)}>同步最新地址</Button>}
               >
                 <span role="alert">
                   服务器的解析地址已变更为 <strong className="break-all">{config.ResolverUrl || '（未设置）'}</strong>。
-                  请先同步最新地址或手动指定解析地址，再保存更改。同步会保留草稿中的令牌和请求头。
+                  {needsSync ? '请先同步最新地址或手动指定解析地址，再保存更改。' : '请确认草稿中的解析地址后再保存。'}
+                  同步会保留草稿中的令牌和请求头。
                 </span>
               </AlertBanner>
             )}
@@ -489,7 +535,7 @@ function DirectLinkSettings() {
             />
             <div className="mt-5 flex items-center justify-end gap-3 border-t border-line pt-4">
               {dirty && <Button variant="ghost" onClick={discardDraft}>放弃更改</Button>}
-              <Button type="submit" variant="primary" disabled={!dirty || needsSync || saving || clearing}>
+              <Button type="submit" variant="primary" disabled={!dirty || needsSync || busy}>
                 {saving ? '保存中…' : '保存更改'}
               </Button>
             </div>
@@ -498,7 +544,7 @@ function DirectLinkSettings() {
       </form>
       <Card className="flex items-center justify-between gap-2 px-5 py-3 text-[13px] tabular-nums">
         <span>当前缓存条目：{config.CacheEntryCount}</span>
-        <Button size="sm" onClick={clearCache} disabled={clearing || saving}>清空缓存</Button>
+        <Button size="sm" onClick={clearCache} disabled={busy}>清空缓存</Button>
       </Card>
       <TestPanel
         run={form.test}
@@ -506,6 +552,7 @@ function DirectLinkSettings() {
         onTest={testResolver}
         resetResult={() => updateForm(current => ({ ...current, test: undefined }))}
       />
+      {logs}
     </>
   )
 }
@@ -516,7 +563,6 @@ export default function DirectLinkPage() {
       <PageHeader title="302 直链" />
       <div className="space-y-4">
         <DirectLinkSettings />
-        <ResolutionLogs />
       </div>
     </div>
   )

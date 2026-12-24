@@ -12,8 +12,8 @@ use serde_json::json;
 use super::cache::{Cache, clamped_ttl};
 use super::config::{checked_headers, http_url};
 use super::{
-    DirectLinkConfig, DirectLinkContext, DirectLinkRequestType, DirectLinkResolution, Redirect,
-    ResolvedDirectLink, ResolverResult,
+    CONFIG_UNAVAILABLE, DirectLinkConfig, DirectLinkContext, DirectLinkLoadFailure,
+    DirectLinkRequestType, DirectLinkResolution, Redirect, ResolvedDirectLink, ResolverResult,
 };
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -26,6 +26,7 @@ const FALLBACK_BLOCKED: &str = "Direct-link resolver fallback is disabled";
 #[derive(Default)]
 struct Snapshot {
     config: DirectLinkConfig,
+    load_failure: Option<DirectLinkLoadFailure>,
     cache: Cache,
 }
 
@@ -66,9 +67,30 @@ impl DirectLinkService {
     pub fn apply_config(&self, config: DirectLinkConfig) {
         let next = Snapshot {
             config: config.sanitized(),
-            cache: Cache::default(),
+            ..Default::default()
         };
         *lock_unpoisoned(&self.active) = Arc::new(next);
+    }
+
+    pub fn mark_load_failed(&self, kind: DirectLinkLoadFailure) {
+        *lock_unpoisoned(&self.active) = Arc::new(Snapshot {
+            load_failure: Some(kind),
+            ..Default::default()
+        });
+    }
+
+    pub fn load_failure(&self) -> Option<DirectLinkLoadFailure> {
+        lock_unpoisoned(&self.active).load_failure
+    }
+
+    /// Only an absent setting means the server should use the disabled defaults.
+    pub fn apply_persisted(&self, raw: Option<&str>) -> Result<(), serde_json::Error> {
+        let config = raw
+            .map(DirectLinkConfig::parse_json_str)
+            .transpose()
+            .inspect_err(|_| self.mark_load_failed(DirectLinkLoadFailure::MalformedJson))?;
+        self.apply_config(config.unwrap_or_default());
+        Ok(())
     }
 
     pub fn config_view(&self) -> DirectLinkConfigView {
@@ -81,6 +103,7 @@ impl DirectLinkService {
         let count = active.cache.entry_count();
         *active = Arc::new(Snapshot {
             config: active.config.clone(),
+            load_failure: active.load_failure,
             cache: Cache::default(),
         });
         count
@@ -90,8 +113,44 @@ impl DirectLinkService {
         lock_unpoisoned(&self.logs).iter().cloned().collect()
     }
 
+    /// Preparation failures may only expose a locally defined diagnostic.
+    pub fn record_error(
+        &self,
+        ctx: DirectLinkContext,
+        allow_fallback: bool,
+        message: &'static str,
+    ) -> DirectLinkResolution {
+        let outcome = if allow_fallback {
+            "error"
+        } else {
+            "fallback_blocked"
+        };
+        self.record(
+            ctx,
+            DirectLinkTestResult {
+                ok: false,
+                outcome: outcome.into(),
+                target_host: None,
+                ttl_seconds: None,
+                latency_ms: 0,
+                error: Some(message.into()),
+            },
+        );
+        if allow_fallback {
+            DirectLinkResolution::Fallback
+        } else {
+            DirectLinkResolution::Rejected {
+                status: 502,
+                message: message.into(),
+            }
+        }
+    }
+
     pub async fn resolve(&self, ctx: DirectLinkContext) -> DirectLinkResolution {
         let snapshot = self.snapshot();
+        if snapshot.load_failure.is_some() {
+            return self.record_error(ctx, false, CONFIG_UNAVAILABLE);
+        }
         let config = &snapshot.config;
         if !config.enabled {
             return DirectLinkResolution::Disabled;
@@ -452,6 +511,68 @@ mod tests {
             assert_eq!(log.item_id.as_deref(), Some("12345"));
         }
         assert!(!format!("{logs:?}{expected:?}").contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn load_failures_survive_cache_clears_and_recover_on_read_or_save() {
+        let service = DirectLinkService::new();
+        service.mark_load_failed(DirectLinkLoadFailure::DatabaseUnavailable);
+        service.clear_cache();
+        assert_eq!(
+            service.load_failure(),
+            Some(DirectLinkLoadFailure::DatabaseUnavailable)
+        );
+        let blocked = DirectLinkResolution::Rejected {
+            status: 502,
+            message: CONFIG_UNAVAILABLE.into(),
+        };
+        assert_eq!(service.resolve(context()).await, blocked);
+        let strict = r#"{"Enabled":true,"AllowFallback":false,"TimeoutMs":1}"#;
+        service.apply_persisted(Some(strict)).unwrap();
+        assert_eq!(service.load_failure(), None);
+        assert!(service.config().enabled && !service.config().allow_fallback);
+        assert_eq!(service.config().timeout_ms, 500);
+
+        assert!(service.apply_persisted(Some("{")).is_err());
+        assert_eq!(
+            service.load_failure(),
+            Some(DirectLinkLoadFailure::MalformedJson)
+        );
+        assert_eq!(service.resolve(context()).await, blocked);
+        service.apply_config(DirectLinkConfig::default());
+        assert_eq!(service.load_failure(), None);
+        service.mark_load_failed(DirectLinkLoadFailure::DatabaseUnavailable);
+        service.apply_persisted(None).unwrap();
+        assert_eq!(service.load_failure(), None);
+        assert!(!service.config().enabled);
+    }
+
+    #[tokio::test]
+    async fn ranges_share_cache_and_in_flight_requests_only_within_one_account() {
+        let body = json!({"url": SIGNED_URL, "ttl_seconds": 600});
+        let mock = MockResolver::start(200, &body.to_string(), 80).await;
+        let service = DirectLinkService::new();
+        service.apply_config(mock.config());
+        let range = |user_id, start| DirectLinkContext {
+            user_id,
+            range: Some(format!("bytes={start}-")),
+            ..context()
+        };
+        let a = uuid::Uuid::from_u128(1);
+        let b = uuid::Uuid::from_u128(2);
+        let (first, seek, other) = tokio::join!(
+            service.resolve(range(a, 0)),
+            service.resolve(range(a, 100)),
+            service.resolve(range(b, 0)),
+        );
+        assert!(matches!(first, DirectLinkResolution::Redirect(_)));
+        assert_eq!(seek, first);
+        assert_eq!(other, first);
+        assert_eq!(mock.requests.len(), 2);
+        assert_eq!(service.config_view().cache_entry_count, 2);
+        assert_eq!(service.resolve(range(a, 200)).await, first);
+        assert_eq!(service.resolve(range(b, 200)).await, other);
+        assert_eq!(mock.requests.len(), 2);
     }
 
     #[tokio::test]

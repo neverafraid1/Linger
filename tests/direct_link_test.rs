@@ -220,6 +220,17 @@ impl Fixture {
         json_ok(self.app.get_auth(path, &self.admin)).await
     }
 
+    async fn enable_prefetch(&self) {
+        json_ok(
+            self.app
+                .post_auth("/Linlang/CloudDrive/Config", &self.admin)
+                .json(&json!({
+                    "CloudDriveUrl": self.resolver.origin, "EnablePlaybackPrefetch": true
+                })),
+        )
+        .await;
+    }
+
     fn request(&self, method: Method, path: &str, token: &str, ip: &str) -> RequestBuilder {
         self.app
             .client
@@ -276,7 +287,7 @@ async fn reload_config(pool: &PgPool) -> DirectLinkConfig {
         .await
         .unwrap()
         .unwrap();
-    DirectLinkConfig::from_json_str(&raw)
+    DirectLinkConfig::parse_json_str(&raw).unwrap()
 }
 
 fn assert_diagnostic(result: &Value) {
@@ -356,17 +367,62 @@ async fn admin_only_config_survives_reload_and_clears_secrets_on_origin_change()
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn stale_admin_credentials_cannot_overwrite_another_editors_resolver() {
+    with_app(|f| async move {
+        f.enable().await;
+        let a = f.admin_get(CONFIG).await;
+        let expected = reqwest::Url::parse(a["ResolverUrl"].as_str().unwrap())
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        let (_, admin_b, _) = f.app.create_and_login_user(&f.pool, "editor-b", true).await;
+        let next = Resolver::start().await;
+        let b = json_ok(f.app.post_auth(CONFIG, &admin_b).json(&json!({
+            "ExpectedResolverOrigin": expected,
+            "ResolverUrl": next.url("resolve"),
+            "AuthToken": "editor-b-secret",
+            "CustomHeaders": {"X-Editor": "editor-b-header-secret"}
+        })))
+        .await;
+        let stale = f.app.post_auth(CONFIG, &f.admin).json(&json!({
+            "ExpectedResolverOrigin": expected,
+            "AuthToken": "stale-secret",
+            "CustomHeaders": {"X-Editor": "stale-header-secret"}
+        }));
+        let conflict: Value = send(stale, StatusCode::CONFLICT)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(conflict["error_code"], "Conflict");
+        assert_redacted(&conflict);
+        assert_eq!(f.admin_get(CONFIG).await, b);
+        let persisted = reload_config(&f.pool).await;
+        assert_eq!(persisted.resolver_url, next.url("resolve"));
+        assert_eq!(persisted.auth_token, "editor-b-secret");
+        assert_eq!(
+            persisted.custom_headers["X-Editor"],
+            "editor-b-header-secret"
+        );
+
+        assert_redirect(f.stream(WAN)).await;
+        assert_eq!(f.resolver.count(), 0);
+        let call = next.call(0);
+        assert_eq!(
+            call.headers[header::AUTHORIZATION],
+            "Bearer editor-b-secret"
+        );
+        assert_eq!(call.headers["x-editor"], "editor-b-header-secret");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
 async fn wan_direct_play_redirects_ranges_and_suppresses_session_prefetch() {
     with_app(|f| async move {
         f.enable().await;
-        json_ok(
-            f.app
-                .post_auth("/Linlang/CloudDrive/Config", &f.admin)
-                .json(&json!({
-                    "CloudDriveUrl": f.resolver.origin, "EnablePlaybackPrefetch": true
-                })),
-        )
-        .await;
+        f.enable_prefetch().await;
         sqlx::query(
             "UPDATE media_entities SET etag = 'abc123'
              WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
@@ -425,6 +481,51 @@ async fn wan_direct_play_redirects_ranges_and_suppresses_session_prefetch() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn local_strm_uses_mounted_target_for_redirect_start_progress_and_stop() {
+    with_app(|f| async move {
+        f.enable().await;
+        f.enable_prefetch().await;
+        let mounted = f.dir.path().join("mounted");
+        tokio::fs::create_dir(&mounted).await.unwrap();
+        let target = mounted.join("movie.mkv").to_str().unwrap().to_owned();
+        let wrapper = f.dir.path().join("movie.strm").to_str().unwrap().to_owned();
+        tokio::fs::write(&target, MEDIA).await.unwrap();
+        tokio::fs::write(&wrapper, &target).await.unwrap();
+        let mut movie = empty_media_insert("Mounted".into(), "Movie", f.library_id);
+        movie.path = Some(wrapper.clone());
+        movie.strm_target = Some(target.clone());
+        movie.run_time_ticks = Some(1_000_000);
+        let id = items::insert(&f.pool, &movie).await.unwrap();
+        let path = format!("/Videos/{id}/stream?static=true&PlaySessionId=mounted");
+        assert_redirect(f.request(Method::GET, &path, &f.viewer, WAN)).await;
+        let call = f.resolver.call(0);
+        assert_eq!(call.body["path"], target);
+        assert_eq!(call.body["raw_path"], wrapper);
+        let marked = f.admin_get(PREFETCH).await;
+        assert_eq!(marked["DirectPaths"], 1);
+        let recent = marked["Recent"][0].as_str().unwrap();
+        assert!(recent.ends_with(&format!("direct {target}")));
+
+        for (endpoint, position, skips, paths) in [
+            ("/Sessions/Playing", 0, 1, 1),
+            ("/Sessions/Playing/Progress", 910_000, 2, 1),
+            ("/Sessions/Playing/Stopped", 950_000, 2, 0),
+        ] {
+            let report = f.app.post_auth(endpoint, &f.viewer).json(&json!({
+                "ItemId": id.to_string(), "PlaySessionId": "mounted", "PositionTicks": position
+            }));
+            send(report, StatusCode::NO_CONTENT).await;
+            let status = f.admin_get(PREFETCH).await;
+            assert_eq!(status["DirectSkips"], skips, "{endpoint}");
+            assert_eq!(status["DirectPaths"], paths, "{endpoint}");
+            assert_eq!(status["Starts"], 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
 async fn real_item_test_bypasses_cache_and_clear_forces_fresh_remote_resolution() {
     with_app(|f| async move {
         f.enable().await;
@@ -461,6 +562,17 @@ async fn real_item_test_bypasses_cache_and_clear_forces_fresh_remote_resolution(
         let logs = f.admin_get(LOGS).await;
         assert_eq!(logs.as_array().unwrap().len(), 2);
         assert_redacted(&logs);
+
+        // Stopping a remote STRM must not clear a local marker in the same session.
+        assert_redirect(f.stream(WAN)).await;
+        assert_eq!(f.admin_get(PREFETCH).await["DirectPaths"], 1);
+        for endpoint in ["/Sessions/Playing", "/Sessions/Playing/Stopped"] {
+            let report = f.app.post_auth(endpoint, &f.viewer).json(&json!({
+                "ItemId": id.to_string(), "PlaySessionId": "remote"
+            }));
+            send(report, StatusCode::NO_CONTENT).await;
+        }
+        assert_eq!(f.admin_get(PREFETCH).await["DirectPaths"], 1);
     })
     .await;
 }
@@ -622,10 +734,17 @@ async fn download_and_file_respect_access_head_download_policy_and_scope() {
         let body = f.resolver.call(0).body;
         assert_eq!(body["request_type"], "download");
         assert_eq!(body["path"], f.path);
+        assert_eq!(body["username"], "viewer");
         assert!(body["play_session_id"].is_null());
         // File is a content URL and remains accessible with downloads disabled.
         assert_redirect(f.request(Method::GET, &file, &denied, WAN)).await;
-        assert_eq!(f.resolver.count(), 1);
+        assert_eq!(f.resolver.count(), 2);
+        assert_eq!(f.resolver.call(1).body["username"], "no-download");
+        assert_ne!(f.resolver.call(1).body["user_id"], body["user_id"]);
+        assert_redirect(f.request(Method::GET, &download, &f.viewer, WAN)).await;
+        assert_redirect(f.request(Method::GET, &file, &denied, WAN)).await;
+        assert_eq!(f.resolver.count(), 2);
+        assert_eq!(f.admin_get(CONFIG).await["CacheEntryCount"], 2);
         assert_eq!(f.admin_get(PREFETCH).await["DirectPaths"], 0);
 
         f.configure(json!({
@@ -638,12 +757,12 @@ async fn download_and_file_respect_access_head_download_policy_and_scope() {
             blocked.text().await.unwrap(),
             "Direct-link resolver fallback is disabled"
         );
-        assert_eq!(f.resolver.count(), 2);
+        assert_eq!(f.resolver.count(), 3);
 
         f.configure(json!({"EnableForDownload": false})).await;
         assert_local(f.request(Method::GET, &download, &f.viewer, WAN)).await;
         assert_local(f.request(Method::GET, &file, &denied, WAN)).await;
-        assert_eq!(f.resolver.count(), 2);
+        assert_eq!(f.resolver.count(), 3);
     })
     .await;
 }

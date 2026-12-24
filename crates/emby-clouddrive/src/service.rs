@@ -59,7 +59,7 @@ impl CloudDriveService {
         })
     }
 
-    fn snapshot(&self) -> Arc<RuntimeSnapshot> {
+    pub(crate) fn snapshot(&self) -> Arc<RuntimeSnapshot> {
         Arc::clone(&*self.snapshot_tx.borrow())
     }
 
@@ -216,6 +216,17 @@ impl CloudDriveService {
             .await
     }
 
+    /// Make the marker visible before a redirect returns, without waiting for reader RPCs.
+    pub fn spawn_mark_direct(&self, auth_session_id: &str, server_path: &str, direct: bool) {
+        let snap = self.snapshot();
+        if let Some(released) =
+            snap.prefetch
+                .begin_mark_direct(auth_session_id, server_path, direct)
+        {
+            Self::spawn_cleanup(snap, released);
+        }
+    }
+
     /// Synchronously register a playback start on the current snapshot and spawn
     /// the network prefetch RPC without blocking the HTTP handler.
     pub fn spawn_playback_start(
@@ -287,6 +298,10 @@ impl CloudDriveService {
         let snap = self.snapshot();
         let key = PlaybackInstanceKey::new(auth_session_id, play_session_id.as_deref());
         let released = snap.prefetch.begin_stopped(&key, server_path.as_deref());
+        Self::spawn_cleanup(snap, released);
+    }
+
+    fn spawn_cleanup(snap: Arc<RuntimeSnapshot>, released: Vec<String>) {
         if released.is_empty() {
             return;
         }

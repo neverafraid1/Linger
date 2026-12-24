@@ -1,4 +1,5 @@
 use super::*;
+use crate::routes::streaming::clouddrive_local_media_path;
 use crate::routes::users::{parse_user_uuid, require_user_scope};
 use crate::state::{PlaybackRuntimeSnapshot, PlaybackTarget};
 use axum::routing::MethodRouter;
@@ -170,7 +171,7 @@ async fn resolve_runtime(
         runtime.resolved_item_id = item.as_ref().map_or(item_id, |row| row.id);
         runtime.run_time_ticks = item.as_ref().and_then(|row| row.run_time_ticks);
         runtime.library_id = item.as_ref().map(|row| row.library_id);
-        runtime.item_path = item.and_then(|row| row.path);
+        runtime.item_path = item.as_ref().and_then(clouddrive_local_media_path);
         runtime.media_source_id = source.map(str::to_owned);
     } else if reauthorize && let Some(user_id) = user_id {
         require_item_access(state, user_id, item_id).await?;
@@ -971,7 +972,10 @@ fn trigger_clouddrive_prefetch_stopped(
     play_session_id: Option<String>,
     item_path: Option<String>,
 ) {
-    state
-        .clouddrive
-        .spawn_playback_stopped(session_id.to_string(), play_session_id, item_path);
+    // A pathless stop clears all markers for the session, including unrelated local files.
+    if item_path.is_some() {
+        state
+            .clouddrive
+            .spawn_playback_stopped(session_id.to_string(), play_session_id, item_path);
+    }
 }

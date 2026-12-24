@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use emby_api::router::build_service;
 use emby_api::state::{ApiState, LibraryScanRequest};
+use emby_app::direct_link::{DIRECT_LINK_SETTING_KEY, DirectLinkLoadFailure, DirectLinkService};
 use emby_app::types::ServerControl;
 use emby_core::{
     cache::RedisCache,
@@ -205,14 +206,28 @@ async fn initialize_storage(
             Some(settings)
         }
         Err(error) => {
-            warn!(
+            error!(
                 %error,
-                "Cannot load persisted settings, scanner deletions suspended until retry"
+                "Cannot load initial settings. Scanner deletions suspended. \
+                 Direct-link policy will retry before passthrough"
             );
             None
         }
     };
     (pool, settings)
+}
+
+fn initialize_direct_link(service: &DirectLinkService, settings_loaded: bool, raw: Option<&str>) {
+    if !settings_loaded {
+        service.mark_load_failed(DirectLinkLoadFailure::DatabaseUnavailable);
+    } else if let Err(err) = service.apply_persisted(raw) {
+        // Deserialization messages can include values from the stored credentials.
+        error!(
+            line = err.line(),
+            column = err.column(),
+            "Malformed persisted direct-link configuration in server_settings"
+        );
+    }
 }
 
 fn apply_delete_settings(
@@ -439,10 +454,6 @@ async fn main() {
         .map(|raw| emby_clouddrive::CloudDriveConfig::from_json_str(raw))
         .unwrap_or_default();
     let clouddrive_service = emby_clouddrive::CloudDriveService::new(clouddrive_config);
-    let direct_link_config = settings
-        .get(emby_app::direct_link::DIRECT_LINK_SETTING_KEY)
-        .map(|raw| emby_app::direct_link::DirectLinkConfig::from_json_str(raw))
-        .unwrap_or_default();
 
     // 9. Build ApiState & single shared ScrobbleState (shared across API,
     // real-time dispatcher, and scheduled sync tasks).
@@ -465,7 +476,11 @@ async fn main() {
         .with_clouddrive(Arc::clone(&clouddrive_service))
         .with_scrobble(Arc::clone(&scrobble_state))
         .with_playback_reporting(Arc::clone(&playback_reporting_state));
-    api_state.direct_link.apply_config(direct_link_config);
+    initialize_direct_link(
+        &api_state.direct_link,
+        settings_loaded,
+        settings.get(DIRECT_LINK_SETTING_KEY).map(String::as_str),
+    );
     let image_render_concurrency = settings
         .get("image_render_concurrency")
         .and_then(|value| value.parse::<usize>().ok())

@@ -1,6 +1,7 @@
 //! Configuration, live tests, resolution history and cache management for direct links.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -42,7 +43,7 @@ pub struct DirectLinkConfigView {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase", default)]
 pub struct UpdateDirectLinkConfigPayload {
@@ -50,6 +51,9 @@ pub struct UpdateDirectLinkConfigPayload {
     pub enabled: Option<bool>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub resolver_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub expected_resolver_origin: Option<String>,
     #[serde(skip_serializing)]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub auth_token: Option<String>,
@@ -80,6 +84,17 @@ pub struct UpdateDirectLinkConfigPayload {
     pub library_ids: Option<Vec<String>>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub path_prefixes: Option<Vec<String>>,
+}
+
+impl fmt::Debug for UpdateDirectLinkConfigPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Resolver URLs may also contain credentials in the query string.
+        f.debug_struct("UpdateDirectLinkConfigPayload")
+            .field("enabled", &self.enabled)
+            .field("has_auth_token", &self.auth_token.is_some())
+            .field("has_custom_headers", &self.custom_headers.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[serde_with::skip_serializing_none]
@@ -174,6 +189,7 @@ mod tests {
         assert_wire::<UpdateDirectLinkConfigPayload>(json!({}))?;
         assert_wire::<UpdateDirectLinkConfigPayload>(json!({
             "Enabled": false, "ResolverUrl": "http://127.0.0.1:8097/resolve",
+            "ExpectedResolverOrigin": "",
             "TimeoutMs": 500, "DefaultCacheTtlSeconds": 0, "MaxCacheTtlSeconds": 0,
             "NetworkPolicy": "all", "EnableForDownload": false, "AllowFallback": false,
             "LibraryIds": [], "PathPrefixes": []
@@ -193,6 +209,8 @@ mod tests {
             Some(HashMap::from([("X-Example".into(), "private".into())]))
         );
         assert_eq!(patch.clear_custom_headers, Some(true));
+        let debug = format!("{patch:?}");
+        assert!(!debug.contains("example") && !debug.contains("private"));
         assert_eq!(to_value(patch)?, json!({"Enabled": true}));
         Ok(())
     }

@@ -20,6 +20,9 @@ pub enum AppError {
     #[error("禁止访问: {0}")]
     Forbidden(String),
 
+    #[error("{0}")]
+    Conflict(String),
+
     #[error("验证错误: {0}")]
     ValidationError(String),
 
@@ -73,6 +76,7 @@ impl IntoResponse for AppError {
             AppError::NotFound(_) => (StatusCode::NOT_FOUND, "NotFound"),
             AppError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "Unauthorized"),
             AppError::Forbidden(_) => (StatusCode::FORBIDDEN, "Forbidden"),
+            AppError::Conflict(_) => (StatusCode::CONFLICT, "Conflict"),
             AppError::ValidationError(_) => (StatusCode::BAD_REQUEST, "ValidationError"),
             AppError::BadGateway(_) => (StatusCode::BAD_GATEWAY, "BadGateway"),
             AppError::GatewayTimeout(_) => (StatusCode::GATEWAY_TIMEOUT, "GatewayTimeout"),

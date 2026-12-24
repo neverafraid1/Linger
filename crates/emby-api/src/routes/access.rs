@@ -63,12 +63,24 @@ pub(crate) async fn resolve_client_network(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> (Option<IpAddr>, bool) {
-    // Without settings, trust only the socket peer and the built-in LAN ranges.
-    let (is_behind_proxy, local_networks) =
-        client_network_settings(state).await.unwrap_or_default();
+    resolve_client_network_checked(state, headers, peer_ip)
+        .await
+        .unwrap_or_else(|_| {
+            // Without settings, trust only the socket peer and the built-in LAN ranges.
+            let ip = resolve_client_ip(headers, peer_ip, false).map(|ip| ip.to_canonical());
+            (ip, is_in_local_network(ip, &[]))
+        })
+}
+
+pub(crate) async fn resolve_client_network_checked(
+    state: &ApiState,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> AppResult<(Option<IpAddr>, bool)> {
+    let (is_behind_proxy, local_networks) = client_network_settings(state).await?;
     let client_ip =
         resolve_client_ip(headers, peer_ip, is_behind_proxy).map(|ip| ip.to_canonical());
-    (client_ip, is_in_local_network(client_ip, &local_networks))
+    Ok((client_ip, is_in_local_network(client_ip, &local_networks)))
 }
 
 /// Emby treats IPv4-mapped addresses as IPv6 for both built-in and configured ranges.
