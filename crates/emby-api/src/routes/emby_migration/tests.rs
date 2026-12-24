@@ -312,7 +312,7 @@ fn artwork_descriptors_deduplicate_primary_and_index_backdrops() {
 fn hierarchy_target_falls_back_to_series_and_season_number() {
     let target = 42_i64;
     let context = LibraryImportContext {
-        source_series_season_targets: HashMap::from([(("source-series".into(), Some(1)), target)]),
+        source_series_season_targets: HashMap::from([(("source-series".into(), 1), target)]),
         ..Default::default()
     };
     let source = json!({

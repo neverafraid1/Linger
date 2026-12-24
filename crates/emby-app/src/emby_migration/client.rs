@@ -1118,8 +1118,10 @@ impl ImportedImageCache {
 #[derive(Default)]
 pub struct LibraryImportContext {
     pub source_series_targets: HashMap<String, i64>,
-    pub source_season_targets: HashMap<String, i64>,
-    pub source_series_season_targets: HashMap<(String, Option<i32>), i64>,
+    pub source_season_targets: HashMap<String, items::MigrationSeasonTarget>,
+    pub source_series_season_targets: HashMap<(String, i32), i64>,
+    /// Markerless synthetic placeholders keyed by the local series version.
+    pub implicit_season_targets: HashMap<i64, i64>,
     /// Surviving version and entity IDs for provider redirects onto locked folders.
     pub preserved_locked_hierarchy_targets: HashMap<i64, i64>,
     pub source_series_items: HashMap<String, Value>,

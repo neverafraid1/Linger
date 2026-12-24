@@ -1,6 +1,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use emby_core::library_options::default_library_options;
+use emby_db::repo::items::MigrationSeasonTarget;
 
 use super::*;
 use crate::library_helpers::{options_with_path_infos, stored_path_info, updated_library_options};
@@ -564,16 +565,16 @@ pub(super) struct ExistingPhysicalTarget {
     pub(super) season_id: Option<i64>,
 }
 
-struct EpisodeSeason {
+struct EpisodeSeason<'a> {
+    source_series_id: Option<&'a str>,
     explicit_parent_id: Option<String>,
     number: Option<i32>,
-    coordinate: Option<(String, Option<i32>)>,
 }
 
-impl EpisodeSeason {
+impl<'a> EpisodeSeason<'a> {
     fn resolve(
         item: &Value,
-        source_series_id: Option<&str>,
+        source_series_id: Option<&'a str>,
         context: &LibraryImportContext,
     ) -> Self {
         let explicit_parent_id =
@@ -584,18 +585,18 @@ impl EpisodeSeason {
                 .get(explicit_parent_id.as_ref()?)?;
             i32_field(season, "IndexNumber")
         });
-        // Only episodes without a season ID may share the unknown-season target.
-        let coordinate = source_series_id
-            .filter(|_| number.is_some() || explicit_parent_id.is_none())
-            .map(|id| (id.to_owned(), number));
         Self {
+            source_series_id,
             explicit_parent_id,
             number,
-            coordinate,
         }
     }
 
-    fn prefetched<'a>(&self, context: &'a LibraryImportContext) -> Option<&'a Value> {
+    fn is_implicit_unnumbered(&self) -> bool {
+        self.number.is_none() && self.explicit_parent_id.is_none()
+    }
+
+    fn prefetched<'c>(&self, context: &'c LibraryImportContext) -> Option<&'c Value> {
         self.explicit_parent_id
             .as_ref()
             .and_then(|id| context.source_season_items.get(id))
@@ -603,63 +604,135 @@ impl EpisodeSeason {
                 self.number?;
                 context
                     .source_series_season_items
-                    .get(self.coordinate.as_ref()?)
+                    .get(&(self.source_series_id?.to_owned(), self.number))
             })
     }
 
-    fn cached_target(&self, context: &LibraryImportContext) -> Option<i64> {
-        self.explicit_parent_id
-            .as_ref()
-            .and_then(|id| context.source_season_targets.get(id))
-            .or_else(|| {
-                context
-                    .source_series_season_targets
-                    .get(self.coordinate.as_ref()?)
-            })
-            .copied()
-    }
-
-    fn record_target(self, id: i64, context: &mut LibraryImportContext) {
-        if let Some(parent_id) = self.explicit_parent_id {
-            context.source_season_targets.insert(parent_id, id);
+    fn cached_target(
+        &self,
+        series_id: i64,
+        context: &LibraryImportContext,
+    ) -> Option<MigrationSeasonTarget> {
+        if let Some(parent_id) = &self.explicit_parent_id
+            && let Some(target) = context.source_season_targets.get(parent_id)
+        {
+            return Some(MigrationSeasonTarget {
+                id: target.id,
+                index_number: self.number.or(target.index_number),
+            });
         }
-        if let Some(key) = self.coordinate {
-            context.source_series_season_targets.insert(key, id);
+        let id = if self.is_implicit_unnumbered() {
+            context.implicit_season_targets.get(&series_id)?
+        } else {
+            context
+                .source_series_season_targets
+                .get(&(self.source_series_id?.to_owned(), self.number?))?
+        };
+        Some(MigrationSeasonTarget {
+            id: *id,
+            index_number: self.number,
+        })
+    }
+
+    fn record_direct_target(
+        &self,
+        series_id: i64,
+        target: MigrationSeasonTarget,
+        context: &mut LibraryImportContext,
+    ) {
+        if self.is_implicit_unnumbered() {
+            context.implicit_season_targets.insert(series_id, target.id);
+        } else {
+            self.record_source_target(target, context);
+        }
+    }
+
+    fn record_source_target(
+        &self,
+        target: MigrationSeasonTarget,
+        context: &mut LibraryImportContext,
+    ) {
+        if let Some(parent_id) = &self.explicit_parent_id {
+            context
+                .source_season_targets
+                .insert(parent_id.clone(), target);
+        }
+        if let (Some(series), Some(number)) = (self.source_series_id, target.index_number) {
+            context
+                .source_series_season_targets
+                .insert((series.to_owned(), number), target.id);
         }
     }
 }
 
-pub(super) fn record_episode_hierarchy_context(
+pub(super) async fn record_episode_hierarchy_context(
+    pool: &emby_db::PgPool,
+    library_id: i64,
+    source_server_id: &str,
     source_item: &Value,
-    series_id: Option<i64>,
-    season_id: Option<i64>,
+    existing: &ExistingPhysicalTarget,
     context: &mut LibraryImportContext,
-) {
+) -> AppResult<Option<i32>> {
+    let Some(series_id) = existing.series_id else {
+        return Ok(None);
+    };
     let source_series_id = string_field(source_item, "SeriesId");
-    if let Some(id) = season_id {
-        EpisodeSeason::resolve(source_item, source_series_id.as_deref(), context)
-            .record_target(id, context);
-    }
-    if let (Some(source_series_id), Some(target_series_id)) = (source_series_id, series_id) {
+    if let Some(source_id) = &source_series_id {
         context
             .source_series_targets
-            .insert(source_series_id, target_series_id);
+            .insert(source_id.clone(), series_id);
     }
+    let Some(id) = existing.season_id else {
+        return Ok(None);
+    };
+    let season = EpisodeSeason::resolve(source_item, source_series_id.as_deref(), context);
+    // A path match says nothing about the eligibility of an implicit season.
+    // Leave that choice to the first new episode and the ordered SQL lookup.
+    if season.is_implicit_unnumbered() {
+        return Ok(None);
+    }
+    let target = if season.number.is_some() {
+        MigrationSeasonTarget {
+            id,
+            index_number: season.number,
+        }
+    } else {
+        // An unnumbered explicit parent needs the same marker match and
+        // stored number whether the path or a new sibling is seen first.
+        let Some(target) = match_direct_season(
+            pool,
+            library_id,
+            series_id,
+            source_server_id,
+            &season,
+            context,
+        )
+        .await?
+        .filter(|target| target.id == id) else {
+            return Ok(None);
+        };
+        target
+    };
+    season.record_source_target(target, context);
+    Ok(target.index_number)
 }
 
 pub fn hierarchy_target(source_item: &Value, context: &LibraryImportContext) -> Option<i64> {
     let id = string_field(source_item, "Id")?;
     match string_field(source_item, "Type").as_deref() {
         Some("Series") => context.source_series_targets.get(&id).copied(),
-        Some("Season") => context.source_season_targets.get(&id).copied().or_else(|| {
-            // An unnumbered source season cannot finalize the implicit placeholder.
-            let number = i32_field(source_item, "IndexNumber")?;
-            let source_series_id = string_field(source_item, "SeriesId")?;
-            context
-                .source_series_season_targets
-                .get(&(source_series_id, Some(number)))
-                .copied()
-        }),
+        Some("Season") => context
+            .source_season_targets
+            .get(&id)
+            .map(|target| target.id)
+            .or_else(|| {
+                let number = i32_field(source_item, "IndexNumber")?;
+                let source_series_id = string_field(source_item, "SeriesId")?;
+                context
+                    .source_series_season_targets
+                    .get(&(source_series_id, number))
+                    .copied()
+            }),
         _ => None,
     }
 }
@@ -1028,15 +1101,19 @@ async fn match_direct_series(
 }
 
 async fn match_direct_season(
-    state: &AppState,
+    pool: &emby_db::PgPool,
     library_id: i64,
     series_id: i64,
     source_server_id: &str,
-    season: &EpisodeSeason,
-) -> AppResult<Option<i64>> {
+    season: &EpisodeSeason<'_>,
+    context: &LibraryImportContext,
+) -> AppResult<Option<MigrationSeasonTarget>> {
+    if let Some(target) = season.cached_target(series_id, context) {
+        return Ok(Some(target));
+    }
     if season.number.is_none() {
-        return items::MigrationMediaCandidate::find_unnumbered_season_id(
-            &state.db,
+        return MigrationSeasonTarget::find_without_season_number(
+            pool,
             library_id,
             series_id,
             source_server_id,
@@ -1045,9 +1122,11 @@ async fn match_direct_season(
         .await;
     }
     let existing =
-        items::find_synthetic_season_by_number(&state.db, library_id, series_id, season.number)
-            .await?;
-    Ok(existing.map(|row| row.id))
+        items::find_synthetic_season_by_number(pool, library_id, series_id, season.number).await?;
+    Ok(existing.map(|row| MigrationSeasonTarget {
+        id: row.id,
+        index_number: row.index_number,
+    }))
 }
 
 async fn insert_prefetched_hierarchy(
@@ -1147,14 +1226,19 @@ async fn ensure_direct_episode_hierarchy(
     };
 
     let season = EpisodeSeason::resolve(source_item, source_series_id.as_deref(), context);
-    let season_number = season.number;
-    let season_id = if let Some(sid) = season.cached_target(context) {
-        sid
-    } else if let Some(id) =
-        match_direct_season(state, library_id, series_id, source_server_id, &season).await?
-    {
-        id
+    let existing = match_direct_season(
+        &state.db,
+        library_id,
+        series_id,
+        source_server_id,
+        &season,
+        context,
+    )
+    .await?;
+    let target = if let Some(target) = existing {
+        target
     } else {
+        let season_number = season.number;
         let season_name = string_field(source_item, "SeasonName").unwrap_or_else(|| {
             season_number
                 .map(|n| format!("Season {n}"))
@@ -1162,9 +1246,12 @@ async fn ensure_direct_episode_hierarchy(
         });
         // The implicit (series, None) placeholder must leave a shared folder
         // available for the prefetched season even when it arrives first.
-        let reserve_for_explicit = season.coordinate.as_ref().is_some_and(|key| {
-            key.1.is_none() && context.source_series_season_items.contains_key(key)
-        });
+        let reserve_for_explicit = season.is_implicit_unnumbered()
+            && season.source_series_id.is_some_and(|series| {
+                context
+                    .source_series_season_items
+                    .contains_key(&(series.to_owned(), None))
+            });
         let insert_season_path = if let Some(path) = season_folder_path.as_deref()
             && !reserve_for_explicit
             && items::get_by_path_in_library(&state.db, library_id, path)
@@ -1175,7 +1262,7 @@ async fn ensure_direct_episode_hierarchy(
         } else {
             None
         };
-        if let Some(prefetched) = season.prefetched(context) {
+        let id = if let Some(prefetched) = season.prefetched(context) {
             let row = build_prefetched_hierarchy_insert(
                 library_id,
                 prefetched,
@@ -1210,11 +1297,15 @@ async fn ensure_direct_episode_hierarchy(
                 ..synthetic_folder_defaults(library_id)
             };
             items::insert(&state.db, &row).await?
+        };
+        MigrationSeasonTarget {
+            id,
+            index_number: season_number,
         }
     };
 
-    season.record_target(season_id, context);
-    Ok((series_id, season_id, season_number))
+    season.record_direct_target(series_id, target, context);
+    Ok((series_id, target.id, target.index_number))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1297,11 +1388,16 @@ pub(super) async fn import_new_physical_item(
     })
 }
 
+pub(super) struct MetadataTarget {
+    pub(super) id: i64,
+    pub(super) entity_id: Option<i64>,
+    pub(super) season_number: Option<i32>,
+}
+
 pub(super) async fn import_source_item(
     state: &AppState,
     source_item: &Value,
-    target_id: i64,
-    known_entity_id: Option<i64>,
+    target: MetadataTarget,
     mappings: &[PathMapping],
     source_server_id: &str,
     people_cache: &PersonImportCache,
@@ -1321,7 +1417,7 @@ pub(super) async fn import_source_item(
         end_date: date_field(source_item, "EndDate"),
         run_time_ticks: i64_field(source_item, "RunTimeTicks"),
         index_number: i32_field(source_item, "IndexNumber"),
-        parent_index_number: i32_field(source_item, "ParentIndexNumber"),
+        parent_index_number: i32_field(source_item, "ParentIndexNumber").or(target.season_number),
         provider_ids: source_item.get("ProviderIds").cloned(),
         people: Some(people),
         genres: source_item.get("Genres").cloned(),
@@ -1333,7 +1429,7 @@ pub(super) async fn import_source_item(
         extra_data: Some(Value::Object(extra_data)),
         ..Default::default()
     };
-    let surviving_target_id = items::update_metadata(&state.db, target_id, &update).await?;
+    let surviving_target_id = items::update_metadata(&state.db, target.id, &update).await?;
 
     if matches!(
         string_field(source_item, "Type").as_deref(),
@@ -1344,9 +1440,9 @@ pub(super) async fn import_source_item(
     if let Some(chapters) = extract_sanitized_chapters(source_item) {
         items::update_chapters(&state.db, surviving_target_id, &chapters).await?;
     }
-    let entity_id = match known_entity_id {
+    let entity_id = match target.entity_id {
         Some(entity_id)
-            if surviving_target_id == target_id
+            if surviving_target_id == target.id
                 && source_item
                     .get("ProviderIds")
                     .and_then(Value::as_object)
@@ -1436,12 +1532,14 @@ pub fn remap_media_stream_paths(streams: &mut Value, mappings: &[PathMapping]) {
 mod tests {
     use super::*;
 
+    fn season_target(id: i64, index_number: Option<i32>) -> MigrationSeasonTarget {
+        MigrationSeasonTarget { id, index_number }
+    }
+
     #[test]
     fn episode_targets_use_prefetched_season_numbers_before_cached_coordinates() {
         let mut context = LibraryImportContext::default();
-        context
-            .source_series_season_targets
-            .insert(("s".into(), None), 99);
+        context.implicit_season_targets.insert(10, 99);
         for n in [1, 2] {
             let id = format!("season-{n}");
             let season = json!({"Type": "Season", "Id": id, "SeriesId": "s", "IndexNumber": n});
@@ -1450,19 +1548,16 @@ mod tests {
             let resolved = EpisodeSeason::resolve(&episode, Some("s"), &context);
             assert_eq!(resolved.number, Some(n));
             assert_eq!(resolved.prefetched(&context), Some(&season));
-            assert_eq!(resolved.cached_target(&context), None);
+            assert_eq!(resolved.cached_target(10, &context), None);
 
-            let target = i64::from(n) + 10;
-            record_episode_hierarchy_context(&episode, Some(10), Some(target), &mut context);
+            let target = season_target(i64::from(n) + 10, Some(n));
+            resolved.record_direct_target(10, target, &mut context);
             let by_number = json!({"ParentId": "s", "ParentIndexNumber": n});
             let resolved = EpisodeSeason::resolve(&by_number, Some("s"), &context);
-            assert_eq!(resolved.cached_target(&context), Some(target));
+            assert_eq!(resolved.cached_target(10, &context), Some(target));
             assert_eq!(resolved.prefetched(&context), Some(&season));
         }
-        assert_eq!(
-            context.source_series_season_targets[&("s".into(), None)],
-            99
-        );
+        assert_eq!(context.implicit_season_targets[&10], 99);
     }
 
     #[test]
@@ -1481,14 +1576,16 @@ mod tests {
                 resolved.prefetched(&context),
                 context.source_season_items.get(id)
             );
-            assert_eq!(resolved.cached_target(&context), None);
-            record_episode_hierarchy_context(&episode, Some(10), Some(target), &mut context);
-            assert_eq!(resolved.cached_target(&context), Some(target));
+            assert_eq!(resolved.cached_target(10, &context), None);
+            let target = season_target(target, None);
+            resolved.record_direct_target(10, target, &mut context);
+            assert_eq!(resolved.cached_target(10, &context), Some(target));
         }
         assert!(context.source_series_season_targets.is_empty());
+        assert!(context.implicit_season_targets.is_empty());
         let missing = EpisodeSeason::resolve(&json!({"ParentId": "missing"}), Some("s"), &context);
         assert_eq!(missing.prefetched(&context), None);
-        assert_eq!(missing.cached_target(&context), None);
+        assert_eq!(missing.cached_target(10, &context), None);
     }
 
     #[test]
@@ -1502,7 +1599,7 @@ mod tests {
             for episode in order {
                 let resolved = EpisodeSeason::resolve(episode, Some("s"), &context);
                 assert_eq!(resolved.number, None);
-                assert_eq!(resolved.cached_target(&context), None);
+                assert_eq!(resolved.cached_target(10, &context), None);
                 let target = if episode == &explicit {
                     assert_eq!(resolved.prefetched(&context), Some(&season));
                     assert_eq!(hierarchy_target(&season, &context), None);
@@ -1511,15 +1608,83 @@ mod tests {
                     assert_eq!(resolved.prefetched(&context), None);
                     11
                 };
-                record_episode_hierarchy_context(episode, Some(10), Some(target), &mut context);
+                resolved.record_direct_target(10, season_target(target, None), &mut context);
             }
             let cached = |episode| {
-                EpisodeSeason::resolve(episode, Some("s"), &context).cached_target(&context)
+                EpisodeSeason::resolve(episode, Some("s"), &context).cached_target(10, &context)
             };
-            assert_eq!(cached(&implicit), Some(11));
-            assert_eq!(cached(&explicit), Some(12));
+            assert_eq!(cached(&implicit), Some(season_target(11, None)));
+            assert_eq!(cached(&explicit), Some(season_target(12, None)));
             assert_eq!(hierarchy_target(&season, &context), Some(12));
         }
+    }
+
+    #[test]
+    fn explicit_parent_retains_the_matched_season_number_for_later_episodes() {
+        let mut context = LibraryImportContext::default();
+        let season = json!({"Type": "Season", "Id": "volume", "SeriesId": "s"});
+        context.record_prefetched_hierarchy_item(season.clone());
+        let episode = json!({"SeriesId": "s", "ParentId": "volume"});
+        let resolved = EpisodeSeason::resolve(&episode, Some("s"), &context);
+        assert_eq!(resolved.number, None);
+        let matched = season_target(12, Some(0));
+        resolved.record_direct_target(10, matched, &mut context);
+        assert_eq!(hierarchy_target(&season, &context), Some(12));
+        let later = EpisodeSeason::resolve(&episode, Some("s"), &context);
+        assert_eq!(later.cached_target(10, &context), Some(matched));
+        let numbered =
+            EpisodeSeason::resolve(&json!({"ParentIndexNumber": 0}), Some("s"), &context);
+        assert_eq!(numbered.cached_target(10, &context), Some(matched));
+        assert!(context.implicit_season_targets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn existing_paths_cannot_seed_or_replace_implicit_seasons() -> AppResult<()> {
+        let pool = emby_db::PgPool::connect_lazy("postgres://localhost:1/unused")?;
+        pool.close().await;
+        let existing = ExistingPhysicalTarget {
+            id: 1,
+            entity_id: 2,
+            item_type: "Episode".into(),
+            series_id: Some(10),
+            season_id: Some(11),
+        };
+        for item in [
+            json!({"SeriesId": "s"}),
+            json!({"SeriesId": "s", "ParentId": "s"}),
+        ] {
+            let mut context = LibraryImportContext::default();
+            let implicit = EpisodeSeason::resolve(&item, Some("s"), &context);
+            let number = record_episode_hierarchy_context(
+                &pool,
+                1,
+                "server",
+                &item,
+                &existing,
+                &mut context,
+            )
+            .await?;
+            assert_eq!(number, None);
+            assert_eq!(context.source_series_targets["s"], 10);
+            assert_eq!(implicit.cached_target(10, &context), None);
+            let eligible = season_target(12, None);
+            implicit.record_direct_target(10, eligible, &mut context);
+            let number = record_episode_hierarchy_context(
+                &pool,
+                1,
+                "server",
+                &item,
+                &existing,
+                &mut context,
+            )
+            .await?;
+            assert_eq!(number, None);
+            assert_eq!(implicit.cached_target(10, &context), Some(eligible));
+            assert_eq!(implicit.cached_target(20, &context), None);
+            assert!(context.source_season_targets.is_empty());
+            assert!(context.source_series_season_targets.is_empty());
+        }
+        Ok(())
     }
 
     #[test]

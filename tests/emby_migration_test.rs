@@ -4651,6 +4651,7 @@ mod lazy_tv {
         LockedCollision,
         TwoSeasons { numbered: bool },
         MixedUnnumbered { explicit_first: bool },
+        Reimport,
         CancelPrefetch,
         FailPrefetch,
     }
@@ -4660,6 +4661,7 @@ mod lazy_tv {
         tmdb: String,
         tvdb: String,
         scenario: Scenario,
+        reimport_episodes: Mutex<Vec<Value>>,
         requests: Mutex<Vec<String>>,
         paused: Notify,
         resume: Notify,
@@ -4678,7 +4680,10 @@ mod lazy_tv {
             if matches!(self.scenario, Scenario::Fresh | Scenario::LockedCollision) {
                 series["ImageTags"] = json!({"Logo": "corrupt"});
             }
-            if matches!(self.scenario, Scenario::MixedUnnumbered { .. }) {
+            if matches!(
+                self.scenario,
+                Scenario::MixedUnnumbered { .. } | Scenario::Reimport
+            ) {
                 return vec![
                     series,
                     json!({
@@ -4719,18 +4724,15 @@ mod lazy_tv {
             ]
         }
 
-        fn episodes(&self) -> Vec<Value> {
+        async fn episodes(&self) -> Vec<Value> {
+            if self.scenario == Scenario::Reimport {
+                return self.reimport_episodes.lock().await.clone();
+            }
             if let Scenario::MixedUnnumbered { explicit_first } = self.scenario {
                 let order = if explicit_first { [2, 1] } else { [1, 2] };
                 return order
                     .into_iter()
-                    .map(|n| {
-                        json!({
-                            "Id": format!("ep-{n}"), "Type": "Episode", "SeriesId": "series-a",
-                            "ParentId": if n == 1 { "series-a" } else { "season-u" },
-                            "IndexNumber": n, "Path": format!("/tv/A/Season 01/E{n}.mkv")
-                        })
-                    })
+                    .map(|n| episode(n, if n == 1 { "series-a" } else { "season-u" }, None))
                     .collect();
             }
             if matches!(self.scenario, Scenario::TwoSeasons { .. }) {
@@ -4795,7 +4797,7 @@ mod lazy_tv {
                     Json(json!({"Items": items, "TotalRecordCount": total})).into_response()
                 }
                 "Movie,Episode,Video" => {
-                    let items = source.episodes();
+                    let items = source.episodes().await;
                     Json(json!({"Items": items, "TotalRecordCount": items.len()})).into_response()
                 }
                 _ => StatusCode::BAD_REQUEST.into_response(),
@@ -4830,6 +4832,7 @@ mod lazy_tv {
                 tmdb: unique_tmdb().to_string(),
                 tvdb: unique_tmdb().to_string(),
                 scenario,
+                reimport_episodes: Mutex::default(),
                 requests: Mutex::default(),
                 paused: Notify::new(),
                 resume: Notify::new(),
@@ -4894,6 +4897,15 @@ mod lazy_tv {
             tokio::time::timeout(Duration::from_secs(5), self.source.paused.notified())
                 .await
                 .expect("the expected source request did not arrive");
+        }
+
+        async fn import_episodes(&self, episodes: Vec<Value>, expected_imported: usize) {
+            *self.source.reimport_episodes.lock().await = episodes;
+            let id = self.start().await;
+            let job = wait_for_job_done(&self.app, &self.token, &id).await;
+            assert_eq!(job["State"], "Completed", "{job}");
+            assert_eq!(job["Failed"], 0, "{job}");
+            assert_eq!(job["Imported"], expected_imported, "{job}");
         }
 
         async fn seed_library(&self) -> i64 {
@@ -5231,7 +5243,7 @@ mod lazy_tv {
 
             // Repeat the lookup with both seasons present and no cache.
             let lookup = async |server_id: &str, source_id: Option<&str>| {
-                items::MigrationMediaCandidate::find_unnumbered_season_id(
+                items::MigrationSeasonTarget::find_without_season_number(
                     &f.pool,
                     series.library_id,
                     series.id,
@@ -5243,7 +5255,9 @@ mod lazy_tv {
             };
             assert_eq!(lookup("another-server", Some("season-u")).await, None);
             for (episode, source_id) in [(&implicit, None), (&explicit, Some("season-u"))] {
-                let season_id = lookup(&f.source.server_id, source_id).await.unwrap();
+                let target = lookup(&f.source.server_id, source_id).await.unwrap();
+                assert_eq!(target.index_number, None);
+                let season_id = target.id;
                 assert_eq!(episode.series_id, Some(series.id));
                 assert_eq!(episode.season_id, Some(season_id));
                 assert_eq!(episode.parent_id, Some(season_id));
@@ -5266,6 +5280,173 @@ mod lazy_tv {
                     assert_eq!(season.overview, None);
                     assert_eq!(season.path, None);
                     assert!(season.extra_data.get("LinlangEmbyImport").is_none());
+                }
+            }
+        }
+    }
+
+    fn episode(n: i32, parent: &str, number: Option<i32>) -> Value {
+        let mut item = json!({
+            "Id": format!("ep-{n}"), "Type": "Episode", "SeriesId": "series-a",
+            "ParentId": parent, "IndexNumber": n, "Path": format!("/tv/A/Season 01/E{n}.mkv")
+        });
+        if let Some(number) = number {
+            item["ParentIndexNumber"] = json!(number);
+        }
+        item
+    }
+
+    fn reimport_order(parent: &str, existing_first: bool, old_number: Option<i32>) -> Vec<Value> {
+        // Keep a new episode after the path match to detect a cache overwrite.
+        let mut episodes = vec![
+            episode(1, parent, old_number),
+            episode(2, parent, None),
+            episode(3, parent, None),
+        ];
+        if !existing_first {
+            episodes.swap(0, 1);
+        }
+        episodes
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn explicit_reimport_reuses_the_numbered_season_without_provider_ids() {
+        for (existing_first, old_number) in [
+            (false, Some(7)),
+            (true, Some(7)),
+            (false, None),
+            (true, None),
+        ] {
+            let f = Fixture::new(Scenario::Reimport).await;
+            f.import_episodes(vec![episode(1, "season-u", Some(7))], 3)
+                .await;
+            let series = f.series().await;
+            let original = f.episode_at(series.library_id, 1).await;
+            let season_id = original.season_id.unwrap();
+            let season = items::get_by_id(&f.pool, season_id).await.unwrap().unwrap();
+            assert_eq!(season.index_number, Some(7));
+            assert_eq!(season.provider_ids, json!({}));
+            assert_eq!(
+                season.extra_data["LinlangEmbyImport"],
+                json!({"ServerId": f.source.server_id, "ItemId": "season-u"})
+            );
+
+            if old_number.is_none() {
+                // A previous import could leave the episode with only a fallback key.
+                sqlx::query(
+                    "UPDATE media_entities SET parent_index_number = NULL,
+                         user_data_key = 'entity:' || id::text WHERE id = $1",
+                )
+                .bind(original.entity_id)
+                .execute(&f.pool)
+                .await
+                .unwrap();
+            }
+            f.import_episodes(reimport_order("season-u", existing_first, old_number), 5)
+                .await;
+            assert_eq!(f.hierarchy_counts().await, (2, 2));
+            for n in 1..=3 {
+                let row = f.episode_at(series.library_id, n).await;
+                assert_eq!(row.series_id, Some(series.id));
+                assert_eq!(row.season_id, Some(season_id));
+                assert_eq!(row.parent_id, Some(season_id));
+                assert_eq!(row.parent_index_number, Some(7));
+                assert_eq!(
+                    f.key_and_xmin(row.entity_id).await.0,
+                    format!("episode:tmdb:{}:s7:e{n}", f.source.tmdb)
+                );
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PreviousSeason {
+        Marked,
+        Numbered,
+        Physical,
+        Eligible,
+    }
+
+    async fn seed_previous_season(f: &Fixture, previous: PreviousSeason) -> MediaItemRow {
+        let first = match previous {
+            PreviousSeason::Marked => episode(1, "season-u", None),
+            PreviousSeason::Numbered => episode(1, "series-a", Some(7)),
+            PreviousSeason::Physical | PreviousSeason::Eligible => episode(1, "series-a", None),
+        };
+        let imported = if previous == PreviousSeason::Marked {
+            3
+        } else {
+            2
+        };
+        f.import_episodes(vec![first], imported).await;
+        let original = f.episode_at(f.library_id().await, 1).await;
+        if previous == PreviousSeason::Physical {
+            let path = f.root.path().join("A/Season 01");
+            sqlx::query("UPDATE media_versions SET path = $1, is_synthetic = FALSE WHERE id = $2")
+                .bind(path.to_string_lossy().as_ref())
+                .bind(original.season_id.unwrap())
+                .execute(&f.pool)
+                .await
+                .unwrap();
+        }
+        original
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn implicit_reimport_uses_only_markerless_synthetic_unnumbered_seasons_in_both_orders() {
+        for previous in [
+            PreviousSeason::Marked,
+            PreviousSeason::Numbered,
+            PreviousSeason::Physical,
+            PreviousSeason::Eligible,
+        ] {
+            for existing_first in [false, true] {
+                let f = Fixture::new(Scenario::Reimport).await;
+                let original = seed_previous_season(&f, previous).await;
+                f.import_episodes(reimport_order("series-a", existing_first, None), 4)
+                    .await;
+                let existing = f.episode_at(original.library_id, 1).await;
+                assert_eq!(existing.id, original.id);
+                assert_eq!(existing.season_id, original.season_id);
+                assert_eq!(existing.parent_index_number, original.parent_index_number);
+                let target = items::MigrationSeasonTarget::find_without_season_number(
+                    &f.pool,
+                    original.library_id,
+                    original.series_id.unwrap(),
+                    &f.source.server_id,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(target.index_number, None);
+                let season = items::get_by_id(&f.pool, target.id).await.unwrap().unwrap();
+                assert_eq!(season.name, "Season Unknown");
+                assert!(season.extra_data.get("LinlangEmbyImport").is_none());
+                let eligible = previous == PreviousSeason::Eligible;
+                assert_eq!(
+                    Some(target.id) == original.season_id,
+                    eligible,
+                    "{previous:?}, existing_first={existing_first}"
+                );
+                let counts = match previous {
+                    PreviousSeason::Eligible => (2, 2),
+                    PreviousSeason::Physical => (3, 2),
+                    _ => (3, 3),
+                };
+                assert_eq!(f.hierarchy_counts().await, counts);
+                for n in [2, 3] {
+                    let row = f.episode_at(original.library_id, n).await;
+                    assert_eq!(row.series_id, original.series_id);
+                    assert_eq!(row.parent_id, Some(target.id));
+                    assert_eq!(row.season_id, Some(target.id));
+                    assert_eq!(row.parent_index_number, None);
+                    assert_eq!(
+                        f.key_and_xmin(row.entity_id).await.0,
+                        format!("entity:{}", row.entity_id)
+                    );
                 }
             }
         }

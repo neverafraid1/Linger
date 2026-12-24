@@ -23,7 +23,7 @@ pub use hierarchy::{
 };
 pub use lookup::{
     CatchUpEpisodeRow, MarkerEpisodeRow, MarkerSeriesRow, MigrationMediaCandidate,
-    PlaybackHistoryItemMeta, ScannerMediaItemRow, TvChildMigrationCandidate,
+    MigrationSeasonTarget, PlaybackHistoryItemMeta, ScannerMediaItemRow, TvChildMigrationCandidate,
     count_library_paths_under_prefix, count_library_physical_versions,
     entity_candidates_by_providers, entity_id_for_version, existing_version_ids,
     find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy,

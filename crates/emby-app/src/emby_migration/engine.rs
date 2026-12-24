@@ -867,7 +867,7 @@ impl MediaTarget<'_> {
         existing_by_path: &mut HashMap<String, ExistingPhysicalTarget>,
         people: &PersonImportCache,
     ) -> AppResult<Option<(i64, i64)>> {
-        let (target_id, entity_id) = if hierarchy {
+        let target = if hierarchy {
             let Some(id) = hierarchy_target(item, &self.context) else {
                 return Ok(None);
             };
@@ -876,7 +876,11 @@ impl MediaTarget<'_> {
             if let Some(&entity_id) = self.context.preserved_locked_hierarchy_targets.get(&id) {
                 return Ok(Some((id, entity_id)));
             }
-            (id, None)
+            MetadataTarget {
+                id,
+                entity_id: None,
+                season_number: None,
+            }
         } else {
             let Some(path) = info.path.as_deref() else {
                 return Ok(None);
@@ -884,21 +888,29 @@ impl MediaTarget<'_> {
             let Some(existing) = existing_by_path.get(path) else {
                 return self.import_new(item, path, existing_by_path, people).await;
             };
-            if existing.item_type == "Episode" {
+            let season_number = if existing.item_type == "Episode" {
                 record_episode_hierarchy_context(
+                    &self.state.db,
+                    self.library_id,
+                    self.source_server_id,
                     item,
-                    existing.series_id,
-                    existing.season_id,
+                    existing,
                     &mut self.context,
-                );
+                )
+                .await?
+            } else {
+                None
+            };
+            MetadataTarget {
+                id: existing.id,
+                entity_id: Some(existing.entity_id),
+                season_number,
             }
-            (existing.id, Some(existing.entity_id))
         };
         import_source_item(
             self.state,
             item,
-            target_id,
-            entity_id,
+            target,
             self.mappings,
             self.source_server_id,
             people,

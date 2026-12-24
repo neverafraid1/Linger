@@ -170,24 +170,31 @@ pub struct MigrationMediaCandidate {
     pub provider_ids: serde_json::Value,
 }
 
-impl MigrationMediaCandidate {
-    /// An implicit parent can reuse only a markerless season. An explicit
-    /// parent must match the source server and season ID together.
-    pub async fn find_unnumbered_season_id(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct MigrationSeasonTarget {
+    pub id: i64,
+    pub index_number: Option<i32>,
+}
+
+impl MigrationSeasonTarget {
+    /// An earlier episode may have supplied the number of an explicit
+    /// parent. Only an implicit parent requires an unnumbered, unmarked row.
+    pub async fn find_without_season_number(
         pool: &PgPool,
         library_id: i64,
         series_id: i64,
         source_server_id: &str,
         source_season_id: Option<&str>,
-    ) -> AppResult<Option<i64>> {
-        Ok(sqlx::query_scalar(
-            r#"SELECT v.id
+    ) -> AppResult<Option<Self>> {
+        Ok(sqlx::query_as(
+            r#"SELECT v.id, e.index_number
                FROM media_entities e
                JOIN media_versions v ON v.entity_id = e.id
                WHERE e.library_id = $1 AND e.type = 'Season' AND e.series_id = $2
-                 AND e.index_number IS NULL AND v.is_synthetic
+                 AND v.is_synthetic
                  AND (
-                     ($4::text IS NULL AND e.extra_data->'LinlangEmbyImport'->>'ItemId' IS NULL)
+                     ($4::text IS NULL AND e.index_number IS NULL
+                         AND e.extra_data->'LinlangEmbyImport'->>'ItemId' IS NULL)
                      OR (e.extra_data->'LinlangEmbyImport'->>'ServerId' = $3
                          AND e.extra_data->'LinlangEmbyImport'->>'ItemId' = $4)
                  )
