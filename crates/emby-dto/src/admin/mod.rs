@@ -99,6 +99,7 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         EmbyMigrationRequest,
         EmbyImportAccepted,
         EmbyImportJob,
+        EmbyImportFailureItem,
         PlaybackStatsSummaryQuery,
         PlaybackStatsSummary,
         PlaybackHistoryQuery,

@@ -25,6 +25,7 @@ use uuid::Uuid;
 use emby_core::{
     error::{AppError, AppResult},
     jobs::CancelReason,
+    redaction::redact_log_text,
     state::AppState,
 };
 use emby_db::repo::{
@@ -37,14 +38,17 @@ use emby_dto::admin::{
     EmbyMigrationPreviewRequest,
 };
 pub use emby_dto::admin::{
-    EmbyMigrationLibrary as SourceLibrary, EmbyMigrationModuleSummary as ModuleSummary,
-    EmbyMigrationPathMapping as PathMapping, EmbyMigrationPreview as MigrationPreview,
-    EmbyMigrationRequest as MigrationRequest, EmbyMigrationTargetUser as TargetUserSummary,
-    EmbyMigrationUser as SourceUser, EmbyMigrationUserMapping as UserMapping,
+    EmbyImportFailureItem, EmbyMigrationLibrary as SourceLibrary,
+    EmbyMigrationModuleSummary as ModuleSummary, EmbyMigrationPathMapping as PathMapping,
+    EmbyMigrationPreview as MigrationPreview, EmbyMigrationRequest as MigrationRequest,
+    EmbyMigrationTargetUser as TargetUserSummary, EmbyMigrationUser as SourceUser,
+    EmbyMigrationUserMapping as UserMapping,
 };
 
 use crate::playback_reporting::PlaybackReportingState;
 
+pub const MAX_RECORDED_FAILURES: usize = 500;
+const MAX_FAILURE_ERROR_CHARS: usize = 500;
 const SOURCE_PAGE_SIZE: usize = 250;
 const PERSON_BATCH_SIZE: usize = 100;
 const PERSON_ITEM_BATCH_SIZE: usize = 50;
@@ -117,6 +121,61 @@ pub struct MigrationSummary {
     pub user_data: ModuleSummary,
     pub playlists: ModuleSummary,
     pub playback_history: ModuleSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<EmbyImportFailureItem>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub failures_truncated: usize,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+fn trimmed_field(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn sanitized_failure_error(error: &str) -> String {
+    let error = redact_log_text(trimmed_field(error).unwrap_or("未知错误"));
+    // Reserve the last character for the ellipsis only if more text follows.
+    let mut chars = error.char_indices();
+    if let Some((end, _)) = chars.nth(MAX_FAILURE_ERROR_CHARS - 1)
+        && chars.next().is_some()
+    {
+        return format!("{}…", &error[..end]);
+    }
+    error.into_owned()
+}
+
+impl MigrationSummary {
+    pub fn record_failure(&mut self, mut failure: EmbyImportFailureItem) {
+        if self.failures.len() >= MAX_RECORDED_FAILURES {
+            self.failures_truncated = self.failures_truncated.saturating_add(1);
+            return;
+        }
+
+        failure.item_name = trimmed_field(&failure.item_name)
+            .unwrap_or("未命名项目")
+            .to_owned();
+        failure.library_name = failure
+            .library_name
+            .as_deref()
+            .and_then(trimmed_field)
+            .map(str::to_owned);
+        failure.item_type = failure
+            .item_type
+            .as_deref()
+            .and_then(trimmed_field)
+            .map(str::to_owned);
+        failure.path = failure
+            .path
+            .as_deref()
+            .and_then(trimmed_field)
+            .map(|path| redact_log_text(path).into_owned());
+        failure.error = sanitized_failure_error(&failure.error);
+        self.failures.push(failure);
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -140,6 +199,26 @@ pub struct MigrationProgress {
 }
 
 impl MigrationProgress {
+    /// Records detail only. Callers update the job and module failure counts.
+    pub fn record_failure_detail(
+        &mut self,
+        stage: &str,
+        library_name: Option<&str>,
+        item_name: &str,
+        item_type: Option<&str>,
+        path: Option<&str>,
+        error: impl ToString,
+    ) {
+        self.summary.record_failure(EmbyImportFailureItem {
+            stage: stage.to_owned(),
+            library_name: library_name.map(str::to_owned),
+            item_name: item_name.to_owned(),
+            item_type: item_type.map(str::to_owned),
+            path: path.map(str::to_owned),
+            error: error.to_string(),
+        });
+    }
+
     pub fn enter_phase(
         &mut self,
         phase: &str,
@@ -558,6 +637,95 @@ pub async fn delete_import_job(state: &AppState, job_id: Uuid) -> AppResult<()> 
 mod tests {
     use super::*;
     use crate::types::emby_date;
+    use emby_dto::admin::EmbyMigrationSummary;
+
+    #[test]
+    fn failure_details_keep_the_first_500_in_order_without_changing_counts() {
+        let mut progress = MigrationProgress::default();
+        for index in 0..505 {
+            let name = format!("item-{index}");
+            progress.record_failure_detail("library", None, &name, None, None, "missing");
+        }
+
+        assert_eq!(progress.failed, 0);
+        assert_eq!(progress.summary.libraries.failed, 0);
+        assert_eq!(progress.summary.failures.len(), 500);
+        assert_eq!(progress.summary.failures_truncated, 5);
+        for (index, failure) in progress.summary.failures.iter().enumerate() {
+            assert_eq!(failure.item_name, format!("item-{index}"));
+        }
+
+        progress.summary.failures_truncated = usize::MAX;
+        progress.record_failure_detail("library", None, "overflow", None, None, "missing");
+        assert_eq!(progress.summary.failures_truncated, usize::MAX);
+    }
+
+    #[test]
+    fn failure_details_trim_fields_and_redact_paths_and_errors() {
+        let mut summary = MigrationSummary::default();
+        // The redactor needs the '@' beyond the character limit to recognize credentials.
+        let password = "pass".repeat(125);
+        summary.record_failure(EmbyImportFailureItem {
+            stage: "artwork".into(),
+            library_name: Some(" Movies ".into()),
+            item_name: " Example ".into(),
+            item_type: Some(" Movie ".into()),
+            path: Some(" https://user:pass@host/video?api_key=path-key ".into()),
+            error: format!(" GET https://user:{password}@host/image api_key=error-key "),
+        });
+
+        assert_eq!(
+            json!(summary.failures),
+            json!([{
+                "Stage": "artwork", "LibraryName": "Movies", "ItemName": "Example",
+                "ItemType": "Movie", "Path": "https://***@host/video?api_key=[REDACTED]",
+                "Error": "GET https://***@host/image api_key=[REDACTED]"
+            }])
+        );
+    }
+
+    #[test]
+    fn failure_errors_truncate_only_beyond_500_unicode_characters() {
+        let mut progress = MigrationProgress::default();
+        let exact = "错".repeat(500);
+        progress.record_failure_detail("metadata", None, "a", None, None, &exact);
+        progress.record_failure_detail("metadata", None, "b", None, None, format!("{exact}误"));
+
+        assert_eq!(progress.summary.failures[0].error, exact);
+        let truncated = &progress.summary.failures[1].error;
+        assert_eq!(truncated.chars().count(), 500);
+        assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn blank_failure_fields_use_fallbacks_and_omit_optional_values() {
+        let mut progress = MigrationProgress::default();
+        progress.record_failure_detail("user", Some("  "), " \t", Some(""), Some("\n"), " ");
+        assert_eq!(
+            json!(progress.summary.failures),
+            json!([{"Stage": "user", "ItemName": "未命名项目", "Error": "未知错误"}])
+        );
+    }
+
+    #[test]
+    fn migration_summary_matches_the_admin_dto_wire_format() -> serde_json::Result<()> {
+        let legacy = json!(MigrationSummary::default());
+        assert!(legacy.get("Failures").is_none());
+        assert!(legacy.get("FailuresTruncated").is_none());
+        let mut progress = MigrationProgress {
+            summary: serde_json::from_value(legacy)?,
+            ..MigrationProgress::default()
+        };
+        progress.record_failure_detail("user", None, "Ada", None, None, "Missing user");
+        progress.summary.failures_truncated = 2;
+
+        let stored = serde_json::to_value(&progress.summary)?;
+        let dto: EmbyMigrationSummary = serde_json::from_value(stored.clone())?;
+        assert_eq!(dto.failures, progress.summary.failures);
+        assert_eq!(dto.failures_truncated, 2);
+        assert_eq!(serde_json::to_value(dto)?, stored);
+        Ok(())
+    }
 
     #[test]
     fn source_dates_accept_the_shared_emby_format() -> Result<(), chrono::ParseError> {

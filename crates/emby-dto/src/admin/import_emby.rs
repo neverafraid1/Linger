@@ -213,6 +213,26 @@ pub struct EmbyImportJobLibrary {
     pub error: Option<String>,
 }
 
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "PascalCase")]
+pub struct EmbyImportFailureItem {
+    pub stage: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub library_name: Option<String>,
+    pub item_name: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub item_type: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub path: Option<String>,
+    pub error: String,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Newly queued jobs have an empty JSON object until the first progress update.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -231,6 +251,12 @@ pub struct EmbyMigrationSummary {
     pub playlists: Option<EmbyMigrationModuleSummary>,
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub playback_history: Option<EmbyMigrationModuleSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts-bindings", ts(as = "Option<_>", optional))]
+    pub failures: Vec<EmbyImportFailureItem>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    #[cfg_attr(feature = "ts-bindings", ts(as = "Option<_>", optional))]
+    pub failures_truncated: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -256,6 +282,40 @@ mod tests {
     use serde_json::{from_value, json, to_value};
 
     const ID: &str = "b83f00e5-e555-4ab4-9a54-52f1567fc59b";
+
+    #[test]
+    fn legacy_summaries_default_and_omit_empty_failure_details() -> serde_json::Result<()> {
+        let legacy = json!({
+            "Libraries": {"Imported": 1, "Linked": 0, "Deferred": 0, "Skipped": 0, "Failed": 2}
+        });
+        let summary: EmbyMigrationSummary = from_value(legacy.clone())?;
+        assert!(summary.failures.is_empty());
+        assert_eq!(summary.failures_truncated, 0);
+        assert_eq!(to_value(summary)?, legacy);
+        Ok(())
+    }
+
+    #[test]
+    fn summary_round_trips_full_and_minimal_failure_details() -> serde_json::Result<()> {
+        assert_wire::<EmbyMigrationSummary>(json!({
+            "Failures": [
+                {
+                    "Stage": "artwork", "LibraryName": "Movies", "ItemName": "Example",
+                    "ItemType": "Movie", "Path": "/movies/example.mkv", "Error": "Invalid image"
+                },
+                {"Stage": "user", "ItemName": "Ada", "Error": "Missing user"}
+            ],
+            "FailuresTruncated": 5
+        }))
+    }
+
+    #[cfg(feature = "ts-bindings")]
+    #[test]
+    fn summary_bindings_expose_optional_failure_details() {
+        let declaration = <EmbyMigrationSummary as ts_rs::TS>::decl();
+        assert!(declaration.contains("Failures?: Array<EmbyImportFailureItem>,"));
+        assert!(declaration.contains("FailuresTruncated?: number,"));
+    }
 
     #[test]
     fn preview_preserves_source_objects_and_omits_missing_image_data() -> serde_json::Result<()> {
