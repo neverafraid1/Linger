@@ -38,6 +38,15 @@ import {
 import { SwitchRow } from '../components/ui/switch'
 import { formatBytes, formatDateTime } from '../lib/format'
 import { cn } from '../lib/utils'
+import {
+  expiredCleanupCutoff,
+  playbackSettingsDraft,
+  playbackSettingsState,
+  settingsDiffer,
+  type CleanupMode,
+  type SettingsDraft,
+  type SettingsOperation,
+} from './playbackStatsLogic'
 
 type TabId = 'overview' | 'history' | 'settings'
 type TrendMetric = 'duration' | 'count'
@@ -145,13 +154,20 @@ export default function PlaybackStatsPage() {
   }, [historySearch, historyClient, historyDevice, historyIp, debouncedHistoryFilters])
 
   // Settings state
-  const [settings, setSettings] = useState<PlaybackStatsSettings | null>(null)
-  const [settingsLoading, setSettingsLoading] = useState(false)
-  const [savingSettings, setSavingSettings] = useState(false)
-  const [cleaningMode, setCleaningMode] = useState<'expired' | 'unknown_users' | null>(null)
+  const [persistedSettings, setPersistedSettings] = useState<PlaybackStatsSettings | null>(null)
+  const [draftSettings, setDraftSettings] = useState<SettingsDraft | null>(null)
+  const [settingsOperation, setSettingsOperation] = useState<SettingsOperation>(null)
+  const { hasUnsavedSettings, settingsBusy, settingsLoading, savingSettings, canCleanExpired } =
+    playbackSettingsState(persistedSettings, draftSettings, settingsOperation)
   const [settingsError, setSettingsError] = useState('')
-  const settingsSeqRef = useRef(0)
+  const settingsLoadSeqRef = useRef(0)
   const [refreshTick, setRefreshTick] = useState(0)
+
+  const acceptSettings = useCallback((settings: PlaybackStatsSettings) => {
+    setPersistedSettings(settings)
+    setDraftSettings(playbackSettingsDraft(settings))
+    setSettingsError('')
+  }, [])
 
   const loadSummary = useCallback(async () => {
     const seq = ++summarySeqRef.current
@@ -223,24 +239,20 @@ export default function PlaybackStatsPage() {
   ])
 
   const loadSettings = useCallback(async () => {
-    const seq = ++settingsSeqRef.current
-    setSettingsLoading(true)
+    const seq = ++settingsLoadSeqRef.current
+    setSettingsOperation('loading')
     setSettingsError('')
     try {
       const data = await api.getPlaybackStatsSettings()
-      if (seq === settingsSeqRef.current) {
-        setSettings(data)
-      }
+      if (seq === settingsLoadSeqRef.current) acceptSettings(data)
     } catch (err) {
-      if (seq === settingsSeqRef.current) {
+      if (seq === settingsLoadSeqRef.current) {
         setSettingsError(err instanceof Error ? err.message : '加载统计设置失败')
       }
     } finally {
-      if (seq === settingsSeqRef.current) {
-        setSettingsLoading(false)
-      }
+      if (seq === settingsLoadSeqRef.current) setSettingsOperation(null)
     }
-  }, [])
+  }, [acceptSettings])
 
   useEffect(() => {
     const tickChanged = refreshTick !== lastSummaryRefreshTickRef.current
@@ -258,10 +270,10 @@ export default function PlaybackStatsPage() {
   }, [tab, loadHistory, refreshTick])
 
   useEffect(() => {
-    if (tab === 'settings' && !settings) {
+    if (tab === 'settings' && !persistedSettings) {
       void loadSettings()
     }
-  }, [tab, settings, loadSettings])
+  }, [tab, persistedSettings, loadSettings])
 
   async function handleDeleteHistory(entry: PlaybackHistoryEntry) {
     const ok = await feedback.confirm({
@@ -281,52 +293,58 @@ export default function PlaybackStatsPage() {
   }
 
   async function handleSaveSettings() {
-    if (!settings) return
-    const seq = ++settingsSeqRef.current
-    setSavingSettings(true)
+    if (!persistedSettings || !draftSettings || settingsBusy || !hasUnsavedSettings) return
+    setSettingsOperation('saving')
     try {
-      const saved = await api.updatePlaybackStatsSettings({
-        Enabled: settings.Enabled,
-        RetentionDays: settings.RetentionDays,
-        IgnoreShortPlays: settings.IgnoreShortPlays,
-        MinDurationSecs: settings.MinDurationSecs,
-        IgnoredUserIds: settings.IgnoredUserIds,
-      })
-      if (seq === settingsSeqRef.current) {
-        setSettings(prev => (prev ? { ...prev, ...saved } : saved))
-      }
+      const saved = await api.updatePlaybackStatsSettings(draftSettings)
+      // The save response omits AvailableUsers.
+      acceptSettings({ ...persistedSettings, ...saved })
       feedback.toast.success('统计设置已保存')
       setRefreshTick(t => t + 1)
     } catch (err) {
       feedback.toast.error(err instanceof Error ? err.message : '保存设置失败')
     } finally {
-      setSavingSettings(false)
+      setSettingsOperation(null)
     }
   }
 
-  async function handleCleanup(mode: 'expired' | 'unknown_users') {
+  async function handleCleanup(mode: CleanupMode) {
+    if (!persistedSettings || settingsBusy || (mode === 'expired' && !canCleanExpired)) return
     const label = mode === 'expired' ? '过期播放记录' : '已删除用户的孤立记录'
-    const ok = await feedback.confirm({
-      title: `清理${label}`,
-      description: `确定立即清理${label}吗？清理后不可恢复。`,
-      confirmLabel: '确认清理',
-      danger: true,
-    })
-    if (!ok) return
-    setCleaningMode(mode)
+    const cutoff = expiredCleanupCutoff(persistedSettings, Date.now())
+    setSettingsOperation(mode)
     try {
+      const ok = await feedback.confirm({
+        title: `清理${label}`,
+        description: mode === 'expired'
+          ? `已保存的保留期限为 ${persistedSettings.RetentionDays} 天。按当前时间，将删除开始时间早于 ${cutoff}（UTC）的播放记录。实际截止时间按服务器执行时刻计算。清理后不可恢复。`
+          : `确定立即清理${label}吗？清理后不可恢复。`,
+        confirmLabel: '确认清理',
+        danger: true,
+      })
+      if (!ok) return
+      if (mode === 'expired') {
+        // The cleanup API accepts only a mode. Recheck the policy before deleting.
+        const current = await api.getPlaybackStatsSettings()
+        const currentCutoff = expiredCleanupCutoff(current, Date.now())
+        if (settingsDiffer(persistedSettings, current) || currentCutoff?.slice(0, 10) !== cutoff?.slice(0, 10)) {
+          acceptSettings(current)
+          feedback.toast.error('统计设置或截止日期已更改，本次未清理。请核对后重试。')
+          return
+        }
+      }
       const res = await api.cleanupPlaybackStats(mode)
       feedback.toast.success(`已清理 ${res.DeletedCount} 条记录`)
       setRefreshTick(t => t + 1)
     } catch (err) {
       feedback.toast.error(err instanceof Error ? err.message : '清理失败')
     } finally {
-      setCleaningMode(null)
+      setSettingsOperation(null)
     }
   }
 
   function toggleIgnoredUser(uid: string) {
-    setSettings(prev => {
+    setDraftSettings(prev => {
       if (!prev) return prev
       const exists = prev.IgnoredUserIds.includes(uid)
       return {
@@ -338,10 +356,23 @@ export default function PlaybackStatsPage() {
     })
   }
 
-  function handleRefreshCurrent() {
+  const refreshing = tab === 'overview' ? summaryLoading : tab === 'history' ? historyLoading : settingsLoading
+
+  async function handleRefreshCurrent() {
     if (tab === 'overview') void loadSummary()
     else if (tab === 'history') void loadHistory()
-    else void loadSettings()
+    else if (!settingsBusy) {
+      if (hasUnsavedSettings) {
+        const discard = await feedback.confirm({
+          title: '刷新统计设置',
+          description: '刷新将丢弃尚未保存的修改。确定继续吗？',
+          confirmLabel: '丢弃并刷新',
+          danger: true,
+        })
+        if (!discard) return
+      }
+      void loadSettings()
+    }
   }
 
   const directSharePct = useMemo(() => {
@@ -394,12 +425,12 @@ export default function PlaybackStatsPage() {
               variant="secondary"
               size="sm"
               onClick={handleRefreshCurrent}
-              disabled={summaryLoading || historyLoading || settingsLoading}
+              disabled={refreshing || (tab === 'settings' && settingsBusy)}
             >
               <RefreshCw
                 className={cn(
                   'h-3.5 w-3.5',
-                  (summaryLoading || historyLoading || settingsLoading) && 'animate-spin',
+                  refreshing && 'animate-spin',
                 )}
               />
               刷新
@@ -877,9 +908,9 @@ export default function PlaybackStatsPage() {
       {tab === 'settings' && (
         <>
           {settingsError && <AlertBanner tone="error">{settingsError}</AlertBanner>}
-          {settingsLoading && !settings ? (
+          {settingsLoading && !persistedSettings ? (
             <LoadingState label="正在加载统计设置..." />
-          ) : settings ? (
+          ) : persistedSettings && draftSettings ? (
             <div className="space-y-5">
               <SectionCard
                 title="采集与过滤规则"
@@ -889,7 +920,7 @@ export default function PlaybackStatsPage() {
                     variant="primary"
                     size="sm"
                     onClick={() => void handleSaveSettings()}
-                    disabled={savingSettings}
+                    disabled={settingsBusy || !hasUnsavedSettings}
                   >
                     <Save className="h-3.5 w-3.5" />
                     {savingSettings ? '保存中...' : '保存设置'}
@@ -900,10 +931,10 @@ export default function PlaybackStatsPage() {
                   <SwitchRow
                     label="启用播放统计采集"
                     hint="关闭后将立即结算当前活跃播放并停止记录新的播放流水（历史记录保留）"
-                    checked={settings.Enabled}
-                    disabled={savingSettings}
+                    checked={draftSettings.Enabled}
+                    disabled={settingsBusy}
                     onCheckedChange={checked =>
-                      setSettings(prev => (prev ? { ...prev, Enabled: checked } : prev))
+                      setDraftSettings(prev => (prev ? { ...prev, Enabled: checked } : prev))
                     }
                   />
 
@@ -916,10 +947,10 @@ export default function PlaybackStatsPage() {
                         min={0}
                         max={3650}
                         fallback={0}
-                        disabled={savingSettings}
-                        value={settings.RetentionDays}
+                        disabled={settingsBusy}
+                        value={draftSettings.RetentionDays}
                         onValueChange={value =>
-                          setSettings(prev => (prev ? { ...prev, RetentionDays: value } : prev))
+                          setDraftSettings(prev => (prev ? { ...prev, RetentionDays: value } : prev))
                         }
                         className="mt-1.5"
                       />
@@ -936,10 +967,10 @@ export default function PlaybackStatsPage() {
                         min={0}
                         max={3600}
                         fallback={0}
-                        disabled={savingSettings || !settings.IgnoreShortPlays}
-                        value={settings.MinDurationSecs}
+                        disabled={settingsBusy || !draftSettings.IgnoreShortPlays}
+                        value={draftSettings.MinDurationSecs}
                         onValueChange={value =>
-                          setSettings(prev => (prev ? { ...prev, MinDurationSecs: value } : prev))
+                          setDraftSettings(prev => (prev ? { ...prev, MinDurationSecs: value } : prev))
                         }
                         className="mt-1.5"
                       />
@@ -953,10 +984,10 @@ export default function PlaybackStatsPage() {
                     <SwitchRow
                       label="忽略短时间误点播放"
                       hint="过滤掉低于最短有效观看时长的播放记录，避免误点击影响排行榜与趋势"
-                      checked={settings.IgnoreShortPlays}
-                      disabled={savingSettings}
+                      checked={draftSettings.IgnoreShortPlays}
+                      disabled={settingsBusy}
                       onCheckedChange={checked =>
-                        setSettings(prev => (prev ? { ...prev, IgnoreShortPlays: checked } : prev))
+                        setDraftSettings(prev => (prev ? { ...prev, IgnoreShortPlays: checked } : prev))
                       }
                     />
                   </div>
@@ -970,17 +1001,17 @@ export default function PlaybackStatsPage() {
                 <p className="mb-3 text-xs text-ink-muted">
                   勾选的用户将不计入排行榜、每日趋势与活跃热力图（对应 Emby PlaybackReporting 的排除列表，保存设置后生效）。
                 </p>
-                {(settings.AvailableUsers ?? []).length === 0 ? (
+                {(persistedSettings.AvailableUsers ?? []).length === 0 ? (
                   <EmptyState icon={<Users className="h-6 w-6" />} title="暂无可选用户" />
                 ) : (
                   <div className="flex flex-wrap gap-2">
-                    {(settings.AvailableUsers ?? []).map(u => {
-                      const excluded = settings.IgnoredUserIds.includes(u.Id)
+                    {(persistedSettings.AvailableUsers ?? []).map(u => {
+                      const excluded = draftSettings.IgnoredUserIds.includes(u.Id)
                       return (
                         <button
                           key={u.Id}
                           type="button"
-                          disabled={savingSettings}
+                          disabled={settingsBusy}
                           onClick={() => toggleIgnoredUser(u.Id)}
                           className={cn(
                             'rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50',
@@ -1003,22 +1034,29 @@ export default function PlaybackStatsPage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={cleaningMode !== null}
+                    disabled={!canCleanExpired}
                     onClick={() => void handleCleanup('expired')}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    {cleaningMode === 'expired' ? '清理中...' : '立即清理过期记录'}
+                    {settingsOperation === 'expired' ? '清理中...' : '立即清理过期记录'}
                   </Button>
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={cleaningMode !== null}
+                    disabled={settingsBusy}
                     onClick={() => void handleCleanup('unknown_users')}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    {cleaningMode === 'unknown_users' ? '清理中...' : '清理已删除用户记录'}
+                    {settingsOperation === 'unknown_users' ? '清理中...' : '清理已删除用户记录'}
                   </Button>
                 </div>
+                {hasUnsavedSettings ? (
+                  <p className="mt-2 text-xs text-ink-muted" role="status">
+                    统计设置有未保存的修改。请先保存保留天数及其他设置，再清理过期记录。
+                  </p>
+                ) : persistedSettings.RetentionDays === 0 ? (
+                  <p className="mt-2 text-xs text-ink-muted">当前设置为永久保留，没有过期记录可清理。</p>
+                ) : null}
               </SectionCard>
             </div>
           ) : null}

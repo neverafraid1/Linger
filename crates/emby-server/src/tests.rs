@@ -1863,6 +1863,225 @@ pub(super) async fn seed_mount_test_library_and_movies(
     Ok(library_id)
 }
 
+struct SubtitleTestMovie {
+    library_id: i64,
+    version_id: i64,
+    path: PathBuf,
+    originals: Vec<serde_json::Value>,
+}
+
+impl SubtitleTestMovie {
+    async fn seed(state: &AppState, root: &Path) -> anyhow::Result<Self> {
+        let path = root.join("Quiet Lake (2024).mkv");
+        let library_id = seed_mount_test_library_and_movies(
+            &state.db,
+            root,
+            &json!({}),
+            std::slice::from_ref(&path),
+        )
+        .await?;
+        let version_id =
+            items::get_by_path_in_library(&state.db, library_id, &path.to_string_lossy())
+                .await?
+                .unwrap()
+                .id;
+        let dir = state
+            .config
+            .data_dir
+            .join("subtitles")
+            .join(version_id.to_string());
+        tokio::fs::create_dir_all(&dir).await?;
+        let mut originals = vec![json!({"Type": "Video", "Index": 0, "Codec": "hevc"})];
+        for (index, name) in [(1, "uploaded.srt"), (4, "downloaded.srt")] {
+            let file = dir.join(name);
+            tokio::fs::write(&file, format!("1\n00:00:01,000 --> 00:00:02,000\n{name}\n")).await?;
+            let mut stream = json!({
+                "Type": "Subtitle", "Index": index, "IsExternal": true, "Codec": "srt",
+                "DisplayTitle": name, "Path": file, "Language": "eng", "IsForced": true,
+            });
+            if name == "downloaded.srt" {
+                stream["LinlangManaged"] = json!(true);
+            }
+            originals.push(stream);
+        }
+        items::edit_media_streams(&state.db, version_id, |streams| {
+            streams.clone_from(&originals);
+            Ok(())
+        })
+        .await?;
+        Ok(Self {
+            library_id,
+            version_id,
+            path,
+            originals,
+        })
+    }
+
+    async fn assert_preserved(
+        &self,
+        state: &AppState,
+        video: &Path,
+        sibling: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        let row =
+            items::get_by_path_in_library(&state.db, self.library_id, &video.to_string_lossy())
+                .await?
+                .unwrap();
+        assert_eq!(row.id, self.version_id);
+        let streams = row.media_streams.as_array().unwrap();
+        assert_eq!(
+            streams.len(),
+            self.originals.len() + usize::from(sibling.is_some())
+        );
+        assert!(streams.starts_with(&self.originals));
+        for stream in &self.originals[1..] {
+            let path = Path::new(stream["Path"].as_str().unwrap());
+            let name = stream["DisplayTitle"].as_str().unwrap();
+            assert_eq!(
+                tokio::fs::read_to_string(path).await?,
+                format!("1\n00:00:01,000 --> 00:00:02,000\n{name}\n")
+            );
+        }
+        if let Some(sibling) = sibling {
+            let added = streams.last().unwrap();
+            assert_eq!(added["Path"], json!(sibling));
+            assert_eq!(added["IsExternal"], true);
+            assert_eq!(added["Type"], "Subtitle");
+            assert_eq!(added["Language"], "fr");
+            assert!(added.get("LinlangManaged").is_none());
+        }
+        let indices: HashSet<_> = streams
+            .iter()
+            .map(|s| s["Index"].as_i64().unwrap())
+            .collect();
+        assert_eq!(indices.len(), streams.len());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subtitles()
+-> anyhow::Result<()> {
+    let (temp, state) = mount_test_state().await?;
+    let movie = SubtitleTestMovie::seed(&state, &temp.path().join("Movies")).await?;
+    let library = Some(movie.library_id);
+    run_library_scan(&state, library, None, true, false, None, None).await?;
+    movie.assert_preserved(&state, &movie.path, None).await?;
+
+    let sibling = movie.path.with_extension("fr.srt");
+    tokio::fs::write(&sibling, b"1\n00:00:01,000 --> 00:00:02,000\nBonjour\n").await?;
+    run_library_scan(&state, library, None, true, false, None, None).await?;
+    movie
+        .assert_preserved(&state, &movie.path, Some(&sibling))
+        .await?;
+
+    let before = items::get_by_id(&state.db, movie.version_id)
+        .await?
+        .unwrap();
+    run_library_scan(&state, library, None, true, false, None, None).await?;
+    let after = items::get_by_id(&state.db, movie.version_id)
+        .await?
+        .unwrap();
+    assert_eq!(before.date_modified, after.date_modified);
+    assert_eq!(before.media_streams, after.media_streams);
+
+    tokio::fs::remove_file(&sibling).await?;
+    run_library_scan(&state, library, None, true, false, None, None).await?;
+    movie.assert_preserved(&state, &movie.path, None).await?;
+    libraries::delete(&state.db, movie.library_id).await?;
+    Ok(())
+}
+
+async fn watch_movie_rename(movie: &SubtitleTestMovie, to: &Path) -> anyhow::Result<FsEvent> {
+    use emby_scanner::watcher::{FsWatcherManager, WatcherConfig, run_debounce_loop};
+
+    let (watcher_tx, watcher_rx) = mpsc::channel(32);
+    let (tx, mut rx) = mpsc::channel(32);
+    let mut watcher = FsWatcherManager::new(
+        WatcherConfig {
+            poll_interval_secs: 0,
+        },
+        watcher_tx,
+    );
+    let root = movie.path.parent().unwrap().to_owned();
+    watcher
+        .watch_library_async(movie.library_id, vec![root])
+        .await;
+    let task = tokio::spawn(run_debounce_loop(
+        mpsc::channel(1).1,
+        watcher_rx,
+        tx,
+        Duration::from_millis(150),
+        32,
+    ));
+    tokio::fs::rename(&movie.path, to).await?;
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Native watcher stopped before delivering the move"))?;
+    drop(watcher);
+    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    assert!(rx.recv().await.is_none(), "unexpected extra native event");
+    Ok(event)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL 18 test database and native filesystem events"]
+async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> anyhow::Result<()> {
+    let (temp, state) = mount_test_state().await?;
+    let root = temp.path().join("Movies");
+    let movie = SubtitleTestMovie::seed(&state, &root).await?;
+    let to = root.join("Renamed (2024).mkv");
+    let event = watch_movie_rename(&movie, &to).await?;
+    assert_eq!(event.library_id, Some(movie.library_id));
+    assert_eq!(event.path, to);
+    let emby_core::state::FsEventKind::Renamed { from } = &event.kind else {
+        anyhow::bail!("Expected one atomic rename, got {event:?}");
+    };
+    assert_eq!(from, &movie.path);
+
+    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let (del_tx, mut del_rx) = mpsc::channel(8);
+    let mut retries = std::collections::VecDeque::new();
+    let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+    handle_renamed_fs_event(
+        &state,
+        movie.library_id,
+        from,
+        &event.path,
+        &pending,
+        &tokio::sync::Notify::new(),
+        &del_tx,
+        &mut retries,
+        &protection,
+        &mut std::time::Instant::now(),
+    )
+    .await;
+    assert!(retries.is_empty() && del_rx.try_recv().is_err());
+    movie.assert_preserved(&state, &to, None).await?;
+    let request = take_scan_request(&pending).await.unwrap();
+    assert_eq!(request.library_id, Some(movie.library_id));
+    let paths = request.incremental_paths.unwrap();
+    assert!(paths.contains(&to));
+    run_library_scan(
+        &state,
+        request.library_id,
+        Some(&paths),
+        true,
+        false,
+        None,
+        Some(&protection),
+    )
+    .await?;
+    movie.assert_preserved(&state, &to, None).await?;
+    let old =
+        items::get_by_path_in_library(&state.db, movie.library_id, &movie.path.to_string_lossy())
+            .await?;
+    assert!(old.is_none());
+    libraries::delete(&state.db, movie.library_id).await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn full_scan_blocks_reconcile_when_mount_becomes_empty() -> anyhow::Result<()> {

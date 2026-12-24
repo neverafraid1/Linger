@@ -42,8 +42,9 @@ import {
 import { Field, Input } from '../components/ui/input'
 import { SwitchRow } from '../components/ui/switch'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, SectionCard } from '../components/ui/primitives'
-import { getCachedView, invalidateViewCache, setCachedView } from '../lib/viewCache'
+import { deleteCachedView, getCachedView, invalidateViewCache, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
+import { applyLibraryPathChange, libraryFolderState, type LibraryPathChange } from './librariesPathLogic'
 
 const LIBRARIES_CACHE_KEY = 'page:libraries'
 const IMPORT_JOBS_CACHE_KEY = 'page:libraries:jobs'
@@ -225,44 +226,117 @@ function FileBrowser({
   )
 }
 
-function mediaPathInfos(library: Library): MediaPathInfo[] {
-  const configured = library.LibraryOptions?.PathInfos || []
-  return (library.Locations || []).map(path => {
-    const matched = configured.find(info => info.Path === path)
-    return {
-      Path: path,
-      NetworkPath: matched?.NetworkPath,
+function FolderEditor({
+  entry,
+  busy,
+  onCancel,
+  onSave,
+  onRemove,
+}: {
+  entry: MediaPathInfo
+  busy: boolean
+  onCancel: () => void
+  onSave: (patch: Omit<MediaPathInfo, 'Path'>) => void
+  onRemove: () => void
+}) {
+  const [originalNetworkPath] = useState(entry.NetworkPath ?? '')
+  const [editNetworkPath, setEditNetworkPath] = useState(originalNetworkPath)
+  const networkPathChanged = originalNetworkPath !== (entry.NetworkPath ?? '')
+  const [editUsername, setEditUsername] = useState('')
+  const [editPassword, setEditPassword] = useState('')
+  const [clearCredentials, setClearCredentials] = useState(false)
+
+  function save() {
+    const patch: Omit<MediaPathInfo, 'Path'> = { NetworkPath: editNetworkPath }
+    if (clearCredentials) {
+      patch.Username = ''
+      patch.Password = ''
+    } else {
+      if (editUsername.trim()) patch.Username = editUsername.trim()
+      if (editPassword) patch.Password = editPassword
     }
-  })
+    onSave(patch)
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="font-mono text-xs text-ink break-all">{entry.Path}</div>
+      {networkPathChanged && (
+        <AlertBanner tone="error">网络路径已更新，请取消后重新编辑此目录。</AlertBanner>
+      )}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <Field label="网络路径">
+          <Input disabled={busy} value={editNetworkPath} onChange={e => setEditNetworkPath(e.target.value)} placeholder="可选" />
+        </Field>
+        <Field label="用户名">
+          <Input
+            value={editUsername}
+            onChange={e => setEditUsername(e.target.value)}
+            disabled={busy || clearCredentials}
+            placeholder="留空保留原用户名"
+            autoComplete="off"
+          />
+        </Field>
+        <Field label="密码">
+          <Input
+            type="password"
+            value={editPassword}
+            onChange={e => setEditPassword(e.target.value)}
+            disabled={busy || clearCredentials}
+            placeholder="留空保留原密码"
+            autoComplete="new-password"
+          />
+        </Field>
+      </div>
+      <SwitchRow
+        label="保存时清除已存的用户名和密码"
+        danger
+        checked={clearCredentials}
+        onCheckedChange={setClearCredentials}
+        disabled={busy}
+      />
+      <div className="flex justify-end gap-1.5">
+        <Button variant="ghost" size="sm" disabled={busy} className="mr-auto text-danger" onClick={onRemove}>
+          <Trash2 className="h-3.5 w-3.5" />
+          移除
+        </Button>
+        <Button variant="ghost" size="sm" disabled={busy} onClick={onCancel}>取消</Button>
+        <Button variant="primary" size="sm" disabled={busy || networkPathChanged} onClick={save}>
+          <Check className="h-3.5 w-3.5" />
+          保存
+        </Button>
+      </div>
+    </div>
+  )
 }
 
 function LibraryFoldersModal({
   library,
+  refreshing,
   onClose,
   onChanged,
 }: {
   library: Library
+  refreshing: boolean
   onClose: () => void
-  onChanged: () => void
+  onChanged: (change: LibraryPathChange) => void
 }) {
   const { confirm, toast } = useFeedback()
-  const [entries, setEntries] = useState<MediaPathInfo[]>(() => mediaPathInfos(library))
+  const [editingPath, setEditingPath] = useState<string | null>(null)
+  const { entries, editingEntry } = libraryFolderState(library, editingPath)
   const [newPath, setNewPath] = useState('')
   const [newNetworkPath, setNewNetworkPath] = useState('')
   const [newUsername, setNewUsername] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [showBrowser, setShowBrowser] = useState(false)
-  const [editingIndex, setEditingIndex] = useState<number | null>(null)
-  const [editNetworkPath, setEditNetworkPath] = useState('')
-  const [editUsername, setEditUsername] = useState('')
-  const [editPassword, setEditPassword] = useState('')
-  const [clearCredentials, setClearCredentials] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const busy = saving || refreshing
   const [error, setError] = useState('')
 
+  // The path-keyed row owns the draft. Forget its selection too if a refresh drops it.
   useEffect(() => {
-    setEntries(mediaPathInfos(library))
-  }, [library])
+    if (!editingEntry) setEditingPath(null)
+  }, [editingEntry])
 
   async function handleAdd() {
     const path = newPath.trim()
@@ -270,7 +344,11 @@ function LibraryFoldersModal({
       setError('请选择媒体目录')
       return
     }
-    setBusy(true)
+    if (entries.some(entry => entry.Path === path)) {
+      setError('该目录已存在')
+      return
+    }
+    setSaving(true)
     setError('')
     try {
       const info: MediaPathInfo = { Path: path }
@@ -278,46 +356,36 @@ function LibraryFoldersModal({
       if (newUsername.trim()) info.Username = newUsername.trim()
       if (newPassword) info.Password = newPassword
       await api.addLibraryPath(library.Id, info, true)
-      setEntries(current => [...current, { Path: info.Path, NetworkPath: info.NetworkPath }])
+      onChanged({ type: 'add', info })
       setNewPath('')
       setNewNetworkPath('')
       setNewUsername('')
       setNewPassword('')
       toast.success('目录已添加')
-      onChanged()
     } catch (err) {
       setError(err instanceof Error ? err.message : '添加文件夹失败')
     } finally {
-      setBusy(false)
+      setSaving(false)
     }
   }
 
-  async function handleUpdate(index: number) {
-    const entry = entries[index]
-    setBusy(true)
+  async function handleUpdate(patch: Omit<MediaPathInfo, 'Path'>) {
+    if (!editingEntry) {
+      setEditingPath(null)
+      return
+    }
+    setSaving(true)
     setError('')
     try {
-      const info: MediaPathInfo = { Path: entry.Path, NetworkPath: editNetworkPath }
-      if (clearCredentials) {
-        info.Username = ''
-        info.Password = ''
-      } else {
-        if (editUsername.trim()) info.Username = editUsername.trim()
-        if (editPassword) info.Password = editPassword
-      }
+      const info = { ...patch, Path: editingEntry.Path }
       await api.updateLibraryPath(library.Id, info)
-      setEntries(current =>
-        current.map((value, currentIndex) =>
-          currentIndex === index ? { Path: value.Path, NetworkPath: editNetworkPath } : value,
-        ),
-      )
-      setEditingIndex(null)
+      onChanged({ type: 'update', info })
+      setEditingPath(null)
       toast.success('目录配置已更新')
-      onChanged()
     } catch (err) {
       setError(err instanceof Error ? err.message : '更新失败')
     } finally {
-      setBusy(false)
+      setSaving(false)
     }
   }
 
@@ -329,23 +397,22 @@ function LibraryFoldersModal({
       danger: true,
     })
     if (!ok) return
-    setBusy(true)
+    setSaving(true)
     setError('')
     try {
       await api.removeLibraryPath(library.Id, entry.Path, true)
-      setEntries(current => current.filter(value => value.Path !== entry.Path))
+      onChanged({ type: 'remove', path: entry.Path })
       toast.success('目录已移除')
-      onChanged()
     } catch (err) {
       setError(err instanceof Error ? err.message : '移除失败')
     } finally {
-      setBusy(false)
+      setSaving(false)
     }
   }
 
   return (
     <>
-      <Dialog open onOpenChange={open => { if (!open && !busy) onClose() }}>
+      <Dialog open onOpenChange={open => { if (!open && !saving) onClose() }}>
         <DialogContent className="w-[min(680px,calc(100vw-32px))] h-[min(620px,86vh)] p-0 flex flex-col overflow-hidden">
           <div className="px-6 pt-5 pb-4 border-b border-line shrink-0">
             <DialogHeader className="mb-0">
@@ -360,50 +427,16 @@ function LibraryFoldersModal({
             {entries.length === 0 ? (
               <div className="p-5 text-center text-xs text-ink-faint">暂无目录</div>
             ) : (
-              entries.map((entry, index) => (
-                <div key={`${entry.Path}-${index}`} className="p-3.5">
-                  {editingIndex === index ? (
-                    <div className="space-y-3">
-                      <div className="font-mono text-xs text-ink break-all">{entry.Path}</div>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                        <Field label="网络路径">
-                          <Input value={editNetworkPath} onChange={e => setEditNetworkPath(e.target.value)} placeholder="可选" />
-                        </Field>
-                        <Field label="用户名">
-                          <Input
-                            value={editUsername}
-                            onChange={e => setEditUsername(e.target.value)}
-                            disabled={busy || clearCredentials}
-                            placeholder="留空保留原用户名"
-                            autoComplete="off"
-                          />
-                        </Field>
-                        <Field label="密码">
-                          <Input
-                            type="password"
-                            value={editPassword}
-                            onChange={e => setEditPassword(e.target.value)}
-                            disabled={busy || clearCredentials}
-                            placeholder="留空保留原密码"
-                            autoComplete="new-password"
-                          />
-                        </Field>
-                      </div>
-                      <SwitchRow
-                        label="保存时清除已存的用户名和密码"
-                        danger
-                        checked={clearCredentials}
-                        onCheckedChange={setClearCredentials}
-                        disabled={busy}
-                      />
-                      <div className="flex justify-end gap-1.5">
-                        <Button variant="ghost" size="sm" disabled={busy} onClick={() => setEditingIndex(null)}>取消</Button>
-                        <Button variant="primary" size="sm" disabled={busy} onClick={() => void handleUpdate(index)}>
-                          <Check className="h-3.5 w-3.5" />
-                          保存
-                        </Button>
-                      </div>
-                    </div>
+              entries.map(entry => (
+                <div key={entry.Path} className="p-3.5">
+                  {editingPath === entry.Path ? (
+                    <FolderEditor
+                      entry={entry}
+                      busy={busy}
+                      onCancel={() => setEditingPath(null)}
+                      onSave={patch => void handleUpdate(patch)}
+                      onRemove={() => void handleRemove(entry)}
+                    />
                   ) : (
                     <div className="flex items-center justify-between gap-3">
                       <div className="min-w-0">
@@ -418,13 +451,7 @@ function LibraryFoldersModal({
                           size="icon-sm"
                           title="编辑网络路径"
                           disabled={busy}
-                          onClick={() => {
-                            setEditingIndex(index)
-                            setEditNetworkPath(entry.NetworkPath || '')
-                            setEditUsername('')
-                            setEditPassword('')
-                            setClearCredentials(false)
-                          }}
+                          onClick={() => setEditingPath(entry.Path)}
                         >
                           <Pencil className="h-3.5 w-3.5" />
                         </Button>
@@ -450,6 +477,7 @@ function LibraryFoldersModal({
             <div className="text-[13px] font-semibold text-ink">添加目录</div>
             <div className="flex gap-2">
               <Input
+                disabled={busy}
                 value={newPath}
                 onChange={e => setNewPath(e.target.value)}
                 placeholder="/media/movies"
@@ -462,13 +490,13 @@ function LibraryFoldersModal({
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <Field label="网络路径">
-                <Input value={newNetworkPath} onChange={e => setNewNetworkPath(e.target.value)} placeholder="可选" />
+                <Input disabled={busy} value={newNetworkPath} onChange={e => setNewNetworkPath(e.target.value)} placeholder="可选" />
               </Field>
               <Field label="用户名">
-                <Input value={newUsername} onChange={e => setNewUsername(e.target.value)} autoComplete="username" />
+                <Input disabled={busy} value={newUsername} onChange={e => setNewUsername(e.target.value)} autoComplete="username" />
               </Field>
               <Field label="密码">
-                <Input type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} autoComplete="new-password" />
+                <Input disabled={busy} type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} autoComplete="new-password" />
               </Field>
             </div>
           </div>
@@ -476,7 +504,7 @@ function LibraryFoldersModal({
           </div>
 
           <DialogFooter className="mt-0 border-t border-line bg-surface px-6 py-3.5 shrink-0">
-            <Button variant="ghost" onClick={onClose}>关闭</Button>
+            <Button variant="ghost" disabled={saving} onClick={onClose}>关闭</Button>
             <Button variant="primary" disabled={busy} onClick={() => void handleAdd()}>
               <Plus className="h-4 w-4" />
               添加目录
@@ -647,19 +675,44 @@ function CreateLibraryModal({
   )
 }
 
+type LibraryEditor =
+  | { kind: 'folders'; id: string }
+  | { kind: 'options'; id: string; original?: LibraryOptions; draft: LibraryOptions }
+
+function libraryOptionsDraft(library: Library): LibraryOptions {
+  return {
+    ...DEFAULT_LIBRARY_OPTIONS,
+    ContentType: library.CollectionType,
+    ...(library.LibraryOptions || {}),
+    TypeOptions:
+      library.LibraryOptions?.TypeOptions?.length
+        ? library.LibraryOptions.TypeOptions
+        : DEFAULT_TYPE_OPTIONS[library.CollectionType] || [],
+    PathInfos: library.LibraryOptions?.PathInfos || library.Locations?.map(p => ({ Path: p })) || [],
+    IgnoreFileExtensions: library.LibraryOptions?.IgnoreFileExtensions || [],
+    MetadataSavers: library.LibraryOptions?.MetadataSavers || [],
+    DisabledLocalMetadataReaders: library.LibraryOptions?.DisabledLocalMetadataReaders || [],
+    LocalMetadataReaderOrder: library.LibraryOptions?.LocalMetadataReaderOrder || [],
+    DisabledSubtitleFetchers: library.LibraryOptions?.DisabledSubtitleFetchers || [],
+    SubtitleFetcherOrder: library.LibraryOptions?.SubtitleFetcherOrder || [],
+    SubtitleDownloadLanguages: library.LibraryOptions?.SubtitleDownloadLanguages || [],
+  }
+}
+
 export default function LibrariesPage() {
   const { toast, confirm, prompt } = useFeedback()
   const cachedLibraries = getCachedView<Library[]>(LIBRARIES_CACHE_KEY)
   const [libraries, setLibraries] = useState<Library[]>(() => cachedLibraries || [])
   const [importJobs, setImportJobs] = useState<EmbyImportJob[]>(() => getCachedView<EmbyImportJob[]>(IMPORT_JOBS_CACHE_KEY) || [])
-  const [loading, setLoading] = useState(!cachedLibraries)
-  const [hasLoaded, setHasLoaded] = useState(Boolean(cachedLibraries))
+  const [loading, setLoading] = useState(true)
+  const [hasLoaded, setHasLoaded] = useState(false)
+  const librariesSeqRef = useRef(0)
   const [scanning, setScanning] = useState(false)
   const [scanningLibraryId, setScanningLibraryId] = useState<string | null>(null)
   const navigate = useNavigate()
   const [showCreate, setShowCreate] = useState(false)
-  const [foldersLib, setFoldersLib] = useState<Library | null>(null)
-  const [editingLib, setEditingLib] = useState<Library | null>(null)
+  const [editor, setEditor] = useState<LibraryEditor | null>(null)
+  const selectedLibrary = libraries.find(lib => lib.Id === editor?.id)
   const [savingOptions, setSavingOptions] = useState(false)
   const [error, setError] = useState('')
   const coverInputs = useRef<Record<string, HTMLInputElement | null>>({})
@@ -668,19 +721,33 @@ export default function LibrariesPage() {
     invalidateViewCache(['page:enhancements', 'page:media:', 'page:home', 'page:metadata:', 'page:dashboard'])
   }, [])
 
-  const loadLibraries = useCallback(() => {
+  const loadLibraries = useCallback(async () => {
+    const seq = ++librariesSeqRef.current
     setLoading(true)
     setError('')
-    api.getLibraries()
-      .then(r => {
-        const list = r.Items as Library[]
-        setLibraries(list)
-        setCachedView(LIBRARIES_CACHE_KEY, list)
-        setHasLoaded(true)
-      })
-      .catch(err => setError(err instanceof Error ? err.message : '媒体库加载失败'))
-      .finally(() => setLoading(false))
+    try {
+      const { Items } = await api.getLibraries()
+      if (seq !== librariesSeqRef.current) return
+      setLibraries(Items)
+      setCachedView(LIBRARIES_CACHE_KEY, Items)
+      setHasLoaded(true)
+      setEditor(current => current && Items.some(lib => lib.Id === current.id) ? current : null)
+    } catch (err) {
+      if (seq === librariesSeqRef.current) {
+        setError(err instanceof Error ? err.message : '媒体库加载失败')
+      }
+    } finally {
+      if (seq === librariesSeqRef.current) setLoading(false)
+    }
   }, [])
+
+  function commitLibraryChange(id: string, update: (library: Library) => Library) {
+    // Keep successful writes even if reconciliation fails. The new GET supersedes older reads.
+    setLibraries(current => current.map(lib => lib.Id === id ? update(lib) : lib))
+    deleteCachedView(LIBRARIES_CACHE_KEY)
+    invalidateLibraryRelatedCaches()
+    void loadLibraries()
+  }
 
   const hasActiveLibraryImport = importJobs.some(
     job => isLibraryMigrationJob(job) && (job.State === 'Queued' || job.State === 'Running'),
@@ -712,8 +779,9 @@ export default function LibrariesPage() {
   )
 
   useEffect(() => {
-    loadLibraries()
+    void loadLibraries()
     void loadImportJobs(true)
+    return () => { librariesSeqRef.current++ }
   }, [loadLibraries, loadImportJobs])
 
   useEffect(() => {
@@ -828,14 +896,17 @@ export default function LibrariesPage() {
   }
 
   async function handleSaveOptions(opts: LibraryOptions) {
-    if (!editingLib) return
+    if (editor?.kind !== 'options' || !selectedLibrary || savingOptions || loading) return
+    if (JSON.stringify(editor.original) !== JSON.stringify(selectedLibrary.LibraryOptions)) {
+      toast.error('媒体库设置已更新，请重新打开设置后再保存')
+      return
+    }
     setSavingOptions(true)
     try {
-      await api.updateLibraryOptions(editingLib.Id, opts)
-      invalidateLibraryRelatedCaches()
-      setEditingLib(null)
+      await api.updateLibraryOptions(editor.id, opts)
+      commitLibraryChange(editor.id, lib => ({ ...lib, LibraryOptions: opts }))
+      setEditor(null)
       toast.success('媒体库设置已保存')
-      loadLibraries()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存失败')
     } finally {
@@ -896,11 +967,18 @@ export default function LibrariesPage() {
         }
       />
 
-      {error && <AlertBanner tone="error">{error}</AlertBanner>}
+      {error && (
+        <AlertBanner
+          tone="error"
+          action={!hasLoaded && <Button size="sm" onClick={() => void loadLibraries()}>重试</Button>}
+        >
+          {error}
+        </AlertBanner>
+      )}
 
       <ImportJobsPanel jobs={importJobs} onDismiss={job => void handleDismissImportJob(job)} />
 
-      {loading && !hasLoaded ? (
+      {loading && !hasLoaded && !cachedLibraries ? (
         <LoadingState />
       ) : libraries.length === 0 ? (
         <Card>
@@ -979,11 +1057,26 @@ export default function LibrariesPage() {
                     <RefreshCw className={cn('h-3.5 w-3.5', scanningLibraryId === lib.Id && 'animate-spin')} />
                     扫描
                   </Button>
-                  <Button variant="secondary" size="sm" onClick={() => setFoldersLib(lib)}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={!hasLoaded || loading || savingOptions}
+                    onClick={() => setEditor({ kind: 'folders', id: lib.Id })}
+                  >
                     <FolderCog className="h-3.5 w-3.5" />
                     目录
                   </Button>
-                  <Button variant="secondary" size="sm" onClick={() => setEditingLib(lib)}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={!hasLoaded || loading || savingOptions}
+                    onClick={() => setEditor({
+                      kind: 'options',
+                      id: lib.Id,
+                      original: lib.LibraryOptions,
+                      draft: libraryOptionsDraft(lib),
+                    })}
+                  >
                     <Settings2 className="h-3.5 w-3.5" />
                     设置
                   </Button>
@@ -1032,43 +1125,26 @@ export default function LibrariesPage() {
         />
       )}
 
-      {foldersLib && (
+      {editor?.kind === 'folders' && selectedLibrary && (
         <LibraryFoldersModal
-          library={foldersLib}
-          onClose={() => setFoldersLib(null)}
-          onChanged={() => {
-            invalidateLibraryRelatedCaches()
-            loadLibraries()
-          }}
+          key={editor.id}
+          library={selectedLibrary}
+          refreshing={loading}
+          onClose={() => setEditor(null)}
+          onChanged={change => commitLibraryChange(editor.id, lib => applyLibraryPathChange(lib, change))}
         />
       )}
 
-      {editingLib && (
+      {editor?.kind === 'options' && selectedLibrary && (
         <LibraryOptionsEditor
-          key={editingLib.Id}
-          libraryName={editingLib.Name}
-          collectionType={editingLib.CollectionType}
-          options={{
-            ...DEFAULT_LIBRARY_OPTIONS,
-            ContentType: editingLib.CollectionType,
-            ...(editingLib.LibraryOptions || {}),
-            TypeOptions:
-              editingLib.LibraryOptions?.TypeOptions?.length
-                ? editingLib.LibraryOptions.TypeOptions
-                : DEFAULT_TYPE_OPTIONS[editingLib.CollectionType] || [],
-            PathInfos: editingLib.LibraryOptions?.PathInfos || editingLib.Locations?.map(p => ({ Path: p })) || [],
-            IgnoreFileExtensions: editingLib.LibraryOptions?.IgnoreFileExtensions || [],
-            MetadataSavers: editingLib.LibraryOptions?.MetadataSavers || [],
-            DisabledLocalMetadataReaders: editingLib.LibraryOptions?.DisabledLocalMetadataReaders || [],
-            LocalMetadataReaderOrder: editingLib.LibraryOptions?.LocalMetadataReaderOrder || [],
-            DisabledSubtitleFetchers: editingLib.LibraryOptions?.DisabledSubtitleFetchers || [],
-            SubtitleFetcherOrder: editingLib.LibraryOptions?.SubtitleFetcherOrder || [],
-            SubtitleDownloadLanguages: editingLib.LibraryOptions?.SubtitleDownloadLanguages || [],
-          }}
-          onChange={opts => setEditingLib({ ...editingLib, LibraryOptions: opts })}
-          onClose={() => setEditingLib(null)}
+          key={editor.id}
+          libraryName={selectedLibrary.Name}
+          collectionType={selectedLibrary.CollectionType}
+          options={editor.draft}
+          onChange={draft => setEditor({ ...editor, draft })}
+          onClose={() => setEditor(null)}
           onSave={handleSaveOptions}
-          saving={savingOptions}
+          saving={savingOptions || loading}
         />
       )}
     </div>

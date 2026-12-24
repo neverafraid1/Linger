@@ -8,9 +8,9 @@ use tracing::{debug, info, warn};
 
 use super::{
     LibraryScan, MAX_LIBRARY_CHANGED_ITEM_IDS, ResolvedTvHierarchy, ScanChanges,
-    TvScanHierarchyCache, build_external_subtitle_streams, existing_external_subtitles_differ,
-    existing_item_needs_metadata_refresh, invalidate_version_media_info, probe_metadata,
-    remove_deleted_media_cache, resolve_tv_episode_hierarchy,
+    TvScanHierarchyCache, build_external_subtitle_streams, existing_item_needs_metadata_refresh,
+    invalidate_version_media_info, probe_metadata, remove_deleted_media_cache,
+    resolve_tv_episode_hierarchy,
 };
 use crate::media_parser::*;
 use crate::metadata_queue::*;
@@ -219,7 +219,6 @@ impl ScanIngestion {
             }
             if content_changed {
                 invalidate_version_media_info(state, existing.id, &discovered.media_path).await?;
-                existing.media_streams = json!([]);
                 existing.size = Some(0);
                 info!(
                     item_id = %existing.id,
@@ -253,7 +252,6 @@ impl ScanIngestion {
             return Ok(false);
         }
         invalidate_version_media_info(state, existing.id, &discovered.media_path).await?;
-        existing.media_streams = json!([]);
         info!(
             item_id = %existing.id,
             path = %discovered.media_path.display(),
@@ -275,13 +273,12 @@ impl ScanIngestion {
     ) -> anyhow::Result<()> {
         let state = &scan.state;
         let opts = &scan.opts;
-        // Synchronize sibling external subtitle additions/removals for
-        // already-indexed media without disturbing embedded streams.
-        let desired_external_subtitles =
-            build_external_subtitle_streams(&discovered.subtitle_paths, file_stem);
-        if existing_external_subtitles_differ(&existing.media_streams, &desired_external_subtitles)
-            && items::sync_external_subtitles(&state.db, existing.id, &desired_external_subtitles)
-                .await?
+        // Technical invalidation retains external streams in the database.
+        // Compare the original projection even when the media content changed.
+        let siblings = build_external_subtitle_streams(&discovered.subtitle_paths, file_stem);
+        if existing
+            .sync_external_subtitles(&state.db, &siblings, &scan.managed_subtitles_dir)
+            .await?
         {
             self.changes.updated_count += 1;
             if self.changes.updated_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {

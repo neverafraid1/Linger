@@ -420,6 +420,7 @@ pub(crate) async fn start_fs_watcher(
 ) -> JoinHandle<()> {
     let debounce_secs = emby_core::config::DEFAULT_FS_WATCHER_DEBOUNCE_SECS;
     let fs_event_buffer = emby_core::config::DEFAULT_FS_WATCHER_CHANNEL_BUFFER;
+    let (watcher_tx, watcher_rx) = mpsc::channel(fs_event_buffer.max(1));
     let (debounced_tx, mut debounced_rx) = mpsc::channel::<FsEvent>(fs_event_buffer.max(1));
     let (deleted_media_tx, deleted_media_rx) =
         mpsc::channel::<DeletedMediaEvent>(fs_event_buffer.max(1));
@@ -430,6 +431,7 @@ pub(crate) async fn start_fs_watcher(
     tokio::spawn(async move {
         emby_scanner::watcher::run_debounce_loop(
             fs_event_rx,
+            watcher_rx,
             debounced_tx,
             Duration::from_secs(debounce_secs),
             fs_event_buffer,
@@ -753,7 +755,6 @@ pub(crate) async fn start_fs_watcher(
         poll_interval_secs: emby_core::config::DEFAULT_FS_WATCHER_POLL_INTERVAL_SECS,
     };
     let watcher_state = app_state.clone();
-    let watcher_tx = app_state.fs_event_tx.clone();
     let mut watcher_shutdown_rx = shutdown_rx;
     tokio::spawn(async move {
         let mut manager = emby_scanner::watcher::FsWatcherManager::new(watcher_config, watcher_tx);
@@ -1473,7 +1474,7 @@ async fn notify_renamed_items(state: &AppState, affected_ids: &[i64]) {
 /// IDs, `user_item_data`, playlists, and collections), then triggering an
 /// incremental scan on the destination for any sidecar/metadata updates.
 #[allow(clippy::too_many_arguments)]
-async fn handle_renamed_fs_event(
+pub(crate) async fn handle_renamed_fs_event(
     state: &AppState,
     library_id: i64,
     from: &Path,
@@ -2540,6 +2541,7 @@ struct LibraryScan {
     state: AppState,
     lib: LibraryRow,
     library_paths: Vec<PathBuf>,
+    managed_subtitles_dir: PathBuf,
     opts: serde_json::Value,
     cancel_rx: Option<watch::Receiver<bool>>,
     is_incremental_scan: bool,
@@ -2736,6 +2738,7 @@ impl LibraryScan {
             state: state.clone(),
             lib,
             library_paths,
+            managed_subtitles_dir: state.config.data_dir.join("subtitles"),
             opts: effective_options,
             cancel_rx,
             is_incremental_scan,
@@ -3299,37 +3302,6 @@ fn build_external_subtitle_streams(
         }));
     }
     streams
-}
-
-fn existing_external_subtitles_differ(
-    existing_streams: &serde_json::Value,
-    desired_external: &[serde_json::Value],
-) -> bool {
-    let existing_paths: std::collections::HashSet<&str> = existing_streams
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|stream| {
-            stream
-                .get("Type")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|t| t.eq_ignore_ascii_case("Subtitle"))
-                && (stream
-                    .get("IsExternal")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-                    || stream
-                        .get("Path")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|p| !p.is_empty()))
-        })
-        .filter_map(|stream| stream.get("Path").and_then(serde_json::Value::as_str))
-        .collect();
-    let desired_paths: std::collections::HashSet<&str> = desired_external
-        .iter()
-        .filter_map(|stream| stream.get("Path").and_then(serde_json::Value::as_str))
-        .collect();
-    existing_paths != desired_paths
 }
 
 pub(crate) async fn remove_orphaned_tv_hierarchy(

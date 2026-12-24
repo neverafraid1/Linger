@@ -18,6 +18,7 @@ use emby_media::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::media_io::TempFileGuard;
@@ -930,33 +931,19 @@ async fn upload_subtitle(
         "uploaded-{}.{format}",
         chrono::Utc::now().timestamp_millis()
     );
-    let path = subtitle_storage_path(&state, &item_id.to_string(), &file_name).await?;
-    tokio::fs::write(&path, &subtitle_bytes)
-        .await
-        .map_err(|e| {
-            AppError::IoError(std::io::Error::new(
-                e.kind(),
-                format!("Cannot save subtitle: {e}"),
-            ))
-        })?;
-    let next_index = match append_subtitle_stream(
+    let (path, next_index) = save_managed_subtitle(
         &state,
         item_id,
-        &path,
-        &file_name,
-        &format,
-        &language,
-        is_forced,
-        is_hearing_impaired,
+        ManagedSubtitle {
+            data: &subtitle_bytes,
+            display_title: &file_name,
+            format: &format,
+            language: &language,
+            is_forced,
+            is_hearing_impaired,
+        },
     )
-    .await
-    {
-        Ok(index) => index,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Err(error);
-        }
-    };
+    .await?;
     Ok(Json(json!({
         "Result": "Success",
         "ItemId": row.id.to_string(),
@@ -1045,36 +1032,19 @@ async fn download_remote_subtitle(
     .await?;
     let client = build_opensubtitles_client(&state).await?;
     let downloaded = client.download(&subtitle_id).await?;
-    let selected_item_id = row.id;
-    let path =
-        subtitle_storage_path(&state, &selected_item_id.to_string(), &downloaded.file_name).await?;
-    tokio::fs::write(&path, &downloaded.data)
-        .await
-        .map_err(|e| {
-            AppError::IoError(std::io::Error::new(
-                e.kind(),
-                format!("Cannot save subtitle: {e}"),
-            ))
-        })?;
-
-    let next_index = match append_subtitle_stream(
+    let (path, next_index) = save_managed_subtitle(
         &state,
-        selected_item_id,
-        &path,
-        &downloaded.file_name,
-        &downloaded.format,
-        "und",
-        q.is_forced.unwrap_or(false),
-        q.is_hearing_impaired.unwrap_or(false),
+        row.id,
+        ManagedSubtitle {
+            data: &downloaded.data,
+            display_title: &downloaded.file_name,
+            format: &downloaded.format,
+            language: "und",
+            is_forced: q.is_forced.unwrap_or(false),
+            is_hearing_impaired: q.is_hearing_impaired.unwrap_or(false),
+        },
     )
-    .await
-    {
-        Ok(index) => index,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Err(error);
-        }
-    };
+    .await?;
 
     Ok(Json(json!({
         "Result": "Success",
@@ -1110,41 +1080,84 @@ async fn download_provider_subtitle(
     Ok(response)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn append_subtitle_stream(
-    state: &ApiState,
-    item_id: i64,
-    path: &std::path::Path,
-    file_name: &str,
-    format: &str,
-    language: &str,
+struct ManagedSubtitle<'a> {
+    data: &'a [u8],
+    display_title: &'a str,
+    format: &'a str,
+    language: &'a str,
     is_forced: bool,
     is_hearing_impaired: bool,
-) -> AppResult<i64> {
-    let next_index = emby_db::repo::items::edit_media_streams(&state.db, item_id, |streams| {
-        let next_index = streams
+}
+
+async fn subtitle_mutation_guard(
+    state: &ApiState,
+    item_id: i64,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    state
+        .media_extraction_lock(format!("subtitle-mutation:{item_id}"))
+        .lock_owned()
+        .await
+}
+
+/// Give each save an exclusive storage identity independent of its display title.
+async fn write_managed_subtitle(
+    dir: &std::path::Path,
+    subtitle: &ManagedSubtitle<'_>,
+) -> AppResult<(std::path::PathBuf, TempFileGuard)> {
+    tokio::fs::create_dir_all(dir).await?;
+    let extension = sanitize_subtitle_format(Some(subtitle.format));
+    let path = dir.join(format!("{}.{extension}", Uuid::new_v4().simple()));
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await?;
+    let cleanup = TempFileGuard::new(path.clone());
+    file.write_all(subtitle.data).await?;
+    file.flush().await?;
+    Ok((path, cleanup))
+}
+
+async fn save_managed_subtitle(
+    state: &ApiState,
+    item_id: i64,
+    subtitle: ManagedSubtitle<'_>,
+) -> AppResult<(std::path::PathBuf, i64)> {
+    let _guard = subtitle_mutation_guard(state, item_id).await;
+    let dir = state
+        .config
+        .data_dir
+        .join("subtitles")
+        .join(item_id.to_string());
+    let (path, mut cleanup) = write_managed_subtitle(&dir, &subtitle).await?;
+    // Allocate the index inside the same row lock as probes and scanner edits.
+    let index = emby_db::repo::items::edit_media_streams(&state.db, item_id, |streams| {
+        let index = streams
             .iter()
-            .filter_map(|s| s.get("Index").and_then(|v| v.as_i64()))
+            .filter_map(|stream| stream.get("Index").and_then(Value::as_i64))
             .max()
             .unwrap_or(-1)
-            + 1;
+            .checked_add(1)
+            .ok_or_else(|| AppError::InternalError("No available subtitle stream index".into()))?;
         streams.push(json!({
-            "Index": next_index,
+            "Index": index,
             "Type": "Subtitle",
-            "Codec": format,
-            "DisplayTitle": file_name,
+            "Codec": subtitle.format,
+            "DisplayTitle": subtitle.display_title,
             "Path": path.to_string_lossy(),
             "IsExternal": true,
-            "IsForced": is_forced,
-            "IsHearingImpaired": is_hearing_impaired,
+            "LinlangManaged": true,
+            "IsForced": subtitle.is_forced,
+            "IsHearingImpaired": subtitle.is_hearing_impaired,
             "IsTextSubtitleStream": true,
-            "Language": language,
+            "Language": subtitle.language,
         }));
-        Ok(next_index)
+        Ok(index)
     })
     .await?;
+    cleanup.disarm();
     state.invalidate_media_read_cache().await;
-    Ok(next_index)
+    Ok((path, index))
 }
 
 async fn delete_subtitle_stream(
@@ -1158,6 +1171,7 @@ async fn delete_subtitle_stream(
         parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
     let selected =
         require_item_media_source_access(state, user_id, item_id, media_source_id).await?;
+    let _guard = subtitle_mutation_guard(state, selected.id).await;
     let delete_path = emby_db::repo::items::edit_media_streams(&state.db, selected.id, |streams| {
         let (position, path) =
             external_subtitle_path(streams, index).ok_or_else(|| AppError::PlainText {
@@ -1165,10 +1179,21 @@ async fn delete_subtitle_stream(
                 message: "Value cannot be null. (Parameter 'path')".into(),
             })?;
         streams.remove(position);
-        Ok(path)
+        // Older concurrent downloads may still share a single managed file.
+        let shared = streams.iter().any(|stream| {
+            stream
+                .get("Path")
+                .and_then(Value::as_str)
+                .map(std::path::Path::new)
+                == Some(path.as_path())
+        });
+        Ok((!shared).then_some(path))
     })
     .await?;
     state.invalidate_media_read_cache().await;
+    let Some(delete_path) = delete_path else {
+        return Ok(());
+    };
     match tokio::fs::remove_file(&delete_path).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1328,41 +1353,6 @@ fn valid_remote_subtitle_id(subtitle_id: &str) -> bool {
     !file_id.is_empty() && file_id.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-async fn subtitle_storage_path(
-    state: &ApiState,
-    item_id: &str,
-    file_name: &str,
-) -> AppResult<std::path::PathBuf> {
-    let safe_name = std::path::Path::new(file_name)
-        .file_name()
-        .and_then(|v| v.to_str())
-        .map(sanitize_attachment_filename)
-        .unwrap_or_else(|| "subtitle.srt".into());
-    let dir = state.config.data_dir.join("subtitles").join(item_id);
-    tokio::fs::create_dir_all(&dir).await.map_err(|e| {
-        AppError::IoError(std::io::Error::new(
-            e.kind(),
-            format!("Cannot create subtitle directory: {e}"),
-        ))
-    })?;
-    let path = dir.join(&safe_name);
-    if !tokio::fs::try_exists(&path).await? {
-        return Ok(path);
-    }
-
-    let safe_path = std::path::Path::new(&safe_name);
-    let stem = safe_path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("subtitle");
-    let suffix = Uuid::new_v4().simple();
-    let unique_name = match safe_path.extension().and_then(|value| value.to_str()) {
-        Some(extension) => format!("{stem}-{suffix}.{extension}"),
-        None => format!("{stem}-{suffix}"),
-    };
-    Ok(dir.join(unique_name))
-}
-
 fn emby_language_to_opensubtitles(language: &str) -> String {
     match language.to_lowercase().as_str() {
         "chi" | "zho" | "zh" | "zh-cn" | "chs" => "zh-cn".into(),
@@ -1380,6 +1370,37 @@ fn emby_language_to_opensubtitles(language: &str) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn concurrent_subtitle_saves_isolate_same_title_and_failed_save_cleanup() {
+        let dir = std::env::temp_dir().join(format!("linlang-subtitles-{}", Uuid::new_v4()));
+        let first = ManagedSubtitle {
+            data: b"first",
+            display_title: "download.srt",
+            format: "srt",
+            language: "und",
+            is_forced: false,
+            is_hearing_impaired: false,
+        };
+        let second = ManagedSubtitle {
+            data: b"second",
+            ..first
+        };
+        let (one, two) = tokio::try_join!(
+            write_managed_subtitle(&dir, &first),
+            write_managed_subtitle(&dir, &second),
+        )
+        .unwrap();
+        let (first_path, cleanup) = one;
+        let (second_path, mut published) = two;
+        published.disarm();
+        assert_ne!(first_path, second_path);
+        assert_eq!(tokio::fs::read(&first_path).await.unwrap(), b"first");
+        cleanup.remove_now().await;
+        assert!(!tokio::fs::try_exists(first_path).await.unwrap());
+        assert_eq!(tokio::fs::read(second_path).await.unwrap(), b"second");
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
 
     #[test]
     fn opensubtitles_errors_map_to_local_http_statuses() {

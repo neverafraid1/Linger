@@ -1,5 +1,8 @@
 //! Media entity/version insertion, metadata & media-info updates, and deletion.
 
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
 use emby_core::error::{AppError, AppResult};
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -1288,6 +1291,8 @@ async fn lock_media_streams(
     })
 }
 
+/// Probes retain even legacy path-only tracks. This broader preservation
+/// rule must never be used to authorize a scanner deletion.
 fn is_external_subtitle(stream: &JsonValue) -> bool {
     stream
         .get("Type")
@@ -1342,91 +1347,162 @@ pub(super) fn sync_source_streams(sources: &mut JsonValue, streams: &JsonValue) 
     }
 }
 
-/// Reconcile the external subtitle entries inside `existing` against
-/// `desired_external`, keeping all embedded (non-external) streams intact and
-/// preserving existing `Index` numbers for unchanged subtitle paths.
-/// Returns `Some(updated)` only when the external subtitle set changed.
-pub(crate) fn reconcile_external_subtitle_streams(
-    existing: &[JsonValue],
-    desired_external: &[JsonValue],
-) -> Option<Vec<JsonValue>> {
-    let mut embedded = Vec::with_capacity(existing.len());
-    let mut current_external_by_path: std::collections::HashMap<String, (Option<i64>, &JsonValue)> =
-        std::collections::HashMap::new();
-    let mut current_external_paths: Vec<String> = Vec::new();
+fn is_managed_subtitle_stream(stream: &JsonValue, managed_subtitles_dir: Option<&Path>) -> bool {
+    if stream.get("LinlangManaged").and_then(JsonValue::as_bool) == Some(true) {
+        return true;
+    }
+    let Some(path) = stream
+        .get("Path")
+        .and_then(JsonValue::as_str)
+        .map(Path::new)
+    else {
+        return false;
+    };
+    match managed_subtitles_dir {
+        Some(dir) => path.starts_with(dir),
+        // Legacy callers without a configured data directory must conservatively
+        // preserve potential uploads under any subtitles directory.
+        None => path.ancestors().any(|parent| parent.ends_with("subtitles")),
+    }
+}
 
-    for stream in existing {
-        if is_external_subtitle(stream) {
-            if let Some(path) = stream.get("Path").and_then(JsonValue::as_str) {
-                let idx = stream.get("Index").and_then(JsonValue::as_i64);
-                current_external_by_path.insert(path.to_string(), (idx, stream));
-                current_external_paths.push(path.to_string());
-            }
-        } else {
-            embedded.push(stream.clone());
-        }
+fn is_scanner_subtitle_stream(stream: &JsonValue, managed_subtitles_dir: Option<&Path>) -> bool {
+    stream.get("Type").and_then(JsonValue::as_str) == Some("Subtitle")
+        && stream.get("IsExternal").and_then(JsonValue::as_bool) == Some(true)
+        && !is_managed_subtitle_stream(stream, managed_subtitles_dir)
+}
+
+/// Compare the batch projection before taking a lock, then check the current
+/// row again under FOR UPDATE. Uploads and probes can occur between the two.
+fn existing_external_subtitles_differ(
+    existing: &[JsonValue],
+    desired: &[JsonValue],
+    managed_subtitles_dir: Option<&Path>,
+) -> bool {
+    let scanner_owned =
+        |stream: &JsonValue| is_scanner_subtitle_stream(stream, managed_subtitles_dir);
+    let mut missing: HashSet<_> = desired
+        .iter()
+        .filter(|stream| scanner_owned(stream))
+        .filter_map(|stream| stream.get("Path")?.as_str())
+        .collect();
+    let mut siblings = existing.iter().filter(|stream| scanner_owned(stream));
+    if missing.is_empty() {
+        return siblings.next().is_some();
     }
 
-    let desired_paths: Vec<String> = desired_external
+    // A sibling may have inherited an index now occupied by a managed or
+    // embedded stream. Only the sibling may be reassigned on this scan.
+    let mut reserved: HashSet<_> = existing
         .iter()
-        .filter_map(|s| s.get("Path").and_then(JsonValue::as_str).map(str::to_owned))
+        .filter(|stream| !scanner_owned(stream))
+        .filter_map(|stream| stream.get("Index")?.as_i64())
         .collect();
+    for stream in siblings {
+        let (Some(path), Some(index)) = (stream["Path"].as_str(), stream["Index"].as_i64()) else {
+            return true;
+        };
+        if !missing.remove(path) || !reserved.insert(index) {
+            return true;
+        }
+    }
+    !missing.is_empty()
+}
 
-    if current_external_paths.len() == desired_paths.len()
-        && current_external_paths
-            .iter()
-            .all(|p| desired_paths.contains(p))
-    {
+fn reconcile_external_subtitle_streams(
+    existing: &[JsonValue],
+    desired: &[JsonValue],
+    managed_subtitles_dir: Option<&Path>,
+) -> Option<Vec<JsonValue>> {
+    if !existing_external_subtitles_differ(existing, desired, managed_subtitles_dir) {
         return None;
     }
 
-    let mut used_indices: std::collections::HashSet<i64> = embedded
-        .iter()
-        .filter_map(|s| s.get("Index").and_then(JsonValue::as_i64))
-        .collect();
-    let mut result = embedded;
-    let mut pending_new: Vec<JsonValue> = Vec::new();
-    let mut seen_desired: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut result = Vec::with_capacity(existing.len());
+    let mut previous_indices = HashMap::new();
+    for stream in existing {
+        if !is_scanner_subtitle_stream(stream, managed_subtitles_dir) {
+            result.push(stream.clone());
+            continue;
+        }
+        if let (Some(path), Some(index)) = (stream["Path"].as_str(), stream["Index"].as_i64()) {
+            previous_indices.insert(path, index);
+        }
+    }
 
-    // First pass: preserve existing Index for unchanged external subtitles.
-    for desired in desired_external {
-        let Some(path) = desired.get("Path").and_then(JsonValue::as_str) else {
+    // Reserve embedded and managed indices first, then stable sibling indices.
+    let mut used: HashSet<_> = result.iter().filter_map(|s| s["Index"].as_i64()).collect();
+    let mut seen = HashSet::new();
+    let mut pending = Vec::new();
+    for stream in desired
+        .iter()
+        .filter(|stream| is_scanner_subtitle_stream(stream, managed_subtitles_dir))
+    {
+        let Some(path) = stream["Path"].as_str().filter(|path| seen.insert(*path)) else {
             continue;
         };
-        if !seen_desired.insert(path.to_string()) {
+        let Some(index) = previous_indices
+            .get(path)
+            .copied()
+            .filter(|index| used.insert(*index))
+        else {
+            pending.push(stream.clone());
             continue;
-        }
-        if let Some((Some(existing_idx), _)) = current_external_by_path.get(path)
-            && used_indices.insert(*existing_idx)
-        {
-            let mut updated = desired.clone();
-            updated["Index"] = JsonValue::from(*existing_idx);
-            result.push(updated);
-            continue;
-        }
-        pending_new.push(desired.clone());
+        };
+        let mut updated = stream.clone();
+        updated["Index"] = JsonValue::from(index);
+        result.push(updated);
     }
 
-    // Second pass: assign fresh unused indices to newly discovered external subtitles.
-    let mut next_idx = used_indices.iter().copied().max().unwrap_or(-1) + 1;
-    for mut sub in pending_new {
-        while !used_indices.insert(next_idx) {
-            next_idx += 1;
+    let mut next = used.iter().copied().max().unwrap_or(-1);
+    for mut stream in pending {
+        loop {
+            next = next.checked_add(1).unwrap_or(0);
+            if used.insert(next) {
+                break;
+            }
         }
-        sub["Index"] = JsonValue::from(next_idx);
-        next_idx += 1;
-        result.push(sub);
+        stream["Index"] = JsonValue::from(next);
+        result.push(stream);
     }
-
     Some(result)
 }
 
-/// Synchronize sibling external subtitle streams on an existing `media_versions`
-/// row without disturbing embedded streams or unchanged subtitle indices.
+impl super::ScannerMediaItemRow {
+    /// Sync sibling subtitles only when their paths or indices need reconciliation.
+    pub async fn sync_external_subtitles(
+        &self,
+        pool: &PgPool,
+        desired: &[JsonValue],
+        managed_subtitles_dir: &Path,
+    ) -> AppResult<bool> {
+        let existing = self
+            .media_streams
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let dir = Some(managed_subtitles_dir);
+        if !existing_external_subtitles_differ(existing, desired, dir) {
+            return Ok(false);
+        }
+        sync_scanner_subtitles(pool, self.id, desired, dir).await
+    }
+}
+
+/// Compatibility entry point for callers without a scanner projection.
 pub async fn sync_external_subtitles(
     pool: &PgPool,
     version_id: i64,
-    desired_external: &[JsonValue],
+    desired: &[JsonValue],
+) -> AppResult<bool> {
+    sync_scanner_subtitles(pool, version_id, desired, None).await
+}
+
+async fn sync_scanner_subtitles(
+    pool: &PgPool,
+    version_id: i64,
+    desired: &[JsonValue],
+    managed_subtitles_dir: Option<&Path>,
 ) -> AppResult<bool> {
     let mut tx = pool.begin().await?;
     let Some((mut sources, streams)): Option<(JsonValue, JsonValue)> = sqlx::query_as(
@@ -1443,7 +1519,8 @@ pub async fn sync_external_subtitles(
         JsonValue::Array(arr) => arr,
         _ => Vec::new(),
     };
-    let Some(updated_streams) = reconcile_external_subtitle_streams(&existing, desired_external)
+    let Some(updated_streams) =
+        reconcile_external_subtitle_streams(&existing, desired, managed_subtitles_dir)
     else {
         tx.commit().await?;
         return Ok(false);
@@ -3022,6 +3099,41 @@ mod rename_and_subtitle_tests {
     }
 
     #[test]
+    fn scanner_owns_only_explicit_external_siblings_and_reserves_managed_indices() {
+        let root = Some(std::path::Path::new("/data/subtitles"));
+        let external = |path: &str, index: i64| json!({"Type": "Subtitle", "IsExternal": true, "Path": path, "Index": index});
+        let mut tagged = external("/old-data/imported.srt", 4);
+        tagged["LinlangManaged"] = json!(true);
+        let kept = vec![
+            json!({"Type": "Subtitle", "IsExternal": false, "Path": "/m/movie.mkv", "Index": 0}),
+            external("/data/subtitles/42/legacy.srt", 1),
+            tagged,
+        ];
+        assert!(reconcile_external_subtitle_streams(&kept, &[], root).is_none());
+
+        let mut existing = kept.clone();
+        existing.push(external("/m/movie.fr.srt", 4));
+        let unchanged_paths = [external("/m/movie.fr.srt", 0)];
+        let repaired =
+            reconcile_external_subtitle_streams(&existing, &unchanged_paths, root).unwrap();
+        assert!(repaired.starts_with(&kept));
+        assert_eq!(repaired[3]["Index"], 5);
+
+        existing.push(external("/data/subtitles-other/stale.srt", 5));
+        let desired = vec![
+            external("/m/movie.en.srt", 0),
+            external("/m/movie.fr.srt", 1),
+            external("/m/movie.en.srt", 2),
+        ];
+        let result = reconcile_external_subtitle_streams(&existing, &desired, root).unwrap();
+        assert!(result.starts_with(&kept));
+        assert_eq!(result.len(), 5);
+        assert_eq!(result[3], external("/m/movie.en.srt", 5));
+        assert_eq!(result[4], external("/m/movie.fr.srt", 6));
+        assert!(reconcile_external_subtitle_streams(&result, &desired, root).is_none());
+    }
+
+    #[test]
     fn reconcile_external_subtitles_keeps_embedded_preserves_indices_and_drops_deleted() {
         let existing = vec![
             json!({"Index": 0, "Type": "Video", "Codec": "hevc"}),
@@ -3035,14 +3147,14 @@ mod rename_and_subtitle_tests {
             json!({"Index": 0, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.zh.srt"}),
             json!({"Index": 1, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.old.srt"}),
         ];
-        assert!(reconcile_external_subtitle_streams(&existing, &same).is_none());
+        assert!(reconcile_external_subtitle_streams(&existing, &same, None).is_none());
 
         // Drop a.old.srt and add a.en.ass -> keeps embedded 0 & 1, preserves zh at 2, assigns 3 to en
         let next = vec![
             json!({"Index": 0, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.zh.srt"}),
             json!({"Index": 1, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.en.ass"}),
         ];
-        let reconciled = reconcile_external_subtitle_streams(&existing, &next).unwrap();
+        let reconciled = reconcile_external_subtitle_streams(&existing, &next, None).unwrap();
         assert_eq!(reconciled.len(), 4);
         assert_eq!(reconciled[0]["Type"], "Video");
         assert_eq!(reconciled[1]["Type"], "Audio");

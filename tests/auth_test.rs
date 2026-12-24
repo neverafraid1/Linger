@@ -594,7 +594,7 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
     let base_db_url = test_database_url();
     let admin_db_url = replace_database_name_in_url(&base_db_url, "postgres");
     let isolated_db_name = format!(
-        "linlang_admin_guard_{}",
+        "linlang_admin_guard_test_{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     );
     let isolated_db_url = replace_database_name_in_url(&base_db_url, &isolated_db_name);

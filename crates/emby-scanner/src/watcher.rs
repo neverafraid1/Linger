@@ -48,11 +48,28 @@ impl Default for WatcherConfig {
     }
 }
 
+/// Keep native rename cookies private to the watcher and its debounce queue.
+/// Other producers (CloudDrive2, API, scheduled tasks) already send FsEvents.
+#[derive(Debug)]
+pub struct WatcherEvent {
+    event: FsEvent,
+    tracker: Option<usize>,
+}
+
+impl From<FsEvent> for WatcherEvent {
+    fn from(event: FsEvent) -> Self {
+        Self {
+            event,
+            tracker: None,
+        }
+    }
+}
+
 /// Manages filesystem watchers for all registered library paths.
 pub struct FsWatcherManager {
     config: WatcherConfig,
     /// Sender for scan trigger events (consumed by the scanner)
-    event_tx: mpsc::Sender<FsEvent>,
+    event_tx: mpsc::Sender<WatcherEvent>,
     /// Active native watchers: library_id → watcher
     watchers: HashMap<i64, RecommendedWatcher>,
     /// Polling fallbacks must be aborted when a library is removed or reconfigured.
@@ -64,7 +81,7 @@ pub struct FsWatcherManager {
 }
 
 impl FsWatcherManager {
-    pub fn new(config: WatcherConfig, event_tx: mpsc::Sender<FsEvent>) -> Self {
+    pub fn new(config: WatcherConfig, event_tx: mpsc::Sender<WatcherEvent>) -> Self {
         Self {
             config,
             event_tx,
@@ -86,21 +103,17 @@ impl FsWatcherManager {
         let watch_paths = paths.clone();
 
         let registration = tokio::task::spawn_blocking(move || {
+            let roots = watch_paths.clone();
             let mut watcher = match notify::recommended_watcher(
                 move |res: notify::Result<NotifyEvent>| match res {
                     Ok(event) => {
-                        for (path, kind) in map_notify_event(&event) {
-                            let fs_event = FsEvent {
-                                library_id: Some(library_id),
-                                path,
-                                kind,
-                            };
+                        for event in map_notify_event(library_id, &roots, event) {
                             enqueue_event_with_overflow_refresh(
                                 &tx,
                                 &overflowed_libraries,
                                 &runtime,
                                 library_id,
-                                fs_event,
+                                event,
                             );
                         }
                     }
@@ -188,13 +201,13 @@ impl FsWatcherManager {
         &self,
         library_id: Option<i64>,
         path: PathBuf,
-    ) -> Result<(), mpsc::error::SendError<FsEvent>> {
+    ) -> Result<(), mpsc::error::SendError<WatcherEvent>> {
         let event = FsEvent {
             library_id,
             path,
             kind: FsEventKind::ManualRefresh,
         };
-        self.event_tx.send(event).await
+        self.event_tx.send(event.into()).await
     }
 
     /// Start polling mode for a library (all paths).
@@ -250,7 +263,7 @@ impl FsWatcherManager {
                                 &overflowed_libraries,
                                 &runtime,
                                 library_id,
-                                event,
+                                event.into(),
                             );
                         }
                     }
@@ -265,11 +278,11 @@ impl FsWatcherManager {
 }
 
 fn enqueue_event_with_overflow_refresh(
-    tx: &mpsc::Sender<FsEvent>,
+    tx: &mpsc::Sender<WatcherEvent>,
     overflowed_libraries: &Arc<Mutex<HashSet<i64>>>,
     runtime: &tokio::runtime::Handle,
     library_id: i64,
-    event: FsEvent,
+    event: WatcherEvent,
 ) {
     match tx.try_send(event) {
         Ok(()) => {}
@@ -290,7 +303,11 @@ fn enqueue_event_with_overflow_refresh(
                 // This waits behind the existing bounded queue rather than
                 // blocking a notify callback or polling loop. Once accepted,
                 // the full scan subsumes every event dropped during overflow.
-                if tx.send(full_refresh_event(Some(library_id))).await.is_err() {
+                if tx
+                    .send(full_refresh_event(Some(library_id)).into())
+                    .await
+                    .is_err()
+                {
                     debug!(library_id = %library_id, "Cannot enqueue filesystem overflow refresh");
                 }
                 if let Ok(mut libraries) = overflowed_libraries.lock() {
@@ -527,39 +544,46 @@ impl FileFingerprint {
     }
 }
 
-/// Map a notify event into concrete `(path, FsEventKind)` pairs, distinguishing
-/// rename source (`Deleted`) vs destination (`Created`) paths so moved media
-/// items cleanly remove their old path and index their new path.
-fn map_notify_event(event: &NotifyEvent) -> Vec<(PathBuf, FsEventKind)> {
-    match &event.kind {
-        EventKind::Modify(ModifyKind::Name(RenameMode::From)) => event
-            .paths
-            .iter()
-            .cloned()
-            .map(|path| (path, FsEventKind::Deleted))
-            .collect(),
-        EventKind::Modify(ModifyKind::Name(RenameMode::To)) => event
-            .paths
-            .iter()
-            .cloned()
-            .map(|path| (path, FsEventKind::Created))
-            .collect(),
-        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() >= 2 => {
-            vec![
-                (event.paths[0].clone(), FsEventKind::Deleted),
-                (event.paths[1].clone(), FsEventKind::Created),
-            ]
-        }
-        other => match map_event_kind(other) {
-            Some(kind) => event
-                .paths
-                .iter()
-                .cloned()
-                .map(|path| (path, kind.clone()))
-                .collect(),
-            None => Vec::new(),
+/// One native watcher covers all roots of a single library. A backend reporting
+/// both endpoints across a boundary contributes only the locally owned half.
+fn map_notify_event(library_id: i64, roots: &[PathBuf], event: NotifyEvent) -> Vec<WatcherEvent> {
+    let local = |path: &Path| roots.iter().any(|root| path.starts_with(root));
+    let wrap = |path: PathBuf, kind, tracker| WatcherEvent {
+        event: FsEvent {
+            library_id: Some(library_id),
+            path,
+            kind,
         },
-    }
+        tracker,
+    };
+    let (kind, tracker) = match event.kind {
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() == 2 => {
+            let from = &event.paths[0];
+            let to = &event.paths[1];
+            let (path, kind) = match (local(from), local(to)) {
+                (true, true) => (to, FsEventKind::Renamed { from: from.clone() }),
+                (true, false) => (from, FsEventKind::Deleted),
+                (false, true) => (to, FsEventKind::Created),
+                (false, false) => return Vec::new(),
+            };
+            return vec![wrap(path.clone(), kind, None)];
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+            (FsEventKind::Deleted, event.tracker())
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+            (FsEventKind::Created, event.tracker())
+        }
+        other => match map_event_kind(&other) {
+            Some(kind) => (kind, None),
+            None => return Vec::new(),
+        },
+    };
+    event
+        .paths
+        .into_iter()
+        .map(|path| wrap(path, kind.clone(), tracker))
+        .collect()
 }
 
 /// Map notify event kinds to our internal FsEventKind.
@@ -574,24 +598,206 @@ fn map_event_kind(kind: &EventKind) -> Option<FsEventKind> {
     }
 }
 
-/// Debounce loop — merges rapid events into single scan triggers.
-///
-/// Run this as a background task. It reads from `raw_rx` and writes
-/// debounced events to `debounced_tx`. An event is emitted only after its
-/// path has been quiet for the complete debounce window; this prevents an
-/// in-progress large copy from repeatedly starting probe/scrape work.
+struct PendingFsEvent {
+    event: FsEvent,
+    tracker: Option<usize>,
+    first_seen: Instant,
+    due_at: Instant,
+}
+
+/// A half-rename is a normal pending create/delete with a cookie. Its lifetime
+/// and memory budget are exactly those of the path it represents.
+struct DebounceState {
+    pending: HashMap<(Option<i64>, PathBuf), PendingFsEvent>,
+    overflowed: HashMap<Option<i64>, (Instant, Instant)>,
+    quiet: Duration,
+    max_wait: Duration,
+    limit: usize,
+}
+
+impl DebounceState {
+    fn new(quiet: Duration, max_wait: Duration, limit: usize) -> Self {
+        let quiet = quiet.max(Duration::from_millis(1));
+        Self {
+            pending: HashMap::new(),
+            overflowed: HashMap::new(),
+            quiet,
+            max_wait: max_wait.max(quiet),
+            limit: limit.max(1),
+        }
+    }
+
+    fn paired_rename(&self, incoming: &WatcherEvent, now: Instant) -> Option<FsEvent> {
+        let tracker = incoming.tracker?;
+        let event = &incoming.event;
+        let library_id = event.library_id;
+        self.pending.iter().find_map(|((_, path), other)| {
+            if other.event.library_id != library_id
+                || other.tracker != Some(tracker)
+                || other.due_at <= now
+            {
+                return None;
+            }
+            let (from, to) = match (&other.event.kind, &event.kind) {
+                (FsEventKind::Deleted, FsEventKind::Created) => (path, &event.path),
+                (FsEventKind::Created, FsEventKind::Deleted) => (&event.path, path),
+                _ => return None,
+            };
+            Some(FsEvent {
+                library_id,
+                path: to.clone(),
+                kind: FsEventKind::Renamed { from: from.clone() },
+            })
+        })
+    }
+
+    fn is_rename_echo(&self, event: &FsEvent) -> bool {
+        // A missing source reported as Modified is also treated as a deletion
+        // by the scanner. Never dispatch either echo ahead of the migration.
+        matches!(event.kind, FsEventKind::Deleted | FsEventKind::Modified)
+            && self.pending.values().any(|pending| {
+                pending.event.library_id == event.library_id
+                    && matches!(
+                        &pending.event.kind,
+                        FsEventKind::Renamed { from } if from == &event.path
+                    )
+            })
+    }
+
+    fn push(&mut self, incoming: WatcherEvent, now: Instant) {
+        let library_id = incoming.event.library_id;
+        if let Some((first_seen, due)) = self.overflowed.get_mut(&library_id) {
+            *due = (now + self.quiet).min(*first_seen + self.max_wait);
+            return;
+        }
+        if self.is_rename_echo(&incoming.event) {
+            return;
+        }
+        let mut change = self
+            .paired_rename(&incoming, now)
+            .map_or(incoming, WatcherEvent::from);
+        if let FsEventKind::Renamed { from } = &mut change.event.kind {
+            self.consume_source(library_id, from);
+        }
+
+        let key = (library_id, change.event.path.clone());
+        if let Some(previous) = self.pending.get_mut(&key) {
+            previous.merge(change, now, self.quiet, self.max_wait);
+            return;
+        }
+        // A burst may exceed the raw queue size even when it drains promptly.
+        // Collapse the affected library to one bounded full refresh.
+        if self.pending.len() >= self.limit {
+            self.pending.retain(|(id, _), _| *id != library_id);
+            self.overflowed.insert(library_id, (now, now + self.quiet));
+            return;
+        }
+        self.pending.insert(
+            key,
+            PendingFsEvent {
+                event: change.event,
+                tracker: change.tracker,
+                first_seen: now,
+                due_at: now + self.quiet,
+            },
+        );
+    }
+
+    fn consume_source(&mut self, library_id: Option<i64>, from: &mut PathBuf) {
+        let key = (library_id, from.clone());
+        let Some(source) = self.pending.remove(&key) else {
+            return;
+        };
+        match source.event.kind {
+            FsEventKind::ManualRefresh => {
+                self.pending.insert(key, source);
+            }
+            // Multiple moves in one quiet period still refer to the first row.
+            FsEventKind::Renamed { from: original } => *from = original,
+            FsEventKind::Deleted => *from = source.event.path,
+            _ => {}
+        }
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.pending
+            .values()
+            .map(|p| p.due_at)
+            .chain(self.overflowed.values().map(|(_, due)| *due))
+            .min()
+    }
+
+    fn drain_due(&mut self, now: Option<Instant>) -> Vec<FsEvent> {
+        let mut events: Vec<_> = self
+            .pending
+            .extract_if(|_, p| now.is_none_or(|t| p.due_at <= t))
+            .map(|(_, p)| p.event)
+            .collect();
+        events.extend(
+            self.overflowed
+                .extract_if(|_, (_, due)| now.is_none_or(|t| *due <= t))
+                .map(|(id, _)| full_refresh_event(id)),
+        );
+        events.sort_by_key(|event| flush_priority(&event.kind));
+        events
+    }
+}
+
+impl PendingFsEvent {
+    fn merge(
+        &mut self,
+        mut incoming: WatcherEvent,
+        now: Instant,
+        quiet: Duration,
+        max_wait: Duration,
+    ) {
+        self.due_at = (now + quiet).min(self.first_seen + max_wait);
+        // Keep the strongest event and its cookie through writes to the same
+        // destination. Inotify may deliver Both before or after its two halves.
+        match (&self.event.kind, &incoming.event.kind) {
+            (
+                FsEventKind::ManualRefresh,
+                FsEventKind::Created | FsEventKind::Modified | FsEventKind::Deleted,
+            )
+            | (
+                FsEventKind::Renamed { .. },
+                FsEventKind::Created | FsEventKind::Modified | FsEventKind::Renamed { .. },
+            ) => return,
+            (FsEventKind::Renamed { from }, FsEventKind::Deleted) => {
+                // A -> B followed by From(B) still refers to the catalog at A.
+                // Keep B as the pending key for matching the next move.
+                incoming.event.path = from.clone();
+            }
+            (_, FsEventKind::Modified) if self.tracker.is_some() => return,
+            (FsEventKind::Deleted, FsEventKind::Deleted)
+            | (FsEventKind::Created, FsEventKind::Created)
+                if self.tracker.is_some() && incoming.tracker.is_none() =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        self.event = incoming.event;
+        self.tracker = incoming.tracker;
+    }
+}
+
+/// Merge native events and already translated events in one bounded debounce
+/// window so a scheduled task still bypasses the queue and both inputs share
+/// the same per-library path ordering.
 pub async fn run_debounce_loop(
     raw_rx: mpsc::Receiver<FsEvent>,
+    watcher_rx: mpsc::Receiver<WatcherEvent>,
     debounced_tx: mpsc::Sender<FsEvent>,
     debounce_duration: Duration,
     max_pending_events: usize,
 ) {
-    let max_wait = debounce_duration.saturating_mul(4);
     run_debounce_loop_with_max_wait(
         raw_rx,
+        watcher_rx,
         debounced_tx,
         debounce_duration,
-        max_wait,
+        debounce_duration.saturating_mul(4),
         max_pending_events,
     )
     .await;
@@ -599,148 +805,52 @@ pub async fn run_debounce_loop(
 
 pub async fn run_debounce_loop_with_max_wait(
     mut raw_rx: mpsc::Receiver<FsEvent>,
+    mut watcher_rx: mpsc::Receiver<WatcherEvent>,
     debounced_tx: mpsc::Sender<FsEvent>,
     debounce_duration: Duration,
     max_wait: Duration,
     max_pending_events: usize,
 ) {
-    struct PendingFsEvent {
-        event: FsEvent,
-        first_seen: Instant,
-        due_at: Instant,
-    }
-
-    let debounce_duration = debounce_duration.max(Duration::from_millis(1));
-    let max_wait = max_wait.max(debounce_duration);
-    let max_pending_events = max_pending_events.max(1);
-    // pending: (library, path) → latest event, initial arrival time, and capped deadline
-    let mut pending: HashMap<(Option<i64>, PathBuf), PendingFsEvent> = HashMap::new();
-    // A raw channel can be bounded while its consumer still accumulates every
-    // distinct pathname during one debounce interval. When a burst exceeds
-    // this limit, retain just one full-refresh marker per library instead of
-    // risking unbounded memory use or dropping a media change silently.
-    let mut overflowed_libraries: HashMap<Option<i64>, (Instant, Instant)> = HashMap::new();
-
-    loop {
-        let next_due_at = pending.values().map(|event| event.due_at).min();
+    let mut state = DebounceState::new(debounce_duration, max_wait, max_pending_events);
+    let mut raw_open = true;
+    let mut watcher_open = true;
+    while raw_open || watcher_open {
+        let due = state.next_due();
         tokio::select! {
-            event = raw_rx.recv() => {
-                match event {
-                    Some(event) => {
-                        if matches!(&event.kind, FsEventKind::RunScheduledTask { .. }) {
-                            if debounced_tx.send(event).await.is_err() {
-                                return;
-                            }
-                            continue;
-                        }
-                        let library_id = event.library_id;
-                        let now = Instant::now();
-                        if let Some((first_seen, overflow_due_at)) = overflowed_libraries.get_mut(&library_id) {
-                            *overflow_due_at = (now + debounce_duration).min(*first_seen + max_wait);
-                            continue;
-                        }
-                        let key = (library_id, event.path.clone());
-                        if !pending.contains_key(&key) && pending.len() >= max_pending_events {
-                            pending.retain(|(pending_library_id, _), _| *pending_library_id != library_id);
-                            overflowed_libraries.insert(library_id, (now, now + debounce_duration));
-                            continue;
-                        }
-                        // The same path/directory may receive a rapid burst of writes.
-                        // Reset the quiet-period timer up to `first_seen + max_wait` so
-                        // bursts coalesce into one scan while sustained writes still flush.
-                        // Preserve an already-queued `ManualRefresh` (full refresh)
-                        // or `Renamed { from }` (atomic rename migration) when a
-                        // follow-up incremental event hits the same path.
-                        let (first_seen, merged_event) = match pending.get(&key) {
-                            Some(existing) => {
-                                let preserve_existing = matches!(
-                                    (&existing.event.kind, &event.kind),
-                                    (
-                                        FsEventKind::ManualRefresh,
-                                        FsEventKind::Created
-                                            | FsEventKind::Modified
-                                            | FsEventKind::Deleted
-                                    ) | (
-                                        FsEventKind::Renamed { .. },
-                                        FsEventKind::Created | FsEventKind::Modified
-                                    )
-                                );
-                                let merged = if preserve_existing {
-                                    existing.event.clone()
-                                } else {
-                                    event
-                                };
-                                (existing.first_seen, merged)
-                            }
-                            None => (now, event),
-                        };
-                        let due_at = (now + debounce_duration).min(first_seen + max_wait);
-                        pending.insert(key, PendingFsEvent {
-                            event: merged_event,
-                            first_seen,
-                            due_at,
-                        });
-                    }
-                    None => {
-                        let mut remaining: Vec<FsEvent> =
-                            pending.into_values().map(|p| p.event).collect();
-                        remaining.sort_by_key(|event| flush_priority(&event.kind));
-                        for event in remaining {
-                            if debounced_tx.send(event).await.is_err() {
-                                break;
-                            }
-                        }
-                        for library_id in overflowed_libraries.into_keys() {
-                            if debounced_tx.send(full_refresh_event(library_id)).await.is_err() {
-                                break;
-                            }
-                        }
-                        return;
-                    }
-                }
-            }
-            _ = async {
-                let overflow_due_at = overflowed_libraries.values().map(|(_, due)| *due).min();
-                let due_at = match (next_due_at, overflow_due_at) {
-                    (Some(pending_due_at), Some(overflow_due_at)) => pending_due_at.min(overflow_due_at),
-                    (Some(due_at), None) | (None, Some(due_at)) => due_at,
-                    (None, None) => return,
-                };
-                {
-                    tokio::time::sleep_until(due_at).await;
-                }
-            }, if next_due_at.is_some() || !overflowed_libraries.is_empty() => {
-                let now = Instant::now();
-                let due_keys: Vec<_> = pending
-                    .iter()
-                    .filter_map(|(key, event)| (event.due_at <= now).then_some(key.clone()))
-                    .collect();
-                let mut due_events: Vec<FsEvent> = due_keys
-                    .into_iter()
-                    .filter_map(|key| pending.remove(&key).map(|p| p.event))
-                    .collect();
-                // Always emit Deleted before Created/Modified so a rename removes
-                // the old catalog row before scanning the new destination.
-                due_events.sort_by_key(|event| flush_priority(&event.kind));
-                for event in due_events {
+            event = raw_rx.recv(), if raw_open => match event {
+                Some(event) if matches!(event.kind, FsEventKind::RunScheduledTask { .. }) => {
                     if debounced_tx.send(event).await.is_err() {
-                        // Receiver dropped — exit loop
                         return;
                     }
                 }
-                let overflow_due: Vec<_> = overflowed_libraries
-                    .iter()
-                    .filter_map(|(library_id, (_, due_at))| (*due_at <= now).then_some(*library_id))
-                    .collect();
-                for library_id in overflow_due {
-                    overflowed_libraries.remove(&library_id);
-                    if debounced_tx.send(full_refresh_event(library_id)).await.is_err() {
-                        return;
-                    }
+                Some(event) => state.push(event.into(), Instant::now()),
+                None => raw_open = false,
+            },
+            event = watcher_rx.recv(), if watcher_open => match event {
+                Some(event) => state.push(event, Instant::now()),
+                None => watcher_open = false,
+            },
+            _ = async {
+                if let Some(deadline) = due {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if due.is_some() => {
+                if !flush_events(&debounced_tx, state.drain_due(Some(Instant::now()))).await {
+                    return;
                 }
             }
         }
     }
+    flush_events(&debounced_tx, state.drain_due(None)).await;
+}
+
+async fn flush_events(tx: &mpsc::Sender<FsEvent>, events: Vec<FsEvent>) -> bool {
+    for event in events {
+        if tx.send(event).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 fn flush_priority(kind: &FsEventKind) -> u8 {
@@ -770,6 +880,133 @@ mod tests {
         assert!(map_event_kind(&EventKind::Access(notify::event::AccessKind::Any)).is_none());
     }
 
+    const OLD: &str = "/media/one/old.mkv";
+    const NEW: &str = "/media/two/new.mkv";
+    const QUIET: Duration = Duration::from_secs(1);
+
+    fn native_move(mode: RenameMode, paths: &[&str], tracker: usize) -> NotifyEvent {
+        let event =
+            NotifyEvent::new(EventKind::Modify(ModifyKind::Name(mode))).set_tracker(tracker);
+        paths
+            .iter()
+            .fold(event, |event, path| event.add_path(PathBuf::from(*path)))
+    }
+
+    fn native_burst(events: impl IntoIterator<Item = NotifyEvent>) -> Vec<FsEvent> {
+        let now = Instant::now();
+        let mut state = DebounceState::new(QUIET, QUIET * 4, 16);
+        let roots = [PathBuf::from("/media/one"), PathBuf::from("/media/two")];
+        for event in events {
+            for change in map_notify_event(10, &roots, event) {
+                state.push(change, now);
+            }
+        }
+        assert!(state.drain_due(Some(now)).is_empty());
+        state.drain_due(Some(now + QUIET))
+    }
+
+    fn assert_one_rename(events: &[FsEvent]) {
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].library_id, Some(10));
+        assert_eq!(events[0].path, Path::new(NEW));
+        assert!(matches!(
+            &events[0].kind,
+            FsEventKind::Renamed { from } if from == Path::new(OLD)
+        ));
+    }
+
+    #[test]
+    fn native_both_suppresses_duplicate_from_and_to_in_either_order() {
+        let from = native_move(RenameMode::From, &[OLD], 7);
+        let to = native_move(RenameMode::To, &[NEW], 7);
+        let both = native_move(RenameMode::Both, &[OLD, NEW], 7);
+        assert_one_rename(&native_burst([both.clone()]));
+        assert_one_rename(&native_burst([from.clone(), to.clone(), both.clone()]));
+        assert_one_rename(&native_burst([both.clone(), from.clone(), to.clone()]));
+        assert_one_rename(&native_burst([from, both, to]));
+    }
+
+    #[test]
+    fn native_both_consumes_untracked_source_and_destination_echoes() {
+        let removed = NotifyEvent::new(EventKind::Remove(notify::event::RemoveKind::Any))
+            .add_path(PathBuf::from(OLD));
+        let created = NotifyEvent::new(EventKind::Create(notify::event::CreateKind::Any))
+            .add_path(PathBuf::from(NEW));
+        let both = native_move(RenameMode::Both, &[OLD, NEW], 5);
+        assert_one_rename(&native_burst([
+            removed.clone(),
+            created.clone(),
+            both.clone(),
+        ]));
+        assert_one_rename(&native_burst([both, created, removed]));
+    }
+
+    #[test]
+    fn native_matching_tracker_pairs_halves_in_either_order() {
+        let from = native_move(RenameMode::From, &[OLD], 19);
+        let to = native_move(RenameMode::To, &[NEW], 19);
+        assert_one_rename(&native_burst([from.clone(), to.clone()]));
+        assert_one_rename(&native_burst([to, from]));
+    }
+
+    #[test]
+    fn native_unpaired_halves_expire_as_delete_and_create() {
+        let events = native_burst([
+            native_move(RenameMode::From, &[OLD], 1),
+            native_move(RenameMode::To, &[NEW], 2),
+        ]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].path, Path::new(OLD));
+        assert!(matches!(events[0].kind, FsEventKind::Deleted));
+        assert_eq!(events[1].path, Path::new(NEW));
+        assert!(matches!(events[1].kind, FsEventKind::Created));
+    }
+
+    #[test]
+    fn native_moves_across_libraries_split_even_with_the_same_cookie() {
+        let now = Instant::now();
+        let both = native_move(RenameMode::Both, &[OLD, NEW], 42);
+        for (source, target) in [
+            (both.clone(), both),
+            (
+                native_move(RenameMode::From, &[OLD], 42),
+                native_move(RenameMode::To, &[NEW], 42),
+            ),
+        ] {
+            let mut state = DebounceState::new(QUIET, QUIET * 4, 16);
+            for change in map_notify_event(10, &[PathBuf::from("/media/one")], source)
+                .into_iter()
+                .chain(map_notify_event(20, &[PathBuf::from("/media/two")], target))
+            {
+                state.push(change, now);
+            }
+            let events = state.drain_due(Some(now + QUIET));
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].library_id, Some(10));
+            assert_eq!(events[0].path, Path::new(OLD));
+            assert!(matches!(events[0].kind, FsEventKind::Deleted));
+            assert_eq!(events[1].library_id, Some(20));
+            assert_eq!(events[1].path, Path::new(NEW));
+            assert!(matches!(events[1].kind, FsEventKind::Created));
+        }
+    }
+
+    #[test]
+    fn native_rename_chain_keeps_original_catalog_path() {
+        let middle = "/media/one/middle.mkv";
+        assert_one_rename(&native_burst([
+            native_move(RenameMode::Both, &[OLD, middle], 7),
+            native_move(RenameMode::From, &[middle], 8),
+            native_move(RenameMode::To, &[NEW], 8),
+            native_move(RenameMode::Both, &[middle, NEW], 8),
+        ]));
+    }
+
+    fn closed_watcher_rx() -> mpsc::Receiver<WatcherEvent> {
+        let (_tx, rx) = mpsc::channel(1);
+        rx
+    }
+
     #[tokio::test]
     async fn debounce_flushes_pending_event_when_input_closes() {
         let (raw_tx, raw_rx) = mpsc::channel(2);
@@ -785,7 +1022,14 @@ mod tests {
             .unwrap();
         drop(raw_tx);
 
-        run_debounce_loop(raw_rx, debounced_tx, Duration::from_secs(60), 2).await;
+        run_debounce_loop(
+            raw_rx,
+            closed_watcher_rx(),
+            debounced_tx,
+            Duration::from_secs(60),
+            2,
+        )
+        .await;
         let event = debounced_rx.recv().await.unwrap();
         assert_eq!(event.library_id, Some(library_id));
         assert_eq!(event.path, PathBuf::from("/media/movie.mkv"));
@@ -798,6 +1042,7 @@ mod tests {
         let (debounced_tx, mut debounced_rx) = mpsc::channel(4);
         let task = tokio::spawn(run_debounce_loop(
             raw_rx,
+            closed_watcher_rx(),
             debounced_tx,
             Duration::from_millis(80),
             4,
@@ -844,6 +1089,7 @@ mod tests {
         let (debounced_tx, mut debounced_rx) = mpsc::channel(4);
         let task = tokio::spawn(run_debounce_loop(
             raw_rx,
+            closed_watcher_rx(),
             debounced_tx,
             Duration::from_millis(20),
             1,
@@ -882,11 +1128,14 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let library_id = 10_i64;
         let overflowed = Arc::new(Mutex::new(HashSet::new()));
-        tx.try_send(FsEvent {
-            library_id: Some(library_id),
-            path: PathBuf::from("/media/queued.mkv"),
-            kind: FsEventKind::Created,
-        })
+        tx.try_send(
+            FsEvent {
+                library_id: Some(library_id),
+                path: PathBuf::from("/media/queued.mkv"),
+                kind: FsEventKind::Created,
+            }
+            .into(),
+        )
         .unwrap();
         enqueue_event_with_overflow_refresh(
             &tx,
@@ -897,7 +1146,8 @@ mod tests {
                 library_id: Some(library_id),
                 path: PathBuf::from("/media/dropped.mkv"),
                 kind: FsEventKind::Deleted,
-            },
+            }
+            .into(),
         );
         assert!(overflowed.lock().unwrap().contains(&library_id));
 
@@ -906,8 +1156,8 @@ mod tests {
             .await
             .expect("overflow fallback should be queued")
             .expect("refresh event should arrive");
-        assert_eq!(refresh.library_id, Some(library_id));
-        assert!(matches!(refresh.kind, FsEventKind::ManualRefresh));
+        assert_eq!(refresh.event.library_id, Some(library_id));
+        assert!(matches!(refresh.event.kind, FsEventKind::ManualRefresh));
         tokio::task::yield_now().await;
         assert!(!overflowed.lock().unwrap().contains(&library_id));
     }
@@ -1099,6 +1349,7 @@ mod tests {
 
         let task = tokio::spawn(run_debounce_loop_with_max_wait(
             raw_rx,
+            closed_watcher_rx(),
             debounced_tx,
             Duration::from_millis(60),
             Duration::from_millis(140),
@@ -1160,6 +1411,7 @@ mod tests {
 
             run_debounce_loop_with_max_wait(
                 raw_rx,
+                closed_watcher_rx(),
                 debounced_tx,
                 Duration::from_millis(20),
                 Duration::from_millis(100),
@@ -1207,6 +1459,7 @@ mod tests {
 
         run_debounce_loop_with_max_wait(
             raw_rx,
+            closed_watcher_rx(),
             debounced_tx,
             Duration::from_millis(20),
             Duration::from_millis(100),
@@ -1248,6 +1501,7 @@ mod tests {
 
         run_debounce_loop_with_max_wait(
             raw_rx,
+            closed_watcher_rx(),
             debounced_tx,
             Duration::from_millis(20),
             Duration::from_millis(100),

@@ -126,15 +126,7 @@ impl TestApp {
         library_scan_tx: Option<tokio::sync::mpsc::Sender<emby_api::state::LibraryScanRequest>>,
     ) -> Self {
         let db_url = db_url_override.unwrap_or_else(test_database_url);
-
-        let pool = create_pool(&db_url, 5)
-            .await
-            .expect("Cannot connect to test database");
-
-        run_migrations(&pool)
-            .await
-            .expect("Test database migration failed");
-
+        let pool = migrated_test_pool(&db_url, 5).await;
         let config = test_config(db_url.clone(), uuid::Uuid::new_v4());
 
         let (fs_event_tx, fs_event_rx) = mpsc::channel(100);
@@ -388,22 +380,88 @@ impl TestApp {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/// Resolve the integration test PostgreSQL connection string.
-pub fn test_database_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into())
+fn validate_disposable_test_database_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid PostgreSQL URL".to_owned())?;
+    let name = parsed.path().strip_prefix('/').unwrap_or_default();
+    // Keep the marker inside PostgreSQL's standard 63-byte identifier limit.
+    if !matches!(parsed.scheme(), "postgres" | "postgresql")
+        || name.is_empty()
+        || name.len() > 63
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err("Expected a PostgreSQL URL with an explicit database name".into());
+    }
+
+    // SQLx can take a database from the environment or a query parameter.
+    // Only permit the explicit path we checked, even for caller-supplied URLs.
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .map_err(|_| "Invalid PostgreSQL connection options".to_owned())?;
+    if options.get_database() != Some(name)
+        || parsed
+            .query_pairs()
+            .any(|(key, value)| matches!(key.as_ref(), "dbname" | "database") && value != name)
+    {
+        return Err("The effective database differs from the URL path".into());
+    }
+
+    let name = name.to_ascii_lowercase();
+    let shared = matches!(
+        name.as_str(),
+        "postgres"
+            | "template0"
+            | "template1"
+            | "linlang"
+            | "linger"
+            | "emby"
+            | "prod"
+            | "production"
+            | "linlang_ci_test"
+            | "linger_live_test"
+    );
+    let disposable = name
+        .split(['_', '-', '.'])
+        .any(|token| matches!(token, "test" | "tests" | "tmp" | "temp" | "ephemeral"));
+    if shared || !disposable {
+        return Err("The database name is reserved or lacks a disposable token".into());
+    }
+    Ok(())
 }
 
-/// Connect a PostgreSQL pool of the given size and ensure migrations are applied.
-pub async fn test_pool_with_size(max_connections: u32) -> sqlx::PgPool {
-    let pool = create_pool(&test_database_url(), max_connections)
+fn require_disposable_test_database(url: &str) {
+    if let Err(reason) = validate_disposable_test_database_url(url) {
+        panic!(
+            "Refusing to run integration tests. {reason}. Point TEST_DATABASE_URL (or DATABASE_URL) \
+             at a disposable *_test database such as linlang_test. Tests can delete playback history."
+        );
+    }
+}
+
+/// Resolve the integration test PostgreSQL connection string.
+pub fn test_database_url() -> String {
+    let url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://linlang:password@localhost:5432/linlang_test".into());
+    require_disposable_test_database(&url);
+    url
+}
+
+async fn migrated_test_pool(url: &str, max_connections: u32) -> sqlx::PgPool {
+    require_disposable_test_database(url);
+    let pool = create_pool(url, max_connections)
         .await
         .expect("Cannot connect to test database");
     run_migrations(&pool)
         .await
         .expect("Test database migration failed");
     pool
+}
+
+/// Connect a PostgreSQL pool of the given size and ensure migrations are applied.
+pub async fn test_pool_with_size(max_connections: u32) -> sqlx::PgPool {
+    migrated_test_pool(&test_database_url(), max_connections).await
 }
 
 /// Connect a default 5-connection PostgreSQL pool and ensure migrations are applied.
@@ -592,5 +650,71 @@ fn test_config(database_url: String, instance_id: uuid::Uuid) -> AppConfig {
         ffmpeg_path: std::path::PathBuf::from("/usr/bin/ffmpeg"),
         ffprobe_path: std::path::PathBuf::from("/usr/bin/ffprobe"),
         web_dir: None,
+    }
+}
+
+#[cfg(test)]
+mod disposable_db_guard_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_disposable_path_tokens() {
+        for name in [
+            "linlang_test",
+            "TESTS-01",
+            "tmp.media",
+            "a_temp_b",
+            "ephemeral",
+        ] {
+            let url = format!("postgresql://u:p@host/{name}?sslmode=disable#local");
+            assert_eq!(validate_disposable_test_database_url(&url), Ok(()));
+        }
+    }
+
+    #[test]
+    fn rejects_shared_names_and_partial_tokens() {
+        for name in [
+            "postgres",
+            "template0",
+            "template1",
+            "linlang",
+            "linger",
+            "emby",
+            "prod",
+            "production",
+            "LINLANG_CI_TEST",
+            "linger_live_test",
+            "media_latest",
+            "contest",
+            "testdata",
+        ] {
+            let url = format!("postgres://test:tmp@host/{name}?application_name=test#temp");
+            assert!(
+                validate_disposable_test_database_url(&url).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn requires_an_explicit_unambiguous_database_path() {
+        for url in [
+            "linlang_test",
+            "https://host/linlang_test",
+            "postgres://test",
+            "postgres://test@host/?dbname=linlang_test",
+            "postgres://host/linlang/test",
+            "postgres://host/linlang_test?dbname=linlang",
+            "postgres://host/linlang_test?database=postgres",
+            "postgres://host/linlang%00_test",
+        ] {
+            assert!(validate_disposable_test_database_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "Point TEST_DATABASE_URL (or DATABASE_URL) at a disposable *_test")]
+    async fn rejects_unsafe_test_app_override_before_connecting() {
+        TestApp::spawn_with_database_url("postgres://db.invalid/linlang".into()).await;
     }
 }

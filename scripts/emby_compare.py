@@ -2,11 +2,14 @@
 """Compare a local Linlang instance against a reference Emby server.
 
 Secrets are read from environment variables or .emby-compare.env.local.
+Set COMPARE_DATABASE_URL to the local fixture database if a new admin is needed.
 The generated report redacts tokens and API keys.
 """
 
 from __future__ import annotations
 
+import argparse
+import ipaddress
 import json
 import os
 import pathlib
@@ -17,7 +20,8 @@ import sys
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote_plus, urlencode
+from urllib.parse import quote_plus, urlencode, urlsplit
+from uuid import NAMESPACE_URL, uuid5
 
 import requests
 
@@ -41,17 +45,13 @@ def load_env_file(path: pathlib.Path) -> None:
 load_env_file(LOCAL_ENV)
 
 
-REFERENCE_URL = os.environ.get("REFERENCE_EMBY_URL", "http://127.0.0.1:8096").rstrip("/")
+REFERENCE_URL = os.environ.get("REFERENCE_EMBY_URL", "").rstrip("/")
 REFERENCE_API_KEY = os.environ.get("REFERENCE_EMBY_API_KEY", "")
-LOCAL_URL = os.environ.get("LOCAL_EMBY_URL", "http://127.0.0.1:8096").rstrip("/")
-DATABASE_URL = os.environ.get(
-    "COMPARE_DATABASE_URL", "postgres://linlang:password@127.0.0.1:55432/linlang"
-)
+LOCAL_URL = os.environ.get("LOCAL_EMBY_URL", "").rstrip("/")
+DATABASE_URL = os.environ.get("COMPARE_DATABASE_URL", "")
 LOCAL_ADMIN_USER = os.environ.get("LOCAL_ADMIN_USER", "compare-admin")
 LOCAL_ADMIN_PASSWORD = os.environ.get("LOCAL_ADMIN_PASSWORD", "admin123")
-LOCAL_TEST_USER = os.environ.get("LOCAL_TEST_USER", "compare-user")
 LOCAL_TEST_PASSWORD = os.environ.get("LOCAL_TEST_PASSWORD", "compare123")
-LOCAL_LIBRARY_NAME = os.environ.get("LOCAL_LIBRARY_NAME", "Codex Compare")
 LOCAL_DEVICE_ID = os.environ.get("LOCAL_DEVICE_ID", "codex-audit-web-device")
 LOCAL_DEVICE_NAME = os.environ.get("LOCAL_DEVICE_NAME", "Codex Audit Browser")
 LOCAL_CLIENT_NAME = os.environ.get("LOCAL_CLIENT_NAME", "Emby Web")
@@ -65,6 +65,10 @@ MEDIA_SOURCE = pathlib.Path(
     )
 )
 MEDIA_DIR = pathlib.Path(os.environ.get("COMPARE_MEDIA_DIR", str(ROOT / ".compare-run" / "media")))
+# Keep defaults isolated across worktrees and stable across repeated comparisons.
+FIXTURE_ID = uuid5(NAMESPACE_URL, MEDIA_DIR.resolve().as_uri()).hex[:12]
+LOCAL_TEST_USER = os.environ.get("LOCAL_TEST_USER", f"linlang-compare-{FIXTURE_ID}")
+LOCAL_LIBRARY_NAME = os.environ.get("LOCAL_LIBRARY_NAME", f"Linlang Compare {FIXTURE_ID}")
 TIMEOUT = float(os.environ.get("COMPARE_TIMEOUT_SECS", "30"))
 EPISODE_PATTERN = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,2})")
 COMPARE_PROXY = (
@@ -73,6 +77,54 @@ COMPARE_PROXY = (
     or os.environ.get("REFERENCE_HTTP_PROXY")
 )
 REQUEST_PROXIES = {"http": COMPARE_PROXY, "https": COMPARE_PROXY} if COMPARE_PROXY else None
+
+
+class SetupError(RuntimeError):
+    """Fixture setup would affect existing data or cannot proceed safely."""
+
+
+def origin(url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.query
+        or parsed.fragment
+        or "\\" in url
+    ):
+        raise ValueError("Expected an HTTP(S) base URL without credentials, query or fragment")
+    host = parsed.hostname.rstrip(".")
+    if ":" in host:
+        host = str(ipaddress.IPv6Address(host))
+    else:
+        host = host.encode("idna").decode("ascii").lower()
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    return parsed.scheme, host, port
+
+
+def arguments(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--local-url", default=LOCAL_URL, help="Local server (LOCAL_EMBY_URL)")
+    parser.add_argument(
+        "--reference-url", default=REFERENCE_URL, help="Reference server (REFERENCE_EMBY_URL)"
+    )
+    parser.add_argument(
+        "--allow-destructive-setup",
+        action="store_true",
+        help="Allow replacing the local admin, deleting a conflicting library or sharing its path",
+    )
+    args = parser.parse_args(argv)
+    args.local_url = args.local_url.strip().rstrip("/")
+    args.reference_url = args.reference_url.strip().rstrip("/")
+    if not args.local_url or not args.reference_url:
+        parser.error("Set --local-url and --reference-url or LOCAL_EMBY_URL and REFERENCE_EMBY_URL")
+    try:
+        if origin(args.local_url) == origin(args.reference_url):
+            parser.error("--local-url and --reference-url must have distinct origins (scheme, host, port)")
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
 
 
 @dataclass
@@ -108,7 +160,7 @@ def api_url(base: str, path: str, token: str | None = None) -> str:
 
 
 def request_kwargs(base: str, *, timeout: float = TIMEOUT) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {"timeout": timeout}
+    kwargs: dict[str, Any] = {"timeout": timeout, "allow_redirects": False}
     if REQUEST_PROXIES and base.rstrip("/") == REFERENCE_URL:
         kwargs["proxies"] = REQUEST_PROXIES
     return kwargs
@@ -157,7 +209,6 @@ def http_call(
             url,
             headers=headers or {},
             json=body,
-            allow_redirects=False,
             verify=True,
             **request_kwargs(base, timeout=timeout),
         )
@@ -212,43 +263,50 @@ def run(cmd: list[str], *, cwd: pathlib.Path = ROOT, env: dict[str, str] | None 
     return proc.stdout.strip()
 
 
-def psql(sql: str) -> None:
+def psql(sql: str) -> str:
     exe = shutil.which("psql") or "/opt/homebrew/opt/libpq/bin/psql"
     if not pathlib.Path(exe).exists() and not shutil.which(exe):
-        raise RuntimeError("psql not found")
-    run([exe, DATABASE_URL, "-v", "ON_ERROR_STOP=1", "-c", sql])
+        raise SetupError("psql not found")
+    try:
+        return run([exe, DATABASE_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql])
+    except subprocess.CalledProcessError:
+        # The command line contains database credentials and a password hash.
+        raise SetupError("Admin setup failed. Check COMPARE_DATABASE_URL and the local database.") from None
 
 
 def sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def prepare_media_dir() -> pathlib.Path:
-    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-    if not MEDIA_SOURCE.exists():
-        raise FileNotFoundError(f"Media source not found: {MEDIA_SOURCE}")
+def link_media_sample() -> None:
     dest = MEDIA_DIR / MEDIA_SOURCE.name
     if dest.exists() or dest.is_symlink():
-        return MEDIA_DIR
+        return
     try:
         dest.symlink_to(MEDIA_SOURCE)
     except OSError:
         shutil.copy2(MEDIA_SOURCE, dest)
-    return MEDIA_DIR
 
 
-def seed_admin() -> None:
+def seed_admin(*, allow_destructive_setup: bool = False) -> tuple[str, dict[str, Any]]:
     # Most contract audits run against an already-started local Linlang server.
     # Avoid rebuilding the password-hash helper for every script invocation:
     # it is both needless and can contend with the server's development build.
     try:
-        authenticate_local(LOCAL_ADMIN_USER, LOCAL_ADMIN_PASSWORD)
-        return
-    except (KeyError, ValueError, requests.RequestException):
-        pass
+        return authenticate_local(LOCAL_ADMIN_USER, LOCAL_ADMIN_PASSWORD)
+    except requests.HTTPError as exc:
+        # Missing users and incorrect passwords both produce 401. Never seed
+        # accounts on an outage, a malformed response or a device restriction.
+        if exc.response is None or exc.response.status_code != 401:
+            raise
 
     if LOCAL_ADMIN_PASSWORD != "admin123":
-        raise RuntimeError("gen_hash example currently seeds password admin123")
+        raise SetupError("Local admin login failed. Check LOCAL_ADMIN_USER and LOCAL_ADMIN_PASSWORD.")
+    if not DATABASE_URL:
+        raise SetupError(
+            "Local admin login failed. Check the credentials or set COMPARE_DATABASE_URL "
+            "to the disposable local database to seed an admin."
+        )
     password_hash = run(["cargo", "run", "--quiet", "--package", "linlang-server", "--example", "gen_hash"])
     policy = {
         "IsAdministrator": True,
@@ -268,19 +326,31 @@ def seed_admin() -> None:
         "PlayDefaultAudioTrack": True,
         "EnableNextEpisodeAutoPlay": True,
     }
+    # Enforce the guard in the INSERT itself, including concurrent creations.
+    conflict = "ON CONFLICT DO NOTHING"
+    if allow_destructive_setup:
+        conflict = """
+        ON CONFLICT (name) DO UPDATE SET
+            password_hash = EXCLUDED.password_hash,
+            policy = EXCLUDED.policy,
+            configuration = EXCLUDED.configuration,
+            is_disabled = FALSE
+        """
     sql = f"""
     INSERT INTO users (name, password_hash, policy, configuration, is_disabled)
     VALUES ({sql_literal(LOCAL_ADMIN_USER)}, {sql_literal(password_hash)},
             {sql_literal(json.dumps(policy))}::jsonb,
             {sql_literal(json.dumps(configuration))}::jsonb,
             FALSE)
-    ON CONFLICT (name) DO UPDATE SET
-        password_hash = EXCLUDED.password_hash,
-        policy = EXCLUDED.policy,
-        configuration = EXCLUDED.configuration,
-        is_disabled = FALSE;
+    {conflict} RETURNING 1;
     """
-    psql(sql)
+    if psql(sql) != "1":
+        raise SetupError(
+            f"Refusing to overwrite existing account {LOCAL_ADMIN_USER!r}. "
+            "Check LOCAL_ADMIN_USER and LOCAL_ADMIN_PASSWORD or use --allow-destructive-setup "
+            "to replace a disposable account."
+        )
+    return authenticate_local(LOCAL_ADMIN_USER, LOCAL_ADMIN_PASSWORD)
 
 
 def authenticate_local(username: str, password: str) -> tuple[str, dict[str, Any]]:
@@ -329,24 +399,48 @@ def first_user_id(base: str, token: str) -> str | None:
     return None
 
 
-def ensure_local_library(admin_token: str, media_dir: pathlib.Path) -> str | None:
-    folders = get_json(LOCAL_URL, "/Library/VirtualFolders/Query", admin_token).get("Items", [])
+def ensure_local_library(
+    admin_token: str, media_dir: pathlib.Path, *, allow_destructive_setup: bool = False
+) -> str | None:
+    folders = get_json(LOCAL_URL, "/Library/VirtualFolders/Query", admin_token)["Items"]
+    target = media_dir.resolve()
+    matches = []
     for folder in folders:
-        if folder.get("Name") == LOCAL_LIBRARY_NAME:
-            lib_id = folder.get("Id") or folder.get("ItemId")
-            collection_type = folder.get("CollectionType")
-            locations = folder.get("Locations") or []
-            if collection_type == "tvshows" and str(media_dir) in locations:
-                return lib_id
-            if lib_id:
-                url = api_url(
-                    LOCAL_URL,
-                    f"/Library/VirtualFolders?{urlencode({'Id': lib_id, 'RefreshLibrary': 'false'})}",
-                    admin_token,
-                )
-                resp = requests.delete(url, **request_kwargs(LOCAL_URL))
-                resp.raise_for_status()
-            break
+        locations = [pathlib.Path(path).resolve() for path in folder.get("Locations") or []]
+        if folder["Name"].casefold() == LOCAL_LIBRARY_NAME.casefold():
+            matches.append((folder, locations))
+        elif not allow_destructive_setup and any(
+            target.is_relative_to(path) or path.is_relative_to(target) for path in locations
+        ):
+            raise SetupError(
+                f"Media directory {target} overlaps library {folder['Name']!r}. "
+                "Choose a separate COMPARE_MEDIA_DIR or explicitly allow sharing it "
+                "with --allow-destructive-setup."
+            )
+
+    if len(matches) > 1:
+        raise SetupError("Multiple libraries match LOCAL_LIBRARY_NAME. Choose a unique fixture name.")
+    if matches:
+        folder, locations = matches[0]
+        lib_id = folder.get("Id") or folder.get("ItemId")
+        if folder.get("CollectionType") == "tvshows" and locations == [target]:
+            return lib_id
+        if not allow_destructive_setup:
+            raise SetupError(
+                f"Refusing to delete conflicting library {folder['Name']!r}. "
+                "Choose a different LOCAL_LIBRARY_NAME or use --allow-destructive-setup "
+                "to replace a disposable library."
+            )
+        if not lib_id:
+            raise SetupError("Cannot replace a library without an ID. Choose a new LOCAL_LIBRARY_NAME.")
+        url = api_url(
+            LOCAL_URL,
+            f"/Library/VirtualFolders?{urlencode({'Id': lib_id, 'RefreshLibrary': 'false'})}",
+            admin_token,
+        )
+        resp = requests.delete(url, **request_kwargs(LOCAL_URL))
+        resp.raise_for_status()
+
     resp = post_json(
         LOCAL_URL,
         f"/Library/VirtualFolders?Name={quote_plus(LOCAL_LIBRARY_NAME)}&CollectionType=tvshows",
@@ -579,26 +673,39 @@ def write_report(
     REPORT_PATH.write_text("\n".join(lines) + "\n")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    global LOCAL_URL, REFERENCE_URL
+    args = arguments(argv)
+    LOCAL_URL, REFERENCE_URL = args.local_url, args.reference_url
     if not REFERENCE_API_KEY:
         print("REFERENCE_EMBY_API_KEY is required", file=sys.stderr)
         return 2
+    try:
+        return run_comparison(allow_destructive_setup=args.allow_destructive_setup)
+    except SetupError as exc:
+        print(f"Comparison setup failed: {exc}", file=sys.stderr)
+        return 2
+
+
+def run_comparison(*, allow_destructive_setup: bool) -> int:
     setup_notes: list[str] = []
-    media_dir = prepare_media_dir()
-    setup_notes.append(f"Prepared local media directory {media_dir}")
+    if not MEDIA_SOURCE.is_file():
+        raise SetupError(f"Media source not found: {MEDIA_SOURCE}")
+    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 
-    seed_admin()
-    setup_notes.append(f"Seeded local admin user {LOCAL_ADMIN_USER}")
-
-    local_admin_token, local_auth = authenticate_local(LOCAL_ADMIN_USER, LOCAL_ADMIN_PASSWORD)
+    local_admin_token, local_auth = seed_admin(allow_destructive_setup=allow_destructive_setup)
     os.environ["LOCAL_ADMIN_TOKEN"] = local_admin_token
-    setup_notes.append("Authenticated local admin")
+    setup_notes.append(f"Authenticated local admin {LOCAL_ADMIN_USER}")
+
+    library_id = ensure_local_library(
+        local_admin_token, MEDIA_DIR, allow_destructive_setup=allow_destructive_setup
+    )
+    setup_notes.append(f"Ensured local test library {LOCAL_LIBRARY_NAME} ({library_id or 'unknown id'})")
+    link_media_sample()
+    setup_notes.append(f"Prepared local media directory {MEDIA_DIR}")
 
     test_user_id = ensure_local_test_user(local_admin_token)
     setup_notes.append(f"Ensured local test user {LOCAL_TEST_USER} ({test_user_id}) through API")
-
-    library_id = ensure_local_library(local_admin_token, media_dir)
-    setup_notes.append(f"Ensured local test library {LOCAL_LIBRARY_NAME} ({library_id or 'unknown id'})")
 
     trigger_scan(local_admin_token)
     setup_notes.append("Triggered local library refresh")
