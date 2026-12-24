@@ -120,9 +120,16 @@ pub(super) fn merge_playback_report(
     if body.played_to_completion.is_none() {
         body.played_to_completion = query.played_to_completion;
     }
-    if body.play_session_id.is_none() {
-        body.play_session_id = query.play_session_id.clone();
-    }
+    let play_session_id = [
+        body.play_session_id.as_deref(),
+        query.play_session_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|id| !id.is_empty())
+    .map(str::to_owned);
+    body.play_session_id = play_session_id;
     if let Some(paused) = query.is_paused {
         body.is_paused = Some(paused);
     }
@@ -160,15 +167,11 @@ pub(super) fn merge_playback_report(
 }
 
 pub(super) fn legacy_user_playback_report(
-    body: Option<&Value>,
+    body: PlaybackProgressInfo,
     query: &PlaybackReportQuery,
     public_item_id: i64,
 ) -> PlaybackProgressInfo {
-    let report = body
-        .cloned()
-        .map(playback_report_from_value)
-        .unwrap_or_default();
-    let mut report = merge_playback_report(report, query);
+    let mut report = merge_playback_report(body, query);
     report.item_id = Some(public_item_id.to_string());
     // Emby reports this legacy endpoint as direct play when the client has
     // supplied a concrete media source but omitted an explicit PlayMethod.
@@ -295,6 +298,19 @@ pub(super) fn json_string_vec(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// Unlike capability lists, playlist IDs are positional. Empty slots must
+/// survive parsing, JSON storage and reading the queue back.
+pub(super) fn playlist_id_slots(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(ids)) => ids
+            .iter()
+            .map(|id| json_string(Some(id)).unwrap_or_default())
+            .collect(),
+        Some(Value::String(ids)) => ids.split(',').map(|id| id.trim().to_owned()).collect(),
+        _ => Vec::new(),
+    }
+}
+
 pub(super) fn parse_queue_items(value: Option<&Value>) -> Vec<QueueItem> {
     let Some(Value::Array(items)) = value else {
         return Vec::new();
@@ -357,7 +373,7 @@ pub(super) fn playback_report_from_value(value: Value) -> PlaybackProgressInfo {
         shuffle: json_bool(json_field(&value, "Shuffle")),
         subtitle_offset: json_i32(json_field(&value, "SubtitleOffset")),
         playback_rate: json_f64(json_field(&value, "PlaybackRate")),
-        playlist_item_ids: json_string_vec(json_field(&value, "PlaylistItemIds")),
+        playlist_item_ids: playlist_id_slots(json_field(&value, "PlaylistItemIds")),
         playlist_index: json_i32(json_field(&value, "PlaylistIndex")),
         playlist_length: json_i32(json_field(&value, "PlaylistLength")),
         event_name: json_string(json_field(&value, "EventName"))
@@ -366,18 +382,14 @@ pub(super) fn playback_report_from_value(value: Value) -> PlaybackProgressInfo {
     }
 }
 
-pub(super) fn parse_playback_body(bytes: Bytes) -> AppResult<PlaybackProgressInfo> {
+/// Empty bodies are legitimate query-only requests. A malformed or non-object
+/// body acknowledges the client without performing any lifecycle transition.
+pub(super) fn parse_playback_body(bytes: Bytes) -> Option<PlaybackProgressInfo> {
     if bytes.is_empty() {
-        return Ok(PlaybackProgressInfo::default());
+        return Some(PlaybackProgressInfo::default());
     }
-    let value = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(value) => value,
-        Err(e) => {
-            tracing::warn!("Ignoring invalid playback report body: {e}");
-            return Ok(PlaybackProgressInfo::default());
-        }
-    };
-    Ok(playback_report_from_value(value))
+    let value = serde_json::from_slice::<Value>(&bytes).ok()?;
+    value.is_object().then(|| playback_report_from_value(value))
 }
 
 pub(super) async fn get_sessions(

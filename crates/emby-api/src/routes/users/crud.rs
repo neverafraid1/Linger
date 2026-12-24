@@ -683,7 +683,7 @@ pub(super) async fn get_user_configuration_not_found(
 ) -> axum::response::Response {
     AppError::PlainText {
         status: StatusCode::NOT_FOUND,
-        message: format!("找不到文件 “/Users/{user_id}uration” 。"),
+        message: format!("找不到文件 “/Users/{user_id}/Configuration” 。"),
     }
     .into_response()
 }

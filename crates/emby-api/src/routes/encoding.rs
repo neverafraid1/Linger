@@ -10,7 +10,7 @@ use axum::{
 };
 use emby_core::error::{AppError, AppResult};
 use emby_media::process::force_direct_media_network;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
@@ -61,10 +61,137 @@ struct CodecParameterDefinition {
     setting_key: &'static str,
     type_name: &'static str,
     display_name: &'static str,
-    defaults: Value,
+    defaults: SoftwareEncoderSettings,
     supported_presets: &'static [&'static str],
     supported_profiles: &'static [&'static str],
-    persisted_fields: &'static [&'static str],
+}
+
+const MIN_CRF: u8 = 1;
+const MAX_CRF: u8 = 51;
+const MAX_ENCODER_THREADS: u16 = 16;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct SoftwareEncoderSettings {
+    preset: String,
+    constant_rate_factor: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    use_abr_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_count: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_limit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    x264_options: Option<String>,
+}
+
+impl SoftwareEncoderSettings {
+    pub(super) fn apply_to(self, params: &mut emby_media::command::TranscodeParams) {
+        params.video_preset = Some(self.preset);
+        params.video_constant_rate_factor = Some(self.constant_rate_factor);
+        params.video_use_abr_mode = self.use_abr_mode;
+        params.video_thread_count = self.thread_count;
+        params.video_profile_limit = self.profile_limit;
+        params.video_x264_options = self.x264_options;
+    }
+
+    fn editor_object(&self) -> Value {
+        let mut object = json!(self);
+        object["SupportedPresets"] = json!([]);
+        object["SupportedProfiles"] = json!([]);
+        object["FeatureRequiresPremiere"] = json!(false);
+        object["IsNewItem"] = json!(false);
+        object
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ParameterOrigin {
+    Saved,
+    Update,
+}
+
+impl CodecParameterDefinition {
+    fn resolve(
+        &self,
+        fields: &serde_json::Map<String, Value>,
+        origin: ParameterOrigin,
+    ) -> AppResult<SoftwareEncoderSettings> {
+        let mut settings = self.defaults.clone();
+        for (field, value) in fields {
+            if let Err(error) = self.apply_parameter(&mut settings, field, value) {
+                match origin {
+                    ParameterOrigin::Update => return Err(error),
+                    ParameterOrigin::Saved => {
+                        tracing::warn!(
+                            setting_key = self.setting_key,
+                            %error,
+                            "Ignoring invalid saved codec parameter"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(settings)
+    }
+
+    fn apply_parameter(
+        &self,
+        settings: &mut SoftwareEncoderSettings,
+        field: &str,
+        value: &Value,
+    ) -> AppResult<()> {
+        let invalid = || AppError::ValidationError(format!("Invalid codec parameter: {field}"));
+        let x264 = self.defaults.x264_options.is_some();
+        match field {
+            // Nullable editor controls revert to the codec default when cleared.
+            "ConstantRateFactor" | "ThreadCount" | "ProfileLimit" | "X264Options"
+                if value.is_null() => {}
+            "Preset" => {
+                let preset = value
+                    .as_str()
+                    .filter(|name| self.supported_presets.contains(name))
+                    .ok_or_else(invalid)?;
+                settings.preset = preset.to_owned();
+            }
+            "ConstantRateFactor" => {
+                let crf = value
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .filter(|n| (MIN_CRF..=MAX_CRF).contains(n))
+                    .ok_or_else(invalid)?;
+                settings.constant_rate_factor = crf;
+            }
+            "ThreadCount" => {
+                let threads = value
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|n| *n <= MAX_ENCODER_THREADS)
+                    .ok_or_else(invalid)?;
+                settings.thread_count = Some(threads);
+            }
+            "ProfileLimit" => {
+                let profile = value
+                    .as_str()
+                    .filter(|name| name.is_empty() || self.supported_profiles.contains(name))
+                    .ok_or_else(invalid)?;
+                settings.profile_limit = (!profile.is_empty()).then(|| profile.to_owned());
+            }
+            "UseAbrMode" if x264 => {
+                settings.use_abr_mode = Some(value.as_bool().ok_or_else(invalid)?);
+            }
+            "X264Options" if x264 => {
+                let options = value
+                    .as_str()
+                    .filter(|s| !s.contains('\0'))
+                    .ok_or_else(invalid)?;
+                settings.x264_options = Some(options.to_owned());
+            }
+            // Clients post editor metadata alongside the editable fields.
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 async fn get_ffmpeg_options(
@@ -311,11 +438,13 @@ async fn get_codec_parameters(
 ) -> AppResult<impl IntoResponse> {
     require_admin(&auth)?;
     let definition = resolve_codec_parameter_definition(&state, &query).await?;
-    let mut object = saved_codec_parameters(&state, &definition).await?;
+    let mut object = saved_codec_parameters(&state, &definition)
+        .await?
+        .editor_object();
     object["SupportedPresets"] = json!(definition.supported_presets);
     object["SupportedProfiles"] = json!(definition.supported_profiles);
     object["EditorTitle"] = json!(definition.display_name);
-    let default_object = definition.defaults.clone();
+    let default_object = definition.defaults.editor_object();
     let editor_root = codec_parameter_editor_root(&definition);
     Ok(Json(edit_object_container(
         definition.type_name,
@@ -882,17 +1011,16 @@ fn codec_parameter_definition(codec_id: &str) -> Option<CodecParameterDefinition
             setting_key: "encoding_codec_parameters_libx264",
             type_name: "EncoderParametersH264LibX",
             display_name: "x264",
-            defaults: json!({
-                "SupportedPresets": [],
-                "Preset": "veryfast",
-                "ConstantRateFactor": 23,
-                "UseAbrMode": false,
-                "X264Options": "subme=0:me_range=4:rc_lookahead=10:partitions=none",
-                "SupportedProfiles": [],
-                "FeatureRequiresPremiere": false,
-                "IsNewItem": false
-            }),
+            defaults: SoftwareEncoderSettings {
+                preset: "veryfast".into(),
+                constant_rate_factor: 23,
+                use_abr_mode: Some(false),
+                x264_options: Some("subme=0:me_range=4:rc_lookahead=10:partitions=none".into()),
+                profile_limit: None,
+                thread_count: None,
+            },
             supported_presets: &[
+                "ultrafast",
                 "superfast",
                 "veryfast",
                 "faster",
@@ -910,27 +1038,19 @@ fn codec_parameter_definition(codec_id: &str) -> Option<CodecParameterDefinition
                 "AvcProfileHigh422",
                 "AvcProfileHigh444",
             ],
-            persisted_fields: &[
-                "Preset",
-                "ConstantRateFactor",
-                "UseAbrMode",
-                "X264Options",
-                "ThreadCount",
-                "ProfileLimit",
-            ],
         }),
         "V-E-libx265" => Some(CodecParameterDefinition {
             setting_key: "encoding_codec_parameters_libx265",
             type_name: "EncoderParametersH265LibX",
             display_name: "x265",
-            defaults: json!({
-                "ConstantRateFactor": 28,
-                "SupportedPresets": [],
-                "Preset": "veryfast",
-                "SupportedProfiles": [],
-                "FeatureRequiresPremiere": false,
-                "IsNewItem": false
-            }),
+            defaults: SoftwareEncoderSettings {
+                preset: "veryfast".into(),
+                constant_rate_factor: 28,
+                use_abr_mode: None,
+                x264_options: None,
+                profile_limit: None,
+                thread_count: None,
+            },
             supported_presets: &[
                 "ultrafast",
                 "superfast",
@@ -943,13 +1063,7 @@ fn codec_parameter_definition(codec_id: &str) -> Option<CodecParameterDefinition
                 "veryslow",
                 "placebo",
             ],
-            supported_profiles: &["HevcProfileMain", "HevcProfileMain10"],
-            persisted_fields: &[
-                "ConstantRateFactor",
-                "Preset",
-                "ThreadCount",
-                "ProfileLimit",
-            ],
+            supported_profiles: &["HevcProfileMain", "HevcProfileMain10", "HevcProfileMainSP"],
         }),
         _ => None,
     }
@@ -965,33 +1079,40 @@ fn codec_not_found_error() -> AppError {
 async fn saved_codec_parameters(
     state: &ApiState,
     definition: &CodecParameterDefinition,
-) -> AppResult<Value> {
-    let mut effective = definition.defaults.clone();
+) -> AppResult<SoftwareEncoderSettings> {
     let Some(saved) = emby_db::repo::settings::get(&state.db, definition.setting_key).await? else {
-        return Ok(effective);
+        return Ok(definition.defaults.clone());
     };
-    let saved = match serde_json::from_str::<Value>(&saved) {
-        Ok(saved) => saved,
+    match serde_json::from_str(&saved) {
+        Ok(fields) => definition.resolve(&fields, ParameterOrigin::Saved),
         Err(error) => {
             tracing::warn!(
                 setting_key = definition.setting_key,
                 %error,
                 "Ignoring malformed saved codec parameters JSON; falling back to defaults"
             );
-            return Ok(effective);
-        }
-    };
-    let (Some(effective_fields), Some(saved_fields)) =
-        (effective.as_object_mut(), saved.as_object())
-    else {
-        return Ok(effective);
-    };
-    for field in definition.persisted_fields {
-        if let Some(value) = saved_fields.get(*field).filter(|value| !value.is_null()) {
-            effective_fields.insert((*field).into(), value.clone());
+            Ok(definition.defaults.clone())
         }
     }
-    Ok(effective)
+}
+
+pub(super) async fn configured_software_encoder_settings(
+    state: &ApiState,
+    video_codec: &str,
+) -> Option<SoftwareEncoderSettings> {
+    let codec_id = match video_codec {
+        "h264" => "V-E-libx264",
+        "hevc" => "V-E-libx265",
+        _ => return None,
+    };
+    let definition = codec_parameter_definition(codec_id)?;
+    match saved_codec_parameters(state, &definition).await {
+        Ok(settings) => Some(settings),
+        Err(error) => {
+            tracing::warn!(codec_id, %error, "Failed to load encoder settings; using defaults");
+            Some(definition.defaults)
+        }
+    }
 }
 
 async fn save_codec_parameters(
@@ -1008,11 +1129,9 @@ async fn save_codec_parameters(
         });
     }
     let object = parse_encoding_json_object(body, definition.type_name)?;
-    let encoded = serde_json::to_string(&filtered_encoding_fields(
-        definition.persisted_fields.iter().copied(),
-        &object,
-    ))
-    .map_err(|error| AppError::InternalError(error.to_string()))?;
+    let settings = definition.resolve(&object, ParameterOrigin::Update)?;
+    let encoded = serde_json::to_string(&settings)
+        .map_err(|error| AppError::InternalError(error.to_string()))?;
     emby_db::repo::settings::set(&state.db, definition.setting_key, &encoded).await
 }
 
@@ -1109,14 +1228,14 @@ fn codec_preset_editor_item(definition: &CodecParameterDefinition) -> Value {
 
 fn codec_crf_editor_item(definition: &CodecParameterDefinition) -> Value {
     let description = if definition.type_name == "EncoderParametersH264LibX" {
-        "恒定码率因子 (CRF) 是 x264 编码器的默认质量设置。您可以将值设置在 0 到 51 之间，其中较低的值会带来更好的质量（但代价是文件尺寸更大）。合理值介于 18 和 28 之间。默认值为 23 。"
+        "恒定码率因子 (CRF) 是 x264 编码器的默认质量设置。您可以将值设置在 1 到 51 之间，其中较低的值会带来更好的质量（但代价是文件尺寸更大）。合理值介于 18 和 28 之间。默认值为 23 。"
     } else {
         "恒定码率因子 (CRF) 是 x265 编码器的默认质量设置。您可以将值设置在 1 到 51 之间，其中较低的值会带来更好的质量（但代价是文件尺寸更大）。x265 的默认值是 28 ，您可以使用它作为调整起点。"
     };
     json!({
         "DecimalPlaces": 0,
-        "MaxValue": 51,
-        "MinValue": 1,
+        "MaxValue": MAX_CRF,
+        "MinValue": MIN_CRF,
         "EditorType": "Numeric",
         "Name": "ConstantRateFactor",
         "Id": "ConstantRateFactor",
@@ -1132,7 +1251,7 @@ fn codec_crf_editor_item(definition: &CodecParameterDefinition) -> Value {
 fn codec_thread_count_editor_item() -> Value {
     json!({
         "DecimalPlaces": 0,
-        "MaxValue": 16,
+        "MaxValue": MAX_ENCODER_THREADS,
         "MinValue": 0,
         "EditorType": "Numeric",
         "Name": "ThreadCount",
@@ -1166,18 +1285,17 @@ fn codec_profile_editor_item(definition: &CodecParameterDefinition) -> Value {
 }
 
 fn preset_editor_options(definition: &CodecParameterDefinition) -> Vec<Value> {
-    let mut options = Vec::new();
-    if definition.type_name == "EncoderParametersH264LibX" {
-        options.push(json!({"Value": "ultrafast", "Name": "Ultrafast", "IsEnabled": true}));
-    }
-    options.extend(definition.supported_presets.iter().map(|preset| {
-        json!({
-            "Value": preset,
-            "Name": display_preset_name(preset),
-            "IsEnabled": true
+    definition
+        .supported_presets
+        .iter()
+        .map(|preset| {
+            json!({
+                "Value": preset,
+                "Name": display_preset_name(preset),
+                "IsEnabled": true
+            })
         })
-    }));
-    options
+        .collect()
 }
 
 fn display_preset_name(preset: &str) -> String {
@@ -1192,12 +1310,8 @@ fn profile_editor_options(definition: &CodecParameterDefinition) -> Vec<Value> {
     if definition.type_name == "EncoderParametersH264LibX" {
         return vec![
             json!({"Value": "", "Name": "", "IsEnabled": true}),
-            json!({"Value": "AvcProfileConstrainedBaseline", "Name": "Constrained Baseline Profile", "IsEnabled": true}),
             json!({"Value": "AvcProfileBaseline", "Name": "Baseline Profile", "IsEnabled": true}),
             json!({"Value": "AvcProfileMain", "Name": "Main Profile", "IsEnabled": true}),
-            json!({"Value": "AvcProfileExtended", "Name": "Extended Profile", "IsEnabled": true}),
-            json!({"Value": "AvcProfileConstrainedHigh", "Name": "Constrained High Profile", "IsEnabled": true}),
-            json!({"Value": "AvcProfileProgressiveHigh", "Name": "Progressive High Profile", "IsEnabled": true}),
             json!({"Value": "AvcProfileHigh", "Name": "High Profile", "IsEnabled": true}),
             json!({"Value": "AvcProfileHigh10", "Name": "High 10 Profile", "IsEnabled": true}),
             json!({"Value": "AvcProfileHigh422", "Name": "High 4:2:2 Profile", "IsEnabled": true}),
@@ -1209,7 +1323,6 @@ fn profile_editor_options(definition: &CodecParameterDefinition) -> Vec<Value> {
         json!({"Value": "HevcProfileMain", "Name": "Main Profile", "IsEnabled": true}),
         json!({"Value": "HevcProfileMain10", "Name": "Main 10 Profile", "IsEnabled": true}),
         json!({"Value": "HevcProfileMainSP", "Name": "Main Still Picture", "IsEnabled": true}),
-        json!({"Value": "HevcProfileMainRext", "Name": "Range Extension (REXT)", "IsEnabled": true}),
     ]
 }
 
@@ -1310,8 +1423,8 @@ fn x264_codec_info() -> Value {
         "AvcProfileHigh444",
     ];
     codec["MaxBitRate"] = json!("781 Mbit/s");
-    codec["MinConstantRateFactor"] = json!(0);
-    codec["MaxConstantRateFactor"] = json!(51);
+    codec["MinConstantRateFactor"] = json!(MIN_CRF);
+    codec["MaxConstantRateFactor"] = json!(MAX_CRF);
     codec["SupportedColorFormats"] = json!([
         "yuv420p",
         "yuvj420p",
@@ -1399,8 +1512,8 @@ fn x265_codec_info() -> Value {
     let level = hevc_level();
     let profiles = ["HevcProfileMain", "HevcProfileMain10"];
     codec["MaxBitRate"] = json!("234 Mbit/s");
-    codec["MinConstantRateFactor"] = json!(0);
-    codec["MaxConstantRateFactor"] = json!(51);
+    codec["MinConstantRateFactor"] = json!(MIN_CRF);
+    codec["MaxConstantRateFactor"] = json!(MAX_CRF);
     codec["SupportedColorFormats"] = json!([
         "yuv420p",
         "yuvj420p",
@@ -1649,6 +1762,92 @@ fn software_codec_device() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_editor_and_command_use_the_same_effective_parameters() {
+        use emby_media::command::{TranscodeParams, build_stream_args};
+
+        let complete = json!({
+            "Preset": "slow", "ConstantRateFactor": 20, "UseAbrMode": false,
+            "ThreadCount": 4, "ProfileLimit": "AvcProfileHigh", "X264Options": "aq-mode=3"
+        });
+        for (id, codec, supplied, preset, crf) in [
+            ("V-E-libx264", "h264", json!({}), "veryfast", 23),
+            ("V-E-libx265", "hevc", json!({}), "veryfast", 28),
+            ("V-E-libx264", "h264", json!({"Preset": "fast"}), "fast", 23),
+            (
+                "V-E-libx265",
+                "hevc",
+                json!({"ConstantRateFactor": 18}),
+                "veryfast",
+                18,
+            ),
+            ("V-E-libx264", "h264", complete.clone(), "slow", 20),
+        ] {
+            let definition = codec_parameter_definition(id).unwrap();
+            let update = definition
+                .resolve(supplied.as_object().unwrap(), ParameterOrigin::Update)
+                .unwrap();
+            let stored = serde_json::to_value(&update).unwrap();
+            let settings = definition
+                .resolve(stored.as_object().unwrap(), ParameterOrigin::Saved)
+                .unwrap();
+            let editor = settings.editor_object();
+            assert_eq!(editor["Preset"], preset);
+            assert_eq!(editor["ConstantRateFactor"], crf);
+            let mut params = TranscodeParams {
+                video_codec: Some(codec.into()),
+                ..Default::default()
+            };
+            settings.apply_to(&mut params);
+            let args = build_stream_args(&params);
+            assert!(args.windows(2).any(|pair| pair == ["-preset", preset]));
+            let crf = crf.to_string();
+            assert!(args.windows(2).any(|pair| pair == ["-crf", crf.as_str()]));
+            if codec == "h264" {
+                let options = editor["X264Options"].as_str().unwrap();
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["-x264-params", options])
+                );
+            }
+            if supplied == complete {
+                assert_eq!(stored, complete);
+                assert!(args.windows(2).any(|pair| pair == ["-threads", "4"]));
+                assert!(args.windows(2).any(|pair| pair == ["-profile:v", "high"]));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_codec_updates_are_rejected_and_legacy_damage_is_isolated() {
+        let definition = codec_parameter_definition("V-E-libx264").unwrap();
+        for invalid in [
+            json!({"ConstantRateFactor": "23"}),
+            json!({"ConstantRateFactor": 0}),
+            json!({"ConstantRateFactor": 52}),
+            json!({"ConstantRateFactor": 17.5}),
+            json!({"ThreadCount": -1}),
+            json!({"ThreadCount": 17}),
+            json!({"Preset": true}),
+            json!({"Preset": "unknown"}),
+            json!({"UseAbrMode": "false"}),
+            json!({"ProfileLimit": "HevcProfileMain"}),
+            json!({"X264Options": []}),
+        ] {
+            assert!(matches!(
+                definition.resolve(invalid.as_object().unwrap(), ParameterOrigin::Update),
+                Err(AppError::ValidationError(_))
+            ));
+        }
+        let legacy = json!({"Preset":"slow", "ConstantRateFactor":"bad", "ThreadCount":16});
+        let settings = definition
+            .resolve(legacy.as_object().unwrap(), ParameterOrigin::Saved)
+            .unwrap();
+        assert_eq!(settings.preset, "slow");
+        assert_eq!(settings.constant_rate_factor, 23);
+        assert_eq!(settings.thread_count, Some(16));
+    }
 
     #[test]
     fn encoding_updates_only_keep_root_known_fields() {

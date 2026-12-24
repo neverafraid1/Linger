@@ -15,6 +15,10 @@ use emby_core::{
 use emby_media::{
     command::{REMOTE_IO_TIMEOUT_MICROS, supports_rw_timeout},
     process::force_direct_media_network,
+    subtitle::{
+        HlsSubtitleSegment, SubtitleFormat, convert_file, embedded_delivery_extension,
+        subtitle_mime,
+    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -97,10 +101,42 @@ struct SubtitleStreamQuery {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct SubtitleWindow {
+pub(super) struct SubtitleWindow {
     start_ticks: Option<i64>,
     end_ticks: Option<i64>,
     copy_timestamps: bool,
+}
+
+pub(super) enum SubtitleRequest {
+    Direct {
+        format: String,
+        window: SubtitleWindow,
+    },
+    Hls(HlsSubtitleSegment),
+}
+
+impl SubtitleRequest {
+    fn format(&self) -> &str {
+        match self {
+            Self::Direct { format, .. } => format,
+            Self::Hls(_) => "vtt",
+        }
+    }
+
+    fn render(self, path: &str, data: Vec<u8>) -> AppResult<(Vec<u8>, &'static str)> {
+        match self {
+            Self::Direct { format, window } => {
+                let data = convert_file(data, path, &format)?;
+                Ok((
+                    apply_subtitle_window(data, &format, window),
+                    subtitle_mime(&format),
+                ))
+            }
+            Self::Hls(segment) => {
+                Ok((segment.render_file(path, &data)?, "text/vtt; charset=utf-8"))
+            }
+        }
+    }
 }
 
 impl SubtitleStreamQuery {
@@ -185,27 +221,67 @@ async fn serve_subtitle(
         return empty_subtitle_response(format);
     }
 
-    match resolve_subtitle_path(state, &row, index, format).await {
-        Ok(Some(path)) => match read_subtitle_payload(&path, format, window).await {
-            Ok((data, mime)) => {
-                let mut builder = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, mime);
-                let body = if include_body {
-                    Body::from(data)
-                } else {
-                    builder = builder.header(header::CONTENT_LENGTH, data.len().to_string());
-                    Body::empty()
-                };
-                builder
-                    .body(body)
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-            }
-            Err(error) => subtitle_io_error_response(&path, "Subtitle file not found", error),
-        },
-        Ok(None) => (StatusCode::NOT_FOUND, "Subtitle stream not found").into_response(),
-        Err(error) => error.into_response(),
-    }
+    let request = SubtitleRequest::Direct {
+        format: format.to_owned(),
+        window,
+    };
+    serve_resolved_subtitle(state, &row, media_source_id, index, request, include_body).await
+}
+
+pub(super) async fn serve_resolved_subtitle(
+    state: &ApiState,
+    row: &emby_db::models::MediaItemRow,
+    media_source_id: &str,
+    index: i32,
+    request: SubtitleRequest,
+    include_body: bool,
+) -> Response {
+    let path =
+        match resolve_subtitle_path(state, row, media_source_id, index, request.format()).await {
+            Ok(path) => path,
+            Err(error) => return error.into_response(),
+        };
+    serve_subtitle_file(&path, request, include_body).await
+}
+
+pub(super) async fn serve_subtitle_file(
+    path: &str,
+    request: SubtitleRequest,
+    include_body: bool,
+) -> Response {
+    let (data, mime) = match read_subtitle_payload(path, request).await {
+        Ok(payload) => payload,
+        Err(AppError::IoError(error)) => {
+            return subtitle_io_error_response(path, "Subtitle file not found", error);
+        }
+        Err(error) => return error.into_response(),
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, data.len())
+        .body(if include_body {
+            Body::from(data)
+        } else {
+            Body::empty()
+        })
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(super) fn selected_media_source<'a>(
+    media_sources: &'a Value,
+    canonical_primary_id: &str,
+    requested_id: &str,
+) -> Option<&'a Value> {
+    let sources = media_sources.as_array()?;
+    sources
+        .iter()
+        .find(|source| source.get("Id").and_then(Value::as_str) == Some(requested_id))
+        .or_else(|| {
+            (requested_id == canonical_primary_id)
+                .then(|| sources.first())
+                .flatten()
+        })
 }
 
 pub(crate) fn media_source_id_matches(
@@ -252,11 +328,12 @@ async fn get_attachment_stream(
         Err(e) => return e.into_response(),
     };
 
+    let filename = attachment_file_name(&row, index);
     if let Some(path) = find_media_stream_path(&row, index, "Attachment") {
-        return serve_attachment_file(&path).await;
+        return serve_attachment_file(&path, &filename).await;
     }
-    match extract_attachment_to_cache(&state, &row, index).await {
-        Ok(path) => serve_attachment_file(&path.to_string_lossy()).await,
+    match extract_attachment_to_cache(&state, &row, index, &filename).await {
+        Ok(path) => serve_attachment_file(&path.to_string_lossy(), &filename).await,
         Err(AppError::NotFound(_)) => {
             (StatusCode::NOT_FOUND, "Attachment stream not found").into_response()
         }
@@ -290,20 +367,47 @@ fn find_media_stream_path(
 async fn resolve_subtitle_path(
     state: &ApiState,
     row: &emby_db::models::MediaItemRow,
+    media_source_id: &str,
     index: i32,
     requested_format: &str,
-) -> AppResult<Option<String>> {
-    if let Some(path) = find_media_stream_path(row, index, "Subtitle") {
-        return Ok(Some(path));
+) -> AppResult<String> {
+    let streams = selected_media_source(
+        &row.media_sources,
+        &format!("mediasource_{}", row.id),
+        media_source_id,
+    )
+    .and_then(|source| source.get("MediaStreams"))
+    .and_then(Value::as_array)
+    .filter(|streams| !streams.is_empty())
+    .or_else(|| row.media_streams.as_array());
+    let stream = streams
+        .into_iter()
+        .flatten()
+        .find(|stream| {
+            stream.get("Index").and_then(Value::as_i64) == Some(i64::from(index))
+                && stream
+                    .get("Type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value.eq_ignore_ascii_case("Subtitle"))
+        })
+        .ok_or_else(|| AppError::NotFound("Subtitle stream not found".into()))?;
+    if let Some(path) = stream
+        .get("Path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(path.to_owned());
     }
-    match extract_embedded_subtitle_to_cache(state, row, index, requested_format).await {
-        Ok(path) => Ok(Some(path.to_string_lossy().into_owned())),
-        Err(AppError::NotFound(_)) => Ok(None),
-        Err(error) => {
-            tracing::warn!(item_id = %row.id, index, %error, "Embedded subtitle extraction failed");
-            Err(error)
-        }
+    if stream.get("IsExternal").and_then(Value::as_bool) == Some(true) {
+        return Err(AppError::NotFound("Subtitle file not found".into()));
     }
+    if !is_text_subtitle_stream(stream) {
+        return Err(AppError::ValidationError(
+            "Unsupported embedded subtitle codec".into(),
+        ));
+    }
+    let path = extract_embedded_subtitle_to_cache(state, row, index, requested_format).await?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 async fn extract_embedded_subtitle_to_cache(
@@ -312,25 +416,6 @@ async fn extract_embedded_subtitle_to_cache(
     index: i32,
     requested_format: &str,
 ) -> AppResult<std::path::PathBuf> {
-    let stream = row
-        .media_streams
-        .as_array()
-        .and_then(|streams| {
-            streams.iter().find(|stream| {
-                stream.get("Index").and_then(Value::as_i64) == Some(i64::from(index))
-                    && stream
-                        .get("Type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| value.eq_ignore_ascii_case("Subtitle"))
-            })
-        })
-        .ok_or_else(|| AppError::NotFound("Subtitle stream not found".into()))?;
-    if !is_text_subtitle_stream(stream) {
-        return Err(AppError::NotFound(
-            "Subtitle stream is not text based".into(),
-        ));
-    }
-
     let (extension, encoder, muxer) = subtitle_output_format(requested_format)?;
     let input = resolve_play_path(row)
         .ok_or_else(|| AppError::NotFound(format!("Item {} has no file path", row.id)))?;
@@ -358,8 +443,10 @@ async fn extract_embedded_subtitle_to_cache(
         Err(error) => return Err(AppError::IoError(error)),
     }
 
+    if !input.contains("://") && !tokio::fs::try_exists(&input).await? {
+        return Err(AppError::NotFound("Subtitle source file not found".into()));
+    }
     let _extraction_permit = state.acquire_media_extraction_permit().await?;
-
     let temp_path = dir.join(format!(".embedded-{index}-{}.tmp", Uuid::new_v4().simple()));
     let mut temp_guard = TempFileGuard::new(temp_path.clone());
     let map = format!("0:{index}");
@@ -390,13 +477,16 @@ async fn extract_embedded_subtitle_to_cache(
             stderr.trim()
         )));
     }
-    let metadata = tokio::fs::metadata(&temp_path)
-        .await
-        .map_err(AppError::IoError)?;
-    if metadata.len() == 0 {
-        return Err(AppError::NotFound(
-            "Embedded subtitle extraction produced no data".into(),
-        ));
+    // A successful extraction of a track with no cues is still a valid
+    // WebVTT resource. Cache its header so later windows can reuse it.
+    match (tokio::fs::metadata(&temp_path).await?.len(), extension) {
+        (0, "vtt") => tokio::fs::write(&temp_path, b"WEBVTT\n\n").await?,
+        (0, _) => {
+            return Err(AppError::TranscodeError(
+                "Embedded subtitle extraction produced no data".into(),
+            ));
+        }
+        _ => {}
     }
     tokio::fs::rename(&temp_path, &output_path).await?;
     temp_guard.disarm();
@@ -404,29 +494,17 @@ async fn extract_embedded_subtitle_to_cache(
 }
 
 fn is_text_subtitle_stream(stream: &Value) -> bool {
-    if let Some(is_text) = stream.get("IsTextSubtitleStream").and_then(Value::as_bool) {
-        return is_text;
-    }
     stream
         .get("Codec")
         .and_then(Value::as_str)
-        .is_some_and(|codec| {
-            matches!(
-                codec.to_ascii_lowercase().as_str(),
-                "srt" | "subrip" | "ass" | "ssa" | "vtt" | "webvtt" | "mov_text" | "ttml"
-            )
-        })
+        .and_then(embedded_delivery_extension)
+        .is_some()
 }
 
 fn subtitle_output_format(format: &str) -> AppResult<(&'static str, &'static str, &'static str)> {
-    match format.to_ascii_lowercase().as_str() {
-        "vtt" | "webvtt" => Ok(("vtt", "webvtt", "webvtt")),
-        "srt" | "subrip" => Ok(("srt", "srt", "srt")),
-        "ass" | "ssa" => Ok(("ass", "ass", "ass")),
-        _ => Err(AppError::ValidationError(format!(
-            "Unsupported subtitle format: {format}"
-        ))),
-    }
+    SubtitleFormat::from_extension(format)
+        .map(SubtitleFormat::ffmpeg_output)
+        .ok_or_else(|| AppError::ValidationError(format!("Unsupported subtitle format: {format}")))
 }
 
 fn subtitle_io_error_response(
@@ -443,7 +521,7 @@ fn subtitle_io_error_response(
     )
 }
 
-async fn serve_attachment_file(path: &str) -> Response {
+async fn serve_attachment_file(path: &str, filename: &str) -> Response {
     match tokio::fs::File::open(path).await {
         Ok(file) => {
             let metadata = match file.metadata().await {
@@ -452,11 +530,6 @@ async fn serve_attachment_file(path: &str) -> Response {
                     return subtitle_io_error_response(path, "Attachment file not found", error);
                 }
             };
-            let filename = std::path::Path::new(path)
-                .file_name()
-                .and_then(|v| v.to_str())
-                .unwrap_or("attachment.bin");
-            let filename = sanitize_attachment_filename(filename);
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, attachment_mime(path))
@@ -476,10 +549,10 @@ async fn extract_attachment_to_cache(
     state: &ApiState,
     row: &emby_db::models::MediaItemRow,
     index: i32,
+    filename: &str,
 ) -> AppResult<std::path::PathBuf> {
     let input = resolve_play_path(row)
         .ok_or_else(|| AppError::NotFound(format!("Item {} has no file path", row.id)))?;
-    let filename = attachment_file_name(row, index);
     let dir = state
         .config
         .cache_dir
@@ -491,7 +564,7 @@ async fn extract_attachment_to_cache(
             format!("Cannot create attachment cache directory: {e}"),
         ))
     })?;
-    let output_path = dir.join(&filename);
+    let output_path = dir.join(attachment_cache_name(index, filename));
     let cache_lock = state.media_extraction_lock(format!("attachment:{}:{index}", row.id));
     let _cache_lock_guard = cache_lock.lock().await;
     match tokio::fs::metadata(&output_path).await {
@@ -585,6 +658,10 @@ fn attachment_file_name(row: &emby_db::models::MediaItemRow, index: i32) -> Stri
     sanitize_attachment_filename(candidate.as_deref().unwrap_or("attachment.bin"))
 }
 
+fn attachment_cache_name(index: i32, filename: &str) -> String {
+    format!("{index}_{filename}")
+}
+
 fn sanitize_attachment_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -621,52 +698,27 @@ fn attachment_mime(path: &str) -> &'static str {
 
 async fn read_subtitle_payload(
     path: &str,
-    requested_format: &str,
-    window: SubtitleWindow,
-) -> std::io::Result<(Vec<u8>, &'static str)> {
+    request: SubtitleRequest,
+) -> AppResult<(Vec<u8>, &'static str)> {
+    use tokio::io::AsyncReadExt;
+
     const MAX_SUBTITLE_BYTES: u64 = 32 * 1024 * 1024;
-    let metadata = tokio::fs::metadata(path).await?;
-    if metadata.len() > MAX_SUBTITLE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "subtitle file exceeds the 32 MiB response limit",
-        ));
-    }
-    let data = tokio::fs::read(path).await?;
+    let file = tokio::fs::File::open(path).await?;
+    let mut data = Vec::new();
+    file.take(MAX_SUBTITLE_BYTES + 1)
+        .read_to_end(&mut data)
+        .await?;
     if data.len() as u64 > MAX_SUBTITLE_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "subtitle file exceeds the 32 MiB response limit",
-        ));
+        )
+        .into());
     }
-    let path = path.to_string();
-    let requested_format = requested_format.to_string();
-    tokio::task::spawn_blocking(move || {
-        let requested = requested_format.to_lowercase();
-        let target_format = match requested.as_str() {
-            "vtt" | "webvtt" => Some(emby_media::subtitle::SubtitleFormat::Vtt),
-            "srt" | "subrip" => Some(emby_media::subtitle::SubtitleFormat::Srt),
-            "ass" | "ssa" => Some(emby_media::subtitle::SubtitleFormat::Ass),
-            _ => None,
-        };
-        let source_format = source_subtitle_ext(&path)
-            .and_then(emby_media::subtitle::SubtitleFormat::from_extension);
-        let (data, mime) = match (source_format, target_format) {
-            (Some(from), Some(to)) if from != to => {
-                let text = String::from_utf8(data)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-                let converted =
-                    emby_media::subtitle::convert(&text, from, to).map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-                    })?;
-                (converted.into_bytes(), to.mime_type())
-            }
-            _ => (data, subtitle_mime(&requested_format)),
-        };
-        Ok((apply_subtitle_window(data, &requested_format, window), mime))
-    })
-    .await
-    .map_err(std::io::Error::other)?
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || request.render(&path, data))
+        .await
+        .map_err(|error| AppError::InternalError(format!("Subtitle task failed: {error}")))?
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -835,21 +887,6 @@ fn format_subtitle_timestamp(ticks: i64, shape: SubtitleTimestampShape) -> Strin
     }
 }
 
-fn source_subtitle_ext(path: &str) -> Option<&'static str> {
-    std::path::Path::new(path)
-        .extension()
-        .and_then(|v| v.to_str())
-        .map(|v| v.to_ascii_lowercase())
-        .as_deref()
-        .map(|v| match v {
-            "srt" | "subrip" => "srt",
-            "vtt" | "webvtt" => "vtt",
-            "ass" => "ass",
-            "ssa" => "ssa",
-            _ => "other",
-        })
-}
-
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 struct UploadSubtitleRequest {
@@ -873,7 +910,7 @@ fn sanitize_subtitle_format(raw: Option<&str>) -> String {
         .trim_start_matches('.')
         .to_ascii_lowercase();
     match ext.as_str() {
-        "srt" | "vtt" | "webvtt" | "ass" | "ssa" | "sub" | "smi" | "ttml" => ext,
+        "srt" | "vtt" | "webvtt" | "ass" | "ssa" | "sub" | "smi" | "sami" | "ttml" => ext,
         _ => "srt".into(),
     }
 }
@@ -1289,16 +1326,6 @@ async fn search_remote_subtitles(
     Ok(Json(filtered))
 }
 
-fn subtitle_mime(format: &str) -> &'static str {
-    match format.to_lowercase().as_str() {
-        "srt" => "text/plain",
-        "vtt" | "webvtt" => "text/vtt",
-        "ass" | "ssa" => "text/x-ssa",
-        "sub" => "text/plain",
-        _ => "text/plain",
-    }
-}
-
 #[cfg(test)]
 mod media_source_tests {
     use super::media_source_id_matches;
@@ -1444,6 +1471,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_cache_separates_indices_without_changing_download_names() {
+        let root = std::env::temp_dir().join(format!("linlang-attachment-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        for name in ["font.ttf", "attachment.bin"] {
+            for index in [2, 3] {
+                let path = root.join(attachment_cache_name(index, name));
+                tokio::fs::write(&path, [index as u8]).await.unwrap();
+            }
+            for index in [2, 3] {
+                let path = root.join(attachment_cache_name(index, name));
+                let response = serve_attachment_file(path.to_str().unwrap(), name).await;
+                assert_eq!(
+                    response.headers()[header::CONTENT_DISPOSITION]
+                        .to_str()
+                        .unwrap(),
+                    format!("attachment; filename=\"{name}\"")
+                );
+                let data = axum::body::to_bytes(response.into_body(), 16)
+                    .await
+                    .unwrap();
+                assert_eq!(data.as_ref(), &[index as u8]);
+            }
+        }
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn attachment_dump_requires_nonempty_data_and_cleans_up_on_early_exit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("font.ttf");
@@ -1584,10 +1638,13 @@ mod tests {
         ));
         let ass_content = "[Script Info]\nTitle: Test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\\b1}Hello\\NWorld\n";
         tokio::fs::write(&ass_path, ass_content).await.unwrap();
-        let (bytes, mime) =
-            read_subtitle_payload(ass_path.to_str().unwrap(), "vtt", SubtitleWindow::default())
-                .await
-                .unwrap();
+        let request = SubtitleRequest::Direct {
+            format: "vtt".into(),
+            window: SubtitleWindow::default(),
+        };
+        let (bytes, mime) = read_subtitle_payload(ass_path.to_str().unwrap(), request)
+            .await
+            .unwrap();
         let _ = tokio::fs::remove_file(&ass_path).await;
         let text = String::from_utf8(bytes).unwrap();
         assert_eq!(mime, "text/vtt");

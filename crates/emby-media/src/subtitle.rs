@@ -16,10 +16,10 @@ pub enum SubtitleFormat {
 impl SubtitleFormat {
     /// Detect format from file extension.
     pub fn from_extension(ext: &str) -> Option<Self> {
-        match ext.to_lowercase().as_str() {
-            "srt" => Some(Self::Srt),
+        match ext.trim().to_ascii_lowercase().as_str() {
+            "srt" | "subrip" => Some(Self::Srt),
             "ass" | "ssa" => Some(Self::Ass),
-            "vtt" => Some(Self::Vtt),
+            "vtt" | "webvtt" => Some(Self::Vtt),
             _ => None,
         }
     }
@@ -27,9 +27,122 @@ impl SubtitleFormat {
     pub fn mime_type(&self) -> &'static str {
         match self {
             Self::Srt => "text/plain",
-            Self::Ass => "text/plain",
+            Self::Ass => "text/x-ssa",
             Self::Vtt => "text/vtt",
         }
+    }
+
+    /// Cache extension, FFmpeg subtitle encoder and muxer.
+    pub fn ffmpeg_output(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Vtt => ("vtt", "webvtt", "webvtt"),
+            Self::Srt => ("srt", "srt", "srt"),
+            Self::Ass => ("ass", "ass", "ass"),
+        }
+    }
+}
+
+/// Whitelist for external originals. Only formats recognized by
+/// SubtitleFormat are also eligible for conversion.
+fn original_extension(ext: &str) -> Option<&'static str> {
+    match ext.trim().to_ascii_lowercase().as_str() {
+        "ssa" => Some("ssa"),
+        "sub" => Some("sub"),
+        "ttml" => Some("ttml"),
+        "smi" | "sami" => Some("smi"),
+        _ => SubtitleFormat::from_extension(ext).map(|format| format.ffmpeg_output().0),
+    }
+}
+
+pub fn embedded_delivery_extension(codec: &str) -> Option<&'static str> {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "mov_text" | "text" => Some("srt"),
+        "ssa" => Some("ssa"),
+        _ => SubtitleFormat::from_extension(codec).map(|format| format.ffmpeg_output().0),
+    }
+}
+
+pub fn delivery_extension(
+    codec: Option<&str>,
+    path: Option<&str>,
+    external: bool,
+) -> Option<&'static str> {
+    if let Some(path) = path.filter(|path| !path.is_empty()) {
+        return file_extension(path);
+    }
+    if external {
+        return None;
+    }
+    embedded_delivery_extension(codec?)
+}
+
+fn file_extension(path: &str) -> Option<&'static str> {
+    original_extension(std::path::Path::new(path).extension()?.to_str()?)
+}
+
+pub fn subtitle_mime(extension: &str) -> &'static str {
+    match original_extension(extension) {
+        Some("ttml") => "application/ttml+xml",
+        Some("smi") => "application/x-sami",
+        _ => SubtitleFormat::from_extension(extension)
+            .map(|format| format.mime_type())
+            .unwrap_or("text/plain"),
+    }
+}
+
+fn subtitle_text(data: &[u8]) -> AppResult<&str> {
+    std::str::from_utf8(data)
+        .map_err(|_| AppError::ValidationError("Subtitle conversion requires UTF-8".into()))
+}
+
+/// A known original can be sent unchanged, including non-UTF-8 originals.
+/// Cross-format requests must have both a parser and a renderer.
+pub fn convert_file(data: Vec<u8>, path: &str, requested: &str) -> AppResult<Vec<u8>> {
+    let unsupported =
+        || AppError::ValidationError(format!("Unsupported subtitle conversion to {requested}"));
+    let source = file_extension(path).ok_or_else(unsupported)?;
+    let target = original_extension(requested).ok_or_else(unsupported)?;
+    if source == target {
+        return Ok(data);
+    }
+    let from = SubtitleFormat::from_extension(source).ok_or_else(unsupported)?;
+    let to = SubtitleFormat::from_extension(target).ok_or_else(unsupported)?;
+    convert(subtitle_text(&data)?, from, to).map(String::into_bytes)
+}
+
+/// A half-open HLS presentation window, bounded by the selected source.
+#[derive(Debug, Clone, Copy)]
+pub struct HlsSubtitleSegment {
+    start_ms: u64,
+    end_ms: u64,
+}
+
+impl HlsSubtitleSegment {
+    pub fn new(index: u64, length_seconds: i32, runtime_ticks: i64) -> Option<Self> {
+        let duration_ms = u64::try_from(length_seconds).ok()? * 1_000;
+        let start_ms = index.checked_mul(duration_ms)?;
+        let runtime_ms = u64::try_from(runtime_ticks).ok()?.div_ceil(10_000);
+        if duration_ms == 0 || start_ms >= runtime_ms {
+            return None;
+        }
+        Some(Self {
+            start_ms,
+            end_ms: (start_ms + duration_ms).min(runtime_ms),
+        })
+    }
+
+    pub fn render_file(self, path: &str, data: &[u8]) -> AppResult<Vec<u8>> {
+        let from = file_extension(path)
+            .and_then(SubtitleFormat::from_extension)
+            .ok_or_else(|| AppError::ValidationError("Unsupported WebVTT conversion".into()))?;
+        let mut cues = parse_cues(subtitle_text(data)?, from)?;
+        // Keep the full absolute timing of every cue visible during the
+        // segment, including cues that began in an earlier segment.
+        cues.retain(|cue| {
+            cue.start_ms < cue.end_ms && cue.start_ms < self.end_ms && cue.end_ms > self.start_ms
+        });
+        let header = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n";
+        Ok(render_vtt(&cues, header).into_bytes())
     }
 }
 
@@ -52,21 +165,22 @@ pub fn convert(content: &str, from: SubtitleFormat, to: SubtitleFormat) -> AppRe
         return Ok(content.to_string());
     }
 
-    // Parse to intermediate representation
-    let cues = match from {
-        SubtitleFormat::Srt => parse_srt(content)?,
-        SubtitleFormat::Ass => parse_ass(content)?,
-        SubtitleFormat::Vtt => parse_vtt(content)?,
-    };
-
-    // Render to target format
+    let cues = parse_cues(content, from)?;
     let output = match to {
         SubtitleFormat::Srt => render_srt(&cues),
         SubtitleFormat::Ass => render_ass(&cues),
-        SubtitleFormat::Vtt => render_vtt(&cues),
+        SubtitleFormat::Vtt => render_vtt(&cues, "WEBVTT\n\n"),
     };
 
     Ok(output)
+}
+
+fn parse_cues(content: &str, from: SubtitleFormat) -> AppResult<Vec<SubtitleCue>> {
+    match from {
+        SubtitleFormat::Srt => parse_srt(content),
+        SubtitleFormat::Ass => parse_ass(content),
+        SubtitleFormat::Vtt => parse_vtt(content),
+    }
 }
 
 // Both SRT and WebVTT end a cue at the next blank line or end of input.
@@ -340,8 +454,8 @@ fn ms_to_vtt_ts(ms: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}.{millis:03}")
 }
 
-fn render_vtt(cues: &[SubtitleCue]) -> String {
-    let mut out = "WEBVTT\n\n".to_string();
+fn render_vtt(cues: &[SubtitleCue], header: &str) -> String {
+    let mut out = header.to_owned();
     for (i, c) in cues.iter().enumerate() {
         out.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
@@ -503,6 +617,27 @@ mod tests {
     use super::*;
 
     const SAMPLE_SRT: &str = "1\n00:00:01,000 --> 00:00:03,500\nHello, world!\n\n2\n00:00:05,000 --> 00:00:07,000\nSecond line\n";
+
+    #[test]
+    fn passthrough_formats_cannot_be_relabelled_or_extracted() {
+        for ext in ["ttml", "smi", "sami", "sub"] {
+            let path = format!("original.{ext}");
+            assert!(embedded_delivery_extension(ext).is_none());
+            let advertised = delivery_extension(Some(ext), Some(&path), true).unwrap();
+            let bytes = vec![0xff, b'x'];
+            assert_eq!(
+                convert_file(bytes.clone(), &path, advertised).unwrap(),
+                bytes
+            );
+            assert!(matches!(
+                convert_file(bytes.clone(), &path, "vtt"),
+                Err(AppError::ValidationError(_))
+            ));
+            assert!(convert_file(bytes, "original.srt", ext).is_err());
+        }
+        assert!(convert_file(Vec::new(), "unknown.bin", "vtt").is_err());
+        assert!(convert_file(Vec::new(), "known.vtt", "unknown").is_err());
+    }
 
     #[test]
     fn srt_roundtrip() {

@@ -153,13 +153,25 @@ impl ScrobbleState {
     /// Immediately evicts one `(user_id, provider)` policy from memory (e.g.
     /// after `invalid_grant` auto-disables that account) without affecting any
     /// other provider or user.
-    pub async fn evict_account(&self, user_id: Uuid, provider: ScrobbleProvider) {
+    pub async fn evict_account(
+        &self,
+        user_id: Uuid,
+        provider: ScrobbleProvider,
+        expected_binding_version: i64,
+    ) {
         let mut guard = self.accounts.write().await;
-        if let Some(list) = guard.by_user.get_mut(&user_id) {
-            list.retain(|p| p.provider != provider);
-            if list.is_empty() {
-                guard.by_user.remove(&user_id);
-            }
+        let Some(list) = guard.by_user.get_mut(&user_id) else {
+            return;
+        };
+        let Some(index) = list
+            .iter()
+            .position(|p| p.provider == provider && p.binding_version == expected_binding_version)
+        else {
+            return;
+        };
+        list.remove(index);
+        if list.is_empty() {
+            guard.by_user.remove(&user_id);
         }
         let generation = guard
             .account_generations
@@ -841,13 +853,7 @@ async fn deliver_playback(
                 true,
                 detail,
             );
-            let _ = emby_db::repo::scrobble::record_error(
-                &app_state.db,
-                policy.user_id,
-                policy.provider.as_str(),
-                None,
-            )
-            .await;
+            record_delivery_status(app_state, policy, None).await;
         }
         Err(err) => {
             record_delivery_failure(
@@ -968,13 +974,7 @@ async fn deliver_playstate_batch(
                     )
                 };
                 scrobble_state.push_log(policy.user_id, policy.provider, action_name, true, detail);
-                let _ = emby_db::repo::scrobble::record_error(
-                    &app_state.db,
-                    policy.user_id,
-                    policy.provider.as_str(),
-                    None,
-                )
-                .await;
+                record_delivery_status(app_state, policy, None).await;
             }
             Err(err) => {
                 record_delivery_failure(
@@ -1098,6 +1098,24 @@ async fn deliver_favorites_batch(
     }
 }
 
+async fn record_delivery_status(
+    app_state: &AppState,
+    policy: &CachedAccountPolicy,
+    error: Option<&str>,
+) {
+    if let Err(err) = emby_db::repo::scrobble::record_error(
+        &app_state.db,
+        policy.user_id,
+        policy.provider.as_str(),
+        policy.binding_version,
+        error,
+    )
+    .await
+    {
+        debug!(?err, "Could not update scrobble delivery status");
+    }
+}
+
 async fn record_delivery_failure(
     app_state: &AppState,
     scrobble_state: &ScrobbleState,
@@ -1109,7 +1127,7 @@ async fn record_delivery_failure(
 ) {
     if matches!(err, crate::scrobble::ScrobbleClientError::ReauthRequired(_)) {
         scrobble_state
-            .evict_account(policy.user_id, policy.provider)
+            .evict_account(policy.user_id, policy.provider, policy.binding_version)
             .await;
     }
     let msg = err.to_string();
@@ -1125,13 +1143,7 @@ async fn record_delivery_failure(
         None => msg.clone(),
     };
     scrobble_state.push_log(policy.user_id, policy.provider, action, false, detail);
-    let _ = emby_db::repo::scrobble::record_error(
-        &app_state.db,
-        policy.user_id,
-        policy.provider.as_str(),
-        Some(&msg),
-    )
-    .await;
+    record_delivery_status(app_state, policy, Some(&msg)).await;
 }
 
 /// Computes scrobble progress percentage (0.0..=100.0):

@@ -2,9 +2,10 @@
 //! single-flight token refresh, and atomic per-account rate limiter.
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 use emby_core::{concurrency::KeyedAsyncLocks, error::AppError, state::AppState};
 use emby_db::models::UserScrobbleAccountRow;
+use emby_db::repo::scrobble::BindingWriteError;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,6 +35,7 @@ pub const SYNC_PAGE_LIMIT: u32 = 100;
 pub enum ScrobbleClientError {
     NotConfigured(ScrobbleProvider),
     AccountDisconnected,
+    StaleBinding,
     ReauthRequired(String),
     RateLimited {
         retry_after: Duration,
@@ -55,6 +57,7 @@ impl std::fmt::Display for ScrobbleClientError {
             Self::NotConfigured(provider) => {
                 write!(f, "当前构建未内置 {} 客户端凭据", provider.display_name())
             }
+            Self::StaleBinding => f.write_str("账号绑定已变更或停用，请重试"),
             Self::AccountDisconnected => f.write_str("账号未连接或已断开"),
             Self::ReauthRequired(msg) => write!(f, "授权已失效，请重新连接（{msg}）"),
             Self::RateLimited { retry_after } => {
@@ -87,6 +90,15 @@ impl From<AppError> for ScrobbleClientError {
     }
 }
 
+impl From<BindingWriteError> for ScrobbleClientError {
+    fn from(value: BindingWriteError) -> Self {
+        match value {
+            BindingWriteError::StaleBinding => Self::StaleBinding,
+            BindingWriteError::Database(err) => Self::Database(err),
+        }
+    }
+}
+
 impl ScrobbleClientError {
     /// Converts an upstream / client error into a safe API error that NEVER
     /// leaks an upstream HTTP 401 back to the browser (which would clear the
@@ -100,6 +112,7 @@ impl ScrobbleClientError {
                     provider.display_name()
                 ),
             },
+            Self::StaleBinding => AppError::plain_text_status(409, self.to_string()),
             Self::AccountDisconnected => {
                 AppError::NotFound("Scrobble account is not connected".into())
             }
@@ -449,11 +462,31 @@ pub enum ConditionalFetch<T> {
     },
 }
 
+impl<T> ConditionalFetch<T> {
+    fn map<U>(self, parse: impl FnOnce(T) -> U) -> ConditionalFetch<U> {
+        match self {
+            Self::NotModified => ConditionalFetch::NotModified,
+            Self::Data { items, etags } => ConditionalFetch::Data {
+                items: parse(items),
+                etags,
+            },
+        }
+    }
+}
+
+/// Pagination may be complete even when some entries cannot be identified.
+/// Such snapshots still supply positive matches but cannot prove absence.
+#[derive(Debug, Clone)]
+pub struct WatchedSnapshot<T> {
+    pub records: Vec<T>,
+    pub complete: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteWatchedMovie {
     pub ids: ExternalMediaIds,
     pub plays: i32,
-    pub last_watched_at: DateTime<Utc>,
+    pub last_watched_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -462,7 +495,7 @@ pub struct RemoteWatchedEpisode {
     pub season: i32,
     pub number: i32,
     pub plays: i32,
-    pub last_watched_at: DateTime<Utc>,
+    pub last_watched_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -641,6 +674,9 @@ impl ScrobbleClient {
             interval_secs,
             next_poll_at: created_at + Duration::from_secs(interval_secs),
         };
+        // Serialize replacement with the success path's check and token write.
+        let lock = self.account_locks.lock_for((user_id, provider));
+        let _guard = lock.lock().await;
         self.pending_flows.insert((user_id, provider), flow);
 
         Ok(DeviceCodeStartDto {
@@ -662,7 +698,7 @@ impl ScrobbleClient {
         // Atomically check expiry & claim the next poll window under the shard
         // write lock so concurrent polls cannot hit upstream in parallel.
         let flow = {
-            let Some(mut entry) = self.pending_flows.get_mut(&(user_id, provider)) else {
+            let Entry::Occupied(mut slot) = self.pending_flows.entry((user_id, provider)) else {
                 return Ok(DevicePollResultDto {
                     status: "not_found".into(),
                     interval: 5,
@@ -670,10 +706,8 @@ impl ScrobbleClient {
                     error: Some("设备码会话不存在，请重新发起授权".into()),
                 });
             };
-            if now >= entry.expires_at {
-                let interval = entry.interval_secs;
-                drop(entry);
-                self.pending_flows.remove(&(user_id, provider));
+            if now >= slot.get().expires_at {
+                let interval = slot.remove().interval_secs;
                 return Ok(DevicePollResultDto {
                     status: "expired".into(),
                     interval,
@@ -681,6 +715,7 @@ impl ScrobbleClient {
                     error: Some("设备码已过期，请重新获取".into()),
                 });
             }
+            let entry = slot.get_mut();
             if now < entry.next_poll_at {
                 return Ok(DevicePollResultDto {
                     status: "pending".into(),
@@ -721,142 +756,129 @@ impl ScrobbleClient {
         let headers = resp.headers().clone();
         let body_text = resp.text().await.unwrap_or_default();
 
-        match status {
-            StatusCode::OK => {
-                let token: UpstreamTokenResponse =
-                    serde_json::from_str(&body_text).map_err(|err| {
-                        ScrobbleClientError::Upstream {
-                            status: Some(status.as_u16()),
-                            message: format!("Invalid token payload: {err}"),
-                        }
-                    })?;
-                let expires_at = compute_token_expiry(token.created_at, token.expires_in);
-                let remote_username = self
-                    .fetch_username_with_token(state, provider, &token.access_token)
-                    .await
-                    .ok()
-                    .flatten();
+        if status != StatusCode::OK {
+            return self.apply_device_poll_error(
+                (user_id, provider),
+                &flow,
+                status,
+                &headers,
+                &body_text,
+            );
+        }
 
-                // Acquire the per-account mutex and re-verify that the same
-                // `device_code` is still active so a concurrent Disconnect or
-                // newer DeviceCode session cannot be overwritten by a stale poll.
-                let lock = self.account_locks.lock_for((user_id, provider));
-                let _guard = lock.lock().await;
-                let still_matching = self
-                    .pending_flows
-                    .get(&(user_id, provider))
-                    .is_some_and(|cur| cur.device_code == flow.device_code);
-                if !still_matching {
-                    return Ok(DevicePollResultDto {
-                        status: "not_found".into(),
-                        interval: flow.interval_secs,
-                        remote_username: None,
-                        error: Some("设备码会话已取消或被新会话替代".into()),
-                    });
-                }
-                emby_db::repo::scrobble::upsert_tokens(
-                    &state.db,
-                    user_id,
-                    provider.as_str(),
-                    remote_username.as_deref(),
-                    &token.access_token,
-                    &token.refresh_token,
-                    expires_at,
-                )
-                .await?;
-                self.pending_flows
-                    .remove_if(&(user_id, provider), |_, cur| {
-                        cur.device_code == flow.device_code
-                    });
+        let token: UpstreamTokenResponse =
+            serde_json::from_str(&body_text).map_err(|err| ScrobbleClientError::Upstream {
+                status: Some(status.as_u16()),
+                message: format!("Invalid token payload: {err}"),
+            })?;
+        let expires_at = compute_token_expiry(token.created_at, token.expires_in);
+        let remote_username = self
+            .fetch_username_with_token(state, provider, &token.access_token)
+            .await
+            .ok()
+            .flatten();
 
-                Ok(DevicePollResultDto {
-                    status: "authorized".into(),
-                    interval: flow.interval_secs,
-                    remote_username,
-                    error: None,
-                })
-            }
-            StatusCode::BAD_REQUEST => {
-                let err_code = serde_json::from_str::<UpstreamOAuthError>(&body_text)
-                    .map(|e| e.error)
-                    .unwrap_or_default();
-                if err_code.is_empty() || err_code == "authorization_pending" {
-                    if let Some(mut entry) = self.pending_flows.get_mut(&(user_id, provider))
-                        && entry.device_code == flow.device_code
-                    {
-                        entry.next_poll_at =
-                            Instant::now() + Duration::from_secs(entry.interval_secs);
-                    }
-                    Ok(DevicePollResultDto {
-                        status: "pending".into(),
-                        interval: flow.interval_secs,
-                        remote_username: None,
-                        error: None,
-                    })
-                } else if err_code == "expired_token" {
-                    self.pending_flows.remove(&(user_id, provider));
-                    Ok(DevicePollResultDto {
-                        status: "expired".into(),
-                        interval: flow.interval_secs,
-                        remote_username: None,
-                        error: Some("设备码已过期，请重新获取".into()),
-                    })
-                } else {
-                    self.pending_flows.remove(&(user_id, provider));
-                    Ok(DevicePollResultDto {
-                        status: "error".into(),
-                        interval: flow.interval_secs,
-                        remote_username: None,
-                        error: Some(format!("授权失败: {err_code}")),
-                    })
-                }
-            }
-            StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after = parse_retry_after(&headers).as_secs();
-                let new_interval = (flow.interval_secs + 5).max(retry_after).max(5);
-                if let Some(mut entry) = self.pending_flows.get_mut(&(user_id, provider)) {
-                    entry.interval_secs = new_interval;
-                    entry.next_poll_at = Instant::now() + Duration::from_secs(new_interval);
-                }
-                Ok(DevicePollResultDto {
-                    status: "pending".into(),
-                    interval: new_interval,
-                    remote_username: None,
-                    error: None,
-                })
-            }
-            StatusCode::GONE => {
-                self.pending_flows.remove(&(user_id, provider));
-                Ok(DevicePollResultDto {
-                    status: "expired".into(),
-                    interval: flow.interval_secs,
-                    remote_username: None,
-                    error: Some("设备码已过期，请重新获取".into()),
-                })
-            }
-            code if code.as_u16() == 418 => {
-                self.pending_flows.remove(&(user_id, provider));
-                Ok(DevicePollResultDto {
-                    status: "denied".into(),
-                    interval: flow.interval_secs,
-                    remote_username: None,
-                    error: Some("用户已拒绝授权".into()),
-                })
-            }
-            StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
-                self.pending_flows.remove(&(user_id, provider));
-                Ok(DevicePollResultDto {
+        // Acquire the per-account mutex and re-verify that the same
+        // `device_code` is still active so a concurrent Disconnect or
+        // newer DeviceCode session cannot be overwritten by a stale poll.
+        let lock = self.account_locks.lock_for((user_id, provider));
+        let _guard = lock.lock().await;
+        let still_matching = self
+            .pending_flows
+            .get(&(user_id, provider))
+            .is_some_and(|cur| cur.device_code == flow.device_code);
+        if !still_matching {
+            return Ok(DevicePollResultDto {
+                status: "not_found".into(),
+                interval: flow.interval_secs,
+                remote_username: None,
+                error: Some("设备码会话已取消或被新会话替代".into()),
+            });
+        }
+        emby_db::repo::scrobble::upsert_tokens(
+            &state.db,
+            user_id,
+            provider.as_str(),
+            remote_username.as_deref(),
+            &token.access_token,
+            &token.refresh_token,
+            expires_at,
+        )
+        .await?;
+        self.pending_flows
+            .remove_if(&(user_id, provider), |_, cur| {
+                cur.device_code == flow.device_code
+            });
+
+        Ok(DevicePollResultDto {
+            status: "authorized".into(),
+            interval: flow.interval_secs,
+            remote_username,
+            error: None,
+        })
+    }
+
+    /// Match and modify the same entry under one shard lock. The HTTP
+    /// response may belong to a device code that has already been replaced.
+    fn apply_device_poll_error(
+        &self,
+        key: (Uuid, ScrobbleProvider),
+        flow: &PendingDeviceFlow,
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        body: &str,
+    ) -> Result<DevicePollResultDto, ScrobbleClientError> {
+        let mut slot = match self.pending_flows.entry(key) {
+            Entry::Occupied(slot) if slot.get().device_code == flow.device_code => slot,
+            _ => {
+                return Ok(DevicePollResultDto {
                     status: "not_found".into(),
                     interval: flow.interval_secs,
                     remote_username: None,
-                    error: Some("设备码无效或已被领取，请重新获取".into()),
-                })
+                    error: Some("设备码会话已取消或被新会话替代".into()),
+                });
             }
-            _ => Err(ScrobbleClientError::Upstream {
-                status: Some(status.as_u16()),
-                message: sanitize_error_snippet(&body_text),
-            }),
+        };
+        let (result, error) = match status {
+            StatusCode::BAD_REQUEST => {
+                let code = serde_json::from_str::<UpstreamOAuthError>(body)
+                    .map(|e| e.error)
+                    .unwrap_or_default();
+                match code.as_str() {
+                    "" | "authorization_pending" => ("pending", None),
+                    "expired_token" => ("expired", Some("设备码已过期，请重新获取".into())),
+                    _ => ("error", Some(format!("授权失败: {code}"))),
+                }
+            }
+            StatusCode::TOO_MANY_REQUESTS => {
+                let interval = slot.get().interval_secs.saturating_add(5);
+                slot.get_mut().interval_secs = interval.max(parse_retry_after(headers).as_secs());
+                ("pending", None)
+            }
+            StatusCode::GONE => ("expired", Some("设备码已过期，请重新获取".into())),
+            StatusCode::IM_A_TEAPOT => ("denied", Some("用户已拒绝授权".into())),
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
+                ("not_found", Some("设备码无效或已被领取，请重新获取".into()))
+            }
+            _ => {
+                return Err(ScrobbleClientError::Upstream {
+                    status: Some(status.as_u16()),
+                    message: sanitize_error_snippet(body),
+                });
+            }
+        };
+        let interval = slot.get().interval_secs;
+        if result == "pending" {
+            slot.get_mut().next_poll_at = Instant::now() + Duration::from_secs(interval);
+        } else {
+            slot.remove();
         }
+        Ok(DevicePollResultDto {
+            status: result.into(),
+            interval,
+            remote_username: None,
+            error,
+        })
     }
 
     /// Best-effort token revocation on disconnect (errors are logged, never block disconnect).
@@ -964,7 +986,7 @@ impl ScrobbleClient {
         user_id: Uuid,
         provider: ScrobbleProvider,
         failed_access_token: Option<&str>,
-        expected_binding_version: Option<i64>,
+        expected_binding_version: i64,
         max_wait: Duration,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
@@ -981,19 +1003,18 @@ impl ScrobbleClient {
                 "账号同步已暂停或授权已失效".into(),
             ));
         }
-        if let Some(expected) = expected_binding_version
-            && current.binding_version != expected
-        {
-            return Err(ScrobbleClientError::AccountDisconnected);
+        if current.binding_version != expected_binding_version {
+            return Err(ScrobbleClientError::StaleBinding);
         }
 
-        if let Some(used_token) = failed_access_token {
-            if current.access_token != used_token {
-                return Ok(current);
+        let refresh_needed = match failed_access_token {
+            Some(used_token) => current.access_token == used_token,
+            None => {
+                current.token_expires_at
+                    <= Utc::now() + ChronoDuration::seconds(TOKEN_PREEMPTIVE_REFRESH_MARGIN_SECS)
             }
-        } else if current.token_expires_at
-            > Utc::now() + ChronoDuration::seconds(TOKEN_PREEMPTIVE_REFRESH_MARGIN_SECS)
-        {
+        };
+        if !refresh_needed {
             return Ok(current);
         }
 
@@ -1087,13 +1108,15 @@ impl ScrobbleClient {
                     .and_then(|e| e.error_description)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "refresh_token 已失效".into());
-                let _ = emby_db::repo::scrobble::disable_with_error(
+                emby_db::repo::scrobble::disable_with_error(
                     &state.db,
                     user_id,
                     provider.as_str(),
+                    current.binding_version,
+                    &current.refresh_token,
                     &format!("授权已失效，请重新连接（{msg}）"),
                 )
-                .await;
+                .await?;
                 if let Ok(active_users) =
                     emby_db::repo::scrobble::list_active_user_ids(&state.db).await
                 {
@@ -1117,20 +1140,18 @@ impl ScrobbleClient {
             })?;
         let new_expires_at = compute_token_expiry(token.created_at, token.expires_in);
 
-        match emby_db::repo::scrobble::update_tokens_if_refresh_matches(
+        emby_db::repo::scrobble::update_tokens_if_refresh_matches(
             &state.db,
             user_id,
             provider.as_str(),
+            current.binding_version,
             &current.refresh_token,
             &token.access_token,
             &token.refresh_token,
             new_expires_at,
         )
-        .await?
-        {
-            Some(updated) => Ok(updated),
-            None => Err(ScrobbleClientError::AccountDisconnected),
-        }
+        .await
+        .map_err(Into::into)
     }
 
     // ── Core Authorized Request Execution ────────────────────────
@@ -1161,7 +1182,7 @@ impl ScrobbleClient {
         if let Some(expected) = expected_binding_version
             && account.binding_version != expected
         {
-            return Err(ScrobbleClientError::AccountDisconnected);
+            return Err(ScrobbleClientError::StaleBinding);
         }
 
         if account.token_expires_at
@@ -1173,7 +1194,7 @@ impl ScrobbleClient {
                     user_id,
                     provider,
                     None,
-                    expected_binding_version,
+                    account.binding_version,
                     max_rate_wait,
                     cancel_rx.as_deref_mut(),
                 )
@@ -1277,7 +1298,7 @@ impl ScrobbleClient {
                         user_id,
                         provider,
                         Some(&failed_token),
-                        expected_binding_version,
+                        account.binding_version,
                         max_rate_wait,
                         cancel_rx.as_deref_mut(),
                     )
@@ -1561,7 +1582,7 @@ impl ScrobbleClient {
         expected_binding_version: Option<i64>,
         max_wait: Duration,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
-    ) -> Result<ConditionalFetch<Vec<RemoteWatchedMovie>>, ScrobbleClientError> {
+    ) -> Result<ConditionalFetch<WatchedSnapshot<RemoteWatchedMovie>>, ScrobbleClientError> {
         let raw_fetch = self
             .fetch_paginated_json_array(
                 state,
@@ -1575,40 +1596,11 @@ impl ScrobbleClient {
                 cancel_rx,
             )
             .await?;
-        match raw_fetch {
-            ConditionalFetch::NotModified => Ok(ConditionalFetch::NotModified),
-            ConditionalFetch::Data { items, etags } => {
-                let mut movies = Vec::with_capacity(items.len());
-                for item in &items {
-                    let ids = parse_remote_ids(item.get("movie").and_then(|m| m.get("ids")));
-                    if ids.is_empty() {
-                        continue;
-                    }
-                    let plays = item.get("plays").and_then(Value::as_i64).unwrap_or(1) as i32;
-                    let last_watched_at = item
-                        .get("last_watched_at")
-                        .and_then(Value::as_str)
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.with_timezone(&Utc))
-                        .unwrap_or_else(Utc::now);
-                    movies.push(RemoteWatchedMovie {
-                        ids,
-                        plays: plays.max(1),
-                        last_watched_at,
-                    });
-                }
-                Ok(ConditionalFetch::Data {
-                    items: movies,
-                    etags,
-                })
-            }
-        }
+        Ok(raw_fetch.map(parse_watched_movies))
     }
 
     /// Fetches all pages of `/sync/watched/shows` (with `extended=progress` on
-    /// Trakt per Trakt's July 2026 API specification). Fails loudly with
-    /// `IncompleteSnapshot` if any show lacks `seasons`, or any season/episode
-    /// lacks required structural fields (`number` / `episodes`).
+    /// Trakt). Missing episode detail makes the snapshot incomplete.
     #[allow(clippy::too_many_arguments)]
     pub async fn get_watched_shows(
         &self,
@@ -1619,7 +1611,7 @@ impl ScrobbleClient {
         expected_binding_version: Option<i64>,
         max_wait: Duration,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
-    ) -> Result<ConditionalFetch<Vec<RemoteWatchedEpisode>>, ScrobbleClientError> {
+    ) -> Result<ConditionalFetch<WatchedSnapshot<RemoteWatchedEpisode>>, ScrobbleClientError> {
         let extra_query = provider
             .watched_shows_requires_progress_extended()
             .then_some("extended=progress");
@@ -1636,61 +1628,7 @@ impl ScrobbleClient {
                 cancel_rx,
             )
             .await?;
-        match raw_fetch {
-            ConditionalFetch::NotModified => Ok(ConditionalFetch::NotModified),
-            ConditionalFetch::Data { items, etags } => {
-                let mut episodes = Vec::new();
-                for show_entry in &items {
-                    let show_ids =
-                        parse_remote_ids(show_entry.get("show").and_then(|s| s.get("ids")));
-                    let Some(seasons) = show_entry.get("seasons").and_then(Value::as_array) else {
-                        return Err(ScrobbleClientError::IncompleteSnapshot(
-                            "远端 /sync/watched/shows 缺少 seasons 季集明细".into(),
-                        ));
-                    };
-                    if show_ids.is_empty() {
-                        continue;
-                    }
-                    for season in seasons {
-                        let Some(season_num) = season.get("number").and_then(Value::as_i64) else {
-                            return Err(ScrobbleClientError::IncompleteSnapshot(
-                                "远端 /sync/watched/shows 中 season 缺少 number".into(),
-                            ));
-                        };
-                        let Some(ep_list) = season.get("episodes").and_then(Value::as_array) else {
-                            return Err(ScrobbleClientError::IncompleteSnapshot(
-                                "远端 /sync/watched/shows 中 season 缺少 episodes 明细".into(),
-                            ));
-                        };
-                        for ep in ep_list {
-                            let Some(ep_num) = ep.get("number").and_then(Value::as_i64) else {
-                                return Err(ScrobbleClientError::IncompleteSnapshot(
-                                    "远端 /sync/watched/shows 中 episode 缺少 number".into(),
-                                ));
-                            };
-                            let plays = ep.get("plays").and_then(Value::as_i64).unwrap_or(1) as i32;
-                            let last_watched_at = ep
-                                .get("last_watched_at")
-                                .and_then(Value::as_str)
-                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                                .map(|dt| dt.with_timezone(&Utc))
-                                .unwrap_or_else(Utc::now);
-                            episodes.push(RemoteWatchedEpisode {
-                                show_ids: show_ids.clone(),
-                                season: season_num as i32,
-                                number: ep_num as i32,
-                                plays: plays.max(1),
-                                last_watched_at,
-                            });
-                        }
-                    }
-                }
-                Ok(ConditionalFetch::Data {
-                    items: episodes,
-                    etags,
-                })
-            }
-        }
+        Ok(raw_fetch.map(parse_watched_shows))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1884,32 +1822,20 @@ impl ScrobbleClient {
         max_wait: Duration,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<ConditionalFetch<Vec<Value>>, ScrobbleClientError> {
-        let mut use_conditional = saved_etags.is_some();
-
-        loop {
-            let mut page: u32 = 1;
-            let mut all_items = Vec::new();
-            let mut new_etags = Vec::new();
-            let mut saw_not_modified = false;
-            let mut saw_modified = false;
-            let mut restart_unconditional = false;
-            let mut expected_item_count: Option<usize> = None;
-
-            loop {
-                if page > MAX_SYNC_PAGES {
-                    return Err(ScrobbleClientError::IncompleteSnapshot(format!(
-                        "{base_path} 超过最大分页上限 ({MAX_SYNC_PAGES})"
-                    )));
-                }
+        // A mixed snapshot consumes the only set of validators. A 304 on
+        // the unconditional pass is always an error, even on the first page.
+        let mut validators = saved_etags;
+        'attempt: loop {
+            let mut pagination = Pagination::default();
+            let mut items = Vec::new();
+            let mut etags = Vec::new();
+            let mut not_modified = None;
+            for page in 1..=MAX_SYNC_PAGES {
                 let path = build_paginated_path(base_path, extra_query, page, SYNC_PAGE_LIMIT);
-                let if_none_match = if use_conditional {
-                    saved_etags
-                        .and_then(|map| map.get(&path))
-                        .and_then(Value::as_str)
-                } else {
-                    None
-                };
-
+                let validator = validators
+                    .and_then(|map| map.get(&path))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
                 let (status, headers, text) = self
                     .authorized_request(
                         state,
@@ -1918,7 +1844,7 @@ impl ScrobbleClient {
                         Method::GET,
                         &path,
                         None,
-                        if_none_match,
+                        validator,
                         expected_binding_version,
                         max_wait,
                         cancel_rx.as_deref_mut(),
@@ -1928,74 +1854,35 @@ impl ScrobbleClient {
                 if status == StatusCode::UNAUTHORIZED {
                     return Err(ScrobbleClientError::ReauthRequired("令牌校验失败".into()));
                 }
-
-                let response_page = headers
-                    .get("x-pagination-page")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u32>().ok());
-                if let Some(actual_page) = response_page
-                    && actual_page != page
-                {
-                    return Err(ScrobbleClientError::IncompleteSnapshot(format!(
-                        "{base_path} 分页响应页码不匹配（请求第 {page} 页，返回第 {actual_page} 页）"
-                    )));
-                }
-
-                let page_count = headers
-                    .get("x-pagination-page-count")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u32>().ok());
-                if expected_item_count.is_none() {
-                    expected_item_count = headers
-                        .get("x-pagination-item-count")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<usize>().ok());
-                }
-
-                if status == StatusCode::NOT_MODIFIED {
-                    if saw_modified {
-                        restart_unconditional = true;
-                        break;
-                    }
-                    saw_not_modified = true;
-                    if let Some(etag) = if_none_match {
-                        new_etags.push((path, etag.to_string()));
-                    }
-                    match page_count {
-                        Some(0) => break,
-                        Some(total) if page >= total => break,
-                        Some(_) => {
-                            page += 1;
-                            continue;
-                        }
-                        None => {
-                            let next_path = build_paginated_path(
-                                base_path,
-                                extra_query,
-                                page + 1,
-                                SYNC_PAGE_LIMIT,
-                            );
-                            if saved_etags.is_some_and(|map| map.contains_key(&next_path)) {
-                                page += 1;
-                                continue;
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                if !status.is_success() {
+                let unchanged = status == StatusCode::NOT_MODIFIED;
+                if !unchanged && status != StatusCode::OK {
                     return Err(ScrobbleClientError::Upstream {
                         status: Some(status.as_u16()),
                         message: sanitize_error_snippet(&text),
                     });
                 }
-
-                if saw_not_modified {
-                    restart_unconditional = true;
-                    break;
+                if not_modified.is_some_and(|previous| previous != unchanged)
+                    && validators.take().is_some()
+                {
+                    continue 'attempt;
                 }
-                saw_modified = true;
+                not_modified = Some(unchanged);
+                pagination.observe(page, &headers)?;
+                if unchanged && validator.is_none() {
+                    return Err(ScrobbleClientError::IncompleteSnapshot(format!(
+                        "{base_path} 第 {page} 页无条件请求收到 304"
+                    )));
+                }
+                if unchanged {
+                    let next =
+                        build_paginated_path(base_path, extra_query, page + 1, SYNC_PAGE_LIMIT);
+                    let more = validators.is_some_and(|map| map.contains_key(&next))
+                        || pagination.items.is_some_and(|n| n > page * SYNC_PAGE_LIMIT);
+                    if pagination.has_more(page, more) {
+                        continue;
+                    }
+                    return Ok(ConditionalFetch::NotModified);
+                }
 
                 if let Some(etag) = headers
                     .get(reqwest::header::ETAG)
@@ -2003,52 +1890,168 @@ impl ScrobbleClient {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    new_etags.push((path, etag.to_string()));
+                    etags.push((path, etag.to_string()));
                 }
-
-                let arr: Vec<Value> = serde_json::from_str(&text).map_err(|err| {
+                let rows: Vec<Value> = serde_json::from_str(&text).map_err(|err| {
                     ScrobbleClientError::IncompleteSnapshot(format!(
                         "{base_path} 第 {page} 页 JSON 解析失败: {err}"
                     ))
                 })?;
-                let received_len = arr.len();
-                all_items.extend(arr);
-
-                match page_count {
-                    Some(0) => break,
-                    Some(total) if page >= total => break,
-                    Some(_) => {
-                        page += 1;
-                    }
-                    None => {
-                        if received_len < SYNC_PAGE_LIMIT as usize {
-                            break;
-                        }
-                        page += 1;
-                    }
+                let len = rows.len();
+                if len == 0 && pagination.pages.is_some_and(|n| n > 1) {
+                    return Err(ScrobbleClientError::IncompleteSnapshot(format!(
+                        "{base_path} 第 {page} 页意外为空"
+                    )));
                 }
+                items.extend(rows);
+                if pagination.has_more(page, len >= SYNC_PAGE_LIMIT as usize) {
+                    continue;
+                }
+                pagination.validate_total(items.len())?;
+                return Ok(ConditionalFetch::Data { items, etags });
             }
-
-            if restart_unconditional {
-                use_conditional = false;
-                continue;
-            }
-            if saw_not_modified && !saw_modified {
-                return Ok(ConditionalFetch::NotModified);
-            }
-            if let Some(expected_total) = expected_item_count
-                && all_items.len() < expected_total
-            {
-                return Err(ScrobbleClientError::IncompleteSnapshot(format!(
-                    "{base_path} 返回条目不完整（预期 {expected_total}，实际 {}）",
-                    all_items.len()
-                )));
-            }
-            return Ok(ConditionalFetch::Data {
-                items: all_items,
-                etags: new_etags,
-            });
+            return Err(ScrobbleClientError::IncompleteSnapshot(format!(
+                "{base_path} 超过最大分页上限 ({MAX_SYNC_PAGES})"
+            )));
         }
+    }
+}
+
+#[derive(Default)]
+struct Pagination {
+    pages: Option<u32>,
+    items: Option<u32>,
+}
+
+impl Pagination {
+    fn observe(
+        &mut self,
+        page: u32,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Result<(), ScrobbleClientError> {
+        let read = |name: &str| -> Result<Option<u32>, ScrobbleClientError> {
+            let Some(value) = headers.get(name) else {
+                return Ok(None);
+            };
+            value
+                .to_str()
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .map(Some)
+                .ok_or_else(|| ScrobbleClientError::IncompleteSnapshot(format!("无效的 {name}")))
+        };
+        let actual = read("x-pagination-page")?;
+        let pages = read("x-pagination-page-count")?;
+        let items = read("x-pagination-item-count")?;
+        if actual.is_some_and(|actual| actual != page)
+            || pages.is_some_and(|count| count.max(1) < page || count > MAX_SYNC_PAGES)
+            || self.pages.zip(pages).is_some_and(|(a, b)| a != b)
+            || self.items.zip(items).is_some_and(|(a, b)| a != b)
+        {
+            return Err(ScrobbleClientError::IncompleteSnapshot(format!(
+                "第 {page} 页分页信息不一致"
+            )));
+        }
+        self.pages = self.pages.or(pages);
+        self.items = self.items.or(items);
+        Ok(())
+    }
+
+    fn has_more(&self, page: u32, fallback: bool) -> bool {
+        self.pages.map_or(fallback, |total| page < total)
+    }
+
+    fn validate_total(&self, received: usize) -> Result<(), ScrobbleClientError> {
+        if self.items.is_some_and(|total| total as usize != received)
+            || (self.pages == Some(0) && received != 0)
+        {
+            return Err(ScrobbleClientError::IncompleteSnapshot(format!(
+                "分页条目总数不一致，实际 {received}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn watch_details(item: &Value, complete: &mut bool) -> (i32, Option<DateTime<Utc>>) {
+    let plays = match item.get("plays") {
+        None => Some(1),
+        Some(value) => value.as_i64().and_then(|n| i32::try_from(n).ok()),
+    };
+    let timestamp = item.get("last_watched_at").filter(|v| !v.is_null());
+    let watched_at = timestamp
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    if plays.is_none_or(|n| n <= 0) || (timestamp.is_some() && watched_at.is_none()) {
+        *complete = false;
+    }
+    (plays.unwrap_or(1).max(1), watched_at)
+}
+
+fn parse_watched_movies(rows: Vec<Value>) -> WatchedSnapshot<RemoteWatchedMovie> {
+    let mut complete = true;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let ids = parse_remote_ids(row.pointer("/movie/ids"));
+        if ids.is_empty() {
+            complete = false;
+            continue;
+        }
+        let (plays, last_watched_at) = watch_details(&row, &mut complete);
+        items.push(RemoteWatchedMovie {
+            ids,
+            plays,
+            last_watched_at,
+        });
+    }
+    WatchedSnapshot {
+        records: items,
+        complete,
+    }
+}
+
+fn watched_number(entry: &Value) -> Option<i32> {
+    i32::try_from(entry.get("number")?.as_u64()?).ok()
+}
+
+fn parse_watched_shows(rows: Vec<Value>) -> WatchedSnapshot<RemoteWatchedEpisode> {
+    let mut complete = true;
+    let mut items = Vec::new();
+    for row in rows {
+        let show_ids = parse_remote_ids(row.pointer("/show/ids"));
+        let seasons = row.get("seasons").and_then(Value::as_array);
+        let Some(seasons) = seasons.filter(|s| !s.is_empty() && !show_ids.is_empty()) else {
+            complete = false;
+            continue;
+        };
+        for season in seasons {
+            let episodes = season.get("episodes").and_then(Value::as_array);
+            let Some((season, episodes)) =
+                watched_number(season).zip(episodes.filter(|eps| !eps.is_empty()))
+            else {
+                complete = false;
+                continue;
+            };
+            for ep in episodes {
+                let Some(number) = watched_number(ep) else {
+                    complete = false;
+                    continue;
+                };
+                let (plays, last_watched_at) = watch_details(ep, &mut complete);
+                items.push(RemoteWatchedEpisode {
+                    show_ids: show_ids.clone(),
+                    season,
+                    number,
+                    plays,
+                    last_watched_at,
+                });
+            }
+        }
+    }
+    WatchedSnapshot {
+        records: items,
+        complete,
     }
 }
 
@@ -2139,6 +2142,108 @@ fn sanitize_error_snippet(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pagination_retains_advertised_totals_and_rejects_inconsistent_pages() {
+        let mut pagination = Pagination::default();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-pagination-page-count", "3".parse().unwrap());
+        headers.insert("x-pagination-item-count", "5".parse().unwrap());
+        pagination.observe(1, &headers).unwrap();
+        headers.clear();
+        pagination.observe(2, &headers).unwrap();
+        assert!(pagination.has_more(2, false));
+        assert!(!pagination.has_more(3, true));
+        assert!(pagination.validate_total(4).is_err());
+        assert!(pagination.validate_total(5).is_ok());
+        headers.insert("x-pagination-page-count", "2".parse().unwrap());
+        assert!(pagination.observe(2, &headers).is_err());
+        headers.clear();
+        headers.insert("x-pagination-item-count", "4".parse().unwrap());
+        assert!(pagination.observe(3, &headers).is_err());
+    }
+
+    #[test]
+    fn watched_parsing_keeps_undated_matches_and_flags_unrecognized_entries() {
+        let movies = parse_watched_movies(vec![
+            json!({"movie":{"ids":{"tmdb":1}}}),
+            json!({"movie":{"ids":{"tmdb":2}}, "last_watched_at":"invalid"}),
+            json!({"movie":{"ids":{"trakt":3}}}),
+        ]);
+        assert!(!movies.complete);
+        assert_eq!(movies.records.len(), 2);
+        assert!(movies.records.iter().all(|m| m.last_watched_at.is_none()));
+
+        let shows = parse_watched_shows(vec![json!({
+            "show":{"ids":{"tmdb":4}},
+            "seasons":[{"number":0,"episodes":[
+                {"number":1},
+                {"number":2,"last_watched_at":17},
+                {"number":3,"last_watched_at":"2026-01-01T00:00:00Z"},
+                {"number":4294967297_u64},
+                {}
+            ]}]
+        })]);
+        assert!(!shows.complete);
+        assert_eq!(shows.records.len(), 3);
+        assert_eq!(shows.records[0].last_watched_at, None);
+        assert_eq!(shows.records[1].last_watched_at, None);
+        assert_eq!(
+            shows.records[2].last_watched_at.unwrap().timestamp(),
+            1_767_225_600
+        );
+
+        let unknown_show = parse_watched_shows(vec![json!({
+            "show":{"ids":{"trakt":99}},
+            "seasons":[{"number":1,"episodes":[{"number":1}]}]
+        })]);
+        assert!(!unknown_show.complete);
+        assert!(unknown_show.records.is_empty());
+    }
+
+    #[test]
+    fn delayed_poll_errors_do_not_mutate_the_replacement_device_flow() {
+        let client = ScrobbleClient::new(ScrobbleRuntimeOverrides::default());
+        let key = (Uuid::new_v4(), ScrobbleProvider::Trakt);
+        let now = Instant::now();
+        let old = PendingDeviceFlow {
+            device_code: "old".into(),
+            user_code: "abc".into(),
+            verification_url: String::new(),
+            activate_url: String::new(),
+            created_at: now,
+            expires_at: now + Duration::from_secs(60),
+            interval_secs: 5,
+            next_poll_at: now,
+        };
+        let current = PendingDeviceFlow {
+            device_code: "replacement".into(),
+            ..old.clone()
+        };
+        client.pending_flows.insert(key, current.clone());
+        for (status, body) in [
+            (StatusCode::BAD_REQUEST, r#"{"error":"expired_token"}"#),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"authorization_pending"}"#,
+            ),
+            (StatusCode::BAD_REQUEST, r#"{"error":"access_denied"}"#),
+            (StatusCode::TOO_MANY_REQUESTS, ""),
+            (StatusCode::GONE, ""),
+            (StatusCode::IM_A_TEAPOT, ""),
+            (StatusCode::NOT_FOUND, ""),
+            (StatusCode::CONFLICT, ""),
+        ] {
+            let result = client
+                .apply_device_poll_error(key, &old, status, &Default::default(), body)
+                .unwrap();
+            assert_eq!(result.status, "not_found");
+            let unchanged = client.pending_flows.get(&key).unwrap();
+            assert_eq!(unchanged.device_code, current.device_code);
+            assert_eq!(unchanged.next_poll_at, current.next_poll_at);
+            assert_eq!(unchanged.interval_secs, current.interval_secs);
+        }
+    }
 
     #[tokio::test]
     async fn rate_limiter_serializes_concurrent_writes_without_overlap() {

@@ -1,4 +1,6 @@
 use super::*;
+use crate::state::{PlaybackReportKind, PlaybackRuntimeSnapshot, PlaybackSessionRuntime};
+use std::time::{Duration, Instant};
 
 fn test_auth(user_id: Uuid, is_admin: bool) -> AuthenticatedUser {
     AuthenticatedUser {
@@ -43,7 +45,7 @@ fn legacy_user_report_merges_query_and_body_fields() {
         play_session_id: Some("query-session".into()),
         ..Default::default()
     };
-    let report = legacy_user_playback_report(None, &query, 11);
+    let report = legacy_user_playback_report(PlaybackProgressInfo::default(), &query, 11);
     assert_eq!(report.item_id.as_deref(), Some("11"));
     assert_eq!(report.position_ticks, Some(42));
     assert_eq!(report.play_session_id.as_deref(), Some("query-session"));
@@ -53,7 +55,7 @@ fn legacy_user_report_merges_query_and_body_fields() {
     );
 
     let report = legacy_user_playback_report(
-        Some(&json!({ "PositionTicks": 84, "PlaySessionId": "body-session" })),
+        playback_report_from_value(json!({ "PositionTicks": 84, "PlaySessionId": "body-session" })),
         &query,
         11,
     );
@@ -100,12 +102,19 @@ fn playback_body_parser_is_tolerant_of_client_extra_fields() {
 
 #[test]
 fn invalid_playback_body_is_a_noop_report() {
-    let report = parse_playback_body(Bytes::from_static(b"{not json")).unwrap();
-
-    assert_eq!(report.item_id, None);
-    assert_eq!(report.position_ticks, None);
-    assert_eq!(report.is_paused, None);
-    assert!(report.now_playing_queue.is_empty());
+    for invalid in ["{not json", "null", "[]", "true", " "] {
+        assert!(parse_playback_body(Bytes::from_static(invalid.as_bytes())).is_none());
+    }
+    let query = PlaybackReportQuery {
+        play_session_id: Some(" ps ".into()),
+        position_ticks: Some(42),
+        ..Default::default()
+    };
+    for valid in [Bytes::new(), Bytes::from_static(b"{}")] {
+        let report = merge_playback_report(parse_playback_body(valid).unwrap(), &query);
+        assert_eq!(report.play_session_id.as_deref(), Some("ps"));
+        assert_eq!(report.position_ticks, Some(42));
+    }
 }
 
 #[test]
@@ -195,6 +204,130 @@ fn play_queue_from_report_preserves_client_public_ids_without_rewriting() {
         queue.playlist_item_ids,
         vec!["playlistItem0", "playlistItem1"]
     );
-    assert_eq!(queue.playlist_index, 0);
-    assert_eq!(queue.playlist_length, 2);
+    assert_eq!(queue.playlist_index, Some(0));
+    assert_eq!(queue.playlist_length, Some(2));
+}
+
+#[test]
+fn partial_queue_reports_preserve_items_and_missing_entry_ids() {
+    let mut stored = Map::new();
+    for value in [
+        json!({
+            "NowPlayingQueue": [{"Id": 101}, {"Id": 102, "PlaylistItemId": 42}],
+            "PlaylistItemIds": [42],
+            "PlaylistIndex": 0,
+            "PlaylistLength": 3
+        }),
+        json!({"PlaylistIndex": 1}),
+        json!({"PlaylistLength": 5}),
+    ] {
+        let report = playback_report_from_value(value);
+        let update = play_queue_from_report(&report, false).unwrap();
+        write_play_queue_runtime(&mut stored, update);
+    }
+    let queue = &stored[PLAY_QUEUE_STATE_KEY];
+    assert_eq!(queue["ItemIds"], json!(["101", "102"]));
+    assert_eq!(playlist_id_slots(queue.get("PlaylistItemIds")), ["", "42"]);
+    assert_eq!(queue["PlaylistIndex"], 1);
+    assert_eq!(queue["PlaylistLength"], 5);
+
+    let report = playback_report_from_value(json!({
+        "NowPlayingQueue": [101, 101],
+        "PlaylistItemIds": [null, 73]
+    }));
+    let update = play_queue_from_report(&report, false).unwrap();
+    assert_eq!(update.playlist_item_ids, ["", "73"]);
+}
+
+fn playback_snapshot(item_id: i64, ps: Option<&str>) -> PlaybackRuntimeSnapshot {
+    PlaybackRuntimeSnapshot {
+        item_id,
+        resolved_item_id: item_id,
+        play_session_id: ps.map(str::to_owned),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn playback_identity_is_checked_before_omitted_item_resolution_and_late_binding() {
+    use PlaybackReportKind::*;
+    let now = Instant::now();
+    let mut session = PlaybackSessionRuntime::default();
+    session.activate(playback_snapshot(100, Some("a")), now);
+    session.activate(playback_snapshot(101, None), now);
+    for kind in [Progress, Completion, Stop] {
+        assert!(session.target(kind, None, Some("a"), now).is_none());
+        assert!(session.target(kind, Some(100), Some("a"), now).is_none());
+    }
+    session.activate(playback_snapshot(101, Some("b")), now);
+    for kind in [Progress, Completion, Stop] {
+        assert!(session.target(kind, None, Some("a"), now).is_none());
+        assert!(session.target(kind, Some(101), Some("a"), now).is_none());
+        let accepted = session.target(kind, None, Some("b"), now).unwrap();
+        assert_eq!(accepted.item_id, 101);
+    }
+    session.finish(101, Some("a".into()), now);
+    assert_eq!(session.target(Stop, None, None, now).unwrap().item_id, 101);
+}
+
+#[test]
+fn stopped_session_suppresses_delayed_reports_but_allows_new_playback() {
+    use PlaybackReportKind::*;
+    let now = Instant::now();
+    let mut session = PlaybackSessionRuntime::default();
+    session.activate(playback_snapshot(100, None), now);
+    session.finish(100, Some("stop-id".into()), now);
+    assert!(session.target(Progress, Some(100), None, now).is_none());
+    assert!(
+        session
+            .target(Progress, Some(100), Some("stop-id"), now)
+            .is_none()
+    );
+    assert!(
+        session
+            .target(Progress, Some(100), Some("new"), now)
+            .is_some()
+    );
+    assert!(session.target(Progress, Some(101), None, now).is_some());
+    assert!(
+        session
+            .target(Start, Some(100), Some("stop-id"), now)
+            .is_some()
+    );
+    let later = now + Duration::from_secs(31);
+    assert!(
+        session
+            .target(Progress, Some(100), Some("stop-id"), later)
+            .is_some()
+    );
+}
+
+#[test]
+fn snapshot_selection_preserves_last_position_until_completion() {
+    use PlaybackReportKind::*;
+    let now = Instant::now();
+    let mut runtime = playback_snapshot(101, Some("p"));
+    runtime.accept_position(Some(7_200_000_000));
+    runtime.accept_position(Some(4_200_000_000));
+    runtime.accept_position(None);
+    runtime.accept_position(Some(0));
+    runtime.media_source_id = Some("version1".into());
+    let mut session = PlaybackSessionRuntime::default();
+    session.activate(runtime, now);
+
+    for _ in 0..2 {
+        let target = session.target(Stop, None, Some("p"), now).unwrap();
+        let snapshot = target.cached.unwrap();
+        assert_eq!(snapshot.last_position_ticks, Some(4_200_000_000));
+    }
+    for first_completion in [true, false] {
+        let target = session
+            .target(Completion, Some(101), Some("p"), now)
+            .unwrap();
+        let mut snapshot = target.cached.unwrap();
+        assert_eq!(snapshot.media_source_id.as_deref(), Some("version1"));
+        assert_eq!(snapshot.complete(), first_completion);
+        assert_eq!(snapshot.last_position_ticks, None);
+        session.activate(snapshot, now);
+    }
 }

@@ -9,6 +9,86 @@ use crate::common::{TestApp, test_pool};
 
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn segmented_subtitle_playlist_serves_its_urls_and_rejects_missing_segments() {
+    use crate::common::{empty_media_insert, insert_test_library};
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("hls-subs-{}", uuid::Uuid::new_v4().simple());
+    let (_, token, _) = app.create_and_login_user(&pool, &name, false).await;
+    let library = insert_test_library(&pool, &name, "movies").await;
+    let dir = std::env::temp_dir().join(&name);
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let file = dir.join("movie.srt");
+    tokio::fs::write(
+        &file,
+        "1\n00:00:01,000 --> 00:00:02,000\nFirst\n\n2\n00:00:06,000 --> 00:00:07,000\nSecond\n",
+    )
+    .await
+    .unwrap();
+    let mut movie = empty_media_insert(name, "Movie", library);
+    movie.path = Some(dir.join("movie.mkv").to_string_lossy().into_owned());
+    movie.run_time_ticks = Some(125_000_000);
+    movie.media_streams = json!([
+        {"Index":0, "Type":"Video", "Codec":"h264"},
+        {"Index":3, "Type":"Subtitle", "Codec":"subrip", "IsExternal":true, "Path":file}
+    ]);
+    let id = emby_db::repo::items::insert(&pool, &movie).await.unwrap();
+    let base = format!("/Videos/{id}");
+    let manifest = app
+        .get(&format!(
+            "{base}/subtitles.m3u8?MediaSourceId=mediasource_{id}&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&ManifestSubtitles=vtt"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manifest.status(), 200);
+    let manifest = manifest.text().await.unwrap();
+    let urls: Vec<_> = manifest
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| format!("{base}/{line}"))
+        .collect();
+    assert_eq!(urls.len(), 3);
+    let head = app
+        .client
+        .head(format!("{}{}", app.base_url, urls[0]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-type"], "text/vtt; charset=utf-8");
+    assert!(head.bytes().await.unwrap().is_empty());
+    for (index, url) in urls.iter().enumerate() {
+        let segment = app.get(url).send().await.unwrap();
+        assert_eq!(segment.status(), 200);
+        assert_eq!(segment.headers()["content-type"], "text/vtt; charset=utf-8");
+        let text = segment.text().await.unwrap();
+        assert!(text.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n"));
+        assert_eq!(text.contains("First"), index == 0);
+        assert_eq!(text.contains("Second"), index == 1);
+    }
+    let beyond_end = urls[0].replace("/0.vtt?", "/3.vtt?");
+    assert_eq!(app.get(&beyond_end).send().await.unwrap().status(), 404);
+    let missing = urls[0].replace(
+        "CurrentSubtitleStreamIndex=3",
+        "CurrentSubtitleStreamIndex=7",
+    );
+    assert_eq!(app.get(&missing).send().await.unwrap().status(), 404);
+    let unsupported = app
+        .get(&format!("{base}/mediasource_{id}/Subtitles/3/Stream.ttml"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsupported.status(), 400);
+    tokio::fs::remove_dir_all(dir).await.unwrap();
+    assert_eq!(app.get(&urls[0]).send().await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn http_gzip_compresses_large_json_and_skips_small_responses() {
     let app = TestApp::spawn().await;
 

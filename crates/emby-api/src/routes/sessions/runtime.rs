@@ -289,7 +289,7 @@ pub(super) fn play_queue_runtime(row: &emby_db::models::SessionRow) -> PlayQueue
         item_ids.push(item_id.to_string());
     }
     let playlist_item_ids =
-        value_to_string_vec(stored.and_then(|queue| queue.get("PlaylistItemIds")));
+        playlist_id_slots(stored.and_then(|queue| queue.get("PlaylistItemIds")));
     let playlist_index = value_to_i32(stored.and_then(|queue| queue.get("PlaylistIndex")))
         .unwrap_or(0)
         .max(0);
@@ -314,39 +314,49 @@ pub(super) fn queue_item_id_to_string(value: &Value) -> Option<String> {
         .or_else(|| value.as_u64().map(|id| id.to_string()))
 }
 
+#[derive(Debug)]
+pub(super) struct PlayQueueUpdate {
+    pub(super) item_ids: Vec<String>,
+    pub(super) playlist_item_ids: Vec<String>,
+    pub(super) playlist_index: Option<i32>,
+    pub(super) playlist_length: Option<i32>,
+}
+
 pub(super) fn play_queue_from_report(
     report: &PlaybackProgressInfo,
     include_current_item: bool,
-) -> Option<PlayQueueRuntime> {
+) -> Option<PlayQueueUpdate> {
     let mut item_ids = Vec::new();
     let mut playlist_item_ids = Vec::new();
-
-    for queue_item in &report.now_playing_queue {
-        if let Some(item_id) = queue_item_id_to_string(&queue_item.id) {
-            item_ids.push(item_id);
-            if let Some(playlist_item_id) = queue_item.playlist_item_id.as_deref() {
-                playlist_item_ids.push(playlist_item_id.to_string());
-            }
-        }
+    // Prefer IDs embedded in the entries. A second, compressed list cannot
+    // reliably fill gaps between them.
+    let inline_ids = report
+        .now_playing_queue
+        .iter()
+        .any(|entry| entry.playlist_item_id.is_some());
+    for (index, entry) in report.now_playing_queue.iter().enumerate() {
+        let Some(item_id) = queue_item_id_to_string(&entry.id) else {
+            continue;
+        };
+        item_ids.push(item_id);
+        let playlist_id = if inline_ids {
+            entry.playlist_item_id.as_ref()
+        } else {
+            report.playlist_item_ids.get(index)
+        };
+        playlist_item_ids.push(playlist_id.cloned().unwrap_or_default());
     }
-
-    if item_ids.is_empty()
-        && include_current_item
-        && let Some(item_id) = report.item_id.as_deref().filter(|value| !value.is_empty())
-    {
-        item_ids.push(item_id.to_string());
-    }
-    if playlist_item_ids.is_empty() {
+    if item_ids.is_empty() {
         playlist_item_ids = report.playlist_item_ids.clone();
     }
-
-    let playlist_index = report.playlist_index.unwrap_or(0).max(0);
-    let playlist_length = report
-        .playlist_length
-        .unwrap_or(item_ids.len() as i32)
-        .max(item_ids.len() as i32)
-        .max(0);
-
+    if item_ids.is_empty()
+        && include_current_item
+        && report.playlist_index.is_none()
+        && report.playlist_length.is_none()
+        && let Some(item_id) = report.item_id.as_deref().filter(|value| !value.is_empty())
+    {
+        item_ids.push(item_id.to_owned());
+    }
     if item_ids.is_empty()
         && playlist_item_ids.is_empty()
         && report.playlist_index.is_none()
@@ -354,12 +364,11 @@ pub(super) fn play_queue_from_report(
     {
         return None;
     }
-
-    Some(PlayQueueRuntime {
+    Some(PlayQueueUpdate {
         item_ids,
         playlist_item_ids,
-        playlist_index,
-        playlist_length,
+        playlist_index: report.playlist_index,
+        playlist_length: report.playlist_length,
     })
 }
 
@@ -381,17 +390,29 @@ pub(super) fn has_player_state_update(report: &PlaybackProgressInfo) -> bool {
 
 pub(super) fn write_play_queue_runtime(
     session_state: &mut Map<String, Value>,
-    queue: PlayQueueRuntime,
+    update: PlayQueueUpdate,
 ) {
-    session_state.insert(
-        PLAY_QUEUE_STATE_KEY.to_string(),
-        json!({
-            "ItemIds": queue.item_ids,
-            "PlaylistItemIds": queue.playlist_item_ids,
-            "PlaylistIndex": queue.playlist_index,
-            "PlaylistLength": queue.playlist_length,
-        }),
-    );
+    let queue = session_state
+        .entry(PLAY_QUEUE_STATE_KEY.to_string())
+        .or_insert_with(|| json!({}));
+    let queue = ensure_json_object(queue);
+    let replace = !update.item_ids.is_empty();
+    if replace {
+        queue.insert("ItemIds".into(), json!(update.item_ids));
+    }
+    if replace || !update.playlist_item_ids.is_empty() {
+        queue.insert("PlaylistItemIds".into(), json!(update.playlist_item_ids));
+    }
+    if let Some(index) = update.playlist_index.or(replace.then_some(0)) {
+        queue.insert("PlaylistIndex".into(), json!(index.max(0)));
+    }
+    let count = queue
+        .get("ItemIds")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len) as i32;
+    if let Some(length) = update.playlist_length.or(replace.then_some(count)) {
+        queue.insert("PlaylistLength".into(), json!(length.max(count)));
+    }
 }
 
 pub(super) async fn update_session_runtime_state<F>(

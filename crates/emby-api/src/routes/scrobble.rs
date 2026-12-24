@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{parse_media_id, resolve_media_resource_kind_cached};
 use crate::routes::access::UserAccessContext;
-use crate::scrobble::{ScrobbleProvider, export_user, import_user};
+use crate::scrobble::{ScrobbleClientError, ScrobbleProvider, export_user, import_user};
 use crate::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -242,10 +242,11 @@ async fn disconnect_account(
             .account_locks
             .lock_for((user_id, provider));
         let _guard = lock.lock().await;
-        let existing = emby_db::repo::scrobble::get(&state.db, user_id, provider.as_str()).await?;
-        emby_db::repo::scrobble::delete(&state.db, user_id, provider.as_str()).await?;
+        let token =
+            emby_db::repo::scrobble::delete_returning_token(&state.db, user_id, provider.as_str())
+                .await?;
         state.scrobble.client.clear_pending_flow(user_id, provider);
-        existing.map(|acc| acc.access_token)
+        token
     };
 
     if let Err(err) = state.scrobble.reload(&state.inner).await {
@@ -325,14 +326,24 @@ async fn update_options(
         excluded_library_ids: resolved_excluded,
     };
 
+    // Let an in-flight single-use refresh finish before changing the version.
+    let lock = state
+        .scrobble
+        .client
+        .account_locks
+        .lock_for((user_id, provider));
+    let guard = lock.lock().await;
     emby_db::repo::scrobble::update_options(
         &state.db,
         user_id,
         provider.as_str(),
+        existing.binding_version,
         &update,
         reset_cursors,
     )
-    .await?;
+    .await
+    .map_err(|err| ScrobbleClientError::from(err).into_api_error())?;
+    drop(guard);
     state.scrobble.reload(&state.inner).await?;
 
     Ok(StatusCode::NO_CONTENT)

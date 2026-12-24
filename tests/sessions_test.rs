@@ -869,3 +869,241 @@ async fn test_omitted_itemid_stop_persists_playstate_and_userdata_clamps_negativ
         404
     );
 }
+
+struct PlaybackFixture {
+    app: TestApp,
+    pool: sqlx::PgPool,
+    user_id: Uuid,
+    token: String,
+    session_id: String,
+    a: i64,
+    b: i64,
+}
+
+impl PlaybackFixture {
+    async fn new() -> Self {
+        use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
+
+        let app = TestApp::spawn().await;
+        let pool = test_pool().await;
+        let name = format!("episode-playback-{}", Uuid::new_v4().simple());
+        let library = insert_test_library(&pool, &name, "tvshows").await;
+        let (_, episodes) = insert_test_series_and_episodes(
+            &pool,
+            library,
+            &name,
+            unique_tmdb_id(),
+            24_000_000_000,
+            &[(1, 1, "First"), (1, 2, "Second")],
+        )
+        .await;
+        let (user_id, token, session_id) = app.create_and_login_user(&pool, &name, true).await;
+        Self {
+            app,
+            pool,
+            user_id,
+            token,
+            session_id,
+            a: episodes[0],
+            b: episodes[1],
+        }
+    }
+
+    async fn report(&self, path: &str, body: Value) {
+        let response = self
+            .app
+            .post_auth(path, &self.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204, "{path} {body}");
+    }
+
+    async fn session(&self) -> emby_db::models::SessionRow {
+        emby_db::repo::sessions::get_by_id(&self.pool, &self.session_id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn delayed_completion_and_stop_cannot_change_the_next_episode() {
+    let f = PlaybackFixture::new().await;
+    for (item_id, ps) in [(f.a, "ps-A"), (f.b, "ps-B")] {
+        f.report(
+            "/Sessions/Playing",
+            json!({"ItemId": item_id, "PlaySessionId": ps}),
+        )
+        .await;
+    }
+    f.report(
+        "/Sessions/Playing/Progress",
+        json!({"PlaySessionId": "ps-B", "PositionTicks": 500_000_000}),
+    )
+    .await;
+    for path in ["/Sessions/Playing/Progress", "/Sessions/Playing/Stopped"] {
+        f.report(
+            path,
+            json!({"PlaySessionId": "ps-A", "PlayedToCompletion": true, "IsPaused": true}),
+        )
+        .await;
+        f.report(
+            path,
+            json!({"ItemId": f.b, "PlaySessionId": "ps-A", "PlayedToCompletion": true}),
+        )
+        .await;
+    }
+    f.report(
+        "/Sessions/Playing/Progress",
+        json!({"ItemId": f.a, "PlaySessionId": "ps-A", "PositionTicks": 800_000_000}),
+    )
+    .await;
+    let session = f.session().await;
+    assert_eq!(session.now_playing_item_id, Some(f.b));
+    let player = &session.capabilities["LinlangSessionState"]["PlayerState"];
+    assert_ne!(player["IsPaused"], true);
+    let second = emby_db::repo::playstate::get(&f.pool, f.user_id, f.b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!second.played);
+
+    f.report(
+        "/Sessions/Playing/Progress",
+        json!({"PlaySessionId": "ps-B", "PlayedToCompletion": true}),
+    )
+    .await;
+    f.report("/Sessions/Playing/Stopped", json!({})).await;
+    let second = emby_db::repo::playstate::get(&f.pool, f.user_id, f.b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(second.played);
+    assert_eq!(f.session().await.now_playing_item_id, None);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn omitted_stop_position_survives_failed_resolution_and_late_progress() {
+    let f = PlaybackFixture::new().await;
+    f.report("/Sessions/Playing", json!({"ItemId": f.a})).await;
+    // TestApp has no progress writer. Stop must persist the final seek itself.
+    for pos in [1_200_000_000, 860_000_000] {
+        f.report("/Sessions/Playing/Progress", json!({"PositionTicks": pos}))
+            .await;
+    }
+    // Force a fallible item lookup on the administrator's explicit stop.
+    // A subsequent query-only retry still needs the original runtime.
+    let failed = f
+        .app
+        .post_auth(
+            &format!("/Sessions/Playing/Stopped?UserId={}", Uuid::new_v4()),
+            &f.token,
+        )
+        .json(&json!({"ItemId": f.a, "PlaySessionId": "ps-A"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 404);
+    assert_eq!(f.session().await.now_playing_item_id, Some(f.a));
+    let stopped = f
+        .app
+        .post_auth("/Sessions/Playing/Stopped?PlaySessionId=ps-A", &f.token)
+        .header("Content-Type", "application/json")
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), 204);
+    assert_eq!(f.session().await.now_playing_item_id, None);
+    let saved = emby_db::repo::playstate::get(&f.pool, f.user_id, f.a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.playback_position_ticks, 860_000_000);
+    assert!(!saved.played);
+
+    for body in [
+        json!({"ItemId": f.a, "PlaySessionId": "ps-A", "IsPaused": true}),
+        json!({"ItemId": f.a, "PositionTicks": 900_000_000}),
+    ] {
+        f.report("/Sessions/Playing/Progress", body).await;
+        assert_eq!(f.session().await.now_playing_item_id, None);
+    }
+    let legacy = format!("/Users/{}/PlayingItems/{}/Progress", f.user_id, f.a);
+    f.report(
+        &legacy,
+        json!({"PlaySessionId": "ps-A", "MediaSourceId": "v"}),
+    )
+    .await;
+    assert_eq!(f.session().await.now_playing_item_id, None);
+    f.report(
+        "/Sessions/Playing/Progress",
+        json!({"ItemId": f.a, "PlaySessionId": "new"}),
+    )
+    .await;
+    assert_eq!(f.session().await.now_playing_item_id, Some(f.a));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn partial_queue_and_malformed_stop_preserve_items_and_entry_ids() {
+    let f = PlaybackFixture::new().await;
+    f.report(
+        "/Sessions/Playing",
+        json!({
+            "ItemId": f.a,
+            "PlaySessionId": "queue",
+            "NowPlayingQueue": [{"Id": f.a}, {"Id": f.b, "PlaylistItemId": 42}],
+            "PlaylistIndex": 0,
+            "PlaylistLength": 2
+        }),
+    )
+    .await;
+    for update in [json!({"PlaylistIndex": 1}), json!({"PlaylistLength": 5})] {
+        f.report("/Sessions/Playing/Progress", update).await;
+    }
+    let malformed = f
+        .app
+        .post_auth("/Sessions/Playing/Stopped?PlaySessionId=queue", &f.token)
+        .header("Content-Type", "application/json")
+        .body("{broken")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 204);
+    let session = f.session().await;
+    assert_eq!(session.now_playing_item_id, Some(f.a));
+    let stored = &session.capabilities["LinlangSessionState"]["PlayQueue"];
+    assert_eq!(stored["PlaylistIndex"], 1);
+    assert_eq!(stored["PlaylistLength"], 5);
+
+    let response = f
+        .app
+        .get_auth("/Sessions/PlayQueue", &f.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let queue: Value = response.json().await.unwrap();
+    assert_eq!(queue["TotalRecordCount"], 2);
+    assert_eq!(queue["Items"][0]["Id"], f.a.to_string());
+    assert!(queue["Items"][0]["PlaylistItemId"].is_null());
+    assert_eq!(queue["Items"][1]["Id"], f.b.to_string());
+    assert_eq!(queue["Items"][1]["PlaylistItemId"], "42");
+
+    // Still active after malformed JSON, so a genuine empty stop can clear it.
+    let stop = f
+        .app
+        .post_auth("/Sessions/Playing/Stopped", &f.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop.status(), 204);
+    let session = f.session().await;
+    assert_eq!(session.now_playing_item_id, None);
+    assert!(session.capabilities["LinlangSessionState"]["PlayQueue"].is_null());
+}

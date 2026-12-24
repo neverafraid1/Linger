@@ -12,6 +12,7 @@ use emby_core::error::{AppError, AppResult};
 use emby_media::{
     command::TranscodeParams,
     strm::{StrmRelayHandler, redact_media_url},
+    subtitle::HlsSubtitleSegment,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -21,7 +22,9 @@ use crate::media_io::container_to_mime;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::routes::access::require_item_media_source_access;
+use crate::routes::encoding::configured_software_encoder_settings;
 use crate::routes::range::{OUT_OF_RANGE_MESSAGE, RangeRequest, parse_range_request};
+use crate::routes::subtitles::{self, SubtitleRequest};
 use crate::state::ApiState;
 
 fn query_token(auth: &AuthenticatedUser) -> String {
@@ -36,54 +39,6 @@ fn resolve_play_path(row: &emby_db::models::MediaItemRow) -> Option<String> {
 
 fn bitrate_kbps(bits_per_second: Option<u32>) -> Option<u32> {
     bits_per_second.map(|value| value.div_ceil(1_000))
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct SoftwareEncoderSettings {
-    preset: Option<String>,
-    constant_rate_factor: Option<u8>,
-    use_abr_mode: Option<bool>,
-    thread_count: Option<u16>,
-    profile_limit: Option<String>,
-    x264_options: Option<String>,
-}
-
-async fn configured_software_encoder_settings(
-    state: &ApiState,
-    video_codec: &str,
-) -> SoftwareEncoderSettings {
-    let setting_key = match video_codec {
-        "h264" => "encoding_codec_parameters_libx264",
-        "hevc" => "encoding_codec_parameters_libx265",
-        _ => return SoftwareEncoderSettings::default(),
-    };
-    let saved = match emby_db::repo::settings::get(&state.db, setting_key).await {
-        Ok(Some(saved)) => saved,
-        Ok(None) => return SoftwareEncoderSettings::default(),
-        Err(error) => {
-            tracing::warn!(
-                setting_key,
-                %error,
-                "Failed to load software encoder settings; falling back to defaults"
-            );
-            return SoftwareEncoderSettings::default();
-        }
-    };
-    parse_software_encoder_settings(&saved)
-}
-
-fn parse_software_encoder_settings(saved: &str) -> SoftwareEncoderSettings {
-    match serde_json::from_str::<SoftwareEncoderSettings>(saved) {
-        Ok(settings) => settings,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "Failed to parse software encoder settings JSON; falling back to defaults"
-            );
-            SoftwareEncoderSettings::default()
-        }
-    }
 }
 
 async fn configured_hardware_acceleration(
@@ -166,6 +121,10 @@ struct StreamQuery {
     video_stream_index: Option<i32>,
     #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
     subtitle_stream_index: Option<i32>,
+    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
+    current_subtitle_stream_index: Option<i32>,
+    #[serde(deserialize_with = "crate::query::empty_i32_as_none")]
+    subtitle_segment_length: Option<i32>,
     #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
     max_width: Option<u32>,
     #[serde(deserialize_with = "crate::query::empty_u32_as_none")]
@@ -220,7 +179,6 @@ async fn video_stream_container(
     Query(q): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let container = ffmpeg_container_name(&container);
     let content_type = container_to_mime(&container);
     stream_item(
         &state,
@@ -241,7 +199,6 @@ async fn video_stream_container_head(
     Path((id, container)): Path<(String, String)>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    let container = ffmpeg_container_name(&container);
     let content_type = container_to_mime(&container);
     stream_item_head(
         &state,
@@ -318,7 +275,6 @@ async fn audio_stream_container(
     Query(q): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let container = ffmpeg_container_name(&container);
     let content_type = container_to_mime(&container);
     stream_item(
         &state,
@@ -402,7 +358,7 @@ async fn build_transcode_params(
 ) -> TranscodeParams {
     let encoder_settings = configured_software_encoder_settings(state, &video_codec).await;
     let hw_accel = configured_hardware_acceleration(state, &video_codec).await;
-    TranscodeParams {
+    let mut params = TranscodeParams {
         input,
         video_codec: Some(video_codec),
         audio_codec: Some(audio_codec),
@@ -413,22 +369,23 @@ async fn build_transcode_params(
         audio_channels: q.audio_channels,
         audio_sample_rate: q.audio_sample_rate,
         container,
-        start_time_secs: q.start_time_ticks.map(|t| t as f64 / 10_000_000.0),
+        start_time_secs: q
+            .start_time_ticks
+            .filter(|ticks| *ticks > 0)
+            .map(|t| t as f64 / 10_000_000.0),
         video_stream_index: q.video_stream_index,
         audio_stream_index: q.audio_stream_index,
         subtitle_stream_index: q.subtitle_stream_index,
         hls_segment_duration,
         play_session_id,
-        video_preset: encoder_settings.preset,
-        video_constant_rate_factor: encoder_settings.constant_rate_factor,
-        video_use_abr_mode: encoder_settings.use_abr_mode,
-        video_thread_count: encoder_settings.thread_count,
-        video_profile_limit: encoder_settings.profile_limit,
-        video_x264_options: encoder_settings.x264_options,
         source_video_codec: row.video_codec.clone(),
         hw_accel,
         ..Default::default()
+    };
+    if let Some(settings) = encoder_settings {
+        settings.apply_to(&mut params);
     }
+    params
 }
 
 async fn stream_item_head(
@@ -671,7 +628,7 @@ fn is_remote_play_path(path: &str) -> bool {
 }
 
 fn infer_stream_container(stream_file_name: &str, query_container: Option<&str>) -> String {
-    let container = query_container
+    query_container
         .filter(|v| !v.trim().is_empty())
         .or_else(|| {
             std::path::Path::new(stream_file_name)
@@ -680,9 +637,7 @@ fn infer_stream_container(stream_file_name: &str, query_container: Option<&str>)
         })
         .unwrap_or("mp4")
         .trim_start_matches('.')
-        .to_ascii_lowercase();
-
-    ffmpeg_container_name(&container)
+        .to_ascii_lowercase()
 }
 
 fn normalize_requested_video_codec(raw: Option<&str>, default: &str) -> String {
@@ -729,18 +684,6 @@ fn normalize_requested_codec(raw: Option<&str>, default: &str, supported: &[&str
         }
     }
     first_valid.unwrap_or_else(|| default.to_string())
-}
-
-fn ffmpeg_container_name(container: &str) -> String {
-    let normalized = container.trim_start_matches('.').to_ascii_lowercase();
-    match normalized.as_str() {
-        // Emby clients commonly encode output containers by file extension
-        // (`.ts`, `.mkv`, `.m4v`), while FFmpeg expects muxer names.
-        "ts" | "m2ts" | "mts" => "mpegts".to_string(),
-        "mkv" => "matroska".to_string(),
-        "m4v" => "mp4".to_string(),
-        _ => normalized,
-    }
 }
 
 fn media_io_error_response(path: &str, op: &'static str, error: std::io::Error) -> Response {
@@ -964,6 +907,58 @@ async fn hls_master(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn hls_session_id(
+    q: &StreamQuery,
+    auth: &AuthenticatedUser,
+    item_id: i64,
+    device_id: &str,
+    video_codec: &str,
+    audio_codec: &str,
+) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    if let Some(id) = q
+        .play_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return id.to_owned();
+    }
+
+    // Session reuse is local to this manager. Hash decoded, effective values
+    // so query ordering, codec aliases and the authentication token don't
+    // change the identity of a playlist refresh.
+    let mut key = DefaultHasher::new();
+    (
+        auth.user_id,
+        &auth.session_id,
+        device_id,
+        item_id,
+        q.media_source_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default(),
+    )
+        .hash(&mut key);
+    (
+        video_codec,
+        audio_codec,
+        q.video_stream_index,
+        q.audio_stream_index,
+        q.subtitle_stream_index,
+        q.max_width,
+        q.max_height,
+        bitrate_kbps(q.video_bit_rate),
+        bitrate_kbps(q.audio_bit_rate),
+        q.audio_channels,
+        q.audio_sample_rate,
+        q.start_time_ticks.filter(|ticks| *ticks > 0),
+    )
+        .hash(&mut key);
+    format!("implicit-{:016x}", key.finish())
+}
+
 async fn hls_media_playlist(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -984,17 +979,16 @@ async fn hls_media_playlist(
         return response;
     }
 
-    let session_id = q
-        .play_session_id
-        .clone()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let device_id = q
         .device_id
-        .clone()
-        .unwrap_or_else(|| auth.device_id.clone());
-
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&auth.device_id)
+        .to_owned();
     let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "h264");
     let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac");
+    let session_id = hls_session_id(&q, &auth, item_id, &device_id, &video_codec, &audio_codec);
     if let Some(response) =
         transcode_policy_denial(&state, auth.user_id, &video_codec, &audio_codec).await
     {
@@ -1508,11 +1502,7 @@ async fn hls_subtitles_playlist(
             Ok(item) => item,
             Err(response) => return response,
         };
-    if !crate::routes::subtitles::media_source_id_matches(
-        &row.media_sources,
-        row.id,
-        &media_source_id,
-    ) {
+    if !subtitles::media_source_id_matches(&row.media_sources, row.id, &media_source_id) {
         return plain_streaming_error(OBJECT_REFERENCE_NOT_SET);
     }
     let manifest_subtitles =
@@ -1528,6 +1518,7 @@ async fn hls_subtitles_playlist(
         hls_subtitle_runtime_ticks(&row, &media_source_id),
         &manifest_subtitles,
         &play_session_id,
+        &query_token(&auth),
     );
     Response::builder()
         .status(StatusCode::OK)
@@ -1543,12 +1534,18 @@ fn hls_subtitle_playlist(
     runtime_ticks: Option<i64>,
     manifest_subtitles: &str,
     play_session_id: &str,
+    encoded_token: &str,
 ) -> String {
     const TICKS_PER_SECOND: i64 = 10_000_000;
     let runtime_ticks = runtime_ticks.unwrap_or_default().max(0);
     let mut playlist = String::from("#EXTM3U\n");
 
     if subtitle_segment_length <= 0 {
+        let manifest_subtitles = if manifest_subtitles.is_empty() {
+            "vtt"
+        } else {
+            manifest_subtitles
+        };
         let duration = runtime_ticks.saturating_add(TICKS_PER_SECOND - 1) / TICKS_PER_SECOND;
         playlist.push_str(&format!(
             "#EXT-X-TARGETDURATION:{duration}\n\
@@ -1569,13 +1566,24 @@ fn hls_subtitle_playlist(
          #EXT-X-MEDIA-SEQUENCE:0\n\
          #EXT-X-PLAYLIST-TYPE:VOD\n"
     ));
+    // Each segment URL must be independently usable, including on a
+    // different connection from the original manifest request.
+    let mut segment_query = format!(
+        "PlaySessionId={}&VttTimestampMap=900000&CurrentSubtitleStreamIndex={current_subtitle_stream_index}&SubtitleSegmentLength={subtitle_segment_length}&MediaSourceId={}",
+        urlencoding::encode(play_session_id),
+        urlencoding::encode(media_source_id),
+    );
+    if !encoded_token.is_empty() {
+        segment_query.push_str("&api_key=");
+        segment_query.push_str(encoded_token);
+    }
     let mut start_ticks = 0;
     let mut segment_index = 0_u64;
     while start_ticks < runtime_ticks {
         let duration_ticks = (runtime_ticks - start_ticks).min(segment_ticks);
         playlist.push_str(&format!(
             "#EXTINF:{},\n\
-             hls1/subs/{segment_index}.{manifest_subtitles}?PlaySessionId={play_session_id}&VttTimestampMap=900000&CurrentSubtitleStreamIndex={current_subtitle_stream_index}\n",
+             hls1/subs/{segment_index}.vtt?{segment_query}\n",
             hls_subtitle_duration_text(duration_ticks),
         ));
         start_ticks = start_ticks.saturating_add(segment_ticks);
@@ -1614,20 +1622,7 @@ fn selected_media_source_runtime_ticks(
     canonical_primary_id: &str,
     media_source_id: &str,
 ) -> Option<i64> {
-    media_sources
-        .as_array()
-        .and_then(|sources| {
-            sources
-                .iter()
-                .find(|source| {
-                    source.get("Id").and_then(|value| value.as_str()) == Some(media_source_id)
-                })
-                .or_else(|| {
-                    (media_source_id == canonical_primary_id)
-                        .then(|| sources.first())
-                        .flatten()
-                })
-        })
+    subtitles::selected_media_source(media_sources, canonical_primary_id, media_source_id)
         .and_then(|source| source.get("RunTimeTicks").and_then(|value| value.as_i64()))
         .filter(|ticks| *ticks >= 0)
 }
@@ -1725,6 +1720,60 @@ async fn hls_segment_aac(
     .await
 }
 
+fn subtitle_segment_window(
+    segment_file: &str,
+    length: i32,
+    runtime_ticks: Option<i64>,
+) -> Option<HlsSubtitleSegment> {
+    let (index, extension) = split_hls_segment_file(segment_file)?;
+    if !extension.eq_ignore_ascii_case("vtt") {
+        return None;
+    }
+    HlsSubtitleSegment::new(index.parse().ok()?, length, runtime_ticks?)
+}
+
+async fn serve_hls_subtitle_segment(
+    state: &ApiState,
+    auth: &AuthenticatedUser,
+    id: &str,
+    segment_file: &str,
+    q: &StreamQuery,
+    include_body: bool,
+) -> Response {
+    let Some(length) = q.subtitle_segment_length.filter(|length| *length > 0) else {
+        return AppError::ValidationError("Expected a positive SubtitleSegmentLength".into())
+            .into_response();
+    };
+    let source = q.media_source_id.as_deref();
+    let (_, row) = match resolve_streaming_item(state, auth, id, source).await {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
+    let primary = format!("mediasource_{}", row.id);
+    let source = source.unwrap_or(&primary);
+    let runtime = hls_subtitle_runtime_ticks(&row, source);
+    let Some(window) = subtitle_segment_window(segment_file, length, runtime) else {
+        return missing_hls_subtitle_segment_response(include_body);
+    };
+    let index = q
+        .current_subtitle_stream_index
+        .or(q.subtitle_stream_index)
+        .unwrap_or_default();
+    let response = subtitles::serve_resolved_subtitle(
+        state,
+        &row,
+        source,
+        index,
+        SubtitleRequest::Hls(window),
+        include_body,
+    )
+    .await;
+    if response.status() == StatusCode::NOT_FOUND {
+        return missing_hls_subtitle_segment_response(include_body);
+    }
+    response
+}
+
 async fn hls_segment_dynamic(
     method: Method,
     State(state): State<ApiState>,
@@ -1734,16 +1783,15 @@ async fn hls_segment_dynamic(
     Query(q): Query<StreamQuery>,
 ) -> Response {
     let include_body = method != Method::HEAD;
+    if playlist_id.eq_ignore_ascii_case("subs") {
+        return serve_hls_subtitle_segment(&state, &auth, &id, &segment_file, &q, include_body)
+            .await;
+    }
     let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
         Ok(Some(item_id)) => item_id,
         Ok(None) => return missing_dynamic_hls_segment_response(include_body),
         Err(response) => return response,
     };
-    // A subtitle manifest alone never materializes a dynamic HLS subtitle
-    // stream. Emby reports this distinct missing-resource shape for `subs`.
-    if playlist_id.eq_ignore_ascii_case("subs") {
-        return missing_hls_subtitle_segment_response(include_body);
-    }
     let (segment_id, segment_container) = match split_hls_segment_file(&segment_file) {
         Some(parts) => parts,
         None => {
@@ -1926,7 +1974,6 @@ pub(crate) async fn cancel_active_encodings_handler(
             ));
         }
         if auth.is_admin {
-            state.transcode_manager.cancel(session_id);
             state.transcode_manager.cleanup_hls(session_id).await;
         } else {
             state
@@ -1948,7 +1995,45 @@ pub(crate) async fn cancel_active_encodings_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emby_media::command::ffmpeg_container_name;
     use serde_json::json;
+
+    #[test]
+    fn direct_hls_refreshes_share_only_the_same_normalized_playback() {
+        let auth = AuthenticatedUser {
+            user_id: uuid::Uuid::nil(),
+            is_admin: false,
+            is_api_key: false,
+            device_id: "phone".into(),
+            client_name: None,
+            token: "token".into(),
+            session_id: "client".into(),
+        };
+        let key = |item, device, query: &str| {
+            let q: StreamQuery = serde_urlencoded::from_str(query).unwrap();
+            hls_session_id(
+                &q,
+                &auth,
+                item,
+                device,
+                &normalize_requested_video_codec(q.video_codec.as_deref(), "h264"),
+                &normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac"),
+            )
+        };
+        let first = key(1, "phone", "MediaSourceId=a&VideoCodec=AVC");
+        assert!(first.starts_with("implicit-"));
+        assert_eq!(first, key(1, "phone", "VideoCodec=h264&MediaSourceId=a"));
+        assert_eq!(first, key(1, "phone", "MediaSourceId=a&PlaySessionId="));
+        assert_ne!(first, key(2, "phone", "MediaSourceId=a"));
+        assert_ne!(first, key(1, "tv", "MediaSourceId=a"));
+        assert_ne!(first, key(1, "phone", "MediaSourceId=b"));
+        assert_ne!(
+            first,
+            key(1, "phone", "MediaSourceId=a&VideoBitRate=900000")
+        );
+        assert_ne!(first, key(1, "phone", "MediaSourceId=a&AudioStreamIndex=2"));
+        assert_eq!(key(1, "phone", "PlaySessionId=explicit"), "explicit");
+    }
 
     #[test]
     fn rewrite_hls_playlist_urls_prefixes_bare_segments() {
@@ -1988,31 +2073,18 @@ mod tests {
     }
 
     #[test]
-    fn stream_extensions_use_ffmpegs_actual_muxer_names() {
-        assert_eq!(infer_stream_container("stream.ts", None), "mpegts");
-        assert_eq!(infer_stream_container("stream.bin", Some("ts")), "mpegts");
-        assert_eq!(ffmpeg_container_name(".TS"), "mpegts");
-        assert_eq!(infer_stream_container("stream.mkv", None), "matroska");
-    }
-
-    #[test]
-    fn configured_software_encoder_options_keep_all_transcode_fields() {
-        let settings = parse_software_encoder_settings(
-            r#"{
-                "Preset":"slow",
-                "ConstantRateFactor":20,
-                "UseAbrMode":false,
-                "ThreadCount":4,
-                "ProfileLimit":"AvcProfileHigh",
-                "X264Options":"aq-mode=3"
-            }"#,
-        );
-        assert_eq!(settings.preset.as_deref(), Some("slow"));
-        assert_eq!(settings.constant_rate_factor, Some(20));
-        assert_eq!(settings.use_abr_mode, Some(false));
-        assert_eq!(settings.thread_count, Some(4));
-        assert_eq!(settings.profile_limit.as_deref(), Some("AvcProfileHigh"));
-        assert_eq!(settings.x264_options.as_deref(), Some("aq-mode=3"));
+    fn stream_extensions_select_http_mime_independently_of_muxer() {
+        for (file, mime, muxer) in [
+            ("stream.ts", "video/mp2t", "mpegts"),
+            ("stream.mkv", "video/x-matroska", "matroska"),
+            ("stream.AAC", "audio/aac", "adts"),
+            ("stream.M4A", "audio/mp4", "mp4"),
+        ] {
+            let container = infer_stream_container(file, None);
+            assert_eq!(container_to_mime(&container), mime);
+            assert_eq!(ffmpeg_container_name(&container), muxer);
+        }
+        assert_eq!(infer_stream_container("stream.bin", Some("ts")), "ts");
     }
 
     #[test]
@@ -2026,8 +2098,85 @@ mod tests {
         assert_eq!(HardwareAcceleration::VideoToolbox.encoder_for("av1"), None);
     }
 
+    #[tokio::test]
+    async fn hls_subtitle_urls_serve_the_advertised_vtt_windows() {
+        let runtime = Some(125_120_000);
+        let manifest =
+            hls_subtitle_playlist("source & 1", 3, 4, runtime, "", "session + 1", "token");
+        let urls: Vec<_> = manifest
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert_eq!(urls.len(), 4);
+        let file = std::env::temp_dir().join(format!("linlang-{}.srt", uuid::Uuid::new_v4()));
+        tokio::fs::write(
+            &file,
+            "1\n00:00:01,000 --> 00:00:04,000\nFirst\n\n\
+             2\n00:00:03,500 --> 00:00:05,000\nAcross\n\n\
+             3\n00:00:04,000 --> 00:00:08,000\nSecond\n\n\
+             4\n00:00:12,001 --> 00:00:12,512\nLast\n\n\
+             5\n00:00:12,512 --> 00:00:13,000\nOutside\n",
+        )
+        .await
+        .unwrap();
+        let expected = [
+            vec!["First", "Across"],
+            vec!["Across", "Second"],
+            vec![],
+            vec!["Last"],
+        ];
+        for (url, cues) in urls.into_iter().zip(expected) {
+            let (file_name, query) = url
+                .strip_prefix("hls1/subs/")
+                .unwrap()
+                .split_once('?')
+                .unwrap();
+            let parsed: StreamQuery = serde_urlencoded::from_str(query).unwrap();
+            assert_eq!(parsed.current_subtitle_stream_index, Some(3));
+            assert_eq!(parsed.media_source_id.as_deref(), Some("source & 1"));
+            assert_eq!(parsed.play_session_id.as_deref(), Some("session + 1"));
+            assert!(query.contains("api_key=token"));
+            let window = subtitle_segment_window(
+                file_name,
+                parsed.subtitle_segment_length.unwrap(),
+                runtime,
+            )
+            .unwrap();
+            let response = subtitles::serve_subtitle_file(
+                file.to_str().unwrap(),
+                SubtitleRequest::Hls(window),
+                true,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/vtt; charset=utf-8"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(
+                text.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n")
+            );
+            let actual: Vec<_> = text
+                .split("\n\n")
+                .filter(|block| block.contains("-->"))
+                .filter_map(|block| block.lines().last())
+                .collect();
+            assert_eq!(actual, cues);
+            if cues.contains(&"Across") {
+                assert!(text.contains("00:00:03.500 --> 00:00:05.000"));
+            }
+        }
+        assert!(subtitle_segment_window("4.vtt", 4, runtime).is_none());
+        assert!(subtitle_segment_window("18446744073709551615.vtt", 4, runtime).is_none());
+        tokio::fs::remove_file(file).await.unwrap();
+    }
+
     #[test]
-    fn hls_subtitle_manifest_matches_emby_for_positive_segment_lengths() {
+    fn hls_subtitle_manifest_includes_source_and_positive_segment_lengths() {
         assert_eq!(
             hls_subtitle_playlist(
                 "mediasource_42",
@@ -2036,6 +2185,7 @@ mod tests {
                 Some(125_120_000),
                 "vtt",
                 "play-session",
+                "",
             ),
             "#EXTM3U\n\
              #EXT-X-TARGETDURATION:6\n\
@@ -2043,11 +2193,11 @@ mod tests {
              #EXT-X-MEDIA-SEQUENCE:0\n\
              #EXT-X-PLAYLIST-TYPE:VOD\n\
              #EXTINF:6,\n\
-             hls1/subs/0.vtt?PlaySessionId=play-session&VttTimestampMap=900000&CurrentSubtitleStreamIndex=3\n\
+             hls1/subs/0.vtt?PlaySessionId=play-session&VttTimestampMap=900000&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&MediaSourceId=mediasource_42\n\
              #EXTINF:6,\n\
-             hls1/subs/1.vtt?PlaySessionId=play-session&VttTimestampMap=900000&CurrentSubtitleStreamIndex=3\n\
+             hls1/subs/1.vtt?PlaySessionId=play-session&VttTimestampMap=900000&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&MediaSourceId=mediasource_42\n\
              #EXTINF:0.512,\n\
-             hls1/subs/2.vtt?PlaySessionId=play-session&VttTimestampMap=900000&CurrentSubtitleStreamIndex=3\n\
+             hls1/subs/2.vtt?PlaySessionId=play-session&VttTimestampMap=900000&CurrentSubtitleStreamIndex=3&SubtitleSegmentLength=6&MediaSourceId=mediasource_42\n\
              #EXT-X-ENDLIST\n"
         );
     }
@@ -2062,6 +2212,7 @@ mod tests {
                 Some(15_725_120_000),
                 "vtt",
                 "ignored",
+                "",
             ),
             "#EXTM3U\n\
              #EXT-X-TARGETDURATION:1573\n\

@@ -1364,3 +1364,116 @@ async fn test_playback_reporting_percent_filter_hyphenated_tv_fallback_and_inval
         .unwrap();
     assert_eq!(cleanup_forbidden.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn queued_progress_intervals_survive_short_play_filter_and_preserve_pause_state() {
+    use emby_api::playback_reporting::{PlaybackReportingState, start_playback_reporting_worker};
+    use emby_core::playback_reporting::{PlaybackReportingEvent, PlaybackReportingQueue};
+    use std::sync::Arc;
+
+    let _serial_guard = GLOBAL_PLAYBACK_STATS_TEST_LOCK.lock().await;
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("backlog-{}", Uuid::new_v4().simple());
+    let (user_id, _, session) = app.create_and_login_user(&pool, &name, false).await;
+    let library_id = insert_test_library(&pool, &name, "movies").await;
+    let (_, versions) = insert_movie_with_versions(
+        &pool,
+        library_id,
+        &name,
+        unique_tmdb_id(),
+        &[(1920, 1080, "h264", 1_000_000, None)],
+    )
+    .await;
+    let item = versions[0];
+    let start = Utc::now() - ChronoDuration::minutes(10);
+    let at = |secs| start + ChronoDuration::seconds(secs);
+    let progress = |ps: Option<&str>, secs, is_paused| PlaybackReportingEvent::Progress {
+        session_id: session.clone(),
+        user_id,
+        logical_item_id: Some(item),
+        item_id: Some(item),
+        play_session_id: ps.map(str::to_owned),
+        play_method: None,
+        is_paused,
+        client_name: None,
+        device_id: name.clone(),
+        device_name: None,
+        remote_address: None,
+        first_occurred_at: at(secs),
+        occurred_at: at(secs),
+    };
+    let stop = |ps: &str, secs| PlaybackReportingEvent::Stop {
+        session_id: session.clone(),
+        user_id,
+        logical_item_id: Some(item),
+        item_id: Some(item),
+        play_session_id: Some(ps.to_owned()),
+        occurred_at: at(secs),
+    };
+
+    // Fill the queue before starting its only reader. The first play is
+    // exactly the default 15s minimum, even though Stop follows immediately.
+    let queue = PlaybackReportingQueue::default();
+    for secs in [0, 5, 10, 15] {
+        assert!(queue.enqueue(progress(Some("short"), secs, None)));
+    }
+    assert!(queue.enqueue(stop("short", 15)));
+
+    // The next interval starts within 120s of the previous one and ends
+    // farther away. Its entire duration must stay on the same activity row.
+    for secs in [50, 110, 170, 230, 300] {
+        assert!(queue.enqueue(progress(Some("long"), secs, None)));
+    }
+    assert!(queue.enqueue(stop("long", 300)));
+
+    for (secs, is_paused) in [(320, Some(true)), (330, None)] {
+        assert!(queue.enqueue(PlaybackReportingEvent::Start {
+            session_id: session.clone(),
+            user_id,
+            logical_item_id: item,
+            item_id: item,
+            play_session_id: Some("paused".into()),
+            play_method: None,
+            is_paused,
+            client_name: None,
+            device_id: name.clone(),
+            device_name: None,
+            remote_address: None,
+            occurred_at: at(secs),
+        }));
+    }
+    assert!(queue.enqueue(progress(Some("paused"), 340, Some(false))));
+    assert!(queue.enqueue(stop("paused", 360)));
+
+    // This instance first acquires its ID on Stop. Neither form of delayed
+    // progress should create a fifth activity, even with another late Stop.
+    for secs in [400, 420] {
+        assert!(queue.enqueue(progress(None, secs, None)));
+    }
+    assert!(queue.enqueue(stop("from-stop", 420)));
+    assert!(queue.enqueue(progress(Some("from-stop"), 421, None)));
+    assert!(queue.enqueue(progress(None, 422, None)));
+    assert!(queue.enqueue(stop("from-stop", 445)));
+    queue.close();
+
+    let (_shutdown, rx) = tokio::sync::watch::channel(false);
+    start_playback_reporting_worker(
+        pool.clone(),
+        Arc::new(PlaybackReportingState::default()),
+        queue,
+        rx,
+    )
+    .await
+    .unwrap();
+    let durations: Vec<(i32, i32)> = sqlx::query_as(
+        "SELECT play_duration_secs, pause_duration_secs FROM playback_activity
+         WHERE user_id_raw = $1 ORDER BY started_at",
+    )
+    .bind(uuid_to_raw(user_id))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(durations, [(15, 0), (250, 0), (40, 20), (20, 0)]);
+}

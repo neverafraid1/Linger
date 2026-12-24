@@ -188,13 +188,12 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
     // process-wide FFmpeg probe semaphore) FIRST, then pace remote STRM starts
     // immediately before launching FFmpeg so queued tasks cannot pile up and
     // burst once permits free up.
-    let _gate_permit = match req.background_probe_gate {
+    let gate_permit = match req.background_probe_gate {
         Some(gate) if req.intent != ProbeIntent::Playback => Some(gate.acquire().await),
         _ => None,
     };
-    let _probe_permit = req
-        .probe_semaphore
-        .acquire()
+    let probe_permit = Arc::clone(req.probe_semaphore)
+        .acquire_owned()
         .await
         .map_err(|_| AppError::InternalError("Probe semaphore closed".into()))?;
     if req.intent != ProbeIntent::Playback
@@ -204,7 +203,17 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
         throttle.pace(req.remote_strm_interval_ms).await;
     }
 
-    let result = probe_without_semaphore(req.source).await?;
+    // Dropping the async caller cannot interrupt a running FFmpeg probe.
+    // Return the permits with the result to also bound follow-up I/O.
+    let is_remote = req.source.is_remote();
+    let input = resolved_target.clone();
+    let (result, _permits) = tokio::task::spawn_blocking(move || {
+        (probe_sync(&input, is_remote), (gate_permit, probe_permit))
+    })
+    .await
+    .map_err(|e| AppError::InternalError(format!("Probe task panicked: {e}")))?;
+    let mut result = result?;
+    complete_probe_metadata(&mut result, &resolved_target, is_remote).await;
 
     // 3. Persist sanitized `-mediainfo.json` sidecar if enabled.
     if req.persist_mode != emby_core::state::MediaInfoPersistMode::Off
@@ -225,25 +234,15 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
     }))
 }
 
-async fn probe_without_semaphore(source: &MediaSource) -> AppResult<ProbeResult> {
-    let input = source.as_ffmpeg_input();
-    let is_remote = source.is_remote();
-    let mut result = tokio::task::spawn_blocking({
-        let input = input.clone();
-        move || probe_sync(&input, is_remote)
-    })
-    .await
-    .map_err(|e| AppError::InternalError(format!("Probe task panicked: {e}")))??;
-
+async fn complete_probe_metadata(result: &mut ProbeResult, input: &str, is_remote: bool) {
     if is_remote && result.source_info.size.is_none() {
-        result.source_info.size = remote_content_length(&input).await;
+        result.source_info.size = remote_content_length(input).await;
     }
     if result.source_info.bitrate.is_none()
         && let (Some(size), Some(ticks)) = (result.source_info.size, result.run_time_ticks)
     {
         result.source_info.bitrate = estimate_bitrate_from_size_and_ticks(size, ticks);
     }
-    Ok(result)
 }
 
 async fn remote_content_length(url: &str) -> Option<i64> {
@@ -279,11 +278,13 @@ fn normalize_codec_name(name: &str) -> &str {
     }
 }
 
-fn is_text_subtitle_codec(codec: &str) -> bool {
-    matches!(
-        codec.to_ascii_lowercase().as_str(),
-        "srt" | "subrip" | "ass" | "ssa" | "vtt" | "webvtt" | "ttml" | "mov_text"
-    )
+fn set_embedded_subtitle_delivery(stream: &mut MediaStream) {
+    let codec = stream.codec.as_deref().unwrap_or_default();
+    let supported = crate::subtitle::embedded_delivery_extension(codec).is_some();
+    stream.delivery_method = Some(SubtitleDeliveryMethod::Embed);
+    stream.supports_external_stream = supported;
+    stream.is_text_subtitle_stream =
+        supported || matches!(codec.to_ascii_lowercase().as_str(), "ttml" | "smi" | "sami");
 }
 
 fn channel_layout_label(channels: Option<i32>) -> Option<String> {
@@ -551,10 +552,7 @@ fn probe_sync(input: &str, force_direct_http: bool) -> AppResult<ProbeResult> {
                 }
             }
             MediaStreamType::Subtitle => {
-                ms.delivery_method = Some(SubtitleDeliveryMethod::Embed);
-                let is_text = ms.codec.as_deref().is_some_and(is_text_subtitle_codec);
-                ms.is_text_subtitle_stream = is_text;
-                ms.supports_external_stream = is_text;
+                set_embedded_subtitle_delivery(&mut ms);
             }
             MediaStreamType::Attachment => {
                 ms.title = stream.metadata().get("filename").map(String::from);
@@ -1263,10 +1261,7 @@ fn parse_ffprobe_json_sidecar(value: &Value, resolved_target: &str) -> Result<Pr
                 ms.bit_rate = obj.get("bit_rate").and_then(json_as_i32);
             }
             MediaStreamType::Subtitle => {
-                ms.delivery_method = Some(SubtitleDeliveryMethod::Embed);
-                let is_text = ms.codec.as_deref().is_some_and(is_text_subtitle_codec);
-                ms.is_text_subtitle_stream = is_text;
-                ms.supports_external_stream = is_text;
+                set_embedded_subtitle_delivery(&mut ms);
             }
             _ => {}
         }

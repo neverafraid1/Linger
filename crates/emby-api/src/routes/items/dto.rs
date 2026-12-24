@@ -98,10 +98,11 @@ pub(super) async fn rows_to_list_dtos_off_thread(
             rows, server_id, projection, fields,
         ));
     }
-    let _permit = state.acquire_item_dto_permit().await?;
+    let permit = state.acquire_item_dto_permit().await?;
     let server_id = server_id.map(str::to_owned);
     let fields = fields.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         rows_to_list_dtos_with_server_id(rows, server_id.as_deref(), projection, fields.as_deref())
     })
     .await

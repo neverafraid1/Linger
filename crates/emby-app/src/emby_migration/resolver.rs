@@ -11,9 +11,9 @@ use emby_core::error::AppResult;
 use emby_db::repo::{
     items::{self, MigrationMediaCandidate, TvChildMigrationCandidate},
     user_data_key::{
-        CandidateSelection, ResolvedMediaRef, derive_entity_user_data_keys,
-        has_trusted_provider_conflict, is_entity_fallback_key, select_unambiguous_candidate,
-        trusted_provider_pairs_from_json,
+        CandidateSelection, MigrationTarget, ResolvedMediaRef, derive_entity_user_data_keys,
+        has_trusted_provider_conflict, is_entity_fallback_key, migration_targets_for_versions,
+        select_unambiguous_candidate, trusted_provider_pairs_from_json,
     },
 };
 use serde_json::Value;
@@ -87,14 +87,25 @@ pub(super) async fn ensure_series_providers(
     Ok(())
 }
 
-/// Selects a single unambiguous local version ID from candidate matches
-/// using the shared [`select_unambiguous_candidate`] rule.
+/// A unique selection guarantees that all eligible versions share this key.
+fn select_local<'a>(
+    candidates: impl Iterator<Item = (i64, Option<i64>, &'a str)>,
+    preferred_libraries: &HashSet<i64>,
+) -> Option<(i64, String)> {
+    let mut candidates = candidates.peekable();
+    let key = candidates.peek()?.2;
+    match select_unambiguous_candidate(candidates, Some(preferred_libraries)) {
+        CandidateSelection::Unique(id) => Some((id, key.to_owned())),
+        CandidateSelection::Empty | CandidateSelection::Ambiguous => None,
+    }
+}
+
 fn pick_unambiguous_candidate(
     candidates: &[MigrationMediaCandidate],
     expected_type: &str,
     source_providers: &Value,
     preferred_libraries: &HashSet<i64>,
-) -> Option<i64> {
+) -> Option<(i64, String)> {
     let expected_pairs = trusted_provider_pairs_from_json(source_providers);
     let filtered = candidates
         .iter()
@@ -103,10 +114,7 @@ fn pick_unambiguous_candidate(
                 && !has_trusted_provider_conflict(&expected_pairs, &c.provider_ids)
         })
         .map(|c| (c.version_id, Some(c.library_id), c.user_data_key.as_str()));
-    match select_unambiguous_candidate(filtered, Some(preferred_libraries)) {
-        CandidateSelection::Unique(ver_id) => Some(ver_id),
-        CandidateSelection::Empty | CandidateSelection::Ambiguous => None,
-    }
+    select_local(filtered, preferred_libraries)
 }
 
 fn pick_unambiguous_tv_child(
@@ -114,7 +122,7 @@ fn pick_unambiguous_tv_child(
     source_series_pairs: &[(String, String)],
     source_child_providers: &Value,
     preferred_libraries: &HashSet<i64>,
-) -> Option<i64> {
+) -> Option<(i64, String)> {
     let child_pairs = trusted_provider_pairs_from_json(source_child_providers);
     let filtered = candidates
         .iter()
@@ -124,10 +132,7 @@ fn pick_unambiguous_tv_child(
                 && !has_trusted_provider_conflict(&child_pairs, &c.provider_ids)
         })
         .map(|c| (c.version_id, Some(c.library_id), c.user_data_key.as_str()));
-    match select_unambiguous_candidate(filtered, Some(preferred_libraries)) {
-        CandidateSelection::Unique(ver_id) => Some(ver_id),
-        CandidateSelection::Empty | CandidateSelection::Ambiguous => None,
-    }
+    select_local(filtered, preferred_libraries)
 }
 
 /// Resolves parent Series trusted provider pairs for a Season/Episode,
@@ -137,11 +142,10 @@ fn series_provider_pairs_from_value(
     item_provider_ids: &Value,
     series_pids: Option<&Value>,
 ) -> Vec<(String, String)> {
-    if let Some(series_pids) = series_pids {
-        let pairs = trusted_provider_pairs_from_json(series_pids);
-        if !pairs.is_empty() {
-            return pairs;
-        }
+    if let Some(pairs) = series_pids.map(trusted_provider_pairs_from_json)
+        && !pairs.is_empty()
+    {
+        return pairs;
     }
     if let Some(tmdb_series) = provider_id(item_provider_ids, "TmdbSeries") {
         return vec![("tmdb".to_owned(), tmdb_series.to_ascii_lowercase())];
@@ -160,28 +164,166 @@ fn effective_series_provider_pairs(
     series_provider_pairs_from_value(&d.provider_ids, series_pids)
 }
 
-fn lookup_direct_provider_candidates(
-    d: &SourceMediaDescriptor,
-    item_trusted: &[(String, String)],
-    provider_map: &HashMap<(String, String, String), Vec<MigrationMediaCandidate>>,
-    preferred_libraries: &HashSet<i64>,
-) -> (bool, Option<i64>) {
-    let mut combined = Vec::new();
-    for (prov, ext) in item_trusted {
-        if let Some(cands) = provider_map.get(&(d.item_type.clone(), prov.clone(), ext.clone())) {
-            combined.extend(cands.iter().cloned());
+type DirectKey = (String, String, String);
+type TvChildKey = (String, String, String, Option<i32>, Option<i32>);
+
+fn tv_child_key(
+    provider: String,
+    external_id: String,
+    media_type: &str,
+    parent_index: Option<i32>,
+    index: Option<i32>,
+) -> TvChildKey {
+    let season = if media_type == "Season" {
+        None
+    } else {
+        parent_index
+    };
+    (provider, external_id, media_type.to_owned(), season, index)
+}
+
+impl SourceMediaDescriptor {
+    fn provider_queries(
+        &self,
+        cache: &HashMap<String, Value>,
+    ) -> (Vec<DirectKey>, Vec<TvChildKey>) {
+        if !matches!(
+            self.item_type.as_str(),
+            "Movie" | "Series" | "Season" | "Episode"
+        ) {
+            return (Vec::new(), Vec::new());
+        }
+        let mut children = Vec::new();
+        if matches!(self.item_type.as_str(), "Season" | "Episode") {
+            children = effective_series_provider_pairs(self, cache)
+                .into_iter()
+                .map(|(p, id)| {
+                    tv_child_key(
+                        p,
+                        id,
+                        &self.item_type,
+                        self.parent_index_number,
+                        self.index_number,
+                    )
+                })
+                .collect();
+        }
+        if !children.is_empty() {
+            return (Vec::new(), children);
+        }
+        let direct = trusted_provider_pairs_from_json(&self.provider_ids)
+            .into_iter()
+            .map(|(p, id)| (self.item_type.clone(), p, id))
+            .collect();
+        (direct, Vec::new())
+    }
+}
+
+enum Selection {
+    Cached(i64),
+    Matched(i64, String),
+    Absent,
+    Rejected,
+}
+
+impl Selection {
+    fn version_id(&self) -> Option<i64> {
+        match self {
+            Self::Cached(id) | Self::Matched(id, _) => Some(*id),
+            Self::Absent | Self::Rejected => None,
         }
     }
-    if combined.is_empty() {
-        return (false, None);
+
+    fn resolve(
+        self,
+        d: &SourceMediaDescriptor,
+        cache: &HashMap<String, Value>,
+        targets: &HashMap<i64, MigrationTarget>,
+    ) -> Option<ResolvedMediaRef> {
+        let series = d.series_id.as_ref().and_then(|id| cache.get(id));
+        let target = match self {
+            Self::Absent => return build_deferred_provider_ref(d, series),
+            Self::Rejected => return None,
+            Self::Cached(id) => targets.get(&id)?,
+            // Reject a move between candidate selection and the bulk snapshot.
+            Self::Matched(id, key) => targets.get(&id).filter(|t| t.user_data_key == key)?,
+        };
+        Some(ResolvedMediaRef::local_target(
+            target.clone(),
+            d.item_type.clone(),
+            trusted_provider_pairs_from_json(&d.provider_ids),
+            series_provider_pairs_from_value(&d.provider_ids, series),
+            d.parent_index_number,
+            d.index_number,
+        ))
     }
-    let matched = pick_unambiguous_candidate(
-        &combined,
-        &d.item_type,
-        &d.provider_ids,
-        preferred_libraries,
-    );
-    (true, matched)
+}
+
+struct CandidateIndex<'a> {
+    markers: HashMap<String, Vec<MigrationMediaCandidate>>,
+    paths: HashMap<String, Vec<MigrationMediaCandidate>>,
+    providers: HashMap<DirectKey, Vec<MigrationMediaCandidate>>,
+    children: HashMap<TvChildKey, Vec<&'a TvChildMigrationCandidate>>,
+    preferred: HashSet<i64>,
+}
+
+impl CandidateIndex<'_> {
+    fn select(
+        &self,
+        d: &SourceMediaDescriptor,
+        mappings: &[PathMapping],
+        cache: &HashMap<String, Value>,
+    ) -> Selection {
+        let pick = |candidates: &[MigrationMediaCandidate]| {
+            pick_unambiguous_candidate(candidates, &d.item_type, &d.provider_ids, &self.preferred)
+        };
+        if let Some(candidates) = self.markers.get(&d.source_item_id)
+            && let Some((id, key)) = pick(candidates)
+        {
+            return Selection::Matched(id, key);
+        }
+        if let Some(path) = &d.path
+            && let Some(candidates) = self.paths.get(&remap_path(path, mappings))
+            && let Some((id, key)) = pick(candidates)
+        {
+            return Selection::Matched(id, key);
+        }
+
+        let (direct, children) = d.provider_queries(cache);
+        let matched = if children.is_empty() {
+            let candidates: Vec<_> = direct
+                .iter()
+                .filter_map(|key| self.providers.get(key))
+                .flatten()
+                .cloned()
+                .collect();
+            if candidates.is_empty() {
+                return Selection::Absent;
+            }
+            pick(&candidates)
+        } else {
+            let candidates: Vec<_> = children
+                .iter()
+                .filter_map(|key| self.children.get(key))
+                .flatten()
+                .copied()
+                .collect();
+            if candidates.is_empty() {
+                return Selection::Absent;
+            }
+            pick_unambiguous_tv_child(
+                &candidates,
+                &effective_series_provider_pairs(d, cache),
+                &d.provider_ids,
+                &self.preferred,
+            )
+        };
+        // An ambiguous or conflicting provider hit cannot be deferred.
+        match matched {
+            Some((id, key)) => Selection::Matched(id, key),
+            None => Selection::Rejected,
+        }
+    }
 }
 
 /// Resolves a batch of source Emby items into [`ResolvedMediaRef`] aligned 1:1
@@ -223,37 +365,9 @@ pub(super) async fn resolve_media_batch(
         if let Some(p) = &d.path {
             remapped_paths.push(remap_path(p, mappings));
         }
-        match d.item_type.as_str() {
-            "Movie" | "Series" => {
-                for (prov, ext) in trusted_provider_pairs_from_json(&d.provider_ids) {
-                    direct_provider_queries.push((d.item_type.clone(), prov, ext));
-                }
-            }
-            "Season" | "Episode" => {
-                let series_pairs = effective_series_provider_pairs(d, series_provider_cache);
-                if !series_pairs.is_empty() {
-                    let p_idx = if d.item_type == "Season" {
-                        None
-                    } else {
-                        d.parent_index_number
-                    };
-                    for (prov, ext) in series_pairs {
-                        tv_series_provider_queries.push((
-                            prov,
-                            ext,
-                            d.item_type.clone(),
-                            p_idx,
-                            d.index_number,
-                        ));
-                    }
-                } else {
-                    for (prov, ext) in trusted_provider_pairs_from_json(&d.provider_ids) {
-                        direct_provider_queries.push((d.item_type.clone(), prov, ext));
-                    }
-                }
-            }
-            _ => {}
-        }
+        let (direct, children) = d.provider_queries(series_provider_cache);
+        direct_provider_queries.extend(direct);
+        tv_series_provider_queries.extend(children);
     }
 
     marker_ids.sort();
@@ -272,151 +386,41 @@ pub(super) async fn resolve_media_batch(
         items::tv_child_candidates_by_series_providers(&state.db, &tv_series_provider_queries),
     )?;
 
-    type TvChildIndexKey = (String, String, String, Option<i32>, Option<i32>);
-    let mut tv_child_index: HashMap<TvChildIndexKey, Vec<&TvChildMigrationCandidate>> =
-        HashMap::new();
+    let mut index = CandidateIndex {
+        markers: marker_map,
+        paths: path_map,
+        providers: provider_map,
+        children: HashMap::new(),
+        preferred: preferred_libraries,
+    };
     for c in &tv_children {
-        let p_idx = if c.media_type == "Season" {
-            None
-        } else {
-            c.parent_index_number
-        };
-        let key = (
+        let key = tv_child_key(
             c.series_provider.clone(),
             c.series_external_id.clone(),
-            c.media_type.clone(),
-            p_idx,
+            &c.media_type,
+            c.parent_index_number,
             c.index_number,
         );
-        tv_child_index.entry(key).or_default().push(c);
+        index.children.entry(key).or_default().push(c);
     }
 
-    let mut out = Vec::with_capacity(descriptors.len());
-    for d in descriptors {
-        let item_trusted = trusted_provider_pairs_from_json(&d.provider_ids);
-        // 1. In-memory target from this job
-        if let Some(&ver_id) = source_item_targets.get(&d.source_item_id) {
-            out.push(Some(ResolvedMediaRef::local_checked(
-                ver_id,
-                d.item_type.clone(),
-                item_trusted,
-            )));
-            continue;
-        }
-        // 2. Previous LinlangEmbyImport marker
-        if let Some(cands) = marker_map.get(&d.source_item_id)
-            && let Some(ver_id) = pick_unambiguous_candidate(
-                cands,
-                &d.item_type,
-                &d.provider_ids,
-                &preferred_libraries,
-            )
-        {
-            out.push(Some(ResolvedMediaRef::local_checked(
-                ver_id,
-                d.item_type.clone(),
-                item_trusted,
-            )));
-            continue;
-        }
-        // 3. Remapped physical file path
-        if let Some(raw_path) = &d.path {
-            let remapped = remap_path(raw_path, mappings);
-            if let Some(cands) = path_map.get(&remapped)
-                && let Some(ver_id) = pick_unambiguous_candidate(
-                    cands,
-                    &d.item_type,
-                    &d.provider_ids,
-                    &preferred_libraries,
-                )
-            {
-                out.push(Some(ResolvedMediaRef::local_checked(
-                    ver_id,
-                    d.item_type.clone(),
-                    item_trusted,
-                )));
-                continue;
-            }
-        }
-        // 4. Local provider lookup
-        let mut had_provider_candidates = false;
-        let mut local_provider_match = None;
-        match d.item_type.as_str() {
-            "Movie" | "Series" => {
-                (had_provider_candidates, local_provider_match) = lookup_direct_provider_candidates(
-                    d,
-                    &item_trusted,
-                    &provider_map,
-                    &preferred_libraries,
-                );
-            }
-            "Season" | "Episode" => {
-                let series_pairs = effective_series_provider_pairs(d, series_provider_cache);
-                if !series_pairs.is_empty() {
-                    let p_idx = if d.item_type == "Season" {
-                        None
-                    } else {
-                        d.parent_index_number
-                    };
-                    let mut combined: Vec<&TvChildMigrationCandidate> = Vec::new();
-                    for (prov, ext) in &series_pairs {
-                        let key = (
-                            prov.clone(),
-                            ext.clone(),
-                            d.item_type.clone(),
-                            p_idx,
-                            d.index_number,
-                        );
-                        if let Some(cands) = tv_child_index.get(&key) {
-                            combined.extend(cands.iter().copied());
-                        }
-                    }
-                    if !combined.is_empty() {
-                        had_provider_candidates = true;
-                        local_provider_match = pick_unambiguous_tv_child(
-                            &combined,
-                            &series_pairs,
-                            &d.provider_ids,
-                            &preferred_libraries,
-                        );
-                    }
-                } else {
-                    (had_provider_candidates, local_provider_match) =
-                        lookup_direct_provider_candidates(
-                            d,
-                            &item_trusted,
-                            &provider_map,
-                            &preferred_libraries,
-                        );
-                }
-            }
-            _ => {}
-        }
-        if let Some(ver_id) = local_provider_match {
-            out.push(Some(ResolvedMediaRef::local_checked(
-                ver_id,
-                d.item_type.clone(),
-                item_trusted,
-            )));
-            continue;
-        }
-        // If local candidates existed under these providers but were rejected as
-        // ambiguous/conflicting, do NOT blindly fall back to writing a deferred key.
-        if had_provider_candidates {
-            out.push(None);
-            continue;
-        }
-
-        // 5. No local match: derive trusted external canonical key for deferred attachment.
-        let series_pids = d
-            .series_id
-            .as_ref()
-            .and_then(|sid| series_provider_cache.get(sid));
-        let deferred = build_deferred_provider_ref(d, series_pids);
-        out.push(deferred);
-    }
-
-    Ok(out)
+    let selections: Vec<_> = descriptors
+        .iter()
+        .map(|d| match source_item_targets.get(&d.source_item_id) {
+            Some(&id) => Selection::Cached(id),
+            None => index.select(d, mappings, series_provider_cache),
+        })
+        .collect();
+    let ids: Vec<_> = selections
+        .iter()
+        .filter_map(Selection::version_id)
+        .collect();
+    let targets = migration_targets_for_versions(&state.db, &ids).await?;
+    Ok(selections
+        .into_iter()
+        .zip(descriptors)
+        .map(|(selection, d)| selection.resolve(d, series_provider_cache, &targets))
+        .collect())
 }
 
 pub(super) fn build_deferred_provider_ref(
@@ -523,7 +527,7 @@ mod tests {
         // Source provider Tmdb=100 conflicts with v2 (Tmdb=200), uniquely selects v1
         assert_eq!(
             pick_unambiguous_candidate(&cands, "Movie", &json!({ "Tmdb": "100" }), &HashSet::new()),
-            Some(v1)
+            Some((v1, "movie:tmdb:100".into()))
         );
         // Same canonical key across two libraries prefers migrated library
         let same_udk = vec![
@@ -551,7 +555,7 @@ mod tests {
                 &json!({ "Tmdb": "100" }),
                 &HashSet::from([lib_b])
             ),
-            Some(v2)
+            Some((v2, "movie:tmdb:100".into()))
         );
     }
 

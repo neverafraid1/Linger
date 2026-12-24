@@ -439,8 +439,12 @@ pub async fn get_for_user_and_ids(
         .collect())
 }
 
-/// Applies the fields Emby persists from a direct `UserData` edit without
-/// creating or clearing playback history.
+fn is_explicit_reset(played: bool, play_count: Option<i32>, position_ticks: i64) -> bool {
+    !played && play_count == Some(0) && position_ticks == 0
+}
+
+/// An explicit zero-count reset has exactly the same semantics as Mark Unplayed.
+/// Omitting the count preserves the existing history.
 pub async fn update_from_user_data(
     pool: &PgPool,
     user_id: Uuid,
@@ -451,6 +455,9 @@ pub async fn update_from_user_data(
 ) -> AppResult<()> {
     let position_ticks = position_ticks.max(0);
     let play_count = play_count.map(|count| count.max(0));
+    if is_explicit_reset(played, play_count, position_ticks) {
+        return mark_unplayed(pool, user_id, item_id).await;
+    }
     let mut tx = pool.begin().await?;
     let Some(data_key) = resolve_single_version_data_key_locked(&mut tx, item_id).await? else {
         tx.commit().await?;
@@ -728,6 +735,8 @@ pub fn is_played_to_completion(
 /// `/Users/{UserId}/PlayingItems/{Id}` endpoint begins a play.  It is not the
 /// same operation as marking an item played: it preserves both the existing
 /// resume position and `Played` flag while incrementing the play count.
+/// A late start may still count towards an active watch, but cannot change
+/// newer playback state or count towards history already cleared by a reset.
 pub async fn record_playback_started(
     pool: &PgPool,
     user_id: Uuid,
@@ -746,9 +755,18 @@ pub async fn record_playback_started(
            ) VALUES ($1, $2, 0, FALSE, 1, $3, $3, FALSE)
            ON CONFLICT (user_id, data_key) DO UPDATE SET
                play_count = user_item_data.play_count + 1,
-               last_played_date = $3,
-               playback_position_updated_at = $3,
-               hide_from_resume = FALSE"#,
+               last_played_date = CASE
+                   WHEN user_item_data.playback_position_updated_at > $3 THEN user_item_data.last_played_date
+                   ELSE GREATEST(user_item_data.last_played_date, $3)
+               END,
+               playback_position_updated_at = GREATEST(user_item_data.playback_position_updated_at, $3),
+               hide_from_resume = CASE
+                   WHEN user_item_data.playback_position_updated_at > $3 THEN user_item_data.hide_from_resume
+                   ELSE FALSE
+               END
+           WHERE user_item_data.playback_position_updated_at IS NULL
+              OR $3 >= user_item_data.playback_position_updated_at
+              OR user_item_data.last_played_date IS NOT NULL"#,
     )
     .bind(user_id)
     .bind(&data_key)
@@ -1039,9 +1057,45 @@ pub async fn count_resume_items(
 
 #[cfg(test)]
 mod tests {
-    use super::normalized_playback_state;
+    use super::{
+        WatchStateSnapshot, is_explicit_reset, merge_watch_snapshot, normalized_playback_state,
+    };
 
     const RUNTIME: i64 = 10_000_000_000;
+
+    #[test]
+    fn explicit_reset_requires_zero_count_and_no_watch_or_resume() {
+        assert!(is_explicit_reset(false, Some(0), 0));
+        assert!(!is_explicit_reset(false, None, 0));
+        assert!(!is_explicit_reset(false, Some(1), 0));
+        assert!(!is_explicit_reset(true, Some(0), 0));
+        assert!(!is_explicit_reset(false, Some(0), 1));
+    }
+
+    #[test]
+    fn undated_watch_beats_favorite_only_in_either_order() {
+        let favorite = WatchStateSnapshot {
+            played: false,
+            play_count: 0,
+            playback_position_ticks: 0,
+            is_favorite: true,
+            last_played_date: None,
+            rating: None,
+            hide_from_resume: None,
+        };
+        let watched = WatchStateSnapshot {
+            played: true,
+            play_count: 3,
+            is_favorite: false,
+            ..favorite.clone()
+        };
+        for (mut first, second) in [(favorite.clone(), watched.clone()), (watched, favorite)] {
+            merge_watch_snapshot(&mut first, second);
+            assert!(first.played && first.is_favorite);
+            assert_eq!(first.play_count, 3);
+            assert_eq!(first.last_played_date, None);
+        }
+    }
 
     #[test]
     fn playback_resume_thresholds_use_an_absolute_minimum_position() {

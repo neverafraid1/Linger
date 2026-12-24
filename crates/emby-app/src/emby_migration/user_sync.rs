@@ -10,7 +10,6 @@ use emby_db::repo::{
     playback_reporting::{ImportPlaybackHistoryResult, ImportedPlaybackActivity, uuid_to_raw},
     playlists,
     playstate::{self, ImportedUserItemData},
-    user_data_key::ResolvedMediaRef,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -127,19 +126,16 @@ fn merge_source_user_item_states(
     if existing.series_id.is_none() {
         existing.series_id = incoming.series_id;
     }
-}
-
-fn logical_media_group_key(
-    media_ref: &ResolvedMediaRef,
-    local_udks: &HashMap<i64, String>,
-) -> String {
-    match media_ref {
-        ResolvedMediaRef::LocalVersion { version_id, .. } => local_udks
-            .get(version_id)
-            .map(|udk| format!("k:{udk}"))
-            .unwrap_or_else(|| media_ref.batch_group_key()),
-        ResolvedMediaRef::DeferredProviderKey { canonical_key, .. } => {
-            format!("k:{canonical_key}")
+    existing.parent_index_number = existing
+        .parent_index_number
+        .or(incoming.parent_index_number);
+    existing.index_number = existing.index_number.or(incoming.index_number);
+    if let (Some(current), Some(additional)) = (
+        existing.provider_ids.as_object_mut(),
+        incoming.provider_ids.as_object(),
+    ) {
+        for (key, value) in additional {
+            current.entry(key.clone()).or_insert_with(|| value.clone());
         }
     }
 }
@@ -210,21 +206,13 @@ pub(super) async fn sync_user_data_for_user(
         )
         .await?;
 
-        let local_version_ids: Vec<i64> = resolved
-            .iter()
-            .filter_map(|maybe_ref| match maybe_ref {
-                Some(ResolvedMediaRef::LocalVersion { version_id, .. }) => Some(*version_id),
-                _ => None,
-            })
-            .collect();
-        let local_udks = items::user_data_keys_for_versions(&state.db, &local_version_ids).await?;
-
         for (item, maybe_ref) in chunk.iter().zip(resolved) {
             let Some(media_ref) = maybe_ref else {
                 stats.record_skipped(1);
                 continue;
             };
-            let group_key = logical_media_group_key(&media_ref, &local_udks);
+            // Group by the same identity that the write transaction will verify.
+            let group_key = media_ref.batch_group_key();
             // Emby Series/Season played flags are derived from child episodes;
             // only carry favorite/rating for container rows to avoid bogus playstate.
             let is_container = matches!(item.item_type.as_str(), "Series" | "Season");
@@ -923,6 +911,43 @@ mod tests {
             extract_episode_series_name_fallback("Movie", "Star Wars - Episode IV"),
             None
         );
+    }
+
+    #[test]
+    fn filter_merge_retains_episode_identity_from_both_responses() {
+        let mut played = SourceUserItemState {
+            source_item_id: "episode".into(),
+            item_type: "Episode".into(),
+            path: None,
+            provider_ids: json!({"Tvdb": "17"}),
+            series_id: None,
+            parent_index_number: None,
+            index_number: Some(1),
+            played: true,
+            play_count: 3,
+            playback_position_ticks: 0,
+            is_favorite: false,
+            last_played_date: None,
+            rating: None,
+            hide_from_resume: None,
+        };
+        let favorite = SourceUserItemState {
+            provider_ids: json!({"Tmdb": "42"}),
+            series_id: Some("series".into()),
+            parent_index_number: Some(0),
+            index_number: None,
+            played: false,
+            play_count: 0,
+            is_favorite: true,
+            ..played.clone()
+        };
+        merge_source_user_item_states(&mut played, favorite);
+        let descriptor = SourceMediaDescriptor::from_user_state(&played);
+        assert_eq!(descriptor.series_id.as_deref(), Some("series"));
+        assert_eq!(descriptor.parent_index_number, Some(0));
+        assert_eq!(descriptor.index_number, Some(1));
+        assert_eq!(descriptor.provider_ids, json!({"Tvdb": "17", "Tmdb": "42"}));
+        assert!(played.played && played.is_favorite);
     }
 
     #[test]

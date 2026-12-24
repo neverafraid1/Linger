@@ -141,9 +141,9 @@ pub struct TranscodeManager {
     /// fetched repeatedly by HLS clients, so this prevents every refresh from
     /// spawning a replacement FFmpeg process.
     hls_sessions: Arc<DashMap<String, HlsSessionInfo>>,
-    /// Serializes check/create only within the same HLS play session. Weak
+    /// Serializes direct/HLS starts and stops within a play session. Weak
     /// entries expire automatically when cancelled or finished requests drop.
-    hls_start_locks: Arc<KeyedAsyncLocks<String>>,
+    session_locks: Arc<KeyedAsyncLocks<String>>,
     /// Starts a single output reaper lazily from the first HLS request.
     hls_reaper_started: Arc<AtomicBool>,
     /// Wakes the HLS reaper whenever a new output directory is tracked, so
@@ -175,7 +175,7 @@ impl TranscodeManager {
             process_controls: Arc::new(DashMap::new()),
             hls_outputs: Arc::new(DashMap::new()),
             hls_sessions: Arc::new(DashMap::new()),
-            hls_start_locks: Arc::new(KeyedAsyncLocks::default()),
+            session_locks: Arc::new(KeyedAsyncLocks::default()),
             hls_reaper_started: Arc::new(AtomicBool::new(false)),
             hls_reaper_notify: Arc::new(Notify::new()),
             transcode_slots: Arc::new(DynamicGate::new(max_concurrent_transcodes)),
@@ -301,6 +301,8 @@ impl TranscodeManager {
         device_id: String,
         item_id: String,
     ) -> AppResult<impl Stream<Item = Result<Bytes, std::io::Error>> + 'static> {
+        let session_lock = self.session_locks.lock_for(session_id.clone());
+        let _gate = session_lock.lock().await;
         let permit = self.acquire_transcode_slot()?;
         let args = build_stream_args(&params);
         debug!("FFmpeg stream args: {:?}", redacted_ffmpeg_args(&args));
@@ -359,7 +361,7 @@ impl TranscodeManager {
         user_id: String,
     ) -> AppResult<HlsSessionHandle> {
         self.ensure_hls_reaper();
-        let session_lock = self.hls_start_locks.lock_for(session_id.clone());
+        let session_lock = self.session_locks.lock_for(session_id.clone());
         let _gate = session_lock.lock().await;
         self.start_hls_locked(params, session_id, device_id, item_id, user_id)
             .await
@@ -445,8 +447,7 @@ impl TranscodeManager {
         // slot and directory.
         let replacing_session = self.hls_sessions.contains_key(&session_id);
         if replacing_session {
-            self.cancel(&session_id);
-            self.cleanup_hls(&session_id).await;
+            self.stop_locked(&session_id, None).await;
         }
         let permit = if replacing_session {
             self.acquire_replacement_transcode_slot().await?
@@ -648,37 +649,53 @@ impl TranscodeManager {
     /// discard any HLS output owned by that play session. Playback reports are
     /// client-controlled input and must not be able to cancel another device.
     pub async fn stop_for_device(&self, session_id: &str, device_id: &str) -> bool {
+        let session_lock = self.session_locks.lock_for(session_id.to_owned());
+        let _gate = session_lock.lock().await;
+        self.stop_locked(session_id, Some(device_id)).await
+    }
+
+    /// The caller holds the session lock. Snapshot the exact outputs before
+    /// signalling the child, since its exit also changes the live registries.
+    async fn stop_locked(&self, session_id: &str, device_id: Option<&str>) -> bool {
         let active_generation = self
             .active_tasks
             .get(session_id)
-            .filter(|task| task.device_id == device_id)
+            .filter(|task| device_id.is_none_or(|id| task.device_id == id))
             .map(|task| task.generation);
-        let mut exit_rx = None;
-        if let Some(generation) = active_generation
-            && let Some(control) = self
-                .process_controls
-                .get(session_id)
-                .filter(|control| control.generation == generation)
-        {
+        let targets: Vec<_> = self
+            .hls_outputs
+            .iter()
+            .filter(|output| {
+                output.session_id == session_id
+                    && device_id.is_none_or(|id| output.device_id == id)
+                    && active_generation.is_none_or(|generation| output.generation == generation)
+            })
+            .map(|output| (output.key().clone(), output.generation))
+            .collect();
+
+        let exit_rx = self.process_controls.get(session_id).and_then(|control| {
+            if Some(control.generation) != active_generation {
+                return None;
+            }
             let _ = control.cancel_tx.send(true);
-            exit_rx = Some(control.exit_rx.clone());
-        }
+            Some(control.exit_rx.clone())
+        });
         if let Some(mut rx) = exit_rx {
             let _ = tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|done| *done)).await;
         }
-        let owned_outputs = self
-            .hls_outputs
-            .iter()
-            .filter(|output| output.session_id == session_id && output.device_id == device_id)
-            .map(|output| (output.key().clone(), output.output_dir.clone()))
-            .collect::<Vec<_>>();
-        for (storage_id, output_dir) in &owned_outputs {
+        let stopped = active_generation.is_some() || !targets.is_empty();
+        for (storage_id, generation) in targets {
+            let Some((_, output)) = self
+                .hls_outputs
+                .remove_if(&storage_id, |_, output| output.generation == generation)
+            else {
+                continue;
+            };
             self.hls_sessions
-                .remove_if(session_id, |_, session| session.storage_id == *storage_id);
-            self.hls_outputs.remove(storage_id);
-            remove_hls_dir(output_dir).await;
+                .remove_if(session_id, |_, session| session.storage_id == storage_id);
+            remove_hls_dir(&output.output_dir).await;
         }
-        active_generation.is_some() || !owned_outputs.is_empty()
+        stopped
     }
 
     /// Cancel every active FFmpeg transcode, wait briefly for processes to exit
@@ -793,28 +810,12 @@ impl TranscodeManager {
         }
     }
 
-    /// Clean up HLS segment files for a play session, waiting briefly for any
-    /// cancelled backing FFmpeg process to exit first so `.ts.tmp`/`.m3u8.tmp`
-    /// writes do not race `remove_dir_all` with `ENOTEMPTY`.
+    /// Stop the session and clean up its HLS outputs in one operation. Used
+    /// for administrator cancellation where there is no device restriction.
     pub async fn cleanup_hls(&self, session_id: &str) {
-        let exit_rx = self
-            .process_controls
-            .get(session_id)
-            .map(|control| control.exit_rx.clone());
-        if let Some(mut rx) = exit_rx {
-            let _ = tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|done| *done)).await;
-        }
-        self.hls_sessions.remove(session_id);
-        let outputs: Vec<_> = self
-            .hls_outputs
-            .iter()
-            .filter(|output| output.session_id == session_id)
-            .map(|output| (output.key().clone(), output.output_dir.clone()))
-            .collect();
-        for (storage_id, dir) in outputs {
-            self.hls_outputs.remove(&storage_id);
-            remove_hls_dir(&dir).await;
-        }
+        let session_lock = self.session_locks.lock_for(session_id.to_owned());
+        let _gate = session_lock.lock().await;
+        self.stop_locked(session_id, None).await;
     }
 
     /// Remove HLS directories left by a previous server process.
@@ -1055,6 +1056,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_stream_start_waits_for_the_same_session_lock_as_hls() {
+        let manager = TranscodeManager::new("/unused/ffmpeg", std::env::temp_dir());
+        let lock = manager.session_locks.lock_for("shared".into());
+        let guard = lock.lock().await;
+        let start = manager.start_stream(
+            TranscodeParams::default(),
+            "shared".into(),
+            "device".into(),
+            "item".into(),
+        );
+        tokio::pin!(start);
+        tokio::select! {
+            biased;
+            _ = &mut start => panic!("started while the same session was locked"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(guard);
+        // The deliberately missing executable is reached only after unlock.
+        assert!(matches!(start.await, Err(AppError::TranscodeError(_))));
+    }
+
+    #[tokio::test]
     async fn cancel_terminates_the_tracked_child() {
         let manager = TranscodeManager::new("/unused/ffmpeg", std::env::temp_dir());
         let mut command = Command::new("/bin/sh");
@@ -1217,7 +1240,7 @@ mod tests {
                 .playlist_path,
             playlist_path
         );
-        assert_eq!(manager.hls_start_locks.active_count(), 0);
+        assert_eq!(manager.session_locks.active_count(), 0);
         let _ = tokio::fs::remove_dir_all(root).await;
     }
 
@@ -1341,6 +1364,72 @@ mod tests {
                 > 0
         );
         let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn stopping_one_generation_preserves_replacement_output_and_playlist() {
+        let root = std::env::temp_dir().join(format!("linlang-hls-stop-{}", Uuid::new_v4()));
+        let manager = TranscodeManager::new("/unused/ffmpeg", &root);
+        let session = "shared-session";
+        let task = test_task(session);
+        let generation = task.generation;
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        manager.process_controls.insert(
+            session.into(),
+            ProcessControl {
+                generation,
+                cancel_tx,
+                exit_rx,
+            },
+        );
+        manager.active_tasks.insert(session.into(), task);
+        let output = |id: &str, generation| HlsOutputInfo {
+            session_id: session.into(),
+            device_id: "test-device".into(),
+            generation,
+            item_id: "test-item".into(),
+            user_id: "test-user".into(),
+            is_remux_only: false,
+            output_dir: root.join(id),
+            last_access_unix: Arc::new(AtomicI64::new(1)),
+            completed_at_unix: Arc::new(AtomicI64::new(0)),
+            completed_successfully: Arc::new(AtomicBool::new(false)),
+        };
+        tokio::fs::create_dir_all(root.join("old")).await.unwrap();
+        tokio::fs::create_dir_all(root.join("new")).await.unwrap();
+        manager
+            .hls_outputs
+            .insert("old".into(), output("old", generation));
+
+        // Simulate the old race by publishing a replacement while stop is
+        // waiting for the original generation's exit notification.
+        let replace = async {
+            cancel_rx.changed().await.unwrap();
+            manager
+                .hls_outputs
+                .insert("new".into(), output("new", Uuid::new_v4()));
+            manager.hls_sessions.insert(
+                session.into(),
+                HlsSessionInfo {
+                    storage_id: "new".into(),
+                    item_id: "test-item".into(),
+                    user_id: "test-user".into(),
+                    params: TranscodeParams::default(),
+                    playlist_path: root.join("new/playlist.m3u8"),
+                    exit_tx: watch::channel(false).0,
+                },
+            );
+            exit_tx.send(true).unwrap();
+        };
+        let (stopped, ()) = tokio::join!(manager.stop_for_device(session, "test-device"), replace);
+        assert!(stopped);
+        assert!(!manager.hls_outputs.contains_key("old"));
+        assert!(!tokio::fs::try_exists(root.join("old")).await.unwrap());
+        assert!(manager.hls_outputs.contains_key("new"));
+        assert!(tokio::fs::try_exists(root.join("new")).await.unwrap());
+        assert_eq!(manager.hls_sessions.get(session).unwrap().storage_id, "new");
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test]

@@ -4,9 +4,9 @@ use crate::models::UserScrobbleAccountRow;
 use crate::repo::user_data_key::resolve_version_data_keys_locked;
 use crate::repo::{normalize_policy_tags, policy_filter_sql};
 use chrono::{DateTime, Utc};
-use emby_core::error::AppResult;
+use emby_core::error::{AppError, AppResult};
 use serde_json::Value as JsonValue;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -90,18 +90,54 @@ pub struct SyncableSeriesRow {
     pub provider_ids: JsonValue,
 }
 
+/// A stale operation must stop, even when the replacement has the same tokens.
+#[derive(Debug)]
+pub enum BindingWriteError {
+    StaleBinding,
+    Database(AppError),
+}
+
+impl From<sqlx::Error> for BindingWriteError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Database(err.into())
+    }
+}
+
+impl From<AppError> for BindingWriteError {
+    fn from(err: AppError) -> Self {
+        Self::Database(err)
+    }
+}
+
+fn require_binding(affected: u64) -> Result<(), BindingWriteError> {
+    match affected {
+        0 => Err(BindingWriteError::StaleBinding),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteWatchedUpdate {
     pub version_id: i64,
-    pub watched_at: DateTime<Utc>,
+    pub expected_user_data_key: String,
+    pub watched_at: Option<DateTime<Utc>>,
     pub plays: i32,
 }
 
 #[derive(Debug, Clone)]
 pub struct RemoteResumeUpdate {
     pub version_id: i64,
+    pub expected_user_data_key: String,
     pub position_ticks: i64,
     pub paused_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteUnwatchedUpdate {
+    pub version_id: i64,
+    pub expected_user_data_key: String,
+    pub observed_updated_at: Option<DateTime<Utc>>,
+    pub observed_last_played_at: Option<DateTime<Utc>>,
 }
 
 const ACCOUNT_SELECT_COLS: &str = r#"
@@ -197,6 +233,8 @@ pub async fn upsert_tokens(
     refresh_token: &str,
     token_expires_at: DateTime<Utc>,
 ) -> AppResult<UserScrobbleAccountRow> {
+    // Inserts use the sequence default. Allocate again under the conflict
+    // lock so a delayed upsert cannot install an earlier proposed version.
     let sql = trusted_sql!(
         "INSERT INTO user_scrobble_accounts (
              user_id, provider, enabled, remote_username, access_token,
@@ -212,7 +250,8 @@ pub async fn upsert_tokens(
              token_expires_at = EXCLUDED.token_expires_at,
              last_activities = '{{}}'::jsonb,
              last_etags = '{{}}'::jsonb,
-             binding_version = user_scrobble_accounts.binding_version + 1,
+             binding_version = nextval('public.user_scrobble_accounts_binding_version_seq'),
+             last_sync_at = NULL,
              last_error = NULL,
              updated_at = NOW()
          RETURNING {ACCOUNT_SELECT_COLS}"
@@ -231,16 +270,19 @@ pub async fn upsert_tokens(
 
 /// Atomically persists rotated tokens ONLY if `refresh_token` still matches
 /// `expected_refresh_token`, preventing a stale refresh from overwriting a
-/// concurrent rebind or resurrecting a disconnected account.
+/// concurrent rebind or resurrecting a disconnected account. A reused token
+/// is insufficient without the same enabled binding version.
+#[allow(clippy::too_many_arguments)]
 pub async fn update_tokens_if_refresh_matches(
     pool: &PgPool,
     user_id: Uuid,
     provider: &str,
+    expected_binding_version: i64,
     expected_refresh_token: &str,
     new_access_token: &str,
     new_refresh_token: &str,
     new_expires_at: DateTime<Utc>,
-) -> AppResult<Option<UserScrobbleAccountRow>> {
+) -> Result<UserScrobbleAccountRow, BindingWriteError> {
     let sql = trusted_sql!(
         "UPDATE user_scrobble_accounts
             SET access_token = $4,
@@ -250,7 +292,7 @@ pub async fn update_tokens_if_refresh_matches(
                 updated_at = NOW()
           WHERE user_id = $1
             AND provider = $2
-            AND refresh_token = $3
+            AND refresh_token = $3 AND binding_version = $7 AND enabled
          RETURNING {ACCOUNT_SELECT_COLS}"
     );
     let row = sqlx::query_as(sql)
@@ -260,9 +302,10 @@ pub async fn update_tokens_if_refresh_matches(
         .bind(new_access_token)
         .bind(new_refresh_token)
         .bind(new_expires_at)
+        .bind(expected_binding_version)
         .fetch_optional(pool)
         .await?;
-    Ok(row)
+    row.ok_or(BindingWriteError::StaleBinding)
 }
 
 /// Updates user sync options. Resets incremental sync cursors whenever
@@ -272,9 +315,10 @@ pub async fn update_options(
     pool: &PgPool,
     user_id: Uuid,
     provider: &str,
+    expected_binding_version: i64,
     options: &ScrobbleAccountOptionsUpdate,
     reset_cursors: bool,
-) -> AppResult<Option<UserScrobbleAccountRow>> {
+) -> Result<UserScrobbleAccountRow, BindingWriteError> {
     let sync_collection = if provider == "ducklog" {
         false
     } else {
@@ -293,9 +337,16 @@ pub async fn update_options(
                 excluded_library_ids = $11,
                 last_activities = CASE WHEN $12 THEN '{{}}'::jsonb ELSE last_activities END,
                 last_etags = CASE WHEN $12 THEN '{{}}'::jsonb ELSE last_etags END,
-                binding_version = CASE WHEN $12 THEN binding_version + 1 ELSE binding_version END,
+                binding_version = CASE
+                    WHEN $12 OR (enabled, scrobble_enabled, sync_manual_playstate, sync_favorites,
+                                 sync_collection, import_watched_enabled, import_playback_progress,
+                                 skip_unwatched_import, excluded_library_ids)
+                         IS DISTINCT FROM ($3, $4, $5, $6, $7, $8, $9, $10, $11)
+                    THEN nextval('public.user_scrobble_accounts_binding_version_seq')
+                    ELSE binding_version
+                END,
                 updated_at = NOW()
-          WHERE user_id = $1 AND provider = $2
+          WHERE user_id = $1 AND provider = $2 AND binding_version = $13
          RETURNING {ACCOUNT_SELECT_COLS}"
     );
     let row = sqlx::query_as(sql)
@@ -311,9 +362,10 @@ pub async fn update_options(
         .bind(options.skip_unwatched_import)
         .bind(&options.excluded_library_ids)
         .bind(reset_cursors)
+        .bind(expected_binding_version)
         .fetch_optional(pool)
         .await?;
-    Ok(row)
+    row.ok_or(BindingWriteError::StaleBinding)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -326,17 +378,17 @@ pub async fn update_sync_state(
     last_etags: &JsonValue,
     last_sync_at: DateTime<Utc>,
     last_error: Option<&str>,
-) -> AppResult<bool> {
+) -> Result<(), BindingWriteError> {
     let result = sqlx::query(
         r#"UPDATE user_scrobble_accounts
               SET last_activities = $4,
                   last_etags = $5,
-                  last_sync_at = $6,
+                  last_sync_at = CASE WHEN $7::text IS NULL THEN $6 ELSE last_sync_at END,
                   last_error = $7,
                   updated_at = NOW()
             WHERE user_id = $1
               AND provider = $2
-              AND binding_version = $3"#,
+              AND binding_version = $3 AND enabled"#,
     )
     .bind(user_id)
     .bind(provider)
@@ -347,27 +399,29 @@ pub async fn update_sync_state(
     .bind(last_error)
     .execute(pool)
     .await?;
-    Ok(result.rows_affected() > 0)
+    require_binding(result.rows_affected())
 }
 
 pub async fn record_error(
     pool: &PgPool,
     user_id: Uuid,
     provider: &str,
+    expected_binding_version: i64,
     error: Option<&str>,
-) -> AppResult<()> {
-    sqlx::query(
+) -> Result<(), BindingWriteError> {
+    let result = sqlx::query(
         r#"UPDATE user_scrobble_accounts
-              SET last_error = $3,
+              SET last_error = $4,
                   updated_at = NOW()
-            WHERE user_id = $1 AND provider = $2"#,
+            WHERE user_id = $1 AND provider = $2 AND binding_version = $3 AND enabled"#,
     )
     .bind(user_id)
     .bind(provider)
+    .bind(expected_binding_version)
     .bind(error)
     .execute(pool)
     .await?;
-    Ok(())
+    require_binding(result.rows_affected())
 }
 
 /// Disables an account after an unrecoverable OAuth `invalid_grant` error so
@@ -376,31 +430,43 @@ pub async fn disable_with_error(
     pool: &PgPool,
     user_id: Uuid,
     provider: &str,
+    expected_binding_version: i64,
+    expected_refresh_token: &str,
     error: &str,
-) -> AppResult<()> {
-    sqlx::query(
+) -> Result<(), BindingWriteError> {
+    let result = sqlx::query(
         r#"UPDATE user_scrobble_accounts
               SET enabled = FALSE,
-                  last_error = $3,
+                  last_error = $4,
                   updated_at = NOW()
-            WHERE user_id = $1 AND provider = $2"#,
+            WHERE user_id = $1 AND provider = $2 AND binding_version = $3 AND enabled
+              AND refresh_token = $5"#,
     )
     .bind(user_id)
     .bind(provider)
+    .bind(expected_binding_version)
     .bind(error)
+    .bind(expected_refresh_token)
     .execute(pool)
     .await?;
-    Ok(())
+    require_binding(result.rows_affected())
 }
 
-pub async fn delete(pool: &PgPool, user_id: Uuid, provider: &str) -> AppResult<bool> {
-    let result =
-        sqlx::query("DELETE FROM user_scrobble_accounts WHERE user_id = $1 AND provider = $2")
-            .bind(user_id)
-            .bind(provider)
-            .execute(pool)
-            .await?;
-    Ok(result.rows_affected() > 0)
+/// Revoke exactly the token of the row removed by this disconnect.
+pub async fn delete_returning_token(
+    pool: &PgPool,
+    user_id: Uuid,
+    provider: &str,
+) -> AppResult<Option<String>> {
+    let token = sqlx::query_scalar(
+        "DELETE FROM user_scrobble_accounts
+          WHERE user_id = $1 AND provider = $2 RETURNING access_token",
+    )
+    .bind(user_id)
+    .bind(provider)
+    .fetch_optional(pool)
+    .await?;
+    Ok(token)
 }
 
 /// Batch-resolves media targets for real-time scrobble / manual playstate /
@@ -610,31 +676,69 @@ pub async fn list_syncable_series(
     Ok(rows)
 }
 
-/// Applies remote watched states while preserving per-item `last_watched_at`
-/// timestamps and protecting newer local rewatch resume positions.
-/// Strictly obeys `resolve_version_data_keys_locked` (Tier 2a -> Tier 2c) and
-/// ascending `data_key` lock ordering (Tier 3).
+/// Lock the binding before versions and entities. Hold all three through
+/// the playback write. A rebind invalidates the batch, a moved or reidentified
+/// version invalidates only its own snapshot entry.
+async fn lock_matching_updates<'a, T>(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    provider: &str,
+    expected_binding_version: i64,
+    updates: &'a [T],
+    identity: impl Fn(&T) -> (i64, &str),
+) -> Result<Vec<&'a T>, BindingWriteError> {
+    sqlx::query(
+        "SELECT 1 FROM user_scrobble_accounts
+          WHERE user_id = $1 AND provider = $2 AND binding_version = $3 AND enabled = TRUE
+          FOR SHARE",
+    )
+    .bind(user_id)
+    .bind(provider)
+    .bind(expected_binding_version)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(BindingWriteError::StaleBinding)?;
+
+    let version_ids: Vec<_> = updates.iter().map(|u| identity(u).0).collect();
+    let keys = resolve_version_data_keys_locked(tx, &version_ids).await?;
+    Ok(updates
+        .iter()
+        .filter(|u| {
+            let (version_id, expected) = identity(u);
+            keys.get(&version_id).map(String::as_str) == Some(expected)
+        })
+        .collect())
+}
+
+/// Dated watches can contribute historical play counts during a rewatch.
+/// Undated watches may only fill an empty playback state.
 pub async fn apply_remote_watched_batch(
     pool: &PgPool,
     user_id: Uuid,
+    provider: &str,
+    expected_binding_version: i64,
     updates: &[RemoteWatchedUpdate],
-) -> AppResult<usize> {
+) -> Result<usize, BindingWriteError> {
     if updates.is_empty() {
         return Ok(0);
     }
-    let version_ids: Vec<i64> = updates.iter().map(|u| u.version_id).collect();
     let mut tx = pool.begin().await?;
-    let key_map = resolve_version_data_keys_locked(&mut tx, &version_ids).await?;
+    let updates = lock_matching_updates(
+        &mut tx,
+        user_id,
+        provider,
+        expected_binding_version,
+        updates,
+        |u| (u.version_id, u.expected_user_data_key.as_str()),
+    )
+    .await?;
 
     // Collapse by ascending `data_key` (keep newest watched_at & max plays).
-    let mut by_key: BTreeMap<String, (DateTime<Utc>, i32)> = BTreeMap::new();
+    let mut by_key: BTreeMap<String, (Option<DateTime<Utc>>, i32)> = BTreeMap::new();
     for update in updates {
-        let Some(data_key) = key_map.get(&update.version_id) else {
-            continue;
-        };
         let plays = update.plays.max(1);
         by_key
-            .entry(data_key.clone())
+            .entry(update.expected_user_data_key.clone())
             .and_modify(|(existing_at, existing_plays)| {
                 if update.watched_at > *existing_at {
                     *existing_at = update.watched_at;
@@ -657,20 +761,10 @@ pub async fn apply_remote_watched_batch(
         plays_list.push(plays);
     }
 
-    // Protect a newer local manual "Mark Unplayed" reset (`played=FALSE`,
-    // `ticks=0`, `last_played_date IS NULL`, `playback_position_updated_at`
-    // strictly newer than the incoming remote watch) so older remote history
-    // never resurrects an explicitly cleared item.
-    const MANUAL_UNPLAYED_IS_NEWER: &str = "(
-        user_item_data.played = FALSE
-        AND user_item_data.playback_position_ticks = 0
-        AND user_item_data.last_played_date IS NULL
-        AND user_item_data.playback_position_updated_at IS NOT NULL
-        AND user_item_data.playback_position_updated_at > EXCLUDED.last_played_date
-    )";
-
-    let result = sqlx::query(trusted_sql!(
-        r#"INSERT INTO user_item_data (
+    // A direct zero-count edit may retain a last_played_date. Both local
+    // timestamps are lower bounds for a watch that could supersede a reset.
+    let result = sqlx::query(
+        r#"INSERT INTO user_item_data AS u (
                 user_id, data_key, playback_position_ticks, played, play_count,
                 last_played_date, playback_position_updated_at, hide_from_resume
            )
@@ -680,44 +774,41 @@ pub async fn apply_remote_watched_batch(
            ORDER BY d.data_key COLLATE "C"
            ON CONFLICT (user_id, data_key) DO UPDATE SET
                played = CASE
-                   WHEN user_item_data.playback_position_ticks > 0
-                    AND user_item_data.playback_position_updated_at IS NOT NULL
-                    AND user_item_data.playback_position_updated_at > EXCLUDED.last_played_date
-                   THEN user_item_data.played
+                   WHEN u.playback_position_ticks > 0
+                    AND GREATEST(u.playback_position_updated_at, u.last_played_date)
+                        > EXCLUDED.last_played_date
+                   THEN u.played
                    ELSE TRUE
                END,
-               play_count = GREATEST(user_item_data.play_count, EXCLUDED.play_count),
-               last_played_date = CASE
-                   WHEN user_item_data.last_played_date IS NULL THEN EXCLUDED.last_played_date
-                   ELSE GREATEST(user_item_data.last_played_date, EXCLUDED.last_played_date)
-               END,
+               play_count = GREATEST(u.play_count, EXCLUDED.play_count),
+               last_played_date = GREATEST(u.last_played_date, EXCLUDED.last_played_date),
                playback_position_ticks = CASE
-                   WHEN user_item_data.playback_position_updated_at IS NULL
-                     OR EXCLUDED.last_played_date >= user_item_data.playback_position_updated_at
-                   THEN 0
-                   ELSE user_item_data.playback_position_ticks
+                   WHEN GREATEST(u.playback_position_updated_at, u.last_played_date)
+                        > EXCLUDED.last_played_date
+                   THEN u.playback_position_ticks
+                   ELSE 0
                END,
-               playback_position_updated_at = CASE
-                   WHEN user_item_data.playback_position_updated_at IS NULL
-                     OR EXCLUDED.last_played_date >= user_item_data.playback_position_updated_at
-                   THEN EXCLUDED.last_played_date
-                   ELSE user_item_data.playback_position_updated_at
-               END
-           WHERE NOT {MANUAL_UNPLAYED_IS_NEWER}
-             AND (
-               (
-                   user_item_data.played = FALSE
-                   AND NOT (
-                       user_item_data.playback_position_ticks > 0
-                       AND user_item_data.playback_position_updated_at IS NOT NULL
-                       AND user_item_data.playback_position_updated_at > EXCLUDED.last_played_date
-                   )
-               )
-               OR user_item_data.last_played_date IS NULL
-               OR EXCLUDED.last_played_date > user_item_data.last_played_date
-               OR user_item_data.play_count < EXCLUDED.play_count
-             )"#
-    ))
+               playback_position_updated_at =
+                   GREATEST(u.playback_position_updated_at, EXCLUDED.last_played_date)
+           WHERE CASE
+               WHEN EXCLUDED.last_played_date IS NULL THEN
+                   NOT u.played AND u.playback_position_ticks = 0 AND u.play_count = 0
+                   AND u.playback_position_updated_at IS NULL AND u.last_played_date IS NULL
+               WHEN NOT u.played AND u.playback_position_ticks = 0
+                    AND (u.play_count = 0 OR u.last_played_date IS NULL) THEN
+                   (u.playback_position_updated_at IS NULL
+                    OR EXCLUDED.last_played_date > u.playback_position_updated_at)
+                   AND (u.last_played_date IS NULL
+                    OR EXCLUDED.last_played_date > u.last_played_date)
+               ELSE
+                   (NOT u.played AND (u.playback_position_ticks = 0
+                       OR EXCLUDED.last_played_date >=
+                          GREATEST(u.playback_position_updated_at, u.last_played_date)))
+                   OR u.last_played_date IS NULL
+                   OR EXCLUDED.last_played_date > u.last_played_date
+                   OR u.play_count < EXCLUDED.play_count
+           END"#,
+    )
     .bind(user_id)
     .bind(&keys)
     .bind(&watched_ats)
@@ -734,41 +825,57 @@ pub async fn apply_remote_watched_batch(
 pub async fn apply_remote_unwatched_batch(
     pool: &PgPool,
     user_id: Uuid,
-    version_ids: &[i64],
-) -> AppResult<usize> {
-    if version_ids.is_empty() {
+    provider: &str,
+    expected_binding_version: i64,
+    updates: &[RemoteUnwatchedUpdate],
+) -> Result<usize, BindingWriteError> {
+    if updates.is_empty() {
         return Ok(0);
     }
     let mut tx = pool.begin().await?;
-    let key_map = resolve_version_data_keys_locked(&mut tx, version_ids).await?;
-    let mut keys: Vec<String> = key_map.into_values().collect();
-    keys.sort();
-    keys.dedup();
-    if keys.is_empty() {
-        tx.commit().await?;
-        return Ok(0);
+    let updates = lock_matching_updates(
+        &mut tx,
+        user_id,
+        provider,
+        expected_binding_version,
+        updates,
+        |u| (u.version_id, u.expected_user_data_key.as_str()),
+    )
+    .await?;
+
+    let mut keys = Vec::with_capacity(updates.len());
+    let mut updated_ats = Vec::with_capacity(updates.len());
+    let mut last_played_ats = Vec::with_capacity(updates.len());
+    for update in updates {
+        keys.push(update.expected_user_data_key.as_str());
+        updated_ats.push(update.observed_updated_at);
+        last_played_ats.push(update.observed_last_played_at);
     }
 
-    // Lock rows in ascending `data_key` order (Tier 3 lock hierarchy) and only
-    // flip `played = FALSE` while preserving historical `play_count`.
+    // Lock in canonical key order, then compare against the pre-fetch snapshot.
+    // A local rewatch can advance either timestamp independently.
     let result = sqlx::query(
         r#"WITH locked AS (
-               SELECT user_id, data_key
-                 FROM user_item_data
-                WHERE user_id = $1
-                  AND data_key = ANY($2)
-                  AND played = TRUE
-                ORDER BY data_key COLLATE "C" ASC
-                  FOR UPDATE
+               SELECT u.user_id, u.data_key, d.observed_updated_at, d.observed_last_played_at
+                 FROM user_item_data u
+                 JOIN UNNEST($2::text[], $3::timestamptz[], $4::timestamptz[])
+                    AS d(data_key, observed_updated_at, observed_last_played_at)
+                   ON d.data_key = u.data_key
+                WHERE u.user_id = $1 AND u.played
+                ORDER BY u.data_key COLLATE "C"
+                  FOR UPDATE OF u
            )
            UPDATE user_item_data u
               SET played = FALSE
              FROM locked
-            WHERE u.user_id = locked.user_id
-              AND u.data_key = locked.data_key"#,
+            WHERE u.user_id = locked.user_id AND u.data_key = locked.data_key AND u.played
+              AND u.playback_position_updated_at IS NOT DISTINCT FROM locked.observed_updated_at
+              AND u.last_played_date IS NOT DISTINCT FROM locked.observed_last_played_at"#,
     )
     .bind(user_id)
     .bind(&keys)
+    .bind(&updated_ats)
+    .bind(&last_played_ats)
     .execute(&mut *tx)
     .await?;
 
@@ -784,25 +891,31 @@ pub async fn apply_remote_unwatched_batch(
 pub async fn apply_remote_resume_batch(
     pool: &PgPool,
     user_id: Uuid,
+    provider: &str,
+    expected_binding_version: i64,
     updates: &[RemoteResumeUpdate],
-) -> AppResult<usize> {
+) -> Result<usize, BindingWriteError> {
     if updates.is_empty() {
         return Ok(0);
     }
-    let version_ids: Vec<i64> = updates.iter().map(|u| u.version_id).collect();
     let mut tx = pool.begin().await?;
-    let key_map = resolve_version_data_keys_locked(&mut tx, &version_ids).await?;
+    let updates = lock_matching_updates(
+        &mut tx,
+        user_id,
+        provider,
+        expected_binding_version,
+        updates,
+        |u| (u.version_id, u.expected_user_data_key.as_str()),
+    )
+    .await?;
 
     let mut by_key: BTreeMap<String, (i64, DateTime<Utc>)> = BTreeMap::new();
     for update in updates {
         if update.position_ticks <= 0 {
             continue;
         }
-        let Some(data_key) = key_map.get(&update.version_id) else {
-            continue;
-        };
         by_key
-            .entry(data_key.clone())
+            .entry(update.expected_user_data_key.clone())
             .and_modify(|(pos, paused_at)| {
                 if update.paused_at > *paused_at {
                     *pos = update.position_ticks;

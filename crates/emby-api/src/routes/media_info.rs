@@ -477,21 +477,8 @@ async fn build_playback_info_inner(
             .id
             .get_or_insert_with(|| format!("mediasource_{source_item_id}"))
             .clone();
-        if q.audio_stream_index.is_some_and(|index| {
-            source.media_streams.iter().any(|stream| {
-                stream.index == index
-                    && stream.stream_type == Some(emby_dto::enums::MediaStreamType::Audio)
-            })
-        }) {
-            source.default_audio_stream_index = q.audio_stream_index;
-        }
-        source.default_audio_stream_index = source.default_audio_stream_index.or_else(|| {
-            source
-                .media_streams
-                .iter()
-                .find(|stream| stream.stream_type == Some(emby_dto::enums::MediaStreamType::Audio))
-                .map(|stream| stream.index)
-        });
+        source.default_audio_stream_index =
+            resolve_audio_stream_index(source, q.audio_stream_index);
         if q.subtitle_stream_index.is_some_and(|index| {
             source.media_streams.iter().any(|stream| {
                 stream.index == index
@@ -504,24 +491,7 @@ async fn build_playback_info_inner(
             if stream.stream_type != Some(emby_dto::enums::MediaStreamType::Subtitle) {
                 continue;
             }
-            if stream.is_external || is_text_subtitle_codec(stream.codec.as_deref()) {
-                stream.supports_external_stream = true;
-                stream.is_external_url.get_or_insert(false);
-                stream
-                    .delivery_method
-                    .get_or_insert(emby_dto::enums::SubtitleDeliveryMethod::External);
-                let ext =
-                    subtitle_delivery_extension(stream.codec.as_deref(), stream.path.as_deref());
-                stream.delivery_url.get_or_insert_with(|| {
-                    build_subtitle_delivery_url(
-                        &source_item_id,
-                        &source_id,
-                        stream.index,
-                        ext,
-                        &auth.token,
-                    )
-                });
-            }
+            configure_subtitle_delivery(stream, &source_item_id, &source_id, &auth.token);
         }
         let exceeds_max_bitrate = q
             .max_streaming_bitrate
@@ -552,6 +522,7 @@ async fn build_playback_info_inner(
                     &play_session_id,
                     &auth.token,
                     &q,
+                    source.default_audio_stream_index,
                     video_transcoding_allowed,
                     audio_transcoding_allowed,
                 ));
@@ -589,48 +560,41 @@ async fn build_playback_info_inner(
     })))
 }
 
-fn is_text_subtitle_codec(codec: Option<&str>) -> bool {
-    matches!(
-        codec.map(|c| c.trim().to_ascii_lowercase()).as_deref(),
-        Some(
-            "subrip"
-                | "srt"
-                | "ass"
-                | "ssa"
-                | "vtt"
-                | "webvtt"
-                | "ttml"
-                | "smi"
-                | "sami"
-                | "sub"
-                | "mov_text"
-                | "text"
-        )
-    )
-}
+fn configure_subtitle_delivery(
+    stream: &mut MediaStream,
+    item_id: &str,
+    source_id: &str,
+    token: &str,
+) {
+    use emby_dto::enums::SubtitleDeliveryMethod;
 
-fn subtitle_delivery_extension<'a>(codec: Option<&'a str>, path: Option<&'a str>) -> &'a str {
-    if let Some(ext) = path
-        .and_then(|p| std::path::Path::new(p).extension())
-        .and_then(|ext| ext.to_str())
-        .map(str::trim)
-        .filter(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "srt" | "ass" | "ssa" | "vtt" | "sub" | "smi" | "ttml"
-            )
-        })
-    {
-        return ext;
+    if stream.is_external_url == Some(true) && stream.delivery_url.is_some() {
+        return;
     }
-    match codec.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
-        Some("ass") => "ass",
-        Some("ssa") => "ssa",
-        Some("vtt" | "webvtt") => "vtt",
-        Some("ttml") => "ttml",
-        Some("smi" | "sami") => "smi",
-        _ => "srt",
-    }
+    let Some(extension) = emby_media::subtitle::delivery_extension(
+        stream.codec.as_deref(),
+        stream.path.as_deref(),
+        stream.is_external,
+    ) else {
+        stream.supports_external_stream = false;
+        stream.delivery_url = None;
+        if stream.delivery_method == Some(SubtitleDeliveryMethod::External) {
+            stream.delivery_method = None;
+        }
+        return;
+    };
+    stream.supports_external_stream = true;
+    stream.is_external_url = Some(false);
+    stream
+        .delivery_method
+        .get_or_insert(SubtitleDeliveryMethod::External);
+    stream.delivery_url = Some(build_subtitle_delivery_url(
+        item_id,
+        source_id,
+        stream.index,
+        extension,
+        token,
+    ));
 }
 
 fn build_subtitle_delivery_url(
@@ -706,6 +670,19 @@ fn build_direct_stream_url(
     )
 }
 
+fn resolve_audio_stream_index(source: &MediaSourceInfo, requested: Option<i32>) -> Option<i32> {
+    let mut audio_indices = source
+        .media_streams
+        .iter()
+        .filter(|stream| stream.stream_type == Some(MediaStreamType::Audio) && stream.index >= 0)
+        .map(|stream| stream.index);
+    [requested, source.default_audio_stream_index]
+        .into_iter()
+        .flatten()
+        .find(|index| audio_indices.clone().any(|audio| audio == *index))
+        .or_else(|| audio_indices.next())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_transcoding_url(
     item_id: &str,
@@ -714,6 +691,7 @@ fn build_transcoding_url(
     play_session_id: &str,
     token: &str,
     q: &PlaybackInfoQuery,
+    resolved_audio_index: Option<i32>,
     video_transcoding_allowed: bool,
     audio_transcoding_allowed: bool,
 ) -> String {
@@ -745,7 +723,7 @@ fn build_transcoding_url(
             "copy"
         }
     ));
-    if let Some(audio_index) = q.audio_stream_index {
+    if let Some(audio_index) = resolved_audio_index {
         params.push(format!("AudioStreamIndex={audio_index}"));
     }
     if let Some(sub_index) = q.subtitle_stream_index {
@@ -1190,6 +1168,85 @@ fn normalize_strm_playback_media_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_info_advertises_only_deliverable_subtitle_formats() {
+        for (codec, path, expected) in [
+            ("ttml", None, None),
+            ("sami", None, None),
+            ("hdmv_pgs_subtitle", None, None),
+            ("mov_text", None, Some("srt")),
+            ("webvtt", None, Some("vtt")),
+            ("ass", None, Some("ass")),
+            ("ttml", Some("original.ttml"), Some("ttml")),
+            ("sami", Some("original.smi"), Some("smi")),
+            ("srt", Some("original.unknown"), None),
+        ] {
+            let mut stream = MediaStream {
+                codec: Some(codec.into()),
+                path: path.map(str::to_owned),
+                is_external: path.is_some(),
+                supports_external_stream: true,
+                ..Default::default()
+            };
+            configure_subtitle_delivery(&mut stream, "1", "source", "");
+            assert_eq!(stream.supports_external_stream, expected.is_some());
+            assert_eq!(
+                stream.delivery_url,
+                expected.map(|ext| format!("/Videos/1/source/Subtitles/0/0/Stream.{ext}"))
+            );
+        }
+    }
+
+    #[test]
+    fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
+        let query = PlaybackInfoQuery {
+            audio_stream_index: Some(0),
+            ..Default::default()
+        };
+        let mut source = MediaSourceInfo {
+            default_audio_stream_index: Some(4),
+            media_streams: vec![
+                MediaStream {
+                    stream_type: Some(MediaStreamType::Video),
+                    index: 0,
+                    ..Default::default()
+                },
+                MediaStream {
+                    stream_type: Some(MediaStreamType::Audio),
+                    index: 2,
+                    ..Default::default()
+                },
+                MediaStream {
+                    stream_type: Some(MediaStreamType::Audio),
+                    index: 4,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let url_for = |source: &MediaSourceInfo| {
+            build_transcoding_url(
+                "1",
+                "device",
+                "source",
+                "session",
+                "",
+                &query,
+                resolve_audio_stream_index(source, query.audio_stream_index),
+                true,
+                true,
+            )
+        };
+        let url = url_for(&source);
+        assert!(url.contains("AudioStreamIndex=4"));
+        assert!(!url.contains("AudioStreamIndex=0"));
+        assert_eq!(resolve_audio_stream_index(&source, Some(2)), Some(2));
+        source.default_audio_stream_index = Some(99);
+        assert!(url_for(&source).contains("AudioStreamIndex=2"));
+        source.media_streams.clear();
+        assert!(!url_for(&source).contains("AudioStreamIndex="));
+    }
 
     #[test]
     fn legacy_playback_info_not_found_message_matches_emby() {

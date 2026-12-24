@@ -18,6 +18,9 @@ pub const MAX_PLAYBACK_RETENTION_DAYS: i32 = 3650;
 pub const DEFAULT_MIN_PLAYBACK_DURATION_SECS: i32 = 15;
 pub const MAX_MIN_PLAYBACK_DURATION_SECS: i32 = 3600;
 pub const DEFAULT_PLAYBACK_QUEUE_CAPACITY: usize = 4096;
+/// A gap strictly longer than this ends a continuous playback interval.
+pub const STALE_PLAYBACK_TIMEOUT_SECS: i64 = 120;
+pub const STOPPED_PLAYBACK_TTL_SECS: i64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -79,7 +82,7 @@ pub enum PlaybackReportingEvent {
         item_id: i64,
         play_session_id: Option<String>,
         play_method: Option<String>,
-        is_paused: bool,
+        is_paused: Option<bool>,
         client_name: Option<String>,
         device_id: String,
         device_name: Option<String>,
@@ -98,11 +101,14 @@ pub enum PlaybackReportingEvent {
         device_id: String,
         device_name: Option<String>,
         remote_address: Option<String>,
+        /// First heartbeat in the queued interval. Equal to occurred_at on enqueue.
+        first_occurred_at: DateTime<Utc>,
         occurred_at: DateTime<Utc>,
     },
     Ping {
         session_id: String,
         play_session_id: String,
+        first_occurred_at: DateTime<Utc>,
         occurred_at: DateTime<Utc>,
     },
     Stop {
@@ -124,14 +130,7 @@ pub enum PlaybackReportingEvent {
 
 impl PlaybackReportingEvent {
     pub fn is_plain_heartbeat(&self) -> bool {
-        matches!(
-            self,
-            Self::Progress {
-                is_paused: None,
-                play_method: None,
-                ..
-            } | Self::Ping { .. }
-        )
+        self.heartbeat_interval().is_some()
     }
 
     pub fn is_control(&self) -> bool {
@@ -148,13 +147,77 @@ impl PlaybackReportingEvent {
         }
     }
 
-    fn user_id(&self) -> Option<Uuid> {
+    fn heartbeat_interval(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
         match self {
-            Self::Start { user_id, .. }
-            | Self::Progress { user_id, .. }
-            | Self::Stop { user_id, .. } => Some(*user_id),
-            Self::Ping { .. } | Self::SetEnabled(_) | Self::Flush(_) => None,
+            Self::Progress {
+                is_paused: None,
+                play_method: None,
+                first_occurred_at,
+                occurred_at,
+                ..
+            }
+            | Self::Ping {
+                first_occurred_at,
+                occurred_at,
+                ..
+            } => Some((*first_occurred_at, *occurred_at)),
+            _ => None,
         }
+    }
+
+    fn extend_heartbeat(&mut self, next: &Self) -> bool {
+        let (Some((first, last)), Some((start, end))) =
+            (self.heartbeat_interval(), next.heartbeat_interval())
+        else {
+            return false;
+        };
+        // Never bridge a disconnect or reorder a late heartbeat. Capping the
+        // combined span also bounds the gap between every pair of samples.
+        if start < last
+            || end < start
+            || end - first > chrono::Duration::seconds(STALE_PLAYBACK_TIMEOUT_SECS)
+        {
+            return false;
+        }
+        let latest = match (self, next) {
+            (
+                Self::Progress {
+                    user_id,
+                    logical_item_id,
+                    item_id,
+                    play_session_id,
+                    occurred_at,
+                    ..
+                },
+                Self::Progress {
+                    user_id: user,
+                    logical_item_id: logical,
+                    item_id: item,
+                    play_session_id: ps,
+                    ..
+                },
+            ) if user_id == user
+                && logical_item_id == logical
+                && item_id == item
+                && play_session_id == ps =>
+            {
+                occurred_at
+            }
+            (
+                Self::Ping {
+                    play_session_id,
+                    occurred_at,
+                    ..
+                },
+                Self::Ping {
+                    play_session_id: ps,
+                    ..
+                },
+            ) if play_session_id == ps => occurred_at,
+            _ => return false,
+        };
+        *latest = end;
+        true
     }
 }
 
@@ -259,81 +322,14 @@ impl PlaybackReportingQueue {
         events: &mut VecDeque<PlaybackReportingEvent>,
         incoming: &PlaybackReportingEvent,
     ) -> bool {
-        match incoming {
-            PlaybackReportingEvent::Progress {
-                session_id,
-                user_id,
-                logical_item_id,
-                item_id,
-                play_session_id,
-                occurred_at,
-                ..
-            } => {
-                for existing in events.iter_mut().rev() {
-                    if existing.is_control() {
-                        break;
-                    }
-                    if existing.session_id() == Some(session_id.as_str())
-                        && existing.user_id() == Some(*user_id)
-                    {
-                        if let PlaybackReportingEvent::Progress {
-                            logical_item_id: ex_logical,
-                            item_id: ex_item,
-                            play_session_id: ex_ps,
-                            is_paused: None,
-                            play_method: None,
-                            occurred_at: ex_at,
-                            ..
-                        } = existing
-                            && ex_logical == logical_item_id
-                            && ex_item == item_id
-                            && ex_ps == play_session_id
-                        {
-                            if *occurred_at > *ex_at {
-                                *ex_at = *occurred_at;
-                            }
-                            return true;
-                        }
-                        // Stop at any critical transition for this session so
-                        // we never reorder heartbeats past Start/Pause/Stop.
-                        if !existing.is_plain_heartbeat() {
-                            break;
-                        }
-                    }
-                }
-                false
-            }
-            PlaybackReportingEvent::Ping {
-                session_id,
-                play_session_id,
-                occurred_at,
-            } => {
-                for existing in events.iter_mut().rev() {
-                    if existing.is_control() {
-                        break;
-                    }
-                    if existing.session_id() == Some(session_id.as_str()) {
-                        if let PlaybackReportingEvent::Ping {
-                            play_session_id: ex_ps,
-                            occurred_at: ex_at,
-                            ..
-                        } = existing
-                            && ex_ps == play_session_id
-                        {
-                            if *occurred_at > *ex_at {
-                                *ex_at = *occurred_at;
-                            }
-                            return true;
-                        }
-                        if !existing.is_plain_heartbeat() {
-                            break;
-                        }
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
+        // Only the most recent event for this session is eligible. Even a
+        // plain heartbeat for another instance is an ordering barrier.
+        events
+            .iter_mut()
+            .rev()
+            .take_while(|event| !event.is_control())
+            .find(|event| event.session_id() == incoming.session_id())
+            .is_some_and(|event| event.extend_heartbeat(incoming))
     }
 
     /// Pops up to `max` queued events. Returns `(events, closed_and_empty)`.
@@ -402,6 +398,7 @@ mod tests {
             device_id: "dev-1".into(),
             device_name: None,
             remote_address: None,
+            first_occurred_at: occurred_at,
             occurred_at,
         }
     }
@@ -452,9 +449,10 @@ mod tests {
             batch[0],
             PlaybackReportingEvent::Progress {
                 is_paused: None,
+                first_occurred_at,
                 occurred_at,
                 ..
-            } if occurred_at == t1
+            } if first_occurred_at == t0 && occurred_at == t1
         ));
         assert!(matches!(
             batch[1],
@@ -472,6 +470,66 @@ mod tests {
                 ..
             } if occurred_at == t3
         ));
+    }
+
+    #[test]
+    fn progress_only_backlog_preserves_endpoints_and_real_gaps() {
+        let queue = PlaybackReportingQueue::with_capacity(3);
+        let uid = Uuid::new_v4();
+        let t = Utc::now();
+        let at = |secs| t + ChronoDuration::seconds(secs);
+        for secs in [0, 10, 20, 120, 121, 135, 256] {
+            assert!(queue.enqueue(progress_event("s", uid, 42, None, at(secs))));
+        }
+        let (batch, _) = queue.pop_batch(10);
+        let intervals: Vec<_> = batch
+            .iter()
+            .filter_map(PlaybackReportingEvent::heartbeat_interval)
+            .collect();
+        assert_eq!(
+            intervals,
+            [(at(0), at(120)), (at(121), at(135)), (at(256), at(256))]
+        );
+    }
+
+    #[test]
+    fn intervening_instance_and_item_changes_are_coalescing_barriers() {
+        let queue = PlaybackReportingQueue::default();
+        let uid = Uuid::new_v4();
+        let at = Utc::now();
+        for (item, ps) in [(1, "a"), (1, "b"), (1, "a"), (2, "a"), (1, "a")] {
+            let mut event = progress_event("s", uid, item, None, at);
+            if let PlaybackReportingEvent::Progress {
+                play_session_id, ..
+            } = &mut event
+            {
+                *play_session_id = Some(ps.into());
+            }
+            assert!(queue.enqueue(event));
+        }
+        assert_eq!(queue.pop_batch(10).0.len(), 5);
+    }
+
+    #[test]
+    fn ping_intervals_respect_stale_gaps_and_do_not_skip_intervening_progress() {
+        let queue = PlaybackReportingQueue::default();
+        let t = Utc::now();
+        let at = |secs| t + ChronoDuration::seconds(secs);
+        let ping = |secs| PlaybackReportingEvent::Ping {
+            session_id: "s".into(),
+            play_session_id: "ps-1".into(),
+            first_occurred_at: at(secs),
+            occurred_at: at(secs),
+        };
+        assert!(queue.enqueue(ping(0)));
+        assert!(queue.enqueue(ping(90)));
+        assert!(queue.enqueue(ping(211)));
+        assert!(queue.enqueue(progress_event("s", Uuid::new_v4(), 42, None, at(220))));
+        assert!(queue.enqueue(ping(230)));
+        let (batch, _) = queue.pop_batch(10);
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch[0].heartbeat_interval(), Some((at(0), at(90))));
+        assert_eq!(batch[1].heartbeat_interval(), Some((at(211), at(211))));
     }
 
     #[test]

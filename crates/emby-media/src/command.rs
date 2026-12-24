@@ -77,6 +77,20 @@ pub fn supports_rw_timeout(input: &str) -> bool {
         })
 }
 
+/// Translate an HTTP container extension only at the FFmpeg output boundary.
+pub fn ffmpeg_container_name(container: &str) -> String {
+    let normalized = container.trim_start_matches('.').to_ascii_lowercase();
+    match normalized.as_str() {
+        // Emby clients commonly encode output containers by file extension
+        // (`.ts`, `.mkv`, `.m4v`), while FFmpeg expects muxer names.
+        "ts" | "m2ts" | "mts" => "mpegts".to_string(),
+        "mkv" => "matroska".to_string(),
+        "aac" => "adts".to_string(),
+        "m4a" | "m4v" => "mp4".to_string(),
+        _ => normalized,
+    }
+}
+
 /// Build FFmpeg arguments for direct stream output (stdout pipe).
 ///
 /// Returns a Vec of argument strings ready to pass to `tokio::process::Command`.
@@ -178,8 +192,10 @@ pub fn build_stream_args(params: &TranscodeParams) -> Vec<String> {
     }
 
     // Output format
-    args.extend(["-f".into(), params.container.clone()]);
-    if matches!(params.container.as_str(), "mp4" | "mov") {
+    let muxer = ffmpeg_container_name(&params.container);
+    let fragmented = matches!(muxer.as_str(), "mp4" | "mov");
+    args.extend(["-f".into(), muxer]);
+    if fragmented {
         args.extend([
             "-movflags".into(),
             "frag_keyframe+empty_moov+default_base_moof".into(),
@@ -474,6 +490,26 @@ fn ffmpeg_profile<'a>(encoder: &str, profile: &'a str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_pipe_muxers_match_the_requested_container() {
+        for (container, muxer, fragmented) in [(".aac", "adts", false), (".m4a", "mp4", true)] {
+            let args = build_stream_args(&TranscodeParams {
+                input: "audio.flac".into(),
+                audio_codec: Some("aac".into()),
+                container: container.into(),
+                ..Default::default()
+            });
+            assert!(args.windows(2).any(|pair| pair == ["-f", muxer]));
+            assert_eq!(
+                args.windows(2).any(|pair| {
+                    pair == ["-movflags", "frag_keyframe+empty_moov+default_base_moof"]
+                }),
+                fragmented
+            );
+            assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+        }
+    }
 
     #[test]
     fn network_timeout_is_an_input_option_for_stream_and_hls() {

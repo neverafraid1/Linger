@@ -7,8 +7,10 @@
 
 use emby_core::error::AppResult;
 use serde_json::Value as JsonValue;
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,11 +364,15 @@ pub async fn lock_udk_scopes_advisory(
 
 /// Live locked snapshot of a `media_versions` row and its canonical `media_entities` row
 /// acquired under Tier 2a (`media_versions FOR SHARE`) -> Tier 2c (`media_entities FOR SHARE`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 struct LockedVersionEntity {
+    id: i64,
     user_data_key: String,
     media_type: String,
-    provider_ids: serde_json::Value,
+    provider_ids: JsonValue,
+    series_id: Option<i64>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
 }
 
 async fn resolve_locked_version_entities(
@@ -402,29 +408,20 @@ async fn resolve_locked_version_entities(
     entity_ids.dedup();
 
     // Tier 2c: lock live entities in ascending ID order.
-    let entity_rows: HashMap<i64, LockedVersionEntity> =
-        sqlx::query_as::<_, (i64, String, String, serde_json::Value)>(
-            r#"SELECT id, user_data_key, type, provider_ids
-                 FROM media_entities
-                WHERE id = ANY($1)
-                ORDER BY id
-                  FOR SHARE"#,
-        )
-        .bind(&entity_ids)
-        .fetch_all(&mut **tx)
-        .await?
-        .into_iter()
-        .map(|(id, user_data_key, media_type, provider_ids)| {
-            (
-                id,
-                LockedVersionEntity {
-                    user_data_key,
-                    media_type,
-                    provider_ids,
-                },
-            )
-        })
-        .collect();
+    let entity_rows: HashMap<i64, LockedVersionEntity> = sqlx::query_as::<_, LockedVersionEntity>(
+        r#"SELECT id, user_data_key, type AS media_type, provider_ids,
+                  series_id, parent_index_number, index_number
+             FROM media_entities
+            WHERE id = ANY($1)
+            ORDER BY id
+              FOR SHARE"#,
+    )
+    .bind(&entity_ids)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .map(|entity| (entity.id, entity))
+    .collect();
 
     Ok(version_entities
         .into_iter()
@@ -484,8 +481,8 @@ pub fn trusted_provider_pairs_from_json(value: &serde_json::Value) -> Vec<(Strin
     out
 }
 
-/// Returns `true` when `expected` trusted provider pairs conflict with any
-/// shared trusted provider present on `actual_json`.
+/// A supplied identity needs positive evidence. Extra providers are fine, but
+/// at least one ID must match and no shared provider may disagree.
 pub fn has_trusted_provider_conflict(
     expected: &[(String, String)],
     actual_json: &serde_json::Value,
@@ -494,23 +491,161 @@ pub fn has_trusted_provider_conflict(
         return false;
     }
     let actual = trusted_provider_pairs_from_json(actual_json);
-    for (prov, exp_val) in expected {
-        if let Some((_, act_val)) = actual.iter().find(|(p, _)| p.eq_ignore_ascii_case(prov))
-            && !exp_val.eq_ignore_ascii_case(act_val)
-        {
+    let mut matched = false;
+    for (provider, expected_id) in expected {
+        let Some((_, actual_id)) = actual
+            .iter()
+            .find(|(p, _)| p.eq_ignore_ascii_case(provider))
+        else {
+            continue;
+        };
+        if !expected_id.eq_ignore_ascii_case(actual_id) {
             return true;
         }
+        matched = true;
     }
-    false
+    !matched
 }
 
-/// Expected logical media identity verified after Tier 2c `media_entities FOR SHARE`
-/// so a concurrent manual re-identify cannot redirect an imported state onto a
-/// different work.
+/// Local identity observed during resolution, including evidence that the
+/// source may lack (e.g. a direct Episode ID without a SeriesId).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct MigrationTarget {
+    pub version_id: i64,
+    pub user_data_key: String,
+    provider_ids: JsonValue,
+    series_id: Option<i64>,
+    series_key: Option<String>,
+    series_provider_ids: Option<JsonValue>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+}
+
+const TARGET_COLUMNS: &str = "e.user_data_key, e.provider_ids, e.series_id,
+    se.user_data_key AS series_key, se.provider_ids AS series_provider_ids,
+    e.parent_index_number, e.index_number";
+
+/// Capture local keys and TV hierarchy in one statement for the entire batch.
+/// The snapshot is optimistic until both versions and entities are locked.
+pub async fn migration_targets_for_versions(
+    pool: &PgPool,
+    version_ids: &[i64],
+) -> AppResult<HashMap<i64, MigrationTarget>> {
+    if version_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, MigrationTarget>(trusted_sql!(
+        r#"SELECT v.id AS version_id, {TARGET_COLUMNS}
+             FROM media_versions v
+             JOIN media_entities e ON e.id = v.entity_id
+             LEFT JOIN media_versions sv ON sv.id = e.series_id
+             LEFT JOIN media_entities se ON se.id = sv.entity_id
+            WHERE v.id = ANY($1)"#
+    ))
+    .bind(version_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| (row.version_id, row)).collect())
+}
+
+impl MigrationTarget {
+    fn matches_locked(
+        &self,
+        live: &LockedVersionEntity,
+        series: Option<&LockedVersionEntity>,
+    ) -> bool {
+        if self.user_data_key != live.user_data_key
+            || has_trusted_provider_conflict(
+                &trusted_provider_pairs_from_json(&self.provider_ids),
+                &live.provider_ids,
+            )
+        {
+            return false;
+        }
+        if !matches!(live.media_type.as_str(), "Season" | "Episode") {
+            return true;
+        }
+        if self.series_id != live.series_id
+            || self.index_number != live.index_number
+            || (live.media_type == "Episode"
+                && self.parent_index_number != live.parent_index_number)
+        {
+            return false;
+        }
+        match (self.series_id, series) {
+            (None, None) => true,
+            (Some(_), Some(parent)) => {
+                parent.media_type == "Series"
+                    && self.series_key.as_ref() == Some(&parent.user_data_key)
+                    && self.series_provider_ids.as_ref().is_some_and(|ids| {
+                        !has_trusted_provider_conflict(
+                            &trusted_provider_pairs_from_json(ids),
+                            &parent.provider_ids,
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Source identity and the selected local target are independently checked.
+/// A source may know only an alias of the local canonical key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedMediaIdentity {
     pub media_type: String,
     pub trusted_providers: Vec<(String, String)>,
+    pub series_providers: Vec<(String, String)>,
+    pub parent_index_number: Option<i32>,
+    pub index_number: Option<i32>,
+    target: Option<Arc<MigrationTarget>>,
+}
+
+impl ExpectedMediaIdentity {
+    fn matches_locked(
+        &self,
+        version_id: i64,
+        live: &LockedVersionEntity,
+        series: Option<&LockedVersionEntity>,
+    ) -> bool {
+        if !live.media_type.eq_ignore_ascii_case(&self.media_type)
+            || has_trusted_provider_conflict(&self.trusted_providers, &live.provider_ids)
+            || self.target.as_ref().is_some_and(|target| {
+                target.version_id != version_id || !target.matches_locked(live, series)
+            })
+        {
+            return false;
+        }
+        if !matches!(live.media_type.as_str(), "Season" | "Episode") {
+            return true;
+        }
+        if self
+            .index_number
+            .is_some_and(|n| Some(n) != live.index_number)
+            || (live.media_type == "Episode"
+                && self
+                    .parent_index_number
+                    .is_some_and(|n| Some(n) != live.parent_index_number))
+        {
+            return false;
+        }
+        if self.series_providers.is_empty() {
+            return true;
+        }
+        // Match key derivation: a trusted parent always supersedes a child's
+        // possibly stale TmdbSeries tag.
+        if let Some(parent) = series
+            && !trusted_provider_pairs_from_json(&parent.provider_ids).is_empty()
+        {
+            return !has_trusted_provider_conflict(&self.series_providers, &parent.provider_ids);
+        }
+        let Some(tmdb) = normalized_provider_id(&live.provider_ids, "TmdbSeries") else {
+            return false;
+        };
+        self.series_providers
+            .iter()
+            .any(|(p, id)| p.eq_ignore_ascii_case("tmdb") && id.eq_ignore_ascii_case(&tmdb))
+    }
 }
 
 /// Live `user_data_key` returned by [`resolve_media_refs_locked`].
@@ -527,8 +662,8 @@ pub struct ResolvedLockedKey {
 /// hierarchy (Tier 1d advisory -> Tier 2a versions -> Tier 2c entities).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedMediaRef {
-    /// Local `media_versions.id` resolved under `resolve_version_data_keys_locked`,
-    /// optionally verifying `media_type` & trusted `provider_ids` under Tier 2c lock.
+    /// Migration references retain both source identity and the selected
+    /// target. Plain local references resolve the live key without checks.
     LocalVersion {
         version_id: i64,
         expected: Option<ExpectedMediaIdentity>,
@@ -569,6 +704,33 @@ impl ResolvedMediaRef {
             expected: Some(ExpectedMediaIdentity {
                 media_type: media_type.into(),
                 trusted_providers,
+                series_providers: Vec::new(),
+                parent_index_number: None,
+                index_number: None,
+                target: None,
+            }),
+        }
+    }
+
+    /// Preserve the observed target through batching, including aliases that
+    /// use a different source provider than the local canonical key.
+    pub fn local_target(
+        target: MigrationTarget,
+        media_type: String,
+        trusted_providers: Vec<(String, String)>,
+        series_providers: Vec<(String, String)>,
+        parent_index_number: Option<i32>,
+        index_number: Option<i32>,
+    ) -> Self {
+        Self::LocalVersion {
+            version_id: target.version_id,
+            expected: Some(ExpectedMediaIdentity {
+                media_type,
+                trusted_providers,
+                series_providers,
+                parent_index_number,
+                index_number,
+                target: Some(Arc::new(target)),
             }),
         }
     }
@@ -577,8 +739,15 @@ impl ResolvedMediaRef {
     /// targeting the same logical media in the same write batch.
     pub fn batch_group_key(&self) -> String {
         match self {
-            Self::LocalVersion { version_id, .. } => format!("v:{version_id}"),
-            Self::DeferredProviderKey { canonical_key, .. } => format!("d:{canonical_key}"),
+            Self::LocalVersion {
+                version_id,
+                expected,
+            } => expected
+                .as_ref()
+                .and_then(|identity| identity.target.as_ref())
+                .map(|target| format!("k:{}", target.user_data_key))
+                .unwrap_or_else(|| format!("v:{version_id}")),
+            Self::DeferredProviderKey { canonical_key, .. } => format!("k:{canonical_key}"),
         }
     }
 }
@@ -628,45 +797,38 @@ where
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RefSlotState {
-    Local(i64),
-    DeferredPending,
-    DeferredPromoted(i64),
-    DeferredAmbiguous,
-}
-
 async fn lock_deferred_scopes(
     tx: &mut Transaction<'_, Postgres>,
     refs: &[ResolvedMediaRef],
 ) -> AppResult<()> {
     let mut scopes = Vec::new();
     for r in refs {
-        if let ResolvedMediaRef::DeferredProviderKey {
+        let ResolvedMediaRef::DeferredProviderKey {
             canonical_key,
             media_type,
             lookup_providers,
             item_providers,
             ..
         } = r
-        {
-            if let Some(scope) = cross_library_key_lock_scope(canonical_key) {
-                scopes.push(scope);
-            }
-            let scope_kind = if media_type == "Movie" {
-                "movie"
-            } else {
-                "show"
-            };
-            let providers = if !lookup_providers.is_empty() {
-                lookup_providers
-            } else {
-                item_providers
-            };
-            for (provider, external_id) in providers {
-                if !provider.is_empty() && !external_id.is_empty() {
-                    scopes.push(format!("udk:{scope_kind}:{provider}:{external_id}"));
-                }
+        else {
+            continue;
+        };
+        if let Some(scope) = cross_library_key_lock_scope(canonical_key) {
+            scopes.push(scope);
+        }
+        let scope_kind = if media_type == "Movie" {
+            "movie"
+        } else {
+            "show"
+        };
+        let providers = if lookup_providers.is_empty() {
+            item_providers
+        } else {
+            lookup_providers
+        };
+        for (provider, external_id) in providers {
+            if !provider.is_empty() && !external_id.is_empty() {
+                scopes.push(format!("udk:{scope_kind}:{provider}:{external_id}"));
             }
         }
     }
@@ -676,369 +838,228 @@ async fn lock_deferred_scopes(
     Ok(())
 }
 
-/// Re-checks deferred refs addressable directly in `media_entity_provider_ids`
-/// (Movie/Series, plus Season/Episode carrying direct provider IDs without parent Series IDs).
-async fn recheck_deferred_direct_providers(
+/// Keep the original slot through both lookup routes. A hit that conflicts or
+/// is ambiguous must never fall back to writing the deferred key.
+#[derive(sqlx::FromRow)]
+struct LandedCandidate {
+    slot: i64,
+    #[sqlx(flatten)]
+    target: MigrationTarget,
+}
+
+async fn deferred_candidates(
     tx: &mut Transaction<'_, Postgres>,
     refs: &[ResolvedMediaRef],
-    slot_states: &mut [RefSlotState],
-) -> AppResult<()> {
-    let mut queries: Vec<(String, String, String)> = Vec::new();
-    for (idx, r) in refs.iter().enumerate() {
-        if slot_states[idx] != RefSlotState::DeferredPending {
-            continue;
-        }
-        if let ResolvedMediaRef::DeferredProviderKey {
+) -> AppResult<HashMap<i64, Vec<MigrationTarget>>> {
+    let mut slots = Vec::new();
+    let mut types = Vec::new();
+    let mut providers = Vec::new();
+    let mut external_ids = Vec::new();
+    let mut via_series = Vec::new();
+    let mut parent_indices = Vec::new();
+    let mut indices = Vec::new();
+    for (slot, reference) in refs.iter().enumerate() {
+        let ResolvedMediaRef::DeferredProviderKey {
             media_type,
             lookup_providers,
             item_providers,
+            parent_index_number,
+            index_number,
             ..
-        } = r
-        {
-            let direct_pairs = if matches!(media_type.as_str(), "Movie" | "Series") {
-                lookup_providers
-            } else if matches!(media_type.as_str(), "Season" | "Episode")
-                && lookup_providers.is_empty()
-            {
-                item_providers
-            } else {
-                continue;
-            };
-            for (provider, ext_id) in direct_pairs {
-                queries.push((media_type.clone(), provider.clone(), ext_id.clone()));
-            }
+        } = reference
+        else {
+            continue;
+        };
+        let child = matches!(media_type.as_str(), "Season" | "Episode");
+        let pairs = if child && lookup_providers.is_empty() {
+            item_providers
+        } else {
+            lookup_providers
+        };
+        for (provider, id) in pairs {
+            slots.push(slot as i64);
+            types.push(media_type.clone());
+            providers.push(provider.clone());
+            external_ids.push(id.clone());
+            via_series.push(child && !lookup_providers.is_empty());
+            parent_indices.push(*parent_index_number);
+            indices.push(*index_number);
         }
     }
-    if queries.is_empty() {
-        return Ok(());
+    if slots.is_empty() {
+        return Ok(HashMap::new());
     }
-    queries.sort();
-    queries.dedup();
-    let types: Vec<String> = queries.iter().map(|(t, _, _)| t.clone()).collect();
-    let providers: Vec<String> = queries.iter().map(|(_, p, _)| p.clone()).collect();
-    let ext_ids: Vec<String> = queries.iter().map(|(_, _, e)| e.clone()).collect();
 
-    let landed: Vec<(String, String, String, i64, String, serde_json::Value)> = sqlx::query_as(
-        r#"SELECT p.media_type, LOWER(p.provider), LOWER(p.external_id),
-                  e.primary_version_id, e.user_data_key, e.provider_ids
-             FROM UNNEST($1::text[], $2::text[], $3::text[]) AS q(media_type, provider, external_id)
-             JOIN media_entity_provider_ids p
-               ON p.media_type = q.media_type
-              AND LOWER(p.provider) = q.provider
-              AND LOWER(p.external_id) = q.external_id
-             JOIN media_entities e ON e.id = p.entity_id
+    let landed = sqlx::query_as::<_, LandedCandidate>(trusted_sql!(
+        r#"WITH queries AS (
+               SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::text[],
+                                    $5::boolean[], $6::integer[], $7::integer[])
+                 AS q(slot, media_type, provider, external_id, via_series, parent_idx, idx)
+           ), hits AS (
+               SELECT q.slot, p.entity_id
+                 FROM queries q
+                 JOIN media_entity_provider_ids p
+                   ON p.media_type = q.media_type
+                  AND LOWER(p.provider) = q.provider
+                  AND LOWER(p.external_id) = q.external_id
+                WHERE NOT q.via_series
+               UNION ALL
+               SELECT q.slot, child.id
+                 FROM queries q
+                 JOIN media_entity_provider_ids p
+                   ON p.media_type = 'Series'
+                  AND LOWER(p.provider) = q.provider
+                  AND LOWER(p.external_id) = q.external_id
+                 JOIN media_versions parent ON parent.entity_id = p.entity_id
+                 JOIN media_entities child
+                   ON child.series_id = parent.id AND child.type = q.media_type
+                  AND child.index_number IS NOT DISTINCT FROM q.idx
+                  AND (q.media_type = 'Season'
+                       OR child.parent_index_number IS NOT DISTINCT FROM q.parent_idx)
+                WHERE q.via_series
+           )
+           SELECT hits.slot, e.primary_version_id AS version_id, {TARGET_COLUMNS}
+             FROM hits
+             JOIN media_entities e ON e.id = hits.entity_id
+             LEFT JOIN media_versions sv ON sv.id = e.series_id
+             LEFT JOIN media_entities se ON se.id = sv.entity_id
             WHERE e.primary_version_id IS NOT NULL
-            ORDER BY e.date_created ASC, e.id ASC"#,
-    )
+            ORDER BY hits.slot, e.date_created, e.id"#
+    ))
+    .bind(&slots)
     .bind(&types)
     .bind(&providers)
-    .bind(&ext_ids)
-    .fetch_all(&mut **tx)
-    .await?;
-
-    type LandedEntity = (i64, String, serde_json::Value);
-    let mut by_key: HashMap<(String, String, String), Vec<LandedEntity>> = HashMap::new();
-    for (mt, prov, ext, ver_id, udk, pids) in landed {
-        by_key
-            .entry((mt, prov, ext))
-            .or_default()
-            .push((ver_id, udk, pids));
-    }
-
-    for (idx, r) in refs.iter().enumerate() {
-        if slot_states[idx] != RefSlotState::DeferredPending {
-            continue;
-        }
-        if let ResolvedMediaRef::DeferredProviderKey {
-            media_type,
-            lookup_providers,
-            item_providers,
-            ..
-        } = r
-        {
-            let direct_pairs = if matches!(media_type.as_str(), "Movie" | "Series") {
-                lookup_providers
-            } else if matches!(media_type.as_str(), "Season" | "Episode")
-                && lookup_providers.is_empty()
-            {
-                item_providers
-            } else {
-                continue;
-            };
-            let mut saw_any = false;
-            let mut non_conflicting = Vec::new();
-            for (prov, ext) in direct_pairs {
-                if let Some(hits) = by_key.get(&(media_type.clone(), prov.clone(), ext.clone())) {
-                    for (ver_id, udk, pids) in hits {
-                        saw_any = true;
-                        if !has_trusted_provider_conflict(item_providers, pids) {
-                            non_conflicting.push((*ver_id, None, udk.as_str()));
-                        }
-                    }
-                }
-            }
-            if saw_any {
-                slot_states[idx] = match select_unambiguous_candidate(non_conflicting, None) {
-                    CandidateSelection::Unique(ver_id) => RefSlotState::DeferredPromoted(ver_id),
-                    CandidateSelection::Empty | CandidateSelection::Ambiguous => {
-                        RefSlotState::DeferredAmbiguous
-                    }
-                };
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Re-checks deferred Season/Episode refs addressable via parent Series providers
-/// and `(type, parent_index_number, index_number)` coordinates.
-async fn recheck_deferred_tv_children(
-    tx: &mut Transaction<'_, Postgres>,
-    refs: &[ResolvedMediaRef],
-    slot_states: &mut [RefSlotState],
-) -> AppResult<()> {
-    type TvChildLookup = (String, String, String, Option<i32>, Option<i32>);
-    let mut queries: Vec<TvChildLookup> = Vec::new();
-    for (idx, r) in refs.iter().enumerate() {
-        if slot_states[idx] != RefSlotState::DeferredPending {
-            continue;
-        }
-        if let ResolvedMediaRef::DeferredProviderKey {
-            media_type,
-            lookup_providers,
-            parent_index_number,
-            index_number,
-            ..
-        } = r
-            && matches!(media_type.as_str(), "Season" | "Episode")
-            && !lookup_providers.is_empty()
-        {
-            let p_idx = if media_type == "Season" {
-                None
-            } else {
-                *parent_index_number
-            };
-            for (provider, ext_id) in lookup_providers {
-                queries.push((
-                    provider.clone(),
-                    ext_id.clone(),
-                    media_type.clone(),
-                    p_idx,
-                    *index_number,
-                ));
-            }
-        }
-    }
-    if queries.is_empty() {
-        return Ok(());
-    }
-    queries.sort();
-    queries.dedup();
-    let providers: Vec<String> = queries.iter().map(|(p, _, _, _, _)| p.clone()).collect();
-    let ext_ids: Vec<String> = queries.iter().map(|(_, e, _, _, _)| e.clone()).collect();
-    let media_types: Vec<String> = queries.iter().map(|(_, _, t, _, _)| t.clone()).collect();
-    let parent_indices: Vec<Option<i32>> = queries.iter().map(|(_, _, _, p, _)| *p).collect();
-    let child_indices: Vec<Option<i32>> = queries.iter().map(|(_, _, _, _, i)| *i).collect();
-
-    type LandedChildRow = (
-        String,
-        String,
-        String,
-        Option<i32>,
-        Option<i32>,
-        i64,
-        String,
-        serde_json::Value,
-        serde_json::Value,
-    );
-    let landed_children: Vec<LandedChildRow> = sqlx::query_as(
-        r#"SELECT LOWER(sp.provider), LOWER(sp.external_id),
-                  child.type, child.parent_index_number, child.index_number,
-                  child.primary_version_id, child.user_data_key,
-                  se.provider_ids, child.provider_ids
-             FROM UNNEST($1::text[], $2::text[], $3::text[], $4::integer[], $5::integer[])
-                  AS q(provider, external_id, media_type, parent_index_number, index_number)
-             JOIN media_entity_provider_ids sp
-               ON sp.media_type = 'Series'
-              AND LOWER(sp.provider) = q.provider
-              AND LOWER(sp.external_id) = q.external_id
-             JOIN media_entities se ON se.id = sp.entity_id
-             JOIN media_versions sv ON sv.entity_id = se.id
-             JOIN media_entities child
-               ON child.series_id = sv.id
-              AND child.type = q.media_type
-              AND child.index_number IS NOT DISTINCT FROM q.index_number
-              AND (
-                  q.media_type = 'Season'
-                  OR child.parent_index_number IS NOT DISTINCT FROM q.parent_index_number
-              )
-            WHERE child.primary_version_id IS NOT NULL
-            ORDER BY child.date_created ASC, child.id ASC"#,
-    )
-    .bind(&providers)
-    .bind(&ext_ids)
-    .bind(&media_types)
+    .bind(&external_ids)
+    .bind(&via_series)
     .bind(&parent_indices)
-    .bind(&child_indices)
+    .bind(&indices)
     .fetch_all(&mut **tx)
     .await?;
 
-    type LandedChild = (i64, String, serde_json::Value, serde_json::Value);
-    let mut by_child: HashMap<TvChildLookup, Vec<LandedChild>> = HashMap::new();
-    for (prov, ext, ctype, p_idx, idx_num, ver_id, udk, series_pids, child_pids) in landed_children
-    {
-        let key = if ctype == "Season" {
-            (prov, ext, ctype, None, idx_num)
-        } else {
-            (prov, ext, ctype, p_idx, idx_num)
-        };
-        by_child
-            .entry(key)
-            .or_default()
-            .push((ver_id, udk, series_pids, child_pids));
+    let mut by_slot: HashMap<i64, Vec<MigrationTarget>> = HashMap::new();
+    for row in landed {
+        by_slot.entry(row.slot).or_default().push(row.target);
     }
+    Ok(by_slot)
+}
 
-    for (idx, r) in refs.iter().enumerate() {
-        if slot_states[idx] != RefSlotState::DeferredPending {
-            continue;
-        }
-        if let ResolvedMediaRef::DeferredProviderKey {
+impl ResolvedMediaRef {
+    fn promote_deferred(&self, hits: Option<&[MigrationTarget]>) -> Option<Cow<'_, Self>> {
+        let Self::DeferredProviderKey {
             media_type,
             lookup_providers,
             item_providers,
             parent_index_number,
             index_number,
             ..
-        } = r
-            && matches!(media_type.as_str(), "Season" | "Episode")
-            && !lookup_providers.is_empty()
-        {
-            let p_idx = if media_type == "Season" {
-                None
-            } else {
-                *parent_index_number
-            };
-            let mut saw_any = false;
-            let mut non_conflicting = Vec::new();
-            for (prov, ext) in lookup_providers {
-                let key = (
-                    prov.clone(),
-                    ext.clone(),
-                    media_type.clone(),
-                    p_idx,
-                    *index_number,
-                );
-                if let Some(hits) = by_child.get(&key) {
-                    for (ver_id, udk, series_pids, child_pids) in hits {
-                        saw_any = true;
-                        if !has_trusted_provider_conflict(lookup_providers, series_pids)
-                            && !has_trusted_provider_conflict(item_providers, child_pids)
-                        {
-                            non_conflicting.push((*ver_id, None, udk.as_str()));
-                        }
-                    }
-                }
-            }
-            if saw_any {
-                slot_states[idx] = match select_unambiguous_candidate(non_conflicting, None) {
-                    CandidateSelection::Unique(ver_id) => RefSlotState::DeferredPromoted(ver_id),
-                    CandidateSelection::Empty | CandidateSelection::Ambiguous => {
-                        RefSlotState::DeferredAmbiguous
-                    }
-                };
-            }
-        }
+        } = self
+        else {
+            return Some(Cow::Borrowed(self));
+        };
+        let Some(hits) = hits else {
+            return Some(Cow::Borrowed(self));
+        };
+        let series_providers = if matches!(media_type.as_str(), "Season" | "Episode") {
+            lookup_providers.clone()
+        } else {
+            Vec::new()
+        };
+        let eligible = hits.iter().filter(|hit| {
+            !has_trusted_provider_conflict(item_providers, &hit.provider_ids)
+                && (series_providers.is_empty()
+                    || hit
+                        .series_provider_ids
+                        .as_ref()
+                        .is_some_and(|ids| !has_trusted_provider_conflict(&series_providers, ids)))
+        });
+        let candidates = eligible.map(|hit| (hit.version_id, None, hit.user_data_key.as_str()));
+        let CandidateSelection::Unique(id) = select_unambiguous_candidate(candidates, None) else {
+            return None;
+        };
+        let target = hits.iter().find(|hit| hit.version_id == id)?;
+        Some(Cow::Owned(Self::local_target(
+            target.clone(),
+            media_type.clone(),
+            item_providers.clone(),
+            series_providers,
+            *parent_index_number,
+            *index_number,
+        )))
     }
-    Ok(())
+
+    fn lock_ids(&self) -> [Option<i64>; 2] {
+        let Self::LocalVersion {
+            version_id,
+            expected,
+        } = self
+        else {
+            return [None, None];
+        };
+        let parent = expected
+            .as_ref()
+            .and_then(|identity| identity.target.as_ref())
+            .and_then(|target| target.series_id);
+        [Some(*version_id), parent]
+    }
+
+    fn resolve_locked(
+        &self,
+        locked: &HashMap<i64, LockedVersionEntity>,
+    ) -> Option<ResolvedLockedKey> {
+        let (version_id, expected) = match self {
+            Self::DeferredProviderKey { canonical_key, .. } => {
+                return (!canonical_key.is_empty() && !is_entity_fallback_key(canonical_key)).then(
+                    || ResolvedLockedKey {
+                        data_key: canonical_key.clone(),
+                        is_deferred: true,
+                    },
+                );
+            }
+            Self::LocalVersion {
+                version_id,
+                expected,
+            } => (version_id, expected),
+        };
+        let live = locked.get(version_id)?;
+        let series = live.series_id.and_then(|id| locked.get(&id));
+        if let Some(identity) = expected
+            && !identity.matches_locked(*version_id, live, series)
+        {
+            return None;
+        }
+        Some(ResolvedLockedKey {
+            data_key: live.user_data_key.clone(),
+            is_deferred: false,
+        })
+    }
 }
 
-/// Resolves a slice of [`ResolvedMediaRef`] into live [`ResolvedLockedKey`]s
-/// inside an active transaction, preserving input order and strictly enforcing
-/// Tier 1d -> Tier 2a -> Tier 2c lock ordering.
+/// Resolve all imports through the same verification path. Include observed
+/// Series versions in the original sorted lock set so hierarchy verification
+/// never acquires a version lock after an entity lock. A changed series_id
+/// invalidates the snapshot even if its new parent was also in this batch.
 pub async fn resolve_media_refs_locked(
     tx: &mut Transaction<'_, Postgres>,
     refs: &[ResolvedMediaRef],
 ) -> AppResult<Vec<Option<ResolvedLockedKey>>> {
-    if refs.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Tier 1d: cross-library advisory locks for deferred external keys.
     lock_deferred_scopes(tx, refs).await?;
-
-    let mut slot_states: Vec<RefSlotState> = refs
+    let landed = deferred_candidates(tx, refs).await?;
+    let planned: Vec<_> = refs
         .iter()
-        .map(|r| match r {
-            ResolvedMediaRef::LocalVersion { version_id, .. } => RefSlotState::Local(*version_id),
-            ResolvedMediaRef::DeferredProviderKey { .. } => RefSlotState::DeferredPending,
-        })
+        .enumerate()
+        .map(|(slot, r)| r.promote_deferred(landed.get(&(slot as i64)).map(Vec::as_slice)))
         .collect();
-
-    // Re-check deferred external refs under Tier 1d lock before touching Tier 2.
-    recheck_deferred_direct_providers(tx, refs, &mut slot_states).await?;
-    recheck_deferred_tv_children(tx, refs, &mut slot_states).await?;
-
-    // Tier 2a -> Tier 2c: lock all local and promoted versions under `FOR SHARE`.
-    let version_ids: Vec<i64> = slot_states
+    let version_ids: Vec<_> = planned
         .iter()
-        .filter_map(|s| match s {
-            RefSlotState::Local(id) | RefSlotState::DeferredPromoted(id) => Some(*id),
-            RefSlotState::DeferredPending | RefSlotState::DeferredAmbiguous => None,
-        })
+        .flatten()
+        .flat_map(|r| r.lock_ids())
+        .flatten()
         .collect();
-    let locked_entities = resolve_locked_version_entities(tx, &version_ids).await?;
-
-    let mut out = Vec::with_capacity(refs.len());
-    for (idx, r) in refs.iter().enumerate() {
-        match slot_states[idx] {
-            RefSlotState::Local(ver_id) | RefSlotState::DeferredPromoted(ver_id) => {
-                let Some(live) = locked_entities.get(&ver_id) else {
-                    out.push(None);
-                    continue;
-                };
-                let identity_ok = match r {
-                    ResolvedMediaRef::LocalVersion {
-                        expected: Some(exp),
-                        ..
-                    } => {
-                        live.media_type.eq_ignore_ascii_case(&exp.media_type)
-                            && !has_trusted_provider_conflict(
-                                &exp.trusted_providers,
-                                &live.provider_ids,
-                            )
-                    }
-                    ResolvedMediaRef::DeferredProviderKey {
-                        media_type,
-                        item_providers,
-                        ..
-                    } => {
-                        live.media_type.eq_ignore_ascii_case(media_type)
-                            && !has_trusted_provider_conflict(item_providers, &live.provider_ids)
-                    }
-                    ResolvedMediaRef::LocalVersion { expected: None, .. } => true,
-                };
-                out.push(identity_ok.then(|| ResolvedLockedKey {
-                    data_key: live.user_data_key.clone(),
-                    is_deferred: false,
-                }));
-            }
-            RefSlotState::DeferredAmbiguous => out.push(None),
-            RefSlotState::DeferredPending => {
-                if let ResolvedMediaRef::DeferredProviderKey { canonical_key, .. } = r
-                    && !canonical_key.is_empty()
-                    && !is_entity_fallback_key(canonical_key)
-                {
-                    out.push(Some(ResolvedLockedKey {
-                        data_key: canonical_key.clone(),
-                        is_deferred: true,
-                    }));
-                } else {
-                    out.push(None);
-                }
-            }
-        }
-    }
-    Ok(out)
+    let locked = resolve_locked_version_entities(tx, &version_ids).await?;
+    Ok(planned
+        .into_iter()
+        .map(|reference| reference.and_then(|r| r.resolve_locked(&locked)))
+        .collect())
 }
 
 /// Merge `user_item_data`, `collection_items`, and `playlist_items` from `old_keys`
@@ -1139,6 +1160,8 @@ pub async fn merge_content_keys_in_tx(
         ) OR ({target_no_watch} AND {excluded_has_watch}))"
     );
 
+    // Break timestamp ties using the source count, before MAX over siblings
+    // replaces it with the aggregate. Newer resets still win by timestamp.
     let migrated_user_rows: Vec<(Uuid, String)> = sqlx::query_as(trusted_sql!(
         r#"WITH raw_mapping AS (
                SELECT old_key, new_key
@@ -1167,7 +1190,9 @@ pub async fn merge_content_keys_in_tx(
                WINDOW siblings AS (PARTITION BY user_id, new_key)
                 ORDER BY user_id, new_key,
                          COALESCE(playback_position_updated_at, last_played_date) DESC NULLS LAST,
-                         data_key
+                         (played OR playback_position_ticks > 0 OR play_count > 0) DESC,
+                         played DESC, playback_position_ticks DESC,
+                         locked_sources.play_count DESC, data_key COLLATE "C" ASC
            ),
            upserted AS (
                INSERT INTO user_item_data (
@@ -1503,6 +1528,60 @@ pub async fn merge_absorbed_entity_keys_into_target(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn trusted_identity_requires_overlap_without_contradictions() {
+        let ids = trusted_provider_pairs_from_json(&json!({"Tmdb": "100", "Imdb": "TT7"}));
+        for actual in [
+            json!({}),
+            json!({"Tvdb": "100"}),
+            json!({"Tmdb": "100", "Imdb": "tt999"}),
+        ] {
+            assert!(has_trusted_provider_conflict(&ids, &actual));
+        }
+        let enriched = json!({"IMDB": " tt7 ", "Tvdb": "200"});
+        assert!(!has_trusted_provider_conflict(&ids, &enriched));
+        assert!(!has_trusted_provider_conflict(&[], &enriched));
+    }
+
+    #[test]
+    fn episode_requires_source_coordinates_and_the_live_series() {
+        let expected = ExpectedMediaIdentity {
+            media_type: "Episode".into(),
+            trusted_providers: Vec::new(),
+            series_providers: vec![("tmdb".into(), "100".into())],
+            parent_index_number: Some(0),
+            index_number: Some(1),
+            target: None,
+        };
+        let mut episode = LockedVersionEntity {
+            id: 22,
+            user_data_key: "episode:tmdb:100:s0:e1".into(),
+            media_type: "Episode".into(),
+            provider_ids: json!({"TmdbSeries": "100"}),
+            series_id: Some(11),
+            parent_index_number: Some(0),
+            index_number: Some(1),
+        };
+        let mut series = LockedVersionEntity {
+            id: 10,
+            user_data_key: "series:tmdb:100".into(),
+            media_type: "Series".into(),
+            provider_ids: json!({"Tmdb": "100"}),
+            series_id: None,
+            parent_index_number: None,
+            index_number: None,
+        };
+        assert!(expected.matches_locked(23, &episode, Some(&series)));
+        episode.parent_index_number = Some(1);
+        assert!(!expected.matches_locked(23, &episode, Some(&series)));
+        episode.parent_index_number = Some(0);
+        episode.index_number = None;
+        assert!(!expected.matches_locked(23, &episode, Some(&series)));
+        episode.index_number = Some(1);
+        series.provider_ids = json!({"Imdb": "tt999"});
+        assert!(!expected.matches_locked(23, &episode, Some(&series)));
+    }
 
     #[test]
     fn movie_derives_tmdb_over_imdb_over_tvdb_with_aliases() {

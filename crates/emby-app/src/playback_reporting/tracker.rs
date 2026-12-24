@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use emby_core::error::AppResult;
 use emby_core::playback_reporting::{
     PLAYBACK_REPORTING_SETTING_KEY, PlaybackReportingConfig, PlaybackReportingEvent,
-    PlaybackReportingQueue,
+    PlaybackReportingQueue, STOPPED_PLAYBACK_TTL_SECS,
 };
 use emby_db::PgPool;
 use emby_db::repo::playback_reporting::{
@@ -19,17 +19,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-/// Sessions with no playback heartbeat (`Progress` / `Ping`) for longer than
-/// this threshold are finalized at their `last_seen_at` timestamp.
-pub const STALE_PLAYBACK_TIMEOUT_SECS: i64 = 120;
+pub use emby_core::playback_reporting::STALE_PLAYBACK_TIMEOUT_SECS;
 
 /// Minimum interval between periodic DB progress updates for an active stream.
 pub const PERIODIC_FLUSH_INTERVAL_SECS: i64 = 30;
-
-/// Retention window for recently stopped playback tombstones so delayed
-/// `Progress` heartbeats arriving right after `Stop` cannot lazily resurrect
-/// a completed session.
-const STOPPED_TOMBSTONE_TTL_SECS: i64 = 30;
 
 const STALE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const LIBRARY_ASSETS_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -360,7 +353,7 @@ impl Default for WorkerState {
 
 impl WorkerState {
     fn prune_tombstones(&mut self, now: DateTime<Utc>) {
-        let ttl = ChronoDuration::seconds(STOPPED_TOMBSTONE_TTL_SECS);
+        let ttl = ChronoDuration::seconds(STOPPED_PLAYBACK_TTL_SECS);
         self.recently_stopped
             .retain(|_, stopped_at| (now - *stopped_at) <= ttl);
     }
@@ -373,7 +366,7 @@ impl WorkerState {
         play_session_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> bool {
-        let ttl = ChronoDuration::seconds(STOPPED_TOMBSTONE_TTL_SECS);
+        let ttl = ChronoDuration::seconds(STOPPED_PLAYBACK_TTL_SECS);
         let key = TombstoneKey {
             session_id: session_id.to_string(),
             user_id,
@@ -383,28 +376,64 @@ impl WorkerState {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
         };
-        if let Some(stopped_at) = self.recently_stopped.get(&key)
-            && (now - *stopped_at) <= ttl
-        {
-            return true;
-        }
-        false
+        self.recently_stopped
+            .get(&key)
+            .is_some_and(|stopped_at| now - *stopped_at <= ttl)
     }
 
-    fn record_stopped(&mut self, tracker: &ActivePlaybackTracker, at: DateTime<Utc>) {
+    fn record_stopped(&mut self, tracker: &ActivePlaybackTracker, recorded_at: DateTime<Utc>) {
         if self.recently_stopped.len() >= 4096 {
-            self.prune_tombstones(at);
+            self.prune_tombstones(recorded_at);
         }
-        self.recently_stopped.insert(
-            TombstoneKey {
-                session_id: tracker.session_id.clone(),
-                user_id: tracker.user_id,
-                logical_item_id: tracker.logical_item_id,
-                play_session_id: tracker.play_session_id.clone(),
-            },
-            at,
-        );
+        // Index both the exact instance and reports that omit PlaySessionId.
+        // An explicit new ID only consults its own entry.
+        let mut key = TombstoneKey {
+            session_id: tracker.session_id.clone(),
+            user_id: tracker.user_id,
+            logical_item_id: tracker.logical_item_id,
+            play_session_id: None,
+        };
+        self.recently_stopped.insert(key.clone(), recorded_at);
+        if let Some(id) = &tracker.play_session_id {
+            key.play_session_id = Some(id.clone());
+            self.recently_stopped.insert(key, recorded_at);
+        }
     }
+
+    fn progress_action(
+        &self,
+        key: &TrackerKey,
+        logical_item_id: Option<i64>,
+        item_id: Option<i64>,
+        play_session_id: Option<&str>,
+        first_at: DateTime<Utc>,
+    ) -> ProgressAction {
+        let ps = play_session_id.map(str::trim).filter(|s| !s.is_empty());
+        let active = self.active.get(key).filter(|t| !t.is_stale_at(first_at));
+        if active.is_some_and(|t| t.matches_stop(logical_item_id, item_id, ps)) {
+            return ProgressAction::Continue;
+        }
+        // Progress-only clients can switch forward with a new explicit ID.
+        if active.is_some_and(|t| {
+            first_at < t.last_seen_at || ps.is_none() || ps == t.play_session_id.as_deref()
+        }) {
+            return ProgressAction::Ignore;
+        }
+        let (Some(logical), Some(physical)) = (logical_item_id.or(item_id), item_id) else {
+            return ProgressAction::Ignore;
+        };
+        if self.is_recently_stopped(&key.session_id, key.user_id, logical, ps, first_at) {
+            return ProgressAction::Ignore;
+        }
+        ProgressAction::Begin { logical, physical }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProgressAction {
+    Ignore,
+    Continue,
+    Begin { logical: i64, physical: i64 },
 }
 
 /// Spawns the dedicated single-writer Playback Reporting background worker.
@@ -530,7 +559,7 @@ async fn sweep_stale_and_dirty_trackers(
         for key in &stale_keys {
             if let Some(tracker) = ws.active.remove(key) {
                 settlements.push(settle_tracker(&tracker, tracker.last_seen_at, min_secs));
-                ws.record_stopped(&tracker, tracker.last_seen_at);
+                ws.record_stopped(&tracker, now);
             }
         }
         if let Err(err) = apply_settlements(pool, &settlements).await {
@@ -594,8 +623,9 @@ async fn finalize_all_trackers(
         .iter()
         .map(|t| settle_tracker(t, t.last_seen_at, min_secs))
         .collect();
+    let recorded_at = Utc::now();
     for t in &drained {
-        ws.record_stopped(t, t.last_seen_at);
+        ws.record_stopped(t, recorded_at);
     }
     if let Err(err) = apply_settlements(pool, &settlements).await {
         warn!(
@@ -613,12 +643,12 @@ async fn finalize_all_trackers(
 async fn start_new_tracker(
     pool: &PgPool,
     ws: &mut WorkerState,
-    key: TrackerKey,
+    key: &TrackerKey,
     logical_item_id: i64,
     item_id: i64,
     play_session_id: Option<String>,
     play_method: Option<String>,
-    is_paused: bool,
+    is_paused: Option<bool>,
     client_name: Option<String>,
     device_id: String,
     device_name: Option<String>,
@@ -702,9 +732,9 @@ async fn start_new_tracker(
                 normalized_ps,
                 effective_method,
                 occurred_at,
-                is_paused,
+                is_paused.unwrap_or(false),
             );
-            ws.active.insert(key, tracker);
+            ws.active.insert(key.clone(), tracker);
         }
         Err(err) => {
             warn!(%item_id, error = %err, "Failed to insert playback activity row");
@@ -717,13 +747,14 @@ async fn settle_and_remove_one(
     ws: &mut WorkerState,
     key: &TrackerKey,
     end: DateTime<Utc>,
+    recorded_at: DateTime<Utc>,
     min_secs: i32,
 ) {
     let Some(tracker) = ws.active.remove(key) else {
         return;
     };
     let settlement = settle_tracker(&tracker, end, min_secs);
-    ws.record_stopped(&tracker, end);
+    ws.record_stopped(&tracker, recorded_at);
     if let Err(err) = apply_settlements(pool, std::slice::from_ref(&settlement)).await {
         warn!(error = %err, "Failed to settle playback tracker; queuing final settlement for retry");
         ws.pending_settlements.push(settlement);
@@ -789,6 +820,7 @@ async fn handle_ping(
     ws: &mut WorkerState,
     session_id: &str,
     play_session_id: &str,
+    first_occurred_at: DateTime<Utc>,
     occurred_at: DateTime<Utc>,
 ) {
     let ps = play_session_id.trim();
@@ -800,24 +832,20 @@ async fn handle_ping(
         .iter()
         .find(|(_, t)| t.session_id == session_id && t.play_session_id.as_deref() == Some(ps))
         .map(|(k, _)| k.clone());
-    if let Some(key) = matching_key {
-        let stale = ws
-            .active
-            .get(&key)
-            .is_some_and(|t| t.is_stale_at(occurred_at));
-        if stale {
-            let end = ws
-                .active
-                .get(&key)
-                .map(|t| t.last_seen_at)
-                .unwrap_or(occurred_at);
-            let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-            settle_and_remove_one(pool, ws, &key, end, min_secs).await;
-        } else if let Some(tracker) = ws.active.get_mut(&key) {
-            let _ = tracker.apply_heartbeat(occurred_at, None, None);
-            flush_tracker_if_due(pool, ws, &key, false).await;
-        }
+    let Some(key) = matching_key else {
+        return;
+    };
+    let Some(tracker) = ws.active.get_mut(&key) else {
+        return;
+    };
+    if tracker.is_stale_at(first_occurred_at) {
+        let end = tracker.last_seen_at;
+        let min_secs = pr_state.get_config().await.effective_min_duration_secs();
+        settle_and_remove_one(pool, ws, &key, end, first_occurred_at, min_secs).await;
+        return;
     }
+    tracker.apply_heartbeat(occurred_at, None, None);
+    flush_tracker_if_due(pool, ws, &key, false).await;
 }
 
 async fn handle_event(
@@ -839,6 +867,7 @@ async fn handle_event(
         PlaybackReportingEvent::Ping {
             session_id,
             play_session_id,
+            first_occurred_at,
             occurred_at,
         } => {
             handle_ping(
@@ -847,6 +876,7 @@ async fn handle_event(
                 ws,
                 &session_id,
                 &play_session_id,
+                first_occurred_at,
                 occurred_at,
             )
             .await;
@@ -874,42 +904,28 @@ async fn handle_event(
             };
             let min_secs = pr_state.get_config().await.effective_min_duration_secs();
 
-            // Check any existing tracker on this `(session_id, user_id)`.
-            if let Some(existing) = ws.active.get(&key) {
-                let is_stale = existing.is_stale_at(occurred_at);
-                let same_instance = !is_stale
-                    && existing.matches_instance(
-                        logical_item_id,
-                        Some(item_id),
-                        play_session_id.as_deref(),
-                    );
-                if same_instance {
-                    // Idempotent duplicate Start for the same playback instance:
-                    // preserve original `started_at` & `row_id`.
-                    let mut changed = false;
-                    if let Some(tracker) = ws.active.get_mut(&key) {
-                        tracker.bind_play_session_id(play_session_id.as_deref());
-                        changed = tracker.apply_heartbeat(
-                            occurred_at,
-                            Some(is_paused),
-                            play_method.as_deref(),
-                        );
-                    }
-                    if changed {
-                        flush_tracker_if_due(pool, ws, &key, true).await;
-                    }
-                    return;
-                }
-                // Stale, switched item, or explicit new `play_session_id`:
-                // settle the previous tracker at its `last_seen_at` first.
-                let end = existing.last_seen_at;
-                settle_and_remove_one(pool, ws, &key, end, min_secs).await;
+            if let Some(tracker) = ws.active.get_mut(&key)
+                && !tracker.is_stale_at(occurred_at)
+                && tracker.matches_instance(
+                    logical_item_id,
+                    Some(item_id),
+                    play_session_id.as_deref(),
+                )
+            {
+                tracker.bind_play_session_id(play_session_id.as_deref());
+                let changed =
+                    tracker.apply_heartbeat(occurred_at, is_paused, play_method.as_deref());
+                flush_tracker_if_due(pool, ws, &key, changed).await;
+                return;
+            }
+            if let Some(end) = ws.active.get(&key).map(|tracker| tracker.last_seen_at) {
+                settle_and_remove_one(pool, ws, &key, end, occurred_at, min_secs).await;
             }
 
             start_new_tracker(
                 pool,
                 ws,
-                key,
+                &key,
                 logical_item_id,
                 item_id,
                 play_session_id,
@@ -935,104 +951,66 @@ async fn handle_event(
             device_id,
             device_name,
             remote_address,
+            first_occurred_at,
             occurred_at,
         } => {
             if !ws.enabled || user_id.is_nil() {
                 return;
             }
             let key = TrackerKey {
-                session_id: session_id.clone(),
+                session_id,
                 user_id,
             };
-            let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-
-            // Synchronously settle stale tracker BEFORE processing the incoming
-            // heartbeat so a disconnect gap > 120s is never counted as watched.
-            if let Some(existing) = ws.active.get(&key)
-                && existing.is_stale_at(occurred_at)
-            {
-                let end = existing.last_seen_at;
-                settle_and_remove_one(pool, ws, &key, end, min_secs).await;
-            }
-
-            let effective_logical = logical_item_id.or(item_id);
-            if let Some(existing) = ws.active.get(&key) {
-                let matches = match effective_logical {
-                    Some(wanted) => {
-                        existing.matches_instance(wanted, item_id, play_session_id.as_deref())
-                    }
-                    None => existing.matches_stop(None, None, play_session_id.as_deref()),
-                };
-                if matches {
-                    let mut significant = false;
-                    if let Some(tracker) = ws.active.get_mut(&key) {
-                        tracker.bind_play_session_id(play_session_id.as_deref());
-                        significant =
-                            tracker.apply_heartbeat(occurred_at, is_paused, play_method.as_deref());
-                    }
-                    flush_tracker_if_due(pool, ws, &key, significant).await;
-                    return;
-                }
-                // Support Progress-only clients switching to a new item/play_session
-                // without sending Stop/Start: only switch forward in time when
-                // the incoming instance carries a new non-empty PlaySessionId
-                // and is not in the recent stopped tombstone table.
-                let incoming_ps = play_session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let is_distinct_ps =
-                    incoming_ps.is_some_and(|ps| existing.play_session_id.as_deref() != Some(ps));
-                let can_switch = is_distinct_ps
-                    && occurred_at >= existing.last_seen_at
-                    && item_id.is_some()
-                    && effective_logical.is_some_and(|logical| {
-                        !ws.is_recently_stopped(
-                            &session_id,
-                            user_id,
-                            logical,
-                            incoming_ps,
-                            occurred_at,
-                        )
-                    });
-                if !can_switch {
-                    // Delayed progress for a different / previously stopped item; ignore.
-                    return;
-                }
-                let end = existing.last_seen_at;
-                settle_and_remove_one(pool, ws, &key, end, min_secs).await;
-            }
-
-            // Lazy-start on Progress only if we know the item AND this exact
-            // instance was NOT stopped within the recent tombstone window.
-            let (Some(logical_id), Some(phys_id)) = (effective_logical, item_id) else {
-                return;
-            };
-            if ws.is_recently_stopped(
-                &session_id,
-                user_id,
-                logical_id,
+            // Test continuity at the first sample, then advance to the last.
+            // An interval can end more than 120s after the previous event.
+            let action = ws.progress_action(
+                &key,
+                logical_item_id,
+                item_id,
                 play_session_id.as_deref(),
-                occurred_at,
-            ) {
-                return;
+                first_occurred_at,
+            );
+            match action {
+                ProgressAction::Ignore => {}
+                ProgressAction::Continue => {
+                    let Some(tracker) = ws.active.get_mut(&key) else {
+                        return;
+                    };
+                    tracker.bind_play_session_id(play_session_id.as_deref());
+                    let changed =
+                        tracker.apply_heartbeat(occurred_at, is_paused, play_method.as_deref());
+                    flush_tracker_if_due(pool, ws, &key, changed).await;
+                }
+                ProgressAction::Begin { logical, physical } => {
+                    if let Some(end) = ws.active.get(&key).map(|tracker| tracker.last_seen_at) {
+                        let min_secs = pr_state.get_config().await.effective_min_duration_secs();
+                        settle_and_remove_one(pool, ws, &key, end, first_occurred_at, min_secs)
+                            .await;
+                    }
+                    start_new_tracker(
+                        pool,
+                        ws,
+                        &key,
+                        logical,
+                        physical,
+                        play_session_id,
+                        play_method,
+                        is_paused,
+                        client_name,
+                        device_id,
+                        device_name,
+                        remote_address,
+                        first_occurred_at,
+                    )
+                    .await;
+                    if occurred_at > first_occurred_at
+                        && let Some(tracker) = ws.active.get_mut(&key)
+                    {
+                        tracker.apply_heartbeat(occurred_at, None, None);
+                        flush_tracker_if_due(pool, ws, &key, false).await;
+                    }
+                }
             }
-            start_new_tracker(
-                pool,
-                ws,
-                key,
-                logical_id,
-                phys_id,
-                play_session_id,
-                play_method,
-                is_paused.unwrap_or(false),
-                client_name,
-                device_id,
-                device_name,
-                remote_address,
-                occurred_at,
-            )
-            .await;
         }
         PlaybackReportingEvent::Stop {
             session_id,
@@ -1050,7 +1028,7 @@ async fn handle_event(
                 user_id,
             };
             let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-            let Some(existing) = ws.active.get(&key) else {
+            let Some(existing) = ws.active.get_mut(&key) else {
                 return;
             };
             if !existing.matches_stop(logical_item_id, item_id, play_session_id.as_deref()) {
@@ -1058,12 +1036,13 @@ async fn handle_event(
                 // active playback on this session.
                 return;
             }
+            existing.bind_play_session_id(play_session_id.as_deref());
             let end = if existing.is_stale_at(occurred_at) {
                 existing.last_seen_at
             } else {
                 occurred_at.max(existing.last_seen_at)
             };
-            settle_and_remove_one(pool, ws, &key, end, min_secs).await;
+            settle_and_remove_one(pool, ws, &key, end, occurred_at, min_secs).await;
         }
     }
 }
@@ -1252,6 +1231,105 @@ mod tests {
             item_b,
             Some("ps-b"),
             t0 + ChronoDuration::seconds(40)
+        ));
+    }
+
+    #[test]
+    fn transition_time_protects_next_item_even_after_a_long_idle_period() {
+        let start = Utc::now();
+        let at = |secs| start + ChronoDuration::seconds(secs);
+        let key = TrackerKey {
+            session_id: "session".into(),
+            user_id: Uuid::new_v4(),
+        };
+        let mut ws = WorkerState::default();
+        let mut a = ActivePlaybackTracker::new(
+            1,
+            key.session_id.clone(),
+            key.user_id,
+            101,
+            101,
+            None,
+            "DirectPlay".into(),
+            start,
+            false,
+        );
+        a.apply_heartbeat(at(20), None, None);
+        a.bind_play_session_id(Some("a"));
+        assert!(matches!(
+            settle_tracker(&a, a.last_seen_at, 15),
+            Settlement::Update(1, 20, 0, _, _)
+        ));
+        ws.record_stopped(&a, at(80));
+        for id in [None, Some("a")] {
+            assert_eq!(
+                ws.progress_action(&key, Some(101), Some(101), id, at(81)),
+                ProgressAction::Ignore
+            );
+        }
+        assert!(matches!(
+            ws.progress_action(&key, Some(101), Some(101), Some("new"), at(81)),
+            ProgressAction::Begin { .. }
+        ));
+
+        let b = ActivePlaybackTracker::new(
+            2,
+            key.session_id.clone(),
+            key.user_id,
+            102,
+            102,
+            Some("b".into()),
+            "DirectPlay".into(),
+            at(80),
+            false,
+        );
+        ws.active.insert(key.clone(), b);
+        assert_eq!(
+            ws.progress_action(&key, Some(101), Some(101), Some("a"), at(81)),
+            ProgressAction::Ignore
+        );
+        assert_eq!(
+            ws.progress_action(&key, None, None, Some("b"), at(81)),
+            ProgressAction::Continue
+        );
+    }
+
+    #[test]
+    fn coalesced_progress_advances_from_the_first_sample_without_false_staleness() {
+        let start = Utc::now();
+        let at = |secs| start + ChronoDuration::seconds(secs);
+        let key = TrackerKey {
+            session_id: "session".into(),
+            user_id: Uuid::new_v4(),
+        };
+        let mut ws = WorkerState::default();
+        let mut tracker = ActivePlaybackTracker::new(
+            1,
+            key.session_id.clone(),
+            key.user_id,
+            101,
+            101,
+            Some("a".into()),
+            "DirectPlay".into(),
+            start,
+            false,
+        );
+        tracker.apply_heartbeat(at(15), None, None);
+        assert!(matches!(
+            settle_tracker(&tracker, tracker.last_seen_at, 15),
+            Settlement::Update(1, 15, 0, _, _)
+        ));
+        ws.active.insert(key.clone(), tracker);
+        assert_eq!(
+            ws.progress_action(&key, Some(101), Some(101), Some("a"), at(115)),
+            ProgressAction::Continue
+        );
+        let active = ws.active.get_mut(&key).unwrap();
+        active.apply_heartbeat(at(220), None, None);
+        assert_eq!(active.snapshot_at(active.last_seen_at), (220, 0));
+        assert!(matches!(
+            ws.progress_action(&key, Some(101), Some(101), Some("a"), at(341)),
+            ProgressAction::Begin { .. }
         ));
     }
 }

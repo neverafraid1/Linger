@@ -2585,6 +2585,38 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
     .unwrap();
     assert_eq!(local_ep_key, format!("episode:tmdb:{series_tmdb}:s1:e1"));
 
+    // A local match that lands after initial resolution must bind to the
+    // selected local key, and still satisfy the source coordinates.
+    use emby_db::repo::user_data_key::{
+        ResolvedLockedKey, ResolvedMediaRef, resolve_media_refs_locked,
+    };
+    let direct = |number| ResolvedMediaRef::DeferredProviderKey {
+        canonical_key: format!("episode:tmdb_id:{ep_tmdb}"),
+        media_type: "Episode".into(),
+        lookup_providers: vec![],
+        item_providers: vec![("tmdb".into(), ep_tmdb.clone())],
+        parent_index_number: Some(1),
+        index_number: Some(number),
+    };
+    let by_series = ResolvedMediaRef::DeferredProviderKey {
+        canonical_key: local_ep_key.clone(),
+        media_type: "Episode".into(),
+        lookup_providers: vec![("tmdb".into(), series_tmdb.clone())],
+        item_providers: vec![],
+        parent_index_number: Some(1),
+        index_number: Some(1),
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let resolved = resolve_media_refs_locked(&mut tx, &[direct(1), direct(2), by_series])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let local = Some(ResolvedLockedKey {
+        data_key: local_ep_key.clone(),
+        is_deferred: false,
+    });
+    assert_eq!(resolved, vec![local.clone(), None, local]);
+
     // Source Emby returns this Episode WITHOUT `SeriesId`, carrying only its own Episode Tmdb ID.
     let srv_id = format!("src-direp-srv-{suffix}");
     let src_uid = format!("src-direp-u-{suffix}");
@@ -4569,4 +4601,349 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     release_image_stall.notify_waiters();
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+mod verified_playback {
+    use super::*;
+    use crate::common::{empty_media_insert, insert_test_library, insert_test_series_and_episodes};
+    use chrono::DateTime;
+    use emby_db::PgPool;
+    use emby_db::repo::{
+        items, playstate,
+        user_data_key::{self, ResolvedMediaRef},
+    };
+
+    async fn fixture() -> (TestApp, PgPool, Uuid) {
+        let app = TestApp::spawn().await;
+        let pool = test_pool().await;
+        let name = format!("migration_watch_{}", Uuid::new_v4().simple());
+        let user = emby_db::repo::users::insert(&pool, &name, "", &json!({}), &json!({}))
+            .await
+            .unwrap();
+        (app, pool, user)
+    }
+
+    async fn movie(pool: &PgPool, tmdb: &str) -> i64 {
+        let name = format!("MigrationMovie_{}", Uuid::new_v4().simple());
+        let library = insert_test_library(pool, &name, "movies").await;
+        let mut row = empty_media_insert(name.clone(), "Movie", library);
+        row.path = Some(format!("/media/{name}.mkv"));
+        row.provider_ids = json!({"Tmdb": tmdb});
+        items::insert(pool, &row).await.unwrap()
+    }
+
+    fn watch(media_ref: ResolvedMediaRef) -> playstate::ImportedUserItemData {
+        playstate::ImportedUserItemData {
+            media_ref,
+            played: true,
+            play_count: 3,
+            playback_position_ticks: 0,
+            is_favorite: false,
+            last_played_date: None,
+            rating: None,
+            hide_from_resume: None,
+        }
+    }
+
+    async fn assert_rejected(pool: &PgPool, user: Uuid, reference: &ResolvedMediaRef) {
+        let batch = [watch(reference.clone())];
+        let stats = playstate::merge_imported_user_data_batch(pool, user, &batch)
+            .await
+            .unwrap();
+        assert_eq!((stats.merged, stats.skipped, stats.deferred), (0, 1, 0));
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_item_data WHERE user_id = $1")
+                .bind(user)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 18"]
+    async fn test_emby_migration_rejects_disjoint_providers_and_changed_canonical_keys() {
+        let (_app, pool, user) = fixture().await;
+        let tmdb = unique_tmdb().to_string();
+        let id = movie(&pool, &tmdb).await;
+        let targets = user_data_key::migration_targets_for_versions(&pool, &[id])
+            .await
+            .unwrap();
+        assert_eq!(targets[&id].user_data_key, format!("movie:tmdb:{tmdb}"));
+        let providers = vec![("tmdb".to_owned(), tmdb.clone())];
+        let pinned = ResolvedMediaRef::local_target(
+            targets[&id].clone(),
+            "Movie".into(),
+            providers.clone(),
+            vec![],
+            None,
+            None,
+        );
+
+        // Re-identification keeps the version addressable under an unrelated IMDb ID.
+        let imdb = format!("tt{}", unique_tmdb());
+        sqlx::query(
+            "UPDATE media_entities SET provider_ids = $2, user_data_key = $3
+             WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
+        )
+        .bind(id)
+        .bind(json!({"Imdb": imdb}))
+        .bind(format!("movie:imdb:{imdb}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let checked = ResolvedMediaRef::local_checked(id, "Movie", providers);
+        assert_rejected(&pool, user, &checked).await;
+        assert_rejected(&pool, user, &pinned).await;
+
+        // Even a matching provider cannot authorize a different canonical key.
+        sqlx::query(
+            "UPDATE media_entities SET provider_ids = $2
+             WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
+        )
+        .bind(id)
+        .bind(json!({"Tmdb": tmdb, "Imdb": imdb}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_rejected(&pool, user, &pinned).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 18"]
+    async fn test_emby_migration_rechecks_episode_coordinates_and_parent_series() {
+        let (_app, pool, user) = fixture().await;
+        let name = format!("Show_{}", Uuid::new_v4().simple());
+        let library = insert_test_library(&pool, &name, "tvshows").await;
+        let tmdb = unique_tmdb();
+        let (series, episodes) = insert_test_series_and_episodes(
+            &pool,
+            library,
+            &name,
+            tmdb,
+            10_000_000_000,
+            &[(0, 1, "Special")],
+        )
+        .await;
+        let id = episodes[0];
+        let targets = user_data_key::migration_targets_for_versions(&pool, &[id])
+            .await
+            .unwrap();
+        let reference = ResolvedMediaRef::local_target(
+            targets[&id].clone(),
+            "Episode".into(),
+            vec![],
+            vec![("tmdb".into(), tmdb.to_string())],
+            Some(0),
+            Some(1),
+        );
+
+        // Leave the child's stored key untouched to test independent hierarchy checks.
+        for (season, episode) in [(1, 1), (0, 2), (0, 1)] {
+            sqlx::query(
+                "UPDATE media_entities SET parent_index_number = $2, index_number = $3
+                 WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
+            )
+            .bind(id)
+            .bind(season)
+            .bind(episode)
+            .execute(&pool)
+            .await
+            .unwrap();
+            if (season, episode) != (0, 1) {
+                assert_rejected(&pool, user, &reference).await;
+            }
+        }
+        sqlx::query(
+            "UPDATE media_entities SET provider_ids = $2
+             WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
+        )
+        .bind(series)
+        .bind(json!({"Imdb": "tt999"}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_rejected(&pool, user, &reference).await;
+
+        sqlx::query(
+            "UPDATE media_entities SET provider_ids = $2
+             WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
+        )
+        .bind(series)
+        .bind(json!({"Tmdb": tmdb.to_string(), "Imdb": "tt999"}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stats = playstate::merge_imported_user_data_batch(&pool, user, &[watch(reference)])
+            .await
+            .unwrap();
+        assert_eq!((stats.merged, stats.skipped), (1, 0));
+        assert!(
+            playstate::get(&pool, user, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .played
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 18"]
+    async fn test_emby_migration_alias_promotion_preserves_undated_watch_and_favorite() {
+        let (_app, pool, user) = fixture().await;
+        let key = format!("movie:tmdb:{}", unique_tmdb());
+        // A synthetic inactive entity key sorts before the IMDb alias.
+        let old = [
+            format!("entity:9{}", unique_tmdb()),
+            format!("movie:imdb:tt{}", unique_tmdb()),
+        ];
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO user_item_data (user_id, data_key, played, play_count, is_favorite)
+             VALUES ($1, $2, FALSE, 0, TRUE), ($1, $3, TRUE, 3, FALSE)",
+        )
+        .bind(user)
+        .bind(&old[0])
+        .bind(&old[1])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        user_data_key::merge_content_keys_in_tx(&mut tx, &old, &[key.clone(), key.clone()])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let rows: Vec<(String, bool, i32, bool)> = sqlx::query_as(
+            "SELECT data_key, played, play_count, is_favorite
+             FROM user_item_data WHERE user_id = $1",
+        )
+        .bind(user)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![(key, true, 3, true)]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 18"]
+    async fn test_emby_migration_alias_ties_use_source_count_and_newer_reset_wins() {
+        let (_app, pool, user) = fixture().await;
+        let suffix = Uuid::new_v4().simple().to_string();
+        let old = ["a", "b", "c", "d"].map(|id| format!("movie:imdb:tt{suffix}{id}"));
+        let watched = format!("movie:tmdb:{suffix}1");
+        let reset = format!("movie:tmdb:{suffix}2");
+        let new = [watched.clone(), watched.clone(), reset.clone(), reset];
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO user_item_data
+                (user_id, data_key, played, play_count, hide_from_resume,
+                 last_played_date, playback_position_updated_at)
+             VALUES ($1, $2, TRUE, 1, FALSE, NOW(), NOW()),
+                    ($1, $3, TRUE, 3, TRUE, NOW(), NOW()),
+                    ($1, $4, TRUE, 7, TRUE, NOW() - INTERVAL '1 day', NULL),
+                    ($1, $5, FALSE, 0, FALSE, NULL, NOW())",
+        )
+        .bind(user)
+        .bind(&old[0])
+        .bind(&old[1])
+        .bind(&old[2])
+        .bind(&old[3])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        user_data_key::merge_content_keys_in_tx(&mut tx, &old, &new)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let row: (i32, bool) = sqlx::query_as(
+            "SELECT play_count, hide_from_resume FROM user_item_data
+             WHERE user_id = $1 AND data_key = $2",
+        )
+        .bind(user)
+        .bind(watched)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (3, true));
+        reset_watermark(&pool, user).await;
+    }
+
+    async fn reset_watermark(pool: &PgPool, user: Uuid) -> DateTime<Utc> {
+        sqlx::query_scalar(
+            "SELECT playback_position_updated_at FROM user_item_data
+             WHERE user_id = $1 AND NOT played AND play_count = 0
+               AND playback_position_ticks = 0 AND last_played_date IS NULL
+               AND NOT hide_from_resume",
+        )
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 18"]
+    async fn test_emby_migration_delayed_start_and_progress_cannot_undo_reset() {
+        let (_app, pool, user) = fixture().await;
+        let id = movie(&pool, &unique_tmdb().to_string()).await;
+        playstate::mark_unplayed(&pool, user, id).await.unwrap();
+        let t30 = reset_watermark(&pool, user).await;
+        let t10 = t30 - ChronoDuration::seconds(20);
+        let t20 = t30 - ChronoDuration::seconds(10);
+        playstate::record_playback_started(&pool, user, id, t10)
+            .await
+            .unwrap();
+        assert_eq!(reset_watermark(&pool, user).await, t30);
+        playstate::record_playback_progress(&pool, user, id, 500_000_000, None, None, t20)
+            .await
+            .unwrap();
+        assert_eq!(reset_watermark(&pool, user).await, t30);
+
+        // Concurrent starts on an active watch still count in either arrival order.
+        let t50 = t30 + ChronoDuration::seconds(20);
+        for time in [t50, t30 + ChronoDuration::seconds(10)] {
+            playstate::record_playback_started(&pool, user, id, time)
+                .await
+                .unwrap();
+        }
+        let row: (i32, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+            "SELECT play_count, last_played_date, playback_position_updated_at
+             FROM user_item_data WHERE user_id = $1",
+        )
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (2, t50, t50));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 18"]
+    async fn test_emby_migration_direct_zero_count_reset_blocks_older_watch() {
+        let (_app, pool, user) = fixture().await;
+        let id = movie(&pool, &unique_tmdb().to_string()).await;
+        let old = Utc::now() - ChronoDuration::days(1);
+        playstate::record_playback_started(&pool, user, id, old)
+            .await
+            .unwrap();
+        playstate::set_hide_from_resume(&pool, user, id, true)
+            .await
+            .unwrap();
+        playstate::update_from_user_data(&pool, user, id, 0, false, None)
+            .await
+            .unwrap();
+        let partial = playstate::get(&pool, user, id).await.unwrap().unwrap();
+        assert_eq!(partial.play_count, 1);
+        assert!(partial.last_played_date.is_some());
+        playstate::update_from_user_data(&pool, user, id, 0, false, Some(0))
+            .await
+            .unwrap();
+        let reset = reset_watermark(&pool, user).await;
+        assert!(reset > old);
+        let mut imported = watch(ResolvedMediaRef::local(id));
+        imported.last_played_date = Some(old);
+        playstate::merge_imported_user_data_batch(&pool, user, &[imported])
+            .await
+            .unwrap();
+        assert_eq!(reset_watermark(&pool, user).await, reset);
+    }
 }
