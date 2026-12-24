@@ -12,7 +12,7 @@ use emby_db::{
 use emby_dto::admin::PosterizarrWsStatus as Status;
 use emby_metadata::{
     posterizarr::{http_client, read_asset},
-    scraper::{ScrapeOptions, posterizarr_enabled},
+    scraper::ScrapeOptions,
 };
 use emby_scanner::provider_ids::{extract_provider_ids_from_text, strip_provider_id_tags};
 use futures_util::{SinkExt, StreamExt};
@@ -144,7 +144,11 @@ impl Event {
         }
         let (item, kind) = self.target(&lib.r#type)?;
         let opts = ScrapeOptions::from_library_options(&lib.options, item);
-        (posterizarr_enabled(&lib.options, item) && opts.image_limit(kind) > 0)
+        (opts
+            .image_fetcher_order
+            .iter()
+            .any(|source| source.eq_ignore_ascii_case("Posterizarr"))
+            && opts.image_limit(kind) > 0)
             .then_some((item, kind))
     }
 }

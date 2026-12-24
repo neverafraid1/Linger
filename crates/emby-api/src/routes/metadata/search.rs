@@ -98,6 +98,7 @@ pub(super) async fn search_remote(
                 external_id: tmdb_id.to_string(),
                 name: meta.title.unwrap_or_default(),
                 original_name: meta.original_title,
+                alternate_names: Vec::new(),
                 year: meta.year,
                 premiere_date: meta.premiere_date,
                 overview: meta.overview,
@@ -467,7 +468,8 @@ pub(super) async fn apply_search_result(
         .and_then(|v| v.as_i64())
         .and_then(|year| i32::try_from(year).ok())
         .or(row.production_year);
-    let (lib_opts, provider_cfg) = refresh_library_config(&state, row.library_id).await?;
+    let (lib_opts, mut provider_cfg) = refresh_library_config(&state, row.library_id).await?;
+    provider_cfg.providers = provider_cfg.providers.without_response_cache();
     let mut scrape_opts = scrape_options_from_library_options(&lib_opts, &item_type);
     scrape_opts.read_local_metadata = false;
     scrape_opts

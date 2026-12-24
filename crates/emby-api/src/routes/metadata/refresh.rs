@@ -27,7 +27,10 @@ pub(super) async fn refresh_item_metadata(
         // caller's query and its refresh request as a successful no-op.
         return Ok(StatusCode::NO_CONTENT);
     };
-    let (lib_opts, provider_cfg) = refresh_library_config(&state, row.library_id).await?;
+    let (lib_opts, mut provider_cfg) = refresh_library_config(&state, row.library_id).await?;
+    if replace_metadata || replace_images {
+        provider_cfg.providers = provider_cfg.providers.without_response_cache();
+    }
     let name = row.name.clone();
     // Emby's clients commonly omit `Recursive` when refreshing a show from
     // its details screen.  A series refresh is expected to refresh its

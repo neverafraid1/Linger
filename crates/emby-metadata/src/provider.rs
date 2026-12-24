@@ -167,6 +167,7 @@ pub(crate) struct ProviderHttp {
     cache: Arc<ProviderResponseCache>,
     pub(crate) rate_limiter: Arc<ProviderRateLimiter>,
     pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
+    pub(crate) bypass_cache: bool,
 }
 
 impl ProviderHttp {
@@ -184,6 +185,7 @@ impl ProviderHttp {
             client: metadata_http_client(proxy_url, name),
             rate_limiter: Arc::new(ProviderRateLimiter::new(max_concurrent, min_interval)),
             cancel_rx: None,
+            bypass_cache: false,
         }
     }
 
@@ -296,7 +298,7 @@ pub(crate) fn provider_year(year: Option<&str>, date: Option<&str>) -> Option<i3
 }
 
 pub(crate) fn normalized_search_key(value: &str) -> String {
-    value
+    emby_core::chinese::normalize_simplified(value)
         .replace('：', ":")
         .nfd()
         .filter(|ch| !is_combining_mark(*ch))
@@ -409,6 +411,7 @@ pub(crate) fn score_search_result(
         result.original_name.as_deref().unwrap_or_default(),
     ]
     .into_iter()
+    .chain(result.alternate_names.iter().map(String::as_str))
     .map(|name| title_score(&key, &normalized_search_key(name)))
     .max()
     .unwrap_or_default();
@@ -448,12 +451,13 @@ pub struct MetadataSearchQuery {
 }
 
 /// A search result from a metadata provider.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MetadataSearchResult {
     pub provider_name: String,
     pub external_id: String,
     pub name: String,
     pub original_name: Option<String>,
+    pub alternate_names: Vec<String>,
     pub year: Option<i32>,
     pub premiere_date: Option<String>,
     pub overview: Option<String>,
@@ -661,6 +665,7 @@ mod tests {
                     name: name.into(),
                     year,
                     original_name: None,
+                    alternate_names: Vec::new(),
                     provider_name: "test".into(),
                     external_id: "1".into(),
                     premiere_date: None,
@@ -679,6 +684,27 @@ mod tests {
             assert!(score(title, Some(2010)) < MIN_AUTO_MATCH_SCORE);
         }
         assert!(score("Inception", Some(1980)) < MIN_AUTO_MATCH_SCORE);
+    }
+
+    #[test]
+    fn search_scoring_normalizes_traditional_chinese_and_alternate_names() {
+        assert_eq!(normalized_search_key("進擊的巨人"), "进击的巨人");
+        assert_eq!(normalized_search_key("全面啟動"), "全面启动");
+        let query = MetadataSearchQuery {
+            name: "全面启动".into(),
+            year: Some(2010),
+            ..Default::default()
+        };
+        let result = MetadataSearchResult {
+            provider_name: "TheMovieDb".into(),
+            external_id: "27205".into(),
+            name: "盗梦空间".into(),
+            original_name: Some("Inception".into()),
+            alternate_names: vec!["全面啟動".into()],
+            year: Some(2010),
+            ..Default::default()
+        };
+        assert!(score_search_result(&query, &result) >= MIN_AUTO_MATCH_SCORE);
     }
 
     #[test]

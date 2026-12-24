@@ -117,37 +117,41 @@ pub fn is_release_year(year: i32) -> bool {
     (1900..=chrono::Utc::now().year() + 2).contains(&year)
 }
 
-fn strip_release_group(title: &str) -> &str {
+fn strip_release_group(title: &str, has_technical_marker: bool) -> &str {
     let Some((base, group)) = title.rsplit_once('-') else {
         return title;
     };
     let group = group.trim();
-    let loud = group.len() >= 3
+    let loud = has_technical_marker
+        && group.len() >= 3
         && group
             .bytes()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-    let after_codec = base.rsplit([' ', '.', '_']).next().is_some_and(|part| {
-        matches!(
-            part.to_ascii_lowercase().as_str(),
-            "x264"
-                | "x265"
-                | "h264"
-                | "h265"
-                | "hevc"
-                | "avc"
-                | "aac"
-                | "dts"
-                | "flac"
-                | "remux"
-                | "bluray"
-                | "webrip"
-                | "hdr"
-                | "hdr10"
-                | "dv"
-                | "atmos"
-                | "web-dl"
-        )
-    });
+    let base_lower = base.to_ascii_lowercase();
+    let after_codec = base_lower.ends_with("h.264")
+        || base_lower.ends_with("h.265")
+        || base.rsplit([' ', '.', '_']).next().is_some_and(|part| {
+            matches!(
+                part.to_ascii_lowercase().as_str(),
+                "x264"
+                    | "x265"
+                    | "h264"
+                    | "h265"
+                    | "hevc"
+                    | "avc"
+                    | "aac"
+                    | "dts"
+                    | "flac"
+                    | "remux"
+                    | "bluray"
+                    | "webrip"
+                    | "hdr"
+                    | "hdr10"
+                    | "dv"
+                    | "atmos"
+                    | "web-dl"
+            )
+        });
     if (loud || after_codec)
         && group.bytes().all(|c| c.is_ascii_alphanumeric())
         && group.bytes().any(|c| c.is_ascii_alphabetic())
@@ -173,7 +177,13 @@ pub fn clean_release_title(value: &str) -> String {
     });
     static EMPTY_BRACKETS: LazyLock<Option<regex::Regex>> =
         LazyLock::new(|| regex::Regex::new(r"\[\s*\]|\(\s*\)|\{\s*\}|【\s*】|（\s*）").ok());
-    let mut title = replace_separator_dots(strip_release_group(value.trim())).replace('_', " ");
+    let raw = value.trim();
+    let has_technical_marker = TECHNICAL.as_ref().is_some_and(|re| {
+        raw.rsplit_once('-')
+            .is_some_and(|(base, _)| re.is_match(&replace_separator_dots(base).replace('_', " ")))
+    });
+    let mut title =
+        replace_separator_dots(strip_release_group(raw, has_technical_marker)).replace('_', " ");
     if let Some(re) = TECHNICAL.as_ref() {
         title = re.replace_all(&title, " ").into_owned();
     }
@@ -344,6 +354,21 @@ mod tests {
         assert_eq!(
             movie_release_signature("1917.2019.1080p"),
             ("1917".into(), Some(2019))
+        );
+    }
+
+    #[test]
+    fn clean_release_title_preserves_uppercase_hyphenated_titles_without_tech_markers() {
+        for raw in ["X-MEN", "THE A-TEAM", "G-FORCE", "SPIDER-MAN"] {
+            assert_eq!(clean_release_title(raw), raw);
+        }
+        assert_eq!(
+            clean_release_title("Inception.1080p.x265-SPARKS"),
+            "Inception"
+        );
+        assert_eq!(
+            clean_release_title("Inception.WEB-DL.H.264-NTb"),
+            "Inception"
         );
     }
 

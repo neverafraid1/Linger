@@ -445,3 +445,198 @@ async fn cached_tvdb_search_skips_reauthentication_and_separates_years() -> AppR
     assert!(requests[3].raw.contains("year=2021"));
     Ok(())
 }
+
+#[tokio::test]
+async fn without_response_cache_bypasses_reads_and_refreshes_shared_cache() -> AppResult<()> {
+    let first_reply = (200, None, r#"{"id":1,"name":"Stale"}"#);
+    let fresh_reply = (200, None, r#"{"id":1,"name":"Fresh"}"#);
+    let server = MockServer::start([first_reply, fresh_reply]).await;
+    let bundle = ProviderBundle {
+        tmdb: Some(Arc::new(server.tmdb())),
+        ..Default::default()
+    };
+    let cached = bundle.tmdb.as_ref().unwrap();
+    assert_eq!(
+        cached
+            .get_collection_metadata("1", Some("en"))
+            .await?
+            .title
+            .as_deref(),
+        Some("Stale")
+    );
+    let bypassed = bundle.clone().without_response_cache();
+    assert_eq!(
+        bypassed
+            .tmdb
+            .as_ref()
+            .unwrap()
+            .get_collection_metadata("1", Some("en"))
+            .await?
+            .title
+            .as_deref(),
+        Some("Fresh")
+    );
+    // Subsequent normal readers observe the refreshed value without another hit.
+    assert_eq!(
+        cached
+            .get_collection_metadata("1", Some("en"))
+            .await?
+            .title
+            .as_deref(),
+        Some("Fresh")
+    );
+    assert_eq!(server.finish().await.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tmdb_cross_language_and_alias_searches_clear_auto_match_threshold() -> AppResult<()> {
+    let zh_spirited = (
+        200,
+        None,
+        r#"{"results":[{"id":129,"title":"千与千寻","original_title":"千と千尋の神隠し","release_date":"2001-07-20"}]}"#,
+    );
+    let en_spirited = (
+        200,
+        None,
+        r#"{"results":[{"id":129,"title":"Spirited Away","original_title":"千と千尋の神隠し","release_date":"2001-07-20"}]}"#,
+    );
+    let zh_inception = (
+        200,
+        None,
+        r#"{"results":[{"id":27205,"title":"盗梦空间","original_title":"Inception","release_date":"2010-07-15"}]}"#,
+    );
+    let tw_inception = (
+        200,
+        None,
+        r#"{"results":[{"id":27205,"title":"全面啟動","original_title":"Inception","release_date":"2010-07-15"}]}"#,
+    );
+    let alt_inception = (
+        200,
+        None,
+        r#"{"id":27205,"titles":[{"iso_3166_1":"HK","title":"潛行凶間"}]}"#,
+    );
+    let unrelated = (
+        200,
+        None,
+        r#"{"results":[{"id":999,"title":"Completely Different","original_title":"Completely Different","release_date":"2020-01-01"}]}"#,
+    );
+    let empty_alt = (200, None, r#"{"id":999,"titles":[]}"#);
+
+    let server = MockServer::start([
+        zh_spirited,
+        en_spirited,
+        zh_inception,
+        tw_inception,
+        zh_inception,
+        tw_inception,
+        alt_inception,
+        unrelated,
+        unrelated,
+        empty_alt,
+    ])
+    .await;
+    let tmdb = server.tmdb();
+
+    // 1. English filename on zh-CN library -> matched via en-US search
+    let q_en = MetadataSearchQuery {
+        name: "Spirited Away".into(),
+        year: Some(2001),
+        media_type: Some(MediaType::Movie),
+        language: Some("zh-CN".into()),
+        ..Default::default()
+    };
+    let hits_en = tmdb.search(&q_en).await?;
+    assert_eq!(hits_en[0].external_id, "129");
+    assert_eq!(hits_en[0].name, "千与千寻");
+    assert!(score_search_result(&q_en, &hits_en[0]) >= MIN_AUTO_MATCH_SCORE);
+
+    // 2. Taiwan title in Simplified Chinese -> matched via zh-TW + fast2s
+    let q_tw = MetadataSearchQuery {
+        name: "全面启动".into(),
+        year: Some(2010),
+        media_type: Some(MediaType::Movie),
+        language: Some("zh-CN".into()),
+        ..Default::default()
+    };
+    let hits_tw = tmdb.search(&q_tw).await?;
+    assert_eq!(hits_tw[0].external_id, "27205");
+    assert!(score_search_result(&q_tw, &hits_tw[0]) >= MIN_AUTO_MATCH_SCORE);
+
+    // 3. Hong Kong alias -> matched via /alternative_titles
+    let q_hk = MetadataSearchQuery {
+        name: "潜行凶间".into(),
+        year: Some(2010),
+        media_type: Some(MediaType::Movie),
+        language: Some("zh-CN".into()),
+        ..Default::default()
+    };
+    let hits_hk = tmdb.search(&q_hk).await?;
+    assert_eq!(hits_hk[0].external_id, "27205");
+    assert!(score_search_result(&q_hk, &hits_hk[0]) >= MIN_AUTO_MATCH_SCORE);
+
+    // 4. Truly unrelated search hit stays below threshold even after alias checks
+    let q_miss = MetadataSearchQuery {
+        name: "Missing Title".into(),
+        year: Some(2020),
+        media_type: Some(MediaType::Movie),
+        language: Some("zh-CN".into()),
+        ..Default::default()
+    };
+    let hits_miss = tmdb.search(&q_miss).await?;
+    assert!(score_search_result(&q_miss, &hits_miss[0]) < MIN_AUTO_MATCH_SCORE);
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 10);
+    assert!(requests[1].raw.contains("language=en-US"));
+    assert!(requests[3].raw.contains("language=zh-TW"));
+    assert!(
+        requests[6]
+            .raw
+            .starts_with("GET /movie/27205/alternative_titles?")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tvdb_search_matches_chinese_translations_aliases_and_preserves_remote_ids() -> AppResult<()>
+{
+    let login = (200, None, r#"{"data":{"token":"session"}}"#);
+    let hits = (
+        200,
+        None,
+        r#"{"data":[{
+            "tvdb_id":"267440",
+            "name":"Attack on Titan",
+            "name_translated":"進擊的巨人",
+            "translations":{"zho":"进击的巨人","jpn":"進撃の巨人"},
+            "aliases":["Shingeki no Kyojin"],
+            "remote_ids":[{"sourceName":"TheMovieDB.com","id":"1429"},{"sourceName":"IMDB","id":"tt2560140"}],
+            "year":"2013"
+        }]}"#,
+    );
+    let server = MockServer::start([login, hits]).await;
+    let mut tvdb = TvdbProvider::with_proxy("key".into(), 1, None);
+    server.connect(&mut tvdb.http);
+
+    let query = MetadataSearchQuery {
+        name: "进击的巨人".into(),
+        year: Some(2013),
+        media_type: Some(MediaType::Series),
+        ..Default::default()
+    };
+    let results = tvdb.search(&query).await?;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].external_id, "267440");
+    assert_eq!(
+        results[0].provider_ids.get("Tmdb").map(String::as_str),
+        Some("1429")
+    );
+    assert_eq!(
+        results[0].provider_ids.get("Imdb").map(String::as_str),
+        Some("tt2560140")
+    );
+    assert!(score_search_result(&query, &results[0]) >= MIN_AUTO_MATCH_SCORE);
+    assert_eq!(server.finish().await.len(), 2);
+    Ok(())
+}

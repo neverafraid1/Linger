@@ -616,6 +616,21 @@ impl ProviderBundle {
         self
     }
 
+    /// Bypass reads from the shared response cache on explicit refreshes and
+    /// catch-up runs while still populating the cache with the fresh response.
+    pub fn without_response_cache(mut self) -> Self {
+        if let Some(tmdb) = &mut self.tmdb {
+            Arc::make_mut(tmdb).http.bypass_cache = true;
+        }
+        if let Some(tvdb) = &mut self.tvdb {
+            Arc::make_mut(tvdb).http.bypass_cache = true;
+        }
+        if let Some(fanart) = &mut self.fanart {
+            Arc::make_mut(fanart).http.bypass_cache = true;
+        }
+        self
+    }
+
     pub fn scrape_sources(&self) -> Vec<ScrapeSource<'_>> {
         let mut sources = Vec::with_capacity(3);
         if let Some(ref tmdb) = self.tmdb {
@@ -1286,12 +1301,14 @@ impl ScrapeSession<'_> {
             .unwrap_or(fallback_name);
         let search_year = nfo.and_then(|result| result.year).or(fallback_year);
         let mut last_error = None;
+        let mut attempted_metadata_provider = false;
         for (index, source) in sources.iter().enumerate() {
             if !source.provider.supports(self.media_type)
                 || matches!(source.name, "FanArt" | "Fanart" | "fanart.tv")
             {
                 continue;
             }
+            attempted_metadata_provider = true;
             let Some(lookup) = self
                 .provider_lookup(source, identity, &search_name, search_year, &mut last_error)
                 .await?
@@ -1328,7 +1345,9 @@ impl ScrapeSession<'_> {
             results.push((priority, detail));
         }
         if results.is_empty() {
-            if !identity.replace_stored
+            if !attempted_metadata_provider
+                && last_error.is_none()
+                && !identity.replace_stored
                 && !self.options.force_title_search
                 && image_providers
                     .iter()
@@ -1986,6 +2005,9 @@ impl ArtworkRefresh {
             return Ok(false);
         }
         let ids = asset_ids(session, merged).await?;
+        if ids.tmdb.is_none() && ids.tvdb.is_none() {
+            return Ok(false);
+        }
         let mut dispatch = false;
         for (kind, wanted) in [("Primary", primary), ("Backdrop", backdrop)] {
             if !wanted {
@@ -3982,6 +4004,7 @@ mod tests {
                 provider_name: self.name().into(),
                 provider_ids: HashMap::new(),
                 original_name: None,
+                alternate_names: Vec::new(),
                 premiere_date: None,
                 overview: None,
                 image_url: None,
@@ -4140,7 +4163,11 @@ mod tests {
         }
         for (raw, expected) in [
             ("Dune.2160p.WEB-DL.HDR10.10bit.HEVC-GROUP", "Dune"),
-            ("Movie-GROUP", "Movie"),
+            ("Movie.1080p-GROUP", "Movie"),
+            ("Movie.WEB-DL-GROUP", "Movie"),
+            ("X-MEN", "X-MEN"),
+            ("THE A-TEAM", "THE A-TEAM"),
+            ("G-FORCE", "G-FORCE"),
             ("Movie [1080p]", "Movie"),
             ("[4K] Movie (双语)", "Movie"),
             ("Some.Movie [双语] [1080P] x265-Team", "Some Movie"),
@@ -5177,6 +5204,7 @@ mod decoupling_unit_tests {
                 external_id: "77".into(),
                 name: query.name.clone(),
                 original_name: None,
+                alternate_names: Vec::new(),
                 year: query.year,
                 premiere_date: None,
                 overview: None,

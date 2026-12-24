@@ -64,6 +64,14 @@ impl ScrapeRequest<'_> {
         mode: ScrapeMode,
         cancel: Option<&watch::Receiver<bool>>,
     ) -> AppResult<Option<ScrapeOutcome>> {
+        let shutdown;
+        let cancel = match cancel {
+            Some(rx) => Some(rx),
+            None => {
+                shutdown = state.subscribe_job_shutdown();
+                Some(&shutdown)
+            }
+        };
         let lock = VERSION_LOCKS.lock_for(self.item_id);
         let Some(_guard) = until_cancelled(cancel, lock.lock()).await else {
             return Ok(None);

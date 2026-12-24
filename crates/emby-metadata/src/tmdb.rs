@@ -14,9 +14,9 @@ use reqwest::Method;
 use serde::Deserialize;
 
 use crate::provider::{
-    EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
-    MetadataSearchResult, PersonInfo, ProviderHttp, RemoteImageResult, provider_year,
-    score_search_result, validate_numeric_external_id,
+    EpisodeCatalogEntry, MIN_AUTO_MATCH_SCORE, MediaType, MetadataProvider, MetadataResult,
+    MetadataSearchQuery, MetadataSearchResult, PersonInfo, ProviderHttp, RemoteImageResult,
+    provider_year, score_search_result, validate_numeric_external_id,
 };
 
 const TMDB_BASE: &str = "https://api.themoviedb.org/3";
@@ -343,6 +343,7 @@ fn into_search_result(
         external_id: item.id.to_string(),
         name,
         original_name,
+        alternate_names: Vec::new(),
         year,
         premiere_date,
         overview: item.overview,
@@ -426,6 +427,129 @@ impl TmdbProvider {
 
     fn image_url(path: &str, size: &str) -> String {
         tmdb_image_url(path, size)
+    }
+
+    async fn supplement_search_aliases(
+        &self,
+        endpoint: &str,
+        query: &MetadataSearchQuery,
+        media_type: MediaType,
+        search_language: &str,
+        base_params: &[(&str, &str)],
+        results: &mut Vec<MetadataSearchResult>,
+    ) {
+        let lang_lower = search_language.to_ascii_lowercase();
+        if !lang_lower.starts_with("en") && query.name.bytes().any(|b| b.is_ascii_alphabetic()) {
+            self.merge_localized_search_aliases(endpoint, base_params, "en-US", results)
+                .await;
+            if has_confident_search_hit(query, results) {
+                return;
+            }
+        }
+        if emby_core::chinese::contains_hanzi(&query.name) {
+            let alt_zh = if lang_lower == "zh-tw" || lang_lower == "zh-hk" {
+                "zh-CN"
+            } else {
+                "zh-TW"
+            };
+            self.merge_localized_search_aliases(endpoint, base_params, alt_zh, results)
+                .await;
+            if has_confident_search_hit(query, results) {
+                return;
+            }
+        }
+        if matches!(media_type, MediaType::Movie | MediaType::Series) {
+            self.merge_alternative_title_aliases(query, media_type, results)
+                .await;
+        }
+    }
+
+    async fn merge_localized_search_aliases(
+        &self,
+        endpoint: &str,
+        base_params: &[(&str, &str)],
+        language: &str,
+        results: &mut Vec<MetadataSearchResult>,
+    ) {
+        let params: Vec<(&str, &str)> = base_params
+            .iter()
+            .map(|&(key, val)| {
+                if key == "language" {
+                    (key, language)
+                } else {
+                    (key, val)
+                }
+            })
+            .collect();
+        let Ok(resp) = self
+            .get::<TmdbResults<TmdbSearchItem>>(endpoint, &params)
+            .await
+        else {
+            return;
+        };
+        for item in resp.results {
+            let id = item.id.to_string();
+            let extra_names: Vec<String> = [
+                item.title.as_deref(),
+                item.name.as_deref(),
+                item.original_title.as_deref(),
+                item.original_name.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+            if let Some(existing) = results.iter_mut().find(|entry| entry.external_id == id) {
+                existing.alternate_names.extend(extra_names);
+            } else {
+                results.push(into_search_result(item, self.name(), None));
+            }
+        }
+    }
+
+    async fn merge_alternative_title_aliases(
+        &self,
+        query: &MetadataSearchQuery,
+        media_type: MediaType,
+        results: &mut [MetadataSearchResult],
+    ) {
+        #[derive(Deserialize)]
+        struct AlternativeTitle {
+            title: String,
+        }
+        #[derive(Deserialize, Default)]
+        struct AlternativeTitlesResponse {
+            #[serde(default)]
+            titles: Vec<AlternativeTitle>,
+            #[serde(default)]
+            results: Vec<AlternativeTitle>,
+        }
+
+        let prefix = match media_type {
+            MediaType::Movie => "movie",
+            MediaType::Series => "tv",
+            _ => return,
+        };
+        for index in alternative_title_candidate_indices(query, results) {
+            let Ok(id) = validate_numeric_external_id(&results[index].external_id, "TMDB") else {
+                continue;
+            };
+            let path = format!("/{prefix}/{id}/alternative_titles");
+            let Ok(resp) = self.get::<AlternativeTitlesResponse>(&path, &[]).await else {
+                continue;
+            };
+            results[index].alternate_names.extend(
+                resp.titles
+                    .into_iter()
+                    .chain(resp.results)
+                    .map(|entry| entry.title)
+                    .filter(|title| !title.trim().is_empty()),
+            );
+            if score_search_result(query, &results[index]) >= MIN_AUTO_MATCH_SCORE {
+                break;
+            }
+        }
     }
 
     async fn backfill_fallback_text(
@@ -513,6 +637,7 @@ impl TmdbProvider {
                     external_id: item.id.to_string(),
                     name: item.name.unwrap_or_default(),
                     original_name: None,
+                    alternate_names: Vec::new(),
                     year: None,
                     premiere_date: None,
                     overview: item.overview,
@@ -841,6 +966,7 @@ impl MetadataProvider for TmdbProvider {
                         external_id,
                         name: meta.title.unwrap_or_default(),
                         original_name: meta.original_title,
+                        alternate_names: Vec::new(),
                         year: meta.year,
                         premiere_date: meta.premiere_date,
                         overview: meta.overview,
@@ -932,6 +1058,21 @@ impl MetadataProvider for TmdbProvider {
             .into_iter()
             .map(|item| into_search_result(item, self.name(), None))
             .collect();
+        if !results.is_empty()
+            && !results
+                .iter()
+                .any(|item| score_search_result(query, item) >= MIN_AUTO_MATCH_SCORE)
+        {
+            self.supplement_search_aliases(
+                endpoint,
+                query,
+                media_type,
+                search_language,
+                &params,
+                &mut results,
+            )
+            .await;
+        }
         results.sort_by(|left, right| {
             score_search_result(query, right)
                 .cmp(&score_search_result(query, left))
@@ -1310,6 +1451,36 @@ impl MetadataProvider for TmdbProvider {
     }
 }
 
+fn has_confident_search_hit(query: &MetadataSearchQuery, results: &[MetadataSearchResult]) -> bool {
+    results
+        .iter()
+        .any(|item| score_search_result(query, item) >= MIN_AUTO_MATCH_SCORE)
+}
+
+fn alternative_title_candidate_indices(
+    query: &MetadataSearchQuery,
+    results: &[MetadataSearchResult],
+) -> Vec<usize> {
+    let mut ranked: Vec<(u8, usize)> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let item_year = item
+                .year
+                .or_else(|| provider_year(None, item.premiere_date.as_deref()));
+            let priority = match query.year.zip(item_year).map(|(a, b)| a.abs_diff(b)) {
+                Some(0) => 0,
+                Some(1) => 1,
+                Some(2..) => return None,
+                None => 2,
+            };
+            Some((priority, index))
+        })
+        .collect();
+    ranked.sort_by_key(|&(priority, index)| (priority, index));
+    ranked.into_iter().take(2).map(|(_, index)| index).collect()
+}
+
 fn fallback_languages(primary: &str) -> Vec<&'static str> {
     let normalized = primary.trim().to_ascii_lowercase();
     match normalized.as_str() {
@@ -1458,6 +1629,7 @@ mod tests {
             external_id: "1".into(),
             name: name.into(),
             original_name: original_name.map(str::to_string),
+            alternate_names: Vec::new(),
             year: Some(2023),
             premiere_date: None,
             overview: None,

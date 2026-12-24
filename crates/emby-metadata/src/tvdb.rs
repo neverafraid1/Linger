@@ -713,12 +713,19 @@ impl MetadataProvider for TvdbProvider {
 
     async fn search(&self, query: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
         let path = Self::search_path(query);
+        let used_imdb_remote_id = matches!(query.media_type, Some(MediaType::Movie))
+            .then(|| query.provider_ids.get("Imdb").map(String::as_str))
+            .flatten();
 
         #[derive(Deserialize)]
         struct TvdbSearchItem {
             tvdb_id: Option<String>,
             name: Option<String>,
             title: Option<String>,
+            name_translated: Option<String>,
+            translations: Option<HashMap<String, String>>,
+            aliases: Option<Vec<String>>,
+            remote_ids: Option<Vec<TvdbRemoteId>>,
             first_air_time: Option<String>,
             year: Option<String>,
             overview: Option<String>,
@@ -736,14 +743,34 @@ impl MetadataProvider for TvdbProvider {
                 let premiere_date = item.first_air_time;
                 let year = provider_year(item.year.as_deref(), premiere_date.as_deref());
 
+                let mut alternate_names = Vec::new();
+                if let Some(translated) = item.name_translated {
+                    alternate_names.push(translated);
+                }
+                if let Some(translations) = item.translations {
+                    alternate_names.extend(translations.into_values());
+                }
+                if let Some(aliases) = item.aliases {
+                    alternate_names.extend(aliases);
+                }
+
                 let mut provider_ids = HashMap::new();
                 provider_ids.insert("Tvdb".into(), id.clone());
+                if let Some(remote_ids) = item.remote_ids {
+                    merge_tvdb_remote_ids(&mut provider_ids, remote_ids);
+                }
+                if let Some(imdb_id) = used_imdb_remote_id {
+                    provider_ids
+                        .entry("Imdb".into())
+                        .or_insert_with(|| imdb_id.to_owned());
+                }
 
                 Some(MetadataSearchResult {
                     provider_name: self.name().into(),
                     external_id: id,
                     name,
                     original_name: None,
+                    alternate_names,
                     year,
                     premiere_date,
                     overview: item.overview,

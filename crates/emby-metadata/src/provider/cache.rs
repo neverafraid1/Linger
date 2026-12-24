@@ -158,6 +158,8 @@ impl State {
     }
 
     fn insert(&mut self, key: Arc<str>, body: Body, ttl: Duration) {
+        self.remove(&key);
+        self.oldest.retain(|old| old.as_ref() != key.as_ref());
         let cost = key.len()
             + body.as_ref().map_or(0, |bytes| bytes.len())
             + size_of::<Entry>()
@@ -244,15 +246,19 @@ impl ProviderHttp {
         fetch: impl Future<Output = AppResult<ProviderResponse<'a>>>,
     ) -> AppResult<T> {
         let key = cache_key(self, path, params)?;
-        let flight = match self.cancellable(self.cache.acquire(key)).await? {
-            Lookup::Hit(Some(bytes)) => return self.parse_bytes(&bytes),
-            Lookup::Hit(None) => return Err(self.missing()),
-            Lookup::Leader(flight) => flight,
+        let _flight = if self.bypass_cache {
+            None
+        } else {
+            match self.cancellable(self.cache.acquire(key.clone())).await? {
+                Lookup::Hit(Some(bytes)) => return self.parse_bytes(&bytes),
+                Lookup::Hit(None) => return Err(self.missing()),
+                Lookup::Leader(flight) => Some(flight),
+            }
         };
         let response = fetch.await?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
-            flight.store(None, NOT_FOUND_TTL);
+            lock_unpoisoned(&self.cache.0).insert(key, None, NOT_FOUND_TTL);
             return Err(self.missing());
         }
         if !status.is_success() {
@@ -264,7 +270,8 @@ impl ProviderHttp {
             .map_err(|error| classify_upstream_request_error(self.name, error))?;
         let parsed = self.parse_bytes(&bytes)?;
         if bytes.len() <= BUDGET {
-            flight.store(
+            lock_unpoisoned(&self.cache.0).insert(
+                key,
                 Some(Arc::from(bytes.as_ref())),
                 CacheKind::for_path(path).ttl(),
             );
@@ -337,6 +344,21 @@ mod tests {
         assert!(state.lookup("one").is_none());
         assert!(state.lookup("two").is_some());
         assert!(state.bytes <= BUDGET);
+    }
+
+    #[test]
+    fn overwriting_existing_key_keeps_byte_accounting_exact() {
+        let mut state = State::default();
+        let small: Arc<[u8]> = vec![1; 128].into();
+        let large: Arc<[u8]> = vec![2; 1024].into();
+        state.insert("same".into(), Some(small), NOT_FOUND_TTL);
+        let first_bytes = state.bytes;
+        state.insert("same".into(), Some(large.clone()), NOT_FOUND_TTL);
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.oldest.len(), 1);
+        assert_eq!(state.bytes - first_bytes, large.len() - 128);
+        state.remove("same");
+        assert_eq!(state.bytes, 0);
     }
 
     #[tokio::test]

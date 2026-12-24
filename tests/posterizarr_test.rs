@@ -427,6 +427,39 @@ impl MetadataProvider for MockProvider<'_> {
     }
 }
 
+struct FailingMetadataProvider;
+
+#[async_trait::async_trait]
+impl MetadataProvider for FailingMetadataProvider {
+    fn name(&self) -> &str {
+        "TheMovieDb"
+    }
+    fn priority(&self) -> u32 {
+        1
+    }
+    fn supports(&self, _: MediaType) -> bool {
+        true
+    }
+    async fn search(&self, _: &MetadataSearchQuery) -> AppResult<Vec<MetadataSearchResult>> {
+        Err(emby_core::error::AppError::ServiceUnavailable(
+            "upstream unavailable".into(),
+        ))
+    }
+    async fn get_metadata(
+        &self,
+        _: &str,
+        _: MediaType,
+        _: Option<&str>,
+    ) -> AppResult<MetadataResult> {
+        Err(emby_core::error::AppError::ServiceUnavailable(
+            "upstream unavailable".into(),
+        ))
+    }
+    async fn get_images(&self, _: &str, _: MediaType) -> AppResult<Vec<RemoteImageResult>> {
+        Ok(vec![])
+    }
+}
+
 async fn scrape(f: &Fixture, state: &AppState, id: i64) -> Result<ScrapeOutcome> {
     let runtime = state.runtime_config.read().await.clone();
     let bundle = ProviderBundle::from_app_state(state, &runtime, "en", "US");
@@ -529,6 +562,57 @@ async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
                 .context("tags")?;
             assert!(tags["Primary"].is_string());
         }
+
+        // Unmatched ID-less movie in a Posterizarr library must stay NoMatch and never dispatch.
+        let mut unmatched_row = empty_media_insert("Unknown Film".into(), "Movie", lib);
+        unmatched_row.path = Some("/media/Unknown/movie.mkv".into());
+        let unmatched = items::insert(&state.db, &unmatched_row).await?;
+        assert!(matches!(
+            scrape(&f, &state, unmatched).await?,
+            ScrapeOutcome::NoMatch
+        ));
+        assert!(f.events.try_recv().is_err());
+
+        // Provider errors in a Posterizarr + TMDB library must propagate rather than turn into Updated.
+        let runtime = state.runtime_config.read().await.clone();
+        let bundle = ProviderBundle::from_app_state(&state, &runtime, "en", "US");
+        let tmdb_and_posterizarr = json!({"TypeOptions":[{
+            "Type":"Movie",
+            "MetadataFetchers":["TheMovieDb"],
+            "ImageFetchers":["Posterizarr"]
+        }]});
+        let opts = ScrapeOptions::from_library_options(&tmdb_and_posterizarr, "Movie");
+        let failing = FailingMetadataProvider;
+        let mut sources = bundle.scrape_sources();
+        sources.insert(
+            0,
+            ScrapeSource {
+                name: failing.name(),
+                provider: &failing,
+                priority: 1,
+            },
+        );
+        assert!(
+            scrape_item_full(
+                &state.db,
+                hit,
+                "Title",
+                None,
+                "Movie",
+                &sources,
+                None,
+                None,
+                &[],
+                &state.config.cache_dir,
+                Some("en"),
+                None,
+                &opts,
+            )
+            .await
+            .is_err()
+        );
+        assert!(f.events.try_recv().is_err());
+
         stop.send(true)?;
         timeout(WAIT, worker).await??;
         Ok(())

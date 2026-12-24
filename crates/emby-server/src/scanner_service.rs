@@ -2846,14 +2846,9 @@ impl LibraryScan {
                 .await
                 .unwrap_or(false);
 
-        let (metadata_lang, provider_bundle) = crate::metadata_resume::scan_providers(
-            state,
-            rt,
-            opts,
-            cancel_rx
-                .clone()
-                .unwrap_or_else(|| state.subscribe_job_shutdown()),
-        );
+        let cancel_rx = cancel_rx.unwrap_or_else(|| state.subscribe_job_shutdown());
+        let (metadata_lang, provider_bundle) =
+            crate::metadata_resume::scan_providers(state, rt, opts, cancel_rx.clone());
         let read_series_local_metadata =
             scrape_options_for_item(opts, "Series").read_local_metadata;
         Self {
@@ -2865,7 +2860,7 @@ impl LibraryScan {
             library_paths,
             managed_subtitles_dir: state.config.data_dir.join("subtitles"),
             opts: effective_options,
-            cancel_rx,
+            cancel_rx: Some(cancel_rx),
             is_incremental_scan,
             skip_enrichment,
             refresh_metadata,

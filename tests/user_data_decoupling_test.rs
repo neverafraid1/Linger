@@ -760,6 +760,7 @@ impl MetadataProvider for CountingMockTmdb {
             external_id: ext_id.clone(),
             name: query.name.clone(),
             original_name: None,
+            alternate_names: Vec::new(),
             year: query.year,
             premiere_date: None,
             overview: None,
