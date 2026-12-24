@@ -48,7 +48,7 @@ export type * from './api/generated'
 
 const BASE = ''  // 相对路径，生产环境和开发代理都能用
 
-export interface CachedUserSummary {
+interface CachedUserSummary {
   id: string
   name: string
   isAdmin: boolean
@@ -183,7 +183,7 @@ export interface CloudDrivePathMappings {
   Error?: string
 }
 
-export interface NotificationTypeInfo {
+interface NotificationTypeInfo {
   Id: string
   Name: string
   Enabled: boolean
@@ -197,7 +197,7 @@ export interface NotificationCategoryInfo {
   Events: NotificationTypeInfo[]
 }
 
-export interface NotificationSamplePart {
+interface NotificationSamplePart {
   ContentType: string
   Name?: string
   Body: string
@@ -243,7 +243,7 @@ export interface CloudDrivePrefetchStatus {
   Recent: string[]
 }
 
-export interface InitialSetupStatus {
+interface InitialSetupStatus {
   NeedsInitialAdmin: boolean
 }
 
@@ -259,7 +259,7 @@ export interface Library {
   LibraryOptions?: LibraryOptions
 }
 
-export interface LibraryDisplayPreferences {
+interface LibraryDisplayPreferences {
   Items: Library[]
   OrderedViews: string[]
   DisplayOrder?: string[]
@@ -272,7 +272,7 @@ export interface MediaPathInfo {
   Password?: string
 }
 
-export interface PlayState {
+interface PlayState {
   CanSeek: boolean
   IsPaused: boolean
   IsMuted: boolean
@@ -280,7 +280,7 @@ export interface PlayState {
   PositionTicks?: number
 }
 
-export interface NowPlayingItem {
+interface NowPlayingItem {
   Name: string
   Type: string
   Id?: string
@@ -290,7 +290,7 @@ export interface NowPlayingItem {
   ProductionYear?: number
 }
 
-export interface UserData {
+interface UserData {
   PlaybackPositionTicks?: number
   PlayCount?: number
   IsFavorite?: boolean
@@ -299,7 +299,7 @@ export interface UserData {
   LastPlayedDate?: string
 }
 
-export interface MediaStreamInfo {
+interface MediaStreamInfo {
   Type?: string
   Codec?: string
   Language?: string
@@ -377,7 +377,7 @@ export type ItemMetadataUpdate = Partial<Pick<BaseItem,
   CommunityRating?: number | null
 }
 
-export interface QueryResult<T> {
+interface QueryResult<T> {
   Items: T[]
   TotalRecordCount: number
 }
@@ -580,7 +580,7 @@ function getOrCreateDeviceId(): string {
   return deviceId
 }
 
-export interface AdminWsEvent {
+interface AdminWsEvent {
   MessageType: string
   Data?: Record<string, unknown>
   MessageId?: string

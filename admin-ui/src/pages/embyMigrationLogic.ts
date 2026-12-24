@@ -6,30 +6,30 @@ import type {
   EmbyMigrationSummary,
 } from '../api'
 
-export interface HistoryDaysOption {
+interface HistoryDaysOption {
   label: string
   days: number
 }
 
-export const BASE_HISTORY_DAYS_OPTIONS: HistoryDaysOption[] = [
+const BASE_HISTORY_DAYS_OPTIONS: HistoryDaysOption[] = [
   { label: '最近 90 天', days: 90 },
   { label: '最近 1 年（365 天）', days: 365 },
   { label: '最近 3 年（1095 天）', days: 1095 },
   { label: '最多最近 10 年（3650 天）', days: 3650 },
 ]
 
-export interface PathMappingRow {
+interface PathMappingRow {
   from: string
   to: string
 }
 
-export interface SourceLibraryDisplayMeta {
+interface SourceLibraryDisplayMeta {
   subtitle: string
   badge?: { label: string; tone: 'neutral' | 'accent' | 'warning' }
   isPlaylists: boolean
 }
 
-export interface SelectedPathStatus {
+interface SelectedPathStatus {
   totalLocations: number
   missingLocations: string[]
 }
@@ -122,7 +122,7 @@ export function isPathCoveredByMappings(
   return false
 }
 
-export interface PreviewOptionDefaults {
+interface PreviewOptionDefaults {
   importPlaybackHistory: boolean
   replaceExistingPlaylists: boolean
   sourceTzOffsetMinutes: number

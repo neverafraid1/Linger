@@ -788,10 +788,7 @@ impl SourceEmby {
         Ok(out)
     }
 
-    pub(super) async fn people_by_ids(&self, ids: &[String]) -> AppResult<Vec<Value>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
+    pub(super) async fn people_by_ids(&self, ids: &[&str]) -> AppResult<Vec<Value>> {
         let mut url = self.endpoint(&["Items"])?;
         url.query_pairs_mut()
             .append_pair("Ids", &ids.join(","))

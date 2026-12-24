@@ -3,7 +3,7 @@ import { AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, Info, LoaderCircl
 import { cn } from '../../lib/utils'
 import { Button } from './button'
 
-export type BadgeTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+type BadgeTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 
 const badgeClasses: Record<BadgeTone, string> = {
   neutral: 'bg-subtle text-ink-muted border border-line',
@@ -159,7 +159,7 @@ export function LoadingState({ label = '加载中...' }: { label?: string }) {
   )
 }
 
-export interface SectionNavItem<T extends string> {
+interface SectionNavItem<T extends string> {
   id: T
   label: string
   icon: ComponentType<{ className?: string }>

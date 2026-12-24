@@ -794,8 +794,6 @@ impl MetadataProvider for CountingMockTmdb {
             provider_ids.insert("Tmdb".into(), external_id.to_string());
         }
         Ok(MetadataResult {
-            provider_name: "TheMovieDb".into(),
-            priority: 1,
             title: Some(format!("Scraped #{external_id}")),
             overview: Some(format!("Overview for {external_id}")),
             year: Some(2010),

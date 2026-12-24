@@ -276,37 +276,6 @@ pub async fn list_owner_image_tags(
     Ok(rows)
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct OwnerPrimaryImageRow {
-    pub owner_id: i64,
-    pub tag: String,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
-}
-
-pub async fn list_owner_primary_images(
-    pool: &PgPool,
-    owner_type: &str,
-    owner_ids: &[i64],
-) -> emby_core::error::AppResult<Vec<OwnerPrimaryImageRow>> {
-    if owner_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows: Vec<OwnerPrimaryImageRow> = sqlx::query_as(
-        r#"SELECT owner_id, tag, width, height
-           FROM images
-           WHERE owner_type = $1
-             AND owner_id = ANY($2)
-             AND lower(image_type) = 'primary'
-             AND image_index = 0"#,
-    )
-    .bind(owner_type)
-    .bind(owner_ids)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
-}
-
 #[derive(Debug, Clone)]
 pub struct MediaVersionImageTarget {
     pub entity_id: i64,
@@ -830,25 +799,6 @@ pub async fn list_user_primary_images(
     Ok(rows)
 }
 
-pub async fn list_user_images_ordered(
-    pool: &PgPool,
-    user_id: Uuid,
-) -> emby_core::error::AppResult<Vec<crate::models::UserImageRow>> {
-    let rows = sqlx::query_as::<_, crate::models::UserImageRow>(
-        r#"SELECT id, user_id, image_type, image_index, path, tag, width, height, size, format
-           FROM user_images
-           WHERE user_id = $1
-           ORDER BY CASE lower(image_type)
-               WHEN 'primary' THEN 0
-               ELSE 100
-           END, image_index"#,
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_user_image(
     pool: &PgPool,
@@ -925,30 +875,6 @@ pub async fn delete_user_images(
     }
     tx.commit().await?;
     Ok(paths)
-}
-
-pub async fn delete_missing_user_image_record(
-    pool: &PgPool,
-    image_id: i64,
-    observed_path: &str,
-    user_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    lock_user_owner(&mut tx, user_id).await?;
-    let types: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM user_images WHERE id = $1 AND user_id = $2 AND path = $3 RETURNING image_type",
-    )
-    .bind(image_id)
-    .bind(user_id)
-    .bind(observed_path)
-    .fetch_all(&mut *tx)
-    .await?;
-    let removed = !types.is_empty();
-    for image_type in types {
-        compact_user_image_indices(&mut tx, user_id, &image_type).await?;
-    }
-    tx.commit().await?;
-    Ok(removed)
 }
 
 /// List every cached artwork path currently referenced by `images`, `user_images`,

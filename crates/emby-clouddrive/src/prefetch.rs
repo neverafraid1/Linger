@@ -193,6 +193,28 @@ impl PrefetchState {
         self.next_gen
     }
 
+    fn is_current_instance(&self, key: &PlaybackInstanceKey, generation: u64) -> bool {
+        self.instances
+            .get(key)
+            .is_some_and(|inst| inst.generation == generation)
+    }
+
+    fn current_instance_mut(
+        &mut self,
+        key: &PlaybackInstanceKey,
+        generation: u64,
+    ) -> Option<&mut ActivePlaybackInstance> {
+        self.instances
+            .get_mut(key)
+            .filter(|inst| inst.generation == generation)
+    }
+
+    fn remove_instance_if_current(&mut self, key: &PlaybackInstanceKey, generation: u64) {
+        if self.is_current_instance(key, generation) {
+            self.instances.remove(key);
+        }
+    }
+
     fn record(&mut self, entry: String) {
         let stamped = format!("{}  {entry}", Utc::now().format("%H:%M:%S"));
         self.recent.push_back(stamped);
@@ -535,13 +557,7 @@ impl PlaybackPrefetchService {
         let Some(cloud_path) = resolved.cloud_path.filter(|_| resolved.found) else {
             // Remove unresolved instance if still same generation so failed resolves don't linger.
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .instances
-                .get(&token.key)
-                .is_some_and(|inst| inst.generation == token.generation)
-            {
-                guard.instances.remove(&token.key);
-            }
+            guard.remove_instance_if_current(&token.key, token.generation);
             return;
         };
 
@@ -550,23 +566,14 @@ impl PlaybackPrefetchService {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             if guard.is_direct(&token.key.auth_session_id, &token.canon_path, now) {
-                if guard
-                    .instances
-                    .get(&token.key)
-                    .is_some_and(|inst| inst.generation == token.generation)
-                {
-                    guard.instances.remove(&token.key);
-                }
+                guard.remove_instance_if_current(&token.key, token.generation);
                 guard.direct_skips += 1;
                 guard.record(format!("skip start (client-direct) {}", token.canon_path));
                 return;
             }
-            let Some(inst) = guard.instances.get_mut(&token.key) else {
+            let Some(inst) = guard.current_instance_mut(&token.key, token.generation) else {
                 return;
             };
-            if inst.generation != token.generation {
-                return;
-            }
             inst.cloud_path = Some(cloud_path.clone());
             inst.last_seen = now;
         }
@@ -577,11 +584,7 @@ impl PlaybackPrefetchService {
         // Re-check instance validity under the per-cloud-path mutex before sending the RPC.
         {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let still_valid = guard
-                .instances
-                .get(&token.key)
-                .is_some_and(|inst| inst.generation == token.generation);
-            if !still_valid {
+            if !guard.is_current_instance(&token.key, token.generation) {
                 return;
             }
         }
@@ -716,9 +719,7 @@ impl PlaybackPrefetchService {
                 let resolved = client.resolve_path(&action.canon_path).await;
                 let Some(path) = resolved.cloud_path.filter(|_| resolved.found) else {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(inst) = guard.instances.get_mut(&action.key)
-                        && inst.generation == action.generation
-                    {
+                    if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
                         if action.trigger_next_hint {
                             inst.next_hint_in_flight = false;
                             inst.next_hint_attempts = inst.next_hint_attempts.saturating_add(1);
@@ -730,12 +731,9 @@ impl PlaybackPrefetchService {
                     return;
                 };
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(inst) = guard.instances.get_mut(&action.key) else {
+                let Some(inst) = guard.current_instance_mut(&action.key, action.generation) else {
                     return;
                 };
-                if inst.generation != action.generation {
-                    return;
-                }
                 inst.cloud_path = Some(path.clone());
                 inst.last_seen = Instant::now();
                 path
@@ -746,13 +744,11 @@ impl PlaybackPrefetchService {
             return;
         }
 
-        let finish_attempt = |succeeded: bool, permanent_skip: bool, err: Option<String>| {
+        let finish_attempt = |err: Option<String>| {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(inst) = guard.instances.get_mut(&action.key)
-                && inst.generation == action.generation
-            {
+            if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
                 inst.next_hint_in_flight = false;
-                if succeeded || permanent_skip {
+                if err.is_none() {
                     inst.next_hint_done = true;
                 } else {
                     inst.next_hint_attempts = inst.next_hint_attempts.saturating_add(1);
@@ -764,11 +760,11 @@ impl PlaybackPrefetchService {
         };
 
         let Some((parent, current_name)) = cloud_path.rsplit_once('/') else {
-            finish_attempt(false, true, None);
+            finish_attempt(None);
             return;
         };
         if parent.is_empty() || current_name.is_empty() {
-            finish_attempt(false, true, None);
+            finish_attempt(None);
             return;
         }
 
@@ -788,7 +784,7 @@ impl PlaybackPrefetchService {
             .await;
 
         if let Err(error) = stream_res {
-            finish_attempt(false, false, Some(format!("prefetch next: {error}")));
+            finish_attempt(Some(format!("prefetch next: {error}")));
             return;
         }
 
@@ -799,31 +795,25 @@ impl PlaybackPrefetchService {
             .iter()
             .position(|name| name.eq_ignore_ascii_case(current_name))
         else {
-            finish_attempt(false, true, None);
+            finish_attempt(None);
             return;
         };
         let Some(next_name) = siblings.get(pos + 1) else {
-            finish_attempt(false, true, None);
+            finish_attempt(None);
             return;
         };
 
         // Ensure instance is still active and not marked direct before issuing next-file hint.
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let still_active = guard
-                .instances
-                .get(&action.key)
-                .is_some_and(|inst| inst.generation == action.generation);
-            if !still_active
+            if !guard.is_current_instance(&action.key, action.generation)
                 || guard.is_direct(
                     &action.key.auth_session_id,
                     &action.canon_path,
                     Instant::now(),
                 )
             {
-                if let Some(inst) = guard.instances.get_mut(&action.key)
-                    && inst.generation == action.generation
-                {
+                if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
                     inst.next_hint_in_flight = false;
                 }
                 return;
@@ -845,9 +835,7 @@ impl PlaybackPrefetchService {
         match client.prefetch_file_ranges(&request).await {
             Ok(_) => {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(inst) = guard.instances.get_mut(&action.key)
-                    && inst.generation == action.generation
-                {
+                if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
                     inst.next_hint_in_flight = false;
                     inst.next_hint_done = true;
                 }
@@ -855,7 +843,7 @@ impl PlaybackPrefetchService {
                 guard.record(format!("next {next_path}"));
             }
             Err(error) => {
-                finish_attempt(false, false, Some(format!("prefetch next: {error}")));
+                finish_attempt(Some(format!("prefetch next: {error}")));
             }
         }
     }

@@ -447,7 +447,6 @@ pub struct SyncWriteCounts {
     pub added_shows: u64,
     pub added_episodes: u64,
     pub deleted_movies: u64,
-    pub deleted_shows: u64,
     pub deleted_episodes: u64,
     pub not_found_movies: u64,
     pub not_found_shows: u64,
@@ -511,7 +510,6 @@ pub struct RemotePlaybackItem {
 
 #[derive(Debug, Clone)]
 pub struct LastActivitiesSnapshot {
-    pub raw: Value,
     pub movies_watched_at: Option<String>,
     pub episodes_watched_at: Option<String>,
     pub movies_paused_at: Option<String>,
@@ -1568,7 +1566,6 @@ impl ScrobbleClient {
             episodes_watched_at: extract_nested_str(&raw, &["episodes", "watched_at"]),
             movies_paused_at: extract_nested_str(&raw, &["movies", "paused_at"]),
             episodes_paused_at: extract_nested_str(&raw, &["episodes", "paused_at"]),
-            raw,
         }))
     }
 
@@ -2166,7 +2163,6 @@ fn parse_sync_write_counts(text: &str) -> SyncWriteCounts {
         added_shows: count_num("added", "shows"),
         added_episodes: count_num("added", "episodes"),
         deleted_movies: count_num("deleted", "movies"),
-        deleted_shows: count_num("deleted", "shows"),
         deleted_episodes: count_num("deleted", "episodes"),
         not_found_movies: count_arr("movies"),
         not_found_shows: count_arr("shows"),

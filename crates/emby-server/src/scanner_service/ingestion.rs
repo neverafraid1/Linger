@@ -159,7 +159,6 @@ impl ScanIngestion {
                     scan,
                     &discovered,
                     &mut existing,
-                    is_strm,
                     resolved_strm_target.as_deref(),
                 )
                 .await?;
@@ -198,19 +197,18 @@ impl ScanIngestion {
         scan: &LibraryScan,
         discovered: &DiscoveredItem,
         existing: &mut ScannerMediaItemRow,
-        is_strm: bool,
         resolved_strm_target: Option<&str>,
     ) -> anyhow::Result<bool> {
         let state = &scan.state;
-        if is_strm && let Some(decoded_name) = decode_percent_encoded_display_text(&existing.name) {
-            items::update_scanned_display_name(&state.db, existing.id, &decoded_name).await?;
-            info!(
-                "Decoded URL-escaped STRM display name: '{}' -> '{}'",
-                existing.name, decoded_name
-            );
-            existing.name = decoded_name;
-        }
         if let Some(strm_target) = resolved_strm_target {
+            if let Some(decoded_name) = decode_percent_encoded_display_text(&existing.name) {
+                items::update_scanned_display_name(&state.db, existing.id, &decoded_name).await?;
+                info!(
+                    "Decoded URL-escaped STRM display name: '{}' -> '{}'",
+                    existing.name, decoded_name
+                );
+                existing.name = decoded_name;
+            }
             let current_target = existing.strm_target.as_deref();
             let target_changed = current_target != Some(strm_target);
             let content_changed = strm_target_content_changed(current_target, strm_target);
@@ -236,7 +234,7 @@ impl ScanIngestion {
             }
             return Ok(content_changed);
         }
-        if is_strm || media_streams_are_missing(&existing.media_streams) {
+        if media_streams_are_missing(&existing.media_streams) {
             return Ok(false);
         }
         Self::refresh_local_size(state, discovered, existing).await
@@ -313,8 +311,7 @@ impl ScanIngestion {
                     != managed_extra_patch.get("SeriesName")
                     || existing.extra_data.get("SeasonName")
                         != managed_extra_patch.get("SeasonName");
-                let needs_structure_update = existing.r#type != "Episode"
-                    || existing.parent_id != Some(tv.season.id)
+                let needs_structure_update = existing.parent_id != Some(tv.season.id)
                     || existing.series_id != Some(tv.series.id)
                     || existing.season_id != Some(tv.season.id)
                     || existing.index_number != tv.episode.episode_number
@@ -533,11 +530,7 @@ impl ScanIngestion {
             tags: json!([]),
             // strm 的真实路径/URL 存入强类型 strm_target 列，播放时读取
             strm_target,
-            source_group: if item_type == "Episode" {
-                None
-            } else {
-                movie_folder.map(|context| context.source_group)
-            },
+            source_group: movie_folder.map(|context| context.source_group),
             extra_data,
             chapters: json!([]),
             external_urls: json!([]),

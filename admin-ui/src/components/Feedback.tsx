@@ -13,22 +13,18 @@ import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog'
 import { Field, Input } from './ui/input'
 
-export interface ConfirmOptions {
+interface ConfirmOptions {
   title: string
   description?: string
   confirmLabel?: string
-  cancelLabel?: string
   danger?: boolean
 }
 
-export interface PromptOptions {
+interface PromptOptions {
   title: string
-  description?: string
   label?: string
   defaultValue?: string
-  placeholder?: string
   confirmLabel?: string
-  cancelLabel?: string
 }
 
 interface FeedbackContextValue {
@@ -133,7 +129,7 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
           </DialogHeader>
           <DialogFooter>
             <Button variant="ghost" onClick={() => closeConfirm(false)}>
-              {confirmState?.options.cancelLabel || '取消'}
+              取消
             </Button>
             <Button
               variant={confirmState?.options.danger ? 'danger' : 'primary'}
@@ -149,9 +145,6 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
         <DialogContent elevated className="w-[min(420px,calc(100vw-32px))]">
           <DialogHeader>
             <DialogTitle>{promptState?.options.title}</DialogTitle>
-            {promptState?.options.description && (
-              <DialogDescription>{promptState.options.description}</DialogDescription>
-            )}
           </DialogHeader>
           <form onSubmit={handlePromptSubmit}>
             <Field label={promptState?.options.label}>
@@ -160,14 +153,13 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
                 onChange={event =>
                   setPromptState(current => current ? { ...current, value: event.target.value } : null)
                 }
-                placeholder={promptState?.options.placeholder}
                 autoFocus
                 required
               />
             </Field>
             <DialogFooter>
               <Button variant="ghost" onClick={() => closePrompt(null)}>
-                {promptState?.options.cancelLabel || '取消'}
+                取消
               </Button>
               <Button type="submit" variant="primary" disabled={!promptState?.value.trim()}>
                 {promptState?.options.confirmLabel || '确定'}

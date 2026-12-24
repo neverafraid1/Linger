@@ -153,7 +153,7 @@ pub fn merge(sources: &[(u32, MetadataResult)]) -> MetadataResult {
 
     let mut result = MetadataResult::default();
 
-    for (_, src) in &sorted {
+    for (_, src) in sorted {
         // Scalar string fields — take first non-None value
         macro_rules! merge_opt {
             ($field:ident) => {
@@ -234,12 +234,6 @@ pub fn merge(sources: &[(u32, MetadataResult)]) -> MetadataResult {
         merge_provider_ids(&mut result.provider_ids, &src.provider_ids);
     }
 
-    // Set provider name to the highest-priority source that contributed
-    if let Some((_, first)) = sorted.first() {
-        result.provider_name = first.provider_name.clone();
-        result.priority = first.priority;
-    }
-
     result
 }
 
@@ -256,8 +250,6 @@ mod tests {
         (
             priority,
             MetadataResult {
-                provider_name: format!("Provider{priority}"),
-                priority,
                 title: Some(title.into()),
                 overview: overview.map(String::from),
                 genres: genres.into_iter().map(String::from).collect(),

@@ -415,12 +415,8 @@ pub(crate) fn start_playback_progress_updater(
                             debug!(session_id = %update.session_id, "playback progress buffer full; dropping new session heartbeat");
                             continue;
                         }
-                        if pending.len() < MAX_PENDING_PLAYBACK_PROGRESS_UPDATES
-                            || pending.contains_key(&update.session_id)
-                        {
-                            pending.insert(update.session_id.clone(), update);
-                        }
-                        if was_empty && !pending.is_empty() {
+                        pending.insert(update.session_id.clone(), update);
+                        if was_empty {
                             interval.reset();
                         }
                     }

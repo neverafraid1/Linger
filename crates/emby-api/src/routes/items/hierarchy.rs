@@ -557,6 +557,14 @@ pub(super) fn set_tv_folder_user_data(
     }
 }
 
+pub(super) fn apply_library_item_type(query: &mut ItemQuery, library_type: &str, recursive: bool) {
+    match (library_type, recursive) {
+        ("movies", false) => query.item_type = Some("Movie".into()),
+        ("tvshows", false) => query.item_type = Some("Series".into()),
+        _ => {}
+    }
+}
+
 pub async fn apply_parent_or_library_filter(
     state: &ApiState,
     query: &mut ItemQuery,
@@ -587,15 +595,8 @@ pub async fn apply_parent_or_library_filter(
             .inner
             .cache_media_resource_kind(parsed, MediaResourceKind::Library);
         query.library_id = Some(parsed);
-        let library_type = lib.r#type.clone();
-        if !recursive {
-            query.item_type = match library_type.as_str() {
-                "movies" => Some("Movie".into()),
-                "tvshows" => Some("Series".into()),
-                _ => query.item_type.take(),
-            };
-        }
-        return Ok(Some(library_type));
+        apply_library_item_type(query, &lib.r#type, recursive);
+        return Ok(Some(lib.r#type));
     }
 
     if !matches!(
@@ -640,49 +641,6 @@ pub async fn apply_parent_or_library_filter(
 
     query.parent_id = Some(parsed);
     Ok(None)
-}
-
-pub(super) fn apply_root_library_browse_type(
-    query: &mut ItemQuery,
-    library_type: Option<&str>,
-    search_term: Option<&str>,
-    recursive: bool,
-) {
-    if recursive
-        || search_term
-            .map(str::trim)
-            .is_some_and(|term| !term.is_empty())
-        || query.ids.as_ref().is_some_and(|ids| !ids.is_empty())
-    {
-        return;
-    }
-
-    let root_type = match library_type {
-        Some("movies") => "Movie",
-        Some("tvshows") => "Series",
-        _ => return,
-    };
-
-    if query.item_type.is_none() && query.item_types.is_none() {
-        query.item_type = Some(root_type.into());
-        return;
-    }
-
-    if query.item_type.is_some() {
-        return;
-    }
-
-    let Some(types) = query.item_types.as_ref() else {
-        return;
-    };
-    if types
-        .iter()
-        .any(|item_type| item_type.eq_ignore_ascii_case(root_type))
-        && types.len() > 1
-    {
-        query.item_type = Some(root_type.into());
-        query.item_types = None;
-    }
 }
 
 pub(super) fn is_root_items_request(query: &ItemsQuery, recursive: bool) -> bool {
@@ -903,7 +861,7 @@ pub(super) async fn root_items_response(
     let include_user_data = requested_user_context && q.enable_user_data != Some(false);
     let mut items = root_folder_items(
         state,
-        Some(visibility_user_id),
+        visibility_user_id,
         is_user_context,
         include_user_data,
         q.start_index.unwrap_or(0),
@@ -914,7 +872,7 @@ pub(super) async fn root_items_response(
         q.image_type_limit,
     )
     .await?;
-    let total = visible_library_count(state, Some(visibility_user_id)).await?;
+    let total = visible_library_count(state, visibility_user_id).await?;
     let total = if is_user_context {
         total
     } else {
@@ -931,7 +889,7 @@ pub(super) async fn root_items_response(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn root_folder_items(
     state: &ApiState,
-    visibility_user_id: Option<Uuid>,
+    visibility_user_id: Uuid,
     is_user_context: bool,
     include_user_data: bool,
     start_index: i64,
@@ -943,13 +901,11 @@ pub(super) async fn root_folder_items(
 ) -> AppResult<Vec<Value>> {
     let requested_fields = requested_fields(fields);
     let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    if let Some(user_id) = visibility_user_id {
-        let allowed: HashSet<i64> = visible_library_ids(state, user_id)
-            .await?
-            .into_iter()
-            .collect();
-        libraries.retain(|library| allowed.contains(&library.id));
-    }
+    let allowed: HashSet<i64> = visible_library_ids(state, visibility_user_id)
+        .await?
+        .into_iter()
+        .collect();
+    libraries.retain(|library| allowed.contains(&library.id));
     let total = libraries.len();
     let start = start_index.max(0) as usize;
     let take = limit
@@ -1041,22 +997,14 @@ pub(super) async fn root_folder_items(
 
 pub(super) async fn library_root_child_counts(
     state: &ApiState,
-    visibility_user_id: Option<Uuid>,
+    visibility_user_id: Uuid,
     libraries: &[emby_db::models::LibraryRow],
 ) -> AppResult<HashMap<i64, i64>> {
     if libraries.is_empty() {
         return Ok(HashMap::new());
     }
-    let access = match visibility_user_id {
-        Some(user_id) => {
-            Some(crate::routes::access::UserAccessContext::load(state, user_id).await?)
-        }
-        None => None,
-    };
-    let policy = access
-        .as_ref()
-        .map(crate::routes::access::UserAccessContext::visibility_policy)
-        .unwrap_or_default();
+    let access = crate::routes::access::UserAccessContext::load(state, visibility_user_id).await?;
+    let policy = access.visibility_policy();
     let library_ids: Vec<_> = libraries.iter().map(|library| library.id).collect();
     let mut cache_tags = policy.blocked_tags.unwrap_or_default().to_vec();
     cache_tags.sort();
@@ -1103,23 +1051,16 @@ pub(super) async fn library_root_child_counts(
         .unwrap_or_default())
 }
 
-pub(super) async fn visible_library_count(
-    state: &ApiState,
-    user_id: Option<Uuid>,
-) -> AppResult<i32> {
+pub(super) async fn visible_library_count(state: &ApiState, user_id: Uuid) -> AppResult<i32> {
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    if let Some(user_id) = user_id {
-        let allowed: HashSet<i64> = visible_library_ids(state, user_id)
-            .await?
-            .into_iter()
-            .collect();
-        Ok(libraries
-            .iter()
-            .filter(|library| allowed.contains(&library.id))
-            .count() as i32)
-    } else {
-        Ok(libraries.len() as i32)
-    }
+    let allowed: HashSet<i64> = visible_library_ids(state, user_id)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(libraries
+        .iter()
+        .filter(|library| allowed.contains(&library.id))
+        .count() as i32)
 }
 
 pub(super) fn is_box_set_only_request(query: &ItemsQuery) -> bool {
@@ -1536,7 +1477,7 @@ pub(super) async fn library_detail_item(
         .await?
         .remove(&library.id);
     let child_count =
-        library_root_child_counts(state, Some(viewer_user_id), std::slice::from_ref(&library))
+        library_root_child_counts(state, viewer_user_id, std::slice::from_ref(&library))
             .await?
             .remove(&library.id)
             .unwrap_or(0);

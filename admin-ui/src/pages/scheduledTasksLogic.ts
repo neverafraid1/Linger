@@ -1,9 +1,9 @@
 import type { ScheduledTask } from '../api'
 
 export const TICKS_PER_HOUR = 36_000_000_000
-export const TICKS_PER_MINUTE = 600_000_000
-export const TICKS_PER_SECOND = 10_000_000
-export const TICKS_PER_DAY = TICKS_PER_HOUR * 24
+const TICKS_PER_MINUTE = 600_000_000
+const TICKS_PER_SECOND = 10_000_000
+const TICKS_PER_DAY = TICKS_PER_HOUR * 24
 
 export type ScheduleTrigger = NonNullable<ScheduledTask['Triggers']>[number]
 export type DraftScheduleTrigger = ScheduleTrigger & { _intervalInput?: string }

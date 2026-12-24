@@ -497,8 +497,6 @@ impl TvdbProvider {
             });
 
         Ok(MetadataResult {
-            provider_name: self.name().into(),
-            priority: self.priority(),
             title: translated_name.or(season.name),
             overview: translated_overview,
             year,
@@ -557,8 +555,6 @@ impl TvdbProvider {
         merge_tvdb_remote_ids(&mut provider_ids, episode.remote_ids);
 
         Ok(MetadataResult {
-            provider_name: self.name().into(),
-            priority: self.priority(),
             title: translated_name.or(episode.name),
             overview: translated_overview.or(episode.overview),
             year,
@@ -638,8 +634,6 @@ impl TvdbProvider {
         merge_tvdb_remote_ids(&mut provider_ids, movie.remote_ids.unwrap_or_default());
 
         Ok(MetadataResult {
-            provider_name: self.name().into(),
-            priority: self.priority(),
             title: movie.name,
             overview: movie.overview,
             year,
@@ -961,8 +955,6 @@ impl MetadataProvider for TvdbProvider {
         let (actors, directors) = parse_tvdb_characters(&series.characters);
 
         Ok(MetadataResult {
-            provider_name: self.name().into(),
-            priority: self.priority(),
             title: translated_name.or(series.name),
             overview: translated_overview.or(series.overview),
             year,

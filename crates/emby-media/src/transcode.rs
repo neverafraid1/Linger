@@ -52,7 +52,6 @@ pub struct TranscodeTaskInfo {
     pub device_id: String,
     pub item_id: String,
     pub is_remux_only: bool,
-    pub started_at: chrono::DateTime<chrono::Utc>,
     generation: Uuid,
 }
 
@@ -378,7 +377,6 @@ impl TranscodeManager {
                 device_id,
                 item_id,
                 is_remux_only,
-                started_at: chrono::Utc::now(),
                 generation: Uuid::new_v4(),
             },
             None,
@@ -565,7 +563,6 @@ impl TranscodeManager {
                 device_id,
                 item_id,
                 is_remux_only,
-                started_at: chrono::Utc::now(),
                 generation,
             },
             Some(storage_id.clone()),
@@ -1075,7 +1072,6 @@ mod tests {
             session_id: session_id.to_string(),
             device_id: "test-device".to_string(),
             item_id: "test-item".to_string(),
-            started_at: chrono::Utc::now(),
             generation: Uuid::new_v4(),
             is_remux_only: false,
         }

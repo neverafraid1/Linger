@@ -190,7 +190,7 @@ pub(super) async fn prepare_people(
     source_server_id: &str,
     cache: &mut PersonImportCache,
 ) -> AppResult<()> {
-    let mut source_people = HashMap::<String, Value>::new();
+    let mut source_people = HashMap::<String, &Value>::new();
     for item in source_items {
         for person in item
             .get("People")
@@ -199,34 +199,29 @@ pub(super) async fn prepare_people(
             .flatten()
         {
             if let Some(id) = string_field(person, "Id") {
-                source_people.entry(id).or_insert_with(|| person.clone());
+                source_people.entry(id).or_insert(person);
             }
         }
     }
-    let missing: Vec<String> = source_people
-        .keys()
-        .filter(|id| !cache.completed.contains(*id))
-        .cloned()
+    let missing: Vec<_> = source_people
+        .into_iter()
+        .filter(|(id, _)| !cache.completed.contains(id))
         .collect();
-    for ids in missing.chunks(PERSON_BATCH_SIZE) {
+    for batch in missing.chunks(PERSON_BATCH_SIZE) {
+        let ids: Vec<_> = batch.iter().map(|(id, _)| id.as_str()).collect();
         // Do not silently turn a transient source error into permanently
         // incomplete actor records. The caller can continue importing media,
         // while a later batch or rerun gets a clean chance to retry people.
-        let details = source.people_by_ids(ids).await?;
+        let details = source.people_by_ids(&ids).await?;
         let details_by_id: HashMap<String, Value> = details
             .into_iter()
             .filter_map(|value| string_field(&value, "Id").map(|id| (id, value)))
             .collect();
         let mut staged = Vec::new();
-        for source_id in ids {
-            let fallback = source_people.get(source_id);
-            let detail = details_by_id.get(source_id).or(fallback);
-            let Some(detail) = detail else {
-                cache.completed.insert(source_id.clone());
-                continue;
-            };
+        for (source_id, fallback) in batch {
+            let detail = details_by_id.get(source_id).unwrap_or(fallback);
             let name = string_field(detail, "Name")
-                .or_else(|| fallback.and_then(|value| string_field(value, "Name")))
+                .or_else(|| string_field(fallback, "Name"))
                 .unwrap_or_else(|| "Unknown".into());
             let provider_ids = detail
                 .get("ProviderIds")

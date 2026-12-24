@@ -114,12 +114,10 @@ pub enum ProbeIntent {
     ForceRefresh,
 }
 
-/// Unified probe outcome indicating whether the technical info came from a
-/// pre-existing `-mediainfo.json` sidecar or a fresh FFmpeg probe.
+/// Media information returned by [`resolve_media_probe`].
 #[derive(Debug, Clone)]
 pub struct ResolvedProbe {
     pub result: ProbeResult,
-    pub from_sidecar: bool,
 }
 
 /// Strategy & resource parameters for [`resolve_media_probe`].
@@ -166,10 +164,7 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
         .await
     {
         if req.intent != ProbeIntent::Playback || sidecar.is_complete_for_playback() {
-            return Ok(Some(ResolvedProbe {
-                result: sidecar,
-                from_sidecar: true,
-            }));
+            return Ok(Some(ResolvedProbe { result: sidecar }));
         }
         tracing::debug!(
             path = %media_path.display(),
@@ -228,10 +223,7 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> AppResult<Option
         );
     }
 
-    Ok(Some(ResolvedProbe {
-        result,
-        from_sidecar: false,
-    }))
+    Ok(Some(ResolvedProbe { result }))
 }
 
 async fn complete_probe_metadata(result: &mut ProbeResult, input: &str, is_remote: bool) {

@@ -98,11 +98,7 @@ impl MetadataProvider for FanartProvider {
         _media_type: MediaType,
         _language: Option<&str>,
     ) -> AppResult<MetadataResult> {
-        Ok(MetadataResult {
-            provider_name: self.name().into(),
-            priority: self.priority(),
-            ..Default::default()
-        })
+        Ok(MetadataResult::default())
     }
 
     async fn get_images(

@@ -520,15 +520,6 @@ pub async fn get_by_identity_in_libraries(
     .await?)
 }
 
-pub async fn get_by_name(pool: &PgPool, name: &str) -> AppResult<Option<PersonRow>> {
-    Ok(sqlx::query_as(trusted_sql!(
-        "SELECT {PERSON_SELECT} FROM people WHERE lower(name) = lower($1) ORDER BY identity_key LIMIT 1"
-    ))
-    .bind(name)
-    .fetch_optional(pool)
-    .await?)
-}
-
 pub async fn get_by_name_in_libraries(
     pool: &PgPool,
     name: &str,

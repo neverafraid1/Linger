@@ -121,10 +121,6 @@ pub struct HlsSubtitleSegment {
 }
 
 impl HlsSubtitleSegment {
-    pub fn new(index: u64, length_seconds: i32, runtime_ticks: i64) -> Option<Self> {
-        Self::at_clock(index, length_seconds, runtime_ticks, HlsClock::default())
-    }
-
     pub fn at_clock(
         index: u64,
         length_seconds: i32,

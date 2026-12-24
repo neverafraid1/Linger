@@ -8,17 +8,13 @@ export const Dialog = DialogPrimitive.Root
 export function DialogContent({
   className,
   children,
-  hideClose,
   anchor = 'center',
   elevated = false,
-  onInteractOutside,
 }: {
   className?: string
   children: ReactNode
-  hideClose?: boolean
   anchor?: 'center' | 'top'
   elevated?: boolean
-  onInteractOutside?: (event: Event) => void
 }) {
   return (
     <DialogPrimitive.Portal>
@@ -30,7 +26,6 @@ export function DialogContent({
       />
       <DialogPrimitive.Content
         aria-describedby={undefined}
-        onInteractOutside={onInteractOutside}
         className={cn(
           anchor === 'top'
             ? 'dialog-content-top-anim fixed left-1/2 top-[10vh] w-[min(520px,calc(100vw-32px))] max-h-[82vh] -translate-x-1/2'
@@ -41,14 +36,12 @@ export function DialogContent({
         )}
       >
         {children}
-        {!hideClose && (
-          <DialogPrimitive.Close
-            aria-label="关闭"
-            className="absolute right-4 top-4 z-10 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-surface/80 text-ink-muted backdrop-blur-xs transition-colors hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-          >
-            <X className="h-4 w-4" />
-          </DialogPrimitive.Close>
-        )}
+        <DialogPrimitive.Close
+          aria-label="关闭"
+          className="absolute right-4 top-4 z-10 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-surface/80 text-ink-muted backdrop-blur-xs transition-colors hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+        >
+          <X className="h-4 w-4" />
+        </DialogPrimitive.Close>
       </DialogPrimitive.Content>
     </DialogPrimitive.Portal>
   )

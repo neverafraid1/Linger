@@ -276,8 +276,6 @@ pub struct ScrapeOptions {
     pub image_options: Vec<ImageOptionConfig>,
     /// 首选图片语言（来自 PreferredImageLanguage；"none" 表示无字图优先）。
     pub preferred_image_language: Option<String>,
-    /// 媒体库级国家/地区代码（来自 MetadataCountryCode，决定分级地区）。
-    pub metadata_country_code: Option<String>,
     /// 是否允许搜索成人内容元数据（EnableAdultMetadata）。
     pub enable_adult_metadata: bool,
     /// 电影刮削后是否自动导入 TMDB 合集（ImportCollections）。
@@ -369,12 +367,6 @@ impl ScrapeOptions {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string);
-        let metadata_country_code = lib_opts
-            .get("MetadataCountryCode")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(|v| v.to_ascii_uppercase());
         let min_collection_items = lib_opts
             .get("MinCollectionItems")
             .and_then(serde_json::Value::as_u64)
@@ -398,7 +390,6 @@ impl ScrapeOptions {
             image_fetchers_configured,
             image_options,
             preferred_image_language,
-            metadata_country_code,
             enable_adult_metadata: lib_opts
                 .get("EnableAdultMetadata")
                 .and_then(|v| v.as_bool())
@@ -2458,7 +2449,7 @@ fn episode_marker_start(value: &str) -> Option<usize> {
     None
 }
 
-/// 把 NfoMetadata 转换为 MetadataResult（priority=0，最高优先级）
+/// 把 NfoMetadata 转换为 MetadataResult
 fn nfo_to_metadata_result(nfo: NfoMetadata) -> MetadataResult {
     let actors: Vec<PersonInfo> = nfo
         .actors
@@ -2493,8 +2484,6 @@ fn nfo_to_metadata_result(nfo: NfoMetadata) -> MetadataResult {
         .collect();
 
     MetadataResult {
-        provider_name: "Nfo".into(),
-        priority: 0,
         title: nfo.title.or(nfo.episode_title),
         original_title: nfo.original_title,
         sort_title: nfo.sort_title,

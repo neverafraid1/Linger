@@ -1126,26 +1126,6 @@ impl ApiState {
             .map_err(|_| AppError::ValidationError("An Emby migration is already running".into()))
     }
 
-    pub async fn scan_library_and_wait(&self, library_id: i64) -> AppResult<()> {
-        let Some(tx) = &self.library_scan_tx else {
-            return Err(AppError::ServiceUnavailable(
-                "同步媒体库扫描服务暂不可用".into(),
-            ));
-        };
-        let (completion, receiver) = oneshot::channel();
-        tx.send(LibraryScanRequest {
-            library_id,
-            skip_enrichment: true,
-            completion,
-        })
-        .await
-        .map_err(|_| AppError::ServiceUnavailable("媒体库扫描工作线程暂不可用".into()))?;
-        receiver
-            .await
-            .map_err(|_| AppError::ServiceUnavailable("媒体库扫描工作线程已停止".into()))?
-            .map_err(AppError::InternalError)
-    }
-
     pub fn validate_log_level(&self, value: &str) -> Result<&'static str, String> {
         let level = normalize_log_level(value).map_err(str::to_string)?;
         if self.log_filter.is_none() {

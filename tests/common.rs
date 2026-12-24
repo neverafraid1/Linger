@@ -185,8 +185,7 @@ impl TestApp {
         Ok(())
     }
 
-    /// Spawn a test application with a custom library scan handler (used by
-    /// Emby migration end-to-end tests so `scan_library_and_wait` succeeds in-process).
+    /// Spawn a test application with a custom library scan request sender.
     #[allow(dead_code)]
     pub async fn spawn_with_library_scan(
         scan_tx: tokio::sync::mpsc::Sender<emby_api::state::LibraryScanRequest>,

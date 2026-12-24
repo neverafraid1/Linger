@@ -246,36 +246,32 @@ impl StrmRelayHandler {
         let client = self.client.as_ref().map_err(|error| {
             AppError::InternalError(format!("Failed to build STRM HTTP client: {error}"))
         })?;
-        let mut last_error: Option<String> = None;
         let safe_url = redact_media_url(url);
 
-        for attempt in 1..=3 {
+        let mut attempt = 1;
+        loop {
             let mut req = client.get(url);
 
             if let Some(range) = range_header {
                 req = req.header("Range", range);
             }
 
-            let resp = match req.send().await {
-                Ok(resp) => resp,
-                Err(err) => {
-                    last_error = Some(err.to_string());
-                    if attempt < 3 {
-                        tokio::time::sleep(std::time::Duration::from_millis(120 * attempt)).await;
-                        continue;
-                    }
-                    return Err(AppError::InternalError(format!(
-                        "STRM direct relay request failed for '{safe_url}': {err}"
-                    )));
-                }
+            let response = req.send().await;
+            let retryable = match &response {
+                Ok(resp) => resp.status().is_server_error(),
+                Err(_) => true,
             };
-
-            if resp.status().is_server_error() && attempt < 3 {
-                last_error = Some(format!("HTTP {}", resp.status()));
+            if retryable && attempt < 3 {
                 tokio::time::sleep(std::time::Duration::from_millis(120 * attempt)).await;
+                attempt += 1;
                 continue;
             }
 
+            let resp = response.map_err(|err| {
+                AppError::InternalError(format!(
+                    "STRM direct relay request failed for '{safe_url}': {err}"
+                ))
+            })?;
             if !resp.status().is_success() && resp.status().as_u16() != 206 {
                 return Err(AppError::InternalError(format!(
                     "STRM remote returned HTTP {}",
@@ -301,9 +297,8 @@ impl StrmRelayHandler {
                 .and_then(|v| v.to_str().ok())
                 .map(String::from);
 
-            let stream_url = safe_url.clone();
             let stream = resp.bytes_stream().inspect_err(move |err| {
-                tracing::warn!("STRM remote stream failed for {stream_url}: {err}");
+                tracing::warn!("STRM remote stream failed for {safe_url}: {err}");
             });
 
             return Ok(RelayResponse {
@@ -314,11 +309,6 @@ impl StrmRelayHandler {
                 stream: Box::pin(stream),
             });
         }
-
-        Err(AppError::InternalError(format!(
-            "STRM remote returned {}",
-            last_error.unwrap_or_else(|| "unknown error".into())
-        )))
     }
 }
 

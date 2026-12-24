@@ -19,21 +19,31 @@ use uuid::Uuid;
 #[test]
 fn recursive_library_query_keeps_requested_hierarchy_types() {
     let requested = vec!["Series".into(), "Season".into(), "Episode".into()];
-    let mut recursive = ItemQuery {
+    let mut query = ItemQuery {
         item_types: Some(requested.clone()),
         ..Default::default()
     };
-    apply_root_library_browse_type(&mut recursive, Some("tvshows"), None, true);
-    assert_eq!(recursive.item_types, Some(requested));
-    assert!(recursive.item_type.is_none());
+    apply_library_item_type(&mut query, "tvshows", true);
+    assert_eq!(query.item_types, Some(requested));
+    assert!(query.item_type.is_none());
+}
 
-    let mut direct = ItemQuery {
-        item_types: Some(vec!["Series".into(), "Season".into(), "Episode".into()]),
-        ..Default::default()
-    };
-    apply_root_library_browse_type(&mut direct, Some("tvshows"), None, false);
-    assert_eq!(direct.item_type.as_deref(), Some("Series"));
-    assert!(direct.item_types.is_none());
+#[test]
+fn direct_library_query_sets_only_the_root_item_type() {
+    for (library_type, expected) in [
+        ("tvshows", Some("Series")),
+        ("movies", Some("Movie")),
+        ("mixed", None),
+    ] {
+        let requested = vec!["Series".into(), "Season".into(), "Episode".into()];
+        let mut query = ItemQuery {
+            item_types: Some(requested.clone()),
+            ..Default::default()
+        };
+        apply_library_item_type(&mut query, library_type, false);
+        assert_eq!(query.item_type.as_deref(), expected);
+        assert_eq!(query.item_types, Some(requested));
+    }
 }
 
 #[test]

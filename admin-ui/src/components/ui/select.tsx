@@ -4,7 +4,7 @@ import { cn } from '../../lib/utils'
 
 const EMPTY_SENTINEL = '__linlang_empty__'
 
-export interface SelectOption {
+interface SelectOption {
   value: string
   label: string
   disabled?: boolean

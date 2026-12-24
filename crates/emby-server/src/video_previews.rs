@@ -49,9 +49,8 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
         return Ok(());
     }
 
-    let mut plans = Vec::new();
     let mut total = 0i64;
-    for (library_id, mode) in libraries {
+    for &(library_id, _) in &libraries {
         let count = items::query_items(
             &state.db,
             &items::ItemQuery {
@@ -65,7 +64,6 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
         .await?
         .total_count;
         total = total.saturating_add(count);
-        plans.push((library_id, mode, count));
     }
 
     if total == 0 {
@@ -84,7 +82,7 @@ pub async fn extract_video_preview_thumbnails(state: &AppState, task_key: &str) 
     let failed = Arc::new(AtomicI64::new(0));
     let last_progress_sync = Arc::new(StdMutex::new((Instant::now(), 0.0_f32)));
 
-    'libraries: for (library_id, mode, _count) in plans {
+    'libraries: for (library_id, mode) in libraries {
         let mut cursor: Option<(chrono::DateTime<chrono::Utc>, i64)> = None;
         loop {
             if *cancel_rx.borrow() {

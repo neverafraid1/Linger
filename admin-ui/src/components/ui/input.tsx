@@ -11,7 +11,7 @@ export function Input({ className, ...props }: InputHTMLAttributes<HTMLInputElem
   return <input className={cn(baseControl, 'h-9', className)} {...props} />
 }
 
-export interface NumericInputProps
+interface NumericInputProps
   extends Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' | 'onChange' | 'min' | 'max'> {
   value: number
   min: number
@@ -74,13 +74,11 @@ export function Textarea({ className, ...props }: TextareaHTMLAttributes<HTMLTex
 export function Field({
   label,
   hint,
-  hintTone = 'muted',
   className,
   children,
 }: {
   label?: string
   hint?: string
-  hintTone?: 'muted' | 'success' | 'danger'
   className?: string
   children: ReactNode
 }) {
@@ -88,20 +86,7 @@ export function Field({
     <div className={cn('space-y-1.5', className)}>
       {label && <label className="block text-[13px] font-medium text-ink">{label}</label>}
       {children}
-      {hint && (
-        <p
-          className={cn(
-            'text-xs leading-snug',
-            hintTone === 'success'
-              ? 'text-success'
-              : hintTone === 'danger'
-                ? 'text-danger'
-                : 'text-ink-faint',
-          )}
-        >
-          {hint}
-        </p>
-      )}
+      {hint && <p className="text-xs leading-snug text-ink-faint">{hint}</p>}
     </div>
   )
 }

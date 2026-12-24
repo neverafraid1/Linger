@@ -500,8 +500,6 @@ impl TmdbProvider {
         provider_ids.insert("Tmdb".into(), detail.id.to_string());
 
         Ok(MetadataResult {
-            provider_name: self.name().into(),
-            priority: self.priority(),
             title: detail.name,
             overview: detail.overview,
             provider_ids,
@@ -623,8 +621,6 @@ impl TmdbProvider {
         }
 
         Ok(MetadataResult {
-            provider_name: self.name().into(),
-            priority: self.priority(),
             title: detail.name,
             overview: detail.overview,
             premiere_date: detail.air_date,
@@ -699,8 +695,6 @@ impl TmdbProvider {
         let (actors, directors, writers) = map_tmdb_credits(credits.guest_stars, credits.crew);
 
         Ok(MetadataResult {
-            provider_name: self.name().into(),
-            priority: self.priority(),
             title: detail.name,
             overview: detail.overview,
             premiere_date: detail.air_date,
@@ -1141,8 +1135,6 @@ impl MetadataProvider for TmdbProvider {
         }
 
         Ok(MetadataResult {
-            provider_name: self.name().into(),
-            priority: self.priority(),
             title,
             original_title,
             overview: if media_type == MediaType::Person {

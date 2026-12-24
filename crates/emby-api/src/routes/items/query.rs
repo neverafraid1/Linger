@@ -27,15 +27,15 @@ use super::dto::{
 };
 use super::hierarchy::{
     BoxSetBrowseFilters, ItemListOptions, aggregate_root_item_value,
-    apply_parent_or_library_filter, apply_root_library_browse_type, attach_folder_runtime_ticks,
-    attach_tv_folder_counts, attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection,
-    collection_box_sets, collection_child_items, collection_detail_item,
-    collection_type_is_allowed, collections_requested_by_id, finalize_item_list,
-    is_box_set_only_request, is_playlist_only_request, is_root_items_request,
-    is_user_root_items_request, library_detail_item, merge_requested_items_with_virtual_entries,
-    playlist_detail_item, playlist_folder_items, requested_item_positions_with_virtual_entries,
-    root_browse_mode, root_items_response, selected_system_root_items,
-    sort_media_rows_by_requested_ids, user_root_item_value, visible_collection_count,
+    apply_parent_or_library_filter, attach_folder_runtime_ticks, attach_tv_folder_counts,
+    attach_tv_folder_metadata, attach_tv_folder_metadata_for_projection, collection_box_sets,
+    collection_child_items, collection_detail_item, collection_type_is_allowed,
+    collections_requested_by_id, finalize_item_list, is_box_set_only_request,
+    is_playlist_only_request, is_root_items_request, is_user_root_items_request,
+    library_detail_item, merge_requested_items_with_virtual_entries, playlist_detail_item,
+    playlist_folder_items, requested_item_positions_with_virtual_entries, root_browse_mode,
+    root_items_response, selected_system_root_items, sort_media_rows_by_requested_ids,
+    user_root_item_value, visible_collection_count,
 };
 use super::people::{
     apply_person_filters, can_page_virtual_people_in_database, find_person_item_dto_for_user,
@@ -1000,12 +1000,10 @@ async fn execute_items_query(
         query.user_id = Some(ctx.visibility_user_id);
     }
 
-    let mut root_library_type = None;
     if parent_collection.is_none()
         && let Some(pid) = q.parent_id.as_deref()
     {
-        root_library_type =
-            apply_parent_or_library_filter(state, &mut query, pid, recursive).await?;
+        let _ = apply_parent_or_library_filter(state, &mut query, pid, recursive).await?;
     }
     apply_shared_items_query_filters(state, q, &mut query, &access.visible_library_ids).await?;
     if let Some(collection) = parent_collection {
@@ -1023,13 +1021,6 @@ async fn execute_items_query(
             "Items": items,
         }));
     }
-    let search_term_for_root = query.name_contains.clone();
-    apply_root_library_browse_type(
-        &mut query,
-        root_library_type.as_deref(),
-        search_term_for_root.as_deref(),
-        recursive,
-    );
 
     let include_requested_virtual_people = !requested_media_ids.is_empty()
         && should_include_requested_virtual_people(q, ctx.is_user_scoped);
@@ -1053,7 +1044,8 @@ async fn execute_items_query(
     let server_id = state.config.server_id.as_str();
     let mut rows = result.items;
     sort_media_rows_by_requested_ids(&mut rows, &requested_ids);
-    let has_search_term = search_term_for_root
+    let has_search_term = query
+        .name_contains
         .as_deref()
         .is_some_and(|term| !term.trim().is_empty());
     let projection = if has_search_term {

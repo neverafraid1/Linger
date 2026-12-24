@@ -1,4 +1,4 @@
-export interface SubtitleUploadPayload {
+interface SubtitleUploadPayload {
   Language: string
   Format: string
   IsForced: boolean

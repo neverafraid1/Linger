@@ -241,11 +241,6 @@ pub struct MetadataSearchResult {
 /// Full metadata result from a provider.
 #[derive(Debug, Clone, Default)]
 pub struct MetadataResult {
-    /// Provider name (e.g. "TheMovieDb", "TheTvDb", "Douban")
-    pub provider_name: String,
-    /// Provider priority (lower = higher priority)
-    pub priority: u32,
-
     // Core fields
     pub title: Option<String>,
     pub original_title: Option<String>,

@@ -1,8 +1,8 @@
 import type { ButtonHTMLAttributes } from 'react'
 import { cn } from '../../lib/utils'
 
-export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'danger-subtle' | 'link'
-export type ButtonSize = 'sm' | 'md' | 'icon' | 'icon-sm'
+type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'danger-subtle' | 'link'
+type ButtonSize = 'sm' | 'md' | 'icon' | 'icon-sm'
 
 const variantClasses: Record<ButtonVariant, string> = {
   primary:
@@ -26,7 +26,7 @@ const sizeClasses: Record<ButtonSize, string> = {
   'icon-sm': 'h-7 w-7 p-0 rounded-md',
 }
 
-export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant
   size?: ButtonSize
 }

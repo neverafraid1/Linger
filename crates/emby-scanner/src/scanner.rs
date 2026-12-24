@@ -32,6 +32,7 @@ pub struct DiscoveredItem {
 /// Result of a directory scan.
 #[derive(Debug, Default)]
 pub struct ScanResult {
+    #[cfg(test)]
     pub items: Vec<DiscoveredItem>,
     pub total_files_scanned: usize,
     pub errors: Vec<String>,
@@ -79,20 +80,26 @@ pub async fn scan_directory(
     semaphore: Arc<Semaphore>,
     options: &ScanOptions,
 ) -> AppResult<ScanResult> {
-    let mut result = ScanResult::default();
-    let ignored_extensions = normalized_ignored_extensions(options);
-    scan_tree(
-        root,
-        true,
-        &semaphore,
-        &mut result,
-        options,
-        &ignored_extensions,
-        None,
-        None,
-    )
-    .await;
-    Ok(result)
+    let (sender, mut receiver) = mpsc::channel(1);
+    let scan = async move {
+        scan_targets_stream_with_options_cancelable(
+            &[ScanTarget::RecursiveDir(root.to_path_buf())],
+            semaphore,
+            options,
+            &sender,
+            None,
+        )
+        .await
+    };
+    let collect = async {
+        let mut items = Vec::new();
+        while let Some(item) = receiver.recv().await {
+            items.push(item);
+        }
+        items
+    };
+    let (result, items) = tokio::join!(scan, collect);
+    Ok(ScanResult { items, ..result? })
 }
 
 /// Cancel-aware streaming scan supporting both recursive and shallow directory targets.
@@ -116,7 +123,7 @@ pub async fn scan_targets_stream_with_options_cancelable(
             &mut combined,
             options,
             &ignored_extensions,
-            Some(sender),
+            sender,
             cancel_rx.as_ref(),
         )
         .await
@@ -305,7 +312,7 @@ async fn scan_tree(
     result: &mut ScanResult,
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
-    sender: Option<&mpsc::Sender<DiscoveredItem>>,
+    sender: &mpsc::Sender<DiscoveredItem>,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> bool {
     let mut stack = vec![root.to_path_buf()];
@@ -453,12 +460,8 @@ async fn scan_tree(
                 image_paths,
                 mediainfo_sidecar_path,
             };
-            if let Some(sender) = sender {
-                if sender.send(item).await.is_err() {
-                    return false;
-                }
-            } else {
-                result.items.push(item);
+            if sender.send(item).await.is_err() {
+                return false;
             }
         }
 

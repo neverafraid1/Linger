@@ -18,9 +18,7 @@ use emby_db::models::LibraryRow;
 use emby_db::repo::{items, libraries, tasks};
 use emby_media::artifacts::{remove_deleted_media_artifacts, remove_version_caches};
 use emby_metadata::scraper::ProviderBundle;
-use emby_scanner::scanner::{
-    ScanOptions, ScanResult, ScanTarget, scan_targets_stream_with_options_cancelable,
-};
+use emby_scanner::scanner::{ScanOptions, ScanTarget, scan_targets_stream_with_options_cancelable};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
@@ -2960,10 +2958,7 @@ impl LibraryScan {
         })
     }
 
-    async fn discover(
-        &self,
-        scan_targets: Vec<ScanTarget>,
-    ) -> anyhow::Result<(ScanIngestion, ScanResult)> {
+    async fn discover(&self, scan_targets: Vec<ScanTarget>) -> anyhow::Result<ScanIngestion> {
         let lib = &self.lib;
         let opts = &self.opts;
         if self.is_incremental_scan {
@@ -2997,7 +2992,7 @@ impl LibraryScan {
         let roots = self.library_paths.clone();
         let protection = Arc::clone(&self.protection);
         let scan_task = tokio::spawn(async move {
-            let mut result = ScanResult::default();
+            let mut errors = Vec::new();
             let mut timed_out_roots = HashSet::new();
             for target in scan_targets {
                 if scan_tx.is_closed() || scan_is_cancelled(&cancel_rx_for_walk) {
@@ -3005,7 +3000,7 @@ impl LibraryScan {
                 }
                 let root = scan_root_for_path(&roots, target.path());
                 if timed_out_roots.contains(root) || path_backed_off(&protection, target.path()) {
-                    result.errors.push(format!(
+                    errors.push(format!(
                         "Skipping backed-off path {}",
                         target.path().display()
                     ));
@@ -3023,13 +3018,9 @@ impl LibraryScan {
                     record_mount_failure(&protection, root);
                     timed_out_roots.insert(root.to_path_buf());
                 }
-                result.total_files_scanned += batch.total_files_scanned;
-                result.errors.append(&mut batch.errors);
-                result
-                    .timed_out_directories
-                    .append(&mut batch.timed_out_directories);
+                errors.append(&mut batch.errors);
             }
-            Ok::<_, emby_core::error::AppError>(result)
+            Ok::<_, emby_core::error::AppError>(errors)
         });
 
         let mut ingestion = ScanIngestion::new(self.extract_previews_after_scan);
@@ -3055,11 +3046,12 @@ impl LibraryScan {
             }
         }
         drop(scan_rx);
-        let mut result = scan_task
+        let mut errors = scan_task
             .await
             .map_err(|error| anyhow::anyhow!("Scanner task failed: {error}"))??;
-        result.errors.append(&mut ingestion.errors);
-        Ok((ingestion, result))
+        errors.append(&mut ingestion.errors);
+        ingestion.errors = errors;
+        Ok(ingestion)
     }
 
     async fn run(
@@ -3068,13 +3060,13 @@ impl LibraryScan {
         mutation: tokio::sync::MutexGuard<'_, ()>,
     ) -> anyhow::Result<()> {
         let lib = &self.lib;
-        let (ingestion, result) = self.discover(scan_targets).await?;
         let ScanIngestion {
             mut changes,
             new_items,
             mut scanned_paths,
+            errors,
             ..
-        } = ingestion;
+        } = self.discover(scan_targets).await?;
         let discovered_count = scanned_paths.len();
         let scan_cancelled = scan_is_cancelled(&self.cancel_rx);
         let has_metadata_work = !new_items.is_empty();
@@ -3083,11 +3075,11 @@ impl LibraryScan {
             "Library {}: found {} media files, {} errors{}",
             lib.name,
             discovered_count,
-            result.errors.len(),
+            errors.len(),
             if scan_cancelled { " (cancelled)" } else { "" }
         );
-        let scan_had_errors = !result.errors.is_empty();
-        for err in &result.errors {
+        let scan_had_errors = !errors.is_empty();
+        for err in &errors {
             warn!("Scan error: {err}");
         }
         scanned_paths.sort_unstable();
@@ -3864,10 +3856,10 @@ mod tests {
             &protection,
         )
         .await;
-        let (mut ingestion, result) = scan
+        let mut ingestion = scan
             .discover(vec![ScanTarget::RecursiveDir(root.clone())])
             .await?;
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(ingestion.errors.is_empty(), "{:?}", ingestion.errors);
         assert_eq!(ingestion.scanned_paths.len(), 30);
         ingestion.scanned_paths.sort_unstable();
 
