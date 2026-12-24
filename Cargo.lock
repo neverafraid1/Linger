@@ -1007,11 +1007,13 @@ dependencies = [
  "futures-util",
  "hex",
  "image",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
+ "strsim",
  "tokio",
  "tracing",
  "unicode-normalization",
@@ -1023,9 +1025,11 @@ dependencies = [
 name = "emby-scanner"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "emby-core",
  "notify",
  "quick-xml",
+ "regex",
  "tempfile",
  "tokio",
  "tracing",

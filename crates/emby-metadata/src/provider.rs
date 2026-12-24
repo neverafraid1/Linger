@@ -4,7 +4,7 @@
 //! Providers are registered in AppState and called by the scraping engine.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,6 +15,12 @@ use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header::RETR
 use serde::de::DeserializeOwned;
 use tokio::sync::{SemaphorePermit, watch};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+mod cache;
+use cache::ProviderResponseCache;
+pub(crate) use cache::get_artwork_response;
+
+static RESPONSE_CACHE: LazyLock<Arc<ProviderResponseCache>> = LazyLock::new(Arc::default);
 
 /// Validate that a provider external identifier is strictly ASCII digits so
 /// untrusted input cannot inject path traversal (`..`, `/`) or query/fragment
@@ -158,6 +164,7 @@ pub(crate) struct ProviderHttp {
     name: &'static str,
     base_url: String,
     client: Client,
+    cache: Arc<ProviderResponseCache>,
     pub(crate) rate_limiter: Arc<ProviderRateLimiter>,
     pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
 }
@@ -171,6 +178,7 @@ impl ProviderHttp {
         min_interval: Duration,
     ) -> Self {
         Self {
+            cache: RESPONSE_CACHE.clone(),
             name,
             base_url: base_url.to_owned(),
             client: metadata_http_client(proxy_url, name),
@@ -305,52 +313,114 @@ pub(crate) fn normalized_search_key(value: &str) -> String {
         .join(" ")
 }
 
-fn search_tokens(value: &str) -> Vec<&str> {
-    value
-        .split_whitespace()
-        .filter(|token| token.len() > 1)
-        .collect()
+/// Degrade the query in order, keeping the most specific version first.
+pub fn title_search_candidates(cleaned_title: &str) -> Vec<String> {
+    static SUFFIX: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:(?:[\s._-]+(?:season|part|s)\s*|[\s_-]+)[0-9]{1,3}|[\s._-]*第[0-9零〇一二三四五六七八九十百两兩]+[季部篇])$",
+        ).ok()
+    });
+    static WORDS: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?P<cjk>[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]+)|(?P<latin>\p{Latin}+)|[0-9]+",
+        )
+        .ok()
+    });
+
+    let title = cleaned_title.trim();
+    let base = SUFFIX
+        .as_ref()
+        .and_then(|re| re.find(title))
+        .map_or(title, |suffix| title[..suffix.start()].trim());
+    let mut candidates = Vec::new();
+    let mut add = |value: &str| {
+        if !value.is_empty() && !candidates.iter().any(|v: &String| v == value) {
+            candidates.push(value.to_owned());
+        }
+    };
+    add(title);
+    add(base);
+    if let Some(words) = WORDS.as_ref() {
+        let (cjk, latin) = split_bilingual_title(base, words);
+        if !cjk.is_empty() && !latin.is_empty() {
+            add(&cjk);
+            add(&latin);
+        }
+    }
+    candidates
+}
+
+fn split_bilingual_title(title: &str, words: &regex::Regex) -> (String, String) {
+    let mut cjk = String::new();
+    let mut latin = Vec::new();
+    let mut has_cjk = false;
+    for word in words.captures_iter(title) {
+        if let Some(value) = word.name("latin") {
+            latin.push(value.as_str());
+        } else {
+            has_cjk |= word.name("cjk").is_some();
+            cjk.push_str(&word[0]);
+        }
+    }
+    if !has_cjk {
+        cjk.clear();
+    }
+    (cjk, latin.join(" "))
+}
+
+pub(crate) const MIN_AUTO_MATCH_SCORE: i32 = 600;
+
+fn title_score(query: &str, name: &str) -> i32 {
+    if query.is_empty() || name.is_empty() {
+        return 0;
+    }
+    if query == name {
+        return 1000;
+    }
+    let (short, long) = if query.len() <= name.len() {
+        (query, name)
+    } else {
+        (name, query)
+    };
+    let length = short.chars().count();
+    if let Some(tail) = long.strip_prefix(short)
+        && ((length >= 3 && tail.starts_with(' ') && !matches!(short, "the" | "and"))
+            || (length >= 2 && emby_core::chinese::contains_hanzi(short)))
+    {
+        return 700;
+    }
+    // Bound the quadratic fuzzy comparison for user-supplied titles.
+    if length >= 4 && long.len() <= 512 {
+        let similarity = strsim::normalized_levenshtein(query, name);
+        if similarity >= 0.8 {
+            return (similarity * 900.0) as i32;
+        }
+    }
+    0
 }
 
 pub(crate) fn score_search_result(
     query: &MetadataSearchQuery,
     result: &MetadataSearchResult,
 ) -> i32 {
-    let query_key = normalized_search_key(&query.name);
-    let name_key = normalized_search_key(&result.name);
-    let original_key = result
-        .original_name
-        .as_deref()
-        .map(normalized_search_key)
-        .unwrap_or_default();
-
-    let mut score = 0;
-    if name_key == query_key || original_key == query_key {
-        score += 1_000;
-    } else if name_key.contains(&query_key) || original_key.contains(&query_key) {
-        score += 450;
-    } else if query_key.contains(&name_key) && !name_key.is_empty() {
-        score += 250;
+    let key = normalized_search_key(&query.name);
+    let title = [
+        result.name.as_str(),
+        result.original_name.as_deref().unwrap_or_default(),
+    ]
+    .into_iter()
+    .map(|name| title_score(&key, &normalized_search_key(name)))
+    .max()
+    .unwrap_or_default();
+    let year = result
+        .year
+        .or_else(|| provider_year(None, result.premiere_date.as_deref()));
+    match query.year.zip(year).map(|(a, b)| a.abs_diff(b)) {
+        Some(0) if title > 0 => title + 150,
+        Some(1) if title > 0 => title + 75,
+        Some(2..) => title - 500,
+        _ => title,
     }
-
-    let query_tokens = search_tokens(&query_key);
-    let result_key = format!("{name_key} {original_key}");
-    let result_tokens = search_tokens(&result_key);
-    for token in &query_tokens {
-        if result_tokens.iter().any(|candidate| candidate == token) {
-            score += 50;
-        }
-    }
-
-    if let (Some(query_year), Some(result_year)) = (query.year, result.year) {
-        if query_year == result_year {
-            score += 300;
-        } else {
-            score -= (query_year - result_year).abs().min(25) * 10;
-        }
-    }
-
-    score
 }
 
 /// The type of media being scraped.
@@ -394,6 +464,10 @@ pub struct MetadataSearchResult {
 /// Full metadata result from a provider.
 #[derive(Debug, Clone, Default)]
 pub struct MetadataResult {
+    /// Imported sidecar locks apply to lower-priority providers and future refreshes.
+    pub lock_data: bool,
+    pub locked_fields: Vec<String>,
+
     // Core fields
     pub title: Option<String>,
     pub original_title: Option<String>,
@@ -428,8 +502,7 @@ pub struct MetadataResult {
     pub collection_id: Option<String>,
     pub collection_name: Option<String>,
 
-    /// A provider-specific primary image URL. Used by canonical person
-    /// materialization; title artwork continues to use `get_images`.
+    /// A person portrait or an episode still supplied with the metadata.
     pub primary_image_url: Option<String>,
 
     // Season-specific
@@ -540,6 +613,73 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_queries_are_ordered_and_deduplicated() {
+        for suffix in [" 2", " 第二季", "第二部", " Season 2", " S2", " Part 2"] {
+            let title = format!("进击的巨人{suffix}");
+            assert_eq!(
+                title_search_candidates(&title),
+                [title.as_str(), "进击的巨人"]
+            );
+        }
+        assert_eq!(
+            title_search_candidates("沙丘 Dune"),
+            ["沙丘 Dune", "沙丘", "Dune"]
+        );
+        assert_eq!(
+            title_search_candidates("沙丘2 Dune Part Two S2"),
+            [
+                "沙丘2 Dune Part Two S2",
+                "沙丘2 Dune Part Two",
+                "沙丘2",
+                "Dune Part Two"
+            ]
+        );
+        for title in [
+            "Blade Runner 2049",
+            "99.9",
+            "0.5的男人",
+            "2001 A Space Odyssey",
+        ] {
+            assert_eq!(title_search_candidates(title), [title]);
+        }
+        assert!(title_search_candidates("  ").is_empty());
+    }
+
+    #[test]
+    fn confidence_requires_a_similar_title_and_compatible_release_year() {
+        let query = MetadataSearchQuery {
+            name: "Inception".into(),
+            year: Some(2010),
+            ..Default::default()
+        };
+        let score = |name: &str, year| {
+            score_search_result(
+                &query,
+                &MetadataSearchResult {
+                    name: name.into(),
+                    year,
+                    original_name: None,
+                    provider_name: "test".into(),
+                    external_id: "1".into(),
+                    premiere_date: None,
+                    overview: None,
+                    image_url: None,
+                    provider_ids: HashMap::new(),
+                },
+            )
+        };
+        for title in ["Inception", "Inception: Extended", "Incepton"] {
+            for year in [None, Some(2009), Some(2010), Some(2011)] {
+                assert!(score(title, year) >= MIN_AUTO_MATCH_SCORE);
+            }
+        }
+        for title in ["", "Other Film", "The Inception Files"] {
+            assert!(score(title, Some(2010)) < MIN_AUTO_MATCH_SCORE);
+        }
+        assert!(score("Inception", Some(1980)) < MIN_AUTO_MATCH_SCORE);
+    }
 
     #[test]
     fn parse_retry_after_seconds_and_invalid_values() {

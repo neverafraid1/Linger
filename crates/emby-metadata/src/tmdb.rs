@@ -144,6 +144,81 @@ struct TmdbCrewMember {
     id: i64,
 }
 
+#[derive(Deserialize)]
+struct TmdbEpisodeDetail {
+    id: i64,
+    name: Option<String>,
+    overview: Option<String>,
+    air_date: Option<String>,
+    still_path: Option<String>,
+    runtime: Option<i32>,
+    vote_average: Option<f32>,
+    season_number: Option<i32>,
+    episode_number: i32,
+    #[serde(default)]
+    guest_stars: Vec<TmdbCastMember>,
+    #[serde(default)]
+    crew: Vec<TmdbCrewMember>,
+    external_ids: Option<TmdbEpisodeExternalIds>,
+}
+
+#[derive(Deserialize)]
+struct TmdbEpisodeExternalIds {
+    imdb_id: Option<String>,
+    tvdb_id: Option<i64>,
+}
+
+impl TmdbEpisodeDetail {
+    fn into_metadata(self, series_id: &str, season: i32) -> MetadataResult {
+        let mut provider_ids = HashMap::from([
+            ("Tmdb".into(), self.id.to_string()),
+            ("TmdbSeries".into(), series_id.to_owned()),
+        ]);
+        if let Some(ext) = self.external_ids {
+            if let Some(imdb) = ext.imdb_id {
+                provider_ids.insert("Imdb".into(), imdb);
+            }
+            if let Some(tvdb) = ext.tvdb_id {
+                provider_ids.insert("Tvdb".into(), tvdb.to_string());
+            }
+        }
+        let (actors, directors, writers) = map_tmdb_credits(self.guest_stars, self.crew);
+        MetadataResult {
+            title: self.name,
+            overview: self.overview,
+            year: provider_year(None, self.air_date.as_deref()),
+            premiere_date: self.air_date,
+            primary_image_url: self
+                .still_path
+                .filter(|path| !path.is_empty())
+                .map(|path| tmdb_image_url(&path, "original")),
+            runtime_minutes: self.runtime,
+            community_rating: self.vote_average,
+            season_number: Some(season),
+            episode_number: Some(self.episode_number),
+            actors,
+            directors,
+            writers,
+            provider_ids,
+            ..Default::default()
+        }
+    }
+
+    fn needs_text(&self) -> bool {
+        self.name.as_deref().is_none_or(|v| v.trim().is_empty())
+            || self.overview.as_deref().is_none_or(|v| v.trim().is_empty())
+    }
+
+    fn fill_text(&mut self, fallback: Self) {
+        if self.name.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            self.name = fallback.name;
+        }
+        if self.overview.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            self.overview = fallback.overview;
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct TmdbFallbackText {
     title: Option<String>,
@@ -336,7 +411,8 @@ impl TmdbProvider {
         path: &str,
         params: &[(&str, &str)],
     ) -> AppResult<T> {
-        self.http
+        let request = self
+            .http
             .send_with_rate_limit_retry(Method::GET, path, |request| {
                 let request = if self.use_bearer {
                     request.bearer_auth(&self.api_key)
@@ -344,10 +420,8 @@ impl TmdbProvider {
                     request.query(&[("api_key", &self.api_key)])
                 };
                 request.query(params)
-            })
-            .await?
-            .decode_json()
-            .await
+            });
+        self.http.cached_get(path, params, request).await
     }
 
     fn image_url(path: &str, size: &str) -> String {
@@ -554,11 +628,6 @@ impl TmdbProvider {
     ) -> AppResult<MetadataResult> {
         let (series_id, season_number) = Self::parse_season_external_id(external_id)?;
         let endpoint = format!("/tv/{series_id}/season/{season_number}");
-        let params = [
-            ("language", language),
-            ("append_to_response", "external_ids"),
-        ];
-
         #[derive(Deserialize, Default)]
         struct TmdbSeasonDetail {
             id: i64,
@@ -573,7 +642,7 @@ impl TmdbProvider {
             tvdb_id: Option<i64>,
         }
 
-        let mut detail: TmdbSeasonDetail = self.get(&endpoint, &params).await?;
+        let mut detail: TmdbSeasonDetail = self.season_json(&endpoint, language).await?;
         self.backfill_fallback_text(
             &endpoint,
             language,
@@ -602,84 +671,79 @@ impl TmdbProvider {
         })
     }
 
+    // Use identical params for season, episode and catalogue reads. The cache
+    // holds the original JSON so each consumer can deserialize its own fields.
+    async fn season_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        endpoint: &str,
+        language: &str,
+    ) -> AppResult<T> {
+        self.get(
+            endpoint,
+            &[
+                ("language", language),
+                ("append_to_response", "external_ids"),
+            ],
+        )
+        .await
+    }
+
+    async fn get_episode_details(
+        &self,
+        endpoint: &str,
+        season: i32,
+        episode: i32,
+        language: &str,
+    ) -> AppResult<TmdbEpisodeDetail> {
+        #[derive(Deserialize)]
+        struct Season {
+            season_number: Option<i32>,
+            episodes: Vec<TmdbEpisodeDetail>,
+        }
+
+        let batch: Season = self.season_json(endpoint, language).await?;
+        if batch.season_number.is_some_and(|number| number != season) {
+            return Err(AppError::BadGateway("Unexpected TMDB season number".into()));
+        }
+        batch
+            .episodes
+            .into_iter()
+            .find(|entry| {
+                entry.episode_number == episode
+                    && entry.season_number.is_none_or(|number| number == season)
+            })
+            .ok_or_else(|| AppError::NotFound(format!("Missing TMDB episode {season}x{episode}")))
+    }
+
     async fn get_episode_metadata(
         &self,
         external_id: &str,
         language: &str,
     ) -> AppResult<MetadataResult> {
-        let (series_id, season_number, episode_number) =
-            Self::parse_episode_external_id(external_id)?;
-        let endpoint = format!("/tv/{series_id}/season/{season_number}/episode/{episode_number}");
-        let params = [
-            ("language", language),
-            ("append_to_response", "credits,external_ids"),
-        ];
-
-        #[derive(Deserialize, Default)]
-        struct TmdbEpisodeDetail {
-            id: i64,
-            name: Option<String>,
-            overview: Option<String>,
-            air_date: Option<String>,
-            runtime: Option<i32>,
-            vote_average: Option<f32>,
-            season_number: Option<i32>,
-            episode_number: Option<i32>,
-            credits: Option<TmdbEpisodeCredits>,
-            external_ids: Option<TmdbEpisodeExternalIds>,
-        }
-        #[derive(Deserialize, Default)]
-        struct TmdbEpisodeCredits {
-            #[serde(default)]
-            guest_stars: Vec<TmdbCastMember>,
-            #[serde(default)]
-            crew: Vec<TmdbCrewMember>,
-        }
-        #[derive(Deserialize, Default)]
-        struct TmdbEpisodeExternalIds {
-            imdb_id: Option<String>,
-            tvdb_id: Option<i64>,
-        }
-
-        let mut detail: TmdbEpisodeDetail = self.get(&endpoint, &params).await?;
-        self.backfill_fallback_text(
-            &endpoint,
-            language,
-            None,
-            &mut detail.name,
-            &mut detail.overview,
-            None,
-        )
-        .await;
-        let mut provider_ids = HashMap::new();
-        provider_ids.insert("Tmdb".into(), detail.id.to_string());
-        provider_ids.insert("TmdbSeries".into(), series_id.to_string());
-        if let Some(ext) = detail.external_ids {
-            if let Some(imdb) = ext.imdb_id {
-                provider_ids.insert("Imdb".into(), imdb);
+        let (series_id, season, episode) = Self::parse_episode_external_id(external_id)?;
+        let season = season
+            .parse::<i32>()
+            .map_err(|_| AppError::ValidationError("Invalid TMDB season".into()))?;
+        let episode = episode
+            .parse::<i32>()
+            .map_err(|_| AppError::ValidationError("Invalid TMDB episode".into()))?;
+        let endpoint = format!("/tv/{series_id}/season/{season}");
+        let mut detail = self
+            .get_episode_details(&endpoint, season, episode, language)
+            .await?;
+        for lang in fallback_languages(language) {
+            if !detail.needs_text() {
+                break;
             }
-            if let Some(tvdb) = ext.tvdb_id {
-                provider_ids.insert("Tvdb".into(), tvdb.to_string());
+            if let Ok(other) = self
+                .get_episode_details(&endpoint, season, episode, lang)
+                .await
+                && other.id == detail.id
+            {
+                detail.fill_text(other);
             }
         }
-
-        let credits = detail.credits.unwrap_or_default();
-        let (actors, directors, writers) = map_tmdb_credits(credits.guest_stars, credits.crew);
-
-        Ok(MetadataResult {
-            title: detail.name,
-            overview: detail.overview,
-            premiere_date: detail.air_date,
-            runtime_minutes: detail.runtime,
-            community_rating: detail.vote_average,
-            season_number: detail.season_number,
-            episode_number: detail.episode_number,
-            actors,
-            directors,
-            writers,
-            provider_ids,
-            ..Default::default()
-        })
+        Ok(detail.into_metadata(series_id, season))
     }
 }
 
@@ -883,12 +947,6 @@ impl MetadataProvider for TmdbProvider {
         language: Option<&str>,
     ) -> AppResult<MetadataResult> {
         let lang = language.unwrap_or(&self.language);
-        if media_type == MediaType::Season {
-            return self.get_season_metadata(external_id, lang).await;
-        }
-        if media_type == MediaType::Episode {
-            return self.get_episode_metadata(external_id, lang).await;
-        }
         let endpoint = match media_type {
             MediaType::Movie => {
                 let id = validate_numeric_external_id(external_id, "TMDB movie")?;
@@ -898,7 +956,8 @@ impl MetadataProvider for TmdbProvider {
                 let id = validate_numeric_external_id(external_id, "TMDB series")?;
                 format!("/tv/{id}")
             }
-            MediaType::Season | MediaType::Episode => unreachable!(),
+            MediaType::Season => return self.get_season_metadata(external_id, lang).await,
+            MediaType::Episode => return self.get_episode_metadata(external_id, lang).await,
             MediaType::Person => {
                 let id = validate_numeric_external_id(external_id, "TMDB person")?;
                 format!("/person/{id}")
@@ -1231,9 +1290,9 @@ impl MetadataProvider for TmdbProvider {
         let seasons = series.validated_seasons()?;
         let season_entries = stream::iter(seasons.into_iter().map(|season| async move {
             let detail: CatalogSeasonDetail = self
-                .get(
+                .season_json(
                     &format!("/tv/{external_id}/season/{}", season.season_number),
-                    &[("language", language)],
+                    language,
                 )
                 .await?;
             detail.into_entries(&season)

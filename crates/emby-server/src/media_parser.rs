@@ -3,28 +3,27 @@
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use emby_scanner::provider_ids::x_episode_marker;
 use tracing::warn;
 
 /// 从文件名解析媒体名称和年份
 /// "Big Buck Bunny (2008)" -> ("Big Buck Bunny", Some(2008))
 pub(crate) fn parse_media_name(stem: &str) -> (String, Option<i32>) {
-    #[expect(
-        clippy::expect_used,
-        reason = "constant parenthesized media year regex"
-    )]
-    static PARENTHESIZED_YEAR: LazyLock<regex::Regex> = LazyLock::new(|| {
+    static PARENTHESIZED_YEAR: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?x)
             ^(?P<name>.*?)
             [\s._-]*[\(（](?P<year>(?:18|19|20)\d{2})[\)）]
             ",
         )
-        .expect("parenthesized media year regex must compile")
+        .ok()
     });
 
     let cleaned = emby_scanner::provider_ids::strip_provider_id_tags(stem);
     let trimmed = cleaned.trim();
-    if let Some(captures) = PARENTHESIZED_YEAR.captures(trimmed)
+    if let Some(captures) = PARENTHESIZED_YEAR
+        .as_ref()
+        .and_then(|re| re.captures(trimmed))
         && let Some(name) = captures.name("name")
         && let Some(year) = captures
             .name("year")
@@ -164,7 +163,7 @@ pub(crate) fn parse_episode_name_for_path(
     let path_context = episode_path_context(media_path, library_paths);
     if let Some(mut parsed) = parse_episode_name(stem) {
         if let Some(context) = path_context {
-            // MoviePilot-style TV layouts use the directory above `Season N`
+            // TV layouts use the directory above `Season N`
             // as the stable series identity. Filenames commonly use an
             // English release title (or contain no title at all), so grouping
             // by the filename would split one show into multiple Series rows.
@@ -199,7 +198,12 @@ impl ParsedEpisodeName {
                 season_dir: context.season_dir,
             };
         }
-        Self::fallback(stem)
+        let mut parsed = Self::fallback(stem);
+        if let Some((season, episode)) = coordinates {
+            parsed.season_number = Some(season);
+            parsed.episode_number = Some(episode);
+        }
+        parsed
     }
 }
 
@@ -212,16 +216,29 @@ pub(crate) struct EpisodePathContext {
     pub(crate) season_dir: Option<PathBuf>,
 }
 
+fn parse_season_directory(name: &str) -> Option<i32> {
+    static SEASON_DIRECTORY: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)^(?:
+            (?:season|s)[\s._-]*(?P<number>[0-9]{1,4})
+            |第[\s._-]*(?P<zh>[0-9一二三四五六七八九十百零〇两兩]+)[\s._-]*季
+        )(?:[\s._-]+.*|[(（][0-9]+[)）])?$",
+        )
+        .ok()
+    });
+    let name = name.trim();
+    if name.eq_ignore_ascii_case("special") || name.eq_ignore_ascii_case("specials") {
+        return Some(0);
+    }
+    let captures = SEASON_DIRECTORY.as_ref()?.captures(name)?;
+    let number = captures.name("number").or_else(|| captures.name("zh"))?;
+    parse_chinese_or_arabic_number(number.as_str())
+}
+
 pub(crate) fn episode_path_context(
     media_path: &Path,
     library_paths: &[PathBuf],
 ) -> Option<EpisodePathContext> {
-    #[expect(clippy::expect_used, reason = "constant season directory regex")]
-    static SEASON_DIRECTORY: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^(?:season|s)[ ._-]*(?P<season>\d{1,4})$")
-            .expect("season directory regex must compile")
-    });
-
     for directory in media_path.parent()?.ancestors() {
         if is_library_root(directory, library_paths) {
             break;
@@ -230,20 +247,7 @@ pub(crate) fn episode_path_context(
             continue;
         };
         let directory_name = directory_name.to_string_lossy();
-        let season_number = if directory_name.eq_ignore_ascii_case("special")
-            || directory_name.eq_ignore_ascii_case("specials")
-        {
-            Some(0)
-        } else {
-            SEASON_DIRECTORY
-                .captures(&directory_name)
-                .and_then(|captures| {
-                    captures
-                        .name("season")
-                        .and_then(|value| value.as_str().parse::<i32>().ok())
-                })
-        };
-        let Some(season_number) = season_number else {
+        let Some(season_number) = parse_season_directory(&directory_name) else {
             continue;
         };
         let series_directory = directory.parent()?;
@@ -264,12 +268,11 @@ pub(crate) fn parent_series_context(
     media_path: &Path,
     library_paths: &[PathBuf],
 ) -> Option<EpisodePathContext> {
-    #[expect(clippy::expect_used, reason = "constant season bundle regex")]
-    static SEASON_BUNDLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    static SEASON_BUNDLE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)(?:^|[\s._-])S(?P<s_number>\d{1,4})(?:$|[\s._-])|Season[\s._-]*(?P<season_number>\d{1,4})|第[\s._-]*(?P<zh_season>[0-9一二三四五六七八九十百零〇两兩]+)[\s._-]*季",
         )
-        .expect("season bundle regex must compile")
+        .ok()
     });
 
     let direct_parent = media_path.parent()?;
@@ -279,7 +282,9 @@ pub(crate) fn parent_series_context(
             .parent()
             .and_then(Path::file_name)
             .is_some_and(|name| name.eq_ignore_ascii_case("bdmv"));
-    let bundle_captures = SEASON_BUNDLE.captures(&direct_name);
+    let bundle_captures = SEASON_BUNDLE
+        .as_ref()
+        .and_then(|re| re.captures(&direct_name));
     let (series_directory, season_dir) = if bdmv_stream {
         (direct_parent.parent()?.parent()?, None)
     } else if bundle_captures.is_some() {
@@ -369,48 +374,38 @@ pub(crate) fn series_context_from_directory(
 }
 
 pub(crate) fn parse_episode_coordinates(stem: &str) -> Option<(i32, i32)> {
-    #[expect(clippy::expect_used, reason = "constant episode coordinates regex")]
-    static COORDINATES: LazyLock<regex::Regex> = LazyLock::new(|| {
+    static COORDINATES: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)(?:^|[\s._-])S(?P<season>\d{1,4})[\s._-]*EP?(?P<episode>\d{1,4})(?:$|[^0-9])",
         )
-        .expect("episode coordinates regex must compile")
+        .ok()
     });
 
-    let captures = COORDINATES.captures(stem)?;
+    let Some(captures) = COORDINATES.as_ref()?.captures(stem) else {
+        return x_episode_marker(stem).map(|(_, season, episode)| (season, episode));
+    };
     let season = captures.name("season")?.as_str().parse::<i32>().ok()?;
     let episode = captures.name("episode")?.as_str().parse::<i32>().ok()?;
     Some((season, episode))
 }
 
 pub(crate) fn contextual_episode_number(stem: &str, has_season_context: bool) -> Option<i32> {
-    #[expect(clippy::expect_used, reason = "constant episode-only regex")]
-    static EPISODE_ONLY: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?ix)(?:^|[\s._\-\[])EP?(?P<episode>\d{1,4})(?:$|[\s._\-\]])")
-            .expect("episode-only regex must compile")
+    static EPISODE_ONLY: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(r"(?ix)(?:^|[\s._\-\[])EP?(?P<episode>\d{1,4})(?:$|[\s._\-\]])").ok()
     });
-    #[expect(clippy::expect_used, reason = "constant Chinese episode regex")]
-    static CHINESE_EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"第[\s._-]*(?P<episode>\d{1,4})[\s._-]*(?:集|话|話|期)")
-            .expect("Chinese episode regex must compile")
+    static CHINESE_EPISODE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(r"第[\s._-]*(?P<episode>\d{1,4})[\s._-]*(?:集|话|話|期)").ok()
     });
-    #[expect(clippy::expect_used, reason = "constant dash episode regex")]
-    static DASH_EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[\s._])-[\s._]*(?P<episode>\d{1,4})(?:$|[\s._\-\[\(（「])")
-            .expect("dash episode regex must compile")
+    static DASH_EPISODE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[\s._])-[\s._]*(?P<episode>\d{1,4})(?:$|[\s._\-\[\(（「])").ok()
     });
-    #[expect(clippy::expect_used, reason = "constant bracket episode regex")]
-    static BRACKET_EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\[(?P<episode>\d{1,4})\]").expect("bracket episode regex must compile")
-    });
-    #[expect(clippy::expect_used, reason = "constant leading episode regex")]
-    static LEADING_EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^(?P<episode>\d{1,4})(?:$|[\s._\-\[\(（「])")
-            .expect("leading episode regex must compile")
-    });
+    static BRACKET_EPISODE: LazyLock<Option<regex::Regex>> =
+        LazyLock::new(|| regex::Regex::new(r"\[(?P<episode>\d{1,4})\]").ok());
+    static LEADING_EPISODE: LazyLock<Option<regex::Regex>> =
+        LazyLock::new(|| regex::Regex::new(r"^(?P<episode>\d{1,4})(?:$|[\s._\-\[\(（「])").ok());
 
-    let parse = |regex: &regex::Regex| {
-        regex.captures(stem).and_then(|captures| {
+    let parse = |regex: &Option<regex::Regex>| {
+        regex.as_ref()?.captures(stem).and_then(|captures| {
             captures
                 .name("episode")
                 .and_then(|value| value.as_str().parse::<i32>().ok())
@@ -430,8 +425,7 @@ pub(crate) fn contextual_episode_number(stem: &str, has_season_context: bool) ->
 }
 
 pub(crate) fn parse_episode_name(stem: &str) -> Option<ParsedEpisodeName> {
-    #[expect(clippy::expect_used, reason = "constant episode filename regex")]
-    static EPISODE_NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+    static EPISODE_NAME: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)
         ^(?P<title>.+?)
@@ -442,9 +436,20 @@ pub(crate) fn parse_episode_name(stem: &str) -> Option<ParsedEpisodeName> {
         (?P<tail>(?:[^0-9].*)?)$
         ",
         )
-        .expect("episode filename regex must compile")
+        .ok()
     });
-    let caps = EPISODE_NAME.captures(stem)?;
+    let normalized;
+    let stem = if let Some((range, season, episode)) = x_episode_marker(stem) {
+        normalized = format!(
+            "{}S{season}E{episode}{}",
+            &stem[..range.start],
+            &stem[range.end..]
+        );
+        &normalized
+    } else {
+        stem
+    };
+    let caps = EPISODE_NAME.as_ref()?.captures(stem)?;
     let raw_title = caps.name("title")?.as_str();
     let series_name = normalize_media_title(raw_title);
     if series_name.is_empty() {
@@ -639,5 +644,66 @@ pub(crate) fn media_info_requires_background_probe(
         allow_remote_strm_probe || has_sidecar_candidate
     } else {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x_coordinates_work_with_names_and_bare_filenames() {
+        for marker in ["1x02", "01x02", "01X02"] {
+            let name = format!("Series.2022.{marker}.The.Pilot");
+            let parsed = parse_episode_name_for_path(
+                &name,
+                Path::new("/tv/show.mkv"),
+                &[PathBuf::from("/tv")],
+            );
+            assert_eq!(parsed.series_name, "Series");
+            assert_eq!(parsed.year, Some(2022));
+            assert_eq!(parsed.episode_title.as_deref(), Some("The Pilot"));
+            assert_eq!(parsed.season_number, Some(1));
+            assert_eq!(parsed.episode_number, Some(2));
+            assert_eq!(parse_episode_coordinates(marker), Some((1, 2)));
+            let bare =
+                parse_episode_name_for_path(marker, Path::new("/tv/Show/Season 1/01x02.mkv"), &[]);
+            assert_eq!(bare.series_name, "Show");
+            assert_eq!(bare.episode_number, Some(2));
+        }
+        for name in [
+            "Video.1920x1080",
+            "Show 4x3",
+            "Movie.1280x720",
+            "16x9",
+            "Movie.1x0200",
+        ] {
+            assert!(parse_episode_coordinates(name).is_none(), "{name}");
+            assert!(parse_episode_name(name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn qualified_seasons_survive_intervening_directories() {
+        for folder in [
+            "Season 1 DV",
+            "Season 1 - HDR",
+            "Season 1 国语",
+            "Season 1 (1)",
+            "S01 - Remux",
+            "第一季 HDR",
+        ] {
+            let path = PathBuf::from("/tv/Show").join(folder).join("Disc/02.mkv");
+            let parsed = parse_episode_name_for_path("02", &path, &[]);
+            assert_eq!(parsed.series_name, "Show", "{folder}");
+            assert_eq!(parsed.season_number, Some(1), "{folder}");
+            assert_eq!(parsed.episode_number, Some(2));
+            assert_eq!(
+                parsed.season_dir,
+                Some(PathBuf::from("/tv/Show").join(folder))
+            );
+        }
+        assert_eq!(parse_season_directory("S01E02"), None);
+        assert_eq!(parse_season_directory("Season 12345"), None);
     }
 }

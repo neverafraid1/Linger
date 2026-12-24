@@ -12,7 +12,9 @@
 
 use std::collections::HashMap;
 
-use crate::provider::{MediaType, MetadataResult};
+use emby_scanner::nfo::field_locked;
+
+use crate::provider::{MediaType, MetadataResult, PersonInfo, normalized_search_key};
 
 pub(crate) const TRUSTED_PROVIDERS: [&str; 3] = ["Tmdb", "Tvdb", "Imdb"];
 
@@ -138,102 +140,142 @@ pub(crate) fn compare_identity(
     relation
 }
 
-/// Merge multiple MetadataResult instances by priority.
-///
-/// `sources` is a slice of (priority, result) pairs.
-/// Lower priority number = higher precedence.
-pub fn merge(sources: &[(u32, MetadataResult)]) -> MetadataResult {
-    if sources.is_empty() {
-        return MetadataResult::default();
+// Match the TMDB cast limit. Longer, explicitly curated lists stay intact.
+const PEOPLE_CAP: usize = 20;
+
+fn person_ids(person: &PersonInfo) -> HashMap<String, String> {
+    let mut ids = HashMap::new();
+    for (provider, id) in &person.provider_ids {
+        let key = if provider.eq_ignore_ascii_case("TvdbPerson") {
+            "Tvdb"
+        } else {
+            provider
+        };
+        insert_provider_id(&mut ids, key, id);
     }
+    ids
+}
 
-    // Sort by priority ascending (lowest number first = highest priority)
-    let mut sorted: Vec<&(u32, MetadataResult)> = sources.iter().collect();
-    sorted.sort_by_key(|(p, _)| *p);
-
-    let mut result = MetadataResult::default();
-
-    for (_, src) in sorted {
-        // Scalar string fields — take first non-None value
-        macro_rules! merge_opt {
-            ($field:ident) => {
-                if result.$field.is_none()
-                    && src
-                        .$field
-                        .as_deref()
-                        .is_some_and(|value| !value.trim().is_empty())
-                {
-                    result.$field = src.$field.clone();
-                }
-            };
+fn person_match(primary: &[PersonInfo], other: &PersonInfo) -> Option<usize> {
+    let ids = person_ids(other);
+    let name = normalized_search_key(&other.name);
+    let mut by_name = None;
+    for (index, person) in primary.iter().enumerate() {
+        match compare_identity(&person_ids(person), &ids) {
+            IdentityMatch::Corroborated => return Some(index),
+            IdentityMatch::Conflict => continue,
+            IdentityMatch::Unrelated => {}
         }
+        if by_name.is_none() && !name.is_empty() && normalized_search_key(&person.name) == name {
+            by_name = Some(index);
+        }
+    }
+    by_name
+}
 
-        merge_opt!(title);
-        merge_opt!(original_title);
-        merge_opt!(sort_title);
-        merge_opt!(overview);
-        merge_opt!(tagline);
-        merge_opt!(premiere_date);
-        merge_opt!(end_date);
-        merge_opt!(status);
-        merge_opt!(official_rating);
-        merge_opt!(primary_image_url);
-        merge_opt!(collection_id);
-        merge_opt!(collection_name);
+fn backfill_text(primary: &mut Option<String>, other: &Option<String>) {
+    if primary
+        .as_deref()
+        .is_none_or(|value| value.trim().is_empty())
+        && other
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        primary.clone_from(other);
+    }
+}
 
-        // Numeric optional fields
-        macro_rules! merge_num {
-            ($field:ident) => {
-                if result.$field.is_none() && src.$field.is_some() {
+fn merge_people(primary: &mut Vec<PersonInfo>, incoming: &[PersonInfo]) {
+    let first_source = primary.is_empty();
+    for person in incoming.iter().filter(|p| !p.name.trim().is_empty()) {
+        if !first_source && let Some(index) = person_match(primary, person) {
+            let target = &mut primary[index];
+            target.provider_ids.retain(|_, id| !id.trim().is_empty());
+            merge_provider_ids(&mut target.provider_ids, &person.provider_ids);
+            backfill_text(&mut target.image_url, &person.image_url);
+            backfill_text(&mut target.role, &person.role);
+        } else if first_source || primary.len() < PEOPLE_CAP {
+            primary.push(person.clone());
+        }
+    }
+}
+
+fn merge_strings(result: &mut MetadataResult, src: &MetadataResult) {
+    macro_rules! text {
+        ($field:ident, $lock:literal) => {
+            if !field_locked(&result.locked_fields, $lock) {
+                backfill_text(&mut result.$field, &src.$field);
+            }
+        };
+    }
+    text!(title, "Name");
+    text!(original_title, "OriginalTitle");
+    text!(sort_title, "SortName");
+    text!(overview, "Overview");
+    text!(tagline, "Tagline");
+    text!(premiere_date, "PremiereDate");
+    text!(end_date, "EndDate");
+    text!(status, "Status");
+    text!(official_rating, "OfficialRating");
+    text!(primary_image_url, "Images");
+    text!(collection_id, "Collection");
+    text!(collection_name, "Collection");
+}
+
+fn merge_lists(result: &mut MetadataResult, src: &MetadataResult) {
+    macro_rules! list {
+        ($field:ident, $lock:literal) => {
+            if result.$field.is_empty() && !field_locked(&result.locked_fields, $lock) {
+                result.$field = src
+                    .$field
+                    .iter()
+                    .filter(|value| !value.trim().is_empty())
+                    .cloned()
+                    .collect();
+            }
+        };
+    }
+    list!(genres, "Genres");
+    list!(tags, "Tags");
+    list!(studios, "Studios");
+    list!(production_locations, "ProductionLocations");
+    if !field_locked(&result.locked_fields, "Cast") {
+        merge_people(&mut result.directors, &src.directors);
+        merge_people(&mut result.writers, &src.writers);
+        merge_people(&mut result.actors, &src.actors);
+    }
+}
+
+/// Merge in priority order. A local lock protects even an intentionally blank
+/// value from lower-priority backfill.
+pub fn merge(sources: &[(u32, MetadataResult)]) -> MetadataResult {
+    let mut sorted: Vec<_> = sources.iter().collect();
+    sorted.sort_by_key(|(priority, _)| *priority);
+    let mut result = MetadataResult::default();
+    for (_, src) in sorted {
+        merge_strings(&mut result, src);
+        merge_lists(&mut result, src);
+        macro_rules! number {
+            ($field:ident, $lock:literal) => {
+                if result.$field.is_none() && !field_locked(&result.locked_fields, $lock) {
                     result.$field = src.$field;
                 }
             };
         }
-
-        merge_num!(year);
-        merge_num!(runtime_minutes);
-        merge_num!(community_rating);
-        merge_num!(season_number);
-        merge_num!(episode_number);
-
-        // Array fields — take first non-empty array
-        macro_rules! merge_string_vec {
-            ($field:ident) => {
-                if result.$field.is_empty() {
-                    result.$field = src
-                        .$field
-                        .iter()
-                        .filter(|value| !value.trim().is_empty())
-                        .cloned()
-                        .collect();
-                }
-            };
+        number!(year, "ProductionYear");
+        number!(runtime_minutes, "Runtime");
+        number!(community_rating, "CommunityRating");
+        number!(season_number, "ParentIndexNumber");
+        number!(episode_number, "IndexNumber");
+        if !field_locked(&result.locked_fields, "ProviderIds") {
+            merge_provider_ids(&mut result.provider_ids, &src.provider_ids);
         }
-
-        merge_string_vec!(genres);
-        merge_string_vec!(tags);
-        merge_string_vec!(studios);
-        merge_string_vec!(production_locations);
-
-        macro_rules! merge_people {
-            ($field:ident) => {
-                if result.$field.is_empty() {
-                    result.$field = src
-                        .$field
-                        .iter()
-                        .filter(|person| !person.name.trim().is_empty())
-                        .cloned()
-                        .collect();
-                }
-            };
+        result.locked_fields.extend_from_slice(&src.locked_fields);
+        if src.lock_data {
+            result.lock_data = true;
+            break;
         }
-        merge_people!(directors);
-        merge_people!(writers);
-        merge_people!(actors);
-
-        merge_provider_ids(&mut result.provider_ids, &src.provider_ids);
     }
-
     result
 }
 
@@ -256,6 +298,94 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    fn actor(name: &str, provider: &str, id: &str) -> PersonInfo {
+        PersonInfo {
+            name: name.into(),
+            provider_ids: HashMap::from([(provider.into(), id.into())]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn merge_cast_matches_ids_before_names_and_backfills_fields() {
+        let local = MetadataResult {
+            actors: vec![
+                PersonInfo {
+                    name: "José".into(),
+                    order: Some(1),
+                    ..Default::default()
+                },
+                PersonInfo {
+                    role: Some("Lead".into()),
+                    ..actor("林", "Tmdb", "17")
+                },
+            ],
+            ..Default::default()
+        };
+        let remote = MetadataResult {
+            actors: vec![
+                PersonInfo {
+                    image_url: Some("lin.jpg".into()),
+                    role: Some("Other".into()),
+                    ..actor("Lin", "Tmdb", "17")
+                },
+                PersonInfo {
+                    role: Some("Guest".into()),
+                    ..actor("JOSE", "Tmdb", "23")
+                },
+                actor("Other", "Tmdb", "24"),
+            ],
+            ..Default::default()
+        };
+        let third = MetadataResult {
+            actors: vec![PersonInfo {
+                image_url: Some("j.jpg".into()),
+                ..actor("Jose", "TvdbPerson", "2")
+            }],
+            ..Default::default()
+        };
+        let merged = merge(&[(1, remote), (0, local), (2, third)]);
+        assert_eq!(merged.actors.len(), 3);
+        let jose = &merged.actors[0];
+        assert_eq!(jose.name, "José");
+        assert_eq!(jose.order, Some(1));
+        assert_eq!(jose.role.as_deref(), Some("Guest"));
+        assert_eq!(jose.image_url.as_deref(), Some("j.jpg"));
+        assert_eq!(jose.provider_ids["Tmdb"], "23");
+        assert_eq!(jose.provider_ids["TvdbPerson"], "2");
+        assert_eq!(merged.actors[1].name, "林");
+        assert_eq!(merged.actors[1].role.as_deref(), Some("Lead"));
+        assert_eq!(merged.actors[1].image_url.as_deref(), Some("lin.jpg"));
+        assert_eq!(merged.actors[2].name, "Other");
+    }
+
+    #[test]
+    fn matching_name_cannot_override_conflicting_ids_and_cap_still_allows_backfill() {
+        let primary = MetadataResult {
+            actors: (1..=PEOPLE_CAP)
+                .map(|i| actor(&format!("Person {i}"), "Tmdb", &i.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let secondary = MetadataResult {
+            actors: vec![
+                PersonInfo {
+                    role: Some("Wrong".into()),
+                    ..actor("Person 1", "Tmdb", "88")
+                },
+                actor("Extra", "Tmdb", "99"),
+                PersonInfo {
+                    role: Some("Right".into()),
+                    ..actor("Other name", "Tmdb", "1")
+                },
+            ],
+            ..Default::default()
+        };
+        let merged = merge(&[(1, primary), (2, secondary)]);
+        assert_eq!(merged.actors.len(), PEOPLE_CAP);
+        assert_eq!(merged.actors[0].role.as_deref(), Some("Right"));
     }
 
     #[test]

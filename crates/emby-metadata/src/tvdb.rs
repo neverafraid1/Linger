@@ -248,6 +248,12 @@ impl TvdbProvider {
     }
 
     async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> AppResult<T> {
+        self.http
+            .cached_get(path, &[], self.get_with_token_refresh(path))
+            .await
+    }
+
+    async fn get_with_token_refresh(&self, path: &str) -> AppResult<ProviderResponse<'_>> {
         let token = self.get_token().await?;
         let mut resp = self.authorized_get(path, &token).await?;
         if resp.status() == StatusCode::UNAUTHORIZED {
@@ -269,7 +275,7 @@ impl TvdbProvider {
             resp = self.authorized_get(path, &new_token).await?;
         }
 
-        resp.decode_json().await
+        Ok(resp)
     }
 
     fn hierarchy_parts(external_id: &str, expected: usize) -> AppResult<Vec<i64>> {
@@ -866,7 +872,7 @@ impl MetadataProvider for TvdbProvider {
             let (entity, id) = match media_type {
                 MediaType::Season => ("seasons", self.resolve_season_id(external_id).await?),
                 MediaType::Episode => ("episodes", self.resolve_episode_id(external_id).await?),
-                _ => unreachable!(),
+                _ => return Ok(Vec::new()),
             };
             let response: TvdbData<ImageData> =
                 self.get(&format!("/{entity}/{id}/extended")).await?;

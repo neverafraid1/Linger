@@ -28,8 +28,9 @@ use crate::merge::{
 };
 use crate::posterizarr::{AssetIds, PosterizarrFetchResult, PosterizarrImageFetcher};
 use crate::provider::{
-    EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
-    PersonInfo, RemoteImageResult, shared_http_client,
+    EpisodeCatalogEntry, MIN_AUTO_MATCH_SCORE, MediaType, MetadataProvider, MetadataResult,
+    MetadataSearchQuery, MetadataSearchResult, PersonInfo, RemoteImageResult, score_search_result,
+    shared_http_client, title_search_candidates,
 };
 use emby_db::models::MediaItemRow;
 use emby_db::repo::{
@@ -41,15 +42,19 @@ use emby_db::repo::{
         find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy, update_metadata,
     },
     people::{
-        PersonMetadataRefresh, PersonStub, PortraitSnapshot, claim_metadata_refreshes,
-        complete_claimed_metadata_refresh, upsert_stubs,
+        PersonMetadataRefresh, PersonStub, PortraitSnapshot, complete_claimed_metadata_refresh,
+        upsert_stubs,
     },
 };
-use emby_scanner::nfo::{NfoMetadata, parse_file};
+use emby_scanner::nfo::{NfoMetadata, field_locked, parse_file};
 use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo};
 use emby_scanner::provider_ids::{
-    extract_provider_ids_from_path, replace_separator_dots, strip_provider_id_tags,
+    clean_release_title, extract_provider_ids_from_path, is_release_year, strip_provider_id_tags,
+    x_episode_marker,
 };
+
+mod enrichment;
+use enrichment::{ActorBatch, ActorEnrichmentQueue};
 
 /// Process-wide single-flight lock table preventing redundant concurrent scrapes
 /// of the same logical work.
@@ -911,6 +916,58 @@ fn metadata_provider_key(source: &str) -> Option<&'static str> {
     }
 }
 
+fn best_search_hit(
+    query: &MetadataSearchQuery,
+    results: Vec<MetadataSearchResult>,
+) -> Option<MetadataSearchResult> {
+    let mut best = None;
+    let mut best_score = MIN_AUTO_MATCH_SCORE - 1;
+    for hit in results {
+        if hit.external_id.trim().is_empty() {
+            continue;
+        }
+        let score = match compare_identity(&query.provider_ids, &hit.provider_ids) {
+            IdentityMatch::Conflict => continue,
+            // An explicit external ID crosswalk can return a localized title.
+            IdentityMatch::Corroborated => return Some(hit),
+            IdentityMatch::Unrelated => score_search_result(query, &hit),
+        };
+        if score > best_score {
+            best_score = score;
+            best = Some(hit);
+        }
+    }
+    best
+}
+
+async fn search_candidates(
+    provider: &dyn MetadataProvider,
+    mut query: MetadataSearchQuery,
+) -> AppResult<Option<MetadataSearchResult>> {
+    let year = query.year;
+    let mut names = title_search_candidates(&query.name);
+    if names.is_empty() && !query.provider_ids.is_empty() {
+        names.push(String::new());
+    }
+    for filter in std::iter::once(year).chain(year.map(|_| None)) {
+        for name in &names {
+            query.name.clone_from(name);
+            query.year = filter;
+            let results = match provider.search(&query).await {
+                Ok(results) => results,
+                Err(AppError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            // Dropping the upstream filter must not drop local year evidence.
+            query.year = year;
+            if let Some(hit) = best_search_hit(&query, results) {
+                return Ok(Some(hit));
+            }
+        }
+    }
+    Ok(None)
+}
+
 struct ScrapeSession<'a> {
     pool: &'a PgPool,
     item_id: i64,
@@ -1159,20 +1216,14 @@ impl ScrapeSession<'_> {
             language: Some(self.lang.to_string()),
             include_adult: self.options.enable_adult_metadata,
         };
-        let results = match source.provider.search(&query).await {
-            Ok(results) => results,
+        let first = match search_candidates(source.provider, query).await {
+            Ok(Some(hit)) => hit,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 warn!("{} search failed for '{}': {error}", source.name, self.name);
                 *last_error = Some(format!("{} search failed: {error}", source.name));
                 return Ok(None);
             }
-        };
-        let Some(first) = results.into_iter().find(|candidate| {
-            !candidate.external_id.trim().is_empty()
-                && compare_identity(&identity.ids, &candidate.provider_ids)
-                    != IdentityMatch::Conflict
-        }) else {
-            return Ok(None);
         };
         let mut evidence = HashMap::new();
         merge_provider_ids(&mut evidence, &first.provider_ids);
@@ -1416,6 +1467,10 @@ pub async fn scrape_item_full(
 
     // ── Step 1: 读取 NFO（priority=0，最高优先级）与路径 Provider ID 标记 ──
     let local_nfo = LocalNfo::prepare(media_path, nfo_path, item_type, options).await;
+    let local = local_nfo.metadata.as_ref();
+    let lock_data = local.is_some_and(|nfo| nfo.lock_data);
+    let allow_dedup_reuse =
+        allow_dedup_reuse && !lock_data && local.is_none_or(|nfo| nfo.locked_fields.is_empty());
     let mut all_results: Vec<_> = local_nfo.metadata.into_iter().map(|nfo| (0, nfo)).collect();
 
     let mut ordered_providers = order_sources(
@@ -1423,7 +1478,7 @@ pub async fn scrape_item_full(
         &options.metadata_fetcher_order,
         !options.metadata_fetchers_configured,
     );
-    ordered_providers.retain(|s| s.provider.posterizarr().is_none());
+    ordered_providers.retain(|s| !lock_data && s.provider.posterizarr().is_none());
     let image_providers = ordered_images(providers, options);
     let has_image_providers = !image_providers.is_empty();
     let tvdb_available = ordered_providers
@@ -1471,15 +1526,16 @@ pub async fn scrape_item_full(
     if let Some(outcome) = session.reuse_local(&identity).await? {
         return Ok(outcome);
     }
-    if let Some(outcome) = session
-        .resolve_providers(
-            &ordered_providers,
-            year,
-            &mut identity,
-            &mut all_results,
-            &image_providers,
-        )
-        .await?
+    if !lock_data
+        && let Some(outcome) = session
+            .resolve_providers(
+                &ordered_providers,
+                year,
+                &mut identity,
+                &mut all_results,
+                &image_providers,
+            )
+            .await?
     {
         return Ok(outcome);
     }
@@ -1552,15 +1608,20 @@ async fn persist_scrape(
         );
         return Ok(ScrapeOutcome::SkippedLocked);
     }
-    let artwork = refresh_artwork(
-        session,
-        item_id,
-        existing_row.entity_id,
-        image_providers,
-        image_lang,
-        merged,
-    )
-    .await?;
+    let dispatch = if merged.lock_data || field_locked(&merged.locked_fields, "Images") {
+        false
+    } else {
+        refresh_artwork(
+            session,
+            item_id,
+            existing_row.entity_id,
+            image_providers,
+            image_lang,
+            merged,
+        )
+        .await?
+        .dispatch
+    };
     let update = metadata_update(
         session,
         &existing_row,
@@ -1584,14 +1645,16 @@ async fn persist_scrape(
     info!("Scraped '{}' successfully", name);
 
     // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
-    save_local_nfo(nfo_write_path, merged, item_type).await;
+    if !merged.lock_data {
+        save_local_nfo(nfo_write_path, merged, item_type).await;
+    }
 
     Ok(finish_collection(
         session,
         existing_row.library_id,
         image_lang,
         update,
-        artwork.dispatch,
+        dispatch,
     )
     .await)
 }
@@ -1609,6 +1672,7 @@ async fn finish_collection(
     let touched_collection_id = update.tmdb_collection_id;
     let touched_collection_name = update.tmdb_collection_name;
     if session.item_type == "Movie"
+        && update.is_locked != Some(true)
         && options.import_collections
         && !options.defer_collection_sync
         && let Some(collection_tmdb_id) = touched_collection_id.as_deref()
@@ -1664,6 +1728,7 @@ async fn refresh_related_metadata(
         .await;
     }
     if item_type == "Series"
+        && !merged.lock_data
         && let Err(error) =
             persist_series_episode_catalog(pool, hierarchy_item_id, ordered_providers, merged, lang)
                 .await
@@ -1762,6 +1827,14 @@ async fn refresh_artwork(
             result.dispatch |= artwork.fill_posterizarr(session, fetcher, merged).await?;
             continue;
         }
+        if src.name == "TheMovieDb"
+            && media_type == MediaType::Episode
+            && artwork
+                .fill_episode_still(session, merged, image_lang)
+                .await
+        {
+            continue;
+        }
         let Some(ext_id) = image_external_id(pool, item_id, media_type, src.name, merged).await?
         else {
             continue;
@@ -1793,6 +1866,47 @@ struct ArtworkRefresh {
     staged: Vec<StagedImage>,
     client: reqwest::Client,
     entity_id: i64,
+}
+
+struct ArtworkDownload<'a> {
+    kind: &'static str,
+    candidates: Vec<&'a RemoteImageResult>,
+    limit: usize,
+    min_width: u32,
+}
+
+impl<'a> ArtworkDownload<'a> {
+    async fn fetch(
+        self,
+        client: &reqwest::Client,
+        cache_dir: &Path,
+        existing_backdrops: &[String],
+    ) -> Vec<(&'static str, StoredImageBlob, &'a RemoteImageResult)> {
+        let mut found = Vec::new();
+        let mut tags = HashSet::new();
+        for image in self.candidates {
+            let stored = match download_image(client, &image.url, cache_dir).await {
+                Ok(blob) => blob,
+                Err(error) => {
+                    warn!(kind = self.kind, %error, "Artwork download failed");
+                    continue;
+                }
+            };
+            if stored.width.is_some_and(|width| width < self.min_width) {
+                continue;
+            }
+            if self.kind == "Backdrop"
+                && (existing_backdrops.contains(&stored.tag) || !tags.insert(stored.tag.clone()))
+            {
+                continue;
+            }
+            found.push((self.kind, stored, image));
+            if found.len() == self.limit {
+                break;
+            }
+        }
+        found
+    }
 }
 
 impl ArtworkRefresh {
@@ -1878,51 +1992,96 @@ impl ArtworkRefresh {
         Ok(())
     }
 
+    // TMDB episode artwork consists of stills. Try the season payload first
+    // and request the full still list only when the primary slot remains empty.
+    async fn fill_episode_still(
+        &mut self,
+        session: &ScrapeSession<'_>,
+        merged: &MetadataResult,
+        language: &str,
+    ) -> bool {
+        if session.options.image_limit("Primary") == 0 || self.tags.contains_key("Primary") {
+            return true;
+        }
+        let Some(url) = &merged.primary_image_url else {
+            return false;
+        };
+        let still = RemoteImageResult {
+            url: url.clone(),
+            thumbnail_url: None,
+            image_type: "Primary".into(),
+            width: None,
+            height: None,
+            language: None,
+            provider_name: "TheMovieDb".into(),
+            rating: None,
+            vote_count: None,
+        };
+        self.fill(session, &[still], language).await;
+        self.tags.contains_key("Primary")
+    }
+
+    fn plan<'a>(
+        &mut self,
+        images: &'a [RemoteImageResult],
+        language: &str,
+        options: &ScrapeOptions,
+    ) -> Vec<ArtworkDownload<'a>> {
+        let mut downloads = Vec::new();
+        for kind in [
+            "Primary", "Logo", "Thumb", "Banner", "Disc", "Art", "Backdrop",
+        ] {
+            let limit = if kind == "Backdrop" {
+                options
+                    .image_limit(kind)
+                    .saturating_sub(self.backdrops.len())
+            } else {
+                usize::from(options.image_limit(kind) > 0 && !self.tags.contains_key(kind))
+            };
+            if limit == 0 {
+                continue;
+            }
+            let min_width = options.image_min_width(kind);
+            let mut candidates = ranked_remote_images(images, kind, language, min_width);
+            let mut seen = HashSet::new();
+            candidates.retain(|&image| seen.insert(image.url.as_str()));
+            if kind == "Backdrop" {
+                candidates.retain(|image| self.downloaded.insert(image.url.clone()));
+            } else {
+                candidates.truncate(4);
+            }
+            if !candidates.is_empty() {
+                downloads.push(ArtworkDownload {
+                    kind,
+                    candidates,
+                    limit,
+                    min_width,
+                });
+            }
+        }
+        downloads
+    }
+
     async fn fill(
         &mut self,
         session: &ScrapeSession<'_>,
         images: &[RemoteImageResult],
         language: &str,
     ) {
-        let options = session.options;
-        for kind in ["Primary", "Logo", "Thumb", "Banner", "Disc", "Art"] {
-            if options.image_limit(kind) == 0 || self.tags.contains_key(kind) {
-                continue;
-            }
-            let min_width = options.image_min_width(kind);
-            if let Some(image) = best_remote_image(images, kind, language, min_width) {
-                self.download(session, kind, image).await;
-            }
+        let plans = self.plan(images, language, session.options);
+        let mut downloads = Vec::with_capacity(plans.len());
+        for plan in plans {
+            downloads.push(plan.fetch(&self.client, session.cache_dir, &self.backdrops));
         }
-        let limit = options.image_limit("Backdrop");
-        if self.backdrops.len() >= limit {
-            return;
+        // Buffered polls four independent types concurrently and emits them
+        // in plan order. Workers only produce validated, content-addressed blobs.
+        let batches = stream::iter(downloads)
+            .buffered(4)
+            .collect::<Vec<_>>()
+            .await;
+        for (kind, stored, image) in batches.into_iter().flatten() {
+            self.record(session, kind, stored, Some(image)).await;
         }
-        let min_width = options.image_min_width("Backdrop");
-        for image in ranked_remote_images(images, "Backdrop", language, min_width) {
-            if self.backdrops.len() >= limit {
-                break;
-            }
-            if self.downloaded.insert(image.url.clone()) {
-                self.download(session, "Backdrop", image).await;
-            }
-        }
-    }
-
-    async fn download(
-        &mut self,
-        session: &ScrapeSession<'_>,
-        kind: &str,
-        image: &RemoteImageResult,
-    ) {
-        let stored = match download_image(&self.client, &image.url, session.cache_dir).await {
-            Ok(stored) => stored,
-            Err(error) => {
-                warn!("Failed to download {kind} for '{}': {error}", session.name);
-                return;
-            }
-        };
-        self.record(session, kind, stored, Some(image)).await;
     }
 
     async fn record(
@@ -2028,9 +2187,15 @@ fn metadata_update(
         .runtime_minutes
         .filter(|minutes| *minutes > 0)
         .map(|minutes| minutes as i64 * 60 * 10_000_000);
-    let locked = &existing_row.locked_fields;
-    let is_locked = |field: &str| is_metadata_field_locked(locked, field);
-    let extra_data = metadata_extra_data(merged, is_locked("ProductionLocations"));
+    let locked: Vec<_> = existing_row
+        .locked_fields
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    let is_locked = |field: &str| field_locked(&locked, field);
+    let extra_data = metadata_extra_data(merged, &locked);
     let can_update = |missing: bool| !options.fill_missing_only || missing;
     let existing_json_array_empty =
         |value: &serde_json::Value| value.as_array().is_none_or(Vec::is_empty);
@@ -2048,7 +2213,9 @@ fn metadata_update(
         .clone()
         .filter(|_| replace_title && !is_locked("Name"));
 
-    let resolved_sort_name = if is_locked("SortName") {
+    let resolved_sort_name = if is_locked("SortName")
+        || (field_locked(&merged.locked_fields, "SortName") && merged.sort_title.is_none())
+    {
         None
     } else if options.fill_missing_only {
         resolved_name.as_ref().map(|t| t.to_lowercase())
@@ -2081,6 +2248,9 @@ fn metadata_update(
         }
         let incoming_empty = incoming.as_array().is_none_or(Vec::is_empty);
         let existing_empty = existing_json_array_empty(existing);
+        if incoming_empty && (merged.lock_data || field_locked(&merged.locked_fields, field)) {
+            return None;
+        }
         if options.fill_missing_only {
             return (existing_empty && !incoming_empty).then_some(incoming);
         }
@@ -2101,6 +2271,8 @@ fn metadata_update(
         _ => None,
     };
     MediaItemUpdate {
+        is_locked: merged.lock_data.then_some(true),
+        locked_fields: merged_lock_fields(&locked, &merged.locked_fields),
         name: resolved_name,
         original_title: choose_text(
             "OriginalTitle",
@@ -2110,9 +2282,9 @@ fn metadata_update(
         sort_name: resolved_sort_name,
         overview: choose_text("Overview", &existing_row.overview, &merged.overview),
         tagline: choose_text("Tagline", &existing_row.tagline, &merged.tagline),
-        production_year: merged
-            .year
-            .filter(|_| can_update(existing_row.production_year.is_none())),
+        production_year: merged.year.filter(|_| {
+            !is_locked("ProductionYear") && can_update(existing_row.production_year.is_none())
+        }),
         community_rating: merged.community_rating.filter(|_| {
             !is_locked("CommunityRating") && can_update(existing_row.community_rating.is_none())
         }),
@@ -2121,14 +2293,19 @@ fn metadata_update(
             &existing_row.official_rating,
             &merged.official_rating,
         ),
-        premiere_date: premiere_date.filter(|_| can_update(existing_row.premiere_date.is_none())),
-        end_date: end_date.filter(|_| can_update(existing_row.end_date.is_none())),
+        premiere_date: premiere_date.filter(|_| {
+            !is_locked("PremiereDate") && can_update(existing_row.premiere_date.is_none())
+        }),
+        end_date: end_date
+            .filter(|_| !is_locked("EndDate") && can_update(existing_row.end_date.is_none())),
         run_time_ticks: resolved_run_time_ticks,
-        index_number: index_number
-            .filter(|_| !options.fill_missing_only || existing_row.index_number.is_none()),
+        index_number: index_number.filter(|_| {
+            !is_locked("IndexNumber") && can_update(existing_row.index_number.is_none())
+        }),
         parent_index_number: merged.season_number.filter(|_| {
             item_type == "Episode"
-                && (!options.fill_missing_only || existing_row.parent_index_number.is_none())
+                && !is_locked("ParentIndexNumber")
+                && can_update(existing_row.parent_index_number.is_none())
         }),
         provider_ids: Some(provider_ids_json),
         replace_provider_ids,
@@ -2141,12 +2318,14 @@ fn metadata_update(
         tmdb_collection_id: merged
             .collection_id
             .as_deref()
+            .filter(|_| !is_locked("Collection"))
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string),
         tmdb_collection_name: merged
             .collection_name
             .as_deref()
+            .filter(|_| !is_locked("Collection"))
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string),
@@ -2154,14 +2333,17 @@ fn metadata_update(
     }
 }
 
-fn is_metadata_field_locked(locked_fields: &serde_json::Value, field: &str) -> bool {
-    locked_fields.as_array().is_some_and(|entries| {
-        entries.iter().any(|entry| {
-            entry
-                .as_str()
-                .is_some_and(|locked| locked.eq_ignore_ascii_case(field))
-        })
-    })
+fn merged_lock_fields(existing: &[String], local: &[String]) -> Option<serde_json::Value> {
+    if local.is_empty() {
+        return None;
+    }
+    let mut fields = existing.to_vec();
+    for field in local {
+        if !field_locked(&fields, field) {
+            fields.push(field.clone());
+        }
+    }
+    Some(serde_json::json!(fields))
 }
 
 // ── 辅助函数 ──────────────────────────────────────────────────────────
@@ -2175,38 +2357,22 @@ async fn materialize_people(
     language: &str,
     proxy_url: Option<&str>,
 ) {
-    let tmdb_source = sources
-        .iter()
-        .copied()
-        .find(|source| source.name == "TheMovieDb" && source.provider.supports(MediaType::Person));
-
-    let mut unique_people = persist_person_stubs(pool, item_id, metadata).await;
-    let Some(tmdb_source) = tmdb_source else {
-        return;
-    };
-    let candidates = unique_people
-        .iter()
-        .filter(|(_, person)| person.provider_ids.contains_key("Tmdb"))
-        .map(|(key, _)| key.clone())
-        .collect::<Vec<_>>();
-    let claimed = match claim_metadata_refreshes(pool, &candidates).await {
-        Ok(claimed) => claimed,
-        Err(error) => {
-            warn!(%error, "Cannot reserve person metadata refreshes");
-            return;
-        }
-    };
-    let pending = claimed
-        .into_iter()
-        .filter_map(|observed| {
-            let credit = unique_people.remove(&observed.identity_key)?;
-            Some((observed, credit))
-        })
-        .collect::<Vec<_>>();
-
-    if pending.is_empty() {
+    let people = persist_person_stubs(pool, item_id, metadata).await;
+    if metadata.lock_data
+        || field_locked(&metadata.locked_fields, "Cast")
+        || !people
+            .values()
+            .any(|person| person.provider_ids.contains_key("Tmdb"))
+    {
         return;
     }
+    let Some(provider) = sources
+        .iter()
+        .filter(|source| source.provider.supports(MediaType::Person))
+        .find_map(|source| source.provider.tmdb_collection_provider())
+    else {
+        return;
+    };
     let client = match build_http_client(proxy_url) {
         Ok(client) => client,
         Err(error) => {
@@ -2214,22 +2380,15 @@ async fn materialize_people(
             return;
         }
     };
-    stream::iter(pending)
-        .for_each_concurrent(3, |(observed, credit)| {
-            refresh_person(
-                pool,
-                tmdb_source,
-                &client,
-                cache_dir,
-                language,
-                observed,
-                credit,
-            )
-        })
-        .await;
-    if let Err(error) = emby_db::repo::people::cache_item_person_projection(pool, item_id).await {
-        warn!(%error, "Cannot refresh person image projection");
-    }
+    let batch = ActorBatch {
+        pool: pool.clone(),
+        item_id,
+        provider: provider.clone(),
+        client,
+        cache_dir: cache_dir.to_path_buf(),
+        language: language.to_owned(),
+    };
+    ActorEnrichmentQueue::global().enqueue(batch, people).await;
 }
 
 async fn persist_person_stubs(
@@ -2285,7 +2444,7 @@ async fn persist_person_stubs(
 
 async fn refresh_person(
     pool: &PgPool,
-    tmdb_source: &ScrapeSource<'_>,
+    tmdb_source: &crate::tmdb::TmdbProvider,
     client: &reqwest::Client,
     cache_dir: &Path,
     language: &str,
@@ -2296,7 +2455,6 @@ async fn refresh_person(
         return;
     };
     let detail = match tmdb_source
-        .provider
         .get_metadata(tmdb_id, MediaType::Person, Some(language))
         .await
     {
@@ -2543,31 +2701,15 @@ fn clean_title_and_year(raw: &str) -> (String, Option<i32>) {
         cut_at = cut_at.min(episode_at);
     }
 
-    let mut title = trimmed[..cut_at]
-        .trim_matches(|c: char| {
-            c.is_ascii_whitespace()
-                || matches!(
-                    c,
-                    '.' | '_' | '-' | '(' | ')' | '[' | ']' | '{' | '}' | '：' | ':'
-                )
-        })
-        .to_string();
-    if title.contains('_') {
-        title = title.replace('_', " ");
-    }
-    if title.contains('.') && title.split_whitespace().count() <= 1 {
-        title = replace_separator_dots(&title);
-    }
-    (collapse_title_spaces(&title), parsed_year)
-}
-
-fn collapse_title_spaces(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim()
-        .to_string()
+    let cleaned = clean_release_title(&trimmed[..cut_at]);
+    let title = cleaned.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '_' | '-' | '(' | ')' | '[' | ']' | '{' | '}' | '：' | ':'
+            )
+    });
+    (title.to_owned(), parsed_year)
 }
 
 fn last_year_marker(value: &str) -> Option<(usize, usize, i32)> {
@@ -2584,7 +2726,8 @@ fn last_year_marker(value: &str) -> Option<(usize, usize, i32)> {
         let Ok(year) = year_text.parse::<i32>() else {
             continue;
         };
-        if !(1900..=2099).contains(&year) {
+        let bracketed = start > 0 && matches!(bytes[start - 1], b'(' | b'[' | b'{');
+        if !(is_release_year(year) || bracketed && (1900..=2099).contains(&year)) {
             continue;
         }
         let end = start + 4;
@@ -2628,7 +2771,7 @@ fn episode_marker_start(value: &str) -> Option<usize> {
             return Some(start);
         }
     }
-    None
+    x_episode_marker(value).map(|(range, _, _)| range.start)
 }
 
 /// 把 NfoMetadata 转换为 MetadataResult
@@ -2641,7 +2784,7 @@ fn nfo_to_metadata_result(nfo: NfoMetadata) -> MetadataResult {
             role: a.role.clone(),
             order: a.order,
             image_url: a.thumb.clone(),
-            provider_ids: HashMap::new(),
+            provider_ids: a.provider_ids.clone(),
         })
         .collect();
 
@@ -2666,6 +2809,11 @@ fn nfo_to_metadata_result(nfo: NfoMetadata) -> MetadataResult {
         .collect();
 
     MetadataResult {
+        lock_data: nfo.lock_data,
+        locked_fields: nfo.locked_fields,
+        collection_id: nfo.collection_tmdb_id,
+        collection_name: nfo.collection_name,
+        production_locations: nfo.countries,
         title: nfo.title.or(nfo.episode_title),
         original_title: nfo.original_title,
         sort_title: nfo.sort_title,
@@ -2705,20 +2853,18 @@ fn normalize_series_status(status: &str) -> String {
     }
 }
 
-fn metadata_extra_data(
-    meta: &MetadataResult,
-    production_locations_locked: bool,
-) -> Option<serde_json::Value> {
+fn metadata_extra_data(meta: &MetadataResult, locked: &[String]) -> Option<serde_json::Value> {
     let mut object = serde_json::Map::new();
-    if let Some(status) = meta
-        .status
-        .as_deref()
-        .map(normalize_series_status)
-        .filter(|status| !status.is_empty())
+    if !field_locked(locked, "Status")
+        && let Some(status) = meta
+            .status
+            .as_deref()
+            .map(normalize_series_status)
+            .filter(|status| !status.is_empty())
     {
         object.insert("Status".into(), serde_json::Value::String(status));
     }
-    if !production_locations_locked && !meta.production_locations.is_empty() {
+    if !field_locked(locked, "ProductionLocations") && !meta.production_locations.is_empty() {
         object.insert(
             "ProductionLocations".into(),
             serde_json::json!(meta.production_locations),
@@ -2820,6 +2966,8 @@ fn build_nfo_data(meta: &MetadataResult, item_type: &str) -> NfoWriteData {
             name: a.name.clone(),
             role: a.role.clone(),
             order: a.order,
+            thumb: a.image_url.clone(),
+            provider_ids: a.provider_ids.clone(),
         })
         .collect();
 
@@ -2842,6 +2990,9 @@ fn build_nfo_data(meta: &MetadataResult, item_type: &str) -> NfoWriteData {
         genres: meta.genres.clone(),
         tags: meta.tags.clone(),
         studios: meta.studios.clone(),
+        countries: meta.production_locations.clone(),
+        collection_name: meta.collection_name.clone(),
+        collection_tmdb_id: meta.collection_id.clone(),
         directors: meta.directors.iter().map(|d| d.name.clone()).collect(),
         writers: meta.writers.iter().map(|w| w.name.clone()).collect(),
         actors,
@@ -2899,7 +3050,9 @@ fn person_id(person: &PersonInfo) -> String {
     provider_id(&person.provider_ids, "Tmdb")
         .map(|id| format!("tmdb-person-{id}"))
         .or_else(|| {
-            provider_id(&person.provider_ids, "TvdbPerson").map(|id| format!("tvdb-person-{id}"))
+            provider_id(&person.provider_ids, "TvdbPerson")
+                .or_else(|| provider_id(&person.provider_ids, "Tvdb"))
+                .map(|id| format!("tvdb-person-{id}"))
         })
         .unwrap_or_else(|| format!("person-{}", stable_tag(&person.name.trim().to_lowercase())))
 }
@@ -3116,36 +3269,45 @@ fn ranked_remote_images<'a>(
         .filter(|img| min_width == 0 || img.width.is_none_or(|width| width >= min_width))
         .collect();
     matching.sort_by(|a, b| {
-        remote_image_score(b, language)
-            .partial_cmp(&remote_image_score(a, language))
+        remote_image_score(b, image_type, language)
+            .partial_cmp(&remote_image_score(a, image_type, language))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     matching
 }
 
-fn remote_image_score(image: &RemoteImageResult, language: &str) -> f64 {
-    let mut score = image.rating.unwrap_or(0.0);
-    let preferred = language.trim().to_ascii_lowercase();
-    let preferred_base = preferred.split('-').next().unwrap_or(&preferred);
-    if preferred == "none" {
-        match image.language.as_deref().map(str::to_ascii_lowercase) {
-            None => score += 1000.0,
-            Some(lang) if lang == "en" => score += 50.0,
-            _ => {}
+fn remote_image_score(image: &RemoteImageResult, image_type: &str, language: &str) -> f64 {
+    let backdrop = image_type.eq_ignore_ascii_case("Backdrop");
+    let preferred = language.trim();
+    let base = preferred.split('-').next().unwrap_or(preferred);
+    let textless = preferred.eq_ignore_ascii_case("none");
+    let language_score = match image.language.as_deref() {
+        None if backdrop || textless => 1000.0,
+        None => 100.0,
+        Some(lang) if !textless && lang.eq_ignore_ascii_case(preferred) => {
+            if backdrop {
+                200.0
+            } else {
+                1000.0
+            }
         }
-    } else {
-        match image.language.as_deref().map(str::to_ascii_lowercase) {
-            Some(lang) if lang == preferred => score += 1000.0,
-            Some(lang) if lang == preferred_base => score += 900.0,
-            None => score += 100.0,
-            Some(lang) if lang == "en" => score += 50.0,
-            _ => {}
+        Some(lang) if !textless && lang.eq_ignore_ascii_case(base) => {
+            if backdrop {
+                150.0
+            } else {
+                900.0
+            }
         }
-    }
-    if let Some(width) = image.width {
-        score += (width.min(3840) as f64) / 10_000.0;
-    }
-    score
+        Some(lang) if lang.eq_ignore_ascii_case("en") => 50.0,
+        _ => 0.0,
+    };
+    let confidence = image.vote_count.map_or(1.0, |count| {
+        let votes = f64::from(count);
+        votes / (votes + 10.0)
+    });
+    let quality = image.rating.unwrap_or_default().clamp(0.0, 10.0) * confidence;
+    let width = f64::from(image.width.unwrap_or_default().min(3840)) / 10_000.0;
+    language_score + quality + width
 }
 
 fn local_artwork_destination(
@@ -3729,6 +3891,93 @@ mod tests {
 
     struct TestProvider(&'static str);
 
+    #[derive(Default)]
+    struct SearchFixture(std::sync::Mutex<Vec<(String, Option<i32>)>>);
+
+    #[async_trait]
+    impl MetadataProvider for SearchFixture {
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn priority(&self) -> u32 {
+            1
+        }
+        fn supports(&self, _: MediaType) -> bool {
+            true
+        }
+
+        async fn search(
+            &self,
+            query: &MetadataSearchQuery,
+        ) -> AppResult<Vec<MetadataSearchResult>> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((query.name.clone(), query.year));
+            let hit = |name: &str, id: &str, year| MetadataSearchResult {
+                name: name.into(),
+                year: Some(year),
+                external_id: id.into(),
+                provider_name: self.name().into(),
+                provider_ids: HashMap::new(),
+                original_name: None,
+                premiere_date: None,
+                overview: None,
+                image_url: None,
+            };
+            let mut results = vec![hit("Unrelated", "1", 2020)];
+            if query.name == "Dune" && query.year.is_none() {
+                results.push(hit("Dune", "2", 1984));
+                results.push(hit("Dune", "3", 2021));
+            }
+            Ok(results)
+        }
+
+        async fn get_metadata(
+            &self,
+            _: &str,
+            _: MediaType,
+            _: Option<&str>,
+        ) -> AppResult<MetadataResult> {
+            Ok(MetadataResult::default())
+        }
+
+        async fn get_images(&self, _: &str, _: MediaType) -> AppResult<Vec<RemoteImageResult>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn bilingual_search_retries_without_filter_but_retains_year_evidence() -> AppResult<()> {
+        let provider = SearchFixture::default();
+        let query = MetadataSearchQuery {
+            name: "沙丘 Dune".into(),
+            year: Some(2020),
+            ..Default::default()
+        };
+        let hit = super::search_candidates(&provider, query).await?;
+        assert_eq!(hit.map(|h| h.external_id).as_deref(), Some("3"));
+        let calls = provider.0.into_inner().unwrap_or_else(|e| e.into_inner());
+        let expected = [Some(2020), None]
+            .into_iter()
+            .flat_map(|year| ["沙丘 Dune", "沙丘", "Dune"].map(|title| (title.to_owned(), year)))
+            .collect::<Vec<_>>();
+        assert_eq!(calls, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unrelated_hits_never_produce_a_lookup() -> AppResult<()> {
+        let provider = SearchFixture::default();
+        let query = MetadataSearchQuery {
+            name: "Missing".into(),
+            year: Some(2020),
+            ..Default::default()
+        };
+        assert!(super::search_candidates(&provider, query).await?.is_none());
+        Ok(())
+    }
+
     #[async_trait]
     impl MetadataProvider for TestProvider {
         fn name(&self) -> &str {
@@ -3810,6 +4059,38 @@ mod tests {
             clean_title_and_year("The.Matrix.1999.1080p"),
             ("The Matrix".to_string(), Some(1999))
         );
+    }
+
+    #[test]
+    fn cleans_yearless_releases_without_removing_title_numbers() {
+        for tag in [
+            "4K", "2160p", "1080p", "720p", "WEB-DL", "WebRip", "Bluray", "BDRip", "REMUX", "x265",
+            "x264", "HEVC", "AVC", "H265", "H264", "10bit", "HDR", "HDR10", "DV", "DoVi", "atmos",
+            "truehd", "DTS", "AAC", "FLAC", "中字", "国语", "双语", "繁中", "简中", "CD1", "Disc2",
+            "Part3",
+        ] {
+            for raw in [format!("Some.{tag}.Movie"), format!("Some.Movie.{tag}")] {
+                assert_eq!(
+                    clean_title_and_year(&raw),
+                    ("Some Movie".into(), None),
+                    "{raw}"
+                );
+            }
+        }
+        for (raw, expected) in [
+            ("Dune.2160p.WEB-DL.HDR10.10bit.HEVC-GROUP", "Dune"),
+            ("Movie-GROUP", "Movie"),
+            ("Movie [1080p]", "Movie"),
+            ("[4K] Movie (双语)", "Movie"),
+            ("Some.Movie [双语] [1080P] x265-Team", "Some Movie"),
+            ("2001 A Space Odyssey", "2001 A Space Odyssey"),
+            ("0.5的男人.1080p.国语", "0.5的男人"),
+            ("99.9", "99.9"),
+            ("Blade Runner 2049", "Blade Runner 2049"),
+            ("Show.1x02.Title", "Show"),
+        ] {
+            assert_eq!(clean_title_and_year(raw), (expected.into(), None), "{raw}");
+        }
     }
 
     #[test]
@@ -3984,6 +4265,37 @@ mod tests {
     }
 
     #[test]
+    fn textless_backdrops_localized_posters_and_established_ratings_rank_first() {
+        let sample = |language: Option<&str>, rating, votes| RemoteImageResult {
+            url: String::new(),
+            thumbnail_url: None,
+            image_type: "Primary".into(),
+            width: Some(1920),
+            height: None,
+            language: language.map(str::to_owned),
+            provider_name: "test".into(),
+            rating: Some(rating),
+            vote_count: Some(votes),
+        };
+        let textless = sample(None, 1.0, 1);
+        let local = sample(Some("zh-CN"), 9.0, 100);
+        let base = sample(Some("zh"), 9.5, 100);
+        let english = sample(Some("en"), 9.8, 100);
+        let score =
+            |image: &RemoteImageResult, kind: &str| super::remote_image_score(image, kind, "zh-CN");
+        assert!(score(&textless, "Backdrop") > score(&local, "Backdrop"));
+        for kind in ["Primary", "Logo", "Banner"] {
+            assert!(score(&local, kind) > score(&base, kind));
+            assert!(score(&base, kind) > score(&textless, kind));
+        }
+        assert!(score(&local, "Backdrop") > score(&base, "Backdrop"));
+        assert!(score(&base, "Backdrop") > score(&english, "Backdrop"));
+        let popular = sample(None, 8.5, 200);
+        let rare = sample(None, 10.0, 1);
+        assert!(score(&popular, "Primary") > score(&rare, "Primary"));
+    }
+
+    #[test]
     fn image_ranking_respects_min_width_and_textless_preference() {
         let small = RemoteImageResult {
             url: "https://example.test/small.jpg".into(),
@@ -4022,7 +4334,8 @@ mod tests {
         let images = [small, hd_zh, hd_textless];
         let ranked_zh = super::ranked_remote_images(&images, "Backdrop", "zh-CN", 1280);
         assert_eq!(ranked_zh.len(), 2);
-        assert_eq!(ranked_zh[0].url, "https://example.test/zh.jpg");
+        assert_eq!(ranked_zh[0].url, "https://example.test/none.jpg");
+        assert_eq!(ranked_zh[1].url, "https://example.test/zh.jpg");
 
         let ranked_none = super::ranked_remote_images(&images, "Backdrop", "none", 1280);
         assert_eq!(ranked_none.len(), 2);
@@ -4395,6 +4708,70 @@ mod decoupling_unit_tests {
         }
     }
 
+    #[test]
+    fn nfo_locks_prevent_remote_backfill_and_merge_with_existing_locks() -> AppResult<()> {
+        let local = nfo_to_metadata_result(emby_scanner::nfo::parse_str(
+            "<movie><title>Local</title><lockedfields>Overview|Tags</lockedfields></movie>",
+        )?);
+        let remote = MetadataResult {
+            overview: Some("Remote".into()),
+            tagline: Some("Allowed".into()),
+            tags: vec!["Remote".into()],
+            ..Default::default()
+        };
+        let combined = merge(&[(0, local.clone()), (1, remote.clone())]);
+        assert!(combined.overview.is_none());
+        assert!(combined.tags.is_empty());
+        assert_eq!(combined.tagline.as_deref(), Some("Allowed"));
+        assert_eq!(
+            merged_lock_fields(&["Name".into(), "overview".into()], &combined.locked_fields),
+            Some(json!(["Name", "overview", "Tags"]))
+        );
+        let locked = MetadataResult {
+            lock_data: true,
+            ..local
+        };
+        let result = merge(&[(0, locked), (1, remote)]);
+        assert!(result.lock_data);
+        assert!(result.tagline.is_none());
+        assert_eq!(result.title.as_deref(), Some("Local"));
+        Ok(())
+    }
+
+    #[test]
+    fn nfo_person_and_collection_survive_scrape_and_export() -> AppResult<()> {
+        let nfo = emby_scanner::nfo::parse_str(
+            r#"<movie>
+            <country>Japan</country><set><name>Collection</name><tmdbid>55</tmdbid></set>
+            <actor><name>Local</name><imdbid>nm123</imdbid><role>Host</role></actor>
+        </movie>"#,
+        )?;
+        let tmdb = MetadataResult {
+            actors: vec![PersonInfo {
+                name: "Local".into(),
+                image_url: Some("profile.jpg".into()),
+                provider_ids: HashMap::from([("Tmdb".into(), "42".into())]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let merged = merge(&[(0, nfo_to_metadata_result(nfo)), (1, tmdb)]);
+        assert_eq!(merged.collection_id.as_deref(), Some("55"));
+        assert_eq!(merged.collection_name.as_deref(), Some("Collection"));
+        assert_eq!(merged.production_locations, ["Japan"]);
+        assert_eq!(merged.actors.len(), 1);
+        assert_eq!(person_id(&merged.actors[0]), "tmdb-person-42");
+        assert_eq!(merged.actors[0].image_url.as_deref(), Some("profile.jpg"));
+        let data = build_nfo_data(&merged, "Movie");
+        let xml = emby_scanner::nfo_writer::patch_nfo_xml(&data, None);
+        let parsed = emby_scanner::nfo::parse_str(&xml)?;
+        assert_eq!(parsed.actors[0].provider_ids["Imdb"], "nm123");
+        assert_eq!(parsed.actors[0].provider_ids["Tmdb"], "42");
+        assert_eq!(parsed.actors[0].thumb.as_deref(), Some("profile.jpg"));
+        assert_eq!(parsed.collection_tmdb_id.as_deref(), Some("55"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_nfo_reads_block_writes_and_absent_files_allow_them() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("linlang-nfo-{}", Uuid::new_v4()));
@@ -4514,6 +4891,202 @@ mod decoupling_unit_tests {
         let pool = PgPool::connect_lazy("postgres://localhost:1/unused")?;
         pool.close().await;
         Ok(pool)
+    }
+
+    fn artwork_session<'a>(
+        pool: &'a PgPool,
+        row: &'a MediaItemRow,
+        options: &'a ScrapeOptions,
+        cache_dir: &'a Path,
+    ) -> ScrapeSession<'a> {
+        ScrapeSession {
+            pool,
+            row,
+            item_id: row.id,
+            name: &row.name,
+            item_type: "Movie",
+            media_type: MediaType::Movie,
+            media_path: None,
+            local_image_paths: &[],
+            cache_dir,
+            lang: "en",
+            proxy_url: None,
+            options,
+            collection_provider: None,
+            has_image_providers: true,
+            tvdb_available: false,
+            allow_dedup_reuse: false,
+            provider_guard: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_nfo_imports_local_values_without_replacing_database_locks() -> anyhow::Result<()>
+    {
+        let pool = closed_pool().await?;
+        let mut row = sample_row("Movie");
+        row.locked_fields = json!(["Overview"]);
+        let options = ScrapeOptions {
+            replace_metadata: true,
+            ..Default::default()
+        };
+        let session = artwork_session(&pool, &row, &options, Path::new("."));
+        let local = nfo_to_metadata_result(emby_scanner::nfo::parse_str(
+            "<movie><lockdata>true</lockdata><lockedfields>Name|Cast</lockedfields>\
+             <title>Local</title><plot>Sidecar</plot><country>China</country>\
+             <set><name>Films</name><tmdbid>90</tmdbid></set></movie>",
+        )?);
+        let update = metadata_update(&session, &row, &local, row.provider_ids.clone(), false);
+        assert_eq!(update.is_locked, Some(true));
+        assert_eq!(
+            update.locked_fields,
+            Some(json!(["Overview", "Name", "Cast"]))
+        );
+        assert_eq!(update.name.as_deref(), Some("Local"));
+        assert!(update.overview.is_none());
+        assert!(update.people.is_none());
+        assert!(update.genres.is_none());
+        assert_eq!(
+            update.extra_data,
+            Some(json!({"ProductionLocations": ["China"]}))
+        );
+        assert_eq!(update.tmdb_collection_id.as_deref(), Some("90"));
+        assert_eq!(update.tmdb_collection_name.as_deref(), Some("Films"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn path_tag_binds_even_when_title_would_fail_scoring() -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let row = sample_row("Movie");
+        let options = ScrapeOptions {
+            read_local_metadata: true,
+            ..Default::default()
+        };
+        let identity = IdentityResolution::new(
+            &json!({}),
+            None,
+            Some(Path::new("/films/Other [tmdbid=123].mkv")),
+            "Movie",
+            &options,
+        );
+        let session = artwork_session(&pool, &row, &options, Path::new("."));
+        let source = ScrapeSource {
+            name: "TheMovieDb",
+            priority: 1,
+            provider: &FixtureProvider("TheMovieDb"),
+        };
+        let mut error = None;
+        let result = session
+            .provider_lookup(&source, &identity, "Other", None, &mut error)
+            .await?;
+        assert!(matches!(result, Some(ProviderLookup::ById(id)) if id == "123"));
+        assert!(error.is_none());
+        Ok(())
+    }
+
+    async fn serve_artwork(listener: tokio::net::TcpListener) -> anyhow::Result<Vec<String>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut seen = Vec::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2).write_to(&mut png, image::ImageFormat::Png)?;
+        // Require all four independent types before sending any response.
+        for count in [4, 1, 1] {
+            let mut sockets = Vec::new();
+            for _ in 0..count {
+                let (socket, _) = listener.accept().await?;
+                sockets.push(BufReader::new(socket));
+            }
+            for mut socket in sockets {
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    anyhow::ensure!(socket.read_line(&mut request).await? > 0);
+                }
+                let path = request.split_whitespace().nth(1).unwrap_or_default();
+                seen.push(path.to_owned());
+                let (status, body): (&str, &[u8]) = match path {
+                    "/missing" => ("404 Not Found", b""),
+                    "/broken" => ("200 OK", b"invalid"),
+                    _ => ("200 OK", png.get_ref()),
+                };
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                socket.get_mut().write_all(headers.as_bytes()).await?;
+                socket.get_mut().write_all(body).await?;
+            }
+        }
+        Ok(seen)
+    }
+
+    #[tokio::test]
+    async fn downloads_four_slots_concurrently_and_falls_back_in_rank_order() -> anyhow::Result<()>
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let image = |kind: &str, path: &str| RemoteImageResult {
+            url: format!("http://{address}/{path}"),
+            thumbnail_url: None,
+            image_type: kind.into(),
+            width: None,
+            height: None,
+            language: None,
+            provider_name: "test".into(),
+            rating: None,
+            vote_count: None,
+        };
+        let images = [
+            image("Primary", "missing"),
+            image("Primary", "missing"),
+            image("Primary", "broken"),
+            image("Primary", "ok"),
+            image("Primary", "unused"),
+            image("Primary", "over-limit"),
+            image("Logo", "logo"),
+            image("Thumb", "thumb"),
+            image("Banner", "banner"),
+        ];
+        let mut artwork = ArtworkRefresh {
+            client: reqwest::Client::builder().no_proxy().build()?,
+            entity_id: 1,
+            tags: HashMap::new(),
+            backdrops: Vec::new(),
+            downloaded: HashSet::new(),
+            staged: Vec::new(),
+            changed: false,
+        };
+        let dir = std::env::temp_dir().join(format!("art-{}", Uuid::new_v4()));
+        let pool = closed_pool().await?;
+        let row = sample_row("Movie");
+        let options = ScrapeOptions {
+            replace_images: true,
+            ..Default::default()
+        };
+        let session = artwork_session(&pool, &row, &options, &dir);
+        assert_eq!(artwork.plan(&images, "en", &options)[0].candidates.len(), 4);
+        let (seen, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                serve_artwork(listener),
+                artwork.fill(&session, &images, "en")
+            )
+        })
+        .await?;
+        let seen = seen?;
+        assert!(seen[..4].iter().any(|path| path == "/missing"));
+        assert_eq!(seen[4..], ["/broken", "/ok"]);
+        let order: Vec<_> = artwork
+            .staged
+            .iter()
+            .map(|s| s.image_type.as_str())
+            .collect();
+        assert_eq!(order, ["Primary", "Logo", "Thumb", "Banner"]);
+        assert_eq!(artwork.staged[0].width, Some(2));
+        // The server is now gone. A repeated request must reuse the 404.
+        let missing = download_image(&artwork.client, &images[0].url, &dir).await;
+        assert!(matches!(missing, Err(AppError::NotFound(_))));
+        tokio::fs::remove_dir_all(dir).await?;
+        Ok(())
     }
 
     struct FixtureProvider(&'static str);

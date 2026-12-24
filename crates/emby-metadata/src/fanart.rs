@@ -74,13 +74,12 @@ impl FanartProvider {
     }
 
     async fn get_json(&self, path: &str) -> AppResult<Value> {
-        self.http
+        let request = self
+            .http
             .send_with_rate_limit_retry(Method::GET, path, |request| {
                 request.query(&[("api_key", &self.api_key)])
-            })
-            .await?
-            .decode_json()
-            .await
+            });
+        self.http.cached_get(path, &[], request).await
     }
 }
 

@@ -1,9 +1,12 @@
-//! Extract and strip Emby/Jellyfin/MoviePilot-style provider ID tags from
+//! Extract and strip provider ID tags from
 //! file names and folder paths (e.g. `[tmdbid-27205]`, `{tmdb-27205}`,
 //! `[imdbid=tt1375666]`, `[tvdbid-81189]`).
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::LazyLock;
+
+use chrono::Datelike;
 
 fn parse_provider_tag_inner(inner: &str) -> Option<(&'static str, String)> {
     let trimmed = inner.trim();
@@ -109,21 +112,102 @@ fn is_embedded_decimal_dot(bytes: &[u8], dot_idx: usize) -> bool {
     !bytes.get(right).is_some_and(u8::is_ascii_alphabetic)
 }
 
-/// Normalize a movie folder or release file stem to `(normalized_title, year)`
-/// so folder-level package grouping (`movie_folder_context`) and folder-level
-/// provider tag inheritance (`extract_provider_ids_from_path`) share ONE single
-/// source of truth.
-pub fn movie_release_signature(raw: &str) -> (String, Option<i32>) {
-    const TECHNICAL_TOKENS: &[&str] = &[
-        "4k", "8k", "480p", "576p", "720p", "1080p", "1440p", "2160p", "4320p", "web", "webrip",
-        "webdl", "web-dl", "bluray", "blu-ray", "bdrip", "remux", "uhd", "hdr", "hdr10", "dv",
-        "dovi", "h264", "h265", "x264", "x265", "hevc", "avc", "aac", "dts", "truehd", "atmos",
-        "ddp", "flac", "ma", "bit", "proper", "repack",
-    ];
+/// An unbracketed number far in the future is usually part of the title.
+pub fn is_release_year(year: i32) -> bool {
+    (1900..=chrono::Utc::now().year() + 2).contains(&year)
+}
 
+fn strip_release_group(title: &str) -> &str {
+    let Some((base, group)) = title.rsplit_once('-') else {
+        return title;
+    };
+    let group = group.trim();
+    let loud = group.len() >= 3
+        && group
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let after_codec = base.rsplit([' ', '.', '_']).next().is_some_and(|part| {
+        matches!(
+            part.to_ascii_lowercase().as_str(),
+            "x264"
+                | "x265"
+                | "h264"
+                | "h265"
+                | "hevc"
+                | "avc"
+                | "aac"
+                | "dts"
+                | "flac"
+                | "remux"
+                | "bluray"
+                | "webrip"
+                | "hdr"
+                | "hdr10"
+                | "dv"
+                | "atmos"
+                | "web-dl"
+        )
+    });
+    if (loud || after_codec)
+        && group.bytes().all(|c| c.is_ascii_alphanumeric())
+        && group.bytes().any(|c| c.is_ascii_alphabetic())
+        && !title.to_ascii_lowercase().ends_with("blu-ray")
+    {
+        base
+    } else {
+        title
+    }
+}
+
+/// Strip whole release tokens, keeping title words on both sides and decimal dots.
+pub fn clean_release_title(value: &str) -> String {
+    static TECHNICAL: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)\b(?:
+            [48]k|(?:480|576|720|1080|1440|2160|4320)p|web[-\s]?dl|webrip|blu-?ray|
+            bdrip|remux|uhd|hdr(?:10)?|dv|dovi|[hx]\s?26[45]|hevc|avc|10bit|atmos|
+            truehd|dts|aac|flac|ddp|proper|repack|中字|国语|双语|繁中|简中|(?:cd|disc|part)\d+
+        )\b",
+        )
+        .ok()
+    });
+    static EMPTY_BRACKETS: LazyLock<Option<regex::Regex>> =
+        LazyLock::new(|| regex::Regex::new(r"\[\s*\]|\(\s*\)|\{\s*\}|【\s*】|（\s*）").ok());
+    let mut title = replace_separator_dots(strip_release_group(value.trim())).replace('_', " ");
+    if let Some(re) = TECHNICAL.as_ref() {
+        title = re.replace_all(&title, " ").into_owned();
+    }
+    if let Some(re) = EMPTY_BRACKETS.as_ref() {
+        title = re.replace_all(&title, " ").into_owned();
+    }
+    title
+        .trim_matches(|ch: char| ch.is_whitespace() || ch == '-')
+        .split_whitespace()
+        .filter(|word| *word != "-")
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Only one or two season digits and two or three episode digits are valid
+/// here. This excludes common image dimensions and aspect ratios.
+pub fn x_episode_marker(stem: &str) -> Option<(std::ops::Range<usize>, i32, i32)> {
+    static MARKER: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[\s._-])(([0-9]{1,2})x([0-9]{2,3}))(?:$|[\s._-])").ok()
+    });
+    let captures = MARKER.as_ref()?.captures(stem)?;
+    Some((
+        captures.get(1)?.range(),
+        captures.get(2)?.as_str().parse().ok()?,
+        captures.get(3)?.as_str().parse().ok()?,
+    ))
+}
+
+/// Folder-level package grouping and provider tag inheritance use the same
+/// normalized title and year.
+pub fn movie_release_signature(raw: &str) -> (String, Option<i32>) {
     let stripped = strip_provider_id_tags(raw);
-    let normalized =
-        replace_separator_dots(&stripped).replace(['_', '-', '[', ']', '(', ')', '{', '}'], " ");
+    let normalized = clean_release_title(&stripped)
+        .replace(['-', '[', ']', '(', ')', '{', '}', '（', '）'], " ");
     let mut title = Vec::new();
     let mut year = None;
     for raw_token in normalized.split_whitespace() {
@@ -135,13 +219,14 @@ pub fn movie_release_signature(raw: &str) -> (String, Option<i32>) {
         if lower == "tmdb" || lower == "imdb" || lower == "tvdb" {
             break;
         }
-        if let Ok(candidate) = token.parse::<i32>()
-            && (1900..=2099).contains(&candidate)
+        if !title.is_empty()
+            && let Ok(candidate) = token.parse::<i32>()
+            && is_release_year(candidate)
         {
             year = Some(candidate);
             continue;
         }
-        if !title.is_empty() && TECHNICAL_TOKENS.contains(&lower.as_str()) {
+        if !title.is_empty() && matches!(lower.as_str(), "web" | "ma" | "bit") {
             break;
         }
         title.push(lower);
@@ -245,6 +330,22 @@ pub fn strip_provider_id_tags(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_signatures_keep_numeric_titles_and_ignore_multipart_markers() {
+        for (raw, title) in [
+            ("2001.A.Space.Odyssey", "2001 a space odyssey"),
+            ("Blade.Runner.2049.1080p.x265-GROUP", "blade runner 2049"),
+            ("99.9.WEB-DL.Disc2", "99.9"),
+            ("0.5的男人 [双语] CD1", "0.5的男人"),
+        ] {
+            assert_eq!(movie_release_signature(raw), (title.to_owned(), None));
+        }
+        assert_eq!(
+            movie_release_signature("1917.2019.1080p"),
+            ("1917".into(), Some(2019))
+        );
+    }
 
     #[test]
     fn extracts_standard_bracket_and_brace_provider_tags() {

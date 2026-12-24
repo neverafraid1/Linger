@@ -1,12 +1,13 @@
-//! NFO file writer — generates Emby/Kodi-compatible XML metadata files.
+//! NFO file writer for local XML metadata.
 //!
 //! Writes alongside media files when SaveLocalMetadata is enabled.
-//! Format is compatible with Emby, Jellyfin, and Kodi.
 
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
-use emby_core::error::AppResult;
+use emby_core::error::{AppError, AppResult};
+
+mod patch;
 
 /// Metadata to write into an NFO file.
 #[derive(Debug, Clone, Default)]
@@ -24,6 +25,9 @@ pub struct NfoWriteData {
     pub genres: Vec<String>,
     pub tags: Vec<String>,
     pub studios: Vec<String>,
+    pub countries: Vec<String>,
+    pub collection_name: Option<String>,
+    pub collection_tmdb_id: Option<String>,
     pub directors: Vec<String>,
     pub writers: Vec<String>,
     pub actors: Vec<NfoWriteActor>,
@@ -41,11 +45,21 @@ pub struct NfoWriteActor {
     pub name: String,
     pub role: Option<String>,
     pub order: Option<i32>,
+    pub thumb: Option<String>,
+    pub provider_ids: std::collections::HashMap<String, String>,
 }
 
 /// Write NFO data to a file path.
 pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> AppResult<()> {
-    let xml = build_nfo_xml(data);
+    let existing = match crate::nfo::read_xml(path).await {
+        Ok(xml) => Some(xml),
+        Err(AppError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let xml = patch_nfo_xml(data, existing.as_deref());
+    if existing.as_deref() == Some(xml.as_str()) {
+        return Ok(());
+    }
     if let Err(error) = crate::atomic_write_bytes(path, xml.as_bytes(), "metadata.nfo").await {
         return Err(emby_core::error::AppError::IoError(std::io::Error::new(
             error.kind(),
@@ -74,6 +88,15 @@ pub fn nfo_path_for_media_item(media_path: &Path, item_type: &str) -> std::path:
     } else {
         nfo_path_for_media(media_path)
     }
+}
+
+/// Only replace fields supplied by this refresh. Unmanaged subtrees retain
+/// their original XML, including comments, attributes, CDATA and whitespace.
+pub fn patch_nfo_xml(data: &NfoWriteData, existing_xml: Option<&str>) -> String {
+    let generated = build_nfo_xml(data);
+    existing_xml
+        .and_then(|xml| patch::apply(xml, &generated))
+        .unwrap_or(generated)
 }
 
 /// Build the NFO XML string.
@@ -140,6 +163,15 @@ fn build_nfo_xml(data: &NfoWriteData) -> String {
     for studio in &data.studios {
         let _ = writeln!(xml, "  <studio>{}</studio>", escape_xml(studio));
     }
+    for country in &data.countries {
+        write_opt_tag(&mut xml, "country", Some(country));
+    }
+    if data.collection_name.is_some() || data.collection_tmdb_id.is_some() {
+        xml.push_str("  <set>\n");
+        write_opt_tag(&mut xml, "name", data.collection_name.as_deref());
+        write_opt_tag(&mut xml, "tmdbid", data.collection_tmdb_id.as_deref());
+        xml.push_str("  </set>\n");
+    }
     for director in &data.directors {
         let _ = writeln!(xml, "  <director>{}</director>", escape_xml(director));
     }
@@ -156,6 +188,14 @@ fn build_nfo_xml(data: &NfoWriteData) -> String {
         }
         if let Some(order) = actor.order {
             let _ = writeln!(xml, "    <order>{order}</order>");
+        }
+        for (provider, tag) in [("Tmdb", "tmdbid"), ("Imdb", "imdbid"), ("Tvdb", "tvdbid")] {
+            if let Some(id) = actor.provider_ids.get(provider) {
+                let _ = writeln!(xml, "    <{tag}>{}</{tag}>", escape_xml(id));
+            }
+        }
+        if let Some(thumb) = &actor.thumb {
+            let _ = writeln!(xml, "    <thumb>{}</thumb>", escape_xml(thumb));
         }
         xml.push_str("  </actor>\n");
     }
@@ -186,6 +226,133 @@ fn escape_xml(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_patch_preserves_extensions_comments_and_actor_details() -> AppResult<()> {
+        let existing = r#"<?xml version="1.0"?>
+<!--before--><movie custom="keep">
+  <title>Old</title><genre>Old</genre><genre>Extra</genre>
+  <plot>Protected</plot>
+  <fileinfo><streamdetails><title>Keep</title></streamdetails></fileinfo>
+  <ratings><rating name="custom"><value>7.7</value></rating></ratings>
+  <set><name>Collection</name><tmdbid>99</tmdbid></set>
+  <fanart><thumb>background</thumb></fanart><thumb aspect="poster">poster</thumb>
+  <dateadded>2020-03-01</dateadded><lockdata>false</lockdata>
+  <lockedfields>Overview|Tags</lockedfields>
+  <uniqueid type="custom" default="true">abc</uniqueid>
+  <!--actors--><actor person="1"><name>Pat</name><role>Old</role><tmdbid>42</tmdbid><thumb>local</thumb><!--note--><custom/></actor>
+</movie><!--after-->"#;
+        let data = NfoWriteData {
+            title: Some("Tom & Jerry".into()),
+            plot: Some("Incoming".into()),
+            year: Some(2020),
+            tags: vec!["hidden".into()],
+            genres: vec!["Drama".into()],
+            collection_name: Some("Other".into()),
+            actors: vec![
+                NfoWriteActor {
+                    name: "Pat".into(),
+                    role: Some("New".into()),
+                    order: Some(1),
+                    thumb: Some("remote".into()),
+                    provider_ids: [("Tmdb".into(), "42".into()), ("Imdb".into(), "nm8".into())]
+                        .into(),
+                },
+                NfoWriteActor {
+                    name: "Kim".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let xml = patch_nfo_xml(&data, Some(existing));
+        for part in [
+            r#"<!--before--><movie custom="keep">"#,
+            "<plot>Protected</plot>",
+            "<fileinfo><streamdetails><title>Keep</title></streamdetails></fileinfo>",
+            r#"<ratings><rating name="custom"><value>7.7</value></rating></ratings>"#,
+            "<set><name>Collection</name><tmdbid>99</tmdbid></set>",
+            r#"<fanart><thumb>background</thumb></fanart><thumb aspect="poster">poster</thumb>"#,
+            "<dateadded>2020-03-01</dateadded><lockdata>false</lockdata>",
+            "<lockedfields>Overview|Tags</lockedfields>",
+            r#"<uniqueid type="custom" default="true">abc</uniqueid>"#,
+            r#"<!--actors--><actor person="1">"#,
+            "<tmdbid>42</tmdbid><thumb>local</thumb><!--note--><custom/>",
+            "</movie><!--after-->",
+        ] {
+            assert!(xml.contains(part), "lost {part} in {xml}");
+        }
+        let result = crate::nfo::parse_str(&xml)?;
+        assert_eq!(result.title.as_deref(), Some("Tom & Jerry"));
+        assert_eq!(result.year, Some(2020));
+        assert_eq!(result.genres, ["Drama"]);
+        assert!(result.tags.is_empty());
+        assert_eq!(result.actors.len(), 2);
+        assert_eq!(result.actors[0].role.as_deref(), Some("New"));
+        assert_eq!(result.actors[0].provider_ids["Imdb"], "nm8");
+        assert_eq!(xml, patch_nfo_xml(&data, Some(&xml)));
+        Ok(())
+    }
+
+    #[test]
+    fn locked_root_and_unset_fields_are_preserved() {
+        let data = NfoWriteData {
+            title: Some("New".into()),
+            ..Default::default()
+        };
+        let locked = "<movie><lockdata>1</lockdata><title>Old</title></movie>";
+        assert_eq!(patch_nfo_xml(&data, Some(locked)), locked);
+        let xml = patch_nfo_xml(
+            &data,
+            Some("<movie><title/><plot>Keep</plot><extra/></movie>"),
+        );
+        assert_eq!(
+            xml,
+            "<movie><title>New</title><plot>Keep</plot><extra/></movie>"
+        );
+        let empty = patch_nfo_xml(&data, Some("<movie id='1'/>"));
+        assert!(empty.starts_with("<movie id='1'>"));
+        assert!(empty.ends_with("<title>New</title></movie>"));
+    }
+
+    #[test]
+    fn invalid_or_absent_xml_is_fully_generated() {
+        let data = NfoWriteData {
+            title: Some("Fresh".into()),
+            ..Default::default()
+        };
+        for existing in [
+            None,
+            Some("not XML"),
+            Some("<movie>"),
+            Some("<movie></wrong>"),
+            Some("<movie/><movie/>"),
+            Some("<movie><title>truncated"),
+        ] {
+            assert_eq!(patch_nfo_xml(&data, existing), build_nfo_xml(&data));
+        }
+    }
+
+    #[tokio::test]
+    async fn async_writer_patches_existing_xml() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("movie.nfo");
+        tokio::fs::write(
+            &path,
+            "<movie><!--note--><title>Old</title><vendor/></movie>",
+        )
+        .await?;
+        let data = NfoWriteData {
+            title: Some("New".into()),
+            ..Default::default()
+        };
+        write_nfo(&path, &data).await?;
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await?,
+            "<movie><!--note--><title>New</title><vendor/></movie>"
+        );
+        Ok(())
+    }
 
     #[test]
     fn build_movie_nfo() {

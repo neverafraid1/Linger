@@ -386,15 +386,10 @@ pub async fn download_image(
     url: &str,
     cache_dir: &Path,
 ) -> AppResult<StoredImageBlob> {
-    debug!("Downloading image: {url}");
-    let mut resp =
-        client.get(url).send().await.map_err(|e| {
-            AppError::InternalError(format!("Image download failed for '{url}': {e}"))
-        })?;
-
+    let mut resp = crate::provider::get_artwork_response(client, url).await?;
     if !resp.status().is_success() {
         return Err(AppError::InternalError(format!(
-            "Image download returned HTTP {} for '{url}'",
+            "Image download returned HTTP {}",
             resp.status()
         )));
     }

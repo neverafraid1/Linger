@@ -1,4 +1,4 @@
-//! NFO file parser — reads Emby/Kodi XML metadata files.
+//! NFO file parser for local XML metadata.
 //!
 //! NFO files are XML documents placed alongside media files.
 //! They take priority over remote metadata sources.
@@ -16,6 +16,11 @@ const MAX_NFO_BYTES: u64 = 8 * 1024 * 1024;
 /// Parsed NFO metadata.
 #[derive(Debug, Clone, Default)]
 pub struct NfoMetadata {
+    pub lock_data: bool,
+    pub locked_fields: Vec<String>,
+    pub collection_name: Option<String>,
+    pub collection_tmdb_id: Option<String>,
+    pub countries: Vec<String>,
     pub title: Option<String>,
     pub original_title: Option<String>,
     pub sort_title: Option<String>,
@@ -44,6 +49,37 @@ pub struct NfoMetadata {
     pub episode_title: Option<String>,
 }
 
+/// Compare XML tag names and the equivalent API lock names.
+pub fn field_locked(fields: &[String], field: &str) -> bool {
+    fn key(name: &str) -> &str {
+        match name {
+            "title" => "name",
+            "sorttitle" => "sortname",
+            "plot" => "overview",
+            "year" => "productionyear",
+            "premiered" | "aired" => "premieredate",
+            "rating" => "communityrating",
+            "mpaa" => "officialrating",
+            "genre" => "genres",
+            "studio" => "studios",
+            "tag" => "tags",
+            "country" => "productionlocations",
+            "actor" | "director" | "credits" | "people" | "actors" => "cast",
+            "tmdbid" | "imdbid" | "tvdbid" => "providerids",
+            "set" => "collection",
+            "episode" => "indexnumber",
+            _ => name,
+        }
+    }
+    if fields.is_empty() {
+        return false;
+    }
+    let lower = field.to_ascii_lowercase();
+    fields
+        .iter()
+        .any(|f| key(&f.trim().to_ascii_lowercase()) == key(&lower))
+}
+
 /// An actor entry in an NFO file.
 #[derive(Debug, Clone, Default)]
 pub struct NfoActor {
@@ -51,6 +87,7 @@ pub struct NfoActor {
     pub role: Option<String>,
     pub order: Option<i32>,
     pub thumb: Option<String>,
+    pub provider_ids: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -58,8 +95,8 @@ struct NfoParseState {
     current_tag: String,
     current_text: String,
     current_actor: NfoActor,
-    in_actor: bool,
-    in_ratings: bool,
+    depth: usize,
+    section: String,
     unique_id_type: Option<String>,
     rating_value: Option<f32>,
     rating_votes: Option<i32>,
@@ -69,6 +106,10 @@ struct NfoParseState {
 
 /// Parse an NFO file from disk.
 pub async fn parse_file(path: &Path) -> AppResult<NfoMetadata> {
+    parse_str(&read_xml(path).await?)
+}
+
+pub(crate) async fn read_xml(path: &Path) -> AppResult<String> {
     let mut content = Vec::new();
     crate::scanner::traversal_io(std::time::Duration::from_secs(15), async {
         let file = tokio::fs::File::open(path).await?;
@@ -88,13 +129,12 @@ pub async fn parse_file(path: &Path) -> AppResult<NfoMetadata> {
             MAX_NFO_BYTES / 1024 / 1024
         )));
     }
-    let content = String::from_utf8(content).map_err(|error| {
+    String::from_utf8(content).map_err(|error| {
         AppError::ValidationError(format!(
             "NFO {} is not valid UTF-8: {error}",
             path.display()
         ))
-    })?;
-    parse_str(&content)
+    })
 }
 
 /// Parse NFO XML content from a string.
@@ -107,64 +147,8 @@ pub fn parse_str(content: &str) -> AppResult<NfoMetadata> {
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                state.current_tag = String::from_utf8_lossy(e.name().as_ref()).to_lowercase();
-                state.current_text.clear();
-                match state.current_tag.as_str() {
-                    "actor" => {
-                        state.in_actor = true;
-                        state.current_actor = NfoActor::default();
-                    }
-                    "ratings" => state.in_ratings = true,
-                    "rating" if state.in_ratings => {
-                        state.rating_value = None;
-                        state.rating_votes = None;
-                        state.rating_is_default =
-                            xml_attribute(&e, b"default").is_some_and(|value| {
-                                value == "1" || value.eq_ignore_ascii_case("true")
-                            });
-                    }
-                    "uniqueid" => {
-                        state.unique_id_type = xml_attribute(&e, b"type");
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_lowercase();
-                if state.current_tag == tag {
-                    let text = state.current_text.trim().to_string();
-                    if !text.is_empty() {
-                        apply_nfo_text(&mut meta, &mut state, text);
-                    }
-                }
-                state.current_text.clear();
-                match tag.as_str() {
-                    "actor" => {
-                        if state.in_actor && !state.current_actor.name.is_empty() {
-                            meta.actors.push(state.current_actor.clone());
-                        }
-                        state.in_actor = false;
-                    }
-                    "rating" if state.in_ratings => {
-                        if state.rating_value.is_some()
-                            && (meta.rating.is_none()
-                                || (state.rating_is_default && !state.selected_rating_is_default))
-                        {
-                            meta.rating = state.rating_value;
-                            meta.votes = state.rating_votes;
-                            state.selected_rating_is_default = state.rating_is_default;
-                        }
-                        state.rating_value = None;
-                        state.rating_votes = None;
-                        state.rating_is_default = false;
-                    }
-                    "ratings" => state.in_ratings = false,
-                    "uniqueid" => state.unique_id_type = None,
-                    _ => {}
-                }
-                state.current_tag.clear();
-            }
+            Ok(Event::Start(e)) => state.start(&e),
+            Ok(Event::End(_)) => state.end(&mut meta),
             Ok(Event::Text(e)) => {
                 if !state.current_tag.is_empty()
                     && let Ok(text) = e.xml10_content()
@@ -198,6 +182,78 @@ pub fn parse_str(content: &str) -> AppResult<NfoMetadata> {
     Ok(meta)
 }
 
+impl NfoParseState {
+    fn start(&mut self, tag: &quick_xml::events::BytesStart<'_>) {
+        self.depth += 1;
+        self.current_tag = String::from_utf8_lossy(tag.name().as_ref()).to_ascii_lowercase();
+        self.current_text.clear();
+        if self.depth == 2 {
+            self.section.clone_from(&self.current_tag);
+            self.unique_id_type = xml_attribute(tag, b"type");
+            if self.section == "actor" {
+                self.current_actor = NfoActor::default();
+            }
+        }
+        if self.depth == 3 && self.section == "ratings" && self.current_tag == "rating" {
+            self.rating_value = None;
+            self.rating_votes = None;
+            self.rating_is_default = xml_attribute(tag, b"default")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        }
+    }
+
+    fn end(&mut self, meta: &mut NfoMetadata) {
+        let text = self.current_text.trim().to_owned();
+        if !text.is_empty() {
+            self.apply_text(meta, text);
+        }
+        if self.depth == 2 && self.section == "actor" && !self.current_actor.name.is_empty() {
+            meta.actors.push(std::mem::take(&mut self.current_actor));
+        }
+        if self.depth == 3
+            && self.section == "ratings"
+            && self.rating_value.is_some()
+            && (meta.rating.is_none()
+                || (self.rating_is_default && !self.selected_rating_is_default))
+        {
+            meta.rating = self.rating_value.take();
+            meta.votes = self.rating_votes;
+            self.selected_rating_is_default = self.rating_is_default;
+        }
+        self.current_tag.clear();
+        self.current_text.clear();
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn apply_text(&mut self, meta: &mut NfoMetadata, text: String) {
+        match (self.depth, self.section.as_str(), self.current_tag.as_str()) {
+            (2, _, _) => apply_nfo_text(meta, self, text),
+            (3, "actor", tag) => self.current_actor.apply_text(tag, text),
+            (3, "set", "name") => meta.collection_name = Some(text),
+            (3, "set", "tmdbid") => meta.collection_tmdb_id = Some(text),
+            (4, "ratings", "value") => self.rating_value = text.parse().ok(),
+            (4, "ratings", "votes") => self.rating_votes = parse_integer(&text),
+            _ => {}
+        }
+    }
+}
+
+impl NfoActor {
+    fn apply_text(&mut self, tag: &str, text: String) {
+        match tag {
+            "name" => self.name = text,
+            "role" => self.role = Some(text),
+            "order" => self.order = text.parse().ok(),
+            "thumb" => self.thumb = Some(text),
+            "tmdbid" | "imdbid" | "tvdbid" => {
+                self.provider_ids
+                    .insert(provider_id_key(tag.trim_end_matches("id")), text);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn append_xml_general_ref(target: &mut String, reference: &quick_xml::events::BytesRef<'_>) {
     if let Ok(Some(ch)) = reference.resolve_char_ref() {
         target.push(ch);
@@ -222,28 +278,26 @@ fn xml_attribute(event: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Opti
         .map(|attribute| String::from_utf8_lossy(attribute.value.as_ref()).into_owned())
 }
 
-fn apply_nfo_text(meta: &mut NfoMetadata, state: &mut NfoParseState, text: String) {
-    if state.in_actor {
-        match state.current_tag.as_str() {
-            "name" => state.current_actor.name = text,
-            "role" => state.current_actor.role = Some(text),
-            "order" => state.current_actor.order = text.parse().ok(),
-            "thumb" => state.current_actor.thumb = Some(text),
-            _ => {}
-        }
-        return;
-    }
-
-    if state.in_ratings {
-        match state.current_tag.as_str() {
-            "value" => state.rating_value = text.parse().ok(),
-            "votes" => state.rating_votes = parse_integer(&text),
-            _ => {}
-        }
-        return;
-    }
-
+fn apply_nfo_text(meta: &mut NfoMetadata, state: &NfoParseState, text: String) {
     match state.current_tag.as_str() {
+        "lockdata" => meta.lock_data = text == "1" || text.eq_ignore_ascii_case("true"),
+        "lockedfields" => {
+            for field in text
+                .split(['|', ','])
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                if !meta
+                    .locked_fields
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(field))
+                {
+                    meta.locked_fields.push(field.to_owned());
+                }
+            }
+        }
+        "set" => meta.collection_name = Some(text),
+        "country" => meta.countries.push(text),
         "title" => meta.title = Some(text),
         "originaltitle" | "original_title" => meta.original_title = Some(text),
         "sorttitle" | "sort_title" => meta.sort_title = Some(text),
@@ -359,6 +413,43 @@ mod tests {
             meta.provider_ids.get("Imdb").map(String::as_str),
             Some("tt0468569")
         );
+    }
+
+    #[test]
+    fn locks_collection_countries_and_actor_ids_are_scoped() -> AppResult<()> {
+        let meta = parse_str(
+            r#"<movie>
+            <tmdbid>42</tmdbid><lockdata>TRUE</lockdata>
+            <lockedfields>Name | Overview,Cast,, name</lockedfields>
+            <set><name>One &amp; Two</name><tmdbid>123</tmdbid></set>
+            <country>CN</country><country>JP</country>
+            <actor><name>A</name><tmdbid>7</tmdbid><imdbid>nm8</imdbid><thumb>url</thumb></actor>
+            <actor><name>B</name></actor>
+            <fileinfo><title>Other</title><tmdbid>666</tmdbid></fileinfo>
+        </movie>"#,
+        )?;
+        assert!(meta.lock_data);
+        assert_eq!(meta.locked_fields, ["Name", "Overview", "Cast"]);
+        assert_eq!(meta.collection_name.as_deref(), Some("One & Two"));
+        assert_eq!(meta.collection_tmdb_id.as_deref(), Some("123"));
+        assert_eq!(meta.countries, ["CN", "JP"]);
+        assert_eq!(meta.actors[0].provider_ids["Tmdb"], "7");
+        assert_eq!(meta.actors[0].provider_ids["Imdb"], "nm8");
+        assert_eq!(meta.actors[0].thumb.as_deref(), Some("url"));
+        assert!(meta.actors[1].provider_ids.is_empty());
+        assert_eq!(meta.provider_ids.len(), 1);
+        assert_eq!(meta.provider_ids["Tmdb"], "42");
+        assert!(meta.title.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn plain_collection_and_false_lock() -> AppResult<()> {
+        let meta = parse_str("<movie><set>Group</set><lockdata>false</lockdata></movie>")?;
+        assert!(!meta.lock_data);
+        assert_eq!(meta.collection_name.as_deref(), Some("Group"));
+        assert_eq!(meta.collection_tmdb_id, None);
+        Ok(())
     }
 
     #[test]
