@@ -686,7 +686,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="studios_filter_jsonb",
         source_file="crates/emby-db/src/repo/items/query.rs",
-        sql_anchor="jsonb_typeof(media_items.studios)",
+        sql_anchor='("studios", "s", q.studios.as_deref())',
         sql="""
             SELECT version.id, media_items.name
             FROM media_entities media_items
@@ -774,7 +774,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="people_by_name_ci",
         source_file="crates/emby-db/src/repo/people.rs",
-        sql_anchor="WHERE lower(name) = lower($1)",
+        sql_anchor="WHERE lower(person.name) = lower($1)",
         sql="""
             SELECT id, identity_key, name
             FROM people
