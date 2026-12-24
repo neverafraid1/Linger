@@ -1,6 +1,6 @@
 //! Direct-link redirects, administrator configuration and resolver diagnostics.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     Json, Router,
@@ -16,6 +16,7 @@ use emby_app::direct_link::{
 };
 use emby_core::error::{AppError, AppResult};
 use emby_db::models::MediaItemRow;
+use emby_db::repo::users::get_name_by_id;
 use emby_dto::admin::{
     DirectLinkCacheClearResult, DirectLinkConfigView, DirectLinkLogEntry, DirectLinkTestRequest,
     DirectLinkTestResult, UpdateDirectLinkConfigPayload,
@@ -119,7 +120,9 @@ async fn test_resolve(
         connect_info,
         play_session_id: None,
     };
-    let ctx = build_context(&state, &auth, item.as_ref(), &path, request).await?;
+    let network = request.client_network(&state).await;
+    let name_lookup = get_name_by_id(&state.db, auth.user_id);
+    let ctx = build_context(&auth, item.as_ref(), &path, request, network, name_lookup).await?;
     Ok(Json(state.direct_link.test_resolve(ctx).await))
 }
 
@@ -130,22 +133,29 @@ pub(crate) struct DirectLinkRequest<'a> {
     pub play_session_id: Option<&'a str>,
 }
 
+impl DirectLinkRequest<'_> {
+    async fn client_network(&self, state: &ApiState) -> (Option<IpAddr>, bool) {
+        let peer_ip = self
+            .connect_info
+            .as_ref()
+            .map(|Extension(ConnectInfo(addr))| addr.ip());
+        resolve_client_network(state, self.headers, peer_ip).await
+    }
+}
+
 async fn build_context(
-    state: &ApiState,
     auth: &AuthenticatedUser,
     item: Option<&MediaItemRow>,
     path: &str,
     request: DirectLinkRequest<'_>,
+    (client_ip, is_lan): (Option<IpAddr>, bool),
+    name_lookup: impl Future<Output = AppResult<Option<String>>>,
 ) -> AppResult<DirectLinkContext> {
-    let peer_ip = request
-        .connect_info
-        .map(|Extension(ConnectInfo(addr))| addr.ip());
-    let (client_ip, is_lan) = resolve_client_network(state, request.headers, peer_ip).await;
     let username = if auth.user_id.is_nil() {
         // Server-wide admin API keys have no associated user row.
         "API Key".to_owned()
     } else {
-        emby_db::repo::users::get_name_by_id(&state.db, auth.user_id)
+        name_lookup
             .await?
             .ok_or_else(|| AppError::Unauthorized("User no longer exists".into()))?
     };
@@ -178,21 +188,29 @@ pub(crate) async fn try_direct_link_redirect(
     path: &str,
     request: DirectLinkRequest<'_>,
 ) -> Option<Response> {
-    let DirectLinkConfig {
-        enabled,
-        enable_for_download,
-        allow_fallback,
-        ..
-    } = state.direct_link.config();
+    let config = state.direct_link.config();
     let download = request.request_type == DirectLinkRequestType::Download;
-    if !enabled || (download && !enable_for_download) {
+    if !config.enabled || (download && !config.enable_for_download) {
         return None;
     }
-    let ctx = match build_context(state, auth, Some(item), path, request).await {
-        Ok(ctx) => ctx,
-        Err(error) => return Some(error.into_response()),
-    };
-    resolution_response(state.direct_link.resolve(ctx).await, allow_fallback)
+    let network @ (_, is_lan) = request.client_network(state).await;
+    if !config.matches_scope(Some(item.library_id), path, is_lan, download) {
+        return None;
+    }
+    let name_lookup = get_name_by_id(&state.db, auth.user_id);
+    let context = build_context(auth, Some(item), path, request, network, name_lookup).await;
+    resolve_in_scope(state, context, config.allow_fallback).await
+}
+
+async fn resolve_in_scope(
+    state: &ApiState,
+    context: AppResult<DirectLinkContext>,
+    allow_fallback: bool,
+) -> Option<Response> {
+    match context {
+        Ok(ctx) => resolution_response(state.direct_link.resolve(ctx).await, allow_fallback),
+        Err(error) => Some(error.into_response()),
+    }
 }
 
 fn resolution_response(resolution: DirectLinkResolution, allow_fallback: bool) -> Option<Response> {
@@ -272,9 +290,10 @@ mod tests {
         http::{Method, Request},
     };
     use emby_core::{config::AppConfig, state::AppState};
+    use emby_dto::admin::DirectLinkNetworkPolicy;
     use emby_media::transcode::TranscodeManager;
     use serde_json::{Value, json};
-    use std::{collections::HashMap, net::IpAddr, sync::Arc};
+    use std::{collections::HashMap, sync::Arc};
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -325,7 +344,14 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let (app, _, _) = AppState::new(pool, config, tx, None);
         let state = ApiState::new(app, Arc::new(transcode));
-        let auth = AuthenticatedUser {
+        let routes = router()
+            .with_state(state.clone())
+            .layer(Extension(test_user(is_admin)));
+        Ok((routes, state))
+    }
+
+    fn test_user(is_admin: bool) -> AuthenticatedUser {
+        AuthenticatedUser {
             user_id: Uuid::new_v4(),
             is_admin,
             is_api_key: false,
@@ -333,9 +359,125 @@ mod tests {
             client_name: None,
             token: String::new(),
             session_id: String::new(),
+        }
+    }
+
+    fn test_item(library_id: i64) -> MediaItemRow {
+        MediaItemRow {
+            id: 1,
+            entity_id: 1,
+            presentation_id: 1,
+            guid: None,
+            etag: None,
+            name: "Example".into(),
+            original_title: None,
+            sort_name: None,
+            r#type: "Movie".into(),
+            parent_id: None,
+            series_id: None,
+            season_id: None,
+            index_number: None,
+            parent_index_number: None,
+            production_year: None,
+            community_rating: None,
+            official_rating: None,
+            date_created: Default::default(),
+            date_modified: None,
+            premiere_date: None,
+            end_date: None,
+            run_time_ticks: None,
+            is_folder: false,
+            path: Some("/media/example.mkv".into()),
+            library_id,
+            overview: None,
+            tagline: None,
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            average_frame_rate: None,
+            container: None,
+            size: None,
+            media_source_run_time_ticks: None,
+            media_sources: Value::Null,
+            media_streams: Value::Null,
+            provider_ids: Value::Null,
+            image_tags: Value::Null,
+            backdrop_image_tags: Value::Null,
+            people: Value::Null,
+            genres: Value::Null,
+            studios: Value::Null,
+            tags: Value::Null,
+            chapters: Value::Null,
+            external_urls: Value::Null,
+            remote_trailers: Value::Null,
+            locked_fields: Value::Null,
+            extra_data: Value::Null,
+            is_locked: false,
+            tmdb_collection_id: None,
+            tmdb_collection_name: None,
+            strm_target: None,
+            intro_start_ticks: None,
+            intro_end_ticks: None,
+            credits_start_ticks: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_checks_scope_before_user_lookup() -> Result<(), Box<dyn std::error::Error>> {
+        let (_, state) = test_router(false).await?;
+        state.direct_link.apply_config(DirectLinkConfig {
+            enabled: true,
+            network_policy: DirectLinkNetworkPolicy::WanOnly,
+            allow_fallback: false,
+            library_ids: vec![7],
+            path_prefixes: vec!["/media".into()],
+            ..Default::default()
+        });
+        let auth = test_user(false);
+        let headers = HeaderMap::new();
+        let lan = "192.168.1.50:1234".parse::<SocketAddr>()?;
+        let wan = "203.0.113.9:1234".parse::<SocketAddr>()?;
+        let request = |peer| DirectLinkRequest {
+            request_type: DirectLinkRequestType::Stream,
+            headers: &headers,
+            connect_info: Some(Extension(ConnectInfo(peer))),
+            play_session_id: None,
         };
-        let routes = router().with_state(state.clone()).layer(Extension(auth));
-        Ok((routes, state))
+        let path = "/media/example.mkv";
+        let excluded = [(lan, 7, path), (wan, 8, path), (wan, 7, "/media2/a.mkv")];
+        for (peer, library_id, path) in excluded {
+            let item = test_item(library_id);
+            let result = try_direct_link_redirect(&state, &auth, &item, path, request(peer)).await;
+            assert!(result.is_none(), "{peer} library {library_id} {path}");
+        }
+
+        let item = test_item(7);
+        let response = try_direct_link_redirect(&state, &auth, &item, path, request(wan))
+            .await
+            .ok_or("expected username lookup to fail on the closed pool")?;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), 4096).await?;
+        let error: Value = serde_json::from_slice(&body)?;
+        assert_eq!(error["error_code"], "DatabaseError");
+
+        // For the same eligible request, a successful query with no row is an auth failure.
+        let request = request(wan);
+        let network = request.client_network(&state).await;
+        let missing = std::future::ready(Ok(None));
+        let context = build_context(&auth, Some(&item), path, request, network, missing).await;
+        let response = resolve_in_scope(&state, context, state.direct_link.config().allow_fallback)
+            .await
+            .ok_or("expected missing user rejection")?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = to_bytes(response.into_body(), 4096).await?;
+        let error: Value = serde_json::from_slice(&body)?;
+        assert_eq!(error["error_code"], "Unauthorized");
+        assert_eq!(
+            error["message"],
+            AppError::Unauthorized("User no longer exists".into()).to_string()
+        );
+        Ok(())
     }
 
     #[tokio::test]
