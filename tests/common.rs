@@ -12,16 +12,101 @@
 //! }
 //! ```
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use emby_api::router::build_service;
 use emby_api::state::ApiState;
 use emby_core::config::AppConfig;
-use emby_core::state::AppState;
+use emby_core::error::AppResult;
+use emby_core::state::{AppState, PlaybackProgressUpdate};
 use emby_db::pool::{create_pool, run_migrations};
+use emby_db::repo::{playstate, sessions};
 use emby_media::transcode::TranscodeManager;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
+
+enum PlaybackMode {
+    Disabled,
+    Reporting,
+    ProgressAndActivity,
+}
+
+type FlushRequest = oneshot::Sender<AppResult<()>>;
+
+/// Coalesce the same session updates as the server workers, with an explicit
+/// flush instead of wall-clock timers. Dropping TestApp closes the control queue.
+fn start_background_workers(
+    state: AppState,
+    mut activity_rx: mpsc::Receiver<String>,
+    mut playback_progress_rx: mpsc::Receiver<PlaybackProgressUpdate>,
+) -> mpsc::Sender<FlushRequest> {
+    let (flush_tx, mut flush_rx) = mpsc::channel::<FlushRequest>(1);
+    tokio::spawn(async move {
+        let mut activity = HashSet::new();
+        let mut progress = HashMap::new();
+        loop {
+            tokio::select! {
+                Some(id) = activity_rx.recv() => {
+                    activity.insert(id);
+                }
+                Some(update) = playback_progress_rx.recv() => {
+                    progress.insert(update.session_id.clone(), update);
+                }
+                request = flush_rx.recv() => {
+                    let Some(reply) = request else { break };
+                    // The control channel can win select even with earlier HTTP
+                    // updates still queued. Include those in this flush.
+                    while let Ok(id) = activity_rx.try_recv() {
+                        activity.insert(id);
+                    }
+                    while let Ok(update) = playback_progress_rx.try_recv() {
+                        progress.insert(update.session_id.clone(), update);
+                    }
+                    let result = persist_background_updates(&state, &activity, &progress).await;
+                    if result.is_ok() {
+                        activity.clear();
+                        progress.clear();
+                    }
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+    flush_tx
+}
+
+async fn persist_background_updates(
+    state: &AppState,
+    activity: &HashSet<String>,
+    progress: &HashMap<String, PlaybackProgressUpdate>,
+) -> AppResult<()> {
+    let session_ids: Vec<_> = activity.iter().cloned().collect();
+    sessions::touch_batch(&state.db, &session_ids).await?;
+
+    let mut positions = Vec::with_capacity(progress.len());
+    let mut resume = Vec::with_capacity(progress.len());
+    for update in progress.values() {
+        let session_id = update.session_id.clone();
+        positions.push((session_id, update.item_id, update.position_ticks));
+        if !update.user_id.is_nil() {
+            resume.push((
+                update.session_id.clone(),
+                update.user_id,
+                update.item_id,
+                update.position_ticks,
+                update.run_time_ticks,
+                update.played_to_completion,
+                update.reported_at,
+            ));
+        }
+    }
+    sessions::update_now_playing_positions_batch(&state.db, &positions).await?;
+    for user_id in playstate::record_playback_progress_batch(&state.db, &resume).await? {
+        state.invalidate_user_media_read_cache(user_id).await;
+    }
+    Ok(())
+}
 
 /// A running test application instance.
 pub struct TestApp {
@@ -35,6 +120,7 @@ pub struct TestApp {
     _webhook_shutdown_tx: Option<watch::Sender<bool>>,
     /// Signals the optional in-process scrobble dispatcher to exit when `TestApp` drops.
     _scrobble_shutdown_tx: Option<watch::Sender<bool>>,
+    background_flush_tx: Option<mpsc::Sender<FlushRequest>>,
     /// Optional Playback Reporting queue, shutdown handle, and worker handle.
     playback_reporting_queue: Option<emby_core::playback_reporting::PlaybackReportingQueue>,
     playback_reporting_shutdown_tx: Option<watch::Sender<bool>>,
@@ -49,7 +135,7 @@ impl TestApp {
     /// Reads `TEST_DATABASE_URL` or `DATABASE_URL` from the environment.
     /// Falls back to `postgres://linlang:password@localhost:5432/linlang_test`.
     pub async fn spawn() -> Self {
-        Self::spawn_inner(None, false, None, false, None).await
+        Self::spawn_inner(None, false, None, PlaybackMode::Disabled, None).await
     }
 
     /// Spawn a test application backed by a caller-supplied isolated PostgreSQL
@@ -57,13 +143,13 @@ impl TestApp {
     /// last-administrator protection so parallel tests cannot interfere).
     #[allow(dead_code)]
     pub async fn spawn_with_database_url(db_url: String) -> Self {
-        Self::spawn_inner(Some(db_url), false, None, false, None).await
+        Self::spawn_inner(Some(db_url), false, None, PlaybackMode::Disabled, None).await
     }
 
     /// Spawn a test application with the live in-process WebhookDispatcher.
     #[allow(dead_code)]
     pub async fn spawn_with_webhooks() -> Self {
-        Self::spawn_inner(None, true, None, false, None).await
+        Self::spawn_inner(None, true, None, PlaybackMode::Disabled, None).await
     }
 
     /// Spawn a test application with the live in-process ScrobbleDispatcher
@@ -72,13 +158,31 @@ impl TestApp {
     pub async fn spawn_with_scrobble(
         overrides: emby_api::scrobble::ScrobbleRuntimeOverrides,
     ) -> Self {
-        Self::spawn_inner(None, false, Some(overrides), false, None).await
+        Self::spawn_inner(None, false, Some(overrides), PlaybackMode::Disabled, None).await
     }
 
     /// Spawn a test application with the live in-process PlaybackReportingWorker.
     #[allow(dead_code)]
     pub async fn spawn_with_playback_reporting() -> Self {
-        Self::spawn_inner(None, false, None, true, None).await
+        Self::spawn_inner(None, false, None, PlaybackMode::Reporting, None).await
+    }
+
+    /// Opt in to playback heartbeats and session activity persistence.
+    pub async fn spawn_with_background_workers() -> Self {
+        Self::spawn_inner(None, false, None, PlaybackMode::ProgressAndActivity, None).await
+    }
+
+    /// Await HTTP responses before calling this barrier. Return only after
+    /// both session and resume writes have completed, propagating worker errors.
+    pub async fn flush_background_workers(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let queue = self
+            .background_flush_tx
+            .as_ref()
+            .ok_or("background workers were not enabled")?;
+        let (reply, result) = oneshot::channel();
+        queue.send(reply).await?;
+        result.await??;
+        Ok(())
     }
 
     /// Spawn a test application with a custom library scan handler (used by
@@ -87,7 +191,7 @@ impl TestApp {
     pub async fn spawn_with_library_scan(
         scan_tx: tokio::sync::mpsc::Sender<emby_api::state::LibraryScanRequest>,
     ) -> Self {
-        Self::spawn_inner(None, false, None, false, Some(scan_tx)).await
+        Self::spawn_inner(None, false, None, PlaybackMode::Disabled, Some(scan_tx)).await
     }
 
     /// Deterministically flushes all queued playback reporting events & active
@@ -122,7 +226,7 @@ impl TestApp {
         db_url_override: Option<String>,
         enable_webhooks: bool,
         scrobble_overrides: Option<emby_api::scrobble::ScrobbleRuntimeOverrides>,
-        enable_playback_reporting: bool,
+        playback: PlaybackMode,
         library_scan_tx: Option<tokio::sync::mpsc::Sender<emby_api::state::LibraryScanRequest>>,
     ) -> Self {
         let db_url = db_url_override.unwrap_or_else(test_database_url);
@@ -130,8 +234,10 @@ impl TestApp {
         let config = test_config(db_url.clone(), uuid::Uuid::new_v4());
 
         let (fs_event_tx, fs_event_rx) = mpsc::channel(100);
-        let (app_state, _activity_rx, _playback_progress_rx) =
+        let (app_state, activity_rx, progress_rx) =
             AppState::new(pool, config.clone(), fs_event_tx, None);
+        let background_flush_tx = matches!(playback, PlaybackMode::ProgressAndActivity)
+            .then(|| start_background_workers(app_state.clone(), activity_rx, progress_rx));
         let (app_state, webhook_rx) = if enable_webhooks {
             let (tx, rx) = mpsc::channel(256);
             (app_state.with_webhook_sender(tx), Some(rx))
@@ -152,7 +258,7 @@ impl TestApp {
             }
             None => (app_state, None, None),
         };
-        let (app_state, pr_queue, pr_state) = if enable_playback_reporting {
+        let (app_state, pr_queue, pr_state) = if matches!(playback, PlaybackMode::Reporting) {
             let queue = emby_core::playback_reporting::PlaybackReportingQueue::default();
             let pr_state =
                 Arc::new(emby_api::playback_reporting::PlaybackReportingState::default());
@@ -243,6 +349,7 @@ impl TestApp {
             _fs_event_rx: fs_event_rx,
             _webhook_shutdown_tx: webhook_shutdown_tx,
             _scrobble_shutdown_tx: scrobble_shutdown_tx,
+            background_flush_tx,
             playback_reporting_queue: pr_queue,
             playback_reporting_shutdown_tx: pr_shutdown_tx,
             playback_reporting_handle: pr_handle,
@@ -651,6 +758,70 @@ fn test_config(database_url: String, instance_id: uuid::Uuid) -> AppConfig {
         ffprobe_path: std::path::PathBuf::from("/usr/bin/ffprobe"),
         web_dir: None,
     }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn http_heartbeats_flush_progress_and_activity() -> Result<(), Box<dyn std::error::Error>> {
+    let app = TestApp::spawn_with_background_workers().await;
+    let pool = test_pool().await;
+    let name = format!("heartbeat-{}", uuid::Uuid::new_v4().simple());
+    let library = insert_test_library(&pool, &name, "movies").await;
+    let mut movie = empty_media_insert(name.clone(), "Movie", library);
+    movie.path = Some(format!("/media/{name}.mkv"));
+    movie.run_time_ticks = Some(72_000_000_000);
+    let item_id = emby_db::repo::items::insert(&pool, &movie).await?;
+    let (user_id, token, session_id) = app.create_and_login_user(&pool, &name, false).await;
+
+    let start = app
+        .post_auth("/Sessions/Playing", &token)
+        .json(&serde_json::json!({"ItemId": item_id.to_string(), "PlaySessionId": name}))
+        .send()
+        .await?;
+    assert_eq!(start.status(), 204);
+    app.flush_background_workers().await?;
+
+    // Isolate the heartbeats from the synchronous activity write on playback start.
+    let baseline: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "UPDATE sessions SET last_activity_date = NOW() - INTERVAL '1 minute'
+         WHERE id = $1 RETURNING last_activity_date",
+    )
+    .bind(&session_id)
+    .fetch_one(&pool)
+    .await?;
+    let latest = 3_000_000_000_i64;
+    for position in [1_500_000_000, latest] {
+        let response = app
+            .post_auth("/Sessions/Playing/Progress", &token)
+            .json(&serde_json::json!({"PlaySessionId": name, "PositionTicks": position}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 204);
+    }
+    let before = sessions::get_by_id(&pool, &session_id)
+        .await?
+        .ok_or("missing session before flush")?;
+    assert_eq!(before.last_activity_date, baseline);
+    assert_eq!(before.now_playing_position_ticks, Some(0));
+    let initial = playstate::get(&pool, user_id, item_id)
+        .await?
+        .ok_or("missing initial playstate")?;
+    assert_eq!(initial.playback_position_ticks, 0);
+
+    app.flush_background_workers().await?;
+    let after = sessions::get_by_id(&pool, &session_id)
+        .await?
+        .ok_or("missing session after flush")?;
+    assert!(after.last_activity_date > baseline);
+    assert_eq!(after.now_playing_position_ticks, Some(latest));
+    let resume = playstate::get(&pool, user_id, item_id)
+        .await?
+        .ok_or("missing resume position")?;
+    assert_eq!(resume.playback_position_ticks, latest);
+
+    emby_db::repo::users::delete(&pool, user_id).await?;
+    emby_db::repo::libraries::delete(&pool, library).await?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -70,3 +70,12 @@ test('permanent retention has no cutoff and disables expired cleanup', () => {
   assert.equal(expiredCleanupCutoff(permanent, Date.now()), null)
   assert.equal(playbackSettingsState(permanent, playbackSettingsDraft(permanent), null).canCleanExpired, false)
 })
+
+test('refresh and save own mutually exclusive settings indicators', () => {
+  const draft = { ...playbackSettingsDraft(persisted), RetentionDays: 30 }
+  const states = (['loading', 'saving', null] as const).map(operation => {
+    const state = playbackSettingsState(persisted, draft, operation)
+    return [state.settingsLoading, state.savingSettings, state.settingsBusy]
+  })
+  assert.deepEqual(states, [[true, false, true], [false, true, true], [false, false, false]])
+})

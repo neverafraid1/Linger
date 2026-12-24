@@ -19,6 +19,8 @@ pub fn create_library_options(options: Option<&Value>, collection_type: &str) ->
     let Some(persisted_object) = persisted.as_object_mut() else {
         return persisted;
     };
+    // The importer assigns this after normalizing the public options.
+    persisted_object.remove("LinlangEmbyImport");
     if supplied_object
         .and_then(|object| object.get("TypeOptions"))
         .is_none()
@@ -174,10 +176,12 @@ pub fn updated_library_options(options: &Value, collection_type: &str) -> Value 
         .as_object()
         .and_then(|object| object.get("ContentType"))
         .and_then(Value::as_str);
-    if supplied_content_type.is_none()
-        && let Some(object) = persisted.as_object_mut()
-    {
-        object.remove("ContentType");
+    if let Some(object) = persisted.as_object_mut() {
+        // Paths are rebuilt from the locked row or supplied by the importer.
+        object.remove("PathInfos");
+        if supplied_content_type.is_none() {
+            object.remove("ContentType");
+        }
     }
     persisted
 }
@@ -221,4 +225,31 @@ pub fn virtual_folder_library_options(
         json!(public_path_infos(&library_paths(paths), options)),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emby_db::repo::libraries::merge_library_options;
+
+    #[test]
+    fn public_update_preserves_import_identity_and_stored_paths() {
+        let previous = json!({
+            "LinlangEmbyImport": {"ServerId": "source", "LibraryId": "42"},
+            "PathInfos": [{"Path": "/media", "Username": "reader"}],
+            "EnableRealtimeMonitor": true,
+            "PreferredMetadataLanguage": "zh"
+        });
+        let submitted = json!({
+            "EnableRealtimeMonitor": false,
+            "LinlangEmbyImport": {"ServerId": "client"}
+        });
+        let options = updated_library_options(&submitted, "movies");
+        assert!(options.get("LinlangEmbyImport").is_none());
+        let merged = merge_library_options(&previous, options);
+        assert_eq!(merged["LinlangEmbyImport"], previous["LinlangEmbyImport"]);
+        assert_eq!(merged["PathInfos"], previous["PathInfos"]);
+        assert_eq!(merged["EnableRealtimeMonitor"], false);
+        assert!(merged.get("PreferredMetadataLanguage").is_none());
+    }
 }

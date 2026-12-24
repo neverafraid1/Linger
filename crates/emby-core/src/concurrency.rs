@@ -115,8 +115,13 @@ pub struct KeyedAsyncLocks<K>
 where
     K: Eq + Hash,
 {
-    locks: StdMutex<HashMap<K, Weak<AsyncMutex<()>>>>,
+    locks: StdMutex<LockTable<K>>,
     prune_threshold: usize,
+}
+
+struct LockTable<K> {
+    entries: HashMap<K, Weak<AsyncMutex<()>>>,
+    next_prune_at: usize,
 }
 
 impl<K> Default for KeyedAsyncLocks<K>
@@ -134,7 +139,10 @@ where
 {
     pub fn with_prune_threshold(prune_threshold: usize) -> Self {
         Self {
-            locks: StdMutex::new(HashMap::new()),
+            locks: StdMutex::new(LockTable {
+                entries: HashMap::new(),
+                next_prune_at: prune_threshold.max(1),
+            }),
             prune_threshold: prune_threshold.max(1),
         }
     }
@@ -147,14 +155,25 @@ where
             .locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+        if let Some(existing) = locks.entries.get(&key).and_then(Weak::upgrade) {
             return existing;
         }
-        if locks.len() >= self.prune_threshold {
-            locks.retain(|_, lock| lock.strong_count() > 0);
+        if locks.entries.len() >= locks.next_prune_at {
+            locks.entries.retain(|_, lock| lock.strong_count() > 0);
+            let next = locks
+                .entries
+                .len()
+                .saturating_mul(2)
+                .max(self.prune_threshold);
+            // HashMap::retain visits empty buckets too. Release excess capacity
+            // when a large burst subsides so later small sweeps stay cheap.
+            if locks.entries.capacity() > next.saturating_mul(2) {
+                locks.entries.shrink_to(next);
+            }
+            locks.next_prune_at = next;
         }
         let lock = Arc::new(AsyncMutex::new(()));
-        locks.insert(key, Arc::downgrade(&lock));
+        locks.entries.insert(key, Arc::downgrade(&lock));
         lock
     }
 
@@ -165,6 +184,7 @@ where
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks
+            .entries
             .values()
             .filter(|lock| lock.strong_count() > 0)
             .count()
@@ -357,6 +377,21 @@ mod tests {
         assert!(handle.await.is_err());
         assert!(!claims.is_claimed(&42_u64));
         assert!(claims.try_claim(42_u64).is_some());
+    }
+
+    #[test]
+    fn live_lock_bursts_double_the_prune_threshold_and_reclaim_dead_keys() {
+        let locks = KeyedAsyncLocks::default();
+        let live: Vec<_> = (0..1000).map(|key| locks.lock_for(key)).collect();
+        assert_eq!(locks.active_count(), 1000);
+        assert_eq!(locks.locks.lock().unwrap().next_prune_at, 1024);
+        drop(live);
+        for key in 1000..1025 {
+            drop(locks.lock_for(key));
+        }
+        let table = locks.locks.lock().unwrap();
+        assert_eq!(table.entries.len(), 1);
+        assert_eq!(table.next_prune_at, 256);
     }
 
     #[tokio::test]

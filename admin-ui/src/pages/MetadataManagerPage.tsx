@@ -1,6 +1,7 @@
-import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ChangeEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FolderPlus, ImagePlus, Lock, LockOpen, PenLine, RefreshCw, Search, Trash2, Upload } from 'lucide-react'
 import { api, type BaseItem, type ItemMetadataUpdate, type Library } from '../api'
+import { selectedRows } from './metadataSelection'
 import SafeImage from '../components/SafeImage'
 import { forEachWithConcurrency } from '../concurrency'
 import { useFeedback } from '../components/Feedback'
@@ -444,8 +445,22 @@ export default function MetadataManagerPage() {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const loadRequest = useRef(0)
+  const filterKey = JSON.stringify([libraryId, itemType, search, genre, studio, page])
+  const activeFilterKeyRef = useRef<string | null>(null)
+  const [loadedFilterKey, setLoadedFilterKey] = useState(cachedList ? filterKey : null)
+  const rowsCurrent = loadedFilterKey === filterKey
+
+  // Invalidate the previous read before the new filter's debounce starts.
+  useLayoutEffect(() => {
+    activeFilterKeyRef.current = filterKey
+    return () => {
+      activeFilterKeyRef.current = null
+      loadRequest.current++
+    }
+  }, [filterKey])
 
   const load = useCallback(async () => {
+    if (activeFilterKeyRef.current !== filterKey) return
     const requestId = ++loadRequest.current
     setLoading(true)
     setError('')
@@ -466,6 +481,8 @@ export default function MetadataManagerPage() {
       if (requestId === loadRequest.current) {
         const nextItems = result.Items || []
         const nextTotal = result.TotalRecordCount || 0
+        setLoadedFilterKey(filterKey)
+        setSelected(current => new Set(selectedRows(nextItems, current).map(item => item.Id)))
         setItems(nextItems)
         setTotal(nextTotal)
         setHasLoaded(true)
@@ -478,7 +495,7 @@ export default function MetadataManagerPage() {
     } finally {
       if (requestId === loadRequest.current) setLoading(false)
     }
-  }, [libraryId, itemType, search, genre, studio, page])
+  }, [libraryId, itemType, search, genre, studio, page, filterKey])
 
   useEffect(() => {
     api.getLibraries()
@@ -513,7 +530,10 @@ export default function MetadataManagerPage() {
     return () => window.clearTimeout(timer)
   }, [load, search, genre, studio])
 
-  const selectedItems = useMemo(() => items.filter(item => selected.has(item.Id)), [items, selected])
+  const selectedItems = useMemo(
+    () => rowsCurrent ? selectedRows(items, selected) : [],
+    [rowsCurrent, items, selected],
+  )
 
   function toggle(id: string) {
     setSelected(current => {
@@ -525,13 +545,13 @@ export default function MetadataManagerPage() {
   }
 
   async function bulkRefresh(replaceAll: boolean) {
-    if (!selected.size) return
+    if (!selectedItems.length) return
     setBusy('refresh')
     try {
       await forEachWithConcurrency(selectedItems, 4, item =>
         api.refreshItemMetadata(item.Id, replaceAll, item.Type === 'Series' || item.Type === 'Season'),
       )
-      toast.info(`已提交 ${selected.size} 项刷新`)
+      toast.info(`已提交 ${selectedItems.length} 项刷新`)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '批量刷新失败')
     } finally {
@@ -540,7 +560,7 @@ export default function MetadataManagerPage() {
   }
 
   async function bulkLock(locked: boolean) {
-    if (!selected.size) return
+    if (!selectedItems.length) return
     setBusy('lock')
     try {
       await forEachWithConcurrency(selectedItems, 8, item =>
@@ -557,19 +577,19 @@ export default function MetadataManagerPage() {
   }
 
   async function makeCollection() {
-    if (!selected.size) return
+    if (!selectedItems.length) return
     const name = await prompt({
       title: '创建合集',
       label: '合集名称',
       confirmLabel: '创建',
     })
-    if (!name) return
+    if (!name || activeFilterKeyRef.current !== filterKey) return
     setBusy('collection')
     try {
-      await api.createCollection(name, Array.from(selected))
+      await api.createCollection(name, selectedItems.map(item => item.Id))
       invalidateViewCache(['page:collections', 'page:media:'])
       toast.success('合集已创建')
-      setSelected(new Set())
+      if (activeFilterKeyRef.current === filterKey) setSelected(new Set())
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '创建失败')
     } finally {
@@ -606,9 +626,9 @@ export default function MetadataManagerPage() {
         </div>
       </Card>
 
-      {selected.size > 0 && (
+      {selectedItems.length > 0 && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/25 bg-accent-soft px-4 py-2.5">
-          <span className="text-xs font-semibold text-accent tabular-nums">已选 {selected.size} 项</span>
+          <span className="text-xs font-semibold text-accent tabular-nums">已选 {selectedItems.length} 项</span>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button variant="secondary" size="sm" disabled={!!busy} onClick={() => void bulkRefresh(false)}>
               <RefreshCw className="h-3.5 w-3.5" />
@@ -642,7 +662,7 @@ export default function MetadataManagerPage() {
         ) : items.length === 0 ? (
           <EmptyState icon={<PenLine className="h-5 w-5" />} title="无匹配媒体" />
         ) : (
-          <div className={cn('overflow-x-auto transition-opacity duration-150', loading && 'opacity-60 pointer-events-none')}>
+          <div className={cn('overflow-x-auto transition-opacity duration-150', (loading || !rowsCurrent) && 'opacity-60 pointer-events-none')}>
             <table className="w-full border-collapse text-left">
               <thead>
                 <tr className="border-b border-line text-xs font-semibold text-ink-faint">
@@ -650,7 +670,8 @@ export default function MetadataManagerPage() {
                     <input
                       type="checkbox"
                       className="h-4 w-4 accent-sky-500"
-                      checked={items.length > 0 && selected.size === items.length}
+                      disabled={!rowsCurrent || loading}
+                      checked={items.length > 0 && selectedItems.length === items.length}
                       onChange={e => setSelected(e.target.checked ? new Set(items.map(item => item.Id)) : new Set())}
                     />
                   </th>
@@ -672,7 +693,8 @@ export default function MetadataManagerPage() {
                       <input
                         type="checkbox"
                         className="h-4 w-4 accent-sky-500"
-                        checked={selected.has(item.Id)}
+                        disabled={!rowsCurrent || loading}
+                        checked={rowsCurrent && selected.has(item.Id)}
                         onChange={() => toggle(item.Id)}
                       />
                     </td>

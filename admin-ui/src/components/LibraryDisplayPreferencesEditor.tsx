@@ -21,12 +21,15 @@ export default function LibraryDisplayPreferencesEditor({
   const [libraries, setLibraries] = useState<Library[]>([])
   const [orderedViews, setOrderedViews] = useState<string[]>([])
   const [displayOrder, setDisplayOrder] = useState<string[]>([])
+  const [loadedUserId, setLoadedUserId] = useState<string | null>(null)
+  const [retry, setRetry] = useState(0)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => {
     let cancelled = false
+    setLoadedUserId(null)
     setLoading(true)
     setError('')
     api.getUserLibraryDisplayPreferences(userId)
@@ -40,13 +43,14 @@ export default function LibraryDisplayPreferencesEditor({
         setLibraries(items)
         setOrderedViews((result.OrderedViews || []).filter(id => allIdSet.has(id)))
         setDisplayOrder(mergedOrder)
+        setLoadedUserId(userId)
       })
       .catch(reason => {
         if (!cancelled) setError(reason instanceof Error ? reason.message : '无法读取媒体库显示偏好')
       })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [userId])
+  }, [userId, retry])
 
   const displayLibraries = useMemo(() => {
     const byId = new Map(libraries.map(library => [libraryKey(library), library]))
@@ -91,6 +95,7 @@ export default function LibraryDisplayPreferencesEditor({
   }
 
   async function save() {
+    if (loadedUserId !== userId || saving) return
     setSaving(true)
     setError('')
     try {
@@ -110,7 +115,9 @@ export default function LibraryDisplayPreferencesEditor({
   return (
     <div className="space-y-4">
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
-      {libraries.length === 0 ? (
+      {loadedUserId !== userId ? (
+        <Button variant="secondary" onClick={() => setRetry(current => current + 1)}>重试</Button>
+      ) : libraries.length === 0 ? (
         <div className="py-6 text-center text-sm text-ink-muted">暂无可配置的媒体库</div>
       ) : (
         <div className="rounded-xl border border-line bg-canvas/40 divide-y divide-line">
@@ -142,7 +149,7 @@ export default function LibraryDisplayPreferencesEditor({
         </div>
       )}
       <div className="flex justify-end">
-        <Button variant="primary" disabled={saving} onClick={() => void save()}>
+        <Button variant="primary" disabled={saving || loadedUserId !== userId} onClick={() => void save()}>
           {saving ? '保存中...' : '保存'}
         </Button>
       </div>

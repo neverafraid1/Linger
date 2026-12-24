@@ -28,6 +28,7 @@ export default function PlaylistsPage() {
   const [playlistPage, setPlaylistPage] = useState(0)
   const [loading, setLoading] = useState(!cached)
   const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
+  const selectedIdRef = useRef<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [items, setItems] = useState<BaseItem[]>([])
   const [itemTotal, setItemTotal] = useState(0)
@@ -61,10 +62,16 @@ export default function PlaylistsPage() {
 
   useEffect(() => { loadPlaylists() }, [loadPlaylists])
 
-  function loadItems(id: string, page = 0) {
-    const request = ++itemRequest.current
-    if (selectedId !== id) setItems([])
+  function selectPlaylist(id: string) {
+    if (selectedIdRef.current !== id) setItems([])
+    selectedIdRef.current = id
     setSelectedId(id)
+    loadItems(id, 0)
+  }
+
+  function loadItems(id: string, page: number) {
+    if (selectedIdRef.current !== id) return
+    const request = ++itemRequest.current
     setItemsLoading(true)
     setError('')
     api.getPlaylistItems(id, page * PAGE_SIZE, PAGE_SIZE)
@@ -110,7 +117,10 @@ export default function PlaylistsPage() {
     try {
       await api.deletePlaylist(pl.Id)
       toast.success('已删除播放列表')
-      if (selectedId === pl.Id) {
+      if (selectedIdRef.current === pl.Id) {
+        selectedIdRef.current = null
+        itemRequest.current++
+        setItemsLoading(false)
         setSelectedId(null)
         setItems([])
         setItemTotal(0)
@@ -171,7 +181,7 @@ export default function PlaylistsPage() {
                 return (
                   <div
                     key={pl.Id}
-                    onClick={() => loadItems(pl.Id, 0)}
+                    onClick={() => selectPlaylist(pl.Id)}
                     className={cn(
                       'flex cursor-pointer items-center gap-3 px-4 py-3 transition-colors',
                       active ? 'bg-accent-soft' : 'hover:bg-subtle/60',

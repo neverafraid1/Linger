@@ -80,10 +80,17 @@ jobs:
             clang \
             libclang-dev \
             mold \
+            python3-requests \
             pkg-config \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev
+
+      - name: Test PostgreSQL and Emby comparison guards
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_audit_pg_indexes.py'
+          python3 -m unittest discover -s scripts/perf -p 'test_pg18_bench.py'
+          /usr/bin/python3 -m unittest discover -s scripts -p 'test_emby_compare_guards.py'
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -99,6 +106,69 @@ jobs:
           bash scripts/sync-api-types.sh
           git diff --exit-code admin-ui/src/api/generated/
           test -z "$(git ls-files --others --exclude-standard admin-ui/src/api/generated/)"
+
+  pg18-integration:
+    name: PostgreSQL 18 integration tests
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: linlang
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: linlang_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U linlang -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Install the repository Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: pg18-integration-ubuntu-24.04
+          add-job-id-key: "false"
+          cache-bin: "false"
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Install media build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev mold pkg-config ffmpeg \
+            libavcodec-dev libavformat-dev libavutil-dev
+
+      # Both suites reserve linlang_ci_test. Give each its own disposable copy.
+      - name: Create isolated test databases
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          for db in linlang_ci_server_test linlang_ci_integration_test; do
+            docker exec "$POSTGRES_CONTAINER" createdb -U linlang -T linlang_ci_test "$db"
+          done
+
+      - name: Test server workers against PostgreSQL 18
+        env:
+          TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_server_test
+        run: cargo test --package linlang-server --locked -- --ignored
+
+      - name: Test API integration against PostgreSQL 18
+        env:
+          TEST_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_ci_integration_test
+        run: cargo test --package emby-integration-tests --locked -- --include-ignored
 
   admin_ui:
     name: Build admin UI

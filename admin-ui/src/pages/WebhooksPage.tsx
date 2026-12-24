@@ -1,4 +1,5 @@
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react'
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { usePendingIds } from '../lib/usePendingIds'
 import {
   CheckCircle2,
   Code2,
@@ -232,7 +233,9 @@ export default function WebhooksPage() {
   const [form, setForm] = useState<EditorFormState>(emptyEditor)
   const [formError, setFormError] = useState('')
   const [saving, setSaving] = useState(false)
-  const [testingId, setTestingId] = useState<string | null>(null)
+  const { pendingIds, begin, finish } = usePendingIds()
+  const loadSeqRef = useRef(0)
+  const editorGeneration = useRef(0)
   const [testingDraft, setTestingDraft] = useState(false)
 
   const [sampleOpen, setSampleOpen] = useState(false)
@@ -241,6 +244,7 @@ export default function WebhooksPage() {
   const [sampleLoading, setSampleLoading] = useState(false)
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current
     setError('')
     try {
       const [configured, types, userList, libList, deliveryList] = await Promise.all([
@@ -250,20 +254,22 @@ export default function WebhooksPage() {
         api.getLibraries(),
         api.getWebhookDeliveries(),
       ])
+      if (seq !== loadSeqRef.current) return
       setEntries(configured)
       setCategories(types)
       setUsers(userList)
       setLibraries(libList.Items || [])
       setDeliveries(deliveryList)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '无法加载 Webhook 配置')
+      if (seq === loadSeqRef.current) setError(err instanceof Error ? err.message : '无法加载 Webhook 配置')
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
     void loadAll()
+    return () => { loadSeqRef.current++ }
   }, [loadAll])
 
   const allEventIds = useMemo(
@@ -288,16 +294,20 @@ export default function WebhooksPage() {
     return map
   }, [libraries])
 
-  function openCreate() {
-    setForm(emptyEditor())
+  const missingLibraryIds = form.libraryIds.filter(id => !libraryNameMap.has(id))
+
+  function openEditor(entry?: UserNotificationInfo) {
+    editorGeneration.current++
+    setForm(entry ? fromNotificationInfo(entry) : emptyEditor())
     setFormError('')
     setEditorOpen(true)
   }
 
-  function openEdit(entry: UserNotificationInfo) {
-    setForm(fromNotificationInfo(entry))
-    setFormError('')
-    setEditorOpen(true)
+  function closeEditor() {
+    editorGeneration.current++
+    setSaving(false)
+    setTestingDraft(false)
+    setEditorOpen(false)
   }
 
   function toggleListValue(list: string[], value: string): string[] {
@@ -317,22 +327,26 @@ export default function WebhooksPage() {
 
   async function handleSave(event: FormEvent) {
     event.preventDefault()
+    if (saving || testingDraft || missingLibraryIds.length) return
+    const generation = editorGeneration.current
     setFormError('')
     const built = buildNotificationPayload(form)
     if (built.error || !built.payload) {
       setFormError(built.error || '配置无效')
       return
     }
+    if (form.id && !begin(form.id)) return
     setSaving(true)
     try {
       await api.saveConfiguredNotification(built.payload)
-      setEditorOpen(false)
+      if (generation === editorGeneration.current) closeEditor()
       toast.success(form.id ? 'Webhook 已更新' : 'Webhook 已添加')
       await loadAll()
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : '保存失败')
+      if (generation === editorGeneration.current) setFormError(err instanceof Error ? err.message : '保存失败')
     } finally {
-      setSaving(false)
+      if (form.id) finish(form.id)
+      if (generation === editorGeneration.current) setSaving(false)
     }
   }
 
@@ -344,17 +358,21 @@ export default function WebhooksPage() {
       confirmLabel: '删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || !begin(entry.Id)) return
     try {
       await api.deleteConfiguredNotification(entry.Id)
+      setEntries(current => current.filter(row => row.Id !== entry.Id))
       toast.success('已删除 Webhook')
       await loadAll()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除失败')
+    } finally {
+      finish(entry.Id)
     }
   }
 
   async function handleToggleEnabled(entry: UserNotificationInfo) {
+    if (!entry.Id || !begin(entry.Id)) return
     try {
       await api.saveConfiguredNotification({
         ...entry,
@@ -364,12 +382,14 @@ export default function WebhooksPage() {
       await loadAll()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '切换状态失败')
+    } finally {
+      finish(entry.Id)
     }
   }
 
   async function handleTestSaved(entry: UserNotificationInfo) {
     const key = entry.Id || entry.FriendlyName
-    setTestingId(key)
+    if (!begin(key)) return
     try {
       const res = await api.testWebhook(entry)
       if (res.Ok) {
@@ -382,7 +402,7 @@ export default function WebhooksPage() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '测试发送失败')
     } finally {
-      setTestingId(null)
+      finish(key)
     }
   }
 
@@ -393,9 +413,11 @@ export default function WebhooksPage() {
       setFormError(built.error || '配置无效')
       return
     }
+    const generation = editorGeneration.current
     setTestingDraft(true)
     try {
       const res = await api.testWebhook(built.payload)
+      if (generation !== editorGeneration.current) return
       if (res.Ok) {
         toast.success(`测试发送成功（HTTP ${res.StatusCode ?? 200}，${res.LatencyMs}ms）`)
       } else {
@@ -404,9 +426,9 @@ export default function WebhooksPage() {
       const deliveryList = await api.getWebhookDeliveries()
       setDeliveries(deliveryList)
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : '测试发送失败')
+      if (generation === editorGeneration.current) setFormError(err instanceof Error ? err.message : '测试发送失败')
     } finally {
-      setTestingDraft(false)
+      if (generation === editorGeneration.current) setTestingDraft(false)
     }
   }
 
@@ -456,7 +478,7 @@ export default function WebhooksPage() {
               <Code2 className="h-3.5 w-3.5" />
               示例 Payload
             </Button>
-            <Button size="sm" onClick={openCreate}>
+            <Button size="sm" onClick={() => openEditor()}>
               <Plus className="h-3.5 w-3.5" />
               新增 Webhook
             </Button>
@@ -491,7 +513,7 @@ export default function WebhooksPage() {
             icon={<Webhook className="h-8 w-8" />}
             title="暂未配置任何 Webhook"
             action={
-              <Button size="sm" onClick={openCreate}>
+              <Button size="sm" onClick={() => openEditor()}>
                 <Plus className="h-3.5 w-3.5" />
                 新增 Webhook
               </Button>
@@ -502,6 +524,7 @@ export default function WebhooksPage() {
             {entries.map(entry => {
               const isMultipart = (entry.Options?.EnableMultipartFormData ?? 'true').toLowerCase() !== 'false'
               const rowKey = entry.Id || entry.FriendlyName
+              const busy = pendingIds.has(rowKey)
               return (
                 <div
                   key={rowKey}
@@ -539,7 +562,7 @@ export default function WebhooksPage() {
                       )}
                       {entry.LibraryIds.length > 0 && (
                         <span>
-                          · 限定媒体库：{entry.LibraryIds.map(id => libraryNameMap.get(id) || id).join('、')}
+                          · 限定媒体库：{entry.LibraryIds.map(id => libraryNameMap.get(id) || `已删除媒体库 #${id}`).join('、')}
                         </span>
                       )}
                     </div>
@@ -549,15 +572,16 @@ export default function WebhooksPage() {
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={testingId === rowKey}
+                      disabled={busy}
                       onClick={() => void handleTestSaved(entry)}
                     >
                       <Send className="h-3.5 w-3.5" />
-                      {testingId === rowKey ? '发送中...' : '测试'}
+                      测试
                     </Button>
                     <Button
                       variant="secondary"
                       size="sm"
+                      disabled={busy || !entry.Id}
                       onClick={() => void handleToggleEnabled(entry)}
                     >
                       {entry.Enabled ? '停用' : '启用'}
@@ -565,7 +589,8 @@ export default function WebhooksPage() {
                     <Button
                       variant="secondary"
                       size="sm"
-                      onClick={() => openEdit(entry)}
+                      disabled={busy}
+                      onClick={() => openEditor(entry)}
                     >
                       <Pencil className="h-3.5 w-3.5" />
                       编辑
@@ -573,6 +598,7 @@ export default function WebhooksPage() {
                     <Button
                       variant="danger"
                       size="sm"
+                      disabled={busy || !entry.Id}
                       onClick={() => void handleDelete(entry)}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -662,7 +688,7 @@ export default function WebhooksPage() {
       </SectionCard>
 
       {/* Add / Edit Dialog */}
-      <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
+      <Dialog open={editorOpen} onOpenChange={open => { if (!open && !saving) closeEditor() }}>
         <DialogContent className="w-[min(700px,calc(100vw-32px))]">
           <DialogHeader>
             <DialogTitle>{form.id ? '编辑 Webhook' : '新增 Webhook'}</DialogTitle>
@@ -840,8 +866,25 @@ export default function WebhooksPage() {
                 </div>
               </Field>
 
-              <Field label="限定媒体库（留空 = 全部媒体库）">
+              <Field
+                label="限定媒体库（留空 = 全部媒体库）"
+                hint={missingLibraryIds.length ? '请先移除已删除的媒体库，再保存。' : undefined}
+              >
                 <div className="flex flex-wrap gap-1.5 rounded-lg border border-line bg-canvas/30 p-2 min-h-[42px]">
+                  {missingLibraryIds.map(id => (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-label={`移除已删除媒体库 #${id}`}
+                      onClick={() => setForm(prev => ({
+                        ...prev,
+                        libraryIds: prev.libraryIds.filter(value => value !== id),
+                      }))}
+                      className="rounded-full border border-danger px-2.5 py-0.5 text-xs text-danger"
+                    >
+                      已删除媒体库 #{id} ×
+                    </button>
+                  ))}
                   {libraries.map(lib => {
                     const libId = String(lib.ItemId || '')
                     if (!libId) return null
@@ -916,7 +959,7 @@ export default function WebhooksPage() {
                     type="button"
                     variant="secondary"
                     size="sm"
-                    disabled={testingDraft}
+                    disabled={testingDraft || saving}
                     onClick={() => void handleTestDraft()}
                   >
                     <Send className="h-3.5 w-3.5" />
@@ -924,10 +967,10 @@ export default function WebhooksPage() {
                   </Button>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Button type="button" variant="ghost" onClick={() => setEditorOpen(false)}>
+                  <Button type="button" variant="ghost" disabled={saving} onClick={closeEditor}>
                     取消
                   </Button>
-                  <Button type="submit" disabled={saving}>
+                  <Button type="submit" disabled={saving || testingDraft || missingLibraryIds.length > 0}>
                     {saving ? '保存中...' : '保存'}
                   </Button>
                 </div>

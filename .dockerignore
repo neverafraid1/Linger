@@ -18,9 +18,21 @@ data
 cache
 transcodes
 test-media
-*.mkv
-*.mp4
-*.strm
+media/
+**/media/
+# .ts is also TypeScript source for the admin UI.
+**/*.mkv
+**/*.mp4
+**/*.avi
+**/*.m2ts
+**/*.iso
+**/*.mov
+**/*.wmv
+**/*.flv
+**/*.webm
+**/*.strm
+**/*.srt
+**/*.ass
 *.log
 screenlog.0
 .DS_Store

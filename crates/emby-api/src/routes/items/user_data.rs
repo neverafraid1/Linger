@@ -264,7 +264,7 @@ async fn set_favorite_item(
         ));
     }
     let resource = resolve_favorite_resource(state, user_id, auth.is_admin, id_str).await?;
-    let result = match resource {
+    let media_id = match resource {
         FavoriteResource::Media(item_id) => {
             emby_db::repo::playstate::set_favorite(&state.db, user_id, item_id, is_favorite)
                 .await?;
@@ -286,11 +286,11 @@ async fn set_favorite_item(
                     library_id: None,
                     is_favorite,
                 });
-            Json(crate::routes::sessions::build_user_item_data_json(state, user_id, item_id).await?)
+            Some(item_id)
         }
         FavoriteResource::Person(person) => {
             emby_db::repo::people::set_favorite(&state.db, user_id, person.id, is_favorite).await?;
-            Json(default_user_data_with_favorite(is_favorite))
+            None
         }
         FavoriteResource::Collection(collection) => {
             emby_db::repo::collections::set_favorite(
@@ -300,11 +300,18 @@ async fn set_favorite_item(
                 is_favorite,
             )
             .await?;
-            Json(default_user_data_with_favorite(is_favorite))
+            None
         }
     };
+    // Invalidate immediately after the write, even if reading the updated
+    // play state for the response subsequently fails.
     state.invalidate_user_media_read_cache(user_id).await;
-    Ok(result)
+    Ok(Json(match media_id {
+        Some(item_id) => {
+            crate::routes::sessions::build_user_item_data_json(state, user_id, item_id).await?
+        }
+        None => default_user_data_with_favorite(is_favorite),
+    }))
 }
 
 pub(super) async fn mark_favorite(

@@ -2000,6 +2000,9 @@ pub(super) async fn get_user_item(
             return Ok(Json(genre).into_response());
         }
     };
+    // The shared DTO also uses this row. Carry one epoch through access
+    // checks, both single-flight locks and both levels of cache fills.
+    let cache_epoch = state.media_read_cache_epoch();
     let row = item_if_accessible(&state, user_id, item_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
@@ -2019,17 +2022,27 @@ pub(super) async fn get_user_item(
         ),
         None => local_user_item_detail_cache_key(user_id, item_id),
     };
-    if let Some(bytes) =
-        cached_user_item_detail_bytes(&state, user_id, &user_cache_key, &local_user_cache_key)
-            .await?
+    if let Some(bytes) = cached_user_item_detail_bytes(
+        &state,
+        user_id,
+        &user_cache_key,
+        &local_user_cache_key,
+        cache_epoch,
+    )
+    .await?
     {
         return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
     let user_cache_lock = state.media_read_cache_lock(local_user_cache_key.clone());
     let _user_cache_lock_guard = user_cache_lock.lock().await;
-    if let Some(bytes) =
-        cached_user_item_detail_bytes(&state, user_id, &user_cache_key, &local_user_cache_key)
-            .await?
+    if let Some(bytes) = cached_user_item_detail_bytes(
+        &state,
+        user_id,
+        &user_cache_key,
+        &local_user_cache_key,
+        cache_epoch,
+    )
+    .await?
     {
         return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
@@ -2037,7 +2050,7 @@ pub(super) async fn get_user_item(
         .await?
         .is_none();
     let payload = if requested_fields.is_none() && supports_shared_item_detail_cache(&row.r#type) {
-        let mut payload = item_detail_payload(&state, row).await?;
+        let mut payload = item_detail_payload(&state, cache_epoch, row).await?;
         attach_user_data_to_detail_payload(
             &state,
             &mut payload,
@@ -2069,24 +2082,28 @@ pub(super) async fn get_user_item(
         ))
         .map_err(|error| AppError::InternalError(format!("Cannot encode item detail: {error}")))?
     };
-    state
-        .cache_user_item_detail_json(
-            user_id,
-            item_id,
-            &user_cache_key,
-            &payload,
-            ITEM_DETAIL_USER_CACHE_TTL,
-        )
-        .await;
+    if state.media_read_cache_epoch() == cache_epoch {
+        state
+            .cache_user_item_detail_json(
+                user_id,
+                item_id,
+                &user_cache_key,
+                &payload,
+                ITEM_DETAIL_USER_CACHE_TTL,
+            )
+            .await;
+    }
     let bytes =
         Bytes::from(serde_json::to_vec(&payload).map_err(|error| {
             AppError::InternalError(format!("Cannot encode item detail: {error}"))
         })?);
-    state.cache_item_detail_response_locally(
-        local_user_cache_key,
-        bytes.clone(),
-        ITEM_DETAIL_USER_CACHE_TTL,
-    );
+    if state.media_read_cache_epoch() == cache_epoch {
+        state.cache_item_detail_response_locally(
+            local_user_cache_key,
+            bytes.clone(),
+            ITEM_DETAIL_USER_CACHE_TTL,
+        );
+    }
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
@@ -2095,6 +2112,7 @@ async fn cached_user_item_detail_bytes(
     user_id: Uuid,
     user_cache_key: &str,
     local_user_cache_key: &str,
+    cache_epoch: u64,
 ) -> AppResult<Option<Bytes>> {
     if let Some(bytes) = state.cached_item_detail_response_locally(local_user_cache_key) {
         return Ok(Some(bytes));
@@ -2106,11 +2124,13 @@ async fn cached_user_item_detail_bytes(
         let bytes = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
             AppError::InternalError(format!("Cannot encode item detail: {error}"))
         })?);
-        state.cache_item_detail_response_locally(
-            local_user_cache_key.to_owned(),
-            bytes.clone(),
-            ITEM_DETAIL_USER_CACHE_TTL,
-        );
+        if state.media_read_cache_epoch() == cache_epoch {
+            state.cache_item_detail_response_locally(
+                local_user_cache_key.to_owned(),
+                bytes.clone(),
+                ITEM_DETAIL_USER_CACHE_TTL,
+            );
+        }
         return Ok(Some(bytes));
     }
     Ok(None)

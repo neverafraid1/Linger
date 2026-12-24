@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   ArrowUp,
@@ -18,7 +18,8 @@ import {
   Tv,
   X,
 } from 'lucide-react'
-import { api, isAdminEventsConnected, subscribeAdminEvents } from '../api'
+import { createSingleFlightPoller } from '../lib/singleFlightPoller'
+import { api, subscribeAdminEvents } from '../api'
 import type { EmbyImportJob, Library, MediaPathInfo } from '../api'
 import { itemImageUrl } from '../lib/format'
 import {
@@ -756,38 +757,47 @@ export default function LibrariesPage() {
   hadActiveImportRef.current = hasActiveLibraryImport
   const knownImportJobIdsRef = useRef<Set<string>>(new Set(importJobs.map(job => job.Id)))
 
-  const loadImportJobs = useCallback(
+  const importJobsSeqRef = useRef(0)
+  const readImportJobs = useCallback(
     async (surfaceError = false) => {
-      const previousWasActive = hadActiveImportRef.current
+      const seq = ++importJobsSeqRef.current
       try {
         const jobs = await api.getEmbyImportJobs()
+        if (seq !== importJobsSeqRef.current) return
         const nextHasActive = jobs.some(
           job => isLibraryMigrationJob(job) && (job.State === 'Queued' || job.State === 'Running'),
         )
         knownImportJobIdsRef.current = new Set(jobs.map(job => job.Id))
         setImportJobs(jobs)
         setCachedView(IMPORT_JOBS_CACHE_KEY, jobs)
-        if (previousWasActive && !nextHasActive) {
+        if (hadActiveImportRef.current && !nextHasActive) {
           invalidateLibraryRelatedCaches()
           loadLibraries()
         }
       } catch (err) {
+        if (seq !== importJobsSeqRef.current) return
         if (surfaceError) setError(err instanceof Error ? err.message : '导入任务状态加载失败')
       }
     },
     [invalidateLibraryRelatedCaches, loadLibraries],
   )
 
+  const poller = useMemo(() => createSingleFlightPoller(readImportJobs), [readImportJobs])
+  const loadImportJobs = poller.refresh
   useEffect(() => {
     void loadLibraries()
-    void loadImportJobs(true)
-    return () => { librariesSeqRef.current++ }
-  }, [loadLibraries, loadImportJobs])
+    poller.start()
+    return () => {
+      poller.stop()
+      librariesSeqRef.current++
+      importJobsSeqRef.current++
+    }
+  }, [loadLibraries, poller])
 
   useEffect(() => {
     return subscribeAdminEvents(event => {
       if (event.MessageType === 'AdminEventsReconnected') {
-        void loadImportJobs(false)
+        loadImportJobs()
         return
       }
       if (event.MessageType !== 'EmbyMigrationProgress' || !event.Data) return
@@ -804,17 +814,18 @@ export default function LibrariesPage() {
           return next
         })
       }
-      if (done || !isKnown) void loadImportJobs(false)
+      if (done) {
+        importJobsSeqRef.current++
+        invalidateLibraryRelatedCaches()
+        void loadLibraries()
+      }
+      if (done || !isKnown) loadImportJobs()
     })
-  }, [loadImportJobs])
+  }, [invalidateLibraryRelatedCaches, loadImportJobs, loadLibraries])
 
   useEffect(() => {
-    if (!hasActiveLibraryImport) return
-    const timer = window.setInterval(() => {
-      if (!isAdminEventsConnected()) void loadImportJobs(false)
-    }, 5000)
-    return () => window.clearInterval(timer)
-  }, [hasActiveLibraryImport, loadImportJobs])
+    poller.setPolling(hasActiveLibraryImport)
+  }, [hasActiveLibraryImport, poller])
 
   async function handleScanAll() {
     setScanning(true)
@@ -836,7 +847,11 @@ export default function LibrariesPage() {
     if (!ok) return
     try {
       await api.deleteEmbyImportJob(job.Id)
-      void loadImportJobs()
+      importJobsSeqRef.current++
+      knownImportJobIdsRef.current.delete(job.Id)
+      setImportJobs(current => current.filter(entry => entry.Id !== job.Id))
+      deleteCachedView(IMPORT_JOBS_CACHE_KEY)
+      loadImportJobs()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '移除失败')
     }

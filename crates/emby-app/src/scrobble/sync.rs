@@ -21,6 +21,7 @@ use emby_db::repo::scrobble::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -667,53 +668,8 @@ pub async fn export_user(
     )
     .await?;
 
-    let mut missing_movies = Vec::new();
-    for movie in &local_movies {
-        if !movie.played {
-            continue;
-        }
-        let ids = ExternalMediaIds::from_provider_ids_json(&movie.provider_ids);
-        if ids.is_empty() {
-            continue;
-        }
-        if remote_movies.iter().any(|r| r.ids.matches(&ids)) {
-            continue;
-        }
-        missing_movies.push((
-            ids,
-            movie.name.clone(),
-            movie.production_year,
-            movie.last_played_date.unwrap_or_else(Utc::now),
-        ));
-    }
-
-    let mut missing_episodes = Vec::new();
-    for ep in &local_episodes {
-        if !ep.played {
-            continue;
-        }
-        let (Some(season), Some(number)) = (ep.season_number, ep.episode_number) else {
-            continue;
-        };
-        let show_ids =
-            resolve_episode_series_ids(ep.series_provider_ids.as_ref(), &ep.episode_provider_ids);
-        if show_ids.is_empty() {
-            continue;
-        }
-        let already_remote = remote_episodes
-            .iter()
-            .any(|r| r.season == season && r.number == number && r.show_ids.matches(&show_ids));
-        if already_remote {
-            continue;
-        }
-        missing_episodes.push((
-            show_ids,
-            season,
-            number,
-            ep.last_played_date.unwrap_or_else(Utc::now),
-        ));
-    }
-
+    let missing_movies = missing_movie_history(&local_movies, remote_movies);
+    let missing_episodes = missing_episode_history(&local_episodes, remote_episodes);
     let mut report = ExportSyncReport::default();
     let chunks = build_history_payload_chunks(
         &missing_movies,
@@ -775,35 +731,18 @@ pub async fn export_user(
             )
             .await?;
 
-        let col_movies: Vec<Value> = local_movies
-            .iter()
-            .filter_map(|m| {
-                let ids = ExternalMediaIds::from_provider_ids_json(&m.provider_ids);
-                if ids.is_empty() || remote_col_movies.iter().any(|r| r.matches(&ids)) {
-                    return None;
-                }
-                let mut entry = json!({ "ids": ids.to_trakt_ids_json()?, "title": m.name });
-                if let Some(year) = m.production_year {
-                    entry["year"] = json!(year);
-                }
-                Some(entry)
-            })
-            .collect();
-
-        let col_shows: Vec<Value> = local_series
-            .iter()
-            .filter_map(|s| {
-                let ids = ExternalMediaIds::from_provider_ids_json(&s.provider_ids);
-                if ids.is_empty() || remote_col_shows.iter().any(|r| r.matches(&ids)) {
-                    return None;
-                }
-                let mut entry = json!({ "ids": ids.to_trakt_ids_json()?, "title": s.name });
-                if let Some(year) = s.production_year {
-                    entry["year"] = json!(year);
-                }
-                Some(entry)
-            })
-            .collect();
+        let col_movies = missing_collection_items(
+            local_movies
+                .iter()
+                .map(|m| (&m.provider_ids, m.name.as_str(), m.production_year)),
+            remote_col_movies,
+        );
+        let col_shows = missing_collection_items(
+            local_series
+                .iter()
+                .map(|s| (&s.provider_ids, s.name.as_str(), s.production_year)),
+            remote_col_shows,
+        );
 
         for chunk in col_movies.chunks(PUSH_BATCH_CHUNK_SIZE) {
             if is_cancelled(cancel_rx.as_deref()) {
@@ -1087,18 +1026,223 @@ fn replace_etags_for_prefix(
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum ProviderKey {
+    Tmdb(u64),
+    Imdb(String),
+    Tvdb(u64),
+}
+
+// ExternalMediaIds::matches compares only the first provider present on
+// both sides. Each key carries the presence bits of higher-priority IDs.
+// Two rows may match on this key exactly when those bits are disjoint.
+fn provider_keys(ids: &ExternalMediaIds) -> impl Iterator<Item = (ProviderKey, usize)> {
+    let tmdb = usize::from(ids.tmdb.is_some());
+    let imdb = usize::from(ids.imdb.is_some()) << 1;
+    [
+        ids.tmdb.map(|id| (ProviderKey::Tmdb(id), 0)),
+        ids.imdb
+            .as_ref()
+            .map(|id| (ProviderKey::Imdb(id.to_ascii_lowercase()), tmdb)),
+        ids.tvdb.map(|id| (ProviderKey::Tvdb(id), tmdb | imdb)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+type EpisodeKey = Option<(i32, i32)>;
+type Candidates = [Option<usize>; 4];
+
+// Keep one winner per presence mask. Even a provider ID shared by the
+// entire snapshot costs at most four probes, including conflicting IDs.
+struct RemoteIndex<'a, T, Rank> {
+    rows: &'a [T],
+    winners: HashMap<(EpisodeKey, ProviderKey), Candidates>,
+    rank: fn(usize, &T) -> Rank,
+}
+
+impl<'a, T, Rank: Ord> RemoteIndex<'a, T, Rank> {
+    fn build(
+        rows: &'a [T],
+        identity: impl Fn(&T) -> Option<(&ExternalMediaIds, EpisodeKey)>,
+        rank: fn(usize, &T) -> Rank,
+    ) -> Self {
+        let mut winners = HashMap::<_, Candidates>::new();
+        for (i, row) in rows.iter().enumerate() {
+            let Some((ids, episode)) = identity(row) else {
+                continue;
+            };
+            for (key, mask) in provider_keys(ids) {
+                let slot = &mut winners.entry((episode, key)).or_default()[mask];
+                if slot.is_none_or(|old| rank(i, row) > rank(old, &rows[old])) {
+                    *slot = Some(i);
+                }
+            }
+        }
+        Self {
+            rows,
+            winners,
+            rank,
+        }
+    }
+
+    fn find(&self, ids: &ExternalMediaIds, episode: EpisodeKey) -> Option<&'a T> {
+        let rank = |i: usize| (self.rank)(i, &self.rows[i]);
+        let mut best = None;
+        for (key, mask) in provider_keys(ids) {
+            let Some(candidates) = self.winners.get(&(episode, key)) else {
+                continue;
+            };
+            for (other, &candidate) in candidates.iter().enumerate() {
+                if mask & other == 0
+                    && let Some(i) = candidate
+                    && best.is_none_or(|old| rank(i) > rank(old))
+                {
+                    best = Some(i);
+                }
+            }
+        }
+        best.map(|i| &self.rows[i])
+    }
+}
+
+fn watched_movie_index(
+    rows: &[RemoteWatchedMovie],
+) -> RemoteIndex<'_, RemoteWatchedMovie, Reverse<usize>> {
+    RemoteIndex::build(rows, |r| Some((&r.ids, None)), |i, _| Reverse(i))
+}
+
+fn watched_episode_index(
+    rows: &[RemoteWatchedEpisode],
+) -> RemoteIndex<'_, RemoteWatchedEpisode, Reverse<usize>> {
+    RemoteIndex::build(
+        rows,
+        |r| Some((&r.show_ids, Some((r.season, r.number)))),
+        |i, _| Reverse(i),
+    )
+}
+
+fn collection_index(
+    rows: &[ExternalMediaIds],
+) -> RemoteIndex<'_, ExternalMediaIds, Reverse<usize>> {
+    RemoteIndex::build(rows, |ids| Some((ids, None)), |i, _| Reverse(i))
+}
+
+// Iterator::max_by_key chose the last record on equal pause timestamps.
+fn playback_index(
+    rows: &[RemotePlaybackItem],
+    movies: bool,
+) -> RemoteIndex<'_, RemotePlaybackItem, (DateTime<Utc>, usize)> {
+    RemoteIndex::build(
+        rows,
+        |r| {
+            if r.is_movie != movies {
+                return None;
+            }
+            let episode = if movies {
+                None
+            } else {
+                Some((r.season?, r.number?))
+            };
+            Some((&r.ids, episode))
+        },
+        |i, r| (r.paused_at, i),
+    )
+}
+
+// Consume each snapshot and release its index before the next pass or
+// network request. Only the missing payloads need to survive the diff.
+fn missing_movie_history(
+    local_movies: &[SyncableMovieRow],
+    remote_movies: Vec<RemoteWatchedMovie>,
+) -> Vec<(ExternalMediaIds, String, Option<i32>, DateTime<Utc>)> {
+    let movies = watched_movie_index(&remote_movies);
+    let mut missing_movies = Vec::new();
+    for movie in local_movies {
+        if !movie.played {
+            continue;
+        }
+        let ids = ExternalMediaIds::from_provider_ids_json(&movie.provider_ids);
+        if ids.is_empty() {
+            continue;
+        }
+        if movies.find(&ids, None).is_some() {
+            continue;
+        }
+        missing_movies.push((
+            ids,
+            movie.name.clone(),
+            movie.production_year,
+            movie.last_played_date.unwrap_or_else(Utc::now),
+        ));
+    }
+    missing_movies
+}
+
+fn missing_episode_history(
+    local_episodes: &[SyncableEpisodeRow],
+    remote_episodes: Vec<RemoteWatchedEpisode>,
+) -> Vec<(ExternalMediaIds, i32, i32, DateTime<Utc>)> {
+    let episodes = watched_episode_index(&remote_episodes);
+    let mut missing_episodes = Vec::new();
+    for ep in local_episodes {
+        if !ep.played {
+            continue;
+        }
+        let (Some(season), Some(number)) = (ep.season_number, ep.episode_number) else {
+            continue;
+        };
+        let show_ids =
+            resolve_episode_series_ids(ep.series_provider_ids.as_ref(), &ep.episode_provider_ids);
+        if show_ids.is_empty() {
+            continue;
+        }
+        if episodes.find(&show_ids, Some((season, number))).is_some() {
+            continue;
+        }
+        missing_episodes.push((
+            show_ids,
+            season,
+            number,
+            ep.last_played_date.unwrap_or_else(Utc::now),
+        ));
+    }
+    missing_episodes
+}
+
+fn missing_collection_items<'a>(
+    local: impl Iterator<Item = (&'a Value, &'a str, Option<i32>)>,
+    remote: Vec<ExternalMediaIds>,
+) -> Vec<Value> {
+    let index = collection_index(&remote);
+    local
+        .filter_map(|(provider_ids, name, year)| {
+            let ids = ExternalMediaIds::from_provider_ids_json(provider_ids);
+            if ids.is_empty() || index.find(&ids, None).is_some() {
+                return None;
+            }
+            let mut entry = json!({ "ids": ids.to_trakt_ids_json()?, "title": name });
+            if let Some(year) = year {
+                entry["year"] = json!(year);
+            }
+            Some(entry)
+        })
+        .collect()
+}
+
 fn match_watched_movies(
     local_movies: &[SyncableMovieRow],
     remote_movies: &[RemoteWatchedMovie],
     reverse: bool,
 ) -> WatchedChanges {
+    let index = watched_movie_index(remote_movies);
     let mut changes = WatchedChanges::default();
     for local in local_movies {
         let ids = ExternalMediaIds::from_provider_ids_json(&local.provider_ids);
         if ids.is_empty() {
             continue;
         }
-        if let Some(remote) = remote_movies.iter().find(|r| ids.matches(&r.ids)) {
+        if let Some(remote) = index.find(&ids, None) {
             changes.watched.push(RemoteWatchedUpdate {
                 version_id: local.version_id,
                 expected_user_data_key: local.data_key.clone(),
@@ -1122,6 +1266,7 @@ fn match_watched_episodes(
     remote_episodes: &[RemoteWatchedEpisode],
     reverse: bool,
 ) -> WatchedChanges {
+    let index = watched_episode_index(remote_episodes);
     let mut changes = WatchedChanges::default();
     for local in local_episodes {
         // Strictly distinguish `Some(0)` (Specials) from `None` (unknown season).
@@ -1135,9 +1280,7 @@ fn match_watched_episodes(
         if local_show_ids.is_empty() {
             continue;
         }
-        if let Some(remote) = remote_episodes.iter().find(|r| {
-            r.season == season && r.number == number && local_show_ids.matches(&r.show_ids)
-        }) {
+        if let Some(remote) = index.find(&local_show_ids, Some((season, number))) {
             changes.watched.push(RemoteWatchedUpdate {
                 version_id: local.version_id,
                 expected_user_data_key: local.data_key.clone(),
@@ -1172,6 +1315,7 @@ fn match_resume_movies(
     remote_playback: &[RemotePlaybackItem],
     watched_at_by_data_key: &HashMap<String, DateTime<Utc>>,
 ) -> Vec<RemoteResumeUpdate> {
+    let index = playback_index(remote_playback, true);
     let mut updates = Vec::new();
     for local in local_movies {
         let Some(runtime) = local.run_time_ticks.filter(|&rt| rt > 0) else {
@@ -1181,11 +1325,7 @@ fn match_resume_movies(
         if local_ids.is_empty() {
             continue;
         }
-        let Some(remote) = remote_playback
-            .iter()
-            .filter(|r| r.is_movie && local_ids.matches(&r.ids))
-            .max_by_key(|r| r.paused_at)
-        else {
+        let Some(remote) = index.find(&local_ids, None) else {
             continue;
         };
         if watched_at_by_data_key
@@ -1211,6 +1351,7 @@ fn match_resume_episodes(
     remote_playback: &[RemotePlaybackItem],
     watched_at_by_data_key: &HashMap<String, DateTime<Utc>>,
 ) -> Vec<RemoteResumeUpdate> {
+    let index = playback_index(remote_playback, false);
     let mut updates = Vec::new();
     for local in local_episodes {
         let Some(runtime) = local.run_time_ticks.filter(|&rt| rt > 0) else {
@@ -1226,16 +1367,7 @@ fn match_resume_episodes(
         if local_show_ids.is_empty() {
             continue;
         }
-        let Some(remote) = remote_playback
-            .iter()
-            .filter(|r| {
-                !r.is_movie
-                    && r.season == Some(season)
-                    && r.number == Some(number)
-                    && local_show_ids.matches(&r.ids)
-            })
-            .max_by_key(|r| r.paused_at)
-        else {
+        let Some(remote) = index.find(&local_show_ids, Some((season, number))) else {
             continue;
         };
         if watched_at_by_data_key
@@ -1259,6 +1391,59 @@ fn match_resume_episodes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_matches_agree_with_provider_priority_and_snapshot_order() {
+        let mut combinations = Vec::new();
+        for tmdb in [None, Some(1), Some(2)] {
+            for imdb in [None, Some("tt1"), Some("TT1"), Some("tt2")] {
+                for tvdb in [None, Some(1), Some(2)] {
+                    combinations.push(ExternalMediaIds {
+                        tmdb,
+                        imdb: imdb.map(str::to_owned),
+                        tvdb,
+                    });
+                }
+            }
+        }
+        // Include single-row snapshots for explicit conflicts and larger
+        // snapshots where an earlier fallback beats a later TMDB match.
+        for size in [1, 5, combinations.len()] {
+            for rows in combinations.windows(size) {
+                let index = collection_index(rows);
+                for local in &combinations {
+                    let expected = rows.iter().find(|remote| local.matches(remote));
+                    assert_eq!(index.find(local, None), expected, "{local:?} vs {rows:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn playback_lookup_uses_latest_pause_then_last_tie_within_episode() {
+        let now = Utc::now();
+        let ids = ExternalMediaIds::from_provider_ids_json(&json!({"tmdb":1, "imdb":"tt1"}));
+        let row = |provider_ids, number, progress, paused_at| RemotePlaybackItem {
+            is_movie: false,
+            ids: ExternalMediaIds::from_provider_ids_json(&provider_ids),
+            season: Some(0),
+            number: Some(number),
+            progress,
+            paused_at,
+        };
+        let rows = [
+            row(json!({"tmdb":1}), 1, 10.0, now),
+            row(json!({"imdb":"TT1"}), 1, 20.0, now),
+            row(json!({"tmdb":1}), 1, 30.0, now - chrono::Duration::days(1)),
+            row(json!({"tmdb":2, "imdb":"tt1"}), 1, 40.0, now),
+            row(json!({"tmdb":1}), 2, 50.0, now),
+        ];
+        let index = playback_index(&rows, false);
+        assert_eq!(index.find(&ids, Some((0, 1))).unwrap().progress, 20.0);
+        assert_eq!(index.find(&ids, Some((0, 2))).unwrap().progress, 50.0);
+        assert!(index.find(&ids, Some((1, 1))).is_none());
+        assert!(playback_index(&rows, true).find(&ids, None).is_none());
+    }
 
     #[test]
     fn incremental_category_check_respects_force_full_and_activity_changes() {

@@ -2,7 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use emby_core::error::AppResult;
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Row};
+
+use super::{VisibilityPolicy, items::PagedResult, normalize_policy_tags, policy_filter_sql};
 
 #[derive(Debug, Clone)]
 pub struct RemoteEpisodeCatalogEntry {
@@ -26,11 +28,18 @@ pub struct RemoteEpisodeCatalogRow {
     pub production_year: Option<i32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::FromRow)]
-pub struct LocalEpisodeKey {
-    pub series_id: i64,
-    pub season_number: i32,
-    pub episode_number: i32,
+#[derive(Debug, Clone, Copy)]
+pub enum VirtualEpisodeKind {
+    Missing,
+    Upcoming,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct VirtualEpisode {
+    #[sqlx(flatten)]
+    pub episode: RemoteEpisodeCatalogRow,
+    pub series_name: String,
+    pub series_image_tags: serde_json::Value,
 }
 
 /// Atomically replace one series' catalogue after a provider completed a
@@ -106,25 +115,80 @@ pub async fn get_for_series_ids(
     Ok(rows)
 }
 
-pub async fn local_episode_keys(
+/// Count and page narrow catalogue keys in one snapshot. The left join keeps
+/// the count available even when the requested page is empty.
+pub async fn virtual_episode_page(
     pool: &PgPool,
-    series_ids: &[i64],
-) -> AppResult<Vec<LocalEpisodeKey>> {
-    if series_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows = sqlx::query_as::<_, LocalEpisodeKey>(
-        r#"SELECT series_id,
-                  parent_index_number AS season_number,
-                  index_number AS episode_number
-           FROM media_entities
-           WHERE type = 'Episode'
-             AND series_id = ANY($1)
-             AND parent_index_number IS NOT NULL
-             AND index_number IS NOT NULL"#,
-    )
-    .bind(series_ids)
+    visible_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+    series_id: Option<i64>,
+    kind: VirtualEpisodeKind,
+    start_index: i64,
+    limit: Option<i64>,
+) -> AppResult<PagedResult<VirtualEpisode>> {
+    let tags = normalize_policy_tags(policy.blocked_tags);
+    let visibility = policy_filter_sql(
+        "series",
+        "$3",
+        "$4",
+        "$5",
+        tags.is_some(),
+        policy.tag_blocking_mode_inclusive,
+    );
+    let comparison = match kind {
+        VirtualEpisodeKind::Missing => "<=",
+        VirtualEpisodeKind::Upcoming => ">",
+    };
+    let rows = sqlx::query(trusted_sql!(
+        r#"WITH candidates AS (
+               SELECT remote.series_id, remote.season_number, remote.episode_number,
+                      remote.premiere_date, series.id AS entity_id
+               FROM remote_episode_catalog remote
+               JOIN media_versions version ON version.id = remote.series_id
+               JOIN media_entities series ON series.id = version.entity_id
+               WHERE series.type = 'Series' AND series.library_id = ANY($1)
+                 AND ($2::bigint IS NULL OR remote.series_id = $2)
+                 AND ({visibility})
+                 AND remote.premiere_date {comparison} NOW()
+                 AND NOT EXISTS (
+                     SELECT 1 FROM media_entities episode
+                     WHERE episode.type = 'Episode'
+                       AND episode.series_id = remote.series_id
+                       AND episode.parent_index_number = remote.season_number
+                       AND episode.index_number = remote.episode_number
+                 )
+           ), page AS (
+               SELECT * FROM candidates
+               ORDER BY premiere_date, series_id, season_number, episode_number
+               LIMIT $6 OFFSET $7
+           )
+           SELECT totals.total_count, page.series_id, page.season_number, page.episode_number,
+                  page.premiere_date, remote.provider, remote.name, remote.overview,
+                  remote.production_year, series.name AS series_name,
+                  series.image_tags AS series_image_tags
+           FROM (SELECT COUNT(*) AS total_count FROM candidates) totals
+           LEFT JOIN page ON TRUE
+           LEFT JOIN remote_episode_catalog remote USING (series_id, season_number, episode_number)
+           LEFT JOIN media_entities series ON series.id = page.entity_id
+           ORDER BY page.premiere_date, page.series_id, page.season_number, page.episode_number"#
+    ))
+    .bind(visible_library_ids)
+    .bind(series_id)
+    .bind(policy.parental_rating_limit)
+    .bind(tags)
+    .bind(policy.tag_blocking_mode_inclusive)
+    .bind(limit.map(|n| n.max(0)))
+    .bind(start_index.max(0))
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+
+    let mut items = Vec::with_capacity(rows.len());
+    let mut total_count = 0;
+    for row in rows {
+        total_count = row.try_get("total_count")?;
+        if row.try_get::<Option<i64>, _>("series_id")?.is_some() {
+            items.push(VirtualEpisode::from_row(&row)?);
+        }
+    }
+    Ok(PagedResult { items, total_count })
 }

@@ -195,6 +195,9 @@ export default function ScrobbleProviderPage({ provider }: Props) {
     return JSON.stringify(baseline) !== JSON.stringify(form)
   }, [status, form])
 
+  const optionsBusy = saving || syncingImport || syncingExport || loading
+  const syncDisabled = optionsBusy || isDirty || !status?.Configured
+
   async function handleStartConnect() {
     stopPolling()
     setStartingAuth(true)
@@ -304,7 +307,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
   }
 
   async function handleSaveOptions() {
-    if (!form) return
+    if (!form || optionsBusy || !isDirty) return
     const scopeSeq = scopeSeqRef.current
     const boundProvider = provider
     const payload = { ...form, ExcludedLibraryIds: [...form.ExcludedLibraryIds] }
@@ -325,6 +328,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
   }
 
   async function handleImport(forceFull: boolean) {
+    if (syncDisabled) return
     const scopeSeq = scopeSeqRef.current
     const boundProvider = provider
     setSyncingImport(true)
@@ -334,7 +338,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
       const msg = report.SkippedUnchanged
         ? '远端记录无变化，无需更新'
         : `导入完成：已看电影 ${report.MoviesMarked}、剧集 ${report.EpisodesMarked}、续播 ${report.ProgressUpdated}`
-      feedback.toast.success(msg)
+      feedback.toast.success(report.Unmarked > 0 ? `${msg}、改为未看 ${report.Unmarked}` : msg)
       await loadData(scopeSeq)
     } catch (err) {
       if (scopeSeq !== scopeSeqRef.current) return
@@ -348,6 +352,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
   }
 
   async function handleExport() {
+    if (syncDisabled) return
     const scopeSeq = scopeSeqRef.current
     const boundProvider = provider
     const includeCollection = Boolean(status?.SupportsCollection && form?.SyncCollection)
@@ -419,7 +424,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
           title={meta.title}
           className="mb-1.5"
           actions={
-            <Button variant="secondary" size="sm" onClick={() => void loadData()} disabled={loading}>
+            <Button variant="secondary" size="sm" onClick={() => void loadData()} disabled={optionsBusy || isDirty}>
               <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
               刷新
             </Button>
@@ -482,12 +487,20 @@ export default function ScrobbleProviderPage({ provider }: Props) {
               </div>
             </div>
 
+            {isDirty && (
+              <div className="flex items-center gap-2 text-sm text-ink-muted">
+                请先保存或放弃同步选项更改，再手动同步。
+                <Button size="sm" variant="ghost" disabled={optionsBusy} onClick={() => setForm(optionsFromStatus(status))}>
+                  放弃更改
+                </Button>
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <Button
                 variant="primary"
                 size="sm"
                 onClick={() => void handleImport(false)}
-                disabled={syncingImport || syncingExport || !status.Configured}
+                disabled={syncDisabled}
               >
                 <CloudDownload className={cn('h-4 w-4', syncingImport && 'animate-pulse')} />
                 {syncingImport ? '正在拉取...' : '立即从云端拉取'}
@@ -496,7 +509,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
                 variant="secondary"
                 size="sm"
                 onClick={() => void handleImport(true)}
-                disabled={syncingImport || syncingExport || !status.Configured}
+                disabled={syncDisabled}
                 title="忽略增量缓存，完整比对远端记录（新入库影片补齐已看状态时使用）"
               >
                 全量强制拉取
@@ -505,7 +518,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
                 variant="secondary"
                 size="sm"
                 onClick={() => void handleExport()}
-                disabled={syncingImport || syncingExport || !status.Configured}
+                disabled={syncDisabled}
               >
                 <CloudUpload className={cn('h-4 w-4', syncingExport && 'animate-pulse')} />
                 {syncingExport ? '正在推送...' : '立即推送到云端'}
@@ -611,7 +624,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
               variant="primary"
               size="sm"
               onClick={() => void handleSaveOptions()}
-              disabled={!isDirty || saving}
+              disabled={!isDirty || optionsBusy}
             >
               <Save className="h-3.5 w-3.5" />
               {saving ? '保存中...' : '保存更改'}
@@ -623,24 +636,28 @@ export default function ScrobbleProviderPage({ provider }: Props) {
           </p>
           <div className="divide-y divide-line">
             <SwitchRow
+              disabled={optionsBusy}
               label={`启用 ${meta.title} 同步`}
               hint="关闭后暂停实时上报与定时同步，但保留账号授权。"
               checked={form.Enabled}
               onCheckedChange={v => setForm({ ...form, Enabled: v })}
             />
             <SwitchRow
+              disabled={optionsBusy}
               label="实时播放进度同步（Scrobble）"
               hint="在播放开始、暂停、恢复与完播时实时上报（自动去抖合并，不发送冗余心跳）。"
               checked={form.ScrobbleEnabled}
               onCheckedChange={v => setForm({ ...form, ScrobbleEnabled: v })}
             />
             <SwitchRow
+              disabled={optionsBusy}
               label="手动标记已看 / 未看同步"
               hint="在客户端手动标记电影、单集、整季或整剧已看/未看时自动批量同步到云端。"
               checked={form.SyncManualPlaystate}
               onCheckedChange={v => setForm({ ...form, SyncManualPlaystate: v })}
             />
             <SwitchRow
+              disabled={optionsBusy}
               label="收藏状态同步"
               hint="收藏或取消收藏电影与剧集时同步到云端收藏列表。"
               checked={form.SyncFavorites}
@@ -648,6 +665,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
             />
             {status.SupportsCollection && (
               <SwitchRow
+                disabled={optionsBusy}
                 label="片库 Collection 导出"
                 hint="执行导出时将本地电影与剧集目录增量同步到 Trakt Collection。"
                 checked={form.SyncCollection}
@@ -655,18 +673,21 @@ export default function ScrobbleProviderPage({ provider }: Props) {
               />
             )}
             <SwitchRow
+              disabled={optionsBusy}
               label="从云端导入已看记录"
               hint="拉取同步时以合并方式写入云端已看电影与剧集（取最新观看时间与最大播放次数，保留更新的本地重看续播进度）。"
               checked={form.ImportWatchedEnabled}
               onCheckedChange={v => setForm({ ...form, ImportWatchedEnabled: v })}
             />
             <SwitchRow
+              disabled={optionsBusy}
               label="从云端导入续播进度"
               hint="拉取同步时仅当云端暂停时间更新时，写入本地「继续观看」列表，绝不倒退本地进度。"
               checked={form.ImportPlaybackProgress}
               onCheckedChange={v => setForm({ ...form, ImportPlaybackProgress: v })}
             />
             <SwitchRow
+              disabled={optionsBusy}
               label="安全合并：跳过未看覆盖"
               hint="推荐开启。开启后云端缺失记录不会反向清除本地已看历史。"
               checked={form.SkipUnwatchedImport}
@@ -687,6 +708,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
                     <button
                       key={lib.Id}
                       type="button"
+                      disabled={optionsBusy}
                       onClick={() => toggleExcludedLibrary(lib.Id)}
                       className={cn(
                         'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',

@@ -100,8 +100,11 @@ ENV RUSTUP_TOOLCHAIN=1.100.1
 # linking across every codec dependency while preserving the release profile.
 # Optional BuildKit secrets inject compile-time OAuth client IDs without ever
 # embedding them into image build-arg history or Git source.
+# Bump this non-secret revision when rotating either ID to invalidate the layer.
+ARG OAUTH_CONFIG_REV=0
 RUN --mount=type=secret,id=linlang_trakt_client_id \
     --mount=type=secret,id=linlang_ducklog_client_id \
+    : "$OAUTH_CONFIG_REV" && \
     find crates tests -type f -name '*.rs' -exec touch {} + && \
     mkdir -p /out && \
     export LINLANG_TRAKT_CLIENT_ID="$(cat /run/secrets/linlang_trakt_client_id 2>/dev/null || true)" && \

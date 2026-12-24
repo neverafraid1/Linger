@@ -11,11 +11,7 @@ use emby_core::error::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::OnceLock,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::OnceLock, time::Duration};
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
@@ -36,7 +32,7 @@ use emby_core::state::MediaResourceKind;
 use emby_db::{
     models::MediaItemRow,
     repo::{
-        episode_catalog::{LocalEpisodeKey, RemoteEpisodeCatalogRow},
+        episode_catalog::{VirtualEpisode, VirtualEpisodeKind},
         items::ItemQuery,
     },
 };
@@ -843,12 +839,6 @@ async fn get_upcoming(
     virtual_episode_response(&state, &auth, &q, VirtualEpisodeKind::Upcoming).await
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VirtualEpisodeKind {
-    Missing,
-    Upcoming,
-}
-
 async fn virtual_episode_response(
     state: &ApiState,
     auth: &AuthenticatedUser,
@@ -857,15 +847,7 @@ async fn virtual_episode_response(
 ) -> AppResult<Json<Value>> {
     let user_id = user_id_from_query(auth, q.user_id.as_deref())?;
     let access = UserAccessContext::load(state, user_id).await?;
-    let mut series_query = ItemQuery {
-        item_type: Some("Series".into()),
-        sort_by: Some("SortName".into()),
-        sort_order: Some("Ascending".into()),
-        skip_total_count: true,
-        ..Default::default()
-    };
-    access.apply_to_item_query(&mut series_query);
-    if let Some(parent_id) = q
+    let series_id = if let Some(parent_id) = q
         .parent_id
         .as_deref()
         .map(str::trim)
@@ -879,75 +861,37 @@ async fn virtual_episode_response(
         }
         let series_row = require_show_series(state, parent_id).await?;
         require_item_row_access(state, user_id, &series_row).await?;
-        series_query.ids = Some(vec![series_row.id]);
-    }
-    let series = emby_db::repo::items::query_items(&state.db, &series_query)
-        .await?
-        .items;
-    let series_ids = series.iter().map(|row| row.id).collect::<Vec<_>>();
-    let series_by_id = series
+        Some(series_row.id)
+    } else {
+        None
+    };
+    // Missing and Upcoming always use aired order, independent of browse sorting.
+    let page = emby_db::repo::episode_catalog::virtual_episode_page(
+        &state.db,
+        &access.visible_library_ids,
+        access.visibility_policy(),
+        series_id,
+        kind,
+        q.start_index.unwrap_or(0),
+        q.limit,
+    )
+    .await?;
+    let items = page
+        .items
         .into_iter()
-        .map(|row| (row.id, row))
-        .collect::<HashMap<_, _>>();
-    let local_episode_keys =
-        emby_db::repo::episode_catalog::local_episode_keys(&state.db, &series_ids)
-            .await?
-            .into_iter()
-            .collect::<HashSet<_>>();
-    let now = chrono::Utc::now();
-    let mut entries = emby_db::repo::episode_catalog::get_for_series_ids(&state.db, &series_ids)
-        .await?
-        .into_iter()
-        .filter(|entry| {
-            !local_episode_keys.contains(&LocalEpisodeKey {
-                series_id: entry.series_id,
-                season_number: entry.season_number,
-                episode_number: entry.episode_number,
-            })
-        })
-        .filter(|entry| match (kind, entry.premiere_date) {
-            (VirtualEpisodeKind::Missing, Some(premiere_date)) => premiere_date <= now,
-            (VirtualEpisodeKind::Upcoming, Some(premiere_date)) => premiere_date > now,
-            (_, None) => false,
-        })
-        .collect::<Vec<_>>();
-    // TvShowsService keeps these remote entries in aired order. Generic
-    // browse sort/filter switches do not alter Missing or Upcoming results.
-    entries.sort_by_key(|entry| {
-        (
-            entry.premiere_date,
-            entry.series_id,
-            entry.season_number,
-            entry.episode_number,
-        )
-    });
-    let total = entries.len();
-    let start = q.start_index.unwrap_or(0).max(0) as usize;
-    let take = q.limit.unwrap_or(i64::MAX).max(0) as usize;
-    let items = entries
-        .into_iter()
-        .skip(start)
-        .take(take)
-        .filter_map(|entry| {
-            series_by_id
-                .get(&entry.series_id)
-                .map(|series| virtual_episode_dto(state, series, entry))
-        })
-        .collect::<Vec<_>>();
+        .map(|entry| virtual_episode_dto(state, entry))
+        .collect();
 
     Ok(Json(json!({
         "Items": project_virtual_episode_items(items),
-        "TotalRecordCount": total
+        "TotalRecordCount": page.total_count
     })))
 }
 
-fn virtual_episode_dto(
-    state: &ApiState,
-    series: &MediaItemRow,
-    entry: RemoteEpisodeCatalogRow,
-) -> BaseItemDto {
+fn virtual_episode_dto(state: &ApiState, row: VirtualEpisode) -> BaseItemDto {
+    let entry = row.episode;
     let image_tags: HashMap<String, String> =
-        serde_json::from_value(series.image_tags.clone()).unwrap_or_default();
+        serde_json::from_value(row.series_image_tags).unwrap_or_default();
     let series_primary_image_tag = image_tags.get("Primary").cloned();
     let series_thumb_image_tag = image_tags.get("Thumb").cloned();
     BaseItemDto {
@@ -960,12 +904,12 @@ fn virtual_episode_dto(
         parent_index_number: Some(entry.season_number),
         provider_ids: Some(HashMap::new()),
         item_type: Some("Episode".into()),
-        series_name: Some(series.name.clone()),
-        series_id: Some(series.id.to_string()),
+        series_name: Some(row.series_name),
+        series_id: Some(entry.series_id.to_string()),
         series_primary_image_tag,
         parent_thumb_item_id: series_thumb_image_tag
             .as_ref()
-            .map(|_| series.id.to_string()),
+            .map(|_| entry.series_id.to_string()),
         parent_thumb_image_tag: series_thumb_image_tag,
         location_type: Some(LocationType::Virtual),
         ..Default::default()

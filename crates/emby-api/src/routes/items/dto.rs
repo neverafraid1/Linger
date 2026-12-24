@@ -221,17 +221,20 @@ pub(super) fn supports_shared_item_detail_cache(item_type: &str) -> bool {
 async fn cached_shared_item_detail(
     state: &ApiState,
     cache_key: &str,
+    cache_epoch: u64,
     row: &emby_db::models::MediaItemRow,
 ) -> Option<Value> {
     let value = if let Some(value) = state.cached_item_detail_locally(cache_key) {
         value
     } else {
         let value = state.cached_media_read_json(cache_key).await?;
-        state.cache_item_detail_locally(
-            cache_key.to_owned(),
-            value.clone(),
-            ITEM_DETAIL_USER_CACHE_TTL,
-        );
+        if state.media_read_cache_epoch() == cache_epoch {
+            state.cache_item_detail_locally(
+                cache_key.to_owned(),
+                value.clone(),
+                ITEM_DETAIL_USER_CACHE_TTL,
+            );
+        }
         value
     };
     // A cached metadata projection must not suppress a later retry of an
@@ -244,32 +247,32 @@ async fn cached_shared_item_detail(
 
 pub(super) async fn item_detail_payload(
     state: &ApiState,
+    cache_epoch: u64,
     row: emby_db::models::MediaItemRow,
 ) -> AppResult<Value> {
-    let cacheable = supports_shared_item_detail_cache(&row.r#type);
+    if !supports_shared_item_detail_cache(&row.r#type) {
+        return build_item_detail_payload(state, row).await;
+    }
     let cache_key = shared_item_detail_cache_key(row.id);
-    if cacheable {
-        if let Some(value) = cached_shared_item_detail(state, &cache_key, &row).await {
-            return Ok(value);
-        }
-        let cache_lock = state.media_read_cache_lock(cache_key.clone());
-        let _cache_lock_guard = cache_lock.lock().await;
-        if let Some(value) = cached_shared_item_detail(state, &cache_key, &row).await {
-            return Ok(value);
-        }
-        let row_id = row.id;
-        let value = build_item_detail_payload(state, row).await?;
-        state.cache_item_detail_locally(
-            cache_key.clone(),
-            value.clone(),
-            ITEM_DETAIL_SHARED_CACHE_TTL,
-        );
+    if let Some(value) = cached_shared_item_detail(state, &cache_key, cache_epoch, &row).await {
+        return Ok(value);
+    }
+    let cache_lock = state.media_read_cache_lock(cache_key.clone());
+    let _cache_lock_guard = cache_lock.lock().await;
+    if let Some(value) = cached_shared_item_detail(state, &cache_key, cache_epoch, &row).await {
+        return Ok(value);
+    }
+    let row_id = row.id;
+    let value = build_item_detail_payload(state, row).await?;
+    if state.media_read_cache_epoch() == cache_epoch {
         state
             .cache_item_detail_json(row_id, &cache_key, &value, ITEM_DETAIL_SHARED_CACHE_TTL)
             .await;
-        return Ok(value);
     }
-    build_item_detail_payload(state, row).await
+    if state.media_read_cache_epoch() == cache_epoch {
+        state.cache_item_detail_locally(cache_key, value.clone(), ITEM_DETAIL_SHARED_CACHE_TTL);
+    }
+    Ok(value)
 }
 
 pub(super) async fn build_item_detail_payload(

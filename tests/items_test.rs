@@ -1471,3 +1471,231 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
     let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
 }
+
+async fn item_response(request: reqwest::RequestBuilder) -> serde_json::Value {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting() {
+    use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
+    use chrono::{Duration, Utc};
+    use emby_db::repo::{episode_catalog, libraries, users};
+    use serde_json::json;
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("episodes-{}", uuid::Uuid::new_v4());
+    let library = insert_test_library(&pool, &name, "tvshows").await;
+    let (series, _) = insert_test_series_and_episodes(
+        &pool,
+        library,
+        &name,
+        unique_tmdb_id(),
+        100_000_000,
+        &[(1, 2, "Local aired"), (1, 6, "Local future")],
+    )
+    .await;
+    let (user, token, _) = app.create_and_login_user(&pool, &name, false).await;
+    let now = Utc::now();
+    let entries: Vec<_> = (1..=9)
+        .map(|number| episode_catalog::RemoteEpisodeCatalogEntry {
+            season_number: 1,
+            episode_number: number,
+            name: Some(format!("Episode {number}")),
+            overview: Some("Remote description".into()),
+            premiere_date: match number {
+                4 => Some(now - Duration::days(2)),
+                1..=3 => Some(now - Duration::days(1)),
+                8 => Some(now + Duration::days(1)),
+                5..=7 => Some(now + Duration::days(2)),
+                _ => None,
+            },
+            production_year: Some(2026),
+        })
+        .collect();
+    episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &entries)
+        .await
+        .unwrap();
+
+    for (kind, expected) in [("Missing", [4, 1, 3]), ("Upcoming", [8, 5, 7])] {
+        let url = format!("/Shows/{kind}?ParentId={series}&SortOrder=Descending");
+        for (index, number) in expected.into_iter().enumerate() {
+            let page =
+                item_response(app.get_auth(&format!("{url}&StartIndex={index}&Limit=1"), &token))
+                    .await;
+            assert_eq!(page["TotalRecordCount"], 3);
+            assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+            let item = &page["Items"][0];
+            assert_eq!(item["IndexNumber"], number);
+            assert_eq!(item["ParentIndexNumber"], 1);
+            assert_eq!(item["SeriesId"], series.to_string());
+            assert_eq!(item["SeriesName"], name);
+            assert_eq!(item["Name"], format!("Episode {number}"));
+            assert_eq!(item["Overview"], "Remote description");
+            assert_eq!(item["Type"], "Episode");
+            assert_eq!(item["LocationType"], "Virtual");
+            assert_eq!(item["ProviderIds"], json!({}));
+            assert!(item.get("Id").is_none());
+        }
+        for bounds in ["StartIndex=3&Limit=1", "StartIndex=0&Limit=0"] {
+            let page = item_response(app.get_auth(&format!("{url}&{bounds}"), &token)).await;
+            assert_eq!(page, json!({"Items": [], "TotalRecordCount": 3}));
+        }
+    }
+    libraries::delete(&pool, library).await.unwrap();
+    users::delete(&pool, user).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn box_set_pages_apply_compact_search_visibility_and_favorites_before_paging() {
+    use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
+    use emby_db::repo::{collections, libraries, users};
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("boxes-{}", uuid::Uuid::new_v4());
+    let library = insert_test_library(&pool, &name, "tvshows").await;
+    let (series, _) =
+        insert_test_series_and_episodes(&pool, library, &name, unique_tmdb_id(), 0, &[]).await;
+    let (user, token, _) = app.create_and_login_user(&pool, &name, false).await;
+    let mut ids = Vec::new();
+    for (suffix, members) in [("A", vec![]), ("B", vec![series]), ("C", vec![series])] {
+        let id = collections::insert_with_items(
+            &pool,
+            &format!("三体黑暗森林 {suffix} {name}"),
+            None,
+            &members,
+            false,
+        )
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    collections::set_favorite(&pool, user, ids[2], true)
+        .await
+        .unwrap();
+    let url = format!(
+        "/Users/{user}/Items?Recursive=true&IncludeItemTypes=BoxSet&Ids={},{},{}&SortBy=IsFavoriteOrLiked,SortName&SortOrder=Descending,Ascending",
+        ids[0], ids[1], ids[2]
+    );
+    for (index, id) in [ids[2], ids[1]].into_iter().enumerate() {
+        let page = item_response(
+            app.get_auth(&format!("{url}&StartIndex={index}&Limit=1"), &token)
+                .query(&[("SearchTerm", "三体 黑暗森林")]),
+        )
+        .await;
+        assert_eq!(page["TotalRecordCount"], 2);
+        assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["Items"][0]["Id"], id.to_string());
+        assert_eq!(page["Items"][0]["UserData"]["IsFavorite"], index == 0);
+    }
+    let filtered = item_response(app.get_auth(
+        &format!("{url}&IsFavorite=true&ListItemIds={series}&Limit=0"),
+        &token,
+    ))
+    .await;
+    assert_eq!(filtered["TotalRecordCount"], 1);
+    assert!(filtered["Items"].as_array().unwrap().is_empty());
+    for id in ids {
+        collections::delete(&pool, id).await.unwrap();
+    }
+    libraries::delete(&pool, library).await.unwrap();
+    users::delete(&pool, user).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn box_set_membership_changes_advance_modified_time_and_etag_only_once() {
+    use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
+    use emby_db::repo::{collections, libraries, users};
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("etag-{}", uuid::Uuid::new_v4());
+    let library = insert_test_library(&pool, &name, "tvshows").await;
+    let (series, _) =
+        insert_test_series_and_episodes(&pool, library, &name, unique_tmdb_id(), 0, &[]).await;
+    let (user, token, _) = app.create_and_login_user(&pool, &name, true).await;
+    let id = collections::insert(&pool, &name, None, false)
+        .await
+        .unwrap();
+    let detail = format!("/Users/{user}/Items/{id}");
+    let members = format!("/Collections/{id}/Items?Ids={series}");
+    let mut before = item_response(app.get_auth(&detail, &token)).await;
+    assert!(before["Etag"].is_string());
+    let mut modified = collections::get_by_id(&pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .date_modified;
+    for (add, changed) in [(true, true), (true, false), (false, true), (false, false)] {
+        let request = if add {
+            app.post_auth(&members, &token)
+        } else {
+            app.delete_auth(&members, &token)
+        };
+        assert_eq!(request.send().await.unwrap().status(), 204);
+        let after = item_response(app.get_auth(&detail, &token)).await;
+        let row = collections::get_by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(after["ChildCount"], if add { 1 } else { 0 });
+        if changed {
+            assert!(row.date_modified > modified);
+            assert_ne!(after["Etag"], before["Etag"]);
+        } else {
+            assert_eq!(row.date_modified, modified);
+            assert_eq!(after["Etag"], before["Etag"]);
+        }
+        modified = row.date_modified;
+        before = after;
+    }
+    collections::delete(&pool, id).await.unwrap();
+    libraries::delete(&pool, library).await.unwrap();
+    users::delete(&pool, user).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn public_library_options_update_retains_import_marker_and_path_credentials() {
+    use emby_db::repo::{libraries, users};
+    use serde_json::json;
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("import-{}", uuid::Uuid::new_v4());
+    let (user, token, _) = app.create_and_login_user(&pool, &name, true).await;
+    let original = json!({
+        "LinlangEmbyImport": {"ServerId": "source", "LibraryId": "42", "ItemId": "17"},
+        "PathInfos": [{"Path": "/media", "Username": "reader", "Password": "fixture"}],
+        "EnableRealtimeMonitor": true
+    });
+    let id = libraries::insert(&pool, &name, "movies", &json!(["/media"]), &original)
+        .await
+        .unwrap();
+    for options in [
+        json!({"EnableRealtimeMonitor": false}),
+        json!({"EnableRealtimeMonitor": false, "LinlangEmbyImport": {"LibraryId": "other"}}),
+    ] {
+        let response = app
+            .post_auth("/Library/VirtualFolders/LibraryOptions", &token)
+            .json(&json!({"Id": id.to_string(), "LibraryOptions": options}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        let updated = libraries::get_by_id(&pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .options;
+        assert_eq!(updated["LinlangEmbyImport"], original["LinlangEmbyImport"]);
+        assert_eq!(updated["PathInfos"], original["PathInfos"]);
+        assert_eq!(updated["EnableRealtimeMonitor"], false);
+    }
+    libraries::delete(&pool, id).await.unwrap();
+    users::delete(&pool, user).await.unwrap();
+}

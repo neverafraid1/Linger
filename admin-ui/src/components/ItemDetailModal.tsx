@@ -128,6 +128,7 @@ export default function ItemDetailModal({
   const [searchResults, setSearchResults] = useState<Array<{
     Name: string; ProductionYear?: number; ImageUrl?: string; Overview?: string; SearchProviderName?: string; ProviderIds: Record<string, string>
   }>>([])
+  const searchSeqRef = useRef(0)
   const [searching, setSearching] = useState(false)
   const [searchName, setSearchName] = useState('')
   const [searchYear, setSearchYear] = useState('')
@@ -175,6 +176,12 @@ export default function ItemDetailModal({
     }
   }, [itemId])
 
+  const resetSearch = useCallback(() => {
+    searchSeqRef.current++
+    setSearching(false)
+    setSearchResults([])
+  }, [])
+
   useEffect(() => {
     const preview = toBaseItem(itemId, initialItemRef.current)
     if (preview) setItem(preview)
@@ -184,9 +191,9 @@ export default function ItemDetailModal({
     setSubtitleMessage('')
     setSubtitleError('')
     setSubtitleResults([])
-    setSearchResults([])
+    resetSearch()
     void loadDetail(!preview)
-  }, [itemId, loadDetail])
+  }, [itemId, loadDetail, resetSearch])
 
   useEffect(() => {
     if (!item) return
@@ -199,20 +206,21 @@ export default function ItemDetailModal({
     setTmdbId(item.ProviderIds?.Tmdb || '')
     setTvdbId(item.ProviderIds?.Tvdb || '')
     setImdbId(item.ProviderIds?.Imdb || '')
-    setSearchResults([])
+    resetSearch()
+    const seq = searchSeqRef.current
     setRecursiveRefresh(item.Type === 'Series' || item.Type === 'Season')
 
     if ((item.Type === 'Episode' || item.Type === 'Season') && item.SeriesId) {
       api.getItem(item.SeriesId, ITEM_FIELDS)
         .then(series => {
-          if (cancelled) return
+          if (cancelled || seq !== searchSeqRef.current) return
           setSearchName(series.Name || initialIdentifyName)
           setSearchYear(series.ProductionYear?.toString() || item.ProductionYear?.toString() || '')
         })
         .catch(() => undefined)
     }
     return () => { cancelled = true }
-  }, [item?.Id, item?.Type, item?.SeriesId, item?.SeriesName, item?.ProviderIds?.Tmdb, item?.ProviderIds?.Tvdb, item?.ProviderIds?.Imdb])
+  }, [resetSearch, item?.Id, item?.Name, item?.ProductionYear, item?.Type, item?.SeriesId, item?.SeriesName, item?.ProviderIds?.Tmdb, item?.ProviderIds?.Tvdb, item?.ProviderIds?.Imdb])
 
   const notifyRefresh = useCallback(() => {
     void loadDetail(false)
@@ -376,21 +384,25 @@ export default function ItemDetailModal({
   }
 
   async function handleSearch() {
-    if (!item || !searchName.trim()) return
+    if (!item || searching || !searchName.trim()) return
+    const seq = ++searchSeqRef.current
+    setSearchResults([])
     setSearching(true)
     setScrapeError('')
     try {
       const type = ['Series', 'Season', 'Episode'].includes(item.Type) ? 'Series' : 'Movie'
       const year = searchYear ? parseInt(searchYear) : undefined
       const results = await api.searchRemote(type, searchName, year, item.Id)
+      if (!mounted.current || seq !== searchSeqRef.current) return
       setSearchResults(results)
       if (results.length === 0) {
         setScrapeError('未找到匹配结果。请修改搜索词、年份后重试。')
       }
     } catch (e) {
+      if (!mounted.current || seq !== searchSeqRef.current) return
       setScrapeError(e instanceof Error ? e.message : '搜索失败')
     } finally {
-      setSearching(false)
+      if (mounted.current && seq === searchSeqRef.current) setSearching(false)
     }
   }
 
@@ -854,14 +866,14 @@ export default function ItemDetailModal({
                     <div className="flex gap-2">
                       <Input
                         value={searchName}
-                        onChange={e => setSearchName(e.target.value)}
+                        onChange={e => { resetSearch(); setSearchName(e.target.value) }}
                         placeholder="名称"
                         className="flex-1"
                         onKeyDown={e => e.key === 'Enter' && void handleSearch()}
                       />
                       <Input
                         value={searchYear}
-                        onChange={e => setSearchYear(e.target.value)}
+                        onChange={e => { resetSearch(); setSearchYear(e.target.value) }}
                         placeholder="年份"
                         className="w-24"
                         onKeyDown={e => e.key === 'Enter' && void handleSearch()}

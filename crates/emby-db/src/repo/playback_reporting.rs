@@ -613,47 +613,61 @@ pub struct ActivityDurationUpdate {
     pub updated_at: DateTime<Utc>,
 }
 
-async fn update_activity_one<'e, E>(executor: E, u: &ActivityDurationUpdate) -> AppResult<()>
-where
-    E: sqlx::Executor<'e, Database = Postgres>,
-{
-    let play = u.play_duration_secs.max(0);
-    let pause = u.pause_duration_secs.clamp(0, play);
-    sqlx::query(
-        r#"UPDATE playback_activity
-           SET play_duration_secs = $2,
-               pause_duration_secs = $3,
-               playback_method = COALESCE($4, playback_method),
-               updated_at = $5
-           WHERE id = $1"#,
-    )
-    .bind(u.id)
-    .bind(play)
-    .bind(pause)
-    .bind(&u.playback_method)
-    .bind(u.updated_at)
-    .execute(executor)
-    .await?;
-    Ok(())
+// Each target row must join at most once. For equal timestamps the last
+// observation in the batch wins, as in the original sequential updates.
+fn latest_activity_updates(
+    updates: &[ActivityDurationUpdate],
+) -> BTreeMap<i64, &ActivityDurationUpdate> {
+    let mut latest = BTreeMap::new();
+    for update in updates {
+        let current = latest.entry(update.id).or_insert(update);
+        if update.updated_at >= current.updated_at {
+            *current = update;
+        }
+    }
+    latest
 }
 
-/// Updates one or more playback activity rows in a single transaction.
+/// Apply a batch atomically in one round trip, in activity ID order.
 pub async fn update_activity_batch(
     pool: &PgPool,
     updates: &[ActivityDurationUpdate],
 ) -> AppResult<()> {
-    match updates {
-        [] => Ok(()),
-        [only] => update_activity_one(pool, only).await,
-        many => {
-            let mut tx = pool.begin().await?;
-            for u in many {
-                update_activity_one(&mut *tx, u).await?;
-            }
-            tx.commit().await?;
-            Ok(())
-        }
+    if updates.is_empty() {
+        return Ok(());
     }
+    let latest = latest_activity_updates(updates);
+    let mut ids = Vec::with_capacity(latest.len());
+    let mut plays = Vec::with_capacity(latest.len());
+    let mut pauses = Vec::with_capacity(latest.len());
+    let mut methods = Vec::with_capacity(latest.len());
+    let mut timestamps = Vec::with_capacity(latest.len());
+    for (id, update) in latest {
+        let play = update.play_duration_secs.max(0);
+        ids.push(id);
+        plays.push(play);
+        pauses.push(update.pause_duration_secs.clamp(0, play));
+        methods.push(update.playback_method.as_deref());
+        timestamps.push(update.updated_at);
+    }
+    sqlx::query(
+        r#"UPDATE playback_activity AS pa
+           SET play_duration_secs = batch.play,
+               pause_duration_secs = batch.pause,
+               playback_method = COALESCE(batch.method, pa.playback_method),
+               updated_at = batch.observed_at
+           FROM UNNEST($1::bigint[], $2::integer[], $3::integer[], $4::text[], $5::timestamptz[])
+               AS batch(id, play, pause, method, observed_at)
+           WHERE pa.id = batch.id"#,
+    )
+    .bind(ids)
+    .bind(plays)
+    .bind(pauses)
+    .bind(methods)
+    .bind(timestamps)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn delete_activity(pool: &PgPool, id: i64) -> AppResult<bool> {
@@ -963,6 +977,15 @@ pub async fn query_breakdown(
     filter: &PlaybackStatsFilter,
     dimension: BreakdownDimension,
 ) -> AppResult<Vec<BreakdownRow>> {
+    query_breakdown_with_limit(pool, filter, dimension, None).await
+}
+
+pub async fn query_breakdown_with_limit(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    dimension: BreakdownDimension,
+    limit: Option<i64>,
+) -> AppResult<Vec<BreakdownRow>> {
     let col = dimension.column_expr();
     let mut qb = QueryBuilder::<Postgres>::new(format!(
         "SELECT {col} AS label, \
@@ -974,6 +997,9 @@ pub async fn query_breakdown(
     qb.push(format!(
         " GROUP BY {col} ORDER BY time_secs DESC, count DESC, label ASC"
     ));
+    if let Some(limit) = limit {
+        qb.push(" LIMIT ").push_bind(limit.max(0));
+    }
     let rows = qb.build_query_as::<BreakdownRow>().fetch_all(pool).await?;
     Ok(rows)
 }
@@ -1067,7 +1093,7 @@ pub async fn query_top_movies(
         filter,
         limit,
         "Movie",
-        "COALESCE(pa.entity_id::text, pa.item_name)",
+        "COALESCE('id:' || pa.entity_id::text, 'name:' || pa.item_name)",
         "pa.item_name",
     )
     .await
@@ -1096,7 +1122,8 @@ pub async fn query_top_tv_shows(
         NULLIF(SPLIT_PART(pa.item_name, ' - ', 1), ''),
         pa.item_name
     )"#;
-    let group_key_expr = format!("COALESCE(pa.series_id::text, {SHOW_LABEL_EXPR})");
+    let group_key_expr =
+        format!("COALESCE('id:' || pa.series_id::text, 'name:' || {SHOW_LABEL_EXPR})");
     query_top_media_ranking(
         pool,
         filter,
@@ -1111,6 +1138,16 @@ pub async fn query_top_tv_shows(
 pub async fn query_user_activity_summary(
     pool: &PgPool,
     filter: &PlaybackStatsFilter,
+) -> AppResult<Vec<UserActivitySummaryRow>> {
+    query_user_activity_summary_with_limit(pool, filter, None).await
+}
+
+/// Full Emby reports use recency order. The dashboard ranks by duration,
+/// preserving recency as the tie breaker before applying the SQL limit.
+pub async fn query_user_activity_summary_with_limit(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    limit: Option<i64>,
 ) -> AppResult<Vec<UserActivitySummaryRow>> {
     let mut qb = QueryBuilder::<Postgres>::new(
         r#"WITH filtered AS (
@@ -1157,9 +1194,14 @@ pub async fn query_user_activity_summary(
                   l.item_id AS latest_item_id
            FROM agg a
            JOIN latest l ON l.user_id_raw = a.user_id_raw
-           LEFT JOIN users u ON u.id = l.user_id
-           ORDER BY a.latest_date DESC"#,
+           LEFT JOIN users u ON u.id = l.user_id"#,
     );
+    if let Some(limit) = limit {
+        qb.push(" ORDER BY a.total_time_secs DESC, a.latest_date DESC, a.user_id_raw LIMIT ")
+            .push_bind(limit.max(0));
+    } else {
+        qb.push(" ORDER BY a.latest_date DESC");
+    }
     let rows = qb
         .build_query_as::<UserActivitySummaryRow>()
         .fetch_all(pool)
@@ -1448,6 +1490,28 @@ pub async fn query_library_asset_stats(pool: &PgPool) -> AppResult<LibraryAssetS
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn activity_batch_orders_ids_and_keeps_latest_observation_then_last_tie() {
+        let now = Utc::now();
+        let update = |id, play_duration_secs, updated_at| ActivityDurationUpdate {
+            id,
+            play_duration_secs,
+            pause_duration_secs: 0,
+            playback_method: None,
+            updated_at,
+        };
+        let updates = [
+            update(9, 12, now),
+            update(3, 8, now),
+            update(9, 2, now - ChronoDuration::seconds(1)),
+            update(3, 11, now),
+        ];
+        let latest = latest_activity_updates(&updates);
+        assert_eq!(latest.keys().copied().collect::<Vec<_>>(), [3, 9]);
+        assert_eq!(latest[&3].play_duration_secs, 11);
+        assert_eq!(latest[&9].play_duration_secs, 12);
+    }
 
     #[test]
     fn formats_episode_and_movie_names_matching_emby_convention() {

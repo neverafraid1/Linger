@@ -11,6 +11,7 @@ import {
   SlidersHorizontal,
   Zap,
 } from 'lucide-react'
+import { withTokenDraft } from './cloudDriveLogic'
 import {
   api,
   type CloudDriveConfigView,
@@ -115,6 +116,8 @@ export default function CloudDrivePage() {
   const [testResult, setTestResult] = useState<CloudDriveTestResult | null>(null)
   const [error, setError] = useState('')
 
+  const editVersionRef = useRef(0)
+  const saveSeqRef = useRef(0)
   const loadSeqRef = useRef(0)
   const statusSeqRef = useRef(0)
   const testSeqRef = useRef(0)
@@ -126,8 +129,9 @@ export default function CloudDrivePage() {
     setTestResult(null)
   }, [])
 
-  const loadCore = useCallback(async (forceResetDraft = false) => {
+  const loadCore = useCallback(async () => {
     const seq = ++loadSeqRef.current
+    const editVersion = editVersionRef.current
     setLoading(true)
     setError('')
     try {
@@ -136,14 +140,11 @@ export default function CloudDrivePage() {
         api.getCloudDriveStatus(),
         api.getCloudDrivePrefetchStatus(),
       ])
-      if (seq !== loadSeqRef.current) return
+      if (seq !== loadSeqRef.current || editVersion !== editVersionRef.current) return
       setConfig(cfg)
       setMonitor(mon)
       setPrefetch(pf)
-      if (forceResetDraft) {
-        setDraft({})
-        invalidateTest()
-      }
+      invalidateTest()
       setCachedView<CachedSnapshot>(CACHE_KEY, { config: cfg, monitor: mon, prefetch: pf })
     } catch (reason) {
       if (seq === loadSeqRef.current) {
@@ -183,7 +184,7 @@ export default function CloudDrivePage() {
   }, [toast])
 
   useEffect(() => {
-    void loadCore(false)
+    void loadCore()
   }, [loadCore])
 
   useEffect(() => {
@@ -192,32 +193,42 @@ export default function CloudDrivePage() {
     }
   }, [section, loadLiveStatus])
 
+  function editDraft(update: (current: UpdateCloudDriveConfigPayload) => UpdateCloudDriveConfigPayload) {
+    editVersionRef.current++
+    invalidateTest()
+    setDraft(update)
+  }
+
   function patchDraft<K extends keyof UpdateCloudDriveConfigPayload>(
     key: K,
     value: UpdateCloudDriveConfigPayload[K],
   ) {
-    invalidateTest()
-    setDraft(current => ({ ...current, [key]: value }))
+    editDraft(current => ({ ...current, [key]: value }))
   }
 
   async function handleSave(event: FormEvent) {
     event.preventDefault()
-    if (!config || !isDirty) return
+    if (!config || !isDirty || saving) return
+    const seq = ++saveSeqRef.current
+    const editVersion = ++editVersionRef.current
+    loadSeqRef.current++
+    setLoading(false)
     invalidateTest()
     setSaving(true)
     setError('')
     try {
       const saved = await api.updateCloudDriveConfig(draft)
+      if (seq !== saveSeqRef.current) return
       setConfig(saved)
-      setDraft({})
+      if (editVersion === editVersionRef.current) setDraft({})
       invalidateTest()
       invalidateViewCache([CACHE_KEY])
       toast.success('CloudDrive2 配置已保存并生效')
       void loadLiveStatus()
     } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : '保存失败')
+      if (seq === saveSeqRef.current) toast.error(reason instanceof Error ? reason.message : '保存失败')
     } finally {
-      setSaving(false)
+      if (seq === saveSeqRef.current) setSaving(false)
     }
   }
 
@@ -272,7 +283,7 @@ export default function CloudDrivePage() {
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => void (section === 'status' ? loadLiveStatus() : loadCore(true))}
+            onClick={() => void (section === 'status' ? loadLiveStatus() : loadCore())}
             disabled={loading || statusLoading || saving}
           >
             <RefreshCw className={cn('h-3.5 w-3.5', (loading || statusLoading) && 'animate-spin')} />
@@ -333,17 +344,7 @@ export default function CloudDrivePage() {
                         value={draft.ApiToken ?? ''}
                         onChange={e => {
                           const value = e.target.value
-                          invalidateTest()
-                          setDraft(current => {
-                            const next = { ...current }
-                            if (value === '') {
-                              delete next.ApiToken
-                            } else {
-                              next.ApiToken = value
-                            }
-                            delete next.ClearApiToken
-                            return next
-                          })
+                          editDraft(current => withTokenDraft(current, value))
                         }}
                         placeholder={
                           originChanged
@@ -359,8 +360,7 @@ export default function CloudDrivePage() {
                           variant="ghost"
                           size="sm"
                           onClick={() => {
-                            invalidateTest()
-                            setDraft(current => {
+                            editDraft(current => {
                               const next = { ...current, ClearApiToken: true }
                               delete next.ApiToken
                               return next
@@ -389,8 +389,7 @@ export default function CloudDrivePage() {
                           value={draft.Password ?? ''}
                           onChange={e => {
                             const value = e.target.value
-                            invalidateTest()
-                            setDraft(current => {
+                            editDraft(current => {
                               const next = { ...current }
                               if (value === '') {
                                 delete next.Password
@@ -415,8 +414,7 @@ export default function CloudDrivePage() {
                             variant="ghost"
                             size="sm"
                             onClick={() => {
-                              invalidateTest()
-                              setDraft(current => {
+                              editDraft(current => {
                                 const next = { ...current, ClearPassword: true }
                                 delete next.Password
                                 return next
@@ -480,7 +478,11 @@ export default function CloudDrivePage() {
             </fieldset>
 
             <div className="sticky bottom-0 -mb-6 flex items-center justify-end gap-3 border-t border-line bg-canvas/95 pt-3 pb-6 backdrop-blur-sm">
-              {isDirty && <span className="text-xs text-ink-muted">有未保存的更改</span>}
+              {isDirty && (
+                <Button variant="ghost" disabled={saving} onClick={() => editDraft(() => ({}))}>
+                  放弃更改
+                </Button>
+              )}
               <Button type="submit" variant="primary" disabled={saving || !isDirty}>
                 {saving ? '保存中...' : '保存更改'}
               </Button>

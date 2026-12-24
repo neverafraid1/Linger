@@ -1,4 +1,5 @@
-import { useEffect, useState, useCallback, useMemo } from 'react'
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
+import { usePendingIds } from '../lib/usePendingIds'
 import { Clock3, LoaderCircle, Play, Plus, RefreshCw, Settings2, Square, Trash2 } from 'lucide-react'
 import { api, type ScheduledTask } from '../api'
 import { useFeedback } from '../components/Feedback'
@@ -45,52 +46,48 @@ export default function ScheduledTasksPage() {
   const [loading, setLoading] = useState(!cached)
   const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
   const [error, setError] = useState('')
-  const [actionId, setActionId] = useState<string | null>(null)
+  const { pendingIds, begin, finish } = usePendingIds()
+  const loadSeqRef = useRef(0)
   const [scheduleTask, setScheduleTask] = useState<ScheduledTask | null>(null)
   const [scheduleTriggers, setScheduleTriggers] = useState<DraftScheduleTrigger[]>([])
   const [scheduleSaving, setScheduleSaving] = useState(false)
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current
+    setLoading(true)
     setError('')
     try {
       const list = await api.getScheduledTasks()
+      if (seq !== loadSeqRef.current) return
       setTasks(list)
       setCachedView(TASKS_CACHE_KEY, list)
       setHasLoaded(true)
     } catch (e) {
-      setError(e instanceof Error ? e.message : '加载失败')
+      if (seq === loadSeqRef.current) setError(e instanceof Error ? e.message : '加载失败')
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    void load()
+    return () => { loadSeqRef.current++ }
+  }, [load])
 
-  const runTask = useCallback(async (task: ScheduledTask) => {
-    setActionId(task.Id)
+  async function handleTaskAction(task: ScheduledTask) {
+    if (!begin(task.Id)) return
+    const stopping = task.State === 'Running'
     try {
-      await api.runTask(task.Id)
-      toast.info(`已启动「${task.Name}」`)
+      if (stopping) await api.stopTask(task.Id)
+      else await api.runTask(task.Id)
+      toast.info(`${stopping ? '已请求取消' : '已启动'}「${task.Name}」`)
       await load()
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '启动失败')
+      toast.error(e instanceof Error ? e.message : stopping ? '取消失败' : '启动失败')
     } finally {
-      setActionId(null)
+      finish(task.Id)
     }
-  }, [load, toast])
-
-  const stopTask = useCallback(async (task: ScheduledTask) => {
-    setActionId(task.Id)
-    try {
-      await api.stopTask(task.Id)
-      toast.info(`已请求取消「${task.Name}」`)
-      await load()
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : '取消失败')
-    } finally {
-      setActionId(null)
-    }
-  }, [load, toast])
+  }
 
   function openSchedule(task: ScheduledTask) {
     setScheduleTask(task)
@@ -118,6 +115,7 @@ export default function ScheduledTasksPage() {
       toast.error(e instanceof Error ? e.message : '计划无效')
       return
     }
+    if (!begin(scheduleTask.Id)) return
     setScheduleSaving(true)
     try {
       await api.updateTaskTriggers(scheduleTask.Id, triggers)
@@ -127,6 +125,7 @@ export default function ScheduledTasksPage() {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '保存失败')
     } finally {
+      finish(scheduleTask.Id)
       setScheduleSaving(false)
     }
   }
@@ -177,7 +176,7 @@ export default function ScheduledTasksPage() {
                   .map(task => {
                     const isRunning = task.State === 'Running'
                     const isCancelling = task.State === 'Cancelling'
-                    const isActing = actionId === task.Id
+                    const isActing = pendingIds.has(task.Id)
                     const r = task.LastExecutionResult
                     const status = statusMeta(r?.Status)
                     const schedule =
@@ -258,7 +257,7 @@ export default function ScheduledTasksPage() {
                             size="icon-sm"
                             title={isRunning ? '取消' : '立即运行'}
                             disabled={isActing || isCancelling}
-                            onClick={() => (isRunning ? void stopTask(task) : void runTask(task))}
+                            onClick={() => void handleTaskAction(task)}
                           >
                             {isActing ? (
                               <LoaderCircle className="h-4 w-4 animate-spin" />

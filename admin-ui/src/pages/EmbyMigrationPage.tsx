@@ -19,6 +19,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
+import { createSingleFlightPoller } from '../lib/singleFlightPoller'
 import {
   api,
   type EmbyImportJob,
@@ -163,7 +164,7 @@ export default function EmbyMigrationPage() {
     }
   }, [])
 
-  const syncJobs = useCallback(async (surfaceError = false) => {
+  const readJobs = useCallback(async (surfaceError = false) => {
     const seq = ++syncRequestSeqRef.current
     try {
       const result = await api.getEmbyImportJobs()
@@ -198,14 +199,20 @@ export default function EmbyMigrationPage() {
     }
   }, [])
 
+  const poller = useMemo(() => createSingleFlightPoller(readJobs), [readJobs])
+  const syncJobs = poller.refresh
   useEffect(() => {
-    void syncJobs(true)
-  }, [syncJobs])
+    poller.start()
+    return () => {
+      poller.stop()
+      syncRequestSeqRef.current++
+    }
+  }, [poller])
 
   useEffect(() => {
     return subscribeAdminEvents(event => {
       if (event.MessageType === 'AdminEventsReconnected') {
-        void syncJobs(false)
+        syncJobs()
         return
       }
       if (event.MessageType !== 'EmbyMigrationProgress' || !event.Data) return
@@ -219,8 +226,9 @@ export default function EmbyMigrationPage() {
           current.map(entry => (entry.Id === jobId ? applyMigrationProgressEvent(entry, data) : entry)),
         )
       }
+      if (done) syncRequestSeqRef.current++
       if (done || !isKnown) {
-        void syncJobs(false)
+        syncJobs()
       }
     })
   }, [syncJobs])
@@ -233,12 +241,8 @@ export default function EmbyMigrationPage() {
   // Periodic authoritative calibration while a job is active so a transient
   // WebSocket drop/missed terminal event can never strand the page in "running".
   useEffect(() => {
-    if (!hasRunningJob) return
-    const timer = window.setInterval(() => {
-      void syncJobs(false)
-    }, 5000)
-    return () => window.clearInterval(timer)
-  }, [hasRunningJob, syncJobs])
+    poller.setPolling(hasRunningJob)
+  }, [hasRunningJob, poller])
 
   const activeJob = useMemo(
     () => jobs.find(j => j.Id === activeJobId) ?? null,
@@ -427,7 +431,9 @@ export default function EmbyMigrationPage() {
         CompletedAt: null,
         Libraries: [],
       }
+      syncRequestSeqRef.current++
       knownJobIdsRef.current.add(accepted.Id)
+      syncJobs()
       setJobs(curr => [optimisticJob, ...curr.filter(j => j.Id !== accepted.Id)])
       setActiveJobId(accepted.Id)
       // Keep API key and preview alive for the lifetime of this page (cleared on
@@ -460,8 +466,9 @@ export default function EmbyMigrationPage() {
     setCancellingJobIds(curr => new Set(curr).add(job.Id))
     try {
       await api.cancelEmbyImportJob(job.Id)
+      syncRequestSeqRef.current++
       feedback.toast.success('已请求停止迁移任务')
-      void syncJobs(false)
+      syncJobs()
     } catch (reason) {
       setCancellingJobIds(curr => {
         const next = new Set(curr)
@@ -482,8 +489,11 @@ export default function EmbyMigrationPage() {
     if (!ok) return
     try {
       await api.deleteEmbyImportJob(job.Id)
+      syncRequestSeqRef.current++
+      knownJobIdsRef.current.delete(job.Id)
       setJobs(curr => curr.filter(j => j.Id !== job.Id))
-      if (activeJobId === job.Id) setActiveJobId(null)
+      setActiveJobId(current => current === job.Id ? null : current)
+      syncJobs()
       feedback.toast.success('任务记录已删除')
     } catch (reason) {
       feedback.toast.error(reason instanceof Error ? reason.message : '删除任务记录失败')
@@ -504,7 +514,7 @@ export default function EmbyMigrationPage() {
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => void syncJobs(true)}
+            onClick={() => syncJobs(true)}
             disabled={loadingJobs}
           >
             <RefreshCw className={cn('h-3.5 w-3.5', loadingJobs && 'animate-spin')} />

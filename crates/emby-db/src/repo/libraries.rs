@@ -69,6 +69,24 @@ pub async fn update(
     Ok(())
 }
 
+/// Merge a public options replacement with state owned by the server.
+/// Path edits supply their own rebuilt PathInfos. Only the migration writer
+/// (which uses insert/update directly) may assign an import identity.
+pub fn merge_library_options(previous: &JsonValue, mut replacement: JsonValue) -> JsonValue {
+    let Some(options) = replacement.as_object_mut() else {
+        return previous.clone();
+    };
+    if let Some(marker) = previous.get("LinlangEmbyImport") {
+        options.insert("LinlangEmbyImport".into(), marker.clone());
+    } else {
+        options.remove("LinlangEmbyImport");
+    }
+    if let Some(paths) = previous.get("PathInfos") {
+        options.entry("PathInfos").or_insert_with(|| paths.clone());
+    }
+    replacement
+}
+
 /// Atomically read, mutate, and persist a library's `paths` and/or `options`
 /// JSONB columns under a `FOR UPDATE` row lock inside an existing transaction.
 ///
@@ -94,6 +112,7 @@ where
     let Some((paths, options)) = mutate(&row)? else {
         return Ok(Some(false));
     };
+    let options = options.map(|replacement| merge_library_options(&row.options, replacement));
     sqlx::query(
         r#"UPDATE libraries SET
                paths = COALESCE($2, paths),

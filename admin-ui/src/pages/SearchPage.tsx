@@ -46,6 +46,20 @@ export default function SearchPage() {
   const [detailItem, setDetailItem] = useState<BaseItem | null>(null)
   const requestSequence = useRef(0)
 
+  const resetSearch = useCallback(() => {
+    requestSequence.current++
+    setLoading(false)
+    setError('')
+    setQuery('')
+    setCommittedQuery('')
+    setTypeFilter('all')
+    setResults([])
+    setTotal(0)
+    setPage(0)
+    setSearched(false)
+    setDetailItem(null)
+  }, [])
+
   const search = useCallback(async (q: string, pageNumber = 0, nextType = 'all') => {
     const trimmed = q.trim()
     if (!trimmed) return
@@ -83,11 +97,13 @@ export default function SearchPage() {
 
   useEffect(() => {
     const paramQ = searchParams.get('q') || ''
-    if (paramQ) {
+    if (paramQ.trim()) {
       setQuery(paramQ)
       void search(paramQ, 0, 'all')
+    } else {
+      resetSearch()
     }
-  }, [searchParams, search])
+  }, [searchParams, search, resetSearch])
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
@@ -132,14 +148,7 @@ export default function SearchPage() {
               type="button"
               aria-label="清空"
               onClick={() => {
-                requestSequence.current += 1
-                setQuery('')
-                setCommittedQuery('')
-                setTypeFilter('all')
-                setResults([])
-                setTotal(0)
-                setPage(0)
-                setSearched(false)
+                resetSearch()
                 setSearchParams({})
               }}
               className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint hover:text-ink"

@@ -687,8 +687,19 @@ export function isAdminEventsConnected(): boolean {
   return adminWs?.readyState === WebSocket.OPEN
 }
 
-function getAuthHeader(): string {
+let authGeneration = 0
+let authToken: string | null = null
+
+function currentAuthGeneration() {
   const token = localStorage.getItem('token')
+  if (token !== authToken) {
+    authGeneration++
+    authToken = token
+  }
+  return authGeneration
+}
+
+function getAuthHeader(token: string | null): string {
   const deviceId = getOrCreateDeviceId()
   const base = `MediaBrowser Client="Linlang Admin", Device="Browser", DeviceId="${deviceId}", Version="1.0"`
   return token ? `${base}, Token="${token}"` : base
@@ -697,6 +708,8 @@ function getAuthHeader(): string {
 function clearStoredAuth() {
   closeAdminEventsSocket()
   clearViewCache()
+  authGeneration++
+  authToken = null
   localStorage.removeItem('token')
   localStorage.removeItem('userId')
   localStorage.removeItem('serverId')
@@ -723,21 +736,26 @@ function handleUnauthorized(res: Response, path: string) {
   if (window.location.pathname !== '/web/login') window.location.assign('/web/login')
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'X-Emby-Authorization': getAuthHeader(),
+async function authenticatedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const generation = currentAuthGeneration()
+  const headers = new Headers(init.headers)
+  headers.set('X-Emby-Authorization', getAuthHeader(authToken))
+  const res = await fetch(`${BASE}${path}`, { ...init, headers })
+  if (!res.ok) {
+    if (generation === currentAuthGeneration()) handleUnauthorized(res, path)
+    throw await responseError(res)
   }
+  return res
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await authenticatedFetch(path, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   })
-  if (!res.ok) {
-    handleUnauthorized(res, path)
-    throw await responseError(res)
-  }
   if (res.status === 204) return undefined as T
   const text = await res.text()
   if (!text) return undefined as T
@@ -766,18 +784,7 @@ function currentUserId(): string {
 }
 
 async function requestBytes(method: string, path: string, body: BodyInit, contentType: string): Promise<void> {
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers: {
-      'Content-Type': contentType,
-      'X-Emby-Authorization': getAuthHeader(),
-    },
-    body,
-  })
-  if (!res.ok) {
-    handleUnauthorized(res, path)
-    throw await responseError(res)
-  }
+  await authenticatedFetch(path, { method, headers: { 'Content-Type': contentType }, body })
 }
 
 export const api = {
@@ -787,6 +794,8 @@ export const api = {
       'POST', '/Users/AuthenticateByName', { Username: username, Pw: password }
     )
     clearViewCache()
+    authGeneration++
+    authToken = result.AccessToken
     localStorage.setItem('token', result.AccessToken)
     localStorage.setItem('userId', result.User.Id)
     localStorage.setItem('serverId', result.ServerId)
@@ -795,10 +804,11 @@ export const api = {
   },
 
   async logout() {
+    const generation = currentAuthGeneration()
     try {
       await request('POST', '/Sessions/Logout')
     } finally {
-      clearStoredAuth()
+      if (generation === currentAuthGeneration()) clearStoredAuth()
     }
   },
 
@@ -870,7 +880,7 @@ export const api = {
   },
 
   async updateUserConfiguration(id: string, configuration: Partial<UserConfiguration>) {
-    return request('POST', `/Users/${id}/Configuration`, configuration)
+    return request('POST', `/Users/${id}/Configuration/Partial`, configuration)
   },
 
   async getUserLibraryDisplayPreferences(id = currentUserId()): Promise<LibraryDisplayPreferences> {
@@ -1462,15 +1472,11 @@ export const api = {
   },
 
   async uploadBackup(file: File): Promise<UploadedBackup> {
-    const res = await fetch(`${BASE}/Linlang/Backups/Upload`, {
+    const res = await authenticatedFetch('/Linlang/Backups/Upload', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/gzip', 'X-Emby-Authorization': getAuthHeader() },
+      headers: { 'Content-Type': 'application/gzip' },
       body: file,
     })
-    if (!res.ok) {
-      handleUnauthorized(res, '/Linlang/Backups/Upload')
-      throw await responseError(res)
-    }
     return res.json() as Promise<UploadedBackup>
   },
 
@@ -1480,11 +1486,7 @@ export const api = {
 
   async downloadBackup(name: BackupFile['Name']): Promise<void> {
     const path = `/Linlang/Backups/${encodeURIComponent(name)}`
-    const res = await fetch(`${BASE}${path}`, { headers: { 'X-Emby-Authorization': getAuthHeader() } })
-    if (!res.ok) {
-      handleUnauthorized(res, path)
-      throw await responseError(res)
-    }
+    const res = await authenticatedFetch(path)
     const url = URL.createObjectURL(await res.blob())
     const link = document.createElement('a')
     link.href = url

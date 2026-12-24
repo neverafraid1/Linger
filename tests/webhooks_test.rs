@@ -164,6 +164,7 @@ fn assert_no_null_values(val: &Value, path: &str) {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_webhooks_emby_rest_contract_and_permissions() {
+    let _guard = WEBHOOK_TEST_LOCK.lock().await;
     let app = TestApp::spawn_with_webhooks().await;
     let pool = test_pool().await;
     let (_admin_id, admin_token) = create_admin_and_login(&app, &pool).await;
@@ -725,6 +726,7 @@ async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_webhooks_multiversion_playback_and_omitted_itemid_pause_stop() {
+    let _guard = WEBHOOK_TEST_LOCK.lock().await;
     let app = TestApp::spawn_with_webhooks().await;
     let pool = test_pool().await;
     let (_admin_id, admin_token) = create_admin_and_login(&app, &pool).await;

@@ -2,11 +2,14 @@
 
 use emby_core::error::AppResult;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::models::CollectionRow;
-use crate::repo::escape_like_substring;
+use crate::repo::items::{PagedResult, SortKey, SortSpec};
+use crate::repo::{
+    VisibilityPolicy, escape_like_substring, normalize_policy_tags, policy_filter_sql,
+};
 
 const COLLECTION_SELECT: &str = "id, name, user_id, created_at, overview, provider_ids, is_locked, date_modified, pinyin_sort_name";
 
@@ -37,47 +40,49 @@ pub async fn list_filtered(
     let Some(term) = search_term.map(str::trim).filter(|term| !term.is_empty()) else {
         return get_all(pool).await;
     };
-    let raw_lower = term.to_lowercase();
-    let search_pattern = escape_like_substring(term);
-    let normalized_search = if enable_chinese_search {
-        let normalized = emby_core::chinese::normalize_search_query(term);
-        (!normalized.is_empty()).then_some(normalized)
-    } else {
-        None
-    };
-    let normalized_pattern = normalized_search.as_deref().map(escape_like_substring);
-    let include_raw =
-        !enable_chinese_search || normalized_search.as_deref() != Some(raw_lower.as_str());
-
-    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
-        "SELECT {COLLECTION_SELECT} FROM collections WHERE ("
+    let mut qb = QueryBuilder::<Postgres>::new(format!(
+        "SELECT {COLLECTION_SELECT} FROM collections c WHERE "
     ));
-    let mut emitted = false;
-    if let (Some(norm), Some(pat)) = (normalized_search, normalized_pattern) {
-        qb.push(
-            "(search_text <> '' AND linlang_search_bigrams(search_text) @> linlang_search_bigrams(",
-        )
-        .push_bind(norm)
-        .push(") AND search_text LIKE ")
-        .push_bind(pat)
-        .push(" ESCAPE '\\')");
-        emitted = true;
+    push_search_predicate(&mut qb, term, enable_chinese_search);
+    qb.push(" ORDER BY name");
+    Ok(qb.build_query_as::<CollectionRow>().fetch_all(pool).await?)
+}
+
+fn push_search_predicate(qb: &mut QueryBuilder<Postgres>, term: &str, chinese: bool) {
+    let mut terms = Vec::new();
+    if chinese {
+        let normalized = emby_core::chinese::normalize_search_query(term);
+        let compact = emby_core::chinese::compact_search_query(term);
+        if !normalized.is_empty() {
+            terms.push(normalized);
+        }
+        if !compact.is_empty() && !terms.contains(&compact) {
+            terms.push(compact);
+        }
     }
-    if include_raw || !emitted {
-        if emitted {
+    let include_raw = !terms.contains(&term.to_lowercase());
+    qb.push("(c.search_text <> '' AND (");
+    for (index, query) in terms.iter().enumerate() {
+        if index > 0 {
             qb.push(" OR ");
         }
-        qb.push(
-            "(search_text <> '' AND linlang_search_bigrams(search_text) @> linlang_search_bigrams(",
-        )
-        .push_bind(term)
-        .push(") AND name ILIKE ")
-        .push_bind(search_pattern)
-        .push(" ESCAPE '\\')");
+        qb.push("(linlang_search_bigrams(c.search_text) @> linlang_search_bigrams(")
+            .push_bind(query.clone())
+            .push(") AND c.search_text LIKE ")
+            .push_bind(escape_like_substring(query))
+            .push(" ESCAPE E'\\\\')");
     }
-    qb.push(") ORDER BY name");
-    let rows = qb.build_query_as::<CollectionRow>().fetch_all(pool).await?;
-    Ok(rows)
+    if include_raw {
+        if !terms.is_empty() {
+            qb.push(" OR ");
+        }
+        qb.push("(linlang_search_bigrams(c.search_text) @> linlang_search_bigrams(")
+            .push_bind(term.to_owned())
+            .push(") AND c.name ILIKE ")
+            .push_bind(escape_like_substring(term))
+            .push(" ESCAPE E'\\\\')");
+    }
+    qb.push("))");
 }
 
 pub async fn favorite_ids(
@@ -200,22 +205,7 @@ pub async fn insert_with_items(
     .bind(&pinyin_sort_name)
     .fetch_one(&mut *transaction)
     .await?;
-    if !data_keys.is_empty() {
-        let sort_orders: Vec<i64> = (0..data_keys.len())
-            .map(|index| i64::try_from(index).unwrap_or(i64::MAX))
-            .collect();
-        sqlx::query(
-            r#"INSERT INTO collection_items (collection_id, data_key, sort_order)
-               SELECT $1, data_key, sort_order
-               FROM UNNEST($2::text[], $3::bigint[]) AS entries(data_key, sort_order)
-               ON CONFLICT (collection_id, data_key) DO NOTHING"#,
-        )
-        .bind(id)
-        .bind(&data_keys)
-        .bind(&sort_orders)
-        .execute(&mut *transaction)
-        .await?;
-    }
+    append_locked_items(&mut transaction, id, &data_keys).await?;
     transaction.commit().await?;
     Ok(id)
 }
@@ -353,22 +343,8 @@ pub async fn upsert_imported_with_refs(
         .bind(id)
         .execute(&mut *transaction)
         .await?;
-    if !data_keys.is_empty() {
-        let sort_orders: Vec<i64> = (0..data_keys.len())
-            .map(|index| i64::try_from(index).unwrap_or(i64::MAX))
-            .collect();
-        sqlx::query(
-            r#"INSERT INTO collection_items (collection_id, data_key, sort_order)
-               SELECT $1, data_key, sort_order
-               FROM UNNEST($2::text[], $3::bigint[]) AS entries(data_key, sort_order)
-               ON CONFLICT (collection_id, data_key) DO NOTHING"#,
-        )
-        .bind(id)
-        .bind(&data_keys)
-        .bind(&sort_orders)
-        .execute(&mut *transaction)
-        .await?;
-    }
+    // The metadata upsert above also touches date_modified for an empty replacement.
+    append_locked_items(&mut transaction, id, &data_keys).await?;
     transaction.commit().await?;
     if existed {
         Ok(CollectionUpsertOutcome::Replaced {
@@ -489,6 +465,37 @@ pub async fn get_item_ids(pool: &PgPool, collection_id: i64) -> AppResult<Vec<i6
     Ok(ids)
 }
 
+/// The parent must already be locked or newly inserted. Keep duplicate adds
+/// idempotent, including the modification timestamp used by BoxSet ETags.
+async fn append_locked_items(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    collection_id: i64,
+    data_keys: &[String],
+) -> AppResult<()> {
+    if data_keys.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"WITH added AS (
+               INSERT INTO collection_items (collection_id, data_key, sort_order)
+               SELECT $1, entry.data_key,
+                      (SELECT COALESCE(MAX(sort_order), -1) FROM collection_items
+                       WHERE collection_id = $1) + entry.ordinality
+               FROM unnest($2::text[]) WITH ORDINALITY AS entry(data_key, ordinality)
+               ON CONFLICT (collection_id, data_key) DO NOTHING
+               RETURNING 1
+           )
+           UPDATE collections SET date_modified = NOW()
+           WHERE id = $1 AND date_modified IS DISTINCT FROM NOW()
+             AND EXISTS (SELECT 1 FROM added)"#,
+    )
+    .bind(collection_id)
+    .bind(data_keys)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub async fn add_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> AppResult<()> {
     if item_ids.is_empty() {
         return Ok(());
@@ -511,30 +518,7 @@ pub async fn add_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -> A
         .bind(collection_id)
         .execute(&mut *transaction)
         .await?;
-    let max_order: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(sort_order), -1)::bigint FROM collection_items WHERE collection_id = $1",
-    )
-    .bind(collection_id)
-    .fetch_one(&mut *transaction)
-    .await?;
-
-    let sort_orders: Vec<i64> = (0..data_keys.len())
-        .map(|index| {
-            let offset = i64::try_from(index).unwrap_or(i64::MAX);
-            max_order.saturating_add(1).saturating_add(offset)
-        })
-        .collect();
-    sqlx::query(
-        r#"INSERT INTO collection_items (collection_id, data_key, sort_order)
-           SELECT $1, data_key, sort_order
-           FROM UNNEST($2::text[], $3::bigint[]) AS entries(data_key, sort_order)
-           ON CONFLICT (collection_id, data_key) DO NOTHING"#,
-    )
-    .bind(collection_id)
-    .bind(&data_keys)
-    .bind(&sort_orders)
-    .execute(&mut *transaction)
-    .await?;
+    append_locked_items(&mut transaction, collection_id, &data_keys).await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -556,83 +540,227 @@ pub async fn remove_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -
             .bind(collection_id)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("DELETE FROM collection_items WHERE collection_id = $1 AND data_key = ANY($2)")
-            .bind(collection_id)
-            .bind(&data_keys)
-            .execute(&mut *transaction)
-            .await?;
+        sqlx::query(
+            r#"WITH removed AS (
+                   DELETE FROM collection_items WHERE collection_id = $1 AND data_key = ANY($2)
+                   RETURNING 1
+               )
+               UPDATE collections SET date_modified = NOW()
+               WHERE id = $1 AND EXISTS (SELECT 1 FROM removed)"#,
+        )
+        .bind(collection_id)
+        .bind(&data_keys)
+        .execute(&mut *transaction)
+        .await?;
     }
     transaction.commit().await?;
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Default, sqlx::FromRow)]
-pub struct CollectionBrowseSummary {
-    pub collection_id: i64,
-    pub visible_child_count: i64,
-    pub contains_requested_item: bool,
+pub struct CollectionBrowseQuery<'a> {
+    pub viewer_user_id: Uuid,
+    pub is_admin: bool,
+    pub visible_library_ids: &'a [i64],
+    pub policy: VisibilityPolicy<'a>,
+    pub collection_ids: &'a [i64],
+    pub requested_item_ids: &'a [i64],
+    pub exclude_tokens: &'a [String],
+    pub include_user_data: bool,
+    pub is_favorite: Option<bool>,
+    pub search_term: Option<&'a str>,
+    pub enable_chinese_search: bool,
+    pub enable_pinyin_sort: bool,
+    pub name_starts_with: Option<&'a str>,
+    pub name_starts_with_or_greater: Option<&'a str>,
+    pub name_less_than: Option<&'a str>,
+    pub sort_by: Option<&'a str>,
+    pub sort_order: Option<&'a str>,
+    pub start_index: i64,
+    pub limit: Option<i64>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn get_browse_summaries(
-    pool: &PgPool,
-    collection_ids: &[i64],
-    visible_library_ids: &[i64],
-    requested_item_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> AppResult<Vec<CollectionBrowseSummary>> {
-    if collection_ids.is_empty() {
-        return Ok(Vec::new());
+#[derive(sqlx::FromRow)]
+pub struct CollectionBrowseRow {
+    #[sqlx(flatten)]
+    pub collection: CollectionRow,
+    pub is_favorite: bool,
+    pub visible_child_count: i64,
+}
+
+fn browse_order(q: &CollectionBrowseQuery<'_>) -> String {
+    if q.sort_by.is_none() && q.sort_order.is_none() && !q.enable_pinyin_sort {
+        return "p.name, p.id".into();
     }
-    let normalized_tags = crate::repo::normalize_policy_tags(policy_tags);
-    let policy_filter = crate::repo::policy_filter_sql(
+    let spec = SortSpec::parse(q.sort_by, q.sort_order);
+    let mut terms = Vec::new();
+    let mut has_sort_key = false;
+    for clause in spec.clauses {
+        let column = match clause.key {
+            SortKey::DateCreated | SortKey::DateLastContentAdded => "p.created_at",
+            SortKey::DateModified => "p.date_modified",
+            SortKey::IsFavoriteOrLiked => "p.is_favorite",
+            _ => {
+                has_sort_key = true;
+                "p.sort_key"
+            }
+        };
+        terms.push(format!("{column} {}", clause.direction.sql()));
+    }
+    if !has_sort_key {
+        terms.push(format!("p.sort_key {}", spec.primary_direction.sql()));
+    }
+    terms.push("p.name, p.id".into());
+    terms.join(", ")
+}
+
+// A data key counts once even when several visible entities resolve to it.
+// Inline this relation so both the eligibility test and page-only count can
+// use the collection_items index without materializing every member.
+fn push_visible_members(qb: &mut QueryBuilder<Postgres>, q: &CollectionBrowseQuery<'_>) {
+    let tags = normalize_policy_tags(q.policy.blocked_tags);
+    let visibility = policy_filter_sql(
         "entity",
-        "$4",
-        "$5",
-        "$6",
-        normalized_tags.is_some(),
-        policy_inclusive,
+        "policy.rating",
+        "policy.tags",
+        "policy.inclusive",
+        tags.is_some(),
+        q.policy.tag_blocking_mode_inclusive,
     );
-    let rows: Vec<CollectionBrowseSummary> = sqlx::query_as(trusted_sql!(
-        r#"WITH requested_keys AS (
-               SELECT DISTINCT entity.user_data_key AS data_key
-                 FROM media_versions version
-                 JOIN media_entities entity ON entity.id = version.entity_id
-                WHERE version.id = ANY($3)
-           )
-           SELECT collection.id AS collection_id,
-                  COUNT(resolved.entity_id) AS visible_child_count,
-                  COALESCE(BOOL_OR(
-                      resolved.entity_id IS NOT NULL
-                      AND EXISTS (
-                          SELECT 1 FROM requested_keys req WHERE req.data_key = member.data_key
-                      )
-                  ), FALSE) AS contains_requested_item
-           FROM unnest($1::bigint[]) AS collection(id)
-           LEFT JOIN collection_items member ON member.collection_id = collection.id
-           LEFT JOIN LATERAL (
-               SELECT entity.id AS entity_id
-                 FROM media_entities entity
+    qb.push("WITH policy AS (SELECT ")
+        .push_bind(q.policy.parental_rating_limit)
+        .push("::integer AS rating, ")
+        .push_bind(tags)
+        .push("::text[] AS tags, ")
+        .push_bind(q.policy.tag_blocking_mode_inclusive)
+        .push(
+            "::boolean AS inclusive), visible_members AS NOT MATERIALIZED (
+            SELECT member.collection_id, member.data_key FROM collection_items member
+            WHERE EXISTS (
+                SELECT 1 FROM media_entities entity CROSS JOIN policy
                 WHERE entity.user_data_key = member.data_key
                   AND entity.primary_version_id IS NOT NULL
-                  AND entity.library_id = ANY($2)
-                  AND ({policy_filter})
-                ORDER BY entity.date_created ASC, entity.id ASC
-                LIMIT 1
-           ) resolved ON TRUE
-           GROUP BY collection.id"#,
-    ))
-    .bind(collection_ids)
-    .bind(visible_library_ids)
-    .bind(requested_item_ids)
-    .bind(parental_rating_limit)
-    .bind(normalized_tags.as_deref())
-    .bind(policy_inclusive)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+                  AND entity.library_id = ANY(",
+        )
+        .push_bind(q.visible_library_ids.to_vec())
+        .push(") AND (")
+        .push(visibility)
+        .push("))), ");
+}
+
+fn push_collection_filters(qb: &mut QueryBuilder<Postgres>, q: &CollectionBrowseQuery<'_>) {
+    if !q.is_admin {
+        qb.push(" AND (c.user_id IS NULL OR c.user_id = ")
+            .push_bind(q.viewer_user_id)
+            .push(")");
+    }
+    if !q.collection_ids.is_empty() {
+        qb.push(" AND c.id = ANY(")
+            .push_bind(q.collection_ids.to_vec())
+            .push(")");
+    }
+    if !q.exclude_tokens.is_empty() {
+        qb.push(" AND c.id::text <> ALL(")
+            .push_bind(q.exclude_tokens.to_vec())
+            .push(")");
+    }
+    if let Some(favorite) = q.is_favorite {
+        qb.push(" AND COALESCE(ud.is_favorite, FALSE) = ")
+            .push_bind(favorite);
+    }
+    if let Some(term) = q.search_term.map(str::trim).filter(|v| !v.is_empty()) {
+        qb.push(" AND ");
+        push_search_predicate(qb, term, q.enable_chinese_search);
+    }
+    if !q.is_admin || !q.requested_item_ids.is_empty() {
+        qb.push(" AND EXISTS (SELECT 1 FROM visible_members vm WHERE vm.collection_id = c.id");
+        if !q.requested_item_ids.is_empty() {
+            qb.push(
+                " AND vm.data_key IN (
+                    SELECT entity.user_data_key FROM media_versions version
+                    JOIN media_entities entity ON entity.id = version.entity_id
+                    WHERE version.id = ANY(",
+            )
+            .push_bind(q.requested_item_ids.to_vec())
+            .push("))");
+        }
+        qb.push(")");
+    }
+}
+
+fn push_name_filters(qb: &mut QueryBuilder<Postgres>, q: &CollectionBrowseQuery<'_>) {
+    for (value, operator) in [
+        (q.name_starts_with, "^@"),
+        (q.name_starts_with_or_greater, ">="),
+        (q.name_less_than, "<"),
+    ] {
+        if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            qb.push(" AND sort_key ")
+                .push(operator)
+                .push(" ")
+                .push_bind(value.to_lowercase());
+        }
+    }
+}
+
+/// Keep count, visibility, sort and page in one snapshot. Fetch the collection
+/// metadata and count visible children only after the page has been selected.
+pub async fn browse_page(
+    pool: &PgPool,
+    q: &CollectionBrowseQuery<'_>,
+) -> AppResult<PagedResult<CollectionBrowseRow>> {
+    let mut qb = QueryBuilder::<Postgres>::new("");
+    push_visible_members(&mut qb, q);
+    qb.push(
+        "candidates AS (
+            SELECT c.id, c.name, c.created_at, c.date_modified,
+                   COALESCE(ud.is_favorite, FALSE) AS is_favorite, ",
+    );
+    if q.enable_pinyin_sort {
+        qb.push("COALESCE(NULLIF(c.pinyin_sort_name, ''), lower(c.name))");
+    } else {
+        qb.push("lower(c.name)");
+    }
+    let favorite_user =
+        (q.include_user_data || q.is_favorite.is_some()).then_some(q.viewer_user_id);
+    qb.push(
+        r#" COLLATE "C" AS sort_key FROM collections c
+        LEFT JOIN user_collection_data ud ON ud.collection_id = c.id AND ud.user_id = "#,
+    )
+    .push_bind(favorite_user)
+    .push(" WHERE TRUE");
+    push_collection_filters(&mut qb, q);
+    qb.push("), matches AS (SELECT * FROM candidates WHERE TRUE");
+    push_name_filters(&mut qb, q);
+    let order = browse_order(q);
+    qb.push("), page AS (SELECT * FROM matches p ORDER BY ")
+        .push(&order)
+        .push(" LIMIT ")
+        .push_bind(q.limit.map(|n| n.max(0)))
+        .push(" OFFSET ")
+        .push_bind(q.start_index.max(0))
+        .push(
+            ")
+            SELECT totals.total_count, c.id, c.name, c.user_id, c.created_at, c.overview,
+                   c.provider_ids, c.is_locked, c.date_modified, c.pinyin_sort_name,
+                   p.is_favorite,
+                   (SELECT COUNT(*) FROM visible_members vm WHERE vm.collection_id = p.id)
+                       AS visible_child_count
+            FROM (SELECT COUNT(*) AS total_count FROM matches) totals
+            LEFT JOIN page p ON TRUE
+            LEFT JOIN collections c ON c.id = p.id
+            ORDER BY ",
+        )
+        .push(order);
+    let rows = qb.build().fetch_all(pool).await?;
+    let mut items = Vec::with_capacity(rows.len());
+    let mut total_count = 0;
+    for row in rows {
+        total_count = row.try_get("total_count")?;
+        if row.try_get::<Option<i64>, _>("id")?.is_some() {
+            items.push(CollectionBrowseRow::from_row(&row)?);
+        }
+    }
+    Ok(PagedResult { items, total_count })
 }
 
 /// Find an existing collection linked to a TMDB collection ID.
@@ -740,32 +868,7 @@ pub async fn upsert_tmdb_collection(
         (id, true)
     };
 
-    if !data_keys.is_empty() {
-        let max_order: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sort_order), -1)::bigint FROM collection_items WHERE collection_id = $1",
-        )
-        .bind(collection_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let sort_orders: Vec<i64> = (0..data_keys.len())
-            .map(|index| {
-                let offset = i64::try_from(index).unwrap_or(i64::MAX);
-                max_order.saturating_add(1).saturating_add(offset)
-            })
-            .collect();
-        sqlx::query(
-            r#"INSERT INTO collection_items (collection_id, data_key, sort_order)
-               SELECT $1, data_key, sort_order
-               FROM UNNEST($2::text[], $3::bigint[]) AS entries(data_key, sort_order)
-               ON CONFLICT (collection_id, data_key) DO NOTHING"#,
-        )
-        .bind(collection_id)
-        .bind(&data_keys)
-        .bind(&sort_orders)
-        .execute(&mut *tx)
-        .await?;
-    }
-
+    append_locked_items(&mut tx, collection_id, &data_keys).await?;
     tx.commit().await?;
     Ok((collection_id, created))
 }

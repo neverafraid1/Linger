@@ -21,6 +21,68 @@ const REDIS_OPERATION_TIMEOUT: Duration = Duration::from_millis(100);
 const REDIS_CRITICAL_TIMEOUT: Duration = Duration::from_millis(500);
 const REDIS_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+// Redis time and an absolute millisecond deadline keep the score identical
+// to the payload expiry even at second boundaries. Publish the payload last.
+// The :z suffix lets old SET indexes expire independently during an upgrade.
+const WRITE_INDEXED: &str = r#"
+    local time = redis.call('TIME')
+    local now = time[1] * 1000 + math.floor(time[2] / 1000)
+    local ttl = tonumber(ARGV[2]) * 1000
+    local expiry = now + ttl
+    for i = 2, #KEYS do
+        local index = KEYS[i] .. ':z'
+        redis.call('ZREMRANGEBYSCORE', index, '-inf', now)
+        redis.call('ZADD', index, expiry, ARGV[1])
+        local lifetime = math.max(ttl, tonumber(ARGV[i + 2]) * 1000)
+        if redis.call('PTTL', index) < lifetime then
+            redis.call('PEXPIRE', index, lifetime)
+        end
+    end
+    return redis.call('SET', KEYS[1], ARGV[3], 'PXAT', expiry)
+"#;
+
+const REMOVE_INDEX_MEMBER: &str = r#"
+    local time = redis.call('TIME')
+    local now = time[1] * 1000 + math.floor(time[2] / 1000)
+    redis.call('ZREMRANGEBYSCORE', KEYS[1] .. ':z', '-inf', now)
+    redis.call('SREM', KEYS[1], ARGV[1])
+    return redis.call('ZREM', KEYS[1] .. ':z', ARGV[1])
+"#;
+
+// Keep invalidation atomic with respect to concurrent writes. Prune first,
+// then unlink only live members in bounded chunks. Legacy sets receive no
+// new writes, but revocations must still reach their unexpired payloads.
+const DELETE_INDEXED: &str = r#"
+    local time = redis.call('TIME')
+    local now = time[1] * 1000 + math.floor(time[2] / 1000)
+    local batch = 256
+    for i = 1, #KEYS do
+        redis.call('ZREMRANGEBYSCORE', KEYS[i] .. ':z', '-inf', now)
+    end
+    local function unlink(members)
+        if #members == 0 then return end
+        for i = 2, #KEYS do
+            redis.call('ZREM', KEYS[i] .. ':z', unpack(members))
+            redis.call('SREM', KEYS[i], unpack(members))
+        end
+        for i, member in ipairs(members) do
+            members[i] = ARGV[1] .. member
+        end
+        redis.call('UNLINK', unpack(members))
+    end
+    local index = KEYS[1] .. ':z'
+    repeat
+        local members = redis.call('ZRANGE', index, 0, batch - 1)
+        unlink(members)
+        redis.call('ZREMRANGEBYRANK', index, 0, batch - 1)
+    until #members < batch
+    repeat
+        local members = redis.call('SPOP', KEYS[1], batch)
+        unlink(members)
+    until #members < batch
+    return 1
+"#;
+
 /// Best-effort cache unavailability error (Redis timed out, failed, or circuit-open).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RedisCacheError;
@@ -98,27 +160,26 @@ impl RedisCache {
             return;
         };
         let mut connection = self.connection.clone();
-        let mut pipeline = redis::pipe();
-        pipeline
-            .atomic()
-            .cmd("SETEX")
-            .arg(self.key(key))
-            .arg(ttl.as_secs().max(1))
-            .arg(value)
-            .ignore();
-        for (index, index_ttl) in indexes {
-            let index = self.key(index);
-            pipeline
-                .cmd("SADD")
-                .arg(&index)
-                .arg(key)
-                .ignore()
-                .cmd("EXPIRE")
-                .arg(index)
-                .arg(index_ttl.as_secs().max(1))
-                .ignore();
-        }
-        let operation = pipeline.query_async::<()>(&mut connection);
+        let ttl_secs = ttl.as_secs().max(1);
+        let command = if indexes.is_empty() {
+            let mut cmd = redis::cmd("SETEX");
+            cmd.arg(self.key(key)).arg(ttl_secs).arg(value);
+            cmd
+        } else {
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(WRITE_INDEXED)
+                .arg(indexes.len() + 1)
+                .arg(self.key(key));
+            for (index, _) in indexes {
+                cmd.arg(self.key(index));
+            }
+            cmd.arg(key).arg(ttl_secs).arg(value);
+            for (_, index_ttl) in indexes {
+                cmd.arg(index_ttl.as_secs().max(1));
+            }
+            cmd
+        };
+        let operation = command.query_async::<()>(&mut connection);
         let _ = self.execute("indexed write", operation).await;
     }
 
@@ -153,7 +214,16 @@ impl RedisCache {
             let mut connection = self.connection.clone();
             let k = full_key.clone();
             let m = member.clone();
-            async move { connection.srem::<_, _, ()>(k, m).await }
+            async move {
+                redis::cmd("EVAL")
+                    .arg(REMOVE_INDEX_MEMBER)
+                    .arg(1)
+                    .arg(k)
+                    .arg(m)
+                    .query_async::<i64>(&mut connection)
+                    .await
+                    .map(|_| ())
+            }
         })
         .await
     }
@@ -178,40 +248,51 @@ impl RedisCache {
             .await
     }
 
+    fn indexed_delete_command(&self, key: &str, parents: &[&str]) -> redis::Cmd {
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(DELETE_INDEXED)
+            .arg(parents.len() + 1)
+            .arg(self.key(key));
+        for parent in parents {
+            command.arg(self.key(parent));
+        }
+        command.arg(format!("{}:", self.key_prefix));
+        command
+    }
+
+    /// Pipeline independent scope invalidations in bounded groups. Each
+    /// scope remains atomic, without a network round trip per user or item.
+    pub(crate) async fn delete_indexed_members_batch(&self, keys: &[String], parents: &[&str]) {
+        let mut connection = self.connection.clone();
+        for batch in keys.chunks(32) {
+            let mut pipeline = redis::pipe();
+            for key in batch {
+                pipeline
+                    .add_command(self.indexed_delete_command(key, parents))
+                    .ignore();
+            }
+            let operation = pipeline.query_async::<()>(&mut connection);
+            if self
+                .execute("batch indexed deletion", operation)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
     async fn delete_indexed_members_inner(
         &self,
         key: &str,
         parent_indexes: &[&str],
         critical: bool,
     ) -> Result<(), RedisCacheError> {
-        const SCRIPT: &str = r#"
-            local members = redis.call('SMEMBERS', KEYS[1])
-            for _, member in ipairs(members) do
-                redis.call('UNLINK', ARGV[1] .. member)
-                for index = 2, #KEYS do
-                    redis.call('SREM', KEYS[index], member)
-                end
-            end
-            redis.call('UNLINK', KEYS[1])
-            return #members
-        "#;
-
-        let primary = self.key(key);
-        let parents: Vec<String> = parent_indexes.iter().map(|idx| self.key(idx)).collect();
-        let prefix = format!("{}:", self.key_prefix);
-
         let build_and_run = || {
             let mut connection = self.connection.clone();
-            let primary = primary.clone();
-            let parents = parents.clone();
-            let prefix = prefix.clone();
+            let command = self.indexed_delete_command(key, parent_indexes);
             async move {
-                let mut command = redis::cmd("EVAL");
-                command.arg(SCRIPT).arg(parents.len() + 1).arg(primary);
-                for index in &parents {
-                    command.arg(index);
-                }
-                command.arg(prefix);
                 command
                     .query_async::<i64>(&mut connection)
                     .await
@@ -416,6 +497,84 @@ mod tests {
         assert_eq!(cache.get_json::<bool>("key").await.unwrap(), None);
         assert_eq!(neighbor.get_json::<bool>("key").await.unwrap(), Some(true));
         neighbor.delete_critical("key").await.unwrap();
+    }
+
+    #[test]
+    fn index_scripts_share_the_payload_deadline_and_prune_before_enumeration() {
+        use super::{DELETE_INDEXED, WRITE_INDEXED};
+        assert!(WRITE_INDEXED.contains("local expiry = now + ttl"));
+        assert!(WRITE_INDEXED.contains("'ZADD', index, expiry, ARGV[1]"));
+        assert!(WRITE_INDEXED.contains("'PXAT', expiry"));
+        for (script, operation) in [(WRITE_INDEXED, "'ZADD'"), (DELETE_INDEXED, "'ZRANGE'")] {
+            let prune = script.find("'ZREMRANGEBYSCORE'").unwrap();
+            assert!(prune < script.find(operation).unwrap());
+        }
+        assert!(DELETE_INDEXED.contains("'ZRANGE', index, 0, batch - 1"));
+        assert!(!DELETE_INDEXED.contains("SMEMBERS"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires REDIS_TEST_URL"]
+    async fn index_scores_follow_payload_ttl_and_expired_members_are_pruned() {
+        let url = std::env::var("REDIS_TEST_URL").unwrap();
+        let prefix = format!("linlang:cache-test:{}", uuid::Uuid::new_v4().simple());
+        let cache = RedisCache::connect(&url, &prefix).await.unwrap();
+        let mut connection = cache.connection.clone();
+        let index = cache.key("index:z");
+        let parent = cache.key("parent:z");
+        let ttl = Duration::from_secs(300);
+        redis::cmd("ZADD")
+            .arg(&index)
+            .arg(1)
+            .arg("stale")
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+        cache
+            .set_json_indexed(
+                "live",
+                &true,
+                Duration::from_secs(30),
+                &[("index", ttl), ("parent", ttl)],
+            )
+            .await;
+        let members = redis::cmd("ZRANGE")
+            .arg(&index)
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES")
+            .query_async::<Vec<String>>(&mut connection)
+            .await
+            .unwrap();
+        let deadline = redis::cmd("PEXPIRETIME")
+            .arg(cache.key("live"))
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+        assert!(deadline > 0);
+        assert_eq!(members, ["live".to_owned(), deadline.to_string()]);
+
+        // An expired membership must never unlink a newly reused key.
+        cache.set_json("reused", &true, ttl).await;
+        redis::cmd("ZADD")
+            .arg(index)
+            .arg(1)
+            .arg("reused")
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+        cache
+            .delete_indexed_members_batch(&["empty".into(), "index".into()], &["parent"])
+            .await;
+        assert_eq!(cache.get_json::<bool>("live").await.unwrap(), None);
+        assert_eq!(cache.get_json::<bool>("reused").await.unwrap(), Some(true));
+        let count = redis::cmd("ZCARD")
+            .arg(parent)
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        cache.delete_all_prefixed_critical().await.unwrap();
     }
 
     #[tokio::test]

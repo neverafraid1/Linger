@@ -22,6 +22,7 @@ export default function CollectionsPage() {
   const { confirm, prompt, toast } = useFeedback()
   const cached = getCachedView<CollectionsSnapshot>(COLLECTIONS_CACHE_KEY)
   const [collections, setCollections] = useState<BaseItem[]>(() => cached?.items || [])
+  const selectedIdRef = useRef<string | null>(null)
   const [selected, setSelected] = useState<BaseItem | null>(null)
   const canManageItems = selected?.CanDelete === true
   const [items, setItems] = useState<BaseItem[]>([])
@@ -59,14 +60,19 @@ export default function CollectionsPage() {
 
   useEffect(() => { load() }, [load])
 
-  function open(collection: BaseItem, page = 0) {
-    const request = ++itemRequest.current
-    const switching = selected?.Id !== collection.Id
+  function selectCollection(collection: BaseItem) {
+    if (selectedIdRef.current !== collection.Id) setItems([])
+    selectedIdRef.current = collection.Id
     setSelected(collection)
-    if (switching) setItems([])
+    loadItems(collection.Id, 0)
+  }
+
+  function loadItems(id: string, page: number) {
+    if (selectedIdRef.current !== id) return
+    const request = ++itemRequest.current
     setItemsLoading(true)
     setError('')
-    api.getCollectionItems(collection.Id, page * PAGE_SIZE, PAGE_SIZE)
+    api.getCollectionItems(id, page * PAGE_SIZE, PAGE_SIZE)
       .then(result => {
         if (request === itemRequest.current) {
           setItems(result.Items || [])
@@ -88,7 +94,7 @@ export default function CollectionsPage() {
       await api.removeCollectionItems(selected.Id, [item.Id])
       invalidateViewCache(['page:collections', 'page:media:'])
       const nextPage = items.length === 1 && itemPage > 0 ? itemPage - 1 : itemPage
-      open(selected, nextPage)
+      loadItems(selected.Id, nextPage)
       load(collectionPage)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '移除失败')
@@ -107,7 +113,8 @@ export default function CollectionsPage() {
       await api.deleteCollection(collection.Id)
       invalidateViewCache(['page:collections', 'page:media:'])
       toast.success('已删除合集')
-      if (selected?.Id === collection.Id) {
+      if (selectedIdRef.current === collection.Id) {
+        selectedIdRef.current = null
         itemRequest.current += 1
         setSelected(null)
         setItems([])
@@ -126,7 +133,7 @@ export default function CollectionsPage() {
     await api.addCollectionItems(selected.Id, itemIds)
     invalidateViewCache(['page:collections', 'page:media:'])
     toast.success('已添加到合集')
-    open(selected, itemPage)
+    loadItems(selected.Id, itemPage)
     load(collectionPage)
   }
 
@@ -182,7 +189,7 @@ export default function CollectionsPage() {
                 return (
                   <div
                     key={collection.Id}
-                    onClick={() => open(collection)}
+                    onClick={() => selectCollection(collection)}
                     className={cn(
                       'flex cursor-pointer items-center gap-3 px-4 py-3 transition-colors',
                       active ? 'bg-accent-soft' : 'hover:bg-subtle/60',
@@ -299,7 +306,7 @@ export default function CollectionsPage() {
                 totalPages={Math.ceil(itemTotal / PAGE_SIZE)}
                 total={itemTotal}
                 disabled={itemsLoading}
-                onChange={next => open(selected, next)}
+                onChange={next => loadItems(selected.Id, next)}
               />
             </div>
           )}

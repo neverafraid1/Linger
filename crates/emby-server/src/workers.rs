@@ -675,9 +675,9 @@ pub(crate) async fn flush_playback_progress(
             for session_id in selected_session_ids {
                 pending.remove(&session_id);
             }
-            for user_id in affected_users {
-                state.invalidate_user_media_read_cache(user_id).await;
-            }
+            state
+                .invalidate_users_media_read_cache(&affected_users)
+                .await;
             debug!(
                 count = selected.len(),
                 "playback_progress_updater: persisted latest positions"

@@ -14,6 +14,7 @@ import {
   type LibraryOptions,
   type TypeOption,
 } from '../types/library'
+import { resolveEnabledProviders } from '../lib/libraryProviders'
 import { cn } from '../lib/utils'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog'
@@ -21,17 +22,6 @@ import { Field, Input, NumericInput } from './ui/input'
 import { Select } from './ui/select'
 import { SwitchRow } from './ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
-
-function resolveEnabledProviders(fetchers?: string[], order?: string[]): string[] {
-  if (fetchers !== undefined) {
-    if (fetchers.length === 0) return []
-    const enabledSet = new Set(fetchers)
-    const ordered = (order || []).filter(provider => enabledSet.has(provider))
-    const orderedSet = new Set(ordered)
-    return [...ordered, ...fetchers.filter(provider => !orderedSet.has(provider))]
-  }
-  return order || []
-}
 
 function ProviderList({
   providers,
@@ -432,7 +422,7 @@ export default function LibraryOptionsEditor({
                   <div key={type} className="space-y-2.5 rounded-xl border border-line bg-canvas/40 p-4">
                     <div className="text-[13px] font-semibold text-ink">{label} · 元数据下载器</div>
                     <ProviderList
-                      providers={enabledMetadata || []}
+                      providers={enabledMetadata}
                       allProviders={metadataProviders}
                       onChange={providers =>
                         setTypeOption(type, { MetadataFetchers: providers, MetadataFetcherOrder: providers })
@@ -463,7 +453,7 @@ export default function LibraryOptionsEditor({
                     <div className="space-y-1.5">
                       <div className="text-xs text-ink-muted">图像获取器</div>
                       <ProviderList
-                        providers={enabledImages || []}
+                        providers={enabledImages}
                         allProviders={imageProviders}
                         onChange={providers =>
                           setTypeOption(type, { ImageFetchers: providers, ImageFetcherOrder: providers })

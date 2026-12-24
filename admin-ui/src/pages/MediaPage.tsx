@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useCallback, useRef, type MouseEvent as ReactMouseEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useState, useCallback, useRef, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -221,6 +221,12 @@ export default function MediaPage() {
     sortOrder,
     search,
   })
+  const activeBrowseKeyRef = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    activeBrowseKeyRef.current = browseViewKey
+    return () => { activeBrowseKeyRef.current = null }
+  }, [browseViewKey])
+
   const hierarchyRoutePending = !navigationError && navigationKey !== requestedParentKey
   const showLibrarySections = !search && !activeLibrary && navigation.length === 0 && !requestedLibraryId && !requestedParentKey
 
@@ -666,7 +672,9 @@ export default function MediaPage() {
         await api.setPlayed(item.Id, !item.UserData?.Played)
         toast.success(item.UserData?.Played ? '已标记为未播放' : '已标记为已播放')
       }
-      if (showLibrarySections) loadLibrarySections(); else loadItems(page)
+      if (activeBrowseKeyRef.current !== browseViewKey) return
+      if (showLibrarySections) loadLibrarySections()
+      else loadItems(page)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '更新用户状态失败')
     }

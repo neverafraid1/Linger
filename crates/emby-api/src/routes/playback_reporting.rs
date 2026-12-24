@@ -977,26 +977,34 @@ async fn admin_summary(
         emby_db::repo::playback_reporting::accumulate_hourly_heatmap(&state.db, &filter),
         emby_db::repo::playback_reporting::query_top_movies(&state.db, &filter, Some(10)),
         emby_db::repo::playback_reporting::query_top_tv_shows(&state.db, &filter, Some(10)),
-        emby_db::repo::playback_reporting::query_user_activity_summary(&state.db, &filter),
-        emby_db::repo::playback_reporting::query_breakdown(
+        emby_db::repo::playback_reporting::query_user_activity_summary_with_limit(
             &state.db,
             &filter,
-            BreakdownDimension::ClientName
+            Some(10),
         ),
-        emby_db::repo::playback_reporting::query_breakdown(
+        emby_db::repo::playback_reporting::query_breakdown_with_limit(
             &state.db,
             &filter,
-            BreakdownDimension::DeviceName
+            BreakdownDimension::ClientName,
+            Some(10),
         ),
-        emby_db::repo::playback_reporting::query_breakdown(
+        emby_db::repo::playback_reporting::query_breakdown_with_limit(
             &state.db,
             &filter,
-            BreakdownDimension::PlaybackMethod
+            BreakdownDimension::DeviceName,
+            Some(10),
         ),
-        emby_db::repo::playback_reporting::query_breakdown(
+        emby_db::repo::playback_reporting::query_breakdown_with_limit(
             &state.db,
             &filter,
-            BreakdownDimension::ItemType
+            BreakdownDimension::PlaybackMethod,
+            Some(10),
+        ),
+        emby_db::repo::playback_reporting::query_breakdown_with_limit(
+            &state.db,
+            &filter,
+            BreakdownDimension::ItemType,
+            Some(10),
         ),
         state
             .playback_reporting

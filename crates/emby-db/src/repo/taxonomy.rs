@@ -138,7 +138,7 @@ pub async fn find_visible_value(
                AND media_items.type = ANY($2)
                AND ($3::text[] IS NULL OR LOWER(media_items.type) = ANY($3))
                AND {parent_scope}
-               AND LOWER(BTRIM(credit.name)) = LOWER($6)
+               AND LOWER(credit.name) = LOWER(BTRIM($6))
                AND {policy_filter}
              ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, credit.sort_order
              LIMIT 1"#

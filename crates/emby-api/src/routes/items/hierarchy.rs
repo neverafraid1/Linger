@@ -1573,7 +1573,7 @@ async fn collection_box_sets_with_projection(
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
 ) -> AppResult<(Vec<Value>, i32)> {
-    use emby_db::repo::items::{SortKey, SortSpec};
+    use emby_db::repo::collections::{CollectionBrowseQuery, browse_page};
 
     if extra.is_folder == Some(false) {
         return Ok((Vec::new(), 0));
@@ -1587,152 +1587,40 @@ async fn collection_box_sets_with_projection(
         )
     };
     let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
-    let rows = if search_term
-        .map(str::trim)
-        .is_some_and(|term| !term.is_empty())
-    {
-        emby_db::repo::collections::list_filtered(&state.db, search_term, enable_chinese_search)
-            .await?
-    } else if !collection_ids.is_empty() {
-        emby_db::repo::collections::get_by_ids(&state.db, collection_ids).await?
-    } else {
-        emby_db::repo::collections::get_all(&state.db).await?
-    };
-    let rows: Vec<_> = rows
-        .into_iter()
-        .filter(|collection| {
-            let id_str = collection.id.to_string();
-            let not_excluded = extra.exclude_tokens.is_empty()
-                || !extra.exclude_tokens.iter().any(|tok| tok == &id_str);
-            let sort_key = if enable_pinyin_sort {
-                if !collection.pinyin_sort_name.is_empty() {
-                    collection.pinyin_sort_name.clone()
-                } else {
-                    emby_core::chinese::pinyin_sort_key(&collection.name, None)
-                }
-            } else {
-                collection.name.to_lowercase()
-            };
-            let matches_starts_with = extra
-                .name_starts_with
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .is_none_or(|prefix| sort_key.starts_with(&prefix.to_lowercase()));
-            let matches_starts_or_greater = extra
-                .name_starts_with_or_greater
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .is_none_or(|bound| sort_key.as_str() >= bound.to_lowercase().as_str());
-            let matches_less_than = extra
-                .name_less_than
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .is_none_or(|bound| sort_key.as_str() < bound.to_lowercase().as_str());
-            not_excluded
-                && matches_starts_with
-                && matches_starts_or_greater
-                && matches_less_than
-                && (is_admin
-                    || collection.user_id.is_none()
-                    || collection.user_id == Some(viewer_user_id))
-                && (collection_ids.is_empty() || collection_ids.contains(&collection.id))
-        })
-        .collect();
-    let row_ids: Vec<i64> = rows.iter().map(|collection| collection.id).collect();
-    let favorite_ids = if include_user_data || is_favorite.is_some() {
-        emby_db::repo::collections::favorite_ids(&state.db, viewer_user_id, &row_ids).await?
-    } else {
-        HashSet::new()
-    };
-    let mut rows: Vec<_> = rows
-        .into_iter()
-        .filter(|collection| {
-            is_favorite.is_none_or(|expected| favorite_ids.contains(&collection.id) == expected)
-        })
-        .collect();
-    let row_ids: Vec<i64> = rows.iter().map(|collection| collection.id).collect();
-    let summaries = collection_browse_summaries(state, &row_ids, &access, list_item_ids).await?;
-    rows.retain(|collection| {
-        let summary = summaries.get(&collection.id).copied().unwrap_or_default();
-        (list_item_ids.is_empty() || summary.contains_requested_item)
-            && (is_admin || summary.visible_child_count > 0)
-    });
-    if limit == Some(0) {
-        return Ok((Vec::new(), rows.len() as i32));
+    let page = browse_page(
+        &state.db,
+        &CollectionBrowseQuery {
+            viewer_user_id,
+            is_admin,
+            visible_library_ids: &access.visible_library_ids,
+            policy: access.visibility_policy(),
+            collection_ids,
+            requested_item_ids: list_item_ids,
+            exclude_tokens: extra.exclude_tokens,
+            include_user_data,
+            is_favorite,
+            search_term,
+            enable_chinese_search,
+            enable_pinyin_sort,
+            name_starts_with: extra.name_starts_with,
+            name_starts_with_or_greater: extra.name_starts_with_or_greater,
+            name_less_than: extra.name_less_than,
+            sort_by,
+            sort_order,
+            start_index,
+            limit,
+        },
+    )
+    .await?;
+    let total = i32::try_from(page.total_count).unwrap_or(i32::MAX);
+    if page.items.is_empty() {
+        return Ok((Vec::new(), total));
     }
-    // Precompute sort keys once per collection, reusing persisted
-    // `pinyin_sort_name` from PostgreSQL instead of recomputing pinyin inside
-    // every comparator invocation.
-    let sort_keys: HashMap<i64, String> = rows
-        .iter()
-        .map(|collection| {
-            let key = if enable_pinyin_sort {
-                if !collection.pinyin_sort_name.is_empty() {
-                    collection.pinyin_sort_name.clone()
-                } else {
-                    emby_core::chinese::pinyin_sort_key(&collection.name, None)
-                }
-            } else {
-                collection.name.to_lowercase()
-            };
-            (collection.id, key)
-        })
-        .collect();
-    if sort_by.is_some() || sort_order.is_some() || enable_pinyin_sort {
-        let sort_spec = SortSpec::parse(sort_by, sort_order);
-        rows.sort_by(|left, right| {
-            let left_key = sort_keys
-                .get(&left.id)
-                .map(String::as_str)
-                .unwrap_or(left.name.as_str());
-            let right_key = sort_keys
-                .get(&right.id)
-                .map(String::as_str)
-                .unwrap_or(right.name.as_str());
-            for clause in &sort_spec.clauses {
-                let desc = clause.direction.is_descending();
-                let ord = match clause.key {
-                    SortKey::DateCreated | SortKey::DateLastContentAdded => {
-                        if desc {
-                            right.created_at.cmp(&left.created_at)
-                        } else {
-                            left.created_at.cmp(&right.created_at)
-                        }
-                    }
-                    SortKey::DateModified => {
-                        if desc {
-                            right.date_modified.cmp(&left.date_modified)
-                        } else {
-                            left.date_modified.cmp(&right.date_modified)
-                        }
-                    }
-                    SortKey::IsFavoriteOrLiked => {
-                        let l = favorite_ids.contains(&left.id);
-                        let r = favorite_ids.contains(&right.id);
-                        if desc { r.cmp(&l) } else { l.cmp(&r) }
-                    }
-                    _ => {
-                        let ord = left_key.cmp(right_key);
-                        if desc { ord.reverse() } else { ord }
-                    }
-                };
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-            let ord = left_key.cmp(right_key);
-            if sort_spec.primary_direction.is_descending() {
-                ord.reverse()
-            } else {
-                ord
-            }
-        });
-    }
-    let row_ids: Vec<i64> = rows.iter().map(|collection| collection.id).collect();
+    let row_ids: Vec<i64> = page.items.iter().map(|row| row.collection.id).collect();
     let image_tags = collection_image_tags_for_ids(state, &row_ids).await?;
-    let mut items = Vec::new();
-    for collection in rows {
-        let summary = summaries.get(&collection.id).copied().unwrap_or_default();
+    let mut items = Vec::with_capacity(page.items.len());
+    for row in page.items {
+        let collection = row.collection;
         let (image_tags, backdrop_tags) = image_tags
             .get(&collection.id)
             .cloned()
@@ -1760,7 +1648,7 @@ async fn collection_box_sets_with_projection(
             forced_sort_name: Some(collection_name.clone()),
             sort_name: Some(collection_name),
             overview: collection.overview.filter(|value| !value.trim().is_empty()),
-            child_count: Some(summary.visible_child_count.try_into().unwrap_or(i32::MAX)),
+            child_count: Some(row.visible_child_count.try_into().unwrap_or(i32::MAX)),
             lock_data: Some(collection.is_locked),
             presentation_unique_key: Some(collection.id.to_string()),
             provider_ids: serde_json::from_value(collection.provider_ids).ok(),
@@ -1773,9 +1661,7 @@ async fn collection_box_sets_with_projection(
             ..Default::default()
         };
         if include_user_data {
-            item.user_data = Some(default_user_data_with_favorite(
-                favorite_ids.contains(&collection.id),
-            ));
+            item.user_data = Some(default_user_data_with_favorite(row.is_favorite));
         }
         let mut item = project_item_dto_with_image_options(
             item,
@@ -1797,31 +1683,7 @@ async fn collection_box_sets_with_projection(
         }
         items.push(item);
     }
-    Ok(paginate_projected_items(items, start_index, limit))
-}
-
-pub(super) type CollectionBrowseSummary = emby_db::repo::collections::CollectionBrowseSummary;
-
-pub(super) async fn collection_browse_summaries(
-    state: &ApiState,
-    collection_ids: &[i64],
-    access: &crate::routes::access::UserAccessContext,
-    requested_item_ids: &[i64],
-) -> AppResult<HashMap<i64, CollectionBrowseSummary>> {
-    let rows = emby_db::repo::collections::get_browse_summaries(
-        &state.db,
-        collection_ids,
-        &access.visible_library_ids,
-        requested_item_ids,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
-    )
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.collection_id, row))
-        .collect())
+    Ok((items, total))
 }
 
 pub(super) async fn collection_image_tags_for_ids(

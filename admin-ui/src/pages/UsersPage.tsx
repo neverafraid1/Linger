@@ -1,6 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Download, Pencil, Plus, Trash2, UserRound } from 'lucide-react'
+import { changedFields, policyChanges } from './usersLogic'
 import {
   api,
   type Device,
@@ -77,8 +78,11 @@ function EditUserModal({
   const [err, setErr] = useState('')
 
   const [name, setName] = useState(user.Name || '')
-  const [policy, setPolicy] = useState<UserPolicy>(user.Policy || ({} as UserPolicy))
-  const [configuration, setConfiguration] = useState<UserConfiguration>(user.Configuration || ({} as UserConfiguration))
+  const [savedName, setSavedName] = useState(user.Name)
+  const [policy, setPolicy] = useState<Partial<UserPolicy>>(user.Policy || {})
+  const [configuration, setConfiguration] = useState<Partial<UserConfiguration>>(user.Configuration || {})
+  const savedPolicy = useRef(policy)
+  const savedConfiguration = useRef(configuration)
   const [libraries, setLibraries] = useState<Library[]>([])
   const [devices, setDevices] = useState<Device[]>([])
   const [parentalRatings, setParentalRatings] = useState<ParentalRatingOption[]>([])
@@ -106,7 +110,7 @@ function EditUserModal({
     return () => { disposed = true }
   }, [])
 
-  function updatePolicy(key: keyof UserPolicy, value: boolean | number | string[] | null) {
+  function updatePolicy<K extends keyof UserPolicy>(key: K, value: UserPolicy[K]) {
     setPolicy(p => ({ ...p, [key]: value }))
   }
 
@@ -154,12 +158,23 @@ function EditUserModal({
     updateDeviceAccessById(deviceIdentifier(device), allowed)
   }
 
+  async function savePolicy(tab: 'access' | 'playback') {
+    const patch = policyChanges(tab, savedPolicy.current, policy)
+    if (!Object.keys(patch).length) return
+    // The policy endpoint replaces the object. Merge this tab's edits into a fresh snapshot.
+    const current = await api.getUser(user.Id)
+    if (!current.Policy) throw new Error('无法读取当前用户权限')
+    const { BlockedFolders, ...latest } = current.Policy
+    await api.updateUserPolicy(user.Id, { ...latest, ...patch })
+    savedPolicy.current = { ...savedPolicy.current, ...patch }
+  }
+
   async function savePolicyOnly(successText: string) {
+    if (saving) return
     setSaving(true)
     setErr('')
     try {
-      const { BlockedFolders: _legacyBlockedFolders, ...policyPayload } = policy
-      await api.updateUserPolicy(user.Id, policyPayload)
+      await savePolicy('playback')
       toast.success(successText)
       onSaved()
     } catch (ex) {
@@ -171,21 +186,28 @@ function EditUserModal({
 
   async function handleSaveProfile(e: FormEvent) {
     e.preventDefault()
+    if (saving) return
     setSaving(true)
     setErr('')
     try {
-      if (name !== user.Name) {
-        await api.updateUser(user.Id, { Name: name, Configuration: configuration })
+      if (name !== savedName) {
+        // Renaming requires Configuration. Never use the preferences tab's draft here.
+        const current = await api.getUser(user.Id)
+        if (!current.Configuration) throw new Error('无法读取当前用户配置')
+        await api.updateUser(user.Id, { Name: name, Configuration: current.Configuration })
+        setSavedName(name)
       }
-      const { BlockedFolders: _legacyBlockedFolders, ...policyPayload } = policy
-      await api.updateUserPolicy(user.Id, policyPayload)
+      await savePolicy('access')
       if (isSelf) {
         await api.getUser(user.Id).catch(() => {})
         window.dispatchEvent(new Event('linlang:user-updated'))
       }
       toast.success('用户已更新')
       onSaved()
-      onClose()
+      const otherDrafts = Object.keys(changedFields(savedConfiguration.current, configuration)).length > 0
+        || Object.keys(policyChanges('playback', savedPolicy.current, policy)).length > 0
+        || newPw || confirmPw
+      if (!otherDrafts) onClose()
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : '保存失败')
     } finally {
@@ -195,10 +217,15 @@ function EditUserModal({
 
   async function handleSavePreferences(e: FormEvent) {
     e.preventDefault()
+    if (saving) return
     setSaving(true)
     setErr('')
     try {
-      await api.updateUserConfiguration(user.Id, configuration)
+      const patch = changedFields(savedConfiguration.current, configuration)
+      if (Object.keys(patch).length) {
+        await api.updateUserConfiguration(user.Id, patch)
+        savedConfiguration.current = configuration
+      }
       toast.success('播放偏好已保存')
       onSaved()
     } catch (ex) {
@@ -210,6 +237,7 @@ function EditUserModal({
 
   async function handleSavePassword(e: FormEvent) {
     e.preventDefault()
+    if (saving) return
     setErr('')
     if (newPw !== confirmPw) { setErr('两次密码不一致'); return }
     if (!newPw) { setErr('密码不能为空'); return }
@@ -244,7 +272,7 @@ function EditUserModal({
           <UserAvatar user={user} size={40} />
           <div className="min-w-0">
             <DialogHeader className="mb-0">
-              <DialogTitle>{user.Name}</DialogTitle>
+              <DialogTitle>{savedName}</DialogTitle>
             </DialogHeader>
             <div className="text-xs text-ink-faint">
               {policy.IsAdministrator ? '管理员' : '普通用户'}
@@ -267,7 +295,7 @@ function EditUserModal({
             </TabsList>
           </div>
 
-          <div ref={tabBodyRef} className="flex-1 overflow-y-auto px-6 py-5">
+          <div ref={tabBodyRef} inert={saving} className="flex-1 overflow-y-auto px-6 py-5">
             {err && <AlertBanner tone="error">{err}</AlertBanner>}
 
             <TabsContent value="access">
@@ -322,7 +350,7 @@ function EditUserModal({
                 </div>
 
                 <DialogFooter>
-                  <Button variant="ghost" onClick={onClose}>取消</Button>
+                  <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>取消</Button>
                   <Button type="submit" variant="primary" disabled={saving}>
                     {saving ? '保存中...' : '保存'}
                   </Button>
@@ -402,7 +430,7 @@ function EditUserModal({
               </div>
 
               <DialogFooter>
-                <Button variant="ghost" onClick={onClose}>关闭</Button>
+                <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>关闭</Button>
                 <Button variant="primary" disabled={saving} onClick={() => void savePolicyOnly('限制已保存')}>
                   {saving ? '保存中...' : '保存'}
                 </Button>
@@ -490,7 +518,7 @@ function EditUserModal({
                 </div>
 
                 <DialogFooter>
-                  <Button variant="ghost" onClick={onClose}>关闭</Button>
+                  <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>关闭</Button>
                   <Button type="submit" variant="primary" disabled={saving}>
                     {saving ? '保存中...' : '保存'}
                   </Button>
@@ -519,7 +547,7 @@ function EditUserModal({
                   />
                 </Field>
                 <DialogFooter>
-                  <Button variant="ghost" onClick={onClose}>取消</Button>
+                  <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>取消</Button>
                   <Button type="submit" variant="primary" disabled={saving}>
                     {saving ? '保存中...' : '修改密码'}
                   </Button>
@@ -543,6 +571,7 @@ function NewUserModal({ onClose, onCreated }: { onClose: () => void; onCreated: 
 
   async function handleCreate(e: FormEvent) {
     e.preventDefault()
+    if (creating) return
     setErr('')
     if (password !== confirmPw) { setErr('两次密码不一致'); return }
     setCreating(true)
@@ -576,7 +605,7 @@ function NewUserModal({ onClose, onCreated }: { onClose: () => void; onCreated: 
             <Input type="password" value={confirmPw} onChange={e => setConfirmPw(e.target.value)} autoComplete="new-password" />
           </Field>
           <DialogFooter>
-            <Button variant="ghost" onClick={onClose}>取消</Button>
+            <Button type="button" variant="ghost" disabled={creating} onClick={onClose}>取消</Button>
             <Button type="submit" variant="primary" disabled={creating || !name.trim()}>
               {creating ? '创建中...' : '创建'}
             </Button>
@@ -596,9 +625,16 @@ export default function UsersPage() {
   const [loading, setLoading] = useState(!cached)
   const [hasLoaded, setHasLoaded] = useState(Boolean(cached))
   const [error, setError] = useState('')
-  const [editUser, setEditUser] = useState<User | null>(null)
+  const editorGeneration = useRef(0)
+  const [editor, setEditor] = useState<{ generation: number; user?: User } | null>(null)
   const navigate = useNavigate()
-  const [showNew, setShowNew] = useState(false)
+  function openEditor(user?: User) {
+    setEditor({ generation: ++editorGeneration.current, user })
+  }
+
+  function closeEditor() {
+    setEditor(current => current?.generation === editor?.generation ? null : current)
+  }
 
   const load = useCallback((pageNumber = 0) => {
     setLoading(true)
@@ -654,7 +690,7 @@ export default function UsersPage() {
               <Download className="h-4 w-4" />
               从 Emby 迁移
             </Button>
-            <Button variant="primary" onClick={() => setShowNew(true)}>
+            <Button variant="primary" onClick={() => openEditor()}>
               <Plus className="h-4 w-4" />
               新建用户
             </Button>
@@ -694,7 +730,7 @@ export default function UsersPage() {
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  <Button variant="ghost" size="sm" onClick={() => setEditUser(user)}>
+                  <Button variant="ghost" size="sm" onClick={() => openEditor(user)}>
                     <Pencil className="h-3.5 w-3.5" />
                     编辑
                   </Button>
@@ -717,8 +753,11 @@ export default function UsersPage() {
 
       <Pagination page={page} totalPages={Math.ceil(total / PAGE_SIZE)} total={total} disabled={loading} onChange={load} />
 
-      {editUser && <EditUserModal user={editUser} onClose={() => setEditUser(null)} onSaved={() => load(page)} />}
-      {showNew && <NewUserModal onClose={() => setShowNew(false)} onCreated={() => load(page)} />}
+      {editor && (editor.user ? (
+        <EditUserModal key={editor.generation} user={editor.user} onClose={closeEditor} onSaved={() => load(page)} />
+      ) : (
+        <NewUserModal key={editor.generation} onClose={closeEditor} onCreated={() => load(page)} />
+      ))}
     </div>
   )
 }
