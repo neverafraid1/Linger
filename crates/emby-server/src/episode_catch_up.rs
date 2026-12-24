@@ -83,10 +83,6 @@ struct CatchUpWorkItem {
 }
 
 /// Run the built-in `RefreshRecentEpisodes` task across enabled TV libraries.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: split episode selection and refresh scheduling"
-)]
 pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result<()> {
     let (cancel_rx, _cancel_guard) = state.register_task_cancellation(task_key);
     if tasks::is_cancelling(&state.db, task_key).await? {
@@ -147,6 +143,7 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
         }
 
         let mut scrape_opts = ScrapeOptions::from_library_options(options, "Episode");
+        scrape_opts.library_name = Some(lib.name.clone());
         // Ignore stale local placeholder NFOs so newly published remote translations
         // and stills can fill missing day-1 metadata, while fill_missing_only
         // protects existing non-empty fields and never overwrites user NFOs on disk.
@@ -155,54 +152,24 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
         scrape_opts.fill_missing_only = true;
         scrape_opts.refresh_non_chinese_title =
             refresh_non_chinese && lang.to_ascii_lowercase().starts_with("zh");
-        let needs_primary_image = scrape_opts.image_limit("Primary") > 0;
 
-        let mut cursor = None;
-        let mut library_queued = 0usize;
-        while library_queued < MAX_WORK_ITEMS_PER_LIBRARY {
-            if *cancel_rx.borrow() {
-                return Ok(());
-            }
-            let page = list_recent_episodes_for_catch_up_page(
-                &state.db,
-                lib.id,
-                lookback_days,
-                cursor,
-                PAGE_SIZE,
-            )
-            .await?;
-            if page.is_empty() {
-                break;
-            }
-            let page_len = page.len();
-            inspected += page_len;
-            cursor = page.last().map(|row| (row.date_created, row.id));
-
-            for row in page {
-                if library_queued >= MAX_WORK_ITEMS_PER_LIBRARY {
-                    break;
-                }
-                if episode_needs_catch_up_refresh(
-                    &row,
-                    &lang,
-                    needs_primary_image,
-                    refresh_non_chinese,
-                ) {
-                    work.push(CatchUpWorkItem {
-                        row,
-                        providers: providers.clone(),
-                        lang: lang.clone(),
-                        scrape_opts: scrape_opts.clone(),
-                    });
-                    library_queued += 1;
-                }
-            }
-            if (page_len as i64) < PAGE_SIZE {
-                break;
-            }
-        }
+        inspected += collect_library_catch_up_work(
+            state,
+            lib.id,
+            lookback_days,
+            &lang,
+            refresh_non_chinese,
+            &providers,
+            &scrape_opts,
+            &cancel_rx,
+            &mut work,
+        )
+        .await?;
     }
 
+    if *cancel_rx.borrow() {
+        return Ok(());
+    }
     let total = work.len();
     if total == 0 {
         info!(
@@ -221,6 +188,88 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
         "Starting catch-up episode metadata refresh"
     );
 
+    refresh_queued_episodes(
+        state,
+        task_key,
+        work,
+        inspected,
+        concurrency,
+        proxy_url,
+        cancel_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_library_catch_up_work(
+    state: &AppState,
+    library_id: i64,
+    lookback_days: i32,
+    lang: &str,
+    refresh_non_chinese: bool,
+    providers: &ProviderBundle,
+    scrape_opts: &ScrapeOptions,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    work: &mut Vec<CatchUpWorkItem>,
+) -> Result<usize> {
+    let needs_primary_image = scrape_opts.image_limit("Primary") > 0;
+    let mut inspected = 0usize;
+    let mut cursor = None;
+    let mut library_queued = 0usize;
+    while library_queued < MAX_WORK_ITEMS_PER_LIBRARY {
+        if *cancel_rx.borrow() {
+            break;
+        }
+        let page = list_recent_episodes_for_catch_up_page(
+            &state.db,
+            library_id,
+            lookback_days,
+            cursor,
+            PAGE_SIZE,
+        )
+        .await?;
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        inspected += page_len;
+        cursor = page.last().map(|row| (row.date_created, row.id));
+
+        for row in page {
+            if library_queued >= MAX_WORK_ITEMS_PER_LIBRARY {
+                break;
+            }
+            if episode_needs_catch_up_refresh(&row, lang, needs_primary_image, refresh_non_chinese)
+            {
+                work.push(CatchUpWorkItem {
+                    row,
+                    providers: providers.clone(),
+                    lang: lang.to_owned(),
+                    scrape_opts: scrape_opts.clone(),
+                });
+                library_queued += 1;
+            }
+        }
+        if (page_len as i64) < PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(inspected)
+}
+
+async fn refresh_queued_episodes(
+    state: &AppState,
+    task_key: &str,
+    work: Vec<CatchUpWorkItem>,
+    inspected: usize,
+    concurrency: usize,
+    proxy_url: Option<String>,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    if *cancel_rx.borrow() {
+        return Ok(());
+    }
+    let total = work.len();
     let completed = Arc::new(AtomicUsize::new(0));
     let updated = Arc::new(AtomicUsize::new(0));
     let no_match = Arc::new(AtomicUsize::new(0));
@@ -279,7 +328,14 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
                 )
                 .await
                 {
-                    Ok(ScrapeOutcome::Updated { .. }) => {
+                    Ok(outcome @ ScrapeOutcome::Updated { .. }) => {
+                        emby_app::posterizarr::dispatcher::emit_for_outcome(
+                            state,
+                            item.row.id,
+                            &outcome,
+                            false,
+                        )
+                        .await;
                         updated.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(ScrapeOutcome::NoMatch) => {

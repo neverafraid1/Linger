@@ -26,8 +26,7 @@ pub(super) async fn refresh_item_metadata(
         // caller's query and its refresh request as a successful no-op.
         return Ok(StatusCode::NO_CONTENT);
     };
-    let lib_opts = item_library_options(&state.db, item_id).await?;
-    let provider_cfg = metadata_provider_config(&state, &lib_opts).await;
+    let (lib_opts, provider_cfg) = refresh_library_config(&state, row.library_id).await?;
     let name = row.name.clone();
     // Emby's clients commonly omit `Recursive` when refreshing a show from
     // its details screen.  A series refresh is expected to refresh its
@@ -163,6 +162,9 @@ async fn refresh_one_item_metadata(
     if replace_metadata {
         scrape_opts.read_local_metadata = false;
     }
+    scrape_opts
+        .library_name
+        .clone_from(&provider_cfg.library_name);
     scrape_opts.replace_metadata = replace_metadata;
     scrape_opts.replace_images = replace_images;
     let sources = provider_cfg.sources(&scrape_opts);
@@ -187,7 +189,7 @@ async fn refresh_one_item_metadata(
     }
 
     let _scrape_permit = state.metadata_scrape_gate.acquire().await;
-    let _outcome = emby_metadata::scraper::scrape_item_full(
+    let outcome = emby_metadata::scraper::scrape_item_full(
         pool,
         item_id,
         &name,
@@ -208,6 +210,8 @@ async fn refresh_one_item_metadata(
             AppError::InternalError(format!("Metadata scrape failed: {error}"))
         })
     })?;
+    emby_app::posterizarr::dispatcher::emit_for_outcome(state, item_id, &outcome, replace_images)
+        .await;
     Ok(())
 }
 
@@ -316,6 +320,7 @@ impl RefreshQuery {
 }
 
 pub(super) struct MetadataProviderConfig {
+    pub(super) library_name: Option<String>,
     pub(super) providers: emby_metadata::scraper::ProviderBundle,
     pub(super) proxy_url: Option<String>,
     pub(super) language: String,
@@ -340,6 +345,20 @@ impl MetadataProviderConfig {
     }
 }
 
+pub(super) async fn refresh_library_config(
+    state: &ApiState,
+    library_id: i64,
+) -> AppResult<(Value, MetadataProviderConfig)> {
+    let library = emby_db::repo::libraries::get_by_id(&state.db, library_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Library unavailable".into()))?;
+    let options =
+        crate::routes::system::effective_library_options(&library.options, &library.r#type);
+    let mut cfg = metadata_provider_config(state, &options).await;
+    cfg.library_name = Some(library.name);
+    Ok((options, cfg))
+}
+
 pub(super) async fn metadata_provider_config(
     state: &ApiState,
     lib_opts: &Value,
@@ -360,6 +379,7 @@ pub(super) async fn metadata_provider_config(
         .map(str::to_ascii_uppercase)
         .unwrap_or_else(|| rt.effective_metadata_country().to_string());
     MetadataProviderConfig {
+        library_name: None,
         providers: emby_metadata::scraper::ProviderBundle::from_app_state(
             state, &rt, &language, &country,
         )

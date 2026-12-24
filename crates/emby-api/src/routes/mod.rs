@@ -22,6 +22,7 @@ pub mod misc;
 pub mod notifications;
 pub mod playback_reporting;
 pub mod playlists;
+pub mod posterizarr;
 pub mod range;
 pub mod scrobble;
 pub mod sessions;

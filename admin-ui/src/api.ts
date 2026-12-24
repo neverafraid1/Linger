@@ -12,6 +12,11 @@ import type {
   DirectLinkLogEntry,
   DirectLinkTestRequest,
   DirectLinkTestResult,
+  PosterizarrConfigView,
+  UpdatePosterizarrConfigPayload,
+  PosterizarrTestRequest,
+  PosterizarrTestResult,
+  PosterizarrLogEntry,
   EmbyImportAccepted,
   EmbyImportJob,
   EmbyMigrationPreview,
@@ -1274,6 +1279,13 @@ export const api = {
   getCloudDriveStatus: noBody<CloudDriveMonitorStatus>('GET', '/CloudDrive/Status'),
 
   getCloudDrivePrefetchStatus: noBody<CloudDrivePrefetchStatus>('GET', '/CloudDrive/PrefetchStatus'),
+
+  posterizarr: {
+    getConfig: noBody<PosterizarrConfigView>('GET', '/Linlang/Posterizarr/Config'),
+    updateConfig: postBody<UpdatePosterizarrConfigPayload, PosterizarrConfigView>('/Linlang/Posterizarr/Config'),
+    testConnection: postBody<PosterizarrTestRequest, PosterizarrTestResult>('/Linlang/Posterizarr/Test'),
+    getLogs: noBody<PosterizarrLogEntry[]>('GET', '/Linlang/Posterizarr/Logs'),
+  },
 
   getDirectLinkConfig: noBody<DirectLinkConfigView>('GET', '/Linlang/DirectLink/Config'),
 

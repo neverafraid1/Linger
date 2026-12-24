@@ -926,6 +926,8 @@ pub struct ApiState {
     pub direct_link: Arc<emby_app::direct_link::DirectLinkService>,
     /// Keep concurrent admin updates in the same order in the database and in memory.
     pub(crate) direct_link_config_update_lock: Arc<Mutex<()>>,
+    pub posterizarr: Arc<emby_app::posterizarr::PosterizarrService>,
+    pub(crate) posterizarr_config_update_lock: Arc<Mutex<()>>,
     /// Built-in Emby-compatible Webhook configuration cache, test sender, and
     /// recent delivery log.
     pub webhooks: Arc<crate::webhooks::WebhookService>,
@@ -1038,6 +1040,8 @@ impl ApiState {
             clouddrive: CloudDriveService::new(CloudDriveConfig::default()),
             direct_link: Arc::new(emby_app::direct_link::DirectLinkService::new()),
             direct_link_config_update_lock: Arc::default(),
+            posterizarr: Arc::default(),
+            posterizarr_config_update_lock: Arc::default(),
             webhooks: Arc::new(crate::webhooks::WebhookService::new()),
             scrobble: Arc::new(crate::scrobble::ScrobbleState::new()),
             playback_reporting: Arc::new(

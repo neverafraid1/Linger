@@ -193,6 +193,7 @@ pub use emby_dto::admin::enhancements::{
 /// 运行时可修改的配置（通过 API 写入数据库，热更新无需重启）
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    pub posterizarr: crate::posterizarr::PosterizarrRuntimeConfig,
     pub tmdb_api_key: Option<String>,
     pub tvdb_api_key: Option<String>,
     pub fanart_api_key: Option<String>,
@@ -231,6 +232,7 @@ impl RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            posterizarr: Default::default(),
             tmdb_api_key: None,
             tvdb_api_key: None,
             fanart_api_key: None,
@@ -478,6 +480,7 @@ pub struct AppState {
     /// Webhook dispatcher. `None` when webhooks are not attached (e.g. unit
     /// tests), making `emit_webhook` a zero-cost no-op.
     pub webhook_tx: Option<mpsc::Sender<crate::webhook::WebhookEvent>>,
+    pub posterizarr_dispatch_tx: Option<mpsc::Sender<crate::posterizarr::PosterizarrDispatchEvent>>,
 
     /// Fast-path atomic flag toggled by `WebhookService::reload` indicating
     /// whether any enabled webhook currently subscribes to `library.deleted`.
@@ -576,6 +579,7 @@ impl AppState {
             activity_tx,
             playback_progress_tx,
             webhook_tx: None,
+            posterizarr_dispatch_tx: None,
             webhook_has_deleted_subscribers: Arc::new(AtomicBool::new(false)),
             scrobble_tx: None,
             scrobble_active_users: Arc::new(DashSet::new()),
@@ -593,6 +597,36 @@ impl AppState {
     pub fn with_log_broadcast(mut self, log_broadcast_tx: Arc<broadcast::Sender<String>>) -> Self {
         self.log_broadcast_tx = log_broadcast_tx;
         self
+    }
+
+    pub fn with_posterizarr_dispatch(
+        mut self,
+        tx: mpsc::Sender<crate::posterizarr::PosterizarrDispatchEvent>,
+    ) -> Self {
+        self.posterizarr_dispatch_tx = Some(tx);
+        self
+    }
+
+    pub fn emit_posterizarr_dispatch(&self, event: crate::posterizarr::PosterizarrDispatchEvent) {
+        if let Some(tx) = &self.posterizarr_dispatch_tx
+            && let Err(error) = tx.try_send(event)
+        {
+            tracing::warn!(
+                item_id = error.into_inner().item_id,
+                "Posterizarr queue unavailable"
+            );
+        }
+    }
+
+    pub fn broadcast_image_change(&self, item_id: i64) {
+        self.broadcast_ws(WsMessage {
+            message_type: "LibraryChanged".into(),
+            data: serde_json::json!({
+                "ItemsAdded": [], "ItemsRemoved": [], "ItemsUpdated": [item_id.to_string()],
+                "FoldersAddedTo": [], "FoldersRemovedFrom": [], "IsEmpty": false,
+            }),
+            message_id: uuid::Uuid::new_v4().to_string(),
+        });
     }
 
     pub fn with_webhook_sender(

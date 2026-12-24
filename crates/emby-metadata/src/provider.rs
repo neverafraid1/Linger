@@ -492,6 +492,10 @@ pub trait MetadataProvider: Send + Sync {
     /// Whether this provider supports the given media type.
     fn supports(&self, media_type: MediaType) -> bool;
 
+    fn posterizarr(&self) -> Option<&crate::posterizarr::PosterizarrImageFetcher> {
+        None
+    }
+
     /// Reuse the originating client for TMDB's separate collection endpoints.
     fn tmdb_collection_provider(&self) -> Option<&crate::tmdb::TmdbProvider> {
         None

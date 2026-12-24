@@ -12,6 +12,7 @@ pub mod item_dto;
 pub mod library_helpers;
 pub mod opensubtitles;
 pub mod playback_reporting;
+pub mod posterizarr;
 pub mod resource_ids;
 pub mod scrobble;
 pub mod temp_file;

@@ -26,6 +26,7 @@ use crate::merge::{
     HierarchyLookup, IdentityMatch, TRUSTED_PROVIDERS, compare_identity, insert_provider_id, merge,
     merge_provider_ids,
 };
+use crate::posterizarr::{AssetIds, PosterizarrFetchResult, PosterizarrImageFetcher};
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
     PersonInfo, RemoteImageResult, shared_http_client,
@@ -89,6 +90,7 @@ static GLOBAL_SCRAPE_SINGLE_FLIGHT: LazyLock<ScrapeSingleFlight> =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScrapeOutcome {
     Updated {
+        posterizarr_dispatch_needed: bool,
         tmdb_collection_id: Option<String>,
         tmdb_collection_name: Option<String>,
     },
@@ -162,7 +164,12 @@ pub fn entity_metadata_is_complete(
     let wants_remote_primary = has_image_providers
         && options.image_limit("Primary") > 0
         && (!options.image_fetchers_configured || !options.image_fetcher_order.is_empty());
-    if wants_remote_primary && !row.r#type.eq_ignore_ascii_case("Episode") {
+    let wants_titlecard = options.image_fetchers_configured
+        && options
+            .image_fetcher_order
+            .iter()
+            .any(|name| fetcher_matches("Posterizarr", name));
+    if wants_remote_primary && (wants_titlecard || !row.r#type.eq_ignore_ascii_case("Episode")) {
         let has_primary = row
             .image_tags
             .get("Primary")
@@ -179,7 +186,7 @@ pub fn entity_metadata_is_complete(
         || options
             .metadata_fetcher_order
             .iter()
-            .any(|name| source_name_matches("TheTvDb", name));
+            .any(|name| fetcher_matches("TheTvDb", name));
     if tvdb_available && tvdb_enabled && row.r#type.eq_ignore_ascii_case("Movie") {
         let has_tvdb = provider_obj.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("Tvdb") && v.as_str().is_some_and(|id| !id.trim().is_empty())
@@ -256,6 +263,7 @@ pub struct ImageOptionConfig {
 /// 刮削选项，从媒体库 LibraryOptions 读取
 #[derive(Debug, Clone, Default)]
 pub struct ScrapeOptions {
+    pub library_name: Option<String>,
     /// 是否读取本地元数据（NFO reader）。Emby 默认启用；可由媒体库配置禁用。
     pub read_local_metadata: bool,
     /// 是否将元数据写入 NFO 文件（SaveLocalMetadata）
@@ -315,9 +323,18 @@ impl ScrapeOptions {
         let (metadata_fetcher_order, metadata_fetchers_configured) = type_options
             .map(|opts| configured_fetcher_order(opts, "MetadataFetcherOrder", "MetadataFetchers"))
             .unwrap_or_default();
-        let (image_fetcher_order, image_fetchers_configured) = type_options
+        let (mut image_fetcher_order, image_fetchers_configured) = type_options
             .map(|opts| configured_fetcher_order(opts, "ImageFetcherOrder", "ImageFetchers"))
             .unwrap_or_default();
+        // Other providers historically inherit the first TypeOptions entry.
+        // Never infer a Posterizarr opt-in from a different item type.
+        if !type_options.is_some_and(|entry| {
+            entry["Type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case(item_type))
+        }) {
+            image_fetcher_order.retain(|name| !fetcher_matches("Posterizarr", name));
+        }
         let image_options = type_options
             .and_then(|opts| opts.get("ImageOptions"))
             .and_then(serde_json::Value::as_array)
@@ -375,6 +392,7 @@ impl ScrapeOptions {
             .clamp(1, 50);
 
         Self {
+            library_name: None,
             read_local_metadata: nfo_reader_enabled,
             save_local_metadata: lib_opts
                 .get("SaveLocalMetadata")
@@ -433,6 +451,17 @@ impl ScrapeOptions {
         }
         0
     }
+}
+
+pub fn posterizarr_enabled(lib: &serde_json::Value, item_type: &str) -> bool {
+    matching_type_options(lib, item_type).is_some_and(|entry| {
+        entry["Type"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case(item_type))
+            && string_array(entry, "ImageFetchers")
+                .iter()
+                .any(|f| fetcher_matches("Posterizarr", f))
+    })
 }
 
 pub fn matching_type_options<'a>(
@@ -510,6 +539,7 @@ pub struct ScrapeSource<'a> {
 /// `AppState` rate limiters and TVDB token cache.
 #[derive(Clone, Default)]
 pub struct ProviderBundle {
+    pub posterizarr: Option<Arc<PosterizarrImageFetcher>>,
     pub tmdb: Option<Arc<crate::tmdb::TmdbProvider>>,
     pub tvdb: Option<Arc<crate::tvdb::TvdbProvider>>,
     pub fanart: Option<Arc<crate::fanart::FanartProvider>>,
@@ -545,7 +575,21 @@ impl ProviderBundle {
                         .with_shared_rate_limiter(state.fanart_rate_limiter.clone()),
                 )
             });
-        Self { tmdb, tvdb, fanart }
+        let posterizarr = rt
+            .posterizarr
+            .enabled
+            .then(|| PosterizarrImageFetcher::new(rt.posterizarr.clone()).map(Arc::new))
+            .transpose()
+            .unwrap_or_else(|_| {
+                warn!("Cannot initialize Posterizarr");
+                None
+            });
+        Self {
+            tmdb,
+            tvdb,
+            fanart,
+            posterizarr,
+        }
     }
 
     /// Bind cancellation to this job without changing other users of the same
@@ -556,6 +600,9 @@ impl ProviderBundle {
         }
         if let Some(tvdb) = &mut self.tvdb {
             Arc::make_mut(tvdb).http.cancel_rx = Some(cancel_rx.clone());
+        }
+        if let Some(fetcher) = &mut self.posterizarr {
+            Arc::make_mut(fetcher).cancel_rx = Some(cancel_rx.clone());
         }
         if let Some(fanart) = &mut self.fanart {
             Arc::make_mut(fanart).http.cancel_rx = Some(cancel_rx);
@@ -584,6 +631,13 @@ impl ProviderBundle {
                 name: "FanArt",
                 priority: 3,
                 provider: fanart.as_ref(),
+            });
+        }
+        if let Some(fetcher) = &self.posterizarr {
+            sources.push(ScrapeSource {
+                name: "Posterizarr",
+                priority: fetcher.priority(),
+                provider: fetcher.as_ref(),
             });
         }
         sources
@@ -1161,6 +1215,7 @@ impl ScrapeSession<'_> {
         year: Option<i32>,
         identity: &mut IdentityResolution,
         results: &mut Vec<(u32, MetadataResult)>,
+        image_providers: &[&ScrapeSource<'_>],
     ) -> anyhow::Result<Option<ScrapeOutcome>> {
         if self.options.force_title_search {
             emby_db::repo::items::reset_provider_identity_for_version(self.pool, self.item_id)
@@ -1218,9 +1273,56 @@ impl ScrapeSession<'_> {
             results.push((priority, detail));
         }
         if results.is_empty() {
+            if !identity.replace_stored
+                && !self.options.force_title_search
+                && image_providers
+                    .iter()
+                    .any(|s| s.provider.posterizarr().is_some())
+            {
+                return self
+                    .images_only(image_providers, last_error)
+                    .await
+                    .map(Some);
+            }
             return self.no_metadata(last_error).await.map(Some);
         }
         Ok(None)
+    }
+
+    async fn images_only(
+        &self,
+        providers: &[&ScrapeSource<'_>],
+        last_error: Option<String>,
+    ) -> anyhow::Result<ScrapeOutcome> {
+        let merged = MetadataResult {
+            provider_ids: provider_ids_json_to_map(&self.row.provider_ids),
+            ..Default::default()
+        };
+        let language = self
+            .options
+            .preferred_image_language
+            .as_deref()
+            .unwrap_or(self.lang);
+        let result = refresh_artwork(
+            self,
+            self.item_id,
+            self.row.entity_id,
+            providers,
+            language,
+            &merged,
+        )
+        .await?;
+        if !result.changed && !result.dispatch {
+            return match last_error {
+                Some(error) => Err(anyhow::anyhow!(error)),
+                None => Ok(ScrapeOutcome::NoMatch),
+            };
+        }
+        Ok(ScrapeOutcome::Updated {
+            tmdb_collection_id: None,
+            tmdb_collection_name: None,
+            posterizarr_dispatch_needed: result.dispatch,
+        })
     }
 
     async fn no_metadata(
@@ -1243,6 +1345,7 @@ impl ScrapeSession<'_> {
         info!("Imported local images for '{}'", name);
         Ok(ScrapeOutcome::Updated {
             tmdb_collection_id: None,
+            posterizarr_dispatch_needed: false,
             tmdb_collection_name: None,
         })
     }
@@ -1315,16 +1418,13 @@ pub async fn scrape_item_full(
     let local_nfo = LocalNfo::prepare(media_path, nfo_path, item_type, options).await;
     let mut all_results: Vec<_> = local_nfo.metadata.into_iter().map(|nfo| (0, nfo)).collect();
 
-    let ordered_providers = order_sources(
+    let mut ordered_providers = order_sources(
         providers,
         &options.metadata_fetcher_order,
         !options.metadata_fetchers_configured,
     );
-    let image_providers = order_sources(
-        providers,
-        &options.image_fetcher_order,
-        !options.image_fetchers_configured,
-    );
+    ordered_providers.retain(|s| s.provider.posterizarr().is_none());
+    let image_providers = ordered_images(providers, options);
     let has_image_providers = !image_providers.is_empty();
     let tvdb_available = ordered_providers
         .iter()
@@ -1372,7 +1472,13 @@ pub async fn scrape_item_full(
         return Ok(outcome);
     }
     if let Some(outcome) = session
-        .resolve_providers(&ordered_providers, year, &mut identity, &mut all_results)
+        .resolve_providers(
+            &ordered_providers,
+            year,
+            &mut identity,
+            &mut all_results,
+            &image_providers,
+        )
         .await?
     {
         return Ok(outcome);
@@ -1446,7 +1552,7 @@ async fn persist_scrape(
         );
         return Ok(ScrapeOutcome::SkippedLocked);
     }
-    refresh_artwork(
+    let artwork = refresh_artwork(
         session,
         item_id,
         existing_row.entity_id,
@@ -1480,7 +1586,14 @@ async fn persist_scrape(
     // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
     save_local_nfo(nfo_write_path, merged, item_type).await;
 
-    Ok(finish_collection(session, existing_row.library_id, image_lang, update).await)
+    Ok(finish_collection(
+        session,
+        existing_row.library_id,
+        image_lang,
+        update,
+        artwork.dispatch,
+    )
+    .await)
 }
 
 async fn finish_collection(
@@ -1488,6 +1601,7 @@ async fn finish_collection(
     library_id: i64,
     image_lang: &str,
     update: MediaItemUpdate,
+    posterizarr_dispatch_needed: bool,
 ) -> ScrapeOutcome {
     let pool = session.pool;
     let options = session.options;
@@ -1520,6 +1634,7 @@ async fn finish_collection(
 
     ScrapeOutcome::Updated {
         tmdb_collection_id: touched_collection_id,
+        posterizarr_dispatch_needed,
         tmdb_collection_name: touched_collection_name,
     }
 }
@@ -1563,6 +1678,50 @@ async fn refresh_related_metadata(
     Ok(())
 }
 
+fn dispatch_on_miss(kind: &str, replace_images: bool) -> bool {
+    kind == "Primary" || (replace_images && kind == "Backdrop")
+}
+
+struct ArtworkResult {
+    changed: bool,
+    dispatch: bool,
+}
+
+async fn asset_ids(
+    session: &ScrapeSession<'_>,
+    merged: &MetadataResult,
+) -> anyhow::Result<AssetIds> {
+    let row = session.row;
+    let (season, episode) = match session.media_type {
+        MediaType::Episode => (row.parent_index_number, row.index_number),
+        MediaType::Season => (row.index_number, None),
+        _ => (None, None),
+    };
+    let parent;
+    let ids = if matches!(session.media_type, MediaType::Season | MediaType::Episode) {
+        let Some(series) = row.series_id else {
+            return Ok(AssetIds::default());
+        };
+        let value =
+            emby_db::repo::items::get_provider_ids_for_version(session.pool, series).await?;
+        parent = provider_ids_json_to_map(&value.unwrap_or_default());
+        &parent
+    } else {
+        &merged.provider_ids
+    };
+    let number = |name: &str| {
+        ids.get(name)
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+    };
+    Ok(AssetIds {
+        tmdb: number("Tmdb"),
+        tvdb: number("Tvdb"),
+        season,
+        episode,
+    })
+}
+
 async fn refresh_artwork(
     session: &ScrapeSession<'_>,
     item_id: i64,
@@ -1570,7 +1729,7 @@ async fn refresh_artwork(
     image_providers: &[&ScrapeSource<'_>],
     image_lang: &str,
     merged: &MetadataResult,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ArtworkResult> {
     let pool = session.pool;
     let media_type = session.media_type;
     let options = session.options;
@@ -1582,7 +1741,12 @@ async fn refresh_artwork(
     } else {
         session.load_local_artwork(item_id).await?
     };
+    let mut result = ArtworkResult {
+        changed: local.added,
+        dispatch: false,
+    };
     let mut artwork = ArtworkRefresh {
+        changed: false,
         tags: local.tags,
         backdrops: local.backdrops,
         downloaded: HashSet::new(),
@@ -1593,6 +1757,10 @@ async fn refresh_artwork(
     for src in image_providers {
         if image_requirements_satisfied(&artwork.tags, &artwork.backdrops, options) {
             break;
+        }
+        if let Some(fetcher) = src.provider.posterizarr() {
+            result.dispatch |= artwork.fill_posterizarr(session, fetcher, merged).await?;
+            continue;
         }
         let Some(ext_id) = image_external_id(pool, item_id, media_type, src.name, merged).await?
         else {
@@ -1612,10 +1780,13 @@ async fn refresh_artwork(
         artwork.fill(session, &images, image_lang).await;
     }
 
-    artwork.commit(pool, session.cache_dir).await
+    result.changed |= artwork.changed;
+    artwork.commit(pool, session.cache_dir).await?;
+    Ok(result)
 }
 
 struct ArtworkRefresh {
+    changed: bool,
     tags: HashMap<String, String>,
     backdrops: Vec<String>,
     downloaded: HashSet<String>,
@@ -1625,6 +1796,73 @@ struct ArtworkRefresh {
 }
 
 impl ArtworkRefresh {
+    async fn fill_posterizarr(
+        &mut self,
+        session: &ScrapeSession<'_>,
+        fetcher: &PosterizarrImageFetcher,
+        merged: &MetadataResult,
+    ) -> anyhow::Result<bool> {
+        let opts = session.options;
+        let primary = opts.image_limit("Primary") > 0 && !self.tags.contains_key("Primary");
+        let backdrop = opts.image_limit("Backdrop") > 0
+            && self.backdrops.is_empty()
+            && matches!(session.media_type, MediaType::Movie | MediaType::Series);
+        if !primary && !backdrop {
+            return Ok(false);
+        }
+        let ids = asset_ids(session, merged).await?;
+        let mut dispatch = false;
+        for (kind, wanted) in [("Primary", primary), ("Backdrop", backdrop)] {
+            if !wanted {
+                continue;
+            }
+            match fetcher
+                .fetch_existing_asset(session.media_type, kind, &ids, opts.library_name.as_deref())
+                .await
+            {
+                PosterizarrFetchResult::Miss => {
+                    dispatch |= dispatch_on_miss(kind, opts.replace_images)
+                }
+                PosterizarrFetchResult::Error(error) => {
+                    debug!(%error, kind, "Posterizarr unavailable")
+                }
+                PosterizarrFetchResult::Hit {
+                    bytes,
+                    content_type,
+                } => {
+                    self.store_asset(session, kind, &bytes, content_type).await;
+                }
+            }
+        }
+        Ok(dispatch)
+    }
+
+    async fn store_asset(
+        &mut self,
+        session: &ScrapeSession<'_>,
+        kind: &str,
+        bytes: &[u8],
+        content_type: &str,
+    ) {
+        let Ok((width, height)) = crate::images::read_image_dimensions_with_limits(bytes) else {
+            warn!(kind, "Posterizarr returned invalid image dimensions");
+            return;
+        };
+        if width < session.options.image_min_width(kind) {
+            return;
+        }
+        let Ok(mut stored) =
+            crate::images::store_image_blob(session.cache_dir, bytes, Some(content_type), None)
+                .await
+        else {
+            warn!(kind, "Cannot store Posterizarr image");
+            return;
+        };
+        stored.width = Some(width);
+        stored.height = Some(height);
+        self.record(session, kind, stored, None).await;
+    }
+
     async fn commit(self, pool: &PgPool, cache_dir: &Path) -> anyhow::Result<()> {
         if self.staged.is_empty() {
             return Ok(());
@@ -1684,6 +1922,16 @@ impl ArtworkRefresh {
                 return;
             }
         };
+        self.record(session, kind, stored, Some(image)).await;
+    }
+
+    async fn record(
+        &mut self,
+        session: &ScrapeSession<'_>,
+        kind: &str,
+        stored: StoredImageBlob,
+        image: Option<&RemoteImageResult>,
+    ) {
         let backdrop = kind == "Backdrop";
         if backdrop && self.backdrops.contains(&stored.tag) {
             return;
@@ -1699,6 +1947,7 @@ impl ArtworkRefresh {
         {
             return;
         }
+        self.changed = true;
         if backdrop {
             self.backdrops.push(stored.tag);
         } else {
@@ -1712,7 +1961,7 @@ impl ArtworkRefresh {
         kind: &str,
         index: i32,
         stored: &StoredImageBlob,
-        remote: &RemoteImageResult,
+        remote: Option<&RemoteImageResult>,
     ) -> bool {
         let options = session.options;
         if options.save_artwork_into_media_folders {
@@ -1739,8 +1988,12 @@ impl ArtworkRefresh {
             index,
             &stored.path,
             &stored.tag,
-            stored.width.or(remote.width),
-            stored.height.or(remote.height),
+            stored
+                .width
+                .or_else(|| remote.and_then(|image| image.width)),
+            stored
+                .height
+                .or_else(|| remote.and_then(|image| image.height)),
         )
         .await
         {
@@ -2113,6 +2366,21 @@ fn person_external_urls(provider_ids: &HashMap<String, String>) -> serde_json::V
     serde_json::to_value(urls).unwrap_or_else(|_| serde_json::json!([]))
 }
 
+fn ordered_images<'a>(
+    providers: &'a [ScrapeSource<'a>],
+    options: &ScrapeOptions,
+) -> Vec<&'a ScrapeSource<'a>> {
+    let mut sources = order_sources(
+        providers,
+        &options.image_fetcher_order,
+        !options.image_fetchers_configured,
+    );
+    if !options.image_fetchers_configured {
+        sources.retain(|item| !fetcher_matches("Posterizarr", item.name));
+    }
+    sources
+}
+
 fn order_sources<'a>(
     providers: &'a [ScrapeSource<'a>],
     fetcher_order: &[String],
@@ -2127,7 +2395,7 @@ fn order_sources<'a>(
         .filter_map(|fetcher_name| {
             providers
                 .iter()
-                .find(|p| source_name_matches(p.name, fetcher_name))
+                .find(|p| fetcher_matches(p.name, fetcher_name))
         })
         .collect()
 }
@@ -2219,7 +2487,7 @@ fn remote_episode_catalog_entry(entry: EpisodeCatalogEntry) -> RemoteEpisodeCata
     }
 }
 
-fn source_name_matches(provider_name: &str, configured_name: &str) -> bool {
+fn fetcher_matches(provider_name: &str, configured_name: &str) -> bool {
     provider_name.eq_ignore_ascii_case(configured_name)
         || provider_name == "TheMovieDb" && configured_name.eq_ignore_ascii_case("TheMovieDb")
         || provider_name == "TheTvDb"
@@ -3707,11 +3975,11 @@ mod tests {
             format: "jpg".into(),
             already_existed: false,
         };
-        let staged = super::stage_image("Primary", 0, &stored, &remote);
+        let staged = super::stage_image("Primary", 0, &stored, Some(&remote));
         assert_eq!((staged.width, staged.height), (Some(600), Some(900)));
 
         stored.height = None;
-        let staged = super::stage_image("Primary", 0, &stored, &remote);
+        let staged = super::stage_image("Primary", 0, &stored, Some(&remote));
         assert_eq!((staged.width, staged.height), (Some(600), Some(1500)));
     }
 
@@ -3929,6 +4197,44 @@ mod tests {
     }
 
     #[test]
+    fn background_misses_only_dispatch_for_explicit_replacement() {
+        assert!(super::dispatch_on_miss("Primary", false));
+        assert!(super::dispatch_on_miss("Primary", true));
+        assert!(!super::dispatch_on_miss("Backdrop", false));
+        assert!(super::dispatch_on_miss("Backdrop", true));
+        assert!(!super::dispatch_on_miss("Thumb", true));
+    }
+
+    #[test]
+    fn posterizarr_is_explicit_and_preserves_order() {
+        let stub = TestProvider("Stub");
+        let providers = ["TheMovieDb", "Posterizarr", "FanArt"].map(|name| ScrapeSource {
+            name,
+            priority: 1,
+            provider: &stub,
+        });
+        for order in [
+            vec!["Posterizarr", "FanArt", "TheMovieDb"],
+            vec!["FanArt", "Posterizarr"],
+            vec!["Posterizarr"],
+        ] {
+            let lib =
+                serde_json::json!({"TypeOptions": [{"Type": "Movie", "ImageFetchers": order}]});
+            let opts = ScrapeOptions::from_library_options(&lib, "Movie");
+            let names = super::ordered_images(&providers, &opts)
+                .iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>();
+            assert_eq!(names, order);
+            let other = ScrapeOptions::from_library_options(&lib, "Episode");
+            assert!(!other.image_fetcher_order.iter().any(|s| s == "Posterizarr"));
+        }
+        let defaults = super::ordered_images(&providers, &ScrapeOptions::default());
+        assert_eq!(defaults.len(), 2);
+        assert!(defaults.iter().all(|s| s.name != "Posterizarr"));
+    }
+
+    #[test]
     fn configured_fetcher_order_controls_metadata_merge_priority() {
         let configured = ScrapeOptions {
             metadata_fetchers_configured: true,
@@ -3961,10 +4267,14 @@ fn stage_image(
     image_type: &str,
     image_index: i32,
     stored: &StoredImageBlob,
-    remote: &RemoteImageResult,
+    remote: Option<&RemoteImageResult>,
 ) -> StagedImage {
-    let width = stored.width.or(remote.width);
-    let height = stored.height.or(remote.height);
+    let width = stored
+        .width
+        .or_else(|| remote.and_then(|image| image.width));
+    let height = stored
+        .height
+        .or_else(|| remote.and_then(|image| image.height));
     StagedImage {
         image_type: image_type.to_owned(),
         image_index,
@@ -4319,7 +4629,13 @@ mod decoupling_unit_tests {
             IdentityResolution::new(&row.provider_ids, None, None, "Movie", &options);
         let mut results = Vec::new();
         let outcome = session
-            .resolve_providers(&[&tvdb, &tmdb], Some(2010), &mut identity, &mut results)
+            .resolve_providers(
+                &[&tvdb, &tmdb],
+                Some(2010),
+                &mut identity,
+                &mut results,
+                &[],
+            )
             .await?;
         assert!(outcome.is_none());
         assert_eq!(results.len(), 1);

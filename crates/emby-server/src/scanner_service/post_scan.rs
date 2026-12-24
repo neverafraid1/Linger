@@ -309,6 +309,7 @@ impl PostScan {
             .as_deref()
             .or_else(|| stored_row.path.as_deref().map(Path::new));
         let mut scrape_opts = scrape_options_for_item(&self.scan.opts, item_type);
+        scrape_opts.library_name = Some(self.scan.lib.name.clone());
         scrape_opts.force_title_search = queued.force_title_search;
         scrape_opts.defer_collection_sync =
             defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
@@ -322,7 +323,7 @@ impl PostScan {
         else {
             return;
         };
-        match emby_metadata::scraper::scrape_item_full(
+        let result = emby_metadata::scraper::scrape_item_full(
             &state.db,
             item_id,
             name,
@@ -337,11 +338,21 @@ impl PostScan {
             self.scan.proxy_url.as_deref(),
             &scrape_opts,
         )
-        .await
-        {
+        .await;
+        if let Ok(outcome) = &result {
+            emby_app::posterizarr::dispatcher::emit_for_outcome(
+                state,
+                item_id,
+                outcome,
+                scrape_opts.replace_images,
+            )
+            .await;
+        }
+        match result {
             Ok(emby_metadata::scraper::ScrapeOutcome::Updated {
                 tmdb_collection_id,
                 tmdb_collection_name,
+                ..
             }) => {
                 self.metadata_updated.store(true, Ordering::Relaxed);
                 if let Some(collection_id) = tmdb_collection_id.filter(|_| {

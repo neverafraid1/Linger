@@ -45,6 +45,7 @@ mod resilience_test;
 mod clouddrive_test;
 // Direct-play and download redirects
 mod direct_link_test;
+mod posterizarr_test;
 // Emby-compatible Webhooks & Notifications
 mod webhooks_test;
 // Trakt & DuckLog bidirectional watch-tracking integration

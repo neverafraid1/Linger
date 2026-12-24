@@ -2018,10 +2018,13 @@ fn provider(name: &str, default_enabled: bool, features: Vec<&str>) -> serde_jso
 fn available_type_option(
     item_type: &str,
     metadata_fetchers: Vec<serde_json::Value>,
-    image_fetchers: Vec<serde_json::Value>,
+    mut image_fetchers: Vec<serde_json::Value>,
     supported_images: Vec<&str>,
     default_image_options: Vec<serde_json::Value>,
 ) -> serde_json::Value {
+    if matches!(item_type, "Movie" | "Series" | "Season" | "Episode") {
+        image_fetchers.push(provider("Posterizarr", false, vec![]));
+    }
     serde_json::json!({
         "Type": item_type,
         "MetadataFetchers": metadata_fetchers,

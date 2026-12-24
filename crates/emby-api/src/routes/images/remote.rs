@@ -23,6 +23,11 @@ async fn save_uploaded_image(
     )
     .await?;
     clear_taxonomy_auto_image(state, owner.storage_type, owner.storage_id, image_type).await?;
+    if owner.storage_type == "Entity"
+        && let Some(item_id) = parse_media_id(id)
+    {
+        state.broadcast_image_change(item_id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -44,6 +49,11 @@ async fn delete_owned_image(
     )
     .await?;
     clear_taxonomy_auto_image(state, owner.storage_type, owner.storage_id, image_type).await?;
+    if owner.storage_type == "Entity"
+        && let Some(item_id) = parse_media_id(id)
+    {
+        state.broadcast_image_change(item_id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -110,6 +110,7 @@ async fn persist_background_updates(
 
 /// A running test application instance.
 pub struct TestApp {
+    pub(crate) state: ApiState,
     /// Base URL of the test server (e.g. "http://127.0.0.1:54321")
     pub base_url: String,
     /// HTTP client pre-configured for this test app
@@ -319,7 +320,7 @@ impl TestApp {
                 emby_api::scrobble::start_scrobble_dispatcher(app_state, scrobble, rx, shutdown_rx);
             shutdown_tx
         });
-        let service = build_service(api_state);
+        let service = build_service(api_state.clone());
 
         // Bind to a random OS-assigned port
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -344,6 +345,7 @@ impl TestApp {
 
         Self {
             base_url,
+            state: api_state,
             client,
             _fs_event_rx: fs_event_rx,
             _webhook_shutdown_tx: webhook_shutdown_tx,

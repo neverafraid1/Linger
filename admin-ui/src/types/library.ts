@@ -238,7 +238,7 @@ export const METADATA_FETCHERS: Record<string, Record<string, string[]>> = {
   },
 }
 
-export const IMAGE_FETCHERS: Record<string, Record<string, string[]>> = {
+export const DEFAULT_IMAGE_FETCHERS: Record<string, Record<string, string[]>> = {
   movies: {
     Movie: ['TheMovieDb', 'FanArt', 'TheTVDB'],
   },
@@ -249,12 +249,22 @@ export const IMAGE_FETCHERS: Record<string, Record<string, string[]>> = {
   },
 }
 
+export const AVAILABLE_IMAGE_FETCHERS: Record<string, Record<string, string[]>> = Object.fromEntries(
+  Object.entries(DEFAULT_IMAGE_FETCHERS).map(([collection, types]) => [
+    collection,
+    Object.fromEntries(Object.entries(types).map(([type, providers]) => [
+      type,
+      [...providers, 'Posterizarr'],
+    ])),
+  ]),
+)
+
 function defaultTypeOptions(collection: string): TypeOption[] {
   return Object.entries(METADATA_FETCHERS[collection]).map(([type, fetchers]) => ({
     Type: type,
     MetadataFetchers: [...fetchers],
     MetadataFetcherOrder: [],
-    ImageFetchers: [...IMAGE_FETCHERS[collection][type]],
+    ImageFetchers: [...DEFAULT_IMAGE_FETCHERS[collection][type]],
     ImageFetcherOrder: [],
     ImageOptions: [],
   }))

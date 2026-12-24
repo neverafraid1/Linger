@@ -9,6 +9,7 @@ pub mod direct_link;
 pub mod enhancements;
 pub mod import_emby;
 pub mod playback_stats;
+pub mod posterizarr;
 pub mod scrobble;
 pub mod webhooks_and_metadata;
 
@@ -18,6 +19,7 @@ pub use direct_link::*;
 pub use enhancements::*;
 pub use import_emby::*;
 pub use playback_stats::*;
+pub use posterizarr::*;
 pub use scrobble::*;
 pub use webhooks_and_metadata::*;
 
@@ -128,6 +130,12 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         DirectLinkTestResult,
         DirectLinkLogEntry,
         DirectLinkCacheClearResult,
+        PosterizarrWsStatus,
+        PosterizarrConfigView,
+        UpdatePosterizarrConfigPayload,
+        PosterizarrTestRequest,
+        PosterizarrTestResult,
+        PosterizarrLogEntry,
         EnhancementsPayload,
         UpdateEnhancementsRequest,
         BackgroundTriggerResponse,

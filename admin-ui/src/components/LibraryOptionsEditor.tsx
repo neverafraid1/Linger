@@ -4,7 +4,7 @@ import { api, type LocalizationCountry, type LocalizationOption } from '../api'
 import {
   AUTO_REFRESH_INTERVAL_OPTIONS,
   DEFAULT_IMAGE_OPTIONS_BY_TYPE,
-  IMAGE_FETCHERS,
+  AVAILABLE_IMAGE_FETCHERS,
   IMAGE_LANGUAGE_OPTIONS,
   IMAGE_TYPE_LABELS,
   LOCAL_METADATA_READERS,
@@ -444,7 +444,7 @@ export default function LibraryOptionsEditor({
 
               {mediaTypes.map(type => {
                 const option = getTypeOption(type)
-                const imageProviders = IMAGE_FETCHERS[collectionType]?.[type] || []
+                const imageProviders = AVAILABLE_IMAGE_FETCHERS[collectionType]?.[type] || []
                 const label = type === 'Movie' ? '电影' : type === 'Series' ? '剧集' : type === 'Season' ? '季' : '单集'
                 const enabledImages = resolveEnabledProviders(option.ImageFetchers, option.ImageFetcherOrder)
                 return (

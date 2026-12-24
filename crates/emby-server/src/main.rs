@@ -217,6 +217,17 @@ async fn initialize_storage(
     (pool, settings)
 }
 
+async fn initialize_posterizarr(state: &ApiState, settings_loaded: bool, raw: Option<&str>) {
+    if state
+        .posterizarr
+        .load_persisted(state, settings_loaded, raw)
+        .await
+        .is_err()
+    {
+        warn!("Posterizarr disabled until settings reload succeeds");
+    }
+}
+
 fn initialize_direct_link(service: &DirectLinkService, settings_loaded: bool, raw: Option<&str>) {
     if !settings_loaded {
         service.mark_load_failed(DirectLinkLoadFailure::DatabaseUnavailable);
@@ -374,6 +385,7 @@ async fn main() {
     let (fs_event_tx, fs_event_rx) = mpsc::channel::<FsEvent>(DEFAULT_FS_WATCHER_CHANNEL_BUFFER);
     let (library_scan_tx, library_scan_rx) = mpsc::channel::<LibraryScanRequest>(8);
     let (webhook_tx, webhook_rx) = mpsc::channel::<emby_core::webhook::WebhookEvent>(1024);
+    let (poster_tx, poster_rx) = mpsc::channel(2048);
     let (scrobble_tx, scrobble_rx) = mpsc::channel::<emby_core::scrobble::ScrobbleEvent>(512);
     let playback_reporting_queue = emby_core::playback_reporting::PlaybackReportingQueue::default();
     let (app_state, activity_rx, playback_progress_rx) = AppState::new(
@@ -385,6 +397,7 @@ async fn main() {
     let app_state = app_state
         .with_log_broadcast(log_broadcast_tx)
         .with_webhook_sender(webhook_tx)
+        .with_posterizarr_dispatch(poster_tx)
         .with_scrobble_sender(scrobble_tx)
         .with_playback_reporting_queue(playback_reporting_queue.clone());
     let item_detail_cache_limit = settings
@@ -481,6 +494,14 @@ async fn main() {
         settings_loaded,
         settings.get(DIRECT_LINK_SETTING_KEY).map(String::as_str),
     );
+    initialize_posterizarr(
+        &api_state,
+        settings_loaded,
+        settings
+            .get(emby_app::posterizarr::POSTERIZARR_SETTING_KEY)
+            .map(String::as_str),
+    )
+    .await;
     let image_render_concurrency = settings
         .get("image_render_concurrency")
         .and_then(|value| value.parse::<usize>().ok())
@@ -619,11 +640,24 @@ async fn main() {
         playback_reporting_queue,
         worker_shutdown_rx.clone(),
     );
+    let poster_dispatch = tokio::spawn(emby_app::posterizarr::dispatcher::run(
+        app_state.clone(),
+        api_state.posterizarr.clone(),
+        poster_rx,
+        worker_shutdown_rx.clone(),
+    ));
+    let poster_sync = tokio::spawn(emby_app::posterizarr::ws_sync::run(
+        app_state.clone(),
+        api_state.posterizarr.clone(),
+        worker_shutdown_rx.clone(),
+    ));
     let flush_handles = [
         ("deleted_media_refresher", deleted_media_handle),
         ("activity_updater", activity_handle),
         ("playback_progress_updater", progress_handle),
         ("webhook_dispatcher", webhook_handle),
+        ("posterizarr_dispatcher", poster_dispatch),
+        ("posterizarr_sync", poster_sync),
         ("scrobble_dispatcher", scrobble_handle),
         ("playback_reporting_worker", playback_reporting_handle),
     ];

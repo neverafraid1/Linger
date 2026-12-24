@@ -467,10 +467,12 @@ pub(super) async fn apply_search_result(
         .and_then(|v| v.as_i64())
         .and_then(|year| i32::try_from(year).ok())
         .or(row.production_year);
-    let lib_opts = item_library_options(&state.db, item_id).await?;
-    let provider_cfg = metadata_provider_config(&state, &lib_opts).await;
+    let (lib_opts, provider_cfg) = refresh_library_config(&state, row.library_id).await?;
     let mut scrape_opts = scrape_options_from_library_options(&lib_opts, &item_type);
     scrape_opts.read_local_metadata = false;
+    scrape_opts
+        .library_name
+        .clone_from(&provider_cfg.library_name);
     scrape_opts.replace_metadata = true;
     scrape_opts.replace_images = q.replace_all_images.unwrap_or(false);
     let metadata_scrape_gate = Arc::clone(&state.metadata_scrape_gate);
@@ -507,7 +509,14 @@ pub(super) async fn apply_search_result(
                 tracing::warn!("Apply search result failed: {e}");
                 broadcast_refresh_failure(&cache_state, item_id, &e);
             }
-            Ok(_) => {
+            Ok(outcome) => {
+                emby_app::posterizarr::dispatcher::emit_for_outcome(
+                    &cache_state,
+                    item_id,
+                    &outcome,
+                    scrape_opts.replace_images,
+                )
+                .await;
                 // When re-identifying a Series, propagate the new identity down
                 // to its Seasons and Episodes so their titles, overviews, and
                 // artwork match the newly identified show.
@@ -522,6 +531,9 @@ pub(super) async fn apply_search_result(
                     }
                     let mut child_opts =
                         scrape_options_from_library_options(&lib_opts, &child.r#type);
+                    child_opts
+                        .library_name
+                        .clone_from(&provider_cfg.library_name);
                     child_opts.read_local_metadata = false;
                     child_opts.replace_metadata = true;
                     child_opts.replace_images = scrape_opts.replace_images;
@@ -543,7 +555,16 @@ pub(super) async fn apply_search_result(
                     )
                     .await
                     {
-                        Ok(_) => updated_ids.push(child.id.to_string()),
+                        Ok(outcome) => {
+                            emby_app::posterizarr::dispatcher::emit_for_outcome(
+                                &cache_state,
+                                child.id,
+                                &outcome,
+                                child_opts.replace_images,
+                            )
+                            .await;
+                            updated_ids.push(child.id.to_string());
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 series_id = %item_id,

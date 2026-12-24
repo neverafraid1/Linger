@@ -91,6 +91,17 @@ fn validate_image_header_source_len(len: u64) -> Result<(), image::ImageError> {
 }
 
 fn read_image_dimensions(mut reader: impl BufRead + Seek) -> Result<(u32, u32), image::ImageError> {
+    // GIF dimensions live in the logical screen descriptor, before any frames.
+    let header = reader.fill_buf()?;
+    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        if header.len() < 13 {
+            return Err(invalid_image_data("truncated GIF header"));
+        }
+        return validate_image_dimensions(
+            u32::from(u16::from_le_bytes([header[6], header[7]])),
+            u32::from(u16::from_le_bytes([header[8], header[9]])),
+        );
+    }
     if let Some(dimensions) = read_jpeg_dimensions_bounded(&mut reader)? {
         return Ok(dimensions);
     }
@@ -597,6 +608,16 @@ mod tests {
             "reusing a stale blob must refresh mtime so the daily orphan pruner grace window protects it"
         );
         tokio::fs::remove_dir_all(cache_dir).await.unwrap();
+    }
+
+    #[test]
+    fn gif_header_requires_complete_descriptor_and_bounded_size() {
+        assert_eq!(
+            read_image_dimensions_with_limits(b"GIF89a\x02\x00\x03\x00\x80\x00\x00").ok(),
+            Some((2, 3))
+        );
+        assert!(read_image_dimensions_with_limits(b"GIF89a\x02").is_err());
+        assert!(read_image_dimensions_with_limits(b"GIF87a\xff\xff\x03\x00\x80\x00\x00").is_err());
     }
 
     #[test]
