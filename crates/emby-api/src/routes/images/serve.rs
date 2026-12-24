@@ -1,4 +1,6 @@
 use super::*;
+use crate::media_io::{LocalFileProbe, probe_local_file};
+use emby_db::models::ImageRow;
 
 pub(super) async fn list_item_images(
     State(state): State<ApiState>,
@@ -14,49 +16,10 @@ pub(super) async fn list_item_images(
         return list_person_images(&state, auth.user_id, &id).await;
     }
     let owner = require_image_owner_access(&state, auth.user_id, request_id).await?;
-    let rows = emby_db::repo::images::list_owner_images_ordered(
-        &state.db,
-        owner.storage_type,
-        owner.storage_id,
-    )
-    .await?;
-
+    let rows = listed_owner_images(&state, owner).await?;
     let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        match tokio::fs::metadata(&row.path).await {
-            Ok(metadata) if metadata.is_file() => {
-                let mut item = serde_json::Map::new();
-                let includes_index = image_info_includes_index(&row.image_type);
-                item.insert("ImageType".into(), Value::String(row.image_type.clone()));
-                if includes_index {
-                    item.insert("ImageIndex".into(), json!(row.image_index));
-                }
-                item.insert("Path".into(), Value::String(row.path.clone()));
-                if let Some(filename) = local_image_filename(&row.path) {
-                    item.insert("Filename".into(), Value::String(filename));
-                }
-                if let Some((width, height)) = image_info_dimensions(&row).await {
-                    item.insert("Height".into(), json!(height));
-                    item.insert("Width".into(), json!(width));
-                }
-                // Emby exposes ImageInfo.Size as its DTO default here, rather
-                // than the byte length from the filesystem.
-                item.insert("Size".into(), json!(0));
-                items.push(Value::Object(item));
-            }
-            Ok(_) => cleanup_missing_image_record(&state, owner.storage_type, &row).await,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                cleanup_missing_image_record(&state, owner.storage_type, &row).await;
-            }
-            Err(error) => {
-                tracing::warn!(path = %row.path, %error, "Cannot inspect stored image path");
-                items.push(json!({
-                    "ImageType": row.image_type,
-                    "Path": row.path,
-                    "Size": row.size.unwrap_or(0),
-                }));
-            }
-        }
+    for image in rows {
+        items.push(image.info().await);
     }
     if items.is_empty() && owner.storage_type == "Library" {
         Ok(Json(vec![json!({
@@ -69,6 +32,98 @@ pub(super) async fn list_item_images(
     }
 }
 
+struct ListedImage {
+    row: ImageRow,
+    available: bool,
+}
+
+impl ListedImage {
+    async fn info(&self) -> Value {
+        let row = &self.row;
+        // Emby exposes ImageInfo.Size as its DTO default for readable artwork.
+        let mut item = json!({
+            "ImageType": row.image_type,
+            "Path": row.path,
+            "Size": if self.available { 0 } else { row.size.unwrap_or(0) },
+        });
+        if image_info_includes_index(&row.image_type) {
+            item["ImageIndex"] = json!(row.image_index);
+        }
+        if !self.available {
+            return item;
+        }
+        if let Some(filename) = local_image_filename(&row.path) {
+            item["Filename"] = Value::String(filename);
+        }
+        if let Some((width, height)) = image_info_dimensions(row).await {
+            item["Height"] = json!(height);
+            item["Width"] = json!(width);
+        }
+        item
+    }
+}
+
+async fn inspect_owner_images(
+    state: &ApiState,
+    owner: ImageOwner,
+) -> AppResult<(Vec<ListedImage>, Vec<ImageRow>)> {
+    let rows = emby_db::repo::images::list_owner_images_ordered(
+        &state.db,
+        owner.storage_type,
+        owner.storage_id,
+    )
+    .await?;
+    let mut listed = Vec::with_capacity(rows.len());
+    let mut missing = Vec::new();
+    for row in rows {
+        let available = match probe_local_file(FsPath::new(&row.path)).await {
+            LocalFileProbe::File(_) => true,
+            LocalFileProbe::Missing => {
+                missing.push(row);
+                continue;
+            }
+            LocalFileProbe::Unavailable(error) => {
+                tracing::warn!(path = %row.path, %error, "Cannot inspect stored image path");
+                false
+            }
+        };
+        listed.push(ListedImage { row, available });
+    }
+    Ok((listed, missing))
+}
+
+async fn listed_owner_images(state: &ApiState, owner: ImageOwner) -> AppResult<Vec<ListedImage>> {
+    let (listed, missing) = inspect_owner_images(state, owner).await?;
+    if missing.is_empty() {
+        return Ok(listed);
+    }
+
+    let mut removed = false;
+    for row in missing {
+        match emby_db::repo::images::delete_missing_file_record(
+            &state.db,
+            row.id,
+            &row.path,
+            owner.storage_type,
+            owner.storage_id,
+        )
+        .await
+        {
+            Ok(deleted) => removed |= deleted,
+            Err(error) => {
+                tracing::warn!(image_id = row.id, %error, "Cannot remove stale image record");
+            }
+        }
+    }
+    if removed {
+        state.invalidate_media_read_cache().await;
+    }
+    // Deletion compacts indexes. Even a failed comparison can mean another
+    // request already deleted or replaced the row, so read one final snapshot.
+    let (current, _) = inspect_owner_images(state, owner).await?;
+    Ok(current)
+}
+
 pub(super) fn image_info_includes_index(image_type: &str) -> bool {
     image_type.eq_ignore_ascii_case("Backdrop")
 }
@@ -79,7 +134,7 @@ pub(super) fn local_image_filename(path: &str) -> Option<String> {
         .flatten()
 }
 
-pub(super) async fn image_info_dimensions(row: &emby_db::models::ImageRow) -> Option<(i32, i32)> {
+pub(super) async fn image_info_dimensions(row: &ImageRow) -> Option<(i32, i32)> {
     match (row.width, row.height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
         _ => {

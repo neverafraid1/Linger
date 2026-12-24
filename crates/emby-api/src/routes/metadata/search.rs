@@ -285,6 +285,45 @@ pub(super) fn configured_source_priority(
         .unwrap_or(fallback_priority)
 }
 
+pub(super) type ManualProviderIds = std::collections::BTreeMap<&'static str, String>;
+
+/// Only direct identities trusted by the canonical resolver can authorize a
+/// reset. Auxiliary keys such as TmdbSeries cannot identify an item alone.
+pub(super) fn normalize_manual_identification_provider_ids(
+    provider_ids: &Value,
+) -> AppResult<ManualProviderIds> {
+    let ids = provider_ids
+        .as_object()
+        .ok_or_else(|| AppError::ValidationError("ProviderIds must be an object".into()))?;
+    let mut normalized = ManualProviderIds::new();
+    for (key, value) in ids {
+        let id = value
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                AppError::ValidationError("ProviderIds values must be non-empty strings".into())
+            })?;
+        let Some(provider) = ["Tmdb", "Tvdb", "Imdb"]
+            .into_iter()
+            .find(|name| key.trim().eq_ignore_ascii_case(name))
+        else {
+            continue;
+        };
+        if normalized.insert(provider, id.to_owned()).is_some() {
+            return Err(AppError::ValidationError(format!(
+                "Duplicate {provider} ID"
+            )));
+        }
+    }
+    if normalized.is_empty() {
+        return Err(AppError::ValidationError(
+            "ProviderIds must include a Tmdb, Tvdb or Imdb ID".into(),
+        ));
+    }
+    Ok(normalized)
+}
+
 pub(super) async fn apply_search_result(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -295,30 +334,31 @@ pub(super) async fn apply_search_result(
     if !auth.is_admin {
         return Err(AppError::Forbidden("Admin access required".into()));
     }
-    let mut item_id = parse_metadata_apply_resource_id(&id)?;
+    let item_id = parse_metadata_apply_resource_id(&id)?;
+    let provider_ids = normalize_manual_identification_provider_ids(
+        body.get("ProviderIds")
+            .or_else(|| body.get("providerIds"))
+            .unwrap_or(&Value::Null),
+    )?;
 
     let Some(refresh_claim) = state.try_claim_metadata_refresh(item_id) else {
         return Ok(StatusCode::CONFLICT);
     };
-    let mut provider_ids = body
-        .get("ProviderIds")
-        .or_else(|| body.get("providerIds"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    if let Some(mut collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
-        if !collection.is_locked && provider_ids.as_object().is_some_and(|ids| !ids.is_empty()) {
+    match emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
+        Some(collection) if collection.is_locked => return Ok(StatusCode::NO_CONTENT),
+        Some(mut collection) => {
+            collection.provider_ids = json!(provider_ids);
             emby_db::repo::collections::update_manual_metadata(
                 &state.db,
                 item_id,
                 None,
                 None,
                 false,
-                Some(&provider_ids),
+                Some(&collection.provider_ids),
                 None,
             )
             .await?;
             state.invalidate_media_read_cache().await;
-            collection.provider_ids = provider_ids;
             refresh_collection(
                 state,
                 collection,
@@ -326,8 +366,9 @@ pub(super) async fn apply_search_result(
                 refresh_claim,
             )
             .await;
+            return Ok(StatusCode::NO_CONTENT);
         }
-        return Ok(StatusCode::NO_CONTENT);
+        None => {}
     }
 
     let row = emby_db::repo::items::get_by_id(&state.db, item_id)
@@ -336,35 +377,23 @@ pub(super) async fn apply_search_result(
     if row.is_locked() {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if body
+    let provider_ids = if body
         .get("SearchResultType")
         .or_else(|| body.get("searchResultType"))
         .and_then(Value::as_str)
-        .is_some_and(|value| value.eq_ignore_ascii_case("Series"))
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("Series"))
     {
-        provider_ids = series_search_ids_for_child(&row, &provider_ids);
-    }
-    // Atomically reset source identity (+ unlocked Series descendants & remote
-    // episode catalog) and bind the newly chosen provider IDs in ONE single
-    // transaction so any failure rolls back completely without partial resets.
-    let descendants = if provider_ids.as_object().is_some_and(|ids| !ids.is_empty()) {
-        match emby_db::repo::items::apply_manual_identification(&state.db, item_id, &provider_ids)
-            .await?
-        {
-            Some((canonical_id, unlocked_descendants)) => {
-                item_id = canonical_id;
-                unlocked_descendants
-            }
-            None => return Ok(StatusCode::NO_CONTENT),
-        }
-    } else if row.r#type == "Series" {
-        emby_db::repo::items::get_recursive_refresh_version_ids(&state.db, item_id, "Series")
-            .await?
-            .into_iter()
-            .filter_map(|(id, _)| (id != item_id).then_some(id))
-            .collect::<Vec<_>>()
+        series_search_ids_for_child(&row, &provider_ids)?
     } else {
-        Vec::new()
+        json!(provider_ids)
+    };
+    // This transaction also resets unlocked descendants and the episode
+    // catalog for a series. Only validated identities may reach it.
+    let Some((item_id, descendants)) =
+        emby_db::repo::items::apply_manual_identification(&state.db, item_id, &provider_ids)
+            .await?
+    else {
+        return Ok(StatusCode::NO_CONTENT);
     };
     // Applying a search result can merge/split entities or update provider IDs
     // before the background scrape fills the remaining metadata.
@@ -518,8 +547,8 @@ pub(super) async fn apply_search_result(
 /// scrape succeeds.
 pub(super) fn series_search_ids_for_child(
     row: &emby_db::models::MediaItemRow,
-    provider_ids: &Value,
-) -> Value {
+    provider_ids: &ManualProviderIds,
+) -> AppResult<Value> {
     series_search_ids_for_child_fields(
         &row.r#type,
         row.parent_index_number,
@@ -532,37 +561,38 @@ pub(super) fn series_search_ids_for_child_fields(
     item_type: &str,
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
-    provider_ids: &Value,
-) -> Value {
-    let suffix = match item_type {
-        "Season" => index_number.map(|season| format!(":{season}")),
-        "Episode" => parent_index_number
-            .zip(index_number)
-            .map(|(season, episode)| format!(":{season}:{episode}")),
-        _ => None,
-    };
-    let Some(suffix) = suffix else {
-        return provider_ids.clone();
-    };
-    let Some(ids) = provider_ids.as_object() else {
-        return json!({});
+    provider_ids: &ManualProviderIds,
+) -> AppResult<Value> {
+    let suffix = match (item_type, parent_index_number, index_number) {
+        ("Season", _, Some(season)) => format!(":{season}"),
+        ("Episode", Some(season), Some(episode)) => format!(":{season}:{episode}"),
+        ("Season", _, None) => {
+            return Err(AppError::ValidationError(
+                "A season number is required to apply a series search result to a season".into(),
+            ));
+        }
+        ("Episode", _, _) => {
+            return Err(AppError::ValidationError(
+                "Season and episode numbers are required to apply a series search result".into(),
+            ));
+        }
+        _ => return Ok(json!(provider_ids)),
     };
 
     let mut child_ids = serde_json::Map::new();
-    for provider in ["Tmdb", "Tvdb"] {
-        if let Some(id) = ids
-            .get(provider)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        {
-            child_ids.insert(provider.into(), json!(format!("{id}{suffix}")));
-            if provider == "Tmdb" {
-                child_ids.insert("TmdbSeries".into(), json!(id));
-            }
-        }
+    if let Some(id) = provider_ids.get("Tmdb") {
+        child_ids.insert("Tmdb".into(), json!(format!("{id}{suffix}")));
+        child_ids.insert("TmdbSeries".into(), json!(id));
     }
-    Value::Object(child_ids)
+    if let Some(id) = provider_ids.get("Tvdb") {
+        child_ids.insert("Tvdb".into(), json!(format!("{id}{suffix}")));
+    }
+    if child_ids.is_empty() {
+        return Err(AppError::ValidationError(
+            "A Tmdb or Tvdb series ID is required for a season or episode".into(),
+        ));
+    }
+    Ok(Value::Object(child_ids))
 }
 
 #[derive(Deserialize, Default)]

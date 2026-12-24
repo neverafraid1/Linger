@@ -1,5 +1,7 @@
 //! POST /Items/{id} metadata update handler and body field parsers.
 
+use std::collections::HashMap;
+
 use axum::{
     Json,
     extract::{Extension, Path, State},
@@ -7,8 +9,10 @@ use axum::{
     response::IntoResponse,
 };
 use emby_core::error::{AppError, AppResult};
+use emby_dto::base_item::BaseItemPerson;
 use serde_json::{Map, Value};
 
+use super::people::normalize_people_for_item;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::resource_ids::{is_well_formed_media_id, parse_media_id};
 use crate::state::ApiState;
@@ -63,9 +67,21 @@ pub(super) async fn update_item_handler(
         state.invalidate_media_read_cache().await;
         return Ok(StatusCode::NO_CONTENT);
     }
-    emby_db::repo::items::get_by_id(&state.db, uid)
+    let current = emby_db::repo::items::get_by_id(&state.db, uid)
         .await?
         .ok_or_else(update_item_object_reference_error)?;
+    let people = if let Some(incoming) = body.get("People").and_then(Value::as_array) {
+        let ids: Vec<_> = incoming.iter().filter_map(decimal_person_id).collect();
+        let identities = emby_db::repo::people::identity_keys_by_ids(&state.db, &ids).await?;
+        Some(restore_item_credits(
+            &current.r#type,
+            &current.people,
+            incoming,
+            &identities,
+        )?)
+    } else {
+        None
+    };
     let tagline = body
         .get("Tagline")
         .and_then(|v| v.as_str())
@@ -120,7 +136,7 @@ pub(super) async fn update_item_handler(
         parent_index_number: optional_i32_field(&body, "ParentIndexNumber")?,
         genres: body.get("Genres").cloned(),
         studios: body.get("Studios").cloned(),
-        people: body.get("People").cloned(),
+        people,
         tags: body.get("Tags").cloned(),
         provider_ids: provider_ids.cloned(),
         replace_provider_ids: provider_ids.is_some(),
@@ -142,6 +158,152 @@ pub(super) async fn update_item_handler(
     }
     state.invalidate_media_read_cache().await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn decimal_person_id(credit: &Value) -> Option<i64> {
+    let id = credit.get("Id")?;
+    id.as_i64().or_else(|| id.as_str()?.trim().parse().ok())
+}
+
+struct StoredCredit<'a> {
+    original: &'a Value,
+    projected: Option<BaseItemPerson>,
+}
+
+impl<'a> StoredCredit<'a> {
+    fn new(item_type: &str, original: &'a Value) -> Self {
+        // Use the same visibility, fallback ID and type rules as GET.
+        let projected = serde_json::from_value::<BaseItemPerson>(original.clone())
+            .ok()
+            .and_then(|person| normalize_people_for_item(item_type, vec![person]).pop());
+        Self {
+            original,
+            projected,
+        }
+    }
+
+    fn matches_type(&self, incoming: &Value) -> bool {
+        let Some(kind) = incoming.get("Type").and_then(Value::as_str) else {
+            return true;
+        };
+        self.original["Type"] == kind || self.projected_type() == Some(kind)
+    }
+
+    fn projected_type(&self) -> Option<&str> {
+        self.projected.as_ref()?.person_type.as_deref()
+    }
+
+    fn merge(&self, mut incoming: Value) -> Value {
+        let Some(mut fields) = self.original.as_object().cloned() else {
+            return incoming;
+        };
+        // Recover the original type only when the client echoed the wire type.
+        if self
+            .projected_type()
+            .is_some_and(|kind| incoming["Type"] == kind)
+        {
+            incoming["Type"] = self.original["Type"].clone();
+        }
+        if let Value::Object(overrides) = incoming {
+            fields.extend(overrides);
+        }
+        Value::Object(fields)
+    }
+}
+
+fn canonical_credit(
+    entry: &Value,
+    identities: &HashMap<i64, String>,
+    fallbacks: &HashMap<String, &str>,
+) -> AppResult<Value> {
+    let mut fields = entry
+        .as_object()
+        .cloned()
+        .ok_or_else(|| AppError::ValidationError("People must contain person objects".into()))?;
+    // Only the repository can populate the public ID and portrait caches.
+    fields.remove("PublicId");
+    fields.remove("PrimaryImageTag");
+    let key = match (decimal_person_id(entry), &entry["Id"]) {
+        (Some(id), _) => identities
+            .get(&id)
+            .ok_or_else(|| AppError::ValidationError(format!("Unknown person ID {id}")))?
+            .as_str(),
+        (_, Value::String(id))
+            if !id.trim().is_empty() && id.trim().bytes().all(|c| c.is_ascii_digit()) =>
+        {
+            return Err(AppError::ValidationError(
+                "Person ID is out of range".into(),
+            ));
+        }
+        (_, Value::String(id)) => fallbacks.get(id.trim()).copied().unwrap_or(id.trim()),
+        (_, Value::Null) => return Ok(Value::Object(fields)),
+        _ => return Err(AppError::ValidationError("Invalid person ID".into())),
+    };
+    fields.insert("Id".into(), Value::String(key.to_owned()));
+    Ok(Value::Object(fields))
+}
+
+/// Consume each original credit at most once. One person can have several
+/// roles, including an Actor and a GuestStar with the same public ID.
+pub(super) fn restore_item_credits(
+    item_type: &str,
+    stored: &Value,
+    incoming: &[Value],
+    identities: &HashMap<i64, String>,
+) -> AppResult<Value> {
+    let mut originals = Vec::new();
+    let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut fallbacks = HashMap::new();
+    for original in stored.as_array().into_iter().flatten() {
+        let credit = StoredCredit::new(item_type, original);
+        let id = original["Id"].as_str().map(str::trim);
+        let wire = credit.projected.as_ref().and_then(|p| p.id.as_deref());
+        if let (Some(id), Some(wire)) = (id, wire)
+            && wire != id
+            && wire.starts_with("person-")
+        {
+            fallbacks.insert(wire.to_owned(), id);
+        }
+        if let Some(id) = id {
+            by_id.entry(id).or_default().push(originals.len());
+        }
+        originals.push(Some(credit));
+    }
+
+    let mut result = Vec::with_capacity(incoming.len());
+    for entry in incoming {
+        let credit = canonical_credit(entry, identities, &fallbacks)?;
+        let matched = credit["Id"]
+            .as_str()
+            .and_then(|key| by_id.get(key))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter_map(|index| Some((index, originals[index].as_ref()?)))
+            .filter(|(_, old)| old.matches_type(entry))
+            .min_by_key(|(_, old)| {
+                (
+                    old.original["Role"] != entry["Role"],
+                    old.projected.is_none(),
+                )
+            })
+            .map(|(index, _)| index);
+        let merged = match matched.and_then(|index| originals[index].take()) {
+            Some(old) => old.merge(credit),
+            None => credit,
+        };
+        result.push(merged);
+    }
+    // Omitted visible credits were removed by the editor. Keep hidden ones
+    // in their original slots so an unchanged edit preserves credit order.
+    for (index, old) in originals.into_iter().enumerate() {
+        if let Some(old) = old
+            && old.projected.is_none()
+        {
+            result.insert(index.min(result.len()), old.original.clone());
+        }
+    }
+    Ok(Value::Array(result))
 }
 
 pub(super) fn update_item_type_error(body: &Value) -> AppError {

@@ -153,8 +153,8 @@ impl ScanIngestion {
             None
         };
 
-        let replace_id = if let Some(mut existing) = existing {
-            if tv.is_none() || existing.r#type == "Episode" {
+        let replace_id = match existing {
+            Some(mut existing) if tv.is_none() || existing.r#type == "Episode" => {
                 let content_changed = Self::refresh_source(
                     scan,
                     &discovered,
@@ -167,13 +167,21 @@ impl ScanIngestion {
                     .update_existing(scan, &discovered, existing, &file_stem, content_changed, tv)
                     .await;
             }
-            warn!(
-                "Rebuilding TV library item with wrong type: {} was {}",
-                existing.name, existing.r#type
-            );
-            Some(existing.id)
-        } else {
-            None
+            Some(existing) if !scan.delete_settings_ready => {
+                warn!(
+                    id = existing.id,
+                    "Deferring TV item replacement until settings load"
+                );
+                return Ok(());
+            }
+            Some(existing) => {
+                warn!(
+                    "Rebuilding TV library item with wrong type: {} was {}",
+                    existing.name, existing.r#type
+                );
+                Some(existing.id)
+            }
+            None => None,
         };
         self.insert_new(
             scan,
@@ -538,12 +546,15 @@ impl ScanIngestion {
             ..Default::default()
         };
 
-        if let Some(id) = replace_id {
-            let cleanup = items::delete(&state.db, id).await?;
-            remove_deleted_media_cache(state, &cleanup).await;
-        }
-        let (id, entity_id, created_new_entity) =
-            items::insert_with_status(&state.db, &row).await?;
+        let (id, entity_id, created_new_entity) = match replace_id {
+            Some(old_id) => {
+                let (id, entity_id, created, cleanup) =
+                    items::replace_version_with_insert(&state.db, old_id, &row).await?;
+                remove_deleted_media_cache(state, &cleanup).await;
+                (id, entity_id, created)
+            }
+            None => items::insert_with_status(&state.db, &row).await?,
+        };
         self.changes.inserted += 1;
         if let Some(sid) = series_id {
             self.changes.touched_series_ids.insert(sid);

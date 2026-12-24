@@ -5208,3 +5208,463 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
     let _ = emby_db::repo::libraries::delete(&pool, tv_lib).await;
     let _ = emby_db::repo::users::delete(&pool, user_id).await;
 }
+
+/// Poll from the writer itself so the race uses exactly two connections.
+/// The peer has already taken its statement snapshot when it blocks.
+async fn commit_after_peer_blocks(mut writer: sqlx::Transaction<'_, sqlx::Postgres>) {
+    for _ in 0..300 {
+        sqlx::query("SELECT pg_stat_clear_snapshot()")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let blocked: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM pg_stat_activity
+                   WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
+               )"#,
+        )
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+        if blocked {
+            writer.commit().await.unwrap();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("Peer did not block on the expected PostgreSQL row lock");
+}
+
+async fn probe_runtime(pool: &sqlx::PgPool, id: i64) -> AppResult<()> {
+    emby_db::repo::items::update_media_info(
+        pool,
+        id,
+        &json!([]),
+        &json!([]),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(200),
+    )
+    .await
+}
+
+async fn primary_version(pool: &sqlx::PgPool, entity_id: i64) -> Option<i64> {
+    sqlx::query_scalar("SELECT primary_version_id FROM media_entities WHERE id = $1")
+        .bind(entity_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn primary_version_rechecks_siblings_after_concurrent_probe_and_reassignment() {
+    use emby_db::repo::items;
+
+    let pool = test_pool_with_size(2).await;
+    let suffix = Uuid::new_v4();
+    let lib = crate::common::insert_test_library(&pool, &format!("probe-{suffix}"), "movies").await;
+    let mut row = empty_media_insert("A".into(), "Movie", lib);
+    row.source_group = Some("source".into());
+    row.path = Some(format!("/{suffix}/a.mkv"));
+    let (first, source, _) = items::insert_with_status(&pool, &row).await.unwrap();
+    row.path = Some(format!("/{suffix}/b.mkv"));
+    let sibling = items::insert(&pool, &row).await.unwrap();
+    row.source_group = Some("destination".into());
+    row.path = Some(format!("/{suffix}/c.mkv"));
+    let (third, destination, _) = items::insert_with_status(&pool, &row).await.unwrap();
+
+    // Both probes see their own runtime. The waiter must also see the lower
+    // ID's committed runtime after acquiring the entity lock.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE media_versions SET run_time_ticks = 100 WHERE id = $1")
+        .bind(first)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let ((), probe) = tokio::join!(
+        commit_after_peer_blocks(writer),
+        probe_runtime(&pool, sibling)
+    );
+    probe.unwrap();
+    assert_eq!(primary_version(&pool, source).await, Some(first));
+
+    // Move the winner while probing its sibling. A stale snapshot would put
+    // the moved version back into the old entity's primary slot.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        r#"UPDATE media_versions AS moving
+           SET entity_id = dest.entity_id, presentation_id = dest.presentation_id,
+               source_group = dest.source_group
+           FROM media_versions dest WHERE moving.id = $1 AND dest.id = $2"#,
+    )
+    .bind(first)
+    .bind(third)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let ((), probe) = tokio::join!(
+        commit_after_peer_blocks(writer),
+        probe_runtime(&pool, sibling)
+    );
+    probe.unwrap();
+    assert_eq!(primary_version(&pool, source).await, Some(sibling));
+    assert_eq!(primary_version(&pool, destination).await, Some(first));
+
+    let mut invalid = pool.begin().await.unwrap();
+    sqlx::query("UPDATE media_entities SET primary_version_id = $2 WHERE id = $1")
+        .bind(source)
+        .bind(first)
+        .execute(&mut *invalid)
+        .await
+        .unwrap();
+    let error = invalid.commit().await.unwrap_err();
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.constraint()),
+        Some("media_entities_primary_version_owner_fkey")
+    );
+    sqlx::query("DELETE FROM media_versions WHERE id = $1")
+        .bind(sibling)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(primary_version(&pool, source).await, None);
+    emby_db::repo::libraries::delete(&pool, lib).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn episode_people_round_trip_preserves_identities_roles_and_hidden_credits() {
+    use emby_db::repo::{items, people};
+
+    let app = crate::common::TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4();
+    let (user, token, _) = app
+        .create_and_login_user(&pool, &format!("cast-{suffix}"), true)
+        .await;
+    let lib = crate::common::insert_test_library(&pool, &format!("cast-{suffix}"), "tvshows").await;
+    let actor = format!("tmdb-person-{suffix}");
+    let director = format!("crew-{suffix}");
+    let mut row = empty_media_insert("Round trip".into(), "Episode", lib);
+    row.path = Some(format!("/{suffix}/episode.mkv"));
+    row.people = json!([
+        {"Id":actor, "Name":"Lead", "Role":"Pilot", "Type":"Actor", "SortOrder":5,
+         "ProviderIds":{"Tmdb":"213083"}},
+        {"Id":director, "Name":"Crew", "Role":"Director", "Type":"Director", "SortOrder":8}
+    ]);
+    let (version, entity, _) = items::insert_with_status(&pool, &row).await.unwrap();
+    people::materialize_item_credits(&pool, version)
+        .await
+        .unwrap();
+    let person = people::get_by_identity(&pool, &actor)
+        .await
+        .unwrap()
+        .unwrap();
+    people::set_favorite(&pool, user, person.id, true)
+        .await
+        .unwrap();
+    people::set_local_image(&pool, &actor, "portrait.jpg", "portrait")
+        .await
+        .unwrap();
+    people::cache_item_person_projection(&pool, version)
+        .await
+        .unwrap();
+    let stored = items::get_by_id(&pool, version)
+        .await
+        .unwrap()
+        .unwrap()
+        .people;
+
+    let url = format!("/Users/{user}/Items/{version}");
+    let get = app.get_auth(&url, &token).send().await.unwrap();
+    assert_eq!(get.status(), 200);
+    let mut dto: serde_json::Value = get.json().await.unwrap();
+    assert_eq!(dto["People"].as_array().unwrap().len(), 1);
+    assert_eq!(dto["People"][0]["Id"], person.id.to_string());
+    assert_eq!(dto["People"][0]["Type"], "GuestStar");
+    assert_eq!(dto["People"][0]["Role"], "Pilot");
+    dto["Name"] = json!("Edited title");
+    let post = app
+        .post_auth(&format!("/Items/{version}"), &token)
+        .json(&dto)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), 204);
+    let get = app.get_auth(&url, &token).send().await.unwrap();
+    assert_eq!(get.status(), 200);
+    let after: serde_json::Value = get.json().await.unwrap();
+    assert_eq!(after["Name"], "Edited title");
+    assert_eq!(after["People"], dto["People"]);
+    assert_eq!(
+        items::get_by_id(&pool, version)
+            .await
+            .unwrap()
+            .unwrap()
+            .people,
+        stored
+    );
+    let credits: Vec<(String, String, String)> = sqlx::query_as(
+        r#"SELECT identity_key, person_type, role FROM person_credits
+           WHERE entity_id = $1 ORDER BY sort_order"#,
+    )
+    .bind(entity)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        credits,
+        vec![
+            (actor.clone(), "Actor".into(), "Pilot".into()),
+            (director.clone(), "Director".into(), "Director".into()),
+        ]
+    );
+    assert!(people::is_favorite(&pool, user, person.id).await.unwrap());
+    assert!(
+        people::get_by_identity(&pool, &person.id.to_string())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    emby_db::repo::libraries::delete(&pool, lib).await.unwrap();
+    emby_db::repo::users::delete(&pool, user).await.unwrap();
+    sqlx::query("DELETE FROM people WHERE identity_key = ANY($1)")
+        .bind(vec![actor, director])
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn migration_only_merges_aliases_from_the_locked_series() {
+    use emby_db::repo::{items, users};
+
+    let pool = test_pool_with_size(2).await;
+    let suffix = Uuid::new_v4();
+    let lib = crate::common::insert_test_library(&pool, &format!("keys-{suffix}"), "tvshows").await;
+    let user = users::insert(&pool, &format!("keys-{suffix}"), "", &json!({}), &json!({}))
+        .await
+        .unwrap();
+    let old_alias = format!("episode:tvdb:old-{suffix}:s1:e1");
+    let new_alias = format!("episode:tvdb:new-{suffix}:s1:e1");
+    let canonical = format!("episode:tmdb:new-{suffix}:s1:e1");
+    sqlx::query(
+        "INSERT INTO user_item_data (user_id, data_key, play_count) VALUES ($1,$2,1), ($1,$3,2)",
+    )
+    .bind(user)
+    .bind(&old_alias)
+    .bind(&new_alias)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut show = empty_media_insert("Show".into(), "Series", lib);
+    show.is_folder = true;
+    show.is_synthetic = true;
+    show.provider_ids = json!({"Tmdb":format!("old-{suffix}"), "Tvdb":format!("old-{suffix}")});
+    let (series, entity, _) = items::insert_with_status(&pool, &show).await.unwrap();
+    let mut episode = empty_media_insert("Episode".into(), "Episode", lib);
+    episode.series_id = Some(series);
+    episode.parent_index_number = Some(1);
+    episode.index_number = Some(1);
+    episode.path = Some(format!("/{suffix}/episode.mkv"));
+    episode.provider_ids = json!({"Tmdb":format!("episode-{suffix}")});
+
+    // The advisory-lock probe sees old providers, then the series FOR SHARE
+    // waits for this re-identification to commit.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE media_entities SET provider_ids = $2 WHERE id = $1")
+        .bind(entity)
+        .bind(json!({"Tmdb":format!("new-{suffix}"), "Tvdb":format!("new-{suffix}")}))
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let ((), migrated) = tokio::join!(
+        commit_after_peer_blocks(writer),
+        items::insert_migrated_item(&pool, &episode)
+    );
+    let (_, episode_entity) = migrated.unwrap();
+    let key: String = sqlx::query_scalar("SELECT user_data_key FROM media_entities WHERE id = $1")
+        .bind(episode_entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(key, canonical);
+    let state: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT data_key, play_count FROM user_item_data WHERE user_id = $1 ORDER BY play_count",
+    )
+    .bind(user)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, vec![(old_alias, 1), (canonical, 2)]);
+    emby_db::repo::libraries::delete(&pool, lib).await.unwrap();
+    users::delete(&pool, user).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
+    use emby_db::repo::items;
+
+    let pool = test_pool_with_size(2).await;
+    let suffix = Uuid::new_v4();
+    let lib = crate::common::insert_test_library(&pool, &format!("paths-{suffix}"), "movies").await;
+    let mut row = empty_media_insert("Movie".into(), "Movie", lib);
+    let initial = format!("/{suffix}/a.mkv");
+    let renamed = format!("/{suffix}/renamed.mkv");
+    let missing = format!("/{suffix}/gone.mkv");
+    row.path = Some(initial.clone());
+    row.source_group = Some("group".into());
+    let (first, entity, _) = items::insert_with_status(&pool, &row).await.unwrap();
+    row.path = Some(missing.clone());
+    let second = items::insert(&pool, &row).await.unwrap();
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE media_versions SET path = $2 WHERE id = $1")
+        .bind(first)
+        .bind(&renamed)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let candidates = [
+        (first, initial),
+        (second, missing.clone()),
+        (-1, "absent".into()),
+    ];
+    let ((), removed) = tokio::join!(
+        commit_after_peer_blocks(writer),
+        items::delete_many_matching_paths(&pool, &candidates)
+    );
+    let removed = removed.unwrap();
+    assert_eq!(removed.version_ids, vec![second]);
+    assert_eq!(removed.media_paths, vec![missing]);
+    assert!(removed.entity_ids.is_empty());
+    assert_eq!(primary_version(&pool, entity).await, Some(first));
+
+    // A different live path collides only after the old version is deleted.
+    let sibling = items::insert(&pool, &row).await.unwrap();
+    assert!(
+        items::replace_version_with_insert(&pool, first, &row)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        items::get_by_id(&pool, first).await.unwrap().unwrap().path,
+        Some(renamed.clone())
+    );
+    row.path = Some(renamed);
+    let (replacement, owner, created, cleanup) =
+        items::replace_version_with_insert(&pool, first, &row)
+            .await
+            .unwrap();
+    assert_ne!(first, replacement);
+    assert_eq!(owner, entity);
+    assert!(!created);
+    assert_eq!(cleanup.version_ids, vec![first]);
+    assert_eq!(primary_version(&pool, entity).await, Some(sibling));
+    row.source_group = None;
+    let (_, new_entity, created, cleanup) =
+        items::replace_version_with_insert(&pool, replacement, &row)
+            .await
+            .unwrap();
+    assert!(created);
+    assert_ne!(new_entity, owner);
+    assert_eq!(cleanup.version_ids, vec![replacement]);
+    emby_db::repo::libraries::delete(&pool, lib).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn cast_projection_retries_manual_edits_and_image_updates_return_locked_paths() {
+    use emby_db::repo::people::ConditionalLocalImageUpdate::{Stale, Updated};
+    use emby_db::repo::{items, people};
+
+    let pool = test_pool_with_size(2).await;
+    let suffix = Uuid::new_v4();
+    let lib =
+        crate::common::insert_test_library(&pool, &format!("people-{suffix}"), "movies").await;
+    let key = format!("actor-{suffix}");
+    let person: i64 = sqlx::query_scalar(
+        "INSERT INTO people (identity_key, name) VALUES ($1, 'Actor') RETURNING id",
+    )
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut row = empty_media_insert("Movie".into(), "Movie", lib);
+    row.path = Some(format!("/{suffix}/cast.mkv"));
+    row.people = json!([{"Name":"Actor", "Id":key, "Role":"Before", "Type":"Actor"}]);
+    let (version, entity, _) = items::insert_with_status(&pool, &row).await.unwrap();
+    let mut writer = pool.begin().await.unwrap();
+    row.people[0]["Role"] = json!("Edited");
+    sqlx::query("UPDATE media_entities SET people = $2 WHERE id = $1")
+        .bind(entity)
+        .bind(&row.people)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let ((), refresh) = tokio::join!(
+        commit_after_peer_blocks(writer),
+        people::cache_item_person_projection(&pool, version)
+    );
+    refresh.unwrap();
+    let stored = items::get_by_id(&pool, version)
+        .await
+        .unwrap()
+        .unwrap()
+        .people;
+    assert_eq!(stored[0]["Role"], "Edited");
+    assert_eq!(stored[0]["PublicId"], person.to_string());
+
+    assert_eq!(
+        people::set_local_image_if_unchanged(&pool, &key, None, None, None, "a", "tag-a")
+            .await
+            .unwrap(),
+        Updated(None)
+    );
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE people SET image_path = 'b', primary_image_tag = 'tag-b' WHERE id = $1")
+        .bind(person)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let ((), previous) = tokio::join!(
+        commit_after_peer_blocks(writer),
+        people::set_local_image_by_id(&pool, person, "c", "tag-c")
+    );
+    assert_eq!(previous.unwrap().as_deref(), Some("b"));
+    assert_eq!(
+        people::set_local_image_if_unchanged(
+            &pool,
+            &key,
+            Some("c"),
+            None,
+            Some("tag-b"),
+            "stale",
+            "stale"
+        )
+        .await
+        .unwrap(),
+        Stale
+    );
+    assert_eq!(
+        people::clear_local_image_by_id(&pool, person)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("c")
+    );
+    emby_db::repo::libraries::delete(&pool, lib).await.unwrap();
+    sqlx::query("DELETE FROM people WHERE id = $1")
+        .bind(person)
+        .execute(&pool)
+        .await
+        .unwrap();
+}

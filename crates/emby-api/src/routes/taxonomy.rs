@@ -1107,10 +1107,6 @@ async fn list_official_ratings(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
 async fn serve_genre_image(
     state: &ApiState,
     auth: &AuthenticatedUser,
@@ -1145,85 +1141,98 @@ async fn serve_genre_image(
     let Some(img) = row else {
         return missing_genre_image_response(name, image_type, include_body);
     };
-    let (path, tag, format, size) = (img.path, img.tag, img.format, img.size);
-    if let Some(response) = not_modified_image_response(request_headers, &tag) {
+    if let Some(response) = not_modified_image_response(request_headers, &img.tag) {
         return response;
     }
-    let source_mime = format
+    if let Some(response) = stored_genre_image_response(state, &img, include_body, &q).await {
+        return response;
+    }
+
+    // An upload can reuse both the slot and the row ID. Only prune the exact
+    // path observed missing, and leave any replacement's metadata untouched.
+    match emby_db::repo::images::delete_missing_file_record(
+        &state.db, img.id, &img.path, "Genre", genre.id,
+    )
+    .await
+    {
+        Ok(true) => state.invalidate_media_read_cache().await,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                genre_id = genre.id,
+                image_id = img.id,
+                %error,
+                "Cannot remove stale genre image row"
+            );
+        }
+    }
+    missing_genre_image_response(name, image_type, include_body)
+}
+
+/// Only a confirmed missing file may signal cleanup to the caller.
+async fn stored_genre_image_response(
+    state: &ApiState,
+    img: &emby_db::models::ImageRow,
+    include_body: bool,
+    q: &ImageQuery,
+) -> Option<Response> {
+    let path = std::path::Path::new(&img.path);
+    let source_mime = img
+        .format
         .as_deref()
         .map(format_to_mime)
         .unwrap_or("image/jpeg");
-    let data = if include_body || q.needs_render() {
-        match read_image_source_for_render(std::path::Path::new(&path)).await {
-            Ok(data) => {
-                match render_cached_stored_image(state, &tag, data, source_mime, &q).await {
-                    Ok(data) => Some(data),
-                    Err(error) => {
-                        tracing::warn!(path = %path, %error, "Cannot render stored genre image");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image")
-                            .into_response();
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(db_error) = emby_db::repo::images::delete_owner_images(
-                    &state.db,
-                    "Genre",
-                    genre.id,
-                    image_type,
-                    Some(index),
-                )
-                .await
-                {
-                    tracing::warn!(genre_id = %genre.id, %db_error, "Cannot remove stale genre image row");
-                }
-                return missing_genre_image_response(name, image_type, include_body);
-            }
+    let (body, mime, length) = if include_body || q.needs_render() {
+        let source = match read_image_source_for_render(path).await {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(error) => {
-                tracing::warn!(path = %path, kind = ?error.kind(), %error, "Cannot read stored genre image");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                tracing::warn!(path = %img.path, %error, "Cannot read stored genre image");
+                return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
-        }
+        };
+        let (data, mime) = match render_cached_stored_image(state, &img.tag, source, source_mime, q)
+            .await
+        {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                tracing::warn!(path = %img.path, %error, "Cannot render stored genre image");
+                return Some(
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image").into_response(),
+                );
+            }
+        };
+        let length = data.len() as u64;
+        let body = if include_body {
+            Body::from(data)
+        } else {
+            Body::empty()
+        };
+        (body, mime, length)
     } else {
-        match tokio::fs::metadata(&path).await {
-            Ok(metadata) if metadata.is_file() => None,
-            Ok(_) => return missing_genre_image_response(name, image_type, false),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return missing_genre_image_response(name, image_type, false);
+        match crate::media_io::probe_local_file(path).await {
+            crate::media_io::LocalFileProbe::File(metadata) => {
+                (Body::empty(), source_mime.to_string(), metadata.len())
             }
-            Err(error) => {
-                tracing::warn!(path = %path, kind = ?error.kind(), %error, "Cannot inspect stored genre image metadata");
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Image temporarily unavailable",
-                )
-                    .into_response();
+            crate::media_io::LocalFileProbe::Missing => return None,
+            crate::media_io::LocalFileProbe::Unavailable(error) => {
+                return Some(crate::media_io::image_unavailable_response(
+                    &img.path, "metadata", &error,
+                ));
             }
         }
     };
-    let (data, mime) = data
-        .map(|(data, mime)| (Some(data), mime))
-        .unwrap_or((None, source_mime.to_string()));
-    let content_length = data
-        .as_ref()
-        .map(|data| data.len() as i64)
-        .or(size)
-        .unwrap_or(0);
-    let builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ETAG, quoted_etag(&tag))
-        .header(header::CACHE_CONTROL, "public")
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, content_length.to_string());
-    match data {
-        Some(data) => builder
-            .body(Body::from(data))
+    Some(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ETAG, quoted_etag(&img.tag))
+            .header(header::CACHE_CONTROL, "public")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, length.to_string())
+            .body(body)
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        None => builder
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-    }
+    )
 }
 
 fn known_image_type(image_type: &str) -> bool {

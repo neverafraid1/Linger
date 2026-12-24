@@ -37,13 +37,19 @@ impl std::fmt::Display for ScanReadError {
 impl std::error::Error for ScanReadError {}
 
 pub(crate) struct MountProtectionState {
+    pub(crate) delete_settings_ready: bool,
     pub(crate) probe_backoff: MountProbeBackoff,
     pub(crate) delete_breaker: RealtimeDeleteCircuitBreaker,
 }
 
 impl MountProtectionState {
     pub(crate) fn new() -> Self {
+        Self::with_settings_loaded(true)
+    }
+
+    pub(crate) fn with_settings_loaded(delete_settings_ready: bool) -> Self {
         Self {
+            delete_settings_ready,
             probe_backoff: MountProbeBackoff::new(),
             delete_breaker: RealtimeDeleteCircuitBreaker::new(),
         }
@@ -95,25 +101,89 @@ impl MountProbeBackoff {
     }
 }
 
+/// The same physical file may contribute to a parent and a nested mount.
+/// The library budget still counts it only once.
+#[derive(Debug)]
+pub(crate) struct RootInventory {
+    pub(crate) root: PathBuf,
+    pub(crate) existing: usize,
+    pub(crate) discovered: usize,
+    pub(crate) missing: usize,
+}
+
+impl RootInventory {
+    pub(crate) fn from_discovery(roots: &[PathBuf], paths: &[String]) -> Vec<Self> {
+        roots
+            .iter()
+            .map(|root| Self {
+                root: root.clone(),
+                existing: 0,
+                discovered: paths
+                    .iter()
+                    .filter(|path| Path::new(path).starts_with(root))
+                    .count(),
+                missing: 0,
+            })
+            .collect()
+    }
+
+    pub(crate) fn observe_indexed(roots: &mut [Self], path: &Path, missing: bool) {
+        for counts in roots.iter_mut().filter(|r| path.starts_with(&r.root)) {
+            counts.existing += 1;
+            counts.missing += usize::from(missing);
+        }
+    }
+}
+
+fn record_losses(losses: &mut VecDeque<Instant>, deleted: usize, now: Instant) {
+    let count = deleted.min(MAX_RECENT_DELETES);
+    let excess = (losses.len() + count).saturating_sub(MAX_RECENT_DELETES);
+    losses.drain(..excess);
+    losses.extend(std::iter::repeat_n(now, count));
+}
+
+fn prune_losses(losses: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+    while losses
+        .front()
+        .is_some_and(|&deleted| now.saturating_duration_since(deleted) >= window)
+    {
+        losses.pop_front();
+    }
+}
+
 #[derive(Default)]
 struct LibraryDeleteWindow {
-    recent_deletes: VecDeque<Instant>,
+    committed_losses: VecDeque<Instant>,
+    committed_by_root: HashMap<PathBuf, VecDeque<Instant>>,
+    pending_reservations: usize,
     tripped_until: Option<Instant>,
     generation: u64,
-    in_flight_reserved: usize,
     // A conflict with uncommitted work can go away if that work is cancelled.
     reservation_only_trip: bool,
 }
 
 impl LibraryDeleteWindow {
-    fn prune(&mut self, now: Instant, window: Duration) {
-        while self
-            .recent_deletes
-            .front()
-            .is_some_and(|&deleted| now.saturating_duration_since(deleted) >= window)
-        {
-            self.recent_deletes.pop_front();
+    fn settle(&mut self, reserved: usize, deleted: usize) {
+        self.pending_reservations = self.pending_reservations.saturating_sub(reserved);
+        if !self.reservation_only_trip {
+            return;
         }
+        // A cancelled or skipped write frees capacity. Re-evaluate the next
+        // request against the remaining reservations and actual commits.
+        if deleted < reserved {
+            self.tripped_until = None;
+            self.reservation_only_trip = false;
+        } else if self.pending_reservations == 0 {
+            self.reservation_only_trip = false;
+        }
+    }
+
+    fn prune(&mut self, now: Instant, window: Duration) {
+        prune_losses(&mut self.committed_losses, now, window);
+        self.committed_by_root.retain(|_, losses| {
+            prune_losses(losses, now, window);
+            !losses.is_empty()
+        });
         if self.tripped_until.is_some_and(|until| now >= until) {
             self.tripped_until = None;
             self.reservation_only_trip = false;
@@ -192,14 +262,17 @@ impl RealtimeDeleteCircuitBreaker {
             return Ok(());
         }
 
-        // Restore both counts to their pre-burst baseline, including writes
-        // that have been approved but haven't yet returned from PostgreSQL.
-        let recent = history.recent_deletes.len();
-        let evaluate = |losses: usize| {
+        // PostgreSQL still counts pending reservations. Only committed
+        // losses restore the historical baseline, while both consume budget.
+        let committed = history.committed_losses.len();
+        let baseline = current_existing_count.saturating_add(committed);
+        let evaluate = |pending: usize| {
             evaluate_reconcile_delete_protection(
-                current_existing_count.saturating_add(losses),
+                baseline,
                 discovered_count,
-                missing_count.saturating_add(losses),
+                committed
+                    .saturating_add(pending)
+                    .saturating_add(missing_count),
                 min_items,
                 max_ratio_percent,
                 false,
@@ -207,20 +280,70 @@ impl RealtimeDeleteCircuitBreaker {
         };
         let result = if history.tripped_until.is_some() {
             Err("Realtime delete circuit breaker is in cooldown".into())
-        } else if recent == MAX_RECENT_DELETES {
+        } else if committed == MAX_RECENT_DELETES {
             Err("Realtime deletion history is at capacity".into())
         } else {
-            evaluate(recent.saturating_add(history.in_flight_reserved))
+            evaluate(history.pending_reservations)
         };
         if result.is_err() {
-            history.reservation_only_trip = history.in_flight_reserved > 0
+            history.reservation_only_trip = history.pending_reservations > 0
                 && (history.tripped_until.is_none() || history.reservation_only_trip)
-                && recent < MAX_RECENT_DELETES
-                && evaluate(recent).is_ok();
+                && committed < MAX_RECENT_DELETES
+                && evaluate(0).is_ok();
             history.tripped_until = Some(now + self.cooldown);
             history.generation = history.generation.wrapping_add(1);
         }
         result
+    }
+
+    // The per-library async mutation lock covers the inventory, approval and
+    // writes, so a root check sees all earlier batches as committed losses.
+    pub(crate) fn check_roots(
+        &mut self,
+        library_id: i64,
+        roots: &[RootInventory],
+        min_items: usize,
+        max_ratio_percent: u8,
+        now: Instant,
+    ) -> Result<(), String> {
+        let history = self.libraries.entry(library_id).or_default();
+        history.prune(now, self.window);
+        for root in roots.iter().filter(|root| root.missing > 0) {
+            let committed = history
+                .committed_by_root
+                .get(&root.root)
+                .map_or(0, VecDeque::len);
+            if let Err(reason) = evaluate_reconcile_delete_protection(
+                root.existing.saturating_add(committed),
+                root.discovered,
+                root.missing.saturating_add(committed),
+                min_items,
+                max_ratio_percent,
+                false,
+            ) {
+                history.tripped_until = Some(now + self.cooldown);
+                history.generation = history.generation.wrapping_add(1);
+                history.reservation_only_trip = false;
+                return Err(format!("Root '{}': {reason}", root.root.display()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_root_losses(
+        &mut self,
+        library_id: i64,
+        losses: Vec<(PathBuf, usize)>,
+        now: Instant,
+    ) {
+        let history = self.libraries.entry(library_id).or_default();
+        for (root, count) in losses {
+            record_losses(
+                history.committed_by_root.entry(root).or_default(),
+                count,
+                now,
+            );
+        }
     }
 
     pub(crate) fn generation(&self, library_id: i64) -> u64 {
@@ -237,7 +360,8 @@ impl RealtimeDeleteCircuitBreaker {
         }
         // Preserve the sequence number and any outstanding reservations.
         if let Some(history) = self.libraries.get_mut(&library_id) {
-            history.recent_deletes.clear();
+            history.committed_losses.clear();
+            history.committed_by_root.clear();
             history.tripped_until = None;
             history.reservation_only_trip = false;
         }
@@ -265,7 +389,7 @@ impl RealtimeDeleteCircuitBreaker {
             now,
         )?;
         let history = self.libraries.entry(library_id).or_default();
-        history.in_flight_reserved = history.in_flight_reserved.saturating_add(requested);
+        history.pending_reservations = history.pending_reservations.saturating_add(requested);
         Ok(requested)
     }
 
@@ -276,47 +400,23 @@ impl RealtimeDeleteCircuitBreaker {
         actual_deleted: usize,
         now: Instant,
     ) {
-        if actual_deleted == 0 {
-            self.release_delete_budget(library_id, reserved_to_release);
-            return;
-        }
-        let history = self.libraries.entry(library_id).or_default();
-        history.in_flight_reserved = history
-            .in_flight_reserved
-            .saturating_sub(reserved_to_release);
-        if actual_deleted == 1 {
-            self.record_deleted(library_id, now);
-        } else {
-            self.record_batch(library_id, actual_deleted, now);
-        }
-    }
-
-    pub(crate) fn record_deleted(&mut self, library_id: i64, now: Instant) {
-        self.record_batch(library_id, 1, now);
-    }
-
-    fn record_batch(&mut self, library_id: i64, actual_deleted: usize, now: Instant) {
         let history = self.libraries.entry(library_id).or_default();
         history.prune(now, self.window);
-        history.reservation_only_trip = false;
-        history.generation = history.generation.wrapping_add(actual_deleted as u64);
-        let count = actual_deleted.min(MAX_RECENT_DELETES);
-        let excess = (history.recent_deletes.len() + count).saturating_sub(MAX_RECENT_DELETES);
-        history.recent_deletes.drain(..excess);
-        history
-            .recent_deletes
-            .extend(std::iter::repeat_n(now, count));
+        history.settle(reserved_to_release, actual_deleted);
+        if actual_deleted > 0 {
+            history.generation = history.generation.wrapping_add(actual_deleted as u64);
+            record_losses(&mut history.committed_losses, actual_deleted, now);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_deleted(&mut self, library_id: i64, now: Instant) {
+        self.commit_delete_budget(library_id, 0, 1, now);
     }
 
     pub(crate) fn release_delete_budget(&mut self, library_id: i64, reserved_to_release: usize) {
         if let Some(history) = self.libraries.get_mut(&library_id) {
-            history.in_flight_reserved = history
-                .in_flight_reserved
-                .saturating_sub(reserved_to_release);
-            if history.in_flight_reserved == 0 && history.reservation_only_trip {
-                history.tripped_until = None;
-                history.reservation_only_trip = false;
-            }
+            history.settle(reserved_to_release, 0);
         }
     }
 }
@@ -363,16 +463,9 @@ pub(crate) fn configured_library_root_paths(paths: &serde_json::Value) -> Vec<Pa
             .cmp(&right.components().count())
             .then_with(|| left.cmp(right))
     });
-    let mut library_paths = Vec::with_capacity(configured.len());
-    for path in configured {
-        if !library_paths
-            .iter()
-            .any(|parent: &PathBuf| path.starts_with(parent))
-        {
-            library_paths.push(path);
-        }
-    }
-    library_paths
+    // Nested configured roots are independent mounts for health checks.
+    configured.dedup();
+    configured
 }
 
 pub(crate) fn validate_sentinel_file_name(name: &str) -> Result<&Path, String> {
@@ -448,17 +541,27 @@ pub(crate) async fn check_library_mount_health_with_timeout(
     Ok(())
 }
 
-pub(crate) async fn root_directory_is_empty(root: &Path) -> io::Result<bool> {
-    root_directory_is_empty_with_timeout(root, MOUNT_PROBE_TIMEOUT).await
-}
-
-pub(crate) async fn root_directory_is_empty_with_timeout(
-    root: &Path,
-    timeout: Duration,
-) -> io::Result<bool> {
-    run_mount_probe_with_timeout(timeout, "root directory read", async {
-        let mut entries = tokio::fs::read_dir(root).await?;
-        Ok(entries.next_entry().await?.is_none())
+/// A sentinel, sidecars or empty subdirectories alone cannot confirm that
+/// indexed media is still mounted. Stop at the first media entry and apply a
+/// single deadline to the entire probe. Never descend into symlinked folders.
+pub(crate) async fn root_contains_media(root: &Path) -> io::Result<bool> {
+    run_mount_probe_with_timeout(MOUNT_PROBE_TIMEOUT, "root media probe", async {
+        let mut stack = vec![tokio::fs::read_dir(root).await?];
+        while let Some(dir) = stack.last_mut() {
+            let Some(entry) = dir.next_entry().await? else {
+                stack.pop();
+                continue;
+            };
+            let kind = entry.file_type().await?;
+            if kind.is_dir() {
+                stack.push(tokio::fs::read_dir(entry.path()).await?);
+            } else if (kind.is_file() || kind.is_symlink())
+                && emby_scanner::formats::is_media_file(&entry.path())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     })
     .await
 }
@@ -512,13 +615,16 @@ pub(crate) fn evaluate_reconcile_delete_protection(
     max_ratio_percent: u8,
     allow_mass_delete: bool,
 ) -> Result<(), String> {
-    if allow_mass_delete || missing_count == 0 || existing_db_count < min_items {
+    if allow_mass_delete || missing_count == 0 {
         return Ok(());
     }
-    if discovered_count == 0 {
+    if existing_db_count > 0 && discovered_count == 0 {
         return Err(format!(
-            "scan discovered 0 files for a library with {existing_db_count} existing items (threshold >= {min_items}); likely detached mount"
+            "scan discovered 0 files for {existing_db_count} indexed items, likely detached mount"
         ));
+    }
+    if existing_db_count < min_items {
+        return Ok(());
     }
     let max_ratio = usize::from(max_ratio_percent.min(100));
     if max_ratio < 100

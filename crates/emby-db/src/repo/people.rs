@@ -3,10 +3,10 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, QueryBuilder};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-use emby_core::error::AppResult;
+use emby_core::error::{AppError, AppResult};
 
 const PERSON_SELECT: &str = r#"id, identity_key, name, overview, provider_ids, external_urls,
     image_url, image_path, primary_image_tag,
@@ -817,6 +817,19 @@ pub async fn get_by_ids_in_libraries(
     .await?)
 }
 
+/// Resolve the public IDs in an administrator's item edit in one round trip.
+pub async fn identity_keys_by_ids(pool: &PgPool, ids: &[i64]) -> AppResult<HashMap<i64, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, identity_key FROM people WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
 const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
     jsonb_agg(
         CASE
@@ -855,8 +868,9 @@ const PERSON_CREDIT_PROJECTION_AGG_SQL: &str = r#"COALESCE(
 /// and `PrimaryImageTag` are read caches that can be regenerated from
 /// `people`.
 pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> AppResult<()> {
-    sqlx::query(trusted_sql!(
-        r#"WITH target AS (
+    for _ in 0..4 {
+        let conflicted: bool = sqlx::query_scalar(trusted_sql!(
+            r#"WITH target AS MATERIALIZED (
                SELECT entity.id,
                       entity.people AS old_people,
                       (
@@ -876,17 +890,30 @@ pub async fn cache_item_person_projection(pool: &PgPool, item_id: i64) -> AppRes
                    FROM media_versions AS version
                    WHERE version.id = $1
                )
+           ), updated AS (
+               UPDATE media_entities AS entity
+               SET people = target.new_people
+               FROM target
+               WHERE entity.id = target.id
+                 AND entity.people IS NOT DISTINCT FROM target.old_people
+                 AND target.old_people IS DISTINCT FROM target.new_people
+               RETURNING entity.id
            )
-           UPDATE media_entities AS entity
-           SET people = target.new_people
-           FROM target
-           WHERE entity.id = target.id
-             AND entity.people IS DISTINCT FROM target.new_people"#
+           SELECT EXISTS (
+               SELECT 1 FROM target
+               WHERE old_people IS DISTINCT FROM new_people
+           ) AND NOT EXISTS (SELECT 1 FROM updated)"#
+        ))
+        .bind(item_id)
+        .fetch_one(pool)
+        .await?;
+        if !conflicted {
+            return Ok(());
+        }
+    }
+    Err(AppError::InternalError(
+        "Cast changed repeatedly while refreshing person credits".into(),
     ))
-    .bind(item_id)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Materializes any missing canonical person rows for one item's credits and
@@ -1126,32 +1153,78 @@ pub async fn get_by_id(pool: &PgPool, id: i64) -> AppResult<Option<PersonRow>> {
     .await?)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalLocalImageUpdate {
+    Updated(Option<String>),
+    Stale,
+}
+
+/// Publish a downloaded image only while the source and portrait still match
+/// the snapshot taken before the download.
+pub async fn set_local_image_if_unchanged(
+    pool: &PgPool,
+    identity_key: &str,
+    expected_image_path: Option<&str>,
+    expected_image_url: Option<&str>,
+    expected_primary_image_tag: Option<&str>,
+    image_path: &str,
+    primary_image_tag: &str,
+) -> AppResult<ConditionalLocalImageUpdate> {
+    let mut tx = pool.begin().await?;
+    let previous = sqlx::query_scalar::<_, Option<String>>(
+        r#"WITH locked AS (
+               SELECT id, image_path, image_url, primary_image_tag
+               FROM people WHERE identity_key = $1 FOR UPDATE
+           )
+           UPDATE people AS person
+           SET image_path = $5, primary_image_tag = $6, date_modified = NOW()
+           FROM locked
+           WHERE person.id = locked.id
+             AND locked.image_path IS NOT DISTINCT FROM $2
+             AND locked.image_url IS NOT DISTINCT FROM $3
+             AND locked.primary_image_tag IS NOT DISTINCT FROM $4
+           RETURNING locked.image_path"#,
+    )
+    .bind(identity_key)
+    .bind(expected_image_path)
+    .bind(expected_image_url)
+    .bind(expected_primary_image_tag)
+    .bind(image_path)
+    .bind(primary_image_tag)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(previous.map_or(
+        ConditionalLocalImageUpdate::Stale,
+        ConditionalLocalImageUpdate::Updated,
+    ))
+}
+
 async fn set_local_image_by_column<'q, T>(
     pool: &PgPool,
     column: &'static str,
     key: T,
-    image_path: &str,
-    primary_image_tag: &str,
+    image: Option<(&str, &str)>,
 ) -> AppResult<Option<String>>
 where
     T: sqlx::Encode<'q, Postgres> + sqlx::Type<Postgres> + Send + 'q,
 {
     let previous = sqlx::query_scalar::<_, Option<String>>(trusted_sql!(
-        r#"WITH old AS (
-               SELECT image_path FROM people WHERE {column} = $1
-           ), updated AS (
-               UPDATE people
-               SET image_path = $2,
-                   primary_image_tag = $3,
-                   date_modified = NOW()
-               WHERE {column} = $1
-               RETURNING id
+        r#"WITH locked AS (
+               SELECT id, image_path FROM people WHERE {column} = $1 FOR UPDATE
            )
-           SELECT old.image_path FROM old JOIN updated ON TRUE"#
+           UPDATE people AS person
+           SET image_path = $2,
+               image_url = CASE WHEN $2::text IS NULL THEN NULL ELSE person.image_url END,
+               primary_image_tag = $3,
+               date_modified = NOW()
+           FROM locked
+           WHERE person.id = locked.id
+           RETURNING locked.image_path"#
     ))
     .bind(key)
-    .bind(image_path)
-    .bind(primary_image_tag)
+    .bind(image.map(|(path, _)| path))
+    .bind(image.map(|(_, tag)| tag))
     .fetch_optional(pool)
     .await?
     .flatten();
@@ -1171,8 +1244,7 @@ pub async fn set_local_image(
         pool,
         "identity_key",
         identity_key,
-        image_path,
-        primary_image_tag,
+        Some((image_path, primary_image_tag)),
     )
     .await
 }
@@ -1185,29 +1257,11 @@ pub async fn set_local_image_by_id(
     image_path: &str,
     primary_image_tag: &str,
 ) -> AppResult<Option<String>> {
-    set_local_image_by_column(pool, "id", person_id, image_path, primary_image_tag).await
+    set_local_image_by_column(pool, "id", person_id, Some((image_path, primary_image_tag))).await
 }
 
 /// Clear a canonical person's local and remote primary image by primary ID,
 /// returning any previously stored local file path for post-commit cleanup.
 pub async fn clear_local_image_by_id(pool: &PgPool, person_id: i64) -> AppResult<Option<String>> {
-    let previous = sqlx::query_scalar::<_, Option<String>>(
-        r#"WITH old AS (
-               SELECT image_path FROM people WHERE id = $1
-           ), updated AS (
-               UPDATE people
-               SET image_path = NULL,
-                   image_url = NULL,
-                   primary_image_tag = NULL,
-                   date_modified = NOW()
-               WHERE id = $1
-               RETURNING id
-           )
-           SELECT old.image_path FROM old JOIN updated ON TRUE"#,
-    )
-    .bind(person_id)
-    .fetch_optional(pool)
-    .await?
-    .flatten();
-    Ok(previous)
+    set_local_image_by_column(pool, "id", person_id, None).await
 }

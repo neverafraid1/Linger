@@ -58,6 +58,77 @@ fn test_jpeg(width: u32, height: u32) -> Vec<u8> {
     output
 }
 
+fn render_test_state(root: &FsPath) -> ApiState {
+    use emby_core::{config::AppConfig, state::AppState};
+    use emby_media::transcode::TranscodeManager;
+    use std::sync::Arc;
+
+    let config = AppConfig {
+        database_url: "postgres://localhost/unused".into(),
+        database_max_connections: 1,
+        redis_url: None,
+        redis_key_prefix: "test".into(),
+        server_host: "127.0.0.1".into(),
+        server_port: 0,
+        ffmpeg_path: "ffmpeg".into(),
+        ffprobe_path: "ffprobe".into(),
+        transcode_dir: root.into(),
+        cache_dir: root.into(),
+        config_dir: root.into(),
+        data_dir: root.into(),
+        server_id: "render-test".into(),
+        web_dir: None,
+    };
+    let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+    let transcode = TranscodeManager::new(config.ffmpeg_path.clone(), config.transcode_dir.clone());
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (app, _, _) = AppState::new(pool, config, tx, None);
+    ApiState::new(app, Arc::new(transcode))
+}
+
+#[tokio::test]
+async fn cancelled_request_keeps_permit_until_blocking_render_finishes() {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    state.set_image_render_concurrency(1);
+    let permit = state.acquire_image_render_permit().await.unwrap();
+    let path = root.path().join("rendered.jpg");
+    let (started, entered) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    let (finished, mut completion) = oneshot::channel();
+    let request = tokio::spawn(async move {
+        render_and_cache(permit, &path, move || {
+            started.send(()).unwrap();
+            paused.blocking_recv().unwrap();
+            let query = ImageQuery {
+                width: Some(8),
+                ..Default::default()
+            };
+            let result = render_image_bytes(test_jpeg(16, 16), "image/jpeg", &query);
+            finished.send(result.is_ok()).unwrap();
+            result
+        })
+        .await
+    });
+    entered.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+
+    // Poll the competing request while the blocking worker is still paused.
+    let next = state.acquire_image_render_permit();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(next.as_mut()).is_pending());
+    resume.send(()).unwrap();
+    let _next_permit = tokio::time::timeout(Duration::from_secs(5), next)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(completion.try_recv().unwrap());
+}
+
 #[test]
 fn max_width_preserves_image_aspect_ratio() {
     let query = ImageQuery {

@@ -1274,8 +1274,11 @@ fn library_scan_probe_guard_honors_per_library_option_and_skip_enrichment() {
 
 #[test]
 fn reconcile_delete_protection_blocks_detached_empty_mounts_and_mass_deletes() {
-    // Small libraries below min_items remain freely deletable (preserves test & small-library UX).
-    assert!(evaluate_reconcile_delete_protection(10, 0, 10, 50, 20, false).is_ok());
+    // A small populated root may shrink but must not disappear.
+    assert!(evaluate_reconcile_delete_protection(0, 0, 0, 50, 20, false).is_ok());
+    assert!(evaluate_reconcile_delete_protection(1, 0, 1, 50, 20, false).is_err());
+    assert!(evaluate_reconcile_delete_protection(10, 0, 10, 50, 20, false).is_err());
+    assert!(evaluate_reconcile_delete_protection(10, 1, 9, 50, 20, false).is_ok());
     // Populated library scanning 0 files is blocked immediately.
     assert!(evaluate_reconcile_delete_protection(500, 0, 500, 50, 20, false).is_err());
     // Normal incremental removals within ratio pass.
@@ -1286,6 +1289,64 @@ fn reconcile_delete_protection_blocks_detached_empty_mounts_and_mass_deletes() {
     // Explicit override allows intentional bulk purge.
     assert!(evaluate_reconcile_delete_protection(1000, 0, 1000, 50, 20, true).is_ok());
     assert!(evaluate_reconcile_delete_protection(1000, 100, 900, 50, 100, false).is_ok());
+    assert!(evaluate_reconcile_delete_protection(10, 0, 10, 50, 100, false).is_err());
+    assert!(evaluate_reconcile_delete_protection(100, 99, 1, 50, 0, false).is_err());
+}
+
+#[test]
+fn root_inventory_blocks_minority_mount_loss_and_partial_root_overrun() {
+    let now = std::time::Instant::now();
+    let roots = [PathBuf::from("/movies"), PathBuf::from("/movies/cloud")];
+    for (local, remote, lost) in [(90, 10, 10), (50, 50, 11), (50, 50, 10)] {
+        let mut indexed = mount_movie_paths(&roots[0], local);
+        indexed.extend(mount_movie_paths(&roots[1], remote));
+        let discovered: Vec<_> = indexed[..100 - lost]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let mut inventory = RootInventory::from_discovery(&roots, &discovered);
+        for (i, path) in indexed.iter().enumerate() {
+            RootInventory::observe_indexed(&mut inventory, path, i >= discovered.len());
+        }
+        assert_eq!(inventory[0].existing, 100);
+        assert_eq!(inventory[1].existing, remote);
+        assert_eq!(inventory[1].discovered, remote - lost);
+        let mut breaker = RealtimeDeleteCircuitBreaker::new();
+        assert!(
+            breaker
+                .check_next_delete(1, 100, lost, 50, 20, false, now)
+                .is_ok()
+        );
+        let blocked = breaker.check_roots(1, &inventory, 50, 20, now).is_err();
+        assert_eq!(blocked, remote == 10 || lost > 10);
+        assert_eq!(breaker.is_tripped(1, now), blocked);
+    }
+}
+
+#[tokio::test]
+async fn nested_mount_requires_its_own_sentinel_and_media() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let parent = temp.path();
+    let nested = parent.join("Cloud");
+    tokio::fs::create_dir_all(nested.join("empty")).await?;
+    let roots = configured_library_root_paths(&json!([nested, parent, nested]));
+    assert_eq!(roots, [parent.to_path_buf(), nested.clone()]);
+    let sentinel = ".linlang-mount-ok";
+    tokio::fs::write(parent.join(sentinel), b"ok").await?;
+    let failure = check_library_mount_health(&roots, Some(sentinel))
+        .await
+        .unwrap_err();
+    assert!(failure.contains("Cloud"));
+    tokio::fs::write(nested.join(sentinel), b"ok").await?;
+    assert!(
+        check_library_mount_health(&roots, Some(sentinel))
+            .await
+            .is_ok()
+    );
+    assert!(!root_contains_media(&nested).await?);
+    tokio::fs::write(nested.join("empty/movie.mkv"), b"video").await?;
+    assert!(root_contains_media(&nested).await?);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1545,6 +1606,69 @@ fn delete_breaker_atomic_reservations_prevent_concurrent_over_deletion() {
         .unwrap()
         .release_delete_budget(library_id, first);
     assert!(reserve().is_ok(), "released capacity must be reusable");
+}
+
+#[test]
+fn pending_deletes_never_inflate_the_baseline() {
+    let now = std::time::Instant::now();
+    for (reserved, next) in [(20, 1), (15, 6)] {
+        let mut breaker = RealtimeDeleteCircuitBreaker::new();
+        assert_eq!(
+            breaker.reserve_delete_budget(1, 100, reserved, 50, 20, false, now),
+            Ok(reserved)
+        );
+        assert!(
+            breaker
+                .reserve_delete_budget(1, 100, next, 50, 20, false, now)
+                .is_err()
+        );
+        breaker.release_delete_budget(1, reserved);
+        assert!(!breaker.is_tripped(1, now));
+        assert_eq!(
+            breaker.reserve_delete_budget(1, 100, 20, 50, 20, false, now),
+            Ok(20)
+        );
+    }
+}
+
+#[test]
+fn partial_commit_charges_actual_losses_and_releases_skipped_paths() {
+    let mut breaker = RealtimeDeleteCircuitBreaker::new();
+    let now = std::time::Instant::now();
+    assert_eq!(
+        breaker.reserve_delete_budget(1, 100, 20, 50, 20, false, now),
+        Ok(20)
+    );
+    // Five commits, three skips and twelve still pending. Baseline stays 100.
+    breaker.commit_delete_budget(1, 8, 5, now);
+    assert!(
+        breaker
+            .check_next_delete(1, 95, 3, 50, 20, false, now)
+            .is_ok()
+    );
+    assert!(
+        breaker
+            .check_next_delete(1, 95, 4, 50, 20, false, now)
+            .is_err()
+    );
+    breaker.commit_delete_budget(1, 2, 1, now);
+    assert!(!breaker.is_tripped(1, now));
+    assert!(
+        breaker
+            .check_next_delete(1, 94, 4, 50, 20, false, now)
+            .is_ok()
+    );
+    breaker.release_delete_budget(1, 10);
+    assert!(
+        breaker
+            .check_next_delete(1, 94, 14, 50, 20, false, now)
+            .is_ok()
+    );
+    assert!(
+        breaker
+            .check_next_delete(1, 94, 15, 50, 20, false, now)
+            .is_err()
+    );
 }
 
 #[test]
@@ -2044,19 +2168,27 @@ async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> any
     let (del_tx, mut del_rx) = mpsc::channel(8);
     let mut retries = std::collections::VecDeque::new();
     let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
-    handle_renamed_fs_event(
+    let scan_lock = state.library_scan_lock(movie.library_id);
+    let scan = scan_lock.lock().await;
+    let notify = tokio::sync::Notify::new();
+    let mut next_warning = std::time::Instant::now();
+    let mut migration = Box::pin(handle_renamed_fs_event(
         &state,
         movie.library_id,
         from,
         &event.path,
         &pending,
-        &tokio::sync::Notify::new(),
+        &notify,
         &del_tx,
         &mut retries,
         &protection,
-        &mut std::time::Instant::now(),
-    )
-    .await;
+        &mut next_warning,
+    ));
+    assert!(futures_util::poll!(&mut migration).is_pending());
+    drop(scan);
+    // Tokio's FIFO mutex hands the released permit to the queued migration.
+    assert!(scan_lock.try_lock().is_err());
+    migration.await;
     assert!(retries.is_empty() && del_rx.try_recv().is_err());
     movie.assert_preserved(&state, &to, None).await?;
     let request = take_scan_request(&pending).await.unwrap();
@@ -2079,6 +2211,79 @@ async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> any
             .await?;
     assert!(old.is_none());
     libraries::delete(&state.db, movie.library_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn empty_minority_mount_blocks_realtime_and_full_library_deletion() -> anyhow::Result<()> {
+    let (temp, state) = mount_test_state().await?;
+    let local = temp.path().join("Local");
+    let cloud = temp.path().join("Cloud");
+    let mut paths = mount_movie_paths(&local, 90);
+    paths.extend(mount_movie_paths(&cloud, 100).into_iter().skip(90));
+    let id = seed_mount_test_library_and_movies(&state.db, &local, &json!({}), &paths).await?;
+    libraries::update(&state.db, id, None, Some(&json!([local, cloud])), None).await?;
+    for path in &paths[90..] {
+        tokio::fs::remove_file(path).await?;
+    }
+    // Even an otherwise legitimate removal in the healthy root must wait.
+    tokio::fs::remove_file(&paths[0]).await?;
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut retries = std::collections::VecDeque::new();
+    for path in [&paths[90], &paths[0]] {
+        handle_deleted_fs_event(
+            &state,
+            Some(id),
+            path,
+            &tokio::sync::Mutex::new(PendingScanQueue::new()),
+            &tokio::sync::Notify::new(),
+            &tx,
+            &mut retries,
+            0,
+            &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        )
+        .await;
+    }
+    let after_events = count_library_physical_versions(&state.db, id).await?;
+    run_library_scan(&state, Some(id), None, true, false, None, None).await?;
+    let after_scan = count_library_physical_versions(&state.db, id).await?;
+    libraries::delete(&state.db, id).await?;
+    assert!(retries.is_empty() && rx.try_recv().is_err());
+    assert_eq!((after_events, after_scan), (100, 100));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL 18 test database"]
+async fn small_empty_mount_requires_explicit_mass_delete_override() -> anyhow::Result<()> {
+    let (temp, state) = mount_test_state().await?;
+    let root = temp.path().join("Movies");
+    let subdir = root.join("Drama");
+    let paths = mount_movie_paths(&subdir, 3);
+    let id = seed_mount_test_library_and_movies(&state.db, &root, &json!({}), &paths).await?;
+    tokio::fs::remove_dir_all(&subdir).await?;
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut retries = std::collections::VecDeque::new();
+    handle_deleted_directory_event(
+        &state,
+        id,
+        &subdir,
+        &tx,
+        &mut retries,
+        0,
+        &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+    )
+    .await;
+    run_library_scan(&state, Some(id), None, true, false, None, None).await?;
+    let protected = count_library_physical_versions(&state.db, id).await?;
+    let options = json!({"LinlangAllowMassDelete": true});
+    libraries::update(&state.db, id, None, None, Some(&options)).await?;
+    run_library_scan(&state, Some(id), None, true, false, None, None).await?;
+    let overridden = count_library_physical_versions(&state.db, id).await?;
+    libraries::delete(&state.db, id).await?;
+    assert!(retries.is_empty() && rx.try_recv().is_err());
+    assert_eq!((protected, overridden), (3, 0));
     Ok(())
 }
 

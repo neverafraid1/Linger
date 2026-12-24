@@ -10,7 +10,68 @@
 //! For each field, the value from the highest-priority provider that has
 //! a non-empty value is used.
 
+use std::collections::HashMap;
+
 use crate::provider::MetadataResult;
+
+pub(crate) const TRUSTED_PROVIDERS: [&str; 3] = ["Tmdb", "Tvdb", "Imdb"];
+
+fn canonical_provider_key(key: &str) -> &str {
+    TRUSTED_PROVIDERS
+        .into_iter()
+        .find(|provider| provider.eq_ignore_ascii_case(key))
+        .unwrap_or(key)
+}
+
+/// Keep lookup and final merge precedence identical, including for legacy
+/// provider keys whose casing differs from the wire format.
+pub(crate) fn merge_provider_ids(
+    target: &mut HashMap<String, String>,
+    incoming: &HashMap<String, String>,
+) {
+    for (key, value) in incoming {
+        insert_provider_id(target, key, value);
+    }
+}
+
+pub(crate) fn insert_provider_id(target: &mut HashMap<String, String>, key: &str, value: &str) {
+    let key = canonical_provider_key(key.trim());
+    let value = value.trim();
+    if !key.is_empty() && !value.is_empty() {
+        target
+            .entry(key.to_string())
+            .or_insert_with(|| value.to_string());
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IdentityMatch {
+    Conflict,
+    Unrelated,
+    Corroborated,
+}
+
+/// A matching weaker alias cannot cancel a conflict on another trusted ID.
+pub(crate) fn compare_identity(
+    known: &HashMap<String, String>,
+    candidate: &HashMap<String, String>,
+) -> IdentityMatch {
+    let mut relation = IdentityMatch::Unrelated;
+    for (key, id) in candidate {
+        let provider = canonical_provider_key(key.trim());
+        if !TRUSTED_PROVIDERS.contains(&provider) || id.trim().is_empty() {
+            continue;
+        }
+        let Some(expected) = known.get(provider) else {
+            continue;
+        };
+        if !expected.eq_ignore_ascii_case(id.trim()) {
+            return IdentityMatch::Conflict;
+        }
+        relation = IdentityMatch::Corroborated;
+    }
+    relation
+}
 
 /// Merge multiple MetadataResult instances by priority.
 ///
@@ -105,16 +166,7 @@ pub fn merge(sources: &[(u32, MetadataResult)]) -> MetadataResult {
         merge_people!(writers);
         merge_people!(actors);
 
-        // Provider IDs — merge all (don't overwrite existing keys)
-        for (k, v) in &src.provider_ids {
-            if k.trim().is_empty() || v.trim().is_empty() {
-                continue;
-            }
-            result
-                .provider_ids
-                .entry(k.clone())
-                .or_insert_with(|| v.clone());
-        }
+        merge_provider_ids(&mut result.provider_ids, &src.provider_ids);
     }
 
     // Set provider name to the highest-priority source that contributed
@@ -203,6 +255,29 @@ mod tests {
             merged.provider_ids.get("Imdb").map(String::as_str),
             Some("tt456")
         );
+    }
+
+    #[test]
+    fn trusted_ids_use_canonical_keys_and_conflicts_outweigh_shared_aliases() {
+        let mut known = HashMap::new();
+        merge_provider_ids(
+            &mut known,
+            &HashMap::from([
+                ("TMDB".into(), " 123 ".into()),
+                ("imdb".into(), "tt456".into()),
+            ]),
+        );
+        let candidate = HashMap::from([
+            ("Tmdb".into(), "999".into()),
+            ("Imdb".into(), "TT456".into()),
+        ]);
+        assert_eq!(
+            compare_identity(&known, &candidate),
+            IdentityMatch::Conflict
+        );
+        merge_provider_ids(&mut known, &candidate);
+        assert_eq!(known["Tmdb"], "123");
+        assert_eq!(known.len(), 2);
     }
 
     #[test]

@@ -27,9 +27,8 @@ use tracing::{debug, error, info, warn};
 const MAX_POLL_CHANGE_EVENTS: usize = 4096;
 /// Guard against a detached or partially degraded FUSE/CD2 mount that appears
 /// empty or drops a large fraction of entries without returning an I/O error.
-/// When a previously populated root suddenly loses >20% of tracked files,
-/// preserve the previous snapshot and defer to the protected full-library scan
-/// instead of emitting mass individual `Deleted` events.
+/// Only partial losses use the size threshold. A completely empty snapshot
+/// is suspect even when the previous snapshot held a single file.
 const POLL_EMPTY_PROTECT_MIN_ITEMS: usize = 50;
 const POLL_MASS_DELETE_MAX_RATIO_PERCENT: usize = 20;
 
@@ -428,25 +427,25 @@ async fn poll_directory_with_changes(
 ) -> AppResult<Vec<(PathBuf, FsEventKind)>> {
     let mut changes = Vec::new();
     let current = poll_snapshot(dir).await?;
+    if !known.is_empty() && current.is_empty() {
+        warn!(
+            path = %dir.display(),
+            previous_items = known.len(),
+            "Polling saw an empty directory for a previously populated library root; preserving snapshot to protect against detached mount"
+        );
+        return Err(emby_core::error::AppError::IoError(std::io::Error::other(
+            format!(
+                "Library root {} unexpectedly became empty (had {} tracked files); refusing mass delete",
+                dir.display(),
+                known.len()
+            ),
+        )));
+    }
     if emit_changes {
         let missing_count = known
             .keys()
             .filter(|path| !current.contains_key(*path))
             .count();
-        if known.len() >= POLL_EMPTY_PROTECT_MIN_ITEMS && current.is_empty() {
-            warn!(
-                path = %dir.display(),
-                previous_items = known.len(),
-                "Polling saw an empty directory for a previously populated library root; preserving snapshot to protect against detached mount"
-            );
-            return Err(emby_core::error::AppError::IoError(std::io::Error::other(
-                format!(
-                    "Library root {} unexpectedly became empty (had {} tracked files); refusing mass delete",
-                    dir.display(),
-                    known.len()
-                ),
-            )));
-        }
         if known.len() >= POLL_EMPTY_PROTECT_MIN_ITEMS
             && missing_count.saturating_mul(100)
                 > known
@@ -547,6 +546,11 @@ impl FileFingerprint {
 /// One native watcher covers all roots of a single library. A backend reporting
 /// both endpoints across a boundary contributes only the locally owned half.
 fn map_notify_event(library_id: i64, roots: &[PathBuf], event: NotifyEvent) -> Vec<WatcherEvent> {
+    // Kernel queue overflow may have neither a path nor a useful event kind.
+    // Use the same per-library debounce key as a raw channel overflow.
+    if event.need_rescan() {
+        return vec![full_refresh_event(Some(library_id)).into()];
+    }
     let local = |path: &Path| roots.iter().any(|root| path.starts_with(root));
     let wrap = |path: PathBuf, kind, tracker| WatcherEvent {
         event: FsEvent {
@@ -903,6 +907,15 @@ mod tests {
         }
         assert!(state.drain_due(Some(now)).is_empty());
         state.drain_due(Some(now + QUIET))
+    }
+
+    #[test]
+    fn native_rescan_flags_coalesce_even_without_paths() {
+        let overflow = NotifyEvent::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        let events = native_burst([overflow.clone(), overflow.add_path(PathBuf::from(OLD))]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].library_id, Some(10));
+        assert!(matches!(events[0].kind, FsEventKind::ManualRefresh));
     }
 
     fn assert_one_rename(events: &[FsEvent]) {
@@ -1329,13 +1342,15 @@ mod tests {
             modified_nanoseconds: 4,
             size: 5,
         };
-        let mut known: HashMap<PathBuf, FileFingerprint> = (0..POLL_EMPTY_PROTECT_MIN_ITEMS)
-            .map(|i| (root.join(format!("movie-{i}.mkv")), fingerprint))
-            .collect();
-
-        let err = poll_directory(&root, &mut known).await.unwrap_err();
-        assert!(err.to_string().contains("unexpectedly became empty"));
-        assert_eq!(known.len(), POLL_EMPTY_PROTECT_MIN_ITEMS);
+        for size in [1, POLL_EMPTY_PROTECT_MIN_ITEMS] {
+            let mut known: HashMap<PathBuf, FileFingerprint> = (0..size)
+                .map(|i| (root.join(format!("movie-{i}.mkv")), fingerprint))
+                .collect();
+            let previous = known.clone();
+            let err = poll_directory(&root, &mut known).await.unwrap_err();
+            assert!(err.to_string().contains("unexpectedly became empty"));
+            assert_eq!(known, previous);
+        }
 
         tokio::fs::remove_dir_all(root).await.unwrap();
     }

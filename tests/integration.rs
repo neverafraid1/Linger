@@ -22,8 +22,10 @@ mod auth_test;
 // Items / UserLibrary
 mod db_multiversion_test;
 mod image_integrity_test;
+mod images_test;
 mod items_test;
 mod media_versions_test;
+mod metadata_test;
 mod module4_metadata_images_test;
 mod module5_compat_backup_test;
 mod person_credits_test;

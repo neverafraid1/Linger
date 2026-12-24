@@ -23,6 +23,86 @@ use crate::provider::{
 const TMDB_BASE: &str = "https://api.themoviedb.org/3";
 const TMDB_IMAGE_BASE: &str = "https://image.tmdb.org/t/p";
 
+// Required arrays and coordinates distinguish a complete empty catalogue
+// from a truncated response. Any failed season invalidates the whole lookup.
+#[derive(Deserialize)]
+struct CatalogSeries {
+    seasons: Vec<CatalogSeason>,
+    number_of_seasons: Option<usize>,
+    number_of_episodes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct CatalogSeason {
+    season_number: i32,
+    episode_count: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct CatalogSeasonDetail {
+    episodes: Vec<CatalogEpisode>,
+}
+
+#[derive(Deserialize)]
+struct CatalogEpisode {
+    name: Option<String>,
+    overview: Option<String>,
+    air_date: Option<String>,
+    season_number: i32,
+    episode_number: i32,
+}
+
+impl CatalogSeries {
+    fn validated_seasons(mut self) -> AppResult<Vec<CatalogSeason>> {
+        self.seasons.sort_by_key(|season| season.season_number);
+        let regular = self.seasons.iter().filter(|s| s.season_number > 0).count();
+        if self.number_of_seasons.is_some_and(|count| count != regular)
+            || self.seasons.iter().any(|s| s.season_number < 0)
+            || self
+                .seasons
+                .windows(2)
+                .any(|pair| pair[0].season_number == pair[1].season_number)
+        {
+            return Err(AppError::BadGateway("Invalid TMDB season list".into()));
+        }
+        Ok(self.seasons)
+    }
+}
+
+impl CatalogSeasonDetail {
+    fn into_entries(self, season: &CatalogSeason) -> AppResult<Vec<EpisodeCatalogEntry>> {
+        if season
+            .episode_count
+            .is_some_and(|n| n != self.episodes.len())
+            || self
+                .episodes
+                .iter()
+                .any(|episode| episode.season_number != season.season_number)
+        {
+            return Err(AppError::BadGateway(format!(
+                "Incomplete TMDB season {}",
+                season.season_number
+            )));
+        }
+        Ok(self
+            .episodes
+            .into_iter()
+            .map(|episode| EpisodeCatalogEntry {
+                season_number: episode.season_number,
+                episode_number: episode.episode_number,
+                production_year: episode
+                    .air_date
+                    .as_deref()
+                    .and_then(|date| date.split('-').next())
+                    .and_then(|year| year.parse().ok()),
+                name: episode.name,
+                overview: episode.overview,
+                premiere_date: episode.air_date,
+            })
+            .collect())
+    }
+}
+
 #[derive(Deserialize)]
 struct TmdbImage {
     file_path: String,
@@ -1191,78 +1271,30 @@ impl MetadataProvider for TmdbProvider {
         language: Option<&str>,
     ) -> AppResult<Vec<EpisodeCatalogEntry>> {
         let external_id = validate_numeric_external_id(external_id, "TMDB series")?;
-        #[derive(Deserialize)]
-        struct SeriesDetail {
-            #[serde(default)]
-            seasons: Vec<Season>,
-        }
-        #[derive(Deserialize)]
-        struct Season {
-            season_number: Option<i32>,
-        }
-        #[derive(Deserialize)]
-        struct SeasonDetail {
-            #[serde(default)]
-            episodes: Vec<Episode>,
-        }
-        #[derive(Deserialize)]
-        struct Episode {
-            name: Option<String>,
-            overview: Option<String>,
-            air_date: Option<String>,
-            season_number: Option<i32>,
-            episode_number: Option<i32>,
-        }
-
         let language = language.unwrap_or(&self.language);
-        let series: SeriesDetail = self
+        let series: CatalogSeries = self
             .get(&format!("/tv/{external_id}"), &[("language", language)])
             .await?;
-        let season_numbers = series
-            .seasons
-            .into_iter()
-            .filter_map(|season| season.season_number)
-            .filter(|number| *number >= 0)
-            .collect::<Vec<_>>();
-        let season_entries =
-            stream::iter(season_numbers.into_iter().map(|season_number| async move {
-                let season: SeasonDetail = self
-                    .get(
-                        &format!("/tv/{external_id}/season/{season_number}"),
-                        &[("language", language)],
-                    )
-                    .await?;
-                Ok::<_, AppError>(
-                    season
-                        .episodes
-                        .into_iter()
-                        .filter_map(|episode| {
-                            let season_number = episode.season_number.unwrap_or(season_number);
-                            let episode_number = episode.episode_number?;
-                            (season_number >= 0 && episode_number >= 0).then(|| {
-                                EpisodeCatalogEntry {
-                                    season_number,
-                                    episode_number,
-                                    production_year: episode
-                                        .air_date
-                                        .as_deref()
-                                        .and_then(|date| date.split('-').next())
-                                        .and_then(|year| year.parse().ok()),
-                                    name: episode.name,
-                                    overview: episode.overview,
-                                    premiere_date: episode.air_date,
-                                }
-                            })
-                        })
-                        .collect::<Vec<_>>(),
+        let expected_episodes = series.number_of_episodes;
+        let seasons = series.validated_seasons()?;
+        let season_entries = stream::iter(seasons.into_iter().map(|season| async move {
+            let detail: CatalogSeasonDetail = self
+                .get(
+                    &format!("/tv/{external_id}/season/{}", season.season_number),
+                    &[("language", language)],
                 )
-            }))
-            .buffer_unordered(4)
-            .try_collect::<Vec<_>>()
-            .await?;
+                .await?;
+            detail.into_entries(&season)
+        }))
+        .buffer_unordered(4)
+        .try_collect::<Vec<_>>()
+        .await?;
         let mut entries = season_entries.into_iter().flatten().collect::<Vec<_>>();
+        // The series total can exclude specials. A shortfall is still incomplete.
+        if expected_episodes.is_some_and(|count| entries.len() < count) {
+            return Err(AppError::BadGateway("Incomplete TMDB catalogue".into()));
+        }
         entries.sort_by_key(|entry| (entry.season_number, entry.episode_number));
-        entries.dedup_by_key(|entry| (entry.season_number, entry.episode_number));
         Ok(entries)
     }
 }
@@ -1345,8 +1377,43 @@ mod tests {
     };
 
     use super::{
-        TmdbProvider, certification_country_chain, fallback_languages, pick_rating_for_countries,
+        CatalogSeason, CatalogSeasonDetail, CatalogSeries, TmdbProvider,
+        certification_country_chain, fallback_languages, pick_rating_for_countries,
     };
+
+    #[test]
+    fn catalog_requires_seasons_and_numbered_episodes() {
+        for payload in ["{}", r#"{"seasons":[{}]}"#] {
+            assert!(serde_json::from_str::<CatalogSeries>(payload).is_err());
+        }
+        for payload in [
+            "{}",
+            r#"{"episodes":[{"season_number":1}]}"#,
+            r#"{"episodes":[{"episode_number":1}]}"#,
+        ] {
+            assert!(serde_json::from_str::<CatalogSeasonDetail>(payload).is_err());
+        }
+        let empty: CatalogSeries = serde_json::from_str(r#"{"seasons":[]}"#).unwrap();
+        assert!(empty.validated_seasons().unwrap().is_empty());
+    }
+
+    #[test]
+    fn catalog_rejects_truncated_or_mismatched_seasons() {
+        let series: CatalogSeries =
+            serde_json::from_str(r#"{"seasons":[],"number_of_seasons":1}"#).unwrap();
+        assert!(series.validated_seasons().is_err());
+        let season = CatalogSeason {
+            season_number: 1,
+            episode_count: Some(1),
+        };
+        for payload in [
+            r#"{"episodes":[]}"#,
+            r#"{"episodes":[{"season_number":2,"episode_number":1}]}"#,
+        ] {
+            let detail: CatalogSeasonDetail = serde_json::from_str(payload).unwrap();
+            assert!(detail.into_entries(&season).is_err());
+        }
+    }
 
     #[test]
     fn fallback_languages_cover_chinese_and_non_english_locales() {

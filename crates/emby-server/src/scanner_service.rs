@@ -46,6 +46,36 @@ fn with_mount_protection<T>(
     update(&mut protection)
 }
 
+/// Retry only after a failed startup read. Serializing the retry with runtime
+/// configuration updates prevents overwriting a newer administrative save.
+async fn ensure_delete_settings(state: &AppState, protection: &SharedMountProtection) -> bool {
+    let ready = || with_mount_protection(protection, |guard| guard.delete_settings_ready);
+    if ready() {
+        return true;
+    }
+    let mut rt = state.runtime_config.write().await;
+    if ready() {
+        return true;
+    }
+    let read = emby_db::repo::settings::get_all(&state.db);
+    match tokio::time::timeout(Duration::from_secs(2), read).await {
+        Ok(Ok(settings)) => {
+            crate::apply_delete_settings(&mut rt, &settings);
+            with_mount_protection(protection, |guard| guard.delete_settings_ready = true);
+            info!("Loaded persisted scanner deletion protection after startup failure");
+            true
+        }
+        Ok(Err(error)) => {
+            warn!(%error, "Scanner deletion protection unavailable, preserving catalog");
+            false
+        }
+        Err(_) => {
+            warn!("Scanner deletion settings retry timed out, preserving catalog");
+            false
+        }
+    }
+}
+
 fn emit_task_completion_webhook(
     state: &AppState,
     completion: emby_db::repo::tasks::TaskCompletion,
@@ -832,17 +862,7 @@ pub(crate) async fn reconcile_library_watchers(
         if !realtime {
             continue;
         }
-        let mut paths: Vec<PathBuf> = library
-            .paths
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|value| value.as_str())
-            .filter(|path| !path.trim().is_empty())
-            .map(PathBuf::from)
-            .collect();
-        paths.sort();
-        paths.dedup();
+        let paths = configured_library_root_paths(&library.paths);
         if !paths.is_empty() {
             let recently_scanned = library.last_scan_at.is_some_and(|last_scan_at| {
                 last_scan_at > chrono::Utc::now() - chrono::Duration::minutes(1)
@@ -1171,10 +1191,14 @@ pub(crate) async fn take_scan_request(
     })
 }
 
-fn containing_library_root(library: &LibraryRow, path: &Path) -> Option<PathBuf> {
-    configured_library_root_paths(&library.paths)
-        .into_iter()
+// Configured roots are sorted shallowest first. Backoff belongs to the
+// most specific mount, including a nested root covered by a parent walk.
+fn containing_library_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
+    roots
+        .iter()
+        .rev()
         .find(|root| path.starts_with(root))
+        .map(PathBuf::as_path)
 }
 
 fn skip_backed_off_path(
@@ -1219,10 +1243,7 @@ pub(crate) async fn probe_with_backoff<T>(
 }
 
 fn scan_root_for_path<'a>(roots: &'a [PathBuf], path: &'a Path) -> &'a Path {
-    roots
-        .iter()
-        .find(|root| path.starts_with(root))
-        .map_or(path, PathBuf::as_path)
+    containing_library_root(roots, path).unwrap_or(path)
 }
 
 fn record_mount_failure(mount_protection: &SharedMountProtection, root: &Path) {
@@ -1242,8 +1263,9 @@ async fn back_off_event_root(
     };
     match emby_db::repo::libraries::get_by_id(&state.db, library_id).await {
         Ok(Some(library)) => {
-            if let Some(root) = containing_library_root(&library, path) {
-                record_mount_failure(mount_protection, &root);
+            let roots = configured_library_root_paths(&library.paths);
+            if let Some(root) = containing_library_root(&roots, path) {
+                record_mount_failure(mount_protection, root);
             }
         }
         Ok(None) => {}
@@ -1377,6 +1399,10 @@ async fn prepare_rename(
     pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
     mount_protection: &SharedMountProtection,
 ) -> RenameAction {
+    // Serialize both native and CloudDrive migrations with the discovery
+    // snapshot. Return the action before a fallback delete takes this lock.
+    let scan_lock = state.library_scan_lock(library_id);
+    let _mutation = scan_lock.lock().await;
     let to_meta = match probe_metadata(to).await {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return RenameAction::DeleteSource,
@@ -1611,7 +1637,8 @@ pub(crate) async fn handle_deleted_fs_event(
     .await;
 }
 
-/// Owns only reserved slots. No mutex guard survives a database or filesystem await.
+/// The caller holds the library's async scan lock from the inventory read
+/// through commit. The shared synchronous mutex only protects memory updates.
 struct DeleteBudgetGuard {
     protection: SharedMountProtection,
     library_id: i64,
@@ -1626,8 +1653,22 @@ impl DeleteBudgetGuard {
         requested: usize,
         rt: &RuntimeConfig,
         allow_mass_delete: bool,
+        roots: &[RootInventory],
     ) -> Result<Self, String> {
         let remaining = with_mount_protection(protection, |guard| {
+            if !guard.delete_settings_ready {
+                return Err("Persisted deletion protection settings unavailable".into());
+            }
+            let now = Instant::now();
+            if !allow_mass_delete {
+                guard.delete_breaker.check_roots(
+                    library_id,
+                    roots,
+                    rt.scan_delete_protect_min_items,
+                    rt.scan_delete_protect_max_ratio_percent,
+                    now,
+                )?;
+            }
             guard.delete_breaker.reserve_delete_budget(
                 library_id,
                 existing,
@@ -1635,7 +1676,7 @@ impl DeleteBudgetGuard {
                 rt.scan_delete_protect_min_items,
                 rt.scan_delete_protect_max_ratio_percent,
                 allow_mass_delete,
-                Instant::now(),
+                now,
             )
         })?;
         Ok(Self {
@@ -1645,16 +1686,36 @@ impl DeleteBudgetGuard {
         })
     }
 
-    fn commit(&mut self, requested: usize, deleted: usize) {
+    fn commit(
+        &mut self,
+        requested: usize,
+        cleanup: &items::DeletedMediaCleanup,
+        roots: &[PathBuf],
+    ) {
         let release = requested.min(self.remaining);
         self.remaining -= release;
+        let losses = roots
+            .iter()
+            .filter_map(|root| {
+                let count = cleanup
+                    .media_paths
+                    .iter()
+                    .filter(|path| Path::new(path).starts_with(root))
+                    .count();
+                (count > 0).then(|| (root.clone(), count))
+            })
+            .collect();
         with_mount_protection(&self.protection, |guard| {
+            let now = Instant::now();
             guard.delete_breaker.commit_delete_budget(
                 self.library_id,
                 release,
-                deleted,
-                Instant::now(),
+                cleanup.version_ids.len(),
+                now,
             );
+            guard
+                .delete_breaker
+                .record_root_losses(self.library_id, losses, now);
         });
     }
 }
@@ -1675,6 +1736,7 @@ struct RealtimeDeleteProtection<'a> {
     mount_protection: &'a SharedMountProtection,
     library_id: i64,
     root: PathBuf,
+    roots: Vec<PathBuf>,
     allow_mass_delete: bool,
 }
 
@@ -1684,7 +1746,8 @@ impl<'a> RealtimeDeleteProtection<'a> {
         library: &LibraryRow,
         path: &Path,
     ) -> Option<Self> {
-        let Some(root) = containing_library_root(library, path) else {
+        let roots = configured_library_root_paths(&library.paths);
+        let Some(root) = containing_library_root(&roots, path) else {
             warn!(
                 library = %library.name,
                 path = %path.display(),
@@ -1696,7 +1759,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
             library_option_bool(&library.options, "LinlangAllowMassDelete", false);
         let blocked = with_mount_protection(mount_protection, |guard| {
             let now = Instant::now();
-            if guard.probe_backoff.is_backed_off(&root, now) {
+            if guard.probe_backoff.is_backed_off(root, now) {
                 Some("mount probe backoff")
             } else if !allow_mass_delete && guard.delete_breaker.is_tripped(library.id, now) {
                 Some("delete circuit breaker cooldown")
@@ -1715,10 +1778,8 @@ impl<'a> RealtimeDeleteProtection<'a> {
         }
 
         let sentinel = library_mount_sentinel_file(&library.options);
-        if let Err(reason) =
-            check_library_mount_health(std::slice::from_ref(&root), sentinel.as_deref()).await
+        if let Err(reason) = check_scan_mounts(&roots, sentinel.as_deref(), mount_protection).await
         {
-            record_mount_failure(mount_protection, &root);
             warn!(
                 library = %library.name,
                 path = %path.display(),
@@ -1730,7 +1791,8 @@ impl<'a> RealtimeDeleteProtection<'a> {
         Some(Self {
             mount_protection,
             library_id: library.id,
-            root,
+            root: root.to_path_buf(),
+            roots,
             allow_mass_delete,
         })
     }
@@ -1754,21 +1816,78 @@ impl<'a> RealtimeDeleteProtection<'a> {
         }
     }
 
+    async fn has_media(&self, root: &Path) -> Option<bool> {
+        root_contains_media(root)
+            .await
+            .inspect_err(|error| {
+                record_mount_failure(self.mount_protection, root);
+                warn!(root = %root.display(), %error, "Cannot confirm media under library root");
+            })
+            .ok()
+    }
+
+    async fn root_inventory(
+        &self,
+        state: &AppState,
+        path: &Path,
+        requested: usize,
+        library_count: usize,
+    ) -> anyhow::Result<Option<Vec<RootInventory>>> {
+        if self.allow_mass_delete {
+            return Ok(Some(Vec::new()));
+        }
+        let mut inventory = Vec::new();
+        for root in &self.roots {
+            let affected = path.starts_with(root);
+            let Some(populated) = self.has_media(root).await else {
+                return Ok(None);
+            };
+            if !affected && populated {
+                continue;
+            }
+            let existing = if self.roots.len() == 1 {
+                library_count
+            } else {
+                items::count_library_paths_under_prefix(
+                    &state.db,
+                    self.library_id,
+                    &root.to_string_lossy(),
+                )
+                .await?
+            };
+            if existing > 0 && !populated {
+                warn!(root = %root.display(), existing, "Blocking deletion under an empty mount");
+                return Ok(None);
+            }
+            if affected {
+                inventory.push(RootInventory {
+                    root: root.clone(),
+                    existing,
+                    discovered: existing.saturating_sub(requested),
+                    missing: requested,
+                });
+            }
+        }
+        Ok(Some(inventory))
+    }
+
     async fn reserve(
         &self,
         state: &AppState,
+        path: &Path,
         requested: usize,
-        check_empty_root: bool,
     ) -> anyhow::Result<Option<DeleteBudgetGuard>> {
-        let existing = count_library_physical_versions(&state.db, self.library_id).await?;
-        let rt = state.runtime_config.read().await;
-        if check_empty_root
-            && !self.allow_mass_delete
-            && existing >= rt.scan_delete_protect_min_items
-        {
-            warn!(root = %self.root.display(), existing, "Blocking deletion under an empty root");
+        if !ensure_delete_settings(state, self.mount_protection).await {
             return Ok(None);
         }
+        let existing = count_library_physical_versions(&state.db, self.library_id).await?;
+        let Some(roots) = self
+            .root_inventory(state, path, requested, existing)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let rt = state.runtime_config.read().await;
         match DeleteBudgetGuard::reserve(
             self.mount_protection,
             self.library_id,
@@ -1776,6 +1895,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
             requested,
             &rt,
             self.allow_mass_delete,
+            &roots,
         ) {
             Ok(budget) => Ok(Some(budget)),
             Err(reason) => {
@@ -1788,48 +1908,23 @@ impl<'a> RealtimeDeleteProtection<'a> {
         }
     }
 
-    async fn probe_empty_root(&self) -> std::io::Result<bool> {
-        root_directory_is_empty(&self.root)
-            .await
-            .inspect_err(|error| {
-                record_mount_failure(self.mount_protection, &self.root);
-                warn!(
-                    root = %self.root.display(),
-                    %error,
-                    "Blocking realtime deletion because library root could not be read"
-                );
-            })
-    }
-
     async fn approve_file(
         &self,
         state: &AppState,
         path: &Path,
         directory_budget: Option<&mut DeleteBudgetGuard>,
     ) -> anyhow::Result<Option<DeleteBudgetGuard>> {
-        let Ok(empty) = self.probe_empty_root().await else {
-            return Ok(None);
-        };
         if !self.path_is_missing(path).await {
             return Ok(None);
         }
         let Some(batch) = directory_budget else {
-            return self.reserve(state, 1, empty).await;
+            return self.reserve(state, path, 1).await;
         };
         if batch.library_id != self.library_id || batch.remaining == 0 {
             return Ok(None);
         }
-        if empty && !self.allow_mass_delete {
-            let existing = count_library_physical_versions(&state.db, self.library_id).await?;
-            if existing
-                >= state
-                    .runtime_config
-                    .read()
-                    .await
-                    .scan_delete_protect_min_items
-            {
-                return Ok(None);
-            }
+        if !self.allow_mass_delete && self.has_media(&self.root).await != Some(true) {
+            return Ok(None);
         }
         // Transfer one slot so a failed or cancelled child releases it exactly once.
         batch.remaining -= 1;
@@ -1881,6 +1976,9 @@ async fn delete_directory_descendants(
     deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
     mount_protection: &SharedMountProtection,
 ) -> anyhow::Result<()> {
+    // Descendants borrow this approval and must not reacquire the scan lock.
+    let scan_lock = state.library_scan_lock(library_id);
+    let _mutation = scan_lock.lock().await;
     let prefix = dir_path.to_string_lossy();
     let direct_limit = crate::clouddrive_bridge::DIRECTORY_DELETE_DIRECT_LIMIT;
     let mut batch = items::list_library_paths_under_prefix(
@@ -1912,7 +2010,7 @@ async fn delete_directory_descendants(
     } else {
         batch.len()
     };
-    let Some(mut budget) = protection.reserve(state, missing_count, false).await? else {
+    let Some(mut budget) = protection.reserve(state, dir_path, missing_count).await? else {
         return Ok(());
     };
 
@@ -2010,6 +2108,12 @@ async fn remove_deleted_media_item(
             library_id: row.library_id,
         };
     }
+    // Directory children already run inside their parent's mutation lock.
+    // The path predicate also guards a lookup that predates lock acquisition.
+    let _mutation = match &directory_budget {
+        None => Some(state.library_scan_lock(row.library_id).lock_owned().await),
+        Some(_) => None,
+    };
     let library = match emby_db::repo::libraries::get_by_id(&state.db, row.library_id).await {
         Ok(Some(library)) => library,
         Ok(None) => return DeletedMediaRemovalOutcome::BlockedByMountProtection,
@@ -2034,7 +2138,8 @@ async fn remove_deleted_media_item(
         Err(error) => return DeletedMediaRemovalOutcome::Failed(error.to_string()),
     };
 
-    let cleanup = match emby_db::repo::items::delete(&state.db, row.id).await {
+    let candidate = [(row.id, path_str.clone())];
+    let cleanup = match items::delete_many_matching_paths(&state.db, &candidate).await {
         Ok(cleanup) => cleanup,
         Err(error) => {
             warn!("Failed to remove deleted item {path_str}: {error}");
@@ -2042,11 +2147,11 @@ async fn remove_deleted_media_item(
         }
     };
 
-    // Another worker can win the race and leave delete() with no affected rows.
+    // A concurrent removal or rename consumes no budget and owns no cleanup.
     if cleanup.version_ids.is_empty() {
         return DeletedMediaRemovalOutcome::NotIndexed;
     }
-    budget.commit(1, cleanup.version_ids.len());
+    budget.commit(1, &cleanup, &protection.roots);
 
     debug!("Auto-removed deleted file: {path_str}");
     remove_deleted_media_cache(state, &cleanup).await;
@@ -2505,7 +2610,7 @@ fn collapse_incremental_target_dir(path: &Path) -> PathBuf {
     }
 }
 
-async fn check_full_scan_mounts(
+async fn check_scan_mounts(
     roots: &[PathBuf],
     sentinel: Option<&str>,
     mount_protection: &SharedMountProtection,
@@ -2537,6 +2642,7 @@ async fn check_full_scan_mounts(
 /// Settings shared by discovery, reconciliation and background enrichment for one library.
 struct LibraryScan {
     protection: SharedMountProtection,
+    delete_settings_ready: bool,
     scan_start_generation: u64,
     state: AppState,
     lib: LibraryRow,
@@ -2557,6 +2663,11 @@ struct LibraryScan {
     provider_bundle: ProviderBundle,
     metadata_lang: String,
     proxy_url: Option<String>,
+}
+
+struct ReconciliationPlan {
+    candidates: Vec<(i64, String)>,
+    roots: Vec<RootInventory>,
 }
 
 #[derive(Default)]
@@ -2634,9 +2745,11 @@ async fn scan_single_library(
     rt: &RuntimeConfig,
 ) -> anyhow::Result<()> {
     let library_scan_lock = state.library_scan_lock(lib.id);
-    let _library_scan_guard = library_scan_lock.lock().await;
+    let library_scan_guard = library_scan_lock.lock().await;
 
     let is_incremental_scan = incremental_paths.is_some();
+    // Keep the entire configuration through reconciliation. Only recursive
+    // discovery targets are minimized to avoid walking a nested mount twice.
     let library_paths = configured_library_root_paths(&lib.paths);
 
     if library_paths.is_empty() {
@@ -2659,9 +2772,8 @@ async fn scan_single_library(
             }
             resolved
         }
-        None => library_paths
-            .iter()
-            .cloned()
+        None => minimize_scan_candidates(library_paths.iter().cloned().collect())
+            .into_iter()
             .map(ScanTarget::RecursiveDir)
             .collect(),
     };
@@ -2681,7 +2793,7 @@ async fn scan_single_library(
     if !is_incremental_scan && !scan.mounts_healthy().await {
         return Ok(());
     }
-    scan.run(scan_targets, rt).await
+    scan.run(scan_targets, library_scan_guard).await
 }
 
 impl LibraryScan {
@@ -2734,6 +2846,7 @@ impl LibraryScan {
             scrape_options_for_item(opts, "Series").read_local_metadata;
         Self {
             protection: Arc::clone(protection),
+            delete_settings_ready: ensure_delete_settings(state, protection).await,
             scan_start_generation,
             state: state.clone(),
             lib,
@@ -2866,7 +2979,11 @@ impl LibraryScan {
         Ok((ingestion, result))
     }
 
-    async fn run(self, scan_targets: Vec<ScanTarget>, rt: &RuntimeConfig) -> anyhow::Result<()> {
+    async fn run(
+        self,
+        scan_targets: Vec<ScanTarget>,
+        mutation: tokio::sync::MutexGuard<'_, ()>,
+    ) -> anyhow::Result<()> {
         let lib = &self.lib;
         let (ingestion, result) = self.discover(scan_targets).await?;
         let ScanIngestion {
@@ -2897,10 +3014,12 @@ impl LibraryScan {
             "Library {}: inserted {} new items",
             lib.name, changes.inserted
         );
-        self.finish_catalog(&scanned_paths, &mut changes, scan_had_errors, rt)
+        self.finish_catalog(&scanned_paths, &mut changes, scan_had_errors)
             .await?;
         drop(scanned_paths);
         self.broadcast_changes(&mut changes);
+        // Long-running provider and preview work does not use the discovery snapshot.
+        drop(mutation);
         if !scan_is_cancelled(&self.cancel_rx) {
             self.enrich(changes, has_metadata_work.then_some(metadata_work))
                 .await?;
@@ -2913,17 +3032,21 @@ impl LibraryScan {
         scanned_paths: &[String],
         changes: &mut ScanChanges,
         scan_had_errors: bool,
-        rt: &RuntimeConfig,
     ) -> anyhow::Result<()> {
         let state = &self.state;
         let lib = &self.lib;
         let reconciliation_blocked = if scan_is_cancelled(&self.cancel_rx) || scan_had_errors {
             warn!(library = %lib.name, "Skipping reconciliation after an incomplete scan");
             true
+        } else if !self.delete_settings_ready {
+            true
         } else if self.is_incremental_scan {
             false
         } else {
-            !self.reconcile(scanned_paths, changes, rt).await?
+            // A retry or an administrative update may have changed the limits
+            // since discovery began. Use the current settings for this decision.
+            let rt = state.runtime_config.read().await.clone();
+            !self.reconcile(scanned_paths, changes, &rt).await?
         };
 
         let deferred_orphan_prune =
@@ -2969,7 +3092,7 @@ impl LibraryScan {
     async fn mounts_healthy(&self) -> bool {
         let sentinel = library_mount_sentinel_file(&self.opts);
         if let Err(reason) =
-            check_full_scan_mounts(&self.library_paths, sentinel.as_deref(), &self.protection).await
+            check_scan_mounts(&self.library_paths, sentinel.as_deref(), &self.protection).await
         {
             error!(library = %self.lib.name, reason, "Mount check failed, preserving catalog");
             return false;
@@ -2990,7 +3113,7 @@ impl LibraryScan {
         if !self.mounts_healthy().await || scan_is_cancelled(&self.cancel_rx) {
             return Ok(false);
         }
-        if pending.is_empty() {
+        if pending.candidates.is_empty() {
             return Ok(true);
         }
 
@@ -3000,9 +3123,10 @@ impl LibraryScan {
             &self.protection,
             self.lib.id,
             existing,
-            pending.len(),
+            pending.candidates.len(),
             rt,
             allow_mass_delete,
+            &pending.roots,
         ) {
             Ok(budget) => budget,
             Err(reason) => {
@@ -3010,7 +3134,7 @@ impl LibraryScan {
                 return Ok(false);
             }
         };
-        self.remove_missing_items(&pending, &mut budget, changes, allow_mass_delete)
+        self.remove_missing_items(&pending.candidates, &mut budget, changes, allow_mass_delete)
             .await
     }
 
@@ -3020,7 +3144,7 @@ impl LibraryScan {
         &self,
         scanned_paths: &[String],
         rt: &RuntimeConfig,
-    ) -> anyhow::Result<Option<Vec<i64>>> {
+    ) -> anyhow::Result<Option<ReconciliationPlan>> {
         const PAGE_SIZE: i64 = 5_000;
         let lib = &self.lib;
         let pool = &self.state.db;
@@ -3056,7 +3180,8 @@ impl LibraryScan {
         if scanned_paths.is_empty() && blocked(existing) {
             return Ok(None);
         }
-        let mut ids = Vec::new();
+        let mut roots = RootInventory::from_discovery(&self.library_paths, scanned_paths);
+        let mut candidates = Vec::new();
         let mut cursor = None;
         loop {
             let page =
@@ -3064,41 +3189,44 @@ impl LibraryScan {
             cursor = page.last().map(|(id, _)| *id);
             let page_len = page.len();
             for (id, path) in page {
-                if scanned_paths.binary_search(&path).is_ok() {
+                let missing = scanned_paths.binary_search(&path).is_err();
+                RootInventory::observe_indexed(&mut roots, Path::new(&path), missing);
+                if !missing {
                     continue;
                 }
-                if blocked(ids.len() + 1) {
-                    return Ok(None);
-                }
-                if ids.len() < MAX_RECONCILE_REMOVED_PATH_LOGS {
+                if candidates.len() < MAX_RECONCILE_REMOVED_PATH_LOGS {
                     debug!("Queued deleted file for removal: {path}");
-                } else if ids.len() == MAX_RECONCILE_REMOVED_PATH_LOGS {
+                } else if candidates.len() == MAX_RECONCILE_REMOVED_PATH_LOGS {
                     debug!("Additional removed paths omitted from debug logging during this scan");
                 }
-                ids.push(id);
+                candidates.push((id, path));
+            }
+            if blocked(candidates.len()) || scan_is_cancelled(&self.cancel_rx) {
+                return Ok(None);
             }
             if (page_len as i64) < PAGE_SIZE {
                 break;
             }
         }
-        Ok(Some(ids))
+        Ok(Some(ReconciliationPlan { candidates, roots }))
     }
 
     async fn remove_missing_items(
         &self,
-        pending: &[i64],
+        pending: &[(i64, String)],
         budget: &mut DeleteBudgetGuard,
         changes: &mut ScanChanges,
         allow_mass_delete: bool,
     ) -> anyhow::Result<bool> {
         let state = &self.state;
         let lib = &self.lib;
-        for ids in pending.chunks(SCAN_RECONCILE_DELETE_BATCH_SIZE) {
+        for batch in pending.chunks(SCAN_RECONCILE_DELETE_BATCH_SIZE) {
             let mut deleted_summaries: Vec<emby_core::webhook::DeletedItemSummary> = if state
                 .has_deleted_webhook_subscribers()
                 && !state.is_library_import_active(lib.id)
             {
-                match items::get_by_ids(&state.db, ids).await {
+                let ids: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
+                match items::get_by_ids(&state.db, &ids).await {
                     Ok(rows) => rows
                         .iter()
                         .filter(|row| {
@@ -3135,15 +3263,15 @@ impl LibraryScan {
                 );
                 return Ok(false);
             }
-            let cleanup = items::delete_many(&state.db, ids).await?;
-            budget.commit(ids.len(), cleanup.version_ids.len());
+            let cleanup = items::delete_many_matching_paths(&state.db, batch).await?;
+            budget.commit(batch.len(), &cleanup, &self.library_paths);
             changes.removed_count += cleanup.version_ids.len();
             let remaining =
                 MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(changes.removed_ids_list.len());
             changes
                 .removed_ids_list
                 .extend(cleanup.version_ids.iter().take(remaining).copied());
-            if cleanup.version_ids.len() != ids.len() {
+            if cleanup.version_ids.len() != batch.len() {
                 deleted_summaries.retain(|item| cleanup.version_ids.contains(&item.id));
             }
             remove_deleted_media_cache(state, &cleanup).await;
@@ -3469,6 +3597,90 @@ mod tests {
     }
 
     #[test]
+    fn failed_settings_read_blocks_even_an_override_but_absent_rows_use_defaults() {
+        let protection = Arc::new(std::sync::Mutex::new(
+            MountProtectionState::with_settings_loaded(false),
+        ));
+        let mut rt = RuntimeConfig::default();
+        for allow in [false, true] {
+            assert!(DeleteBudgetGuard::reserve(&protection, 1, 100, 1, &rt, allow, &[]).is_err());
+        }
+        rt.scan_delete_protect_min_items = 1;
+        rt.scan_delete_protect_max_ratio_percent = 0;
+        crate::apply_delete_settings(&mut rt, &Default::default());
+        assert_eq!(rt.scan_delete_protect_min_items, 50);
+        assert_eq!(rt.scan_delete_protect_max_ratio_percent, 20);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL 18 test database"]
+    async fn settings_retry_recovers_strict_limits_before_enabling_deletions() -> anyhow::Result<()>
+    {
+        let (_temp, mut state) = mount_test_state().await?;
+        state.db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&state.config.database_url)
+            .await?;
+        // Shadow the settings table on this connection only. The first read fails.
+        sqlx::query("CREATE TEMP TABLE server_settings (key text)")
+            .execute(&state.db)
+            .await?;
+        let protection = Arc::new(std::sync::Mutex::new(
+            MountProtectionState::with_settings_loaded(false),
+        ));
+        assert!(!ensure_delete_settings(&state, &protection).await);
+        assert!(!with_mount_protection(&protection, |g| g.delete_settings_ready));
+        sqlx::query("ALTER TABLE pg_temp.server_settings ADD COLUMN value text")
+            .execute(&state.db)
+            .await?;
+        sqlx::query(
+            "INSERT INTO pg_temp.server_settings VALUES
+             ('scan_delete_protect_min_items', '1'),
+             ('scan_delete_protect_max_ratio_percent', '5')",
+        )
+        .execute(&state.db)
+        .await?;
+        assert!(ensure_delete_settings(&state, &protection).await);
+        let rt = state.runtime_config.read().await;
+        assert!(DeleteBudgetGuard::reserve(&protection, 1, 20, 1, &rt, false, &[]).is_ok());
+        assert!(DeleteBudgetGuard::reserve(&protection, 1, 20, 2, &rt, false, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn root_budget_survives_a_partial_commit_below_the_size_threshold() {
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let rt = RuntimeConfig::default();
+        let root = PathBuf::from("/cloud");
+        let inventory = |existing, missing| RootInventory {
+            root: root.clone(),
+            existing,
+            discovered: existing - missing,
+            missing,
+        };
+        let reserve = |local: usize, missing| {
+            DeleteBudgetGuard::reserve(
+                &protection,
+                1,
+                local + 50,
+                missing,
+                &rt,
+                false,
+                &[inventory(local, missing)],
+            )
+        };
+        let mut budget = reserve(50, 10).unwrap();
+        let cleanup = items::DeletedMediaCleanup {
+            version_ids: (1..=9).collect(),
+            media_paths: (1..=9).map(|i| format!("/cloud/{i}.mkv")).collect(),
+            ..Default::default()
+        };
+        budget.commit(10, &cleanup, std::slice::from_ref(&root));
+        assert!(reserve(41, 1).is_ok());
+        assert!(reserve(41, 2).is_err());
+    }
+
+    #[test]
     fn dropped_budget_releases_unwritten_slots_and_keeps_actual_deletions() {
         let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
         let rt = RuntimeConfig {
@@ -3476,13 +3688,18 @@ mod tests {
             scan_delete_protect_max_ratio_percent: 20,
             ..RuntimeConfig::default()
         };
-        let mut budget = DeleteBudgetGuard::reserve(&protection, 1, 100, 20, &rt, false).unwrap();
+        let mut budget =
+            DeleteBudgetGuard::reserve(&protection, 1, 100, 20, &rt, false, &[]).unwrap();
         // Three IDs vanished concurrently and twelve slots were never used.
-        budget.commit(8, 5);
+        let cleanup = items::DeletedMediaCleanup {
+            version_ids: vec![1, 2, 3, 4, 5],
+            ..Default::default()
+        };
+        budget.commit(8, &cleanup, &[]);
         drop(budget);
-        assert!(DeleteBudgetGuard::reserve(&protection, 1, 95, 15, &rt, false).is_ok());
-        assert!(DeleteBudgetGuard::reserve(&protection, 1, 95, 16, &rt, false).is_err());
-        assert!(DeleteBudgetGuard::reserve(&protection, 2, 100, 20, &rt, false).is_ok());
+        assert!(DeleteBudgetGuard::reserve(&protection, 1, 95, 15, &rt, false, &[]).is_ok());
+        assert!(DeleteBudgetGuard::reserve(&protection, 1, 95, 16, &rt, false, &[]).is_err());
+        assert!(DeleteBudgetGuard::reserve(&protection, 2, 100, 20, &rt, false, &[]).is_ok());
     }
 
     #[tokio::test]
@@ -3501,7 +3718,7 @@ mod tests {
 
         let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
         let roots = vec![root.clone()];
-        check_full_scan_mounts(&roots, None, &protection)
+        check_scan_mounts(&roots, None, &protection)
             .await
             .map_err(anyhow::Error::msg)?;
         let lib = libraries::get_by_id(&state.db, library_id).await?.unwrap();
@@ -3527,7 +3744,7 @@ mod tests {
 
         // A concurrent probe fails after the opening health check and discovery.
         record_mount_failure(&protection, &root);
-        scan.finish_catalog(&ingestion.scanned_paths, &mut ingestion.changes, false, &rt)
+        scan.finish_catalog(&ingestion.scanned_paths, &mut ingestion.changes, false)
             .await?;
         let remaining = count_library_physical_versions(&state.db, library_id).await?;
         libraries::delete(&state.db, library_id).await?;

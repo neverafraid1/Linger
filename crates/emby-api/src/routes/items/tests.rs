@@ -5,6 +5,7 @@ use super::hierarchy::*;
 use super::people::*;
 use super::projection::*;
 use super::query::*;
+use super::update::restore_item_credits;
 use super::user_data::*;
 use emby_db::models::UserItemDataRow;
 use emby_db::repo::items::ItemQuery;
@@ -704,6 +705,61 @@ fn episode_people_follow_emby_guest_star_shape() {
     assert_eq!(people.len(), 1);
     assert_eq!(people[0].id.as_deref(), Some("60278"));
     assert_eq!(people[0].person_type.as_deref(), Some("GuestStar"));
+}
+
+#[test]
+fn episode_edit_restores_cast_and_keeps_only_omitted_hidden_credits() {
+    let stored = json!([
+        {"Id":"tmdb-person-1","Name":"Lead","Type":"Actor","Role":"First",
+         "PublicId":"51","PrimaryImageTag":"tag","SortOrder":3,"ProviderIds":{"Tmdb":"1"}},
+        {"Id":"tmdb-person-2","Name":"Crew","Type":"Director","Role":"Director"},
+        {"Id":"tmdb-person-1","Name":"Lead","Type":"GuestStar","Role":"Second",
+         "PublicId":"51","PrimaryImageTag":"tag"},
+        {"Id":"tmdb-person-3","Name":"Removed","Type":"Actor","PrimaryImageTag":"old"}
+    ]);
+    let incoming = [
+        json!({"Id":51,"Name":"Lead","Type":"GuestStar","Role":"Second"}),
+        json!({"Id":"51","Name":"Lead","Type":"GuestStar","Role":"Edited","PublicId":"bad"}),
+        json!({"Id":"tmdb-person-4","Name":"New","Type":"GuestStar"}),
+    ];
+    let ids = HashMap::from([(51, "tmdb-person-1".into())]);
+    let restored = restore_item_credits("Episode", &stored, &incoming, &ids).unwrap();
+    assert_eq!(restored[0], stored[2]);
+    assert_eq!(restored[1], stored[1]);
+    let mut edited = stored[0].clone();
+    edited["Role"] = json!("Edited");
+    assert_eq!(restored[2], edited);
+    assert_eq!(restored[3], incoming[2]);
+    assert_eq!(restored.as_array().unwrap().len(), 4);
+    assert_eq!(
+        restore_item_credits("Episode", &stored, &[], &ids).unwrap(),
+        json!([stored[1]])
+    );
+    assert_eq!(
+        restore_item_credits("Movie", &stored, &[], &ids).unwrap(),
+        json!([])
+    );
+}
+
+#[test]
+fn people_edit_recovers_fallback_id_and_explicitly_updates_hidden_credit() {
+    let stored = json!([
+        {"Id":"tmdb-person-1","Name":"Cast","Type":"Actor","PrimaryImageTag":"tag"},
+        {"Id":"tmdb-person-2","Name":"Crew","Type":"Director","Role":"Old","SortOrder":7}
+    ]);
+    let projected =
+        normalize_people_for_item("Episode", serde_json::from_value(stored.clone()).unwrap());
+    let incoming = [
+        serde_json::to_value(&projected[0]).unwrap(),
+        json!({"Id":"tmdb-person-2","Type":"Director","Role":"New"}),
+    ];
+    let restored = restore_item_credits("Episode", &stored, &incoming, &HashMap::new()).unwrap();
+    assert_eq!(restored[0], stored[0]);
+    assert_eq!(restored[1]["Role"], "New");
+    assert_eq!(restored[1]["SortOrder"], 7);
+    assert_eq!(restored.as_array().unwrap().len(), 2);
+    let unknown = [json!({"Id":"99"})];
+    assert!(restore_item_credits("Movie", &stored, &unknown, &HashMap::new()).is_err());
 }
 
 #[test]

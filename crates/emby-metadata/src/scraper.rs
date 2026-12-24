@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use emby_core::concurrency::KeyedAsyncLocks;
+use emby_core::error::{AppError, AppResult};
 
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
@@ -21,7 +22,10 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::images::{StoredImageBlob, download_image};
-use crate::merge::merge;
+use crate::merge::{
+    IdentityMatch, TRUSTED_PROVIDERS, compare_identity, insert_provider_id, merge,
+    merge_provider_ids,
+};
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
     PersonInfo, RemoteImageResult, shared_http_client,
@@ -37,6 +41,7 @@ use emby_db::repo::{
     },
     people::{PersonStub, claim_metadata_refreshes, complete_metadata_refresh, upsert_stubs},
 };
+use emby_scanner::nfo::{NfoMetadata, parse_file};
 use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo};
 use emby_scanner::provider_ids::{
     extract_provider_ids_from_path, replace_separator_dots, strip_provider_id_tags,
@@ -95,30 +100,7 @@ pub fn has_conflicting_provider_id(
     existing: &serde_json::Value,
     incoming: &HashMap<String, String>,
 ) -> bool {
-    let Some(existing_obj) = existing.as_object() else {
-        return false;
-    };
-    for provider in ["Tmdb", "Tvdb", "Imdb"] {
-        let existing_val = existing_obj.iter().find_map(|(k, v)| {
-            k.eq_ignore_ascii_case(provider)
-                .then(|| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .flatten()
-        });
-        let incoming_val = incoming.iter().find_map(|(k, v)| {
-            k.eq_ignore_ascii_case(provider)
-                .then(|| {
-                    let trimmed = v.trim();
-                    (!trimmed.is_empty()).then_some(trimmed)
-                })
-                .flatten()
-        });
-        if let (Some(a), Some(b)) = (existing_val, incoming_val)
-            && !a.eq_ignore_ascii_case(b)
-        {
-            return true;
-        }
-    }
-    false
+    compare_identity(&provider_ids_json_to_map(existing), incoming) == IdentityMatch::Conflict
 }
 
 /// Returns true when a canonical `media_entities` row already has complete
@@ -144,7 +126,7 @@ pub fn entity_metadata_is_complete(
     let Some(provider_obj) = row.provider_ids.as_object() else {
         return false;
     };
-    let has_trusted_identity = ["Tmdb", "Tvdb", "Imdb"].iter().any(|provider| {
+    let has_trusted_identity = TRUSTED_PROVIDERS.iter().any(|provider| {
         provider_obj.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case(provider) && v.as_str().is_some_and(|id| !id.trim().is_empty())
         })
@@ -599,15 +581,617 @@ impl ProviderBundle {
     }
 }
 
+enum LocalNfoReadOutcome {
+    Absent,
+    Loaded(Box<NfoMetadata>),
+    Failed { path: PathBuf, reason: String },
+}
+
+impl LocalNfoReadOutcome {
+    async fn read(path: &Path) -> Self {
+        match parse_file(path).await {
+            Ok(metadata) => Self::Loaded(Box::new(metadata)),
+            Err(AppError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::Absent
+            }
+            Err(error) => Self::Failed {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            },
+        }
+    }
+
+    fn checked(self) -> Result<Option<NfoMetadata>, ()> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Loaded(nfo) => Ok(Some(*nfo)),
+            Self::Failed { path, reason } => {
+                warn!(
+                    path = %path.display(),
+                    %reason,
+                    "Cannot read local NFO, suppressing automatic NFO write for this scrape"
+                );
+                Err(())
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct LocalNfo {
+    metadata: Option<MetadataResult>,
+    write_path: Option<PathBuf>,
+}
+
+impl LocalNfo {
+    async fn prepare(
+        media_path: Option<&Path>,
+        nfo_path: Option<&Path>,
+        item_type: &str,
+        options: &ScrapeOptions,
+    ) -> Self {
+        let save = options.save_local_metadata && !options.fill_missing_only;
+        let canonical = media_path.map(|path| nfo_path_for_media_item(path, item_type));
+        let source = if options.read_local_metadata {
+            nfo_path.or(canonical.as_deref())
+        } else {
+            None
+        };
+        let metadata = match source {
+            Some(path) => match LocalNfoReadOutcome::read(path).await.checked() {
+                Ok(metadata) => metadata.map(nfo_to_metadata_result),
+                Err(()) => return Self::default(),
+            },
+            None => None,
+        };
+
+        // A scanner-supplied sidecar can differ from the canonical write target.
+        // Validate the target even when local metadata import is disabled.
+        let write_path = if save
+            && let Some(path) = canonical.as_deref()
+            && (source == Some(path) || LocalNfoReadOutcome::read(path).await.checked().is_ok())
+        {
+            canonical
+        } else {
+            None
+        };
+        Self {
+            metadata,
+            write_path,
+        }
+    }
+}
+
+async fn save_local_nfo(path: Option<&Path>, merged: &MetadataResult, item_type: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    let nfo_data = build_nfo_data(merged, item_type);
+    match write_nfo(path, &nfo_data).await {
+        Ok(()) => info!("Wrote NFO: {}", path.display()),
+        Err(error) => {
+            warn!(path = %path.display(), %error, "Failed to write local NFO after saving metadata");
+        }
+    }
+}
+
+/// Identity evidence is independent of field priority. Manual Identify stores
+/// its selected IDs before scraping. A conflicting NFO or an explicit title
+/// reset discards the entire old identity, including its other aliases.
+struct IdentityResolution {
+    ids: HashMap<String, String>,
+    replace_stored: bool,
+}
+
+impl IdentityResolution {
+    fn new(
+        stored: &serde_json::Value,
+        nfo: Option<&MetadataResult>,
+        media_path: Option<&Path>,
+        item_type: &str,
+        options: &ScrapeOptions,
+    ) -> Self {
+        let mut ids = HashMap::new();
+        if let Some(nfo) = nfo {
+            merge_provider_ids(&mut ids, &nfo.provider_ids);
+        }
+        let stored = provider_ids_json_to_map(stored);
+        let replace_stored = options.force_title_search
+            || compare_identity(&stored, &ids) == IdentityMatch::Conflict;
+        if !replace_stored {
+            merge_provider_ids(&mut ids, &stored);
+        }
+        let mut identity = Self {
+            ids,
+            replace_stored,
+        };
+        if options.read_local_metadata
+            && !options.replace_metadata
+            && !replace_stored
+            && !identity.is_anchored()
+            && let Some(path) = media_path
+        {
+            let tags = extract_provider_ids_from_path(path, item_type);
+            merge_provider_ids(&mut identity.ids, &tags);
+        }
+        identity
+    }
+
+    fn is_anchored(&self) -> bool {
+        TRUSTED_PROVIDERS
+            .iter()
+            .any(|key| self.ids.contains_key(*key))
+    }
+
+    // Series IDs come exclusively from the accepted identity. Only child
+    // items may query a different entity (their parent series) for a key.
+    async fn lookup_key(
+        &self,
+        pool: &PgPool,
+        item_id: i64,
+        media_type: MediaType,
+        provider: &str,
+    ) -> anyhow::Result<Option<String>> {
+        if let Some(id) = self.ids.get(provider)
+            && (provider != "Tmdb" || tmdb_id_matches_media_type(id, media_type))
+        {
+            return Ok(Some(id.clone()));
+        }
+        if matches!(media_type, MediaType::Season | MediaType::Episode) {
+            return hierarchy_provider_key(pool, item_id, media_type, provider).await;
+        }
+        Ok(None)
+    }
+
+    fn accept(&mut self, lookup: &ProviderLookup, result: &MetadataResult) -> bool {
+        let detail = compare_identity(&self.ids, &result.provider_ids);
+        if detail == IdentityMatch::Conflict {
+            return false;
+        }
+        if let ProviderLookup::Search { evidence, .. } = lookup
+            && !self.verifies_search(evidence, &result.provider_ids, detail)
+        {
+            return false;
+        }
+        merge_provider_ids(&mut self.ids, &result.provider_ids);
+        true
+    }
+
+    fn verifies_search(
+        &self,
+        evidence: &HashMap<String, String>,
+        returned_ids: &HashMap<String, String>,
+        detail: IdentityMatch,
+    ) -> bool {
+        let search = compare_identity(&self.ids, evidence);
+        if search == IdentityMatch::Conflict
+            || compare_identity(evidence, returned_ids) == IdentityMatch::Conflict
+        {
+            return false;
+        }
+        !self.is_anchored()
+            || search == IdentityMatch::Corroborated
+            || detail == IdentityMatch::Corroborated
+    }
+}
+
+enum ProviderLookup {
+    ById(String),
+    Search {
+        external_id: String,
+        evidence: HashMap<String, String>,
+    },
+}
+
+impl ProviderLookup {
+    fn external_id(&self) -> &str {
+        match self {
+            Self::ById(id) => id,
+            Self::Search { external_id, .. } => external_id,
+        }
+    }
+}
+
+fn metadata_provider_key(source: &str) -> Option<&'static str> {
+    match source {
+        "TheMovieDb" => Some("Tmdb"),
+        "TheTvDb" => Some("Tvdb"),
+        _ => None,
+    }
+}
+
+struct ScrapeSession<'a> {
+    pool: &'a PgPool,
+    item_id: i64,
+    row: &'a MediaItemRow,
+    name: &'a str,
+    item_type: &'a str,
+    media_type: MediaType,
+    media_path: Option<&'a Path>,
+    local_image_paths: &'a [PathBuf],
+    cache_dir: &'a Path,
+    lang: &'a str,
+    proxy_url: Option<&'a str>,
+    options: &'a ScrapeOptions,
+    has_image_providers: bool,
+    tvdb_available: bool,
+    allow_dedup_reuse: bool,
+    // Held until persistence completes, strictly after the entity lock.
+    provider_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl ScrapeSession<'_> {
+    async fn reuse_by_ids(
+        &mut self,
+        ids: &HashMap<String, String>,
+    ) -> anyhow::Result<Option<ScrapeOutcome>> {
+        for provider in TRUSTED_PROVIDERS {
+            let Some(id) = ids.get(provider) else {
+                continue;
+            };
+            let provider = provider.to_ascii_lowercase();
+            let id = id.to_ascii_lowercase();
+            if self.provider_guard.is_none() {
+                let key = format!(
+                    "provider:{}:{}:{provider}:{id}",
+                    self.row.library_id, self.item_type
+                );
+                self.provider_guard = Some(GLOBAL_SCRAPE_SINGLE_FLIGHT.lock(&key).await);
+            }
+            let Some(target) = find_canonical_entity_row_by_provider(
+                self.pool,
+                self.row.library_id,
+                self.item_type,
+                &provider,
+                &id,
+            )
+            .await?
+            else {
+                continue;
+            };
+            if let Some(outcome) = self
+                .reuse_target(&target, ids, None, &format!("{provider}:{id}"))
+                .await?
+            {
+                return Ok(Some(outcome));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn reuse_local(
+        &mut self,
+        identity: &IdentityResolution,
+    ) -> anyhow::Result<Option<ScrapeOutcome>> {
+        if !self.allow_dedup_reuse {
+            return Ok(None);
+        }
+        if !identity.replace_stored
+            && entity_metadata_is_complete(
+                self.row,
+                self.options,
+                self.has_image_providers,
+                self.tvdb_available,
+            )
+        {
+            apply_local_images_if_any(
+                self.pool,
+                self.item_id,
+                self.media_type,
+                self.media_path,
+                self.local_image_paths,
+            )
+            .await?;
+            info!(
+                item_id = self.item_id,
+                "Attached canonical entity is already complete"
+            );
+            return Ok(Some(ScrapeOutcome::ReusedExisting));
+        }
+        if identity.is_anchored() {
+            return self.reuse_by_ids(&identity.ids).await;
+        }
+        let (MediaType::Episode, Some(series), Some(season), Some(episode)) = (
+            self.media_type,
+            self.row.series_id,
+            self.row.parent_index_number,
+            self.row.index_number,
+        ) else {
+            return Ok(None);
+        };
+        let key = format!(
+            "provider:{}:Episode:hierarchy:{series}:s{season}:e{episode}",
+            self.row.library_id
+        );
+        self.provider_guard = Some(GLOBAL_SCRAPE_SINGLE_FLIGHT.lock(&key).await);
+        let Some(target) = find_scraped_episode_by_hierarchy(
+            self.pool,
+            self.row.library_id,
+            series,
+            season,
+            episode,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        self.reuse_target(
+            &target,
+            &provider_ids_json_to_map(&target.provider_ids),
+            Some((series, season, episode)),
+            "episode hierarchy coordinates",
+        )
+        .await
+    }
+
+    async fn reuse_target(
+        &self,
+        target_row: &MediaItemRow,
+        incoming_provider_ids: &HashMap<String, String>,
+        expected_episode_coords: Option<(i64, i32, i32)>,
+        reason: &str,
+    ) -> anyhow::Result<Option<ScrapeOutcome>> {
+        let pool = self.pool;
+        let item_id = self.item_id;
+        let name = self.name;
+        if target_row.entity_id == self.row.entity_id {
+            return Ok(None);
+        }
+        if has_conflicting_provider_id(&target_row.provider_ids, incoming_provider_ids) {
+            return Ok(None);
+        }
+        if !entity_metadata_is_complete(
+            target_row,
+            self.options,
+            self.has_image_providers,
+            self.tvdb_available,
+        ) {
+            return Ok(None);
+        }
+        let incoming_json = serde_json::Value::Object(
+            incoming_provider_ids
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect(),
+        );
+        let bound_id = match attach_version_to_existing_entity(
+            pool,
+            item_id,
+            target_row.entity_id,
+            &incoming_json,
+            expected_episode_coords,
+        )
+        .await?
+        {
+            AttachCanonicalOutcome::Attached(bound_id) => bound_id,
+            AttachCanonicalOutcome::TargetChanged => {
+                debug!(
+                    item_id = %item_id,
+                    target_entity_id = %target_row.entity_id,
+                    name = %name,
+                    reason = %reason,
+                    "Canonical reuse target changed or conflicted during attach; proceeding with normal scrape"
+                );
+                return Ok(None);
+            }
+        };
+        if target_row.is_locked() {
+            info!(
+                item_id = %bound_id,
+                target_entity_id = %target_row.entity_id,
+                name = %name,
+                reason = %reason,
+                "Attached to locked canonical entity"
+            );
+            return Ok(Some(ScrapeOutcome::SkippedLocked));
+        }
+        apply_local_images_if_any(
+            pool,
+            bound_id,
+            self.media_type,
+            self.media_path,
+            self.local_image_paths,
+        )
+        .await?;
+        info!(
+            item_id = %bound_id,
+            target_entity_id = %target_row.entity_id,
+            name = %name,
+            reason = %reason,
+            "Reused existing canonical entity (skipped redundant remote scrape)"
+        );
+        Ok(Some(ScrapeOutcome::ReusedExisting))
+    }
+
+    async fn provider_lookup(
+        &self,
+        source: &ScrapeSource<'_>,
+        identity: &IdentityResolution,
+        search_name: &str,
+        search_year: Option<i32>,
+        last_error: &mut Option<String>,
+    ) -> anyhow::Result<Option<ProviderLookup>> {
+        let key = metadata_provider_key(source.name);
+        if let Some(provider) = key
+            && let Some(id) = identity
+                .lookup_key(self.pool, self.item_id, self.media_type, provider)
+                .await?
+        {
+            return Ok(Some(ProviderLookup::ById(id)));
+        }
+        if key.is_some() && matches!(self.media_type, MediaType::Season | MediaType::Episode) {
+            return Ok(None);
+        }
+        let query = MetadataSearchQuery {
+            name: search_name.to_string(),
+            year: search_year,
+            media_type: Some(self.media_type),
+            provider_ids: identity.ids.clone(),
+            language: Some(self.lang.to_string()),
+            include_adult: self.options.enable_adult_metadata,
+        };
+        let results = match source.provider.search(&query).await {
+            Ok(results) => results,
+            Err(error) => {
+                warn!("{} search failed for '{}': {error}", source.name, self.name);
+                *last_error = Some(format!("{} search failed: {error}", source.name));
+                return Ok(None);
+            }
+        };
+        let Some(first) = results.into_iter().find(|candidate| {
+            !candidate.external_id.trim().is_empty()
+                && compare_identity(&identity.ids, &candidate.provider_ids)
+                    != IdentityMatch::Conflict
+        }) else {
+            return Ok(None);
+        };
+        let mut evidence = HashMap::new();
+        merge_provider_ids(&mut evidence, &first.provider_ids);
+        if let Some(key) = key {
+            evidence.insert(key.to_string(), first.external_id.clone());
+        }
+        Ok(Some(ProviderLookup::Search {
+            external_id: first.external_id,
+            evidence,
+        }))
+    }
+
+    async fn fetch_detail(
+        &self,
+        source: &ScrapeSource<'_>,
+        id: &str,
+        last_error: &mut Option<String>,
+    ) -> Option<MetadataResult> {
+        match source
+            .provider
+            .get_metadata(id, self.media_type, Some(self.lang))
+            .await
+        {
+            Ok(detail) => Some(detail),
+            Err(AppError::NotFound(message)) => {
+                debug!("{} has no metadata for {id}: {message}", source.name);
+                None
+            }
+            Err(error) => {
+                warn!("{} get_metadata failed for {id}: {error}", source.name);
+                *last_error = Some(format!("{} get_metadata failed: {error}", source.name));
+                None
+            }
+        }
+    }
+
+    async fn resolve_providers(
+        &mut self,
+        sources: &[&ScrapeSource<'_>],
+        year: Option<i32>,
+        identity: &mut IdentityResolution,
+        results: &mut Vec<(u32, MetadataResult)>,
+    ) -> anyhow::Result<Option<ScrapeOutcome>> {
+        if self.options.force_title_search {
+            emby_db::repo::items::reset_provider_identity_for_version(self.pool, self.item_id)
+                .await?;
+        }
+        let (fallback_name, fallback_year) =
+            metadata_search_query_hint(self.name, year, self.media_path);
+        let nfo = results.first().map(|(_, result)| result);
+        let search_name = nfo
+            .and_then(|result| result.title.as_ref())
+            .filter(|title| !title.trim().is_empty())
+            .cloned()
+            .unwrap_or(fallback_name);
+        let search_year = nfo.and_then(|result| result.year).or(fallback_year);
+        let mut last_error = None;
+        for (index, source) in sources.iter().enumerate() {
+            if !source.provider.supports(self.media_type)
+                || matches!(source.name, "FanArt" | "Fanart" | "fanart.tv")
+            {
+                continue;
+            }
+            let Some(lookup) = self
+                .provider_lookup(source, identity, &search_name, search_year, &mut last_error)
+                .await?
+            else {
+                continue;
+            };
+
+            // A search hit cannot bypass corroboration by attaching an existing
+            // entity before its detail response has been checked.
+            if self.allow_dedup_reuse
+                && !identity.is_anchored()
+                && let ProviderLookup::Search { evidence, .. } = &lookup
+                && let Some(outcome) = self.reuse_by_ids(evidence).await?
+            {
+                return Ok(Some(outcome));
+            }
+
+            let Some(detail) = self
+                .fetch_detail(source, lookup.external_id(), &mut last_error)
+                .await
+            else {
+                continue;
+            };
+            if !identity.accept(&lookup, &detail) {
+                warn!(
+                    provider = source.name,
+                    id = lookup.external_id(),
+                    item_id = self.item_id,
+                    "Ignoring unverified or conflicting provider identity"
+                );
+                continue;
+            }
+            let priority = metadata_result_priority(self.options, index, source.priority);
+            results.push((priority, detail));
+        }
+        if results.is_empty() {
+            return self.no_metadata(last_error).await.map(Some);
+        }
+        Ok(None)
+    }
+
+    async fn no_metadata(
+        &self,
+        last_provider_error: Option<String>,
+    ) -> anyhow::Result<ScrapeOutcome> {
+        let pool = self.pool;
+        let item_id = self.item_id;
+        let name = self.name;
+        // Without a trusted provider identity there is no safe way to join a
+        // newly found file to another work. Local artwork can still be stored
+        // against its provisional entity, while existing metadata & artwork
+        // remain untouched even during forced refreshes.
+        let (mut image_tags_map, mut backdrop_tag_values) =
+            existing_image_tags(pool, item_id).await?;
+        let had_images = (image_tags_map.len(), backdrop_tag_values.len());
+        apply_local_images(
+            pool,
+            item_id,
+            self.media_type,
+            self.media_path,
+            self.local_image_paths,
+            &mut image_tags_map,
+            &mut backdrop_tag_values,
+        )
+        .await;
+        debug!("No metadata found for '{}'", name);
+        if (image_tags_map.len(), backdrop_tag_values.len()) == had_images {
+            return match last_provider_error {
+                Some(error) => Err(anyhow::anyhow!(error)),
+                None => Ok(ScrapeOutcome::NoMatch),
+            };
+        }
+        info!("Imported local images for '{}'", name);
+        Ok(ScrapeOutcome::Updated {
+            tmdb_collection_id: None,
+            tmdb_collection_name: None,
+        })
+    }
+}
+
 /// 完整刮削流程，支持多刮削源、NFO 读写与图片下载。
 ///
 /// - `providers`: 按优先级排列的刮削源列表（priority 越小越优先）
 /// - `media_path`: 本地条目文件路径（用于读写 NFO、本地图片匹配）
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: separate metadata lookup, merging and persistence"
-)]
 pub async fn scrape_item_full(
     pool: &PgPool,
     item_id: i64,
@@ -623,7 +1207,6 @@ pub async fn scrape_item_full(
     proxy_url: Option<&str>,
     options: &ScrapeOptions,
 ) -> anyhow::Result<ScrapeOutcome> {
-    let mut item_id = item_id;
     let initial_row = match emby_db::repo::items::get_by_id(pool, item_id).await? {
         Some(row) => row,
         None => {
@@ -668,48 +1251,20 @@ pub async fn scrape_item_full(
     };
 
     // ── Step 1: 读取 NFO（priority=0，最高优先级）与路径 Provider ID 标记 ──
-    let mut all_results: Vec<(u32, MetadataResult)> = Vec::new();
-
-    if options.read_local_metadata {
-        let discovered_nfo = nfo_path
-            .map(Path::to_path_buf)
-            .or_else(|| media_path.map(|path| nfo_path_for_media_item(path, item_type)));
-        if let Some(nfo_path) = discovered_nfo.as_ref() {
-            let exists = match tokio::fs::try_exists(nfo_path).await {
-                Ok(exists) => exists,
-                Err(error) => {
-                    warn!(
-                        path = %nfo_path.display(),
-                        %error,
-                        "Failed to check whether NFO file exists"
-                    );
-                    false
-                }
-            };
-            if exists {
-                match emby_scanner::nfo::parse_file(nfo_path).await {
-                    Ok(nfo) => {
-                        info!("Found NFO for '{}': {}", name, nfo_path.display());
-                        let result = nfo_to_metadata_result(nfo);
-                        all_results.push((0, result));
-                    }
-                    Err(e) => warn!("Failed to parse NFO {}: {e}", nfo_path.display()),
-                }
-            }
-        }
-    }
+    let local_nfo = LocalNfo::prepare(media_path, nfo_path, item_type, options).await;
+    let mut all_results: Vec<_> = local_nfo.metadata.into_iter().map(|nfo| (0, nfo)).collect();
 
     let ordered_providers = order_sources(
         providers,
         &options.metadata_fetcher_order,
         !options.metadata_fetchers_configured,
     );
-    let image_providers_preview = order_sources(
+    let image_providers = order_sources(
         providers,
         &options.image_fetcher_order,
         !options.image_fetchers_configured,
     );
-    let has_image_providers = !image_providers_preview.is_empty();
+    let has_image_providers = !image_providers.is_empty();
     let tvdb_available = ordered_providers
         .iter()
         .any(|src| src.name == "TheTvDb" && src.provider.supports(media_type));
@@ -721,494 +1276,88 @@ pub async fn scrape_item_full(
         None => return Ok(ScrapeOutcome::NoMatch),
     };
 
-    // Single unified identity-source hierarchy shared across Checkpoint 0,
-    // Checkpoint 1a, Checkpoint 2, and Step 2 remote provider queries:
-    //   1. Explicit local NFO (when `read_local_metadata`)
-    //   2. Stored DB identity on `current_row` (unless `force_title_search`)
-    //   3. Passive filename/folder `[tmdbid-...]` tag (only when
-    //      `read_local_metadata && !force_title_search && !replace_metadata`
-    //      AND neither NFO nor DB already supplies a trusted identity — so an
-    //      explicit NFO with IMDb or manual Identify in DB is NEVER inverted
-    //      by a passive folder/filename `[tmdbid-...]` tag!)
-    let nfo_provider_ids: HashMap<String, String> = all_results
-        .first()
-        .map(|(_, r)| r.provider_ids.clone())
-        .unwrap_or_default();
-    let stored_db_provider_ids: HashMap<String, String> = if options.force_title_search {
-        HashMap::new()
-    } else {
-        provider_ids_json_to_map(&current_row.provider_ids)
-    };
-    let has_trusted_id = |map: &HashMap<String, String>| {
-        ["Tmdb", "Tvdb", "Imdb"].iter().any(|provider| {
-            map.iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case(provider) && !v.trim().is_empty())
-        })
-    };
-    let has_higher_source_trusted_identity =
-        has_trusted_id(&nfo_provider_ids) || has_trusted_id(&stored_db_provider_ids);
-    let path_provider_ids: HashMap<String, String> = if options.read_local_metadata
-        && !options.force_title_search
-        && !options.replace_metadata
-        && !has_higher_source_trusted_identity
-        && let Some(path) = media_path
-    {
-        extract_provider_ids_from_path(path, item_type)
-    } else {
-        HashMap::new()
-    };
-    let nfo_conflicts_with_stored =
-        has_conflicting_provider_id(&current_row.provider_ids, &nfo_provider_ids);
-    let mut local_provider_ids = nfo_provider_ids.clone();
-    if !nfo_conflicts_with_stored {
-        for (provider, id) in &stored_db_provider_ids {
-            local_provider_ids
-                .entry(provider.clone())
-                .or_insert_with(|| id.clone());
-        }
-    }
-    for (provider, id) in &path_provider_ids {
-        local_provider_ids
-            .entry(provider.clone())
-            .or_insert_with(|| id.clone());
-    }
-
     if current_row.is_locked() {
         return Ok(ScrapeOutcome::SkippedLocked);
     }
-
-    // ── Checkpoint 0: 当前绑定的实体已经完整刮削（如：同目录电影 / 同集多版本）──
-    if allow_dedup_reuse
-        && !has_conflicting_provider_id(&current_row.provider_ids, &local_provider_ids)
-        && entity_metadata_is_complete(&current_row, options, has_image_providers, tvdb_available)
+    let mut session = ScrapeSession {
+        pool,
+        item_id,
+        row: &current_row,
+        name,
+        item_type,
+        media_type,
+        media_path,
+        local_image_paths,
+        cache_dir,
+        lang,
+        proxy_url,
+        options,
+        has_image_providers,
+        tvdb_available,
+        allow_dedup_reuse,
+        provider_guard: None,
+    };
+    let mut identity = IdentityResolution::new(
+        &current_row.provider_ids,
+        all_results.first().map(|(_, result)| result),
+        media_path,
+        item_type,
+        options,
+    );
+    if let Some(outcome) = session.reuse_local(&identity).await? {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = session
+        .resolve_providers(&ordered_providers, year, &mut identity, &mut all_results)
+        .await?
     {
-        apply_local_images_if_any(pool, item_id, media_type, media_path, local_image_paths).await?;
-        info!(
-            item_id = %item_id,
-            entity_id = %current_row.entity_id,
-            name = %name,
-            "Skipping redundant remote scrape: attached canonical entity is already complete"
-        );
-        return Ok(ScrapeOutcome::ReusedExisting);
-    }
-
-    // Level-2 single-flight guard (at most ONE per scrape; strictly after Level-1).
-    let mut _provider_single_flight_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
-
-    // ── Checkpoint 1: 远端刮削前提前绑定（NFO / 路径 [tmdbid-...] / 剧集 S/E 坐标）──
-    if allow_dedup_reuse {
-        let local_candidates: Vec<(&'static str, String)> = ["Tmdb", "Tvdb", "Imdb"]
-            .into_iter()
-            .filter_map(|provider| {
-                let value = local_provider_ids.iter().find_map(|(k, v)| {
-                    k.eq_ignore_ascii_case(provider)
-                        .then(|| v.trim())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_ascii_lowercase())
-                })?;
-                Some((
-                    match provider {
-                        "Tmdb" => "tmdb",
-                        "Tvdb" => "tvdb",
-                        _ => "imdb",
-                    },
-                    value,
-                ))
-            })
-            .collect();
-
-        if let Some((primary_provider, primary_ext_id)) = local_candidates.first() {
-            let lock_key = format!(
-                "provider:{}:{}:{}:{}",
-                current_row.library_id, item_type, primary_provider, primary_ext_id
-            );
-            _provider_single_flight_guard = Some(GLOBAL_SCRAPE_SINGLE_FLIGHT.lock(&lock_key).await);
-
-            for (provider, ext_id) in &local_candidates {
-                if let Some(target_row) = find_canonical_entity_row_by_provider(
-                    pool,
-                    current_row.library_id,
-                    item_type,
-                    provider,
-                    ext_id,
-                )
-                .await?
-                    && let Some(outcome) = try_reuse_canonical_target(
-                        pool,
-                        item_id,
-                        current_row.entity_id,
-                        &target_row,
-                        &local_provider_ids,
-                        None,
-                        media_type,
-                        media_path,
-                        local_image_paths,
-                        options,
-                        has_image_providers,
-                        tvdb_available,
-                        name,
-                        &format!("local {provider}:{ext_id}"),
-                    )
-                    .await?
-                {
-                    return Ok(outcome);
-                }
-            }
-        } else if media_type == MediaType::Episode
-            && let (Some(series_id), Some(season_number), Some(episode_number)) = (
-                current_row.series_id,
-                current_row.parent_index_number,
-                current_row.index_number,
-            )
-        {
-            let lock_key = format!(
-                "provider:{}:Episode:hierarchy:{}:s{}:e{}",
-                current_row.library_id, series_id, season_number, episode_number
-            );
-            _provider_single_flight_guard = Some(GLOBAL_SCRAPE_SINGLE_FLIGHT.lock(&lock_key).await);
-            if let Some(target_row) = find_scraped_episode_by_hierarchy(
-                pool,
-                current_row.library_id,
-                series_id,
-                season_number,
-                episode_number,
-            )
-            .await?
-            {
-                let target_ids = provider_ids_json_to_map(&target_row.provider_ids);
-                if let Some(outcome) = try_reuse_canonical_target(
-                    pool,
-                    item_id,
-                    current_row.entity_id,
-                    &target_row,
-                    &target_ids,
-                    Some((series_id, season_number, episode_number)),
-                    media_type,
-                    media_path,
-                    local_image_paths,
-                    options,
-                    has_image_providers,
-                    tvdb_available,
-                    name,
-                    "episode hierarchy coordinates",
-                )
-                .await?
-                {
-                    return Ok(outcome);
-                }
-            }
-        }
-    }
-
-    // ── Step 2: 按优先级顺序调用各 provider ──────────────────────────
-    if options.force_title_search {
-        emby_db::repo::items::reset_provider_identity_for_version(pool, item_id).await?;
-    }
-    let existing_provider_ids = item_provider_ids(pool, item_id).await?;
-    let (fallback_search_name, fallback_search_year) =
-        metadata_search_query_hint(name, year, media_path);
-    let nfo_hint = all_results.first().map(|(_, result)| result);
-    let search_name = nfo_hint
-        .and_then(|result| result.title.as_deref())
-        .filter(|title| !title.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or(fallback_search_name);
-    let search_year = nfo_hint
-        .and_then(|result| result.year)
-        .or(fallback_search_year);
-    let mut remote_provider_resolved = false;
-
-    let mut last_provider_error: Option<String> = None;
-    for (source_index, src) in ordered_providers.iter().enumerate() {
-        if !src.provider.supports(media_type) {
-            continue;
-        }
-        if matches!(src.name, "FanArt" | "Fanart" | "fanart.tv") {
-            continue;
-        }
-
-        // Identity priority: NFO / earlier provider results > stored DB IDs >
-        // passive filename/folder tags. This guarantees manual Identify and
-        // stored identities are never overridden by stale path tags.
-        let mut discovered_provider_ids: HashMap<String, String> = HashMap::new();
-        for (_, result) in &all_results {
-            for (provider, id) in &result.provider_ids {
-                if !id.trim().is_empty() {
-                    discovered_provider_ids
-                        .entry(provider.clone())
-                        .or_insert_with(|| id.clone());
-                }
-            }
-        }
-        if !nfo_conflicts_with_stored {
-            for (provider, id) in &existing_provider_ids {
-                if !id.trim().is_empty() {
-                    discovered_provider_ids
-                        .entry(provider.clone())
-                        .or_insert_with(|| id.clone());
-                }
-            }
-        }
-        for (provider, id) in &path_provider_ids {
-            if !id.trim().is_empty() {
-                discovered_provider_ids
-                    .entry(provider.clone())
-                    .or_insert_with(|| id.clone());
-            }
-        }
-
-        // 如果 NFO / 已有 DB 身份 / 路径标记里有该 provider 的 ID，直接用 ID 获取（跳过搜索）
-        let provider_key = match src.name {
-            "TheMovieDb" => match media_type {
-                MediaType::Season | MediaType::Episode => {
-                    if let Some(id) = discovered_provider_ids
-                        .get("Tmdb")
-                        .filter(|id| tmdb_id_matches_media_type(id, media_type))
-                        .cloned()
-                    {
-                        Some(id)
-                    } else {
-                        hierarchy_provider_key(pool, item_id, media_type, "Tmdb").await?
-                    }
-                }
-                _ => {
-                    if let Some(id) = discovered_provider_ids.get("Tmdb").cloned() {
-                        Some(id)
-                    } else {
-                        hierarchy_provider_key(pool, item_id, media_type, "Tmdb").await?
-                    }
-                }
-            },
-            "TheTvDb" => {
-                if let Some(id) = discovered_provider_ids.get("Tvdb").cloned() {
-                    Some(id)
-                } else {
-                    hierarchy_provider_key(pool, item_id, media_type, "Tvdb").await?
-                }
-            }
-            _ => None,
-        };
-
-        if provider_key.is_none()
-            && matches!(media_type, MediaType::Season | MediaType::Episode)
-            && matches!(src.name, "TheMovieDb" | "TheTvDb")
-        {
-            debug!(
-                "Skipping {} search for '{}' because season/episode metadata requires parent provider ids",
-                src.name, name
-            );
-            continue;
-        }
-
-        // Do not merge independent title searches from different providers.
-        // Once one source has identified a work, a later source must be
-        // reached through an explicit cross-provider identity.
-        let has_safe_search_crosswalk = src.name == "TheTvDb"
-            && media_type == MediaType::Movie
-            && discovered_provider_ids
-                .get("Imdb")
-                .is_some_and(|id| !id.trim().is_empty());
-        if provider_key.is_none() && remote_provider_resolved && !has_safe_search_crosswalk {
-            debug!(
-                "Skipping unverified {} title search for '{}' after another source resolved it",
-                src.name, name
-            );
-            continue;
-        }
-
-        let meta = if let Some(ref ext_id) = provider_key {
-            debug!("Using NFO provider ID {} for '{}'", ext_id, src.name);
-            match src
-                .provider
-                .get_metadata(ext_id, media_type, Some(lang))
-                .await
-            {
-                Ok(m) => Some(m),
-                Err(emby_core::error::AppError::NotFound(message)) => {
-                    debug!(
-                        "{} has no metadata for '{}' (id={}): {}",
-                        src.name, name, ext_id, message
-                    );
-                    None
-                }
-                Err(e) => {
-                    warn!(
-                        "{} get_metadata failed for '{}' (id={}): {e}",
-                        src.name, name, ext_id
-                    );
-                    last_provider_error = Some(format!("{} get_metadata failed: {e}", src.name));
-                    None
-                }
-            }
-        } else {
-            // 搜索
-            let query = MetadataSearchQuery {
-                name: search_name.clone(),
-                year: search_year,
-                media_type: Some(media_type),
-                provider_ids: discovered_provider_ids,
-                language: Some(lang.to_string()),
-                include_adult: options.enable_adult_metadata,
-            };
-            match src.provider.search(&query).await {
-                Ok(results) => {
-                    if let Some(first) = results.into_iter().next() {
-                        info!(
-                            "'{}' → {} #{} '{}'",
-                            name, src.name, first.external_id, first.name
-                        );
-                        // ── Checkpoint 2: 搜索命中后、拉取详情与图片前短路 ──
-                        if allow_dedup_reuse
-                            && !remote_provider_resolved
-                            && let Some((normalized_provider, pascal_provider)) = match src.name {
-                                "TheMovieDb" => Some(("tmdb", "Tmdb")),
-                                "TheTvDb" => Some(("tvdb", "Tvdb")),
-                                _ => None,
-                            }
-                        {
-                            let normalized_ext_id = first.external_id.trim().to_ascii_lowercase();
-                            if _provider_single_flight_guard.is_none()
-                                && !normalized_ext_id.is_empty()
-                            {
-                                let lock_key = format!(
-                                    "provider:{}:{}:{}:{}",
-                                    current_row.library_id,
-                                    item_type,
-                                    normalized_provider,
-                                    normalized_ext_id
-                                );
-                                _provider_single_flight_guard =
-                                    Some(GLOBAL_SCRAPE_SINGLE_FLIGHT.lock(&lock_key).await);
-                            }
-                            if let Some(target_row) = find_canonical_entity_row_by_provider(
-                                pool,
-                                current_row.library_id,
-                                item_type,
-                                normalized_provider,
-                                &normalized_ext_id,
-                            )
-                            .await?
-                            {
-                                let mut candidate_incoming = local_provider_ids.clone();
-                                candidate_incoming
-                                    .entry(pascal_provider.to_string())
-                                    .or_insert_with(|| first.external_id.clone());
-                                if let Some(outcome) = try_reuse_canonical_target(
-                                    pool,
-                                    item_id,
-                                    current_row.entity_id,
-                                    &target_row,
-                                    &candidate_incoming,
-                                    None,
-                                    media_type,
-                                    media_path,
-                                    local_image_paths,
-                                    options,
-                                    has_image_providers,
-                                    tvdb_available,
-                                    name,
-                                    &format!("search {normalized_provider}:{}", first.external_id),
-                                )
-                                .await?
-                                {
-                                    return Ok(outcome);
-                                }
-                            }
-                        }
-                        match src
-                            .provider
-                            .get_metadata(&first.external_id, media_type, Some(lang))
-                            .await
-                        {
-                            Ok(m) => Some(m),
-                            Err(emby_core::error::AppError::NotFound(message)) => {
-                                debug!(
-                                    "{} has no metadata for '{}' (id={}): {}",
-                                    src.name, name, first.external_id, message
-                                );
-                                None
-                            }
-                            Err(e) => {
-                                warn!("{} get_metadata failed: {e}", src.name);
-                                last_provider_error =
-                                    Some(format!("{} get_metadata failed: {e}", src.name));
-                                None
-                            }
-                        }
-                    } else {
-                        debug!("No {} results for '{}'", src.name, name);
-                        None
-                    }
-                }
-                Err(e) => {
-                    warn!("{} search failed for '{}': {e}", src.name, name);
-                    last_provider_error = Some(format!("{} search failed: {e}", src.name));
-                    None
-                }
-            }
-        };
-
-        if let Some(m) = meta {
-            remote_provider_resolved = true;
-            // Emby's per-library fetcher order is authoritative. Provider
-            // implementation priorities are only defaults, so rank each
-            // configured source by the resolved order while keeping local NFO
-            // at zero. The legacy single-provider helper has no configured
-            // list and retains its implementation priority.
-            let result_priority = metadata_result_priority(options, source_index, src.priority);
-            all_results.push((result_priority, m));
-        }
-    }
-
-    if all_results.is_empty() {
-        // Without a trusted provider identity there is no safe way to join a
-        // newly found file to another work. Local artwork can still be stored
-        // against its provisional entity, while existing metadata & artwork
-        // remain untouched even during forced refreshes.
-        let (mut image_tags_map, mut backdrop_tag_values) =
-            existing_image_tags(pool, item_id).await?;
-        let had_images = (image_tags_map.len(), backdrop_tag_values.len());
-        apply_local_images(
-            pool,
-            item_id,
-            media_type,
-            media_path,
-            local_image_paths,
-            &mut image_tags_map,
-            &mut backdrop_tag_values,
-        )
-        .await;
-        debug!("No metadata found for '{}'", name);
-        if (image_tags_map.len(), backdrop_tag_values.len()) == had_images {
-            if let Some(error) = last_provider_error {
-                return Err(anyhow::anyhow!(error));
-            }
-            return Ok(ScrapeOutcome::NoMatch);
-        }
-        info!("Imported local images for '{}'", name);
-        return Ok(ScrapeOutcome::Updated {
-            tmdb_collection_id: None,
-            tmdb_collection_name: None,
-        });
+        return Ok(outcome);
     }
 
     // ── Step 3: 合并所有结果 ──────────────────────────────────────────
-    let merged = merge(&all_results);
-    info!(
-        "Merged metadata for '{}' from {} sources",
-        name,
-        all_results.len()
-    );
+    let mut merged = merge(&all_results);
+    // A path tag can guide lookup, but only a verified provider or local
+    // metadata may persist it. Preserve aliases from the accepted DB identity.
+    if !identity.replace_stored {
+        let stored = provider_ids_json_to_map(&current_row.provider_ids);
+        merge_provider_ids(&mut merged.provider_ids, &stored);
+    }
+
+    persist_scrape(
+        &session,
+        &merged,
+        identity.replace_stored,
+        &ordered_providers,
+        &image_providers,
+        local_nfo.write_path.as_deref(),
+    )
+    .await
+}
+
+async fn persist_scrape(
+    session: &ScrapeSession<'_>,
+    merged: &MetadataResult,
+    replace_provider_ids: bool,
+    ordered_providers: &[&ScrapeSource<'_>],
+    image_providers: &[&ScrapeSource<'_>],
+    nfo_write_path: Option<&Path>,
+) -> anyhow::Result<ScrapeOutcome> {
+    let pool = session.pool;
+    let name = session.name;
+    let item_type = session.item_type;
+    let image_lang = session
+        .options
+        .preferred_image_language
+        .as_deref()
+        .unwrap_or(session.lang);
 
     // Bind the file version to its canonical work before importing artwork.
     // This makes two parallel version scrapes share one entity, normalized
     // identity mapping, image records, and cache filename prefix.
-    let provider_ids_json =
-        serde_json::to_value(&merged.provider_ids).unwrap_or(serde_json::json!({}));
-    let replace_provider_ids = nfo_conflicts_with_stored || options.force_title_search;
-    item_id = update_metadata(
+    let provider_ids_json = serde_json::to_value(&merged.provider_ids)?;
+    let item_id = update_metadata(
         pool,
-        item_id,
+        session.item_id,
         &MediaItemUpdate {
             provider_ids: Some(provider_ids_json.clone()),
             replace_provider_ids,
@@ -1233,8 +1382,134 @@ pub async fn scrape_item_full(
         );
         return Ok(ScrapeOutcome::SkippedLocked);
     }
-    let image_entity_id = existing_row.entity_id;
+    refresh_artwork(
+        session,
+        item_id,
+        existing_row.entity_id,
+        image_providers,
+        image_lang,
+        merged,
+    )
+    .await?;
+    let update = metadata_update(
+        session,
+        &existing_row,
+        merged,
+        provider_ids_json,
+        replace_provider_ids,
+    );
+    let metadata_item_id = update_metadata(pool, item_id, &update).await?;
+    let hierarchy_item_id = canonical_hierarchy_version_id(pool, metadata_item_id)
+        .await?
+        .unwrap_or(metadata_item_id);
+    refresh_related_metadata(
+        session,
+        metadata_item_id,
+        hierarchy_item_id,
+        ordered_providers,
+        merged,
+        &update,
+    )
+    .await?;
+    info!("Scraped '{}' successfully", name);
 
+    // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
+    save_local_nfo(nfo_write_path, merged, item_type).await;
+
+    Ok(finish_collection(session, existing_row.library_id, image_lang, update).await)
+}
+
+async fn finish_collection(
+    session: &ScrapeSession<'_>,
+    library_id: i64,
+    image_lang: &str,
+    update: MediaItemUpdate,
+) -> ScrapeOutcome {
+    let pool = session.pool;
+    let options = session.options;
+    // ── Step 7: 电影自动合集（ImportCollections + MinCollectionItems）──
+    let touched_collection_id = update.tmdb_collection_id;
+    let touched_collection_name = update.tmdb_collection_name;
+    if session.item_type == "Movie"
+        && options.import_collections
+        && !options.defer_collection_sync
+        && let Some(collection_tmdb_id) = touched_collection_id.as_deref()
+        && let Err(error) = sync_library_tmdb_collection(
+            pool,
+            library_id,
+            collection_tmdb_id,
+            touched_collection_name.as_deref(),
+            options.min_collection_items,
+            session.cache_dir,
+            session.lang,
+            image_lang,
+            session.proxy_url,
+            None,
+        )
+        .await
+    {
+        warn!(
+            collection_tmdb_id,
+            "Failed to sync automatic TMDB collection for '{}': {error}", session.name
+        );
+    }
+
+    ScrapeOutcome::Updated {
+        tmdb_collection_id: touched_collection_id,
+        tmdb_collection_name: touched_collection_name,
+    }
+}
+
+async fn refresh_related_metadata(
+    session: &ScrapeSession<'_>,
+    metadata_item_id: i64,
+    hierarchy_item_id: i64,
+    ordered_providers: &[&ScrapeSource<'_>],
+    merged: &MetadataResult,
+    update: &MediaItemUpdate,
+) -> anyhow::Result<()> {
+    let pool = session.pool;
+    let name = session.name;
+    let item_type = session.item_type;
+    let lang = session.lang;
+    if update.people.is_some() {
+        materialize_people(
+            pool,
+            metadata_item_id,
+            merged,
+            ordered_providers,
+            session.cache_dir,
+            lang,
+            session.proxy_url,
+        )
+        .await;
+    }
+    if item_type == "Series"
+        && let Err(error) =
+            persist_series_episode_catalog(pool, hierarchy_item_id, ordered_providers, merged, lang)
+                .await
+    {
+        warn!("Failed to refresh remote episode catalogue for '{name}': {error}");
+    }
+    match (item_type, update.name.as_deref()) {
+        ("Series", Some(title)) => propagate_series_name(pool, hierarchy_item_id, title).await?,
+        ("Season", Some(title)) => propagate_season_name(pool, hierarchy_item_id, title).await?,
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn refresh_artwork(
+    session: &ScrapeSession<'_>,
+    item_id: i64,
+    image_entity_id: i64,
+    image_providers: &[&ScrapeSource<'_>],
+    image_lang: &str,
+    merged: &MetadataResult,
+) -> anyhow::Result<()> {
+    let pool = session.pool;
+    let media_type = session.media_type;
+    let options = session.options;
     // Metadata-only refreshes preserve cached artwork. For `replace_images`,
     // keep the existing DB rows intact until fresh artwork downloads succeed so
     // an upstream failure never leaves the item without posters or backdrops.
@@ -1243,141 +1518,166 @@ pub async fn scrape_item_full(
     } else {
         existing_image_tags(pool, item_id).await?
     };
-    let mut staged_images = Vec::new();
-
     if !options.replace_images {
         apply_local_images(
             pool,
             item_id,
             media_type,
-            media_path,
-            local_image_paths,
+            session.media_path,
+            session.local_image_paths,
             &mut image_tags_map,
             &mut backdrop_tag_values,
         )
         .await;
     }
-
-    // ── Step 4: 写入本地图片，并用远端图片补齐缺失类型 ────────────────
-    let client = build_http_client(proxy_url)?;
-    let image_lang = options.preferred_image_language.as_deref().unwrap_or(lang);
-    let image_providers = order_sources(
-        providers,
-        &options.image_fetcher_order,
-        !options.image_fetchers_configured,
-    );
-    let mut downloaded_backdrop_urls: HashSet<String> = HashSet::new();
-    for src in &image_providers {
-        if image_requirements_satisfied(&image_tags_map, &backdrop_tag_values, options) {
+    let mut artwork = ArtworkRefresh {
+        tags: image_tags_map,
+        backdrops: backdrop_tag_values,
+        downloaded: HashSet::new(),
+        staged: Vec::new(),
+        client: build_http_client(session.proxy_url)?,
+        entity_id: image_entity_id,
+    };
+    for src in image_providers {
+        if image_requirements_satisfied(&artwork.tags, &artwork.backdrops, options) {
             break;
         }
-        let Some(ext_id) = image_external_id(pool, item_id, media_type, src.name, &merged).await?
+        let Some(ext_id) = image_external_id(pool, item_id, media_type, src.name, merged).await?
         else {
             continue;
         };
         let images = match src.provider.get_images(&ext_id, media_type).await {
             Ok(images) => images,
-            Err(emby_core::error::AppError::NotFound(message)) => {
-                debug!(
-                    "{} has no images for '{}' (id={}): {}",
-                    src.name, name, ext_id, message
-                );
+            Err(AppError::NotFound(message)) => {
+                debug!("{} has no images for {ext_id}: {message}", src.name);
                 continue;
             }
-            Err(e) => {
-                warn!(
-                    "{} get_images failed for '{}' (id={}): {e}",
-                    src.name, name, ext_id
-                );
+            Err(error) => {
+                warn!("{} get_images failed for {ext_id}: {error}", src.name);
                 continue;
             }
         };
-
-        for image_type in ["Primary", "Logo", "Thumb", "Banner", "Disc", "Art"] {
-            if options.image_limit(image_type) == 0 || image_tags_map.contains_key(image_type) {
-                continue;
-            }
-            let min_width = options.image_min_width(image_type);
-            if let Some(img) = best_remote_image(&images, image_type, image_lang, min_width) {
-                match download_image(&client, &img.url, cache_dir).await {
-                    Ok(stored) => {
-                        if commit_remote_image(
-                            pool,
-                            image_entity_id,
-                            media_path,
-                            item_type,
-                            image_type,
-                            0,
-                            &stored,
-                            img,
-                            options,
-                            &mut staged_images,
-                            name,
-                        )
-                        .await
-                        {
-                            image_tags_map.insert(image_type.to_string(), stored.tag);
-                        }
-                    }
-                    Err(e) => warn!("Failed to download {image_type} for '{}': {e}", name),
-                }
-            }
-        }
-
-        let backdrop_limit = options.image_limit("Backdrop");
-        if backdrop_tag_values.len() < backdrop_limit {
-            let min_width = options.image_min_width("Backdrop");
-            let candidates = ranked_remote_images(&images, "Backdrop", image_lang, min_width);
-            for img in candidates {
-                if backdrop_tag_values.len() >= backdrop_limit {
-                    break;
-                }
-                if !downloaded_backdrop_urls.insert(img.url.clone()) {
-                    continue;
-                }
-                match download_image(&client, &img.url, cache_dir).await {
-                    Ok(stored) => {
-                        if backdrop_tag_values.contains(&stored.tag) {
-                            continue;
-                        }
-                        let next_index = i32::try_from(backdrop_tag_values.len()).unwrap_or(0);
-                        if commit_remote_image(
-                            pool,
-                            image_entity_id,
-                            media_path,
-                            item_type,
-                            "Backdrop",
-                            next_index,
-                            &stored,
-                            img,
-                            options,
-                            &mut staged_images,
-                            name,
-                        )
-                        .await
-                        {
-                            backdrop_tag_values.push(stored.tag);
-                        }
-                    }
-                    Err(e) => warn!("Failed to download backdrop for '{}': {e}", name),
-                }
-            }
-        }
+        artwork.fill(session, &images, image_lang).await;
     }
 
-    if !staged_images.is_empty() {
+    artwork.commit(pool, session.cache_dir).await
+}
+
+struct ArtworkRefresh {
+    tags: HashMap<String, String>,
+    backdrops: Vec<String>,
+    downloaded: HashSet<String>,
+    staged: Vec<StagedImage>,
+    client: reqwest::Client,
+    entity_id: i64,
+}
+
+impl ArtworkRefresh {
+    async fn commit(self, pool: &PgPool, cache_dir: &Path) -> anyhow::Result<()> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
         let removed_paths =
-            emby_db::repo::images::replace_entity_images(pool, image_entity_id, &staged_images)
+            emby_db::repo::images::replace_entity_images(pool, self.entity_id, &self.staged)
                 .await?;
         if let Err(error) =
             crate::images::remove_unreferenced_image_paths(pool, cache_dir, &removed_paths).await
         {
             warn!(%error, "Cannot remove replaced item artwork after commit");
         }
+        Ok(())
     }
 
+    async fn fill(
+        &mut self,
+        session: &ScrapeSession<'_>,
+        images: &[RemoteImageResult],
+        language: &str,
+    ) {
+        let options = session.options;
+        for kind in ["Primary", "Logo", "Thumb", "Banner", "Disc", "Art"] {
+            if options.image_limit(kind) == 0 || self.tags.contains_key(kind) {
+                continue;
+            }
+            let min_width = options.image_min_width(kind);
+            if let Some(image) = best_remote_image(images, kind, language, min_width) {
+                self.download(session, kind, image).await;
+            }
+        }
+        let limit = options.image_limit("Backdrop");
+        if self.backdrops.len() >= limit {
+            return;
+        }
+        let min_width = options.image_min_width("Backdrop");
+        for image in ranked_remote_images(images, "Backdrop", language, min_width) {
+            if self.backdrops.len() >= limit {
+                break;
+            }
+            if self.downloaded.insert(image.url.clone()) {
+                self.download(session, "Backdrop", image).await;
+            }
+        }
+    }
+
+    async fn download(
+        &mut self,
+        session: &ScrapeSession<'_>,
+        kind: &str,
+        image: &RemoteImageResult,
+    ) {
+        let stored = match download_image(&self.client, &image.url, session.cache_dir).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                warn!("Failed to download {kind} for '{}': {error}", session.name);
+                return;
+            }
+        };
+        let backdrop = kind == "Backdrop";
+        if backdrop && self.backdrops.contains(&stored.tag) {
+            return;
+        }
+        let index = if backdrop {
+            i32::try_from(self.backdrops.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        if !commit_remote_image(
+            session.pool,
+            self.entity_id,
+            session.media_path,
+            session.item_type,
+            kind,
+            index,
+            &stored,
+            image,
+            session.options,
+            &mut self.staged,
+            session.name,
+        )
+        .await
+        {
+            return;
+        }
+        if backdrop {
+            self.backdrops.push(stored.tag);
+        } else {
+            self.tags.insert(kind.to_string(), stored.tag);
+        }
+    }
+}
+
+fn metadata_update(
+    session: &ScrapeSession<'_>,
+    existing_row: &MediaItemRow,
+    merged: &MetadataResult,
+    provider_ids_json: serde_json::Value,
+    replace_provider_ids: bool,
+) -> MediaItemUpdate {
+    let media_type = session.media_type;
+    let item_type = session.item_type;
+    let options = session.options;
     // ── Step 5: 构建数据库更新 ────────────────────────────────────────
-    let external_urls = build_external_urls(&merged, media_type);
+    let external_urls = build_external_urls(merged, media_type);
 
     let people_arr: Vec<serde_json::Value> = merged
         .actors
@@ -1436,7 +1736,7 @@ pub async fn scrape_item_full(
         .map(|minutes| minutes as i64 * 60 * 10_000_000);
     let locked = &existing_row.locked_fields;
     let is_locked = |field: &str| is_metadata_field_locked(locked, field);
-    let extra_data = metadata_extra_data(&merged, is_locked("ProductionLocations"));
+    let extra_data = metadata_extra_data(merged, is_locked("ProductionLocations"));
     let existing_overview_empty = existing_row
         .overview
         .as_deref()
@@ -1464,24 +1764,18 @@ pub async fn scrape_item_full(
     let existing_json_array_empty =
         |value: &serde_json::Value| value.as_array().is_none_or(Vec::is_empty);
 
-    let resolved_name = if is_locked("Name") {
-        None
-    } else if options.fill_missing_only {
-        let should_replace_title = is_placeholder_episode_title(&existing_row.name)
-            || (options.refresh_non_chinese_title
-                && !emby_core::chinese::contains_hanzi(&existing_row.name)
-                && merged
-                    .title
-                    .as_deref()
-                    .is_some_and(emby_core::chinese::contains_hanzi));
-        if should_replace_title {
-            merged.title.clone()
-        } else {
-            None
-        }
-    } else {
-        merged.title.clone()
-    };
+    let replace_title = !options.fill_missing_only
+        || is_placeholder_episode_title(&existing_row.name)
+        || (options.refresh_non_chinese_title
+            && !emby_core::chinese::contains_hanzi(&existing_row.name)
+            && merged
+                .title
+                .as_deref()
+                .is_some_and(emby_core::chinese::contains_hanzi));
+    let resolved_name = merged
+        .title
+        .clone()
+        .filter(|_| replace_title && !is_locked("Name"));
 
     let resolved_sort_name = if is_locked("SortName") {
         None
@@ -1576,14 +1870,19 @@ pub async fn scrape_item_full(
     let resolved_people = choose_array(
         "Cast",
         &existing_row.people,
-        serde_json::Value::Array(people_arr.clone()),
+        serde_json::Value::Array(people_arr),
     );
     let resolved_genres = choose_array("Genres", &existing_row.genres, genres_val);
     let resolved_studios = choose_array("Studios", &existing_row.studios, studios_val);
     let resolved_tags = choose_array("Tags", &existing_row.tags, tags_val);
 
-    let update = MediaItemUpdate {
-        name: resolved_name.clone(),
+    let index_number = match item_type {
+        "Season" => merged.season_number,
+        "Episode" => merged.episode_number,
+        _ => None,
+    };
+    MediaItemUpdate {
+        name: resolved_name,
         original_title: resolved_original_title,
         sort_name: resolved_sort_name,
         overview: resolved_overview,
@@ -1594,48 +1893,15 @@ pub async fn scrape_item_full(
         premiere_date: resolved_premiere_date,
         end_date: resolved_end_date,
         run_time_ticks: resolved_run_time_ticks,
-        index_number: match item_type {
-            "Season" => {
-                if options.fill_missing_only {
-                    existing_row
-                        .index_number
-                        .is_none()
-                        .then_some(merged.season_number)
-                        .flatten()
-                } else {
-                    merged.season_number
-                }
-            }
-            "Episode" => {
-                if options.fill_missing_only {
-                    existing_row
-                        .index_number
-                        .is_none()
-                        .then_some(merged.episode_number)
-                        .flatten()
-                } else {
-                    merged.episode_number
-                }
-            }
-            _ => None,
-        },
-        parent_index_number: match item_type {
-            "Episode" => {
-                if options.fill_missing_only {
-                    existing_row
-                        .parent_index_number
-                        .is_none()
-                        .then_some(merged.season_number)
-                        .flatten()
-                } else {
-                    merged.season_number
-                }
-            }
-            _ => None,
-        },
+        index_number: index_number
+            .filter(|_| !options.fill_missing_only || existing_row.index_number.is_none()),
+        parent_index_number: merged.season_number.filter(|_| {
+            item_type == "Episode"
+                && (!options.fill_missing_only || existing_row.parent_index_number.is_none())
+        }),
         provider_ids: Some(provider_ids_json),
         replace_provider_ids,
-        people: resolved_people.clone(),
+        people: resolved_people,
         genres: resolved_genres,
         studios: resolved_studios,
         tags: resolved_tags,
@@ -1654,102 +1920,7 @@ pub async fn scrape_item_full(
             .filter(|v| !v.is_empty())
             .map(str::to_string),
         ..Default::default()
-    };
-
-    let metadata_item_id = update_metadata(pool, item_id, &update).await?;
-    let hierarchy_item_id = canonical_hierarchy_version_id(pool, metadata_item_id)
-        .await?
-        .unwrap_or(metadata_item_id);
-    if resolved_people.is_some() {
-        materialize_people(
-            pool,
-            metadata_item_id,
-            &merged,
-            &ordered_providers,
-            cache_dir,
-            lang,
-            proxy_url,
-        )
-        .await;
     }
-    if item_type == "Series" {
-        if let Err(error) = persist_series_episode_catalog(
-            pool,
-            hierarchy_item_id,
-            &ordered_providers,
-            &merged,
-            lang,
-        )
-        .await
-        {
-            warn!("Failed to refresh remote episode catalogue for '{name}': {error}");
-        }
-        if let Some(series_name) = resolved_name.as_deref() {
-            propagate_series_name(pool, hierarchy_item_id, series_name).await?;
-        }
-    }
-    if item_type == "Season"
-        && let Some(season_name) = resolved_name.as_deref()
-    {
-        propagate_season_name(pool, hierarchy_item_id, season_name).await?;
-    }
-    info!("Scraped '{}' successfully", name);
-
-    // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
-    if options.save_local_metadata
-        && !options.fill_missing_only
-        && let Some(mpath) = media_path
-    {
-        let nfo_path = nfo_path_for_media_item(mpath, item_type);
-        let nfo_data = build_nfo_data(&merged, item_type);
-        if let Err(error) = write_nfo(&nfo_path, &nfo_data).await {
-            warn!(path = %nfo_path.display(), %error, "Failed to write local NFO (metadata already saved in DB)");
-        } else {
-            info!("Wrote NFO: {}", nfo_path.display());
-        }
-    }
-
-    // ── Step 7: 电影自动合集（ImportCollections + MinCollectionItems）──
-    let touched_collection_id = merged
-        .collection_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string);
-    let touched_collection_name = merged
-        .collection_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string);
-    if item_type == "Movie"
-        && options.import_collections
-        && !options.defer_collection_sync
-        && let Some(collection_tmdb_id) = touched_collection_id.as_deref()
-        && let Err(error) = sync_library_tmdb_collection(
-            pool,
-            existing_row.library_id,
-            collection_tmdb_id,
-            touched_collection_name.as_deref(),
-            options.min_collection_items,
-            cache_dir,
-            lang,
-            image_lang,
-            proxy_url,
-            None,
-        )
-        .await
-    {
-        warn!(
-            collection_tmdb_id,
-            "Failed to sync automatic TMDB collection for '{}': {error}", name
-        );
-    }
-
-    Ok(ScrapeOutcome::Updated {
-        tmdb_collection_id: touched_collection_id,
-        tmdb_collection_name: touched_collection_name,
-    })
 }
 
 fn is_metadata_field_locked(locked_fields: &serde_json::Value, field: &str) -> bool {
@@ -1764,10 +1935,6 @@ fn is_metadata_field_locked(locked_fields: &serde_json::Value, field: &str) -> b
 
 // ── 辅助函数 ──────────────────────────────────────────────────────────
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: split person resolution and persistence"
-)]
 async fn materialize_people(
     pool: &PgPool,
     item_id: i64,
@@ -1782,6 +1949,60 @@ async fn materialize_people(
         .copied()
         .find(|source| source.name == "TheMovieDb" && source.provider.supports(MediaType::Person));
 
+    let unique_people = persist_person_stubs(pool, item_id, metadata).await;
+    let Some(tmdb_source) = tmdb_source else {
+        return;
+    };
+    let candidates = unique_people
+        .iter()
+        .filter(|(_, person)| person.provider_ids.contains_key("Tmdb"))
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    let claimed = match claim_metadata_refreshes(pool, &candidates).await {
+        Ok(claimed) => claimed.into_iter().collect::<HashSet<_>>(),
+        Err(error) => {
+            warn!(%error, "Cannot reserve person metadata refreshes");
+            return;
+        }
+    };
+    let pending = unique_people
+        .into_iter()
+        .filter(|(key, _)| claimed.contains(key))
+        .collect::<Vec<_>>();
+
+    if pending.is_empty() {
+        return;
+    }
+    let client = match build_http_client(proxy_url) {
+        Ok(client) => client,
+        Err(error) => {
+            warn!(%error, "Cannot build HTTP client for person metadata");
+            return;
+        }
+    };
+    stream::iter(pending)
+        .for_each_concurrent(3, |(identity_key, credit)| {
+            refresh_person(
+                pool,
+                tmdb_source,
+                &client,
+                cache_dir,
+                language,
+                identity_key,
+                credit,
+            )
+        })
+        .await;
+    if let Err(error) = emby_db::repo::people::cache_item_person_projection(pool, item_id).await {
+        warn!(%error, "Cannot refresh person image projection");
+    }
+}
+
+async fn persist_person_stubs(
+    pool: &PgPool,
+    item_id: i64,
+    metadata: &MetadataResult,
+) -> HashMap<String, PersonInfo> {
     let mut unique_people = HashMap::new();
     for person in metadata
         .actors
@@ -1820,122 +2041,78 @@ async fn materialize_people(
         Ok(rows) => rows,
         Err(error) => {
             warn!(%error, "Cannot persist person stubs");
-            return;
+            return HashMap::new();
         }
     };
     if let Err(error) = emby_db::repo::people::cache_item_person_projection(pool, item_id).await {
         warn!(%error, "Cannot update person wire-ID cache");
     }
-    let row_ids = rows
-        .into_iter()
-        .map(|row| (row.identity_key, row.id))
-        .collect::<HashMap<_, _>>();
-    let refresh_candidates = if tmdb_source.is_some() {
-        unique_people
-            .iter()
-            .filter(|(_, person)| person.provider_ids.contains_key("Tmdb"))
-            .map(|(identity_key, _)| identity_key.clone())
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let claimed = match claim_metadata_refreshes(pool, &refresh_candidates).await {
-        Ok(claimed) => claimed.into_iter().collect::<HashSet<_>>(),
-        Err(error) => {
-            warn!(%error, "Cannot reserve person metadata refreshes");
-            HashSet::new()
-        }
-    };
-    let pending = unique_people
-        .into_iter()
-        .filter_map(|(identity_key, person)| {
-            claimed
-                .contains(&identity_key)
-                .then(|| row_ids.get(&identity_key).copied())
-                .flatten()
-                .map(|row_id| (identity_key, person, row_id))
-        })
-        .collect::<Vec<_>>();
+    let persisted: HashSet<_> = rows.into_iter().map(|row| row.identity_key).collect();
+    unique_people.retain(|key, _| persisted.contains(key));
+    unique_people
+}
 
-    if pending.is_empty() {
+async fn refresh_person(
+    pool: &PgPool,
+    tmdb_source: &ScrapeSource<'_>,
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    language: &str,
+    identity_key: String,
+    credit: PersonInfo,
+) {
+    let Some(tmdb_id) = credit.provider_ids.get("Tmdb") else {
         return;
-    }
-    let client = match build_http_client(proxy_url) {
-        Ok(client) => client,
+    };
+    let detail = match tmdb_source
+        .provider
+        .get_metadata(tmdb_id, MediaType::Person, Some(language))
+        .await
+    {
+        Ok(detail) => detail,
         Err(error) => {
-            warn!(%error, "Cannot build HTTP client for person metadata");
+            warn!(%error, person = %credit.name, "Person metadata lookup failed");
             return;
         }
     };
-    let pool = pool.clone();
-    let cache_dir = cache_dir.to_path_buf();
-    stream::iter(pending)
-        .for_each_concurrent(3, |(identity_key, credit, _person_id)| {
-            let pool = pool.clone();
-            let cache_dir = cache_dir.clone();
-            let client = client.clone();
-            async move {
-                let Some(tmdb_id) = credit.provider_ids.get("Tmdb") else {
-                    return;
-                };
-                let Some(tmdb_source) = tmdb_source else {
-                    return;
-                };
-                let detail = match tmdb_source
-                    .provider
-                    .get_metadata(tmdb_id, MediaType::Person, Some(language))
-                    .await
-                {
-                    Ok(detail) => detail,
-                    Err(error) => {
-                        warn!(%error, person = %credit.name, "Person metadata lookup failed");
-                        return;
-                    }
-                };
-                let image_url = detail
-                    .primary_image_url
-                    .clone()
-                    .or(credit.image_url.clone());
-                let image = match image_url.as_deref() {
-                    Some(url) => match download_image(&client, url, &cache_dir).await {
-                        Ok(stored) => (
-                            Some(stored.path.to_string_lossy().to_string()),
-                            Some(stored.tag),
-                        ),
-                        Err(error) => {
-                            warn!(%error, person = %credit.name, "Person image download failed");
-                            (None, None)
-                        }
-                    },
-                    None => (None, None),
-                };
-                let provider_ids = serde_json::to_value(&detail.provider_ids)
-                    .unwrap_or_else(|_| serde_json::json!({}));
-                let external_urls = person_external_urls(&detail.provider_ids);
-                let premiere_date = parse_metadata_date(detail.premiere_date.as_deref());
-                let production_locations = serde_json::json!(detail.production_locations);
-                if let Err(error) = complete_metadata_refresh(
-                    &pool,
-                    &identity_key,
-                    detail.title.as_deref().unwrap_or(&credit.name),
-                    detail.overview.as_deref(),
-                    &provider_ids,
-                    &external_urls,
-                    premiere_date,
-                    &production_locations,
-                    image_url.as_deref(),
-                    image.0.as_deref(),
-                    image.1.as_deref(),
-                )
-                .await
-                {
-                    warn!(%error, person = %credit.name, "Cannot store person metadata");
-                }
+    let image_url = detail
+        .primary_image_url
+        .clone()
+        .or(credit.image_url.clone());
+    let image = match image_url.as_deref() {
+        Some(url) => match download_image(client, url, cache_dir).await {
+            Ok(stored) => (
+                Some(stored.path.to_string_lossy().to_string()),
+                Some(stored.tag),
+            ),
+            Err(error) => {
+                warn!(%error, person = %credit.name, "Person image download failed");
+                (None, None)
             }
-        })
-        .await;
-    if let Err(error) = emby_db::repo::people::cache_item_person_projection(&pool, item_id).await {
-        warn!(%error, "Cannot refresh person image projection");
+        },
+        None => (None, None),
+    };
+    let provider_ids =
+        serde_json::to_value(&detail.provider_ids).unwrap_or_else(|_| serde_json::json!({}));
+    let external_urls = person_external_urls(&detail.provider_ids);
+    let premiere_date = parse_metadata_date(detail.premiere_date.as_deref());
+    let production_locations = serde_json::json!(detail.production_locations);
+    if let Err(error) = complete_metadata_refresh(
+        pool,
+        &identity_key,
+        detail.title.as_deref().unwrap_or(&credit.name),
+        detail.overview.as_deref(),
+        &provider_ids,
+        &external_urls,
+        premiere_date,
+        &production_locations,
+        image_url.as_deref(),
+        image.0.as_deref(),
+        image.1.as_deref(),
+    )
+    .await
+    {
+        warn!(%error, person = %credit.name, "Cannot store person metadata");
     }
 }
 
@@ -2000,10 +2177,8 @@ async fn persist_series_episode_catalog(
     language: &str,
 ) -> anyhow::Result<()> {
     for source in sources {
-        let provider_id_key = match source.name {
-            "TheMovieDb" => "Tmdb",
-            "TheTvDb" => "Tvdb",
-            _ => continue,
+        let Some(provider_id_key) = metadata_provider_key(source.name) else {
+            continue;
         };
         let Some(external_id) = merged
             .provider_ids
@@ -2013,16 +2188,13 @@ async fn persist_series_episode_catalog(
             continue;
         };
 
-        match source
+        let catalog = source
             .provider
             .get_episode_catalog(external_id, Some(language))
             .await
-        {
+            .and_then(catalog_for_replacement);
+        match catalog {
             Ok(entries) => {
-                let entries = entries
-                    .into_iter()
-                    .map(remote_episode_catalog_entry)
-                    .collect::<Vec<_>>();
                 replace_series_catalog(pool, series_id, source.name, &entries).await?;
                 info!(
                     "Stored {} remote episode catalogue entries for series {} from {}",
@@ -2039,6 +2211,26 @@ async fn persist_series_episode_catalog(
         }
     }
     Ok(())
+}
+
+// The database deletes the old catalogue before inserting the replacement.
+// Reject the entire batch if any coordinate is invalid or ambiguous.
+fn catalog_for_replacement(
+    entries: Vec<EpisodeCatalogEntry>,
+) -> AppResult<Vec<RemoteEpisodeCatalogEntry>> {
+    let mut coordinates = HashSet::with_capacity(entries.len());
+    for entry in &entries {
+        let key = (entry.season_number, entry.episode_number);
+        if key.0 < 0 || key.1 < 0 || !coordinates.insert(key) {
+            return Err(AppError::BadGateway(format!(
+                "Invalid or duplicate episode coordinate {key:?}"
+            )));
+        }
+    }
+    Ok(entries
+        .into_iter()
+        .map(remote_episode_catalog_entry)
+        .collect())
 }
 
 fn remote_episode_catalog_entry(entry: EpisodeCatalogEntry) -> RemoteEpisodeCatalogEntry {
@@ -2197,7 +2389,7 @@ fn episode_marker_start(value: &str) -> Option<usize> {
 }
 
 /// 把 NfoMetadata 转换为 MetadataResult（priority=0，最高优先级）
-fn nfo_to_metadata_result(nfo: emby_scanner::nfo::NfoMetadata) -> MetadataResult {
+fn nfo_to_metadata_result(nfo: NfoMetadata) -> MetadataResult {
     let actors: Vec<PersonInfo> = nfo
         .actors
         .iter()
@@ -2499,10 +2691,6 @@ fn stable_tag(value: &str) -> String {
     format!("{hash:016x}")
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: separate artwork selection and updates"
-)]
 async fn apply_local_images(
     pool: &PgPool,
     item_id: i64,
@@ -2530,25 +2718,23 @@ async fn apply_local_images(
         let Some(image_type) = local_image_type(media_type, media_path, path) else {
             continue;
         };
+        let backdrop = image_type == "Backdrop";
+        if (backdrop && !backdrop_tags.is_empty())
+            || (!backdrop && image_tags.contains_key(image_type))
+        {
+            continue;
+        }
         let tag = compute_tag(path).await;
-        if image_type == "Backdrop" {
-            if backdrop_tags.is_empty() {
-                match upsert_image(pool, entity_id, image_type, 0, path, &tag, None, None).await {
-                    Ok(()) => backdrop_tags.push(tag),
-                    Err(error) => {
-                        warn!("Failed to store local backdrop for item {item_id}: {error}")
-                    }
-                }
-            }
-        } else if !image_tags.contains_key(image_type) {
-            match upsert_image(pool, entity_id, image_type, 0, path, &tag, None, None).await {
-                Ok(()) => {
-                    image_tags.insert(image_type.to_string(), tag);
-                }
-                Err(error) => {
-                    warn!("Failed to store local {image_type} image for item {item_id}: {error}")
-                }
-            }
+        if let Err(error) =
+            upsert_image(pool, entity_id, image_type, 0, path, &tag, None, None).await
+        {
+            warn!("Failed to store local {image_type} image for item {item_id}: {error}");
+            continue;
+        }
+        if backdrop {
+            backdrop_tags.push(tag);
+        } else {
+            image_tags.insert(image_type.to_string(), tag);
         }
     }
 }
@@ -2621,25 +2807,15 @@ async fn image_external_id(
             _ => merged.provider_ids.get("Tmdb").cloned(),
         },
         "TheTvDb" => match media_type {
-            MediaType::Movie => merged.provider_ids.get("Tvdb").cloned(),
-            MediaType::Series | MediaType::Season | MediaType::Episode => {
-                if let Some(id) = merged.provider_ids.get("Tvdb").cloned() {
-                    Some(id)
-                } else {
-                    hierarchy_provider_key(pool, item_id, media_type, "Tvdb").await?
-                }
-            }
             MediaType::Person => None,
+            MediaType::Season | MediaType::Episode if !merged.provider_ids.contains_key("Tvdb") => {
+                hierarchy_provider_key(pool, item_id, media_type, "Tvdb").await?
+            }
+            _ => merged.provider_ids.get("Tvdb").cloned(),
         },
         "FanArt" | "Fanart" | "fanart.tv" => match media_type {
             MediaType::Movie => merged.provider_ids.get("Tmdb").cloned(),
-            MediaType::Series => {
-                if let Some(id) = merged.provider_ids.get("Tvdb").cloned() {
-                    Some(id)
-                } else {
-                    hierarchy_provider_key(pool, item_id, media_type, "Tvdb").await?
-                }
-            }
+            MediaType::Series => merged.provider_ids.get("Tvdb").cloned(),
             MediaType::Season | MediaType::Episode => {
                 hierarchy_provider_key(pool, item_id, media_type, "Tvdb").await?
             }
@@ -2832,10 +3008,6 @@ async fn parent_has_multiple_videos(media_path: &Path) -> bool {
     false
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: separate artwork path selection and copying"
-)]
 async fn save_local_artwork_copy(
     media_path: Option<&Path>,
     item_type: &str,
@@ -2886,36 +3058,13 @@ async fn save_local_artwork_copy(
             return;
         }
     };
+    write_artwork_copy(&dest, &bytes, overwrite).await;
+}
+
+async fn write_artwork_copy(dest: &Path, bytes: &[u8], overwrite: bool) {
     use tokio::io::AsyncWriteExt;
     if overwrite {
-        let file_name = dest
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("artwork");
-        let temp_path = dest.with_file_name(format!(
-            ".{file_name}.linlang-{}.tmp",
-            Uuid::new_v4().simple()
-        ));
-        let write_result = async {
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)
-                .await?;
-            file.write_all(&bytes).await?;
-            file.flush().await?;
-            drop(file);
-            tokio::fs::rename(&temp_path, &dest).await
-        }
-        .await;
-        if let Err(error) = write_result {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            warn!(
-                dest = %dest.display(),
-                %error,
-                "Cannot overwrite local artwork copy alongside media file"
-            );
-        }
+        overwrite_artwork_copy(dest, bytes).await;
         return;
     }
     // Atomic no-clobber write avoids concurrent race conditions when sibling
@@ -2923,17 +3072,17 @@ async fn save_local_artwork_copy(
     match tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&dest)
+        .open(dest)
         .await
     {
         Ok(mut file) => {
-            if let Err(error) = file.write_all(&bytes).await {
+            if let Err(error) = file.write_all(bytes).await {
                 warn!(
                     dest = %dest.display(),
                     %error,
                     "Cannot write local artwork copy alongside media file"
                 );
-                let _ = tokio::fs::remove_file(&dest).await;
+                let _ = tokio::fs::remove_file(dest).await;
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -2947,11 +3096,39 @@ async fn save_local_artwork_copy(
     }
 }
 
+async fn overwrite_artwork_copy(dest: &Path, bytes: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    let file_name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("artwork");
+    let temp_path = dest.with_file_name(format!(
+        ".{file_name}.linlang-{}.tmp",
+        Uuid::new_v4().simple()
+    ));
+    let write_result = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .await?;
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&temp_path, dest).await
+    }
+    .await;
+    if let Err(error) = write_result {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        warn!(
+            dest = %dest.display(),
+            %error,
+            "Cannot overwrite local artwork copy alongside media file"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: split collection lookup and synchronization"
-)]
 pub async fn sync_library_tmdb_collection(
     pool: &PgPool,
     library_id: i64,
@@ -3015,106 +3192,41 @@ pub async fn sync_library_tmdb_collection(
     let tmdb = if let Some(provider) = shared_tmdb {
         provider
     } else {
-        // Best-effort collection metadata + artwork enrichment when TMDB API key is configured
-        // (DB runtime settings with environment fallback, matching AppConfig::from_env).
-        let settings = match emby_db::repo::settings::get_all(pool).await {
-            Ok(settings) => settings,
-            Err(error) => {
-                warn!(collection_id = %collection_id, %error, "Failed to read settings for TMDB collection enrichment");
-                HashMap::new()
-            }
-        };
-        let tmdb_key = settings
-            .get("tmdb_api_key")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                std::env::var("TMDB_API_KEY")
-                    .ok()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-            });
-        let Some(tmdb_key) = tmdb_key else {
+        let Some(provider) = collection_provider(pool, collection_id, proxy_url, language).await
+        else {
             return Ok(());
         };
-        owned_tmdb =
-            crate::tmdb::TmdbProvider::with_proxy(tmdb_key, 2, proxy_url).with_language(language);
+        owned_tmdb = provider;
         &owned_tmdb
     };
-    if created || existing_overview_missing {
-        match tmdb
-            .get_collection_metadata(tmdb_collection_id, Some(language))
-            .await
-        {
-            Ok(meta) => {
-                let resolved_name = meta.title.as_deref().filter(|v| !v.trim().is_empty());
-                let resolved_overview = meta.overview.as_deref().filter(|v| !v.trim().is_empty());
-                let provider_ids = serde_json::json!({ "Tmdb": tmdb_collection_id });
-                if let Err(error) = emby_db::repo::collections::update_manual_metadata(
-                    pool,
-                    collection_id,
-                    resolved_name,
-                    resolved_overview,
-                    resolved_overview.is_some(),
-                    Some(&provider_ids),
-                    None,
-                )
+    if (created || existing_overview_missing)
+        && let Err(error) =
+            refresh_collection_metadata(pool, collection_id, tmdb, tmdb_collection_id, language)
                 .await
-                {
-                    warn!(collection_id = %collection_id, tmdb_collection_id, %error, "Failed to update automatic TMDB collection metadata");
-                }
-            }
-            Err(error) => {
-                warn!(collection_id = %collection_id, tmdb_collection_id, %error, "Failed to fetch TMDB collection metadata");
-            }
-        }
+    {
+        warn!(%collection_id, tmdb_collection_id, %error, "Failed to refresh automatic TMDB collection metadata");
     }
-    if !has_primary_image || !has_backdrop_image {
-        match tmdb.get_collection_images(tmdb_collection_id).await {
-            Ok(images) => match build_http_client(proxy_url) {
-                Ok(client) => {
-                    for (image_type, already_present) in [
-                        ("Primary", has_primary_image),
-                        ("Backdrop", has_backdrop_image),
-                    ] {
-                        if already_present {
-                            continue;
-                        }
-                        if let Some(img) = best_remote_image(&images, image_type, image_language, 0)
-                        {
-                            match download_image(&client, &img.url, cache_dir).await {
-                                Ok(stored) => {
-                                    if let Err(error) = upsert_owned_image(
-                                        pool,
-                                        "Collection",
-                                        collection_id,
-                                        image_type,
-                                        0,
-                                        &stored.path,
-                                        &stored.tag,
-                                        img.width,
-                                        img.height,
-                                    )
-                                    .await
-                                    {
-                                        warn!(collection_id = %collection_id, image_type, %error, "Failed to store TMDB collection image");
-                                    }
-                                }
-                                Err(error) => {
-                                    warn!(collection_id = %collection_id, image_type, %error, "Failed to download TMDB collection image");
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    warn!(collection_id = %collection_id, %error, "Failed to build HTTP client for TMDB collection images");
-                }
-            },
-            Err(error) => {
-                warn!(collection_id = %collection_id, tmdb_collection_id, %error, "Failed to fetch TMDB collection images");
-            }
-        }
+    let missing_images = [
+        ("Primary", has_primary_image),
+        ("Backdrop", has_backdrop_image),
+    ]
+    .into_iter()
+    .filter_map(|(kind, present)| (!present).then_some(kind))
+    .collect::<Vec<_>>();
+    if !missing_images.is_empty()
+        && let Err(error) = refresh_collection_images(
+            pool,
+            collection_id,
+            tmdb,
+            tmdb_collection_id,
+            &missing_images,
+            cache_dir,
+            image_language,
+            proxy_url,
+        )
+        .await
+    {
+        warn!(%collection_id, tmdb_collection_id, %error, "Failed to refresh TMDB collection images");
     }
     info!(
         collection_id = %collection_id,
@@ -3126,18 +3238,101 @@ pub async fn sync_library_tmdb_collection(
     Ok(())
 }
 
-async fn item_provider_ids(pool: &PgPool, item_id: i64) -> anyhow::Result<HashMap<String, String>> {
-    let value = sqlx::query_scalar::<_, serde_json::Value>(
-        r#"SELECT entity.provider_ids
-           FROM media_versions version
-           JOIN media_entities entity ON entity.id = version.entity_id
-           WHERE version.id = $1"#,
+async fn collection_provider(
+    pool: &PgPool,
+    collection_id: i64,
+    proxy_url: Option<&str>,
+    language: &str,
+) -> Option<crate::tmdb::TmdbProvider> {
+    // Best-effort collection metadata + artwork enrichment when TMDB API key is configured
+    // (DB runtime settings with environment fallback, matching AppConfig::from_env).
+    let settings = match emby_db::repo::settings::get_all(pool).await {
+        Ok(settings) => settings,
+        Err(error) => {
+            warn!(collection_id = %collection_id, %error, "Failed to read settings for TMDB collection enrichment");
+            HashMap::new()
+        }
+    };
+    let tmdb_key = settings
+        .get("tmdb_api_key")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var("TMDB_API_KEY")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })?;
+    Some(crate::tmdb::TmdbProvider::with_proxy(tmdb_key, 2, proxy_url).with_language(language))
+}
+
+async fn refresh_collection_metadata(
+    pool: &PgPool,
+    collection_id: i64,
+    tmdb: &crate::tmdb::TmdbProvider,
+    external_id: &str,
+    language: &str,
+) -> anyhow::Result<()> {
+    let meta = tmdb
+        .get_collection_metadata(external_id, Some(language))
+        .await?;
+    let name = meta.title.as_deref().filter(|v| !v.trim().is_empty());
+    let overview = meta.overview.as_deref().filter(|v| !v.trim().is_empty());
+    let provider_ids = serde_json::json!({ "Tmdb": external_id });
+    emby_db::repo::collections::update_manual_metadata(
+        pool,
+        collection_id,
+        name,
+        overview,
+        overview.is_some(),
+        Some(&provider_ids),
+        None,
     )
-    .bind(item_id)
-    .fetch_optional(pool)
-    .await?
-    .unwrap_or(serde_json::json!({}));
-    serde_json::from_value(value).map_err(|error| anyhow::anyhow!("Invalid provider IDs: {error}"))
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refresh_collection_images(
+    pool: &PgPool,
+    collection_id: i64,
+    tmdb: &crate::tmdb::TmdbProvider,
+    external_id: &str,
+    missing: &[&str],
+    cache_dir: &Path,
+    language: &str,
+    proxy_url: Option<&str>,
+) -> anyhow::Result<()> {
+    let images = tmdb.get_collection_images(external_id).await?;
+    let client = build_http_client(proxy_url)?;
+    for &image_type in missing {
+        let Some(img) = best_remote_image(&images, image_type, language, 0) else {
+            continue;
+        };
+        let stored = match download_image(&client, &img.url, cache_dir).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                warn!(%collection_id, image_type, %error, "Failed to download TMDB collection image");
+                continue;
+            }
+        };
+        if let Err(error) = upsert_owned_image(
+            pool,
+            "Collection",
+            collection_id,
+            image_type,
+            0,
+            &stored.path,
+            &stored.tag,
+            img.width,
+            img.height,
+        )
+        .await
+        {
+            warn!(%collection_id, image_type, %error, "Failed to store TMDB collection image");
+        }
+    }
+    Ok(())
 }
 
 async fn hierarchy_provider_key(
@@ -3147,18 +3342,6 @@ async fn hierarchy_provider_key(
     provider_key: &str,
 ) -> anyhow::Result<Option<String>> {
     let hierarchy = match media_type {
-        MediaType::Series if provider_key == "Tvdb" => {
-            let provider_ids = sqlx::query_scalar::<_, serde_json::Value>(
-                r#"SELECT entity.provider_ids
-                   FROM media_versions version
-                   JOIN media_entities entity ON entity.id = version.entity_id
-                   WHERE version.id = $1"#,
-            )
-            .bind(item_id)
-            .fetch_optional(pool)
-            .await?;
-            provider_ids.map(|provider_ids| (provider_ids, None, None))
-        }
         MediaType::Season => sqlx::query_as::<_, (serde_json::Value, Option<i32>)>(
             r#"SELECT series_entity.provider_ids, item_entity.index_number
                    FROM media_versions item_version
@@ -3189,13 +3372,11 @@ async fn hierarchy_provider_key(
     let Some((provider_ids, season_number, episode_number)) = hierarchy else {
         return Ok(None);
     };
-    let ids: HashMap<String, String> = serde_json::from_value(provider_ids)
-        .map_err(|error| anyhow::anyhow!("Invalid provider IDs: {error}"))?;
+    let ids = provider_ids_json_to_map(&provider_ids);
     let Some(series_id) = ids.get(provider_key) else {
         return Ok(None);
     };
     Ok(match media_type {
-        MediaType::Series => Some(series_id.clone()),
         MediaType::Season => season_number.map(|season| format!("{series_id}:{season}")),
         MediaType::Episode => season_number
             .zip(episode_number)
@@ -3205,19 +3386,16 @@ async fn hierarchy_provider_key(
 }
 
 fn provider_ids_json_to_map(value: &serde_json::Value) -> HashMap<String, String> {
-    value
-        .as_object()
-        .map(|obj| {
-            obj.iter()
-                .filter_map(|(k, v)| {
-                    v.as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| (k.clone(), s.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(object) = value.as_object() else {
+        return HashMap::new();
+    };
+    let mut ids = HashMap::new();
+    for (key, value) in object {
+        if let Some(id) = value.as_str() {
+            insert_provider_id(&mut ids, key, id);
+        }
+    }
+    ids
 }
 
 async fn apply_local_images_if_any(
@@ -3242,80 +3420,6 @@ async fn apply_local_images_if_any(
     )
     .await;
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn try_reuse_canonical_target(
-    pool: &PgPool,
-    item_id: i64,
-    current_entity_id: i64,
-    target_row: &MediaItemRow,
-    incoming_provider_ids: &HashMap<String, String>,
-    expected_episode_coords: Option<(i64, i32, i32)>,
-    media_type: MediaType,
-    media_path: Option<&Path>,
-    local_image_paths: &[PathBuf],
-    options: &ScrapeOptions,
-    has_image_providers: bool,
-    tvdb_available: bool,
-    name: &str,
-    reason: &str,
-) -> anyhow::Result<Option<ScrapeOutcome>> {
-    if target_row.entity_id == current_entity_id {
-        return Ok(None);
-    }
-    if has_conflicting_provider_id(&target_row.provider_ids, incoming_provider_ids) {
-        return Ok(None);
-    }
-    if !entity_metadata_is_complete(target_row, options, has_image_providers, tvdb_available) {
-        return Ok(None);
-    }
-    let incoming_json = serde_json::Value::Object(
-        incoming_provider_ids
-            .iter()
-            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-            .collect(),
-    );
-    let bound_id = match attach_version_to_existing_entity(
-        pool,
-        item_id,
-        target_row.entity_id,
-        &incoming_json,
-        expected_episode_coords,
-    )
-    .await?
-    {
-        AttachCanonicalOutcome::Attached(bound_id) => bound_id,
-        AttachCanonicalOutcome::TargetChanged => {
-            debug!(
-                item_id = %item_id,
-                target_entity_id = %target_row.entity_id,
-                name = %name,
-                reason = %reason,
-                "Canonical reuse target changed or conflicted during attach; proceeding with normal scrape"
-            );
-            return Ok(None);
-        }
-    };
-    if target_row.is_locked() {
-        info!(
-            item_id = %bound_id,
-            target_entity_id = %target_row.entity_id,
-            name = %name,
-            reason = %reason,
-            "Attached to locked canonical entity"
-        );
-        return Ok(Some(ScrapeOutcome::SkippedLocked));
-    }
-    apply_local_images_if_any(pool, bound_id, media_type, media_path, local_image_paths).await?;
-    info!(
-        item_id = %bound_id,
-        target_entity_id = %target_row.entity_id,
-        name = %name,
-        reason = %reason,
-        "Reused existing canonical entity (skipped redundant remote scrape)"
-    );
-    Ok(Some(ScrapeOutcome::ReusedExisting))
 }
 
 type EntitySearchKeyRow = (
@@ -4064,6 +4168,341 @@ mod decoupling_unit_tests {
             intro_end_ticks: None,
             credits_start_ticks: None,
         }
+    }
+
+    #[tokio::test]
+    async fn failed_nfo_reads_block_writes_and_absent_files_allow_them() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("linlang-nfo-{}", Uuid::new_v4()));
+        tokio::fs::create_dir(&dir).await?;
+        let options = ScrapeOptions {
+            read_local_metadata: true,
+            save_local_metadata: true,
+            ..Default::default()
+        };
+        for (kind, media, sidecar) in [
+            ("Series", dir.clone(), "tvshow.nfo"),
+            ("Movie", dir.join("Film.mkv"), "Film.nfo"),
+            ("Episode", dir.join("S01E01.mkv"), "S01E01.nfo"),
+        ] {
+            let path = dir.join(sidecar);
+            let absent = LocalNfo::prepare(Some(&media), None, kind, &options).await;
+            let remote = MetadataResult {
+                title: Some("Remote".into()),
+                ..Default::default()
+            };
+            save_local_nfo(absent.write_path.as_deref(), &remote, kind).await;
+            assert_eq!(parse_file(&path).await?.title.as_deref(), Some("Remote"));
+            let invalid = "<title>Original</broken>";
+            tokio::fs::write(&path, invalid).await?;
+            let failed = LocalNfo::prepare(Some(&media), None, kind, &options).await;
+            assert!(failed.metadata.is_none());
+            save_local_nfo(failed.write_path.as_deref(), &remote, kind).await;
+            assert_eq!(tokio::fs::read_to_string(&path).await?, invalid);
+
+            tokio::fs::write(&path, "<movie><title>Original</title></movie>").await?;
+            let loaded = LocalNfo::prepare(Some(&media), None, kind, &options).await;
+            assert_eq!(loaded.write_path.as_ref(), Some(&path));
+            assert_eq!(
+                loaded
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.title.as_deref()),
+                Some("Original")
+            );
+        }
+        tokio::fs::remove_dir_all(dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alternate_reader_cannot_bypass_failed_destination_check() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("linlang-nfo-{}", Uuid::new_v4()));
+        tokio::fs::create_dir(&dir).await?;
+        let media = dir.join("film.mkv");
+        let alternate = dir.join("movie.nfo");
+        tokio::fs::write(&alternate, "<movie><title>Local</title></movie>").await?;
+        tokio::fs::write(dir.join("film.nfo"), [0xff]).await?;
+        for read_local_metadata in [true, false] {
+            let options = ScrapeOptions {
+                read_local_metadata,
+                save_local_metadata: true,
+                ..Default::default()
+            };
+            let local = LocalNfo::prepare(Some(&media), Some(&alternate), "Movie", &options).await;
+            assert_eq!(local.metadata.is_some(), read_local_metadata);
+            assert!(local.write_path.is_none());
+        }
+        tokio::fs::remove_dir_all(dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_nfo_disables_automatic_write() -> anyhow::Result<()> {
+        let media = std::env::temp_dir().join(format!("linlang-{}.mkv", Uuid::new_v4()));
+        let path = media.with_extension("nfo");
+        let file = tokio::fs::File::create(&path).await?;
+        file.set_len(8 * 1024 * 1024 + 1).await?;
+        drop(file);
+        let options = ScrapeOptions {
+            read_local_metadata: true,
+            save_local_metadata: true,
+            ..Default::default()
+        };
+        let local = LocalNfo::prepare(Some(&media), None, "Movie", &options).await;
+        tokio::fs::remove_file(path).await?;
+        assert!(local.write_path.is_none());
+        assert!(local.metadata.is_none());
+        Ok(())
+    }
+
+    // Any unexpected SQL (early canonical attach, stale series fallback or
+    // catalogue replacement) fails the test without needing a running server.
+    async fn closed_pool() -> anyhow::Result<PgPool> {
+        let pool = PgPool::connect_lazy("postgres://localhost:1/unused")?;
+        pool.close().await;
+        Ok(pool)
+    }
+
+    struct FixtureProvider(&'static str);
+
+    #[async_trait::async_trait]
+    impl MetadataProvider for FixtureProvider {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn priority(&self) -> u32 {
+            1
+        }
+
+        fn supports(&self, _: MediaType) -> bool {
+            true
+        }
+
+        async fn search(
+            &self,
+            query: &MetadataSearchQuery,
+        ) -> AppResult<Vec<crate::provider::MetadataSearchResult>> {
+            assert_eq!(self.name(), "TheTvDb");
+            assert_eq!(query.provider_ids["Tmdb"], "111");
+            Ok(vec![crate::provider::MetadataSearchResult {
+                provider_name: self.name().into(),
+                external_id: "77".into(),
+                name: query.name.clone(),
+                original_name: None,
+                year: query.year,
+                premiere_date: None,
+                overview: None,
+                image_url: None,
+                provider_ids: HashMap::from([("Tvdb".into(), "77".into())]),
+            }])
+        }
+
+        async fn get_metadata(
+            &self,
+            id: &str,
+            _: MediaType,
+            _: Option<&str>,
+        ) -> AppResult<MetadataResult> {
+            let provider_ids = match self.name() {
+                "TheTvDb" => {
+                    HashMap::from([("Tmdb".into(), "222".into()), ("Tvdb".into(), id.into())])
+                }
+                _ => HashMap::from([("Tmdb".into(), id.into())]),
+            };
+            Ok(MetadataResult {
+                title: Some(format!("{} #{id}", self.name())),
+                provider_ids,
+                ..Default::default()
+            })
+        }
+
+        async fn get_images(&self, _: &str, _: MediaType) -> AppResult<Vec<RemoteImageResult>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_episode_catalog(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> AppResult<Vec<EpisodeCatalogEntry>> {
+            match self.name() {
+                "TheMovieDb" => Err(AppError::BadGateway("Season lookup failed".into())),
+                _ => Ok(vec![EpisodeCatalogEntry::default(); 2]),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tvdb_first_title_hit_cannot_redirect_stored_tmdb_lookup() -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let mut row = sample_row("Movie");
+        row.provider_ids = json!({"TMDB": "111"});
+        let options = ScrapeOptions {
+            reuse_existing_canonical: true,
+            metadata_fetchers_configured: true,
+            ..Default::default()
+        };
+        let mut session = ScrapeSession {
+            pool: &pool,
+            item_id: row.id,
+            row: &row,
+            name: &row.name,
+            item_type: "Movie",
+            media_type: MediaType::Movie,
+            media_path: None,
+            local_image_paths: &[],
+            cache_dir: Path::new("."),
+            lang: "en",
+            proxy_url: None,
+            options: &options,
+            has_image_providers: false,
+            tvdb_available: true,
+            allow_dedup_reuse: true,
+            provider_guard: None,
+        };
+        let tvdb = ScrapeSource {
+            name: "TheTvDb",
+            priority: 1,
+            provider: &FixtureProvider("TheTvDb"),
+        };
+        let tmdb = ScrapeSource {
+            name: "TheMovieDb",
+            priority: 2,
+            provider: &FixtureProvider("TheMovieDb"),
+        };
+        let mut identity =
+            IdentityResolution::new(&row.provider_ids, None, None, "Movie", &options);
+        let mut results = Vec::new();
+        let outcome = session
+            .resolve_providers(&[&tvdb, &tmdb], Some(2010), &mut identity, &mut results)
+            .await?;
+        assert!(outcome.is_none());
+        assert_eq!(results.len(), 1);
+        let merged = merge(&results);
+        assert_eq!(merged.title.as_deref(), Some("TheMovieDb #111"));
+        assert_eq!(merged.provider_ids["Tmdb"], "111");
+        assert!(!identity.ids.contains_key("Tvdb"));
+        Ok(())
+    }
+
+    #[test]
+    fn manual_identify_keeps_selected_id_until_explicit_title_reset() {
+        let stored = json!({"Tmdb": "222"});
+        let path = Some(Path::new("/movies/Film [tmdbid-111].mkv"));
+        let manual = ScrapeOptions {
+            read_local_metadata: false,
+            replace_metadata: true,
+            ..Default::default()
+        };
+        let refresh = ScrapeOptions {
+            read_local_metadata: true,
+            ..Default::default()
+        };
+        for options in [&manual, &refresh] {
+            let identity = IdentityResolution::new(&stored, None, path, "Movie", options);
+            assert!(!identity.replace_stored);
+            assert_eq!(identity.ids["Tmdb"], "222");
+        }
+        let reset = ScrapeOptions {
+            force_title_search: true,
+            ..refresh
+        };
+        let mut identity = IdentityResolution::new(&stored, None, path, "Movie", &reset);
+        assert!(identity.replace_stored);
+        assert!(!identity.is_anchored());
+        let corrected = MetadataResult {
+            provider_ids: HashMap::from([("Tmdb".into(), "333".into())]),
+            ..Default::default()
+        };
+        let lookup = ProviderLookup::Search {
+            external_id: "333".into(),
+            evidence: corrected.provider_ids.clone(),
+        };
+        assert!(identity.accept(&lookup, &corrected));
+        assert_eq!(identity.ids["Tmdb"], "333");
+    }
+
+    #[test]
+    fn search_needs_positive_corroboration_and_no_conflicting_alias() {
+        let mut identity = IdentityResolution::new(
+            &json!({"Tmdb": "111", "Imdb": "tt42"}),
+            None,
+            None,
+            "Movie",
+            &ScrapeOptions::default(),
+        );
+        let lookup = ProviderLookup::Search {
+            external_id: "77".into(),
+            evidence: HashMap::from([("Tvdb".into(), "77".into())]),
+        };
+        let mut detail = MetadataResult {
+            provider_ids: HashMap::from([("Tvdb".into(), "77".into())]),
+            ..Default::default()
+        };
+        assert!(!identity.accept(&lookup, &detail));
+        detail.provider_ids.insert("Imdb".into(), "tt42".into());
+        detail.provider_ids.insert("Tmdb".into(), "222".into());
+        assert!(!identity.accept(&lookup, &detail));
+        detail.provider_ids.insert("Tmdb".into(), "111".into());
+        assert!(identity.accept(&lookup, &detail));
+        assert_eq!(identity.ids["Tvdb"], "77");
+    }
+
+    #[tokio::test]
+    async fn corrected_series_nfo_cannot_reacquire_stored_tvdb_id() -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let nfo = MetadataResult {
+            provider_ids: HashMap::from([("Tmdb".into(), "222".into())]),
+            ..Default::default()
+        };
+        let identity = IdentityResolution::new(
+            &json!({"Tmdb": "111", "Tvdb": "77"}),
+            Some(&nfo),
+            None,
+            "Series",
+            &ScrapeOptions::default(),
+        );
+        assert!(identity.replace_stored);
+        assert_eq!(identity.ids["Tmdb"], "222");
+        let key = identity
+            .lookup_key(&pool, 1, MediaType::Series, "Tvdb")
+            .await?;
+        assert!(key.is_none());
+        let artwork = image_external_id(&pool, 1, MediaType::Series, "TheTvDb", &nfo).await?;
+        assert!(artwork.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incomplete_catalogs_never_reach_database_replacement() -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let tmdb = ScrapeSource {
+            name: "TheMovieDb",
+            priority: 1,
+            provider: &FixtureProvider("TheMovieDb"),
+        };
+        let tvdb = ScrapeSource {
+            name: "TheTvDb",
+            priority: 2,
+            provider: &FixtureProvider("TheTvDb"),
+        };
+        let series = MetadataResult {
+            provider_ids: HashMap::from([
+                ("Tmdb".into(), "111".into()),
+                ("Tvdb".into(), "77".into()),
+            ]),
+            ..Default::default()
+        };
+        persist_series_episode_catalog(&pool, 1, &[&tmdb, &tvdb], &series, "en").await?;
+        let invalid = EpisodeCatalogEntry {
+            season_number: -1,
+            ..Default::default()
+        };
+        assert!(catalog_for_replacement(vec![EpisodeCatalogEntry::default(), invalid]).is_err());
+        assert!(catalog_for_replacement(Vec::new())?.is_empty());
+        assert!(catalog_for_replacement(vec![EpisodeCatalogEntry::default()]).is_ok());
+        Ok(())
     }
 
     #[test]

@@ -5,66 +5,75 @@ use std::path::Path;
 
 use emby_core::error::{AppError, AppResult};
 use serde_json::Value as JsonValue;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::versions::{
-    CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, canonical_entity_for_version,
-    canonical_entity_for_version_with_options, create_provisional_entity, lock_entities_ordered,
-    lock_presentations_ordered, lock_provider_identities, lock_source_group,
+    CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, LockedReset, LockedVersion,
+    begin_version_change, canonical_entity_for_version, canonical_entity_for_version_with_options,
+    create_provisional_entity, lock_entities_ordered, lock_presentations_ordered,
+    lock_provider_identities, lock_reset_source, lock_source_group, lock_version_families,
     lock_version_scope_advisory, lock_versions_ordered_mixed, migrate_version_references,
     move_presentation_to_entity, split_version_into_singleton_presentation,
+    version_membership_locked,
 };
 use crate::repo::user_data_key::{
-    KeySyncExtra, KeySyncMode, merge_content_keys_in_tx, sync_locked_entities_user_data_keys,
+    self, EntityUserDataKeys, KeySyncExtra, KeySyncMode, merge_content_keys_in_tx,
+    sync_locked_entities_user_data_keys,
 };
 
-async fn resolve_insert_user_data_key_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    row: &MediaItemInsert,
-) -> AppResult<String> {
-    // Tier 2a: lock ALL FK-referenced parent/series/season `media_versions` rows
-    // in strictly ascending ID order (`FOR SHARE`) BEFORE inserting
-    // `media_entities` so PostgreSQL's implicit FK `KEY SHARE` checks never
-    // invert lock order against concurrent Series/Season updates or batch resets.
-    let fk_parent_versions: Vec<i64> = [row.parent_id, row.series_id, row.season_id]
+fn parent_versions(row: &MediaItemInsert) -> Vec<i64> {
+    [row.parent_id, row.series_id, row.season_id]
         .into_iter()
         .flatten()
-        .collect();
-    if !fk_parent_versions.is_empty() {
-        lock_versions_ordered_mixed(tx, &[], &fk_parent_versions).await?;
-    }
+        .collect()
+}
 
-    let series_provider_ids = if matches!(row.item_type.as_str(), "Season" | "Episode")
-        && let Some(series_version_id) = row.series_id
-    {
-        let parent_entity_id: Option<i64> =
-            sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
-                .bind(series_version_id)
-                .fetch_optional(&mut **tx)
-                .await?;
-        if let Some(parent_entity_id) = parent_entity_id {
-            sqlx::query_scalar::<_, JsonValue>(
-                "SELECT provider_ids FROM media_entities WHERE id = $1 FOR SHARE",
-            )
-            .bind(parent_entity_id)
-            .fetch_optional(&mut **tx)
-            .await?
-        } else {
-            None
-        }
-    } else {
-        None
+fn series_version(row: &MediaItemInsert) -> Option<i64> {
+    match row.item_type.as_str() {
+        "Season" | "Episode" => row.series_id,
+        _ => None,
+    }
+}
+
+/// Call after locking all referenced parent versions. The series cannot move
+/// between reading its entity ID and taking the entity lock.
+async fn locked_series_providers(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &MediaItemInsert,
+) -> AppResult<Option<JsonValue>> {
+    let Some(series_id) = series_version(row) else {
+        return Ok(None);
     };
-    Ok(
-        crate::repo::user_data_key::derive_entity_user_data_key_for_insert(
-            &row.item_type,
-            &row.provider_ids,
-            series_provider_ids.as_ref(),
-            row.parent_index_number,
-            row.index_number,
-        ),
+    Ok(sqlx::query_scalar(
+        r#"SELECT entity.provider_ids
+           FROM media_versions version
+           JOIN media_entities entity ON entity.id = version.entity_id
+           WHERE version.id = $1 FOR SHARE OF entity"#,
     )
+    .bind(series_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+fn insert_keys(
+    row: &MediaItemInsert,
+    provider_ids: &JsonValue,
+    series_providers: Option<&JsonValue>,
+) -> EntityUserDataKeys {
+    let mut keys = user_data_key::derive_entity_user_data_keys(
+        0,
+        &row.item_type,
+        provider_ids,
+        series_providers,
+        row.parent_index_number,
+        row.index_number,
+    );
+    // The BEFORE INSERT trigger fills in the real entity ID for fallback keys.
+    if user_data_key::is_entity_fallback_key(&keys.canonical_key) {
+        keys.canonical_key.clear();
+    }
+    keys
 }
 
 pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<i64> {
@@ -72,132 +81,171 @@ pub async fn insert(pool: &PgPool, row: &MediaItemInsert) -> AppResult<i64> {
     Ok(version_id)
 }
 
-/// Inserts a media version and reports `(version_id, entity_id, created_new_entity)`.
-/// `created_new_entity` is `false` when the file joined an existing
-/// presentation/entity (multi-version sibling).
+/// Returns (version ID, entity ID, created new entity).
 pub async fn insert_with_status(
     pool: &PgPool,
     row: &MediaItemInsert,
 ) -> AppResult<(i64, i64, bool)> {
-    let extracted = extract_insert_fields(row);
-    let Some(source_group) = row
+    let (id, entity_id, created, _) = insert_or_replace(pool, None, row).await?;
+    Ok((id, entity_id, created))
+}
+
+/// Free the old path and insert the replacement atomically. Only committed
+/// deletions are exposed to the scanner for post-commit cache cleanup.
+pub async fn replace_version_with_insert(
+    pool: &PgPool,
+    replace_id: i64,
+    item: &MediaItemInsert,
+) -> AppResult<(i64, i64, bool, DeletedMediaCleanup)> {
+    insert_or_replace(pool, Some(replace_id), item).await
+}
+
+async fn insert_or_replace(
+    pool: &PgPool,
+    replace_id: Option<i64>,
+    row: &MediaItemInsert,
+) -> AppResult<(i64, i64, bool, DeletedMediaCleanup)> {
+    let group = row
         .source_group
         .as_deref()
         .map(str::trim)
-        .filter(|group| !group.is_empty())
-    else {
-        let (id, entity_id) = insert_without_source_group(pool, row, &extracted).await?;
-        return Ok((id, entity_id, true));
-    };
+        .filter(|s| !s.is_empty());
+    let parents = parent_versions(row);
+    let extracted = extract_insert_fields(row);
+    // Keep the common, independent insert to one atomic statement.
+    if replace_id.is_none() && group.is_none() && parents.is_empty() {
+        let (id, entity_id) = insert_scanned_entity(pool, row, &extracted, None, None).await?;
+        return Ok((id, entity_id, true, DeletedMediaCleanup::default()));
+    }
 
-    let mut tx = pool.begin().await?;
-    // A source package is the scanner's initial presentation boundary.
-    // Metadata identity can later be shared with other presentations.
-    lock_source_group(&mut tx, row.library_id, &row.item_type, source_group).await?;
-    let existing_presentation = sqlx::query_as::<_, (i64, i64)>(
-        r#"SELECT presentation.id, presentation.entity_id
-                 FROM media_presentations presentation
-                 JOIN media_entities entity ON entity.id = presentation.entity_id
-                WHERE presentation.library_id = $1
-                  AND presentation.source_group = $2
-                  AND entity.type = $3
-                ORDER BY presentation.id
-                FOR UPDATE OF presentation"#,
+    loop {
+        let mut tx = pool.begin().await?;
+        if let Some(group) = group {
+            lock_source_group(&mut tx, row.library_id, &row.item_type, group).await?;
+        }
+        let deletion = if let Some(id) = replace_id {
+            lock_deletion_versions(&mut tx, &[id], None, &parents).await?
+        } else {
+            lock_versions_ordered_mixed(&mut tx, &[], &parents).await?;
+            LockedDeletion::default()
+        };
+
+        if let Some(id) = replace_id
+            && deletion.targets.is_empty()
+        {
+            return Err(AppError::NotFound(format!("Item {id} not found")));
+        }
+
+        // Lock the union of old and new presentations, then their entities.
+        // The source group can disappear while waiting for a concurrent delete.
+        let destination = insert_destination(&mut tx, row, group, replace_id).await?;
+        let mut entities = Vec::new();
+        if let Some((_, id)) = destination {
+            entities.push(id);
+        } else if replace_id.is_some()
+            && let Some(series_id) = series_version(row)
+        {
+            let id: i64 = sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
+                .bind(series_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            entities.push(id);
+        }
+        let presentations = destination.map(|(id, _)| id);
+        if !deletion
+            .lock_parents(&mut tx, presentations, entities)
+            .await?
+            || destination != insert_destination(&mut tx, row, group, replace_id).await?
+        {
+            tx.rollback().await?;
+            continue;
+        }
+
+        let cleanup = deletion.execute(&mut tx).await?;
+        let (id, entity_id, created) = match destination {
+            Some((presentation_id, entity_id)) => {
+                let id =
+                    insert_sibling(&mut tx, row, &extracted, group, presentation_id, entity_id)
+                        .await?;
+                (id, entity_id, false)
+            }
+            None => {
+                let series = locked_series_providers(&mut tx, row).await?;
+                let (id, entity_id) =
+                    insert_scanned_entity(&mut *tx, row, &extracted, group, series.as_ref())
+                        .await?;
+                (id, entity_id, true)
+            }
+        };
+        tx.commit().await?;
+        return Ok((id, entity_id, created, cleanup));
+    }
+}
+
+async fn insert_scanned_entity<'e, E>(
+    executor: E,
+    row: &MediaItemInsert,
+    extracted: &ExtractedInsertFields,
+    group: Option<&str>,
+    series: Option<&JsonValue>,
+) -> AppResult<(i64, i64)>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let key = user_data_key::derive_entity_user_data_key_for_insert(
+        &row.item_type,
+        &row.provider_ids,
+        series,
+        row.parent_index_number,
+        row.index_number,
+    );
+    insert_new_entity(
+        executor,
+        row,
+        extracted,
+        &row.provider_ids,
+        &key,
+        InsertMode::Scan(group),
+    )
+    .await
+}
+
+async fn insert_destination(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &MediaItemInsert,
+    group: Option<&str>,
+    replace_id: Option<i64>,
+) -> AppResult<Option<(i64, i64)>> {
+    let Some(group) = group else {
+        return Ok(None);
+    };
+    // A singleton presentation removed by this replacement cannot be reused.
+    Ok(sqlx::query_as(
+        r#"SELECT p.id, p.entity_id FROM media_presentations p
+           JOIN media_entities e ON e.id = p.entity_id
+           WHERE p.library_id = $1 AND p.source_group = $2 AND e.type = $3
+             AND ($4::bigint IS NULL OR EXISTS (
+                 SELECT 1 FROM media_versions v
+                 WHERE v.presentation_id = p.id AND v.id <> $4
+             ))
+           ORDER BY p.id LIMIT 1"#,
     )
     .bind(row.library_id)
-    .bind(source_group)
+    .bind(group)
     .bind(&row.item_type)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let created_new_entity = existing_presentation.is_none();
-    let entity_id: i64 = if let Some((_, entity_id)) = existing_presentation {
-        // Lock the entity strictly AFTER presentation (Tier 2b -> 2c).
-        lock_entities_ordered(&mut tx, &[entity_id]).await?;
-        entity_id
-    } else {
-        let user_data_key = resolve_insert_user_data_key_in_tx(&mut tx, row).await?;
-        let (search_text, pinyin_sort_name) =
-            crate::repo::search_index::entity_search_and_sort_keys(
-                &row.name,
-                row.original_title.as_deref(),
-                row.sort_name.as_deref(),
-                &extracted.entity_extra_data,
-            );
-        sqlx::query_scalar(
-            r#"INSERT INTO media_entities (
-               name, original_title, sort_name, type, parent_id, series_id, season_id,
-               index_number, parent_index_number, production_year, community_rating,
-               official_rating, date_created, date_modified, premiere_date, end_date,
-               is_folder, library_id, overview, tagline, provider_ids,
-               image_tags, backdrop_image_tags,
-               people, genres, studios, tags, external_urls, remote_trailers,
-               locked_fields, extra_data, search_text, pinyin_sort_name,
-               is_locked, tmdb_collection_id, tmdb_collection_name, user_data_key
-           ) VALUES (
-               $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
-               $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,
-               $31,$32,$33,$34,$35,$36,$37
-           ) RETURNING id"#,
-        )
-        .bind(&row.name)
-        .bind(&row.original_title)
-        .bind(&row.sort_name)
-        .bind(&row.item_type)
-        .bind(row.parent_id)
-        .bind(row.series_id)
-        .bind(row.season_id)
-        .bind(row.index_number)
-        .bind(row.parent_index_number)
-        .bind(row.production_year)
-        .bind(normalized_community_rating(row.community_rating))
-        .bind(&row.official_rating)
-        .bind(row.date_created)
-        .bind(row.date_modified)
-        .bind(row.premiere_date)
-        .bind(row.end_date)
-        .bind(row.is_folder)
-        .bind(row.library_id)
-        .bind(&row.overview)
-        .bind(&row.tagline)
-        .bind(&row.provider_ids)
-        .bind(&row.image_tags)
-        .bind(&row.backdrop_image_tags)
-        .bind(&row.people)
-        .bind(&row.genres)
-        .bind(&row.studios)
-        .bind(&row.tags)
-        .bind(&row.external_urls)
-        .bind(&row.remote_trailers)
-        .bind(&row.locked_fields)
-        .bind(&extracted.entity_extra_data)
-        .bind(&search_text)
-        .bind(&pinyin_sort_name)
-        .bind(extracted.is_locked)
-        .bind(&extracted.tmdb_collection_id)
-        .bind(&extracted.tmdb_collection_name)
-        .bind(&user_data_key)
-        .fetch_one(&mut *tx)
-        .await?
-    };
+    .bind(replace_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
 
-    let presentation_id: i64 = if let Some((presentation_id, _)) = existing_presentation {
-        presentation_id
-    } else {
-        sqlx::query_scalar(
-            r#"INSERT INTO media_presentations (
-                   entity_id, library_id, source_group, date_created, date_modified
-               ) VALUES ($1, $2, $3, $4, $5)
-               RETURNING id"#,
-        )
-        .bind(entity_id)
-        .bind(row.library_id)
-        .bind(source_group)
-        .bind(row.date_created)
-        .bind(row.date_modified)
-        .fetch_one(&mut *tx)
-        .await?
-    };
-
+async fn insert_sibling(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &MediaItemInsert,
+    extracted: &ExtractedInsertFields,
+    source_group: Option<&str>,
+    presentation_id: i64,
+    entity_id: i64,
+) -> AppResult<i64> {
     let version_id: i64 = sqlx::query_scalar(
         r#"INSERT INTO media_versions (
                entity_id, presentation_id, library_id, path, is_synthetic, date_created, date_modified,
@@ -233,148 +281,19 @@ pub async fn insert_with_status(
     .bind(extracted.intro_start_ticks)
     .bind(extracted.intro_end_ticks)
     .bind(extracted.credits_start_ticks)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-
-    tx.commit().await?;
-    Ok((version_id, entity_id, created_new_entity))
+    Ok(version_id)
 }
 
-/// Insert an ungrouped version atomically in one database round trip.  This
-/// is the dominant path for episodes and ordinary videos; grouped movie
-/// imports retain their advisory-lock transaction in [`insert`].
-async fn insert_without_source_group(
-    pool: &PgPool,
-    row: &MediaItemInsert,
-    extracted: &ExtractedInsertFields,
-) -> AppResult<(i64, i64)> {
-    let needs_parent_version_lock =
-        row.parent_id.is_some() || row.series_id.is_some() || row.season_id.is_some();
-    let (search_text, pinyin_sort_name) = crate::repo::search_index::entity_search_and_sort_keys(
-        &row.name,
-        row.original_title.as_deref(),
-        row.sort_name.as_deref(),
-        &extracted.entity_extra_data,
-    );
-    const INSERT_SQL: &str = r#"WITH entity AS (
-               INSERT INTO media_entities (
-                   name, original_title, sort_name, type, parent_id, series_id, season_id,
-                   index_number, parent_index_number, production_year, community_rating,
-                   official_rating, date_created, date_modified, premiere_date, end_date,
-                   is_folder, library_id, overview, tagline, provider_ids,
-                   image_tags, backdrop_image_tags, people, genres, studios, tags,
-                   external_urls, remote_trailers, locked_fields, extra_data,
-                   search_text, pinyin_sort_name,
-                   is_locked, tmdb_collection_id, tmdb_collection_name, user_data_key
-               ) VALUES (
-                   $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
-                   $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,
-                   $46,$47,$48,$49,$50,$55
-               ) RETURNING id
-           ), presentation AS (
-               INSERT INTO media_presentations (
-                   entity_id, library_id, source_group, date_created, date_modified
-               ) SELECT id, $18, NULL, $13, $14 FROM entity
-               RETURNING id
-           ), version AS (
-               INSERT INTO media_versions (
-                   entity_id, presentation_id, library_id, path, is_synthetic, date_created,
-                   date_modified, run_time_ticks, video_codec, audio_codec, width, height,
-                   average_frame_rate, container, size, media_sources, media_streams, chapters,
-                   extra_data, source_group, strm_target,
-                   intro_start_ticks, intro_end_ticks, credits_start_ticks
-               ) SELECT entity.id, presentation.id, $18, $32, $33, $13, $14, $34, $35, $36,
-                        $37, $38, $39, $40, $41, $42, $43, $44, $45, NULL, $51, $52, $53, $54
-                 FROM entity CROSS JOIN presentation
-               RETURNING id, entity_id
-           ) SELECT id, entity_id FROM version"#;
-
-    macro_rules! bind_insert {
-        ($q:expr, $user_data_key:expr) => {
-            $q.bind(&row.name)
-                .bind(&row.original_title)
-                .bind(&row.sort_name)
-                .bind(&row.item_type)
-                .bind(row.parent_id)
-                .bind(row.series_id)
-                .bind(row.season_id)
-                .bind(row.index_number)
-                .bind(row.parent_index_number)
-                .bind(row.production_year)
-                .bind(normalized_community_rating(row.community_rating))
-                .bind(&row.official_rating)
-                .bind(row.date_created)
-                .bind(row.date_modified)
-                .bind(row.premiere_date)
-                .bind(row.end_date)
-                .bind(row.is_folder)
-                .bind(row.library_id)
-                .bind(&row.overview)
-                .bind(&row.tagline)
-                .bind(&row.provider_ids)
-                .bind(&row.image_tags)
-                .bind(&row.backdrop_image_tags)
-                .bind(&row.people)
-                .bind(&row.genres)
-                .bind(&row.studios)
-                .bind(&row.tags)
-                .bind(&row.external_urls)
-                .bind(&row.remote_trailers)
-                .bind(&row.locked_fields)
-                .bind(&extracted.entity_extra_data)
-                .bind(&row.path)
-                .bind(row.is_synthetic)
-                .bind(row.run_time_ticks)
-                .bind(&row.video_codec)
-                .bind(&row.audio_codec)
-                .bind(row.width)
-                .bind(row.height)
-                .bind(row.average_frame_rate)
-                .bind(&row.container)
-                .bind(row.size)
-                .bind(&row.media_sources)
-                .bind(&row.media_streams)
-                .bind(&row.chapters)
-                .bind(&extracted.version_extra_data)
-                .bind(&search_text)
-                .bind(&pinyin_sort_name)
-                .bind(extracted.is_locked)
-                .bind(&extracted.tmdb_collection_id)
-                .bind(&extracted.tmdb_collection_name)
-                .bind(&extracted.strm_target)
-                .bind(extracted.intro_start_ticks)
-                .bind(extracted.intro_end_ticks)
-                .bind(extracted.credits_start_ticks)
-                .bind($user_data_key)
-        };
-    }
-
-    if needs_parent_version_lock {
-        let mut tx = pool.begin().await?;
-        let user_data_key = resolve_insert_user_data_key_in_tx(&mut tx, row).await?;
-        let (id, entity_id): (i64, i64) = bind_insert!(sqlx::query_as(INSERT_SQL), &user_data_key)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?;
-        tx.commit().await?;
-        Ok((id, entity_id))
-    } else {
-        let user_data_key = crate::repo::user_data_key::derive_entity_user_data_key_for_insert(
-            &row.item_type,
-            &row.provider_ids,
-            None,
-            row.parent_index_number,
-            row.index_number,
-        );
-        let (id, entity_id): (i64, i64) = bind_insert!(sqlx::query_as(INSERT_SQL), &user_data_key)
-            .fetch_one(pool)
-            .await
-            .map_err(AppError::DatabaseError)?;
-        Ok((id, entity_id))
-    }
+enum InsertMode<'a> {
+    Scan(Option<&'a str>),
+    Migration,
 }
 
-const INSERT_MIGRATED_SQL: &str = r#"WITH next_ver AS MATERIALIZED (
+// Scans retain their original media sources. Imports rewrite the embedded
+// source and item IDs using the newly allocated public version ID.
+const INSERT_NEW_ENTITY_SQL: &str = r#"WITH next_ver AS MATERIALIZED (
                SELECT nextval('public.emby_public_media_id_seq') AS id
            ), entity AS (
                INSERT INTO media_entities (
@@ -394,7 +313,7 @@ const INSERT_MIGRATED_SQL: &str = r#"WITH next_ver AS MATERIALIZED (
            ), presentation AS (
                INSERT INTO media_presentations (
                    entity_id, library_id, source_group, date_created, date_modified
-               ) SELECT id, $18, NULL, $13, $14 FROM entity
+               ) SELECT id, $18, $56, $13, $14 FROM entity
                RETURNING id
            ), version AS (
                INSERT INTO media_versions (
@@ -405,7 +324,7 @@ const INSERT_MIGRATED_SQL: &str = r#"WITH next_ver AS MATERIALIZED (
                    intro_start_ticks, intro_end_ticks, credits_start_ticks
                ) SELECT next_ver.id, entity.id, presentation.id, $18, $32, $33, $13, $14, $34, $35, $36,
                         $37, $38, $39, $40, $41,
-                        COALESCE(
+                        CASE WHEN $57 THEN COALESCE(
                             (
                                 SELECT jsonb_agg(
                                     CASE
@@ -435,18 +354,19 @@ const INSERT_MIGRATED_SQL: &str = r#"WITH next_ver AS MATERIALIZED (
                                 ) WITH ORDINALITY AS src(value, ordinality)
                             ),
                             '[]'::jsonb
-                        ),
-                        $43, $44, $45, NULL, $51, $52, $53, $54
+                        ) ELSE $42::jsonb END,
+                        $43, $44, $45, $56, $51, $52, $53, $54
                  FROM next_ver CROSS JOIN entity CROSS JOIN presentation
                RETURNING id, entity_id
            ) SELECT id, entity_id FROM version"#;
 
-async fn exec_insert_migrated_cte<'e, E>(
+async fn insert_new_entity<'e, E>(
     executor: E,
     row: &MediaItemInsert,
     extracted: &ExtractedInsertFields,
     provider_ids: &JsonValue,
     user_data_key: &str,
+    mode: InsertMode<'_>,
 ) -> AppResult<(i64, i64)>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
@@ -457,7 +377,11 @@ where
         row.sort_name.as_deref(),
         &extracted.entity_extra_data,
     );
-    sqlx::query_as::<_, (i64, i64)>(INSERT_MIGRATED_SQL)
+    let (group, rewrite_sources) = match mode {
+        InsertMode::Scan(group) => (group, false),
+        InsertMode::Migration => (None, true),
+    };
+    sqlx::query_as::<_, (i64, i64)>(INSERT_NEW_ENTITY_SQL)
         .bind(&row.name)
         .bind(&row.original_title)
         .bind(&row.sort_name)
@@ -513,57 +437,39 @@ where
         .bind(extracted.intro_end_ticks)
         .bind(extracted.credits_start_ticks)
         .bind(user_data_key)
+        .bind(group)
+        .bind(rewrite_sources)
         .fetch_one(executor)
         .await
         .map_err(AppError::DatabaseError)
 }
 
-/// Inserts a migrated item with complete metadata, media sources (with
-/// `mediasource_{version_id}` rewritten in SQL), streams, chapters, and
-/// canonical provider bindings in ONE transaction for new entities, while
-/// delegating multi-version provider collisions to [`update_metadata`] so
-/// canonical merging never duplicates lock-hierarchy logic.
-pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppResult<(i64, i64)> {
-    let extracted = extract_insert_fields(row);
-    let identities =
-        crate::repo::user_data_key::trusted_provider_pairs_from_json(&row.provider_ids);
-    let needs_parent_lock =
-        row.parent_id.is_some() || row.series_id.is_some() || row.season_id.is_some();
-
-    if identities.is_empty() {
-        if !needs_parent_lock {
-            let user_data_key = crate::repo::user_data_key::derive_entity_user_data_key_for_insert(
-                &row.item_type,
-                &row.provider_ids,
-                None,
-                row.parent_index_number,
-                row.index_number,
-            );
-            return exec_insert_migrated_cte(
-                pool,
-                row,
-                &extracted,
-                &row.provider_ids,
-                &user_data_key,
-            )
-            .await;
-        }
-        let mut tx = pool.begin().await?;
-        let user_data_key = resolve_insert_user_data_key_in_tx(&mut tx, row).await?;
-        let ids =
-            exec_insert_migrated_cte(&mut *tx, row, &extracted, &row.provider_ids, &user_data_key)
-                .await?;
-        tx.commit().await?;
-        return Ok(ids);
+fn migration_scopes(row: &MediaItemInsert, keys: &EntityUserDataKeys) -> Vec<String> {
+    if keys.alias_keys.is_empty() {
+        return Vec::new();
     }
+    let mut scopes =
+        user_data_key::cross_library_scopes_for_provider_ids(&row.item_type, &row.provider_ids);
+    scopes.extend(
+        std::iter::once(&keys.canonical_key)
+            .chain(&keys.alias_keys)
+            .filter_map(|key| user_data_key::cross_library_key_lock_scope(key)),
+    );
+    scopes.sort();
+    scopes.dedup();
+    scopes
+}
 
-    // Fast path for brand-new entities carrying trusted ProviderIds:
-    // obey Tier 1c -> Tier 1d -> Tier 2a lock hierarchy strictly.
-    let mut tx = pool.begin().await?;
-    lock_provider_identities(&mut tx, row.library_id, &row.item_type, &identities).await?;
-    let providers: Vec<&str> = identities.iter().map(|(p, _)| p.as_str()).collect();
-    let external_ids: Vec<&str> = identities.iter().map(|(_, e)| e.as_str()).collect();
-    let has_existing_owner: bool = sqlx::query_scalar(
+async fn migration_owner_exists(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &MediaItemInsert,
+    providers: &[&str],
+    external_ids: &[&str],
+) -> AppResult<bool> {
+    if providers.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
         r#"SELECT EXISTS (
                SELECT 1
                  FROM UNNEST($3::text[], $4::text[]) AS q(provider, external_id)
@@ -576,125 +482,126 @@ pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppRe
     )
     .bind(row.library_id)
     .bind(&row.item_type)
-    .bind(&providers)
-    .bind(&external_ids)
-    .fetch_one(&mut *tx)
-    .await?;
+    .bind(providers)
+    .bind(external_ids)
+    .fetch_one(&mut **tx)
+    .await?)
+}
 
-    if !has_existing_owner {
-        // Only acquire Tier 1d cross-library UDK locks and run alias-key merges
-        // when multiple providers (or parent Series + Episode providers) can
-        // produce secondary alias keys (e.g. IMDb -> TMDB watch-history upgrade).
-        let series_provider_probe = if matches!(row.item_type.as_str(), "Season" | "Episode")
-            && let Some(series_ver_id) = row.series_id
-        {
-            sqlx::query_scalar::<_, JsonValue>(
-                r#"SELECT se.provider_ids
-                     FROM media_versions sv
-                     JOIN media_entities se ON se.id = sv.entity_id
-                    WHERE sv.id = $1"#,
-            )
-            .bind(series_ver_id)
-            .fetch_optional(&mut *tx)
-            .await?
-        } else {
-            None
-        };
-        let preliminary_keys = crate::repo::user_data_key::derive_entity_user_data_keys(
-            0,
-            &row.item_type,
+/// Probe only to plan advisory locks. Both the key written to the entity and
+/// every alias used for migration must come from the locked series snapshot.
+pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> AppResult<(i64, i64)> {
+    let extracted = extract_insert_fields(row);
+    let identities = user_data_key::trusted_provider_pairs_from_json(&row.provider_ids);
+    let parents = parent_versions(row);
+    if identities.is_empty() && parents.is_empty() {
+        let keys = insert_keys(row, &row.provider_ids, None);
+        return insert_new_entity(
+            pool,
+            row,
+            &extracted,
             &row.provider_ids,
-            series_provider_probe.as_ref(),
-            row.parent_index_number,
-            row.index_number,
-        );
-        let needs_alias_merge = !preliminary_keys.alias_keys.is_empty();
-        if needs_alias_merge {
-            let mut udk_scopes = crate::repo::user_data_key::cross_library_scopes_for_provider_ids(
-                &row.item_type,
-                &row.provider_ids,
-            );
-            for key in std::iter::once(&preliminary_keys.canonical_key)
-                .chain(preliminary_keys.alias_keys.iter())
-            {
-                if let Some(scope) = crate::repo::user_data_key::cross_library_key_lock_scope(key) {
-                    udk_scopes.push(scope);
-                }
-            }
-            crate::repo::user_data_key::lock_udk_scopes_advisory(&mut tx, &udk_scopes).await?;
-        }
-        let user_data_key = resolve_insert_user_data_key_in_tx(&mut tx, row).await?;
-        let (version_id, entity_id) =
-            exec_insert_migrated_cte(&mut *tx, row, &extracted, &row.provider_ids, &user_data_key)
-                .await?;
-        sqlx::query(
-            r#"INSERT INTO media_entity_provider_ids
-                   (entity_id, library_id, media_type, provider, external_id)
-               SELECT $1, $2, $3, q.provider, q.external_id
-                 FROM UNNEST($4::text[], $5::text[]) AS q(provider, external_id)
-               ON CONFLICT DO NOTHING"#,
+            &keys.canonical_key,
+            InsertMode::Migration,
         )
-        .bind(entity_id)
-        .bind(row.library_id)
-        .bind(&row.item_type)
-        .bind(&providers)
-        .bind(&external_ids)
-        .execute(&mut *tx)
+        .await;
+    }
+    let providers: Vec<_> = identities.iter().map(|(p, _)| p.as_str()).collect();
+    let external_ids: Vec<_> = identities.iter().map(|(_, id)| id.as_str()).collect();
+    let mut scopes: Option<Vec<String>> = None;
+    for _ in 0..4 {
+        let mut tx = pool.begin().await?;
+        lock_provider_identities(&mut tx, row.library_id, &row.item_type, &identities).await?;
+        if migration_owner_exists(&mut tx, row, &providers, &external_ids).await? {
+            tx.rollback().await?;
+            return insert_migrated_sibling(pool, row, &extracted).await;
+        }
+        let planned = if let Some(scopes) = scopes.take() {
+            scopes
+        } else {
+            let probe = if let Some(series_id) = series_version(row) {
+                sqlx::query_scalar::<_, JsonValue>(
+                    r#"SELECT e.provider_ids FROM media_versions v
+                       JOIN media_entities e ON e.id = v.entity_id WHERE v.id = $1"#,
+                )
+                .bind(series_id)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else {
+                None
+            };
+            migration_scopes(row, &insert_keys(row, &row.provider_ids, probe.as_ref()))
+        };
+        user_data_key::lock_udk_scopes_advisory(&mut tx, &planned).await?;
+        lock_versions_ordered_mixed(&mut tx, &[], &parents).await?;
+        let series = locked_series_providers(&mut tx, row).await?;
+        let keys = insert_keys(row, &row.provider_ids, series.as_ref());
+        let required = migration_scopes(row, &keys);
+        if required != planned {
+            tx.rollback().await?;
+            scopes = Some(required);
+            continue;
+        }
+
+        let (version_id, entity_id) = insert_new_entity(
+            &mut *tx,
+            row,
+            &extracted,
+            &row.provider_ids,
+            &keys.canonical_key,
+            InsertMode::Migration,
+        )
         .await?;
-        if needs_alias_merge {
-            let final_alias_keys: Vec<String> = preliminary_keys
-                .alias_keys
-                .into_iter()
-                .filter(|key| key != &user_data_key)
-                .collect();
-            if !final_alias_keys.is_empty() {
-                let target_keys = vec![user_data_key.clone(); final_alias_keys.len()];
-                merge_content_keys_in_tx(&mut tx, &final_alias_keys, &target_keys).await?;
-            }
+        if !identities.is_empty() {
+            sqlx::query(
+                r#"INSERT INTO media_entity_provider_ids
+                       (entity_id, library_id, media_type, provider, external_id)
+                   SELECT $1, $2, $3, q.provider, q.external_id
+                     FROM UNNEST($4::text[], $5::text[]) AS q(provider, external_id)"#,
+            )
+            .bind(entity_id)
+            .bind(row.library_id)
+            .bind(&row.item_type)
+            .bind(&providers)
+            .bind(&external_ids)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if !keys.alias_keys.is_empty() {
+            let targets = vec![keys.canonical_key; keys.alias_keys.len()];
+            merge_content_keys_in_tx(&mut tx, &keys.alias_keys, &targets).await?;
         }
         tx.commit().await?;
         return Ok((version_id, entity_id));
     }
 
-    // Multi-version sibling collision (e.g. second resolution of the same movie):
-    // insert the physical version with empty provider_ids, then delegate full
-    // canonical entity merging & lock invariants to `update_metadata`.
-    tx.rollback().await?;
+    Err(AppError::InternalError(
+        "Series identity changed repeatedly while planning migrated item locks".into(),
+    ))
+}
+
+/// A provider collision goes through the regular canonical merge path. The
+/// provisional version has no trusted providers and does not migrate aliases.
+async fn insert_migrated_sibling(
+    pool: &PgPool,
+    row: &MediaItemInsert,
+    extracted: &ExtractedInsertFields,
+) -> AppResult<(i64, i64)> {
+    let mut tx = pool.begin().await?;
+    lock_versions_ordered_mixed(&mut tx, &[], &parent_versions(row)).await?;
+    let series = locked_series_providers(&mut tx, row).await?;
     let empty_providers = serde_json::json!({});
-    let (version_id, fallback_entity_id) = if needs_parent_lock {
-        let mut insert_tx = pool.begin().await?;
-        let provisional_row_key_row = MediaItemInsert {
-            item_type: row.item_type.clone(),
-            parent_id: row.parent_id,
-            series_id: row.series_id,
-            season_id: row.season_id,
-            index_number: row.index_number,
-            parent_index_number: row.parent_index_number,
-            provider_ids: empty_providers.clone(),
-            ..Default::default()
-        };
-        let user_data_key =
-            resolve_insert_user_data_key_in_tx(&mut insert_tx, &provisional_row_key_row).await?;
-        let ids = exec_insert_migrated_cte(
-            &mut *insert_tx,
-            row,
-            &extracted,
-            &empty_providers,
-            &user_data_key,
-        )
-        .await?;
-        insert_tx.commit().await?;
-        ids
-    } else {
-        let user_data_key = crate::repo::user_data_key::derive_entity_user_data_key_for_insert(
-            &row.item_type,
-            &empty_providers,
-            None,
-            row.parent_index_number,
-            row.index_number,
-        );
-        exec_insert_migrated_cte(pool, row, &extracted, &empty_providers, &user_data_key).await?
-    };
+    let keys = insert_keys(row, &empty_providers, series.as_ref());
+    let (version_id, fallback_entity_id) = insert_new_entity(
+        &mut *tx,
+        row,
+        extracted,
+        &empty_providers,
+        &keys.canonical_key,
+        InsertMode::Migration,
+    )
+    .await?;
+    tx.commit().await?;
     let merge_update = MediaItemUpdate {
         provider_ids: Some(row.provider_ids.clone()),
         index_number: row.index_number,
@@ -1151,52 +1058,12 @@ pub async fn apply_manual_identification(
 /// that case detach only the current presentation first, so repairing one
 /// scanner grouping cannot erase another directory's trusted identity.
 pub async fn reset_provider_identity_for_version(pool: &PgPool, id: i64) -> AppResult<bool> {
-    let mut transaction = pool.begin().await?;
-    // Tier 1: advisory locks before any row locks.
-    let (presentation_id, _, item_type, _) =
-        lock_version_scope_advisory(&mut transaction, id).await?;
-    // Tier 2a -> 2b -> 2c: lock sibling versions (`FOR UPDATE`) + any parent FK
-    // versions (`FOR SHARE`, preventing late FK lock inversion on provisional
-    // detach) in ONE ascending ID pass, then presentation, then entity
-    // (plus Series descendants if resetting a Series).
-    let initial_entity_id: i64 =
-        sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
-            .bind(id)
-            .fetch_one(&mut *transaction)
-            .await?;
-    let pres_versions: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM media_versions WHERE presentation_id = $1")
-            .bind(presentation_id)
-            .fetch_all(&mut *transaction)
-            .await?;
-    let fk_parents: Option<(Option<i64>, Option<i64>, Option<i64>)> =
-        sqlx::query_as("SELECT parent_id, series_id, season_id FROM media_entities WHERE id = $1")
-            .bind(initial_entity_id)
-            .fetch_optional(&mut *transaction)
-            .await?;
-    let share_only: Vec<i64> = fk_parents
-        .into_iter()
-        .flat_map(|(p, s, se)| [p, s, se].into_iter().flatten())
-        .collect();
-    lock_versions_ordered_mixed(&mut transaction, &pres_versions, &share_only).await?;
-    lock_presentations_ordered(&mut transaction, &[presentation_id]).await?;
-    let mut entity_id: i64 =
-        sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
-            .bind(id)
-            .fetch_one(&mut *transaction)
-            .await?;
-    let mut entities_to_lock = vec![entity_id];
-    let mut descendant_ids: Vec<i64> = Vec::new();
-    if item_type == "Series" {
-        descendant_ids = sqlx::query_scalar(
-            "SELECT id FROM media_entities WHERE series_id = $1 AND type IN ('Season', 'Episode')",
-        )
-        .bind(id)
-        .fetch_all(&mut *transaction)
-        .await?;
-        entities_to_lock.extend(descendant_ids.iter().copied());
-    }
-    lock_entities_ordered(&mut transaction, &entities_to_lock).await?;
+    let LockedReset {
+        mut transaction,
+        presentation_id,
+        mut entity_id,
+        descendant_ids,
+    } = lock_reset_source(pool, id).await?;
     let (extra_data, production_year, locked): (JsonValue, Option<i32>, bool) = sqlx::query_as(
         "SELECT extra_data, production_year, is_locked FROM media_entities WHERE id = $1",
     )
@@ -1278,8 +1145,10 @@ async fn lock_media_streams(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: i64,
 ) -> AppResult<Vec<JsonValue>> {
+    // A probe never changes a version key. NO KEY UPDATE serializes stream
+    // edits while allowing ownership checks on a concurrently promoted sibling.
     let streams = sqlx::query_scalar::<_, JsonValue>(
-        "SELECT media_streams FROM media_versions WHERE id = $1 FOR UPDATE",
+        "SELECT media_streams FROM media_versions WHERE id = $1 FOR NO KEY UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -1554,7 +1423,13 @@ pub async fn update_media_info(
     size: Option<i64>,
     run_time_ticks: Option<i64>,
 ) -> AppResult<()> {
-    let mut tx = pool.begin().await?;
+    // A successful probe can only promote this row. Clearing a runtime can
+    // instead promote any sibling, which must be locked before the entity.
+    let mut tx = if run_time_ticks.is_some() {
+        pool.begin().await?
+    } else {
+        begin_version_change(pool, &[id]).await?
+    };
     let existing = lock_media_streams(&mut tx, id).await?;
     let merged = merge_external_subtitles(media_streams, existing);
     let mut sources = media_sources.clone();
@@ -1616,7 +1491,7 @@ pub async fn persist_probed_media(
 /// media file is replaced in-place with a different file size) so subsequent
 /// scan or on-demand playback re-probes fresh codecs, dimensions, and streams.
 pub async fn invalidate_media_info_for_version(pool: &PgPool, id: i64) -> AppResult<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_version_change(pool, &[id]).await?;
     let mut streams = lock_media_streams(&mut tx, id).await?;
     streams.retain(is_external_subtitle);
     sqlx::query(
@@ -2502,87 +2377,139 @@ pub async fn delete(pool: &PgPool, id: i64) -> AppResult<DeletedMediaCleanup> {
 /// being no surviving version.  Keeping all three deletion stages in the same
 /// transaction avoids both per-file commits and transient orphan rows.
 pub async fn delete_many(pool: &PgPool, ids: &[i64]) -> AppResult<DeletedMediaCleanup> {
+    delete_candidates(pool, ids, None).await
+}
+
+/// Only reconcile paths that still match the scanner's snapshot after locking.
+/// A rename or a disappearing version is a successful no-op for that candidate.
+pub async fn delete_many_matching_paths(
+    pool: &PgPool,
+    candidates: &[(i64, String)],
+) -> AppResult<DeletedMediaCleanup> {
+    let ids: Vec<_> = candidates.iter().map(|(id, _)| *id).collect();
+    let paths = candidates
+        .iter()
+        .map(|(id, path)| (*id, path.as_str()))
+        .collect();
+    delete_candidates(pool, &ids, Some(&paths)).await
+}
+
+async fn delete_candidates(
+    pool: &PgPool,
+    ids: &[i64],
+    paths: Option<&HashSet<(i64, &str)>>,
+) -> AppResult<DeletedMediaCleanup> {
     if ids.is_empty() {
         return Ok(DeletedMediaCleanup::default());
     }
-
-    // Lock versions before presentations and entities. A concurrent insert
-    // may commit while we wait for a parent lock. Retry from scratch instead
-    // of taking a late version lock out of order.
-    let requested_set: std::collections::HashSet<_> = ids.iter().copied().collect();
-    let (mut transaction, entity_versions, targets) = loop {
+    loop {
         let mut tx = pool.begin().await?;
-        let versions: Vec<(i64, i64, i64, Option<i64>)> = sqlx::query_as(
-            r#"SELECT id, presentation_id, entity_id, run_time_ticks
-               FROM media_versions
-               WHERE entity_id IN (SELECT entity_id FROM media_versions WHERE id = ANY($1))
-               ORDER BY id FOR UPDATE"#,
-        )
-        .bind(ids)
-        .fetch_all(&mut *tx)
-        .await?;
-        let targets: Vec<_> = versions
+        let deletion = lock_deletion_versions(&mut tx, ids, paths, &[]).await?;
+        if !deletion.lock_parents(&mut tx, None, Vec::new()).await? {
+            tx.rollback().await?;
+            continue;
+        }
+        let cleanup = deletion.execute(&mut tx).await?;
+        tx.commit().await?;
+        return Ok(cleanup);
+    }
+}
+
+#[derive(Default)]
+struct LockedDeletion {
+    versions: Vec<LockedVersion>,
+    targets: Vec<(i64, i64)>,
+}
+
+async fn lock_deletion_versions(
+    tx: &mut Transaction<'_, Postgres>,
+    ids: &[i64],
+    paths: Option<&HashSet<(i64, &str)>>,
+    parent_ids: &[i64],
+) -> AppResult<LockedDeletion> {
+    let rows = lock_version_families(tx, ids, parent_ids).await?;
+    let requested: HashSet<_> = ids.iter().copied().collect();
+    let targets: Vec<_> = rows
+        .iter()
+        .filter(|v| requested.contains(&v.id))
+        .filter(|v| {
+            paths.is_none_or(|paths| {
+                v.path
+                    .as_deref()
+                    .is_some_and(|p| paths.contains(&(v.id, p)))
+            })
+        })
+        .map(|v| (v.id, v.entity_id))
+        .collect();
+    let affected: HashSet<_> = targets.iter().map(|&(_, entity)| entity).collect();
+    let versions = rows
+        .into_iter()
+        .filter(|v| affected.contains(&v.entity_id))
+        .collect();
+    Ok(LockedDeletion { versions, targets })
+}
+
+impl LockedDeletion {
+    async fn lock_parents(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        destination: Option<i64>,
+        mut entities: Vec<i64>,
+    ) -> AppResult<bool> {
+        let presentations: Vec<_> = self
+            .versions
             .iter()
-            .filter(|(id, ..)| requested_set.contains(id))
-            .map(|&(id, _, entity_id, ..)| (id, entity_id))
+            .map(|v| v.presentation_id)
+            .chain(destination)
             .collect();
-        if targets.is_empty() {
-            tx.commit().await?;
+        lock_presentations_ordered(tx, &presentations).await?;
+        let affected: Vec<_> = self.targets.iter().map(|t| t.1).collect();
+        entities.extend_from_slice(&affected);
+        lock_entities_ordered(tx, &entities).await?;
+        if affected.is_empty() {
+            return Ok(true);
+        }
+        // A sibling may have joined while we waited. Retry from the version
+        // tier instead of acquiring a late lock when promoting the survivor.
+        let locked: Vec<_> = self.versions.iter().map(|v| v.id).collect();
+        version_membership_locked(tx, &affected, &locked).await
+    }
+
+    async fn execute(&self, tx: &mut Transaction<'_, Postgres>) -> AppResult<DeletedMediaCleanup> {
+        if self.targets.is_empty() {
             return Ok(DeletedMediaCleanup::default());
         }
-        let presentations: Vec<_> = versions.iter().map(|row| row.1).collect();
-        let entities: Vec<_> = targets.iter().map(|row| row.1).collect();
-        lock_presentations_ordered(&mut tx, &presentations).await?;
-        lock_entities_ordered(&mut tx, &entities).await?;
-        let current: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM media_versions WHERE entity_id = ANY($1) ORDER BY id",
-        )
-        .bind(&entities)
-        .fetch_all(&mut *tx)
-        .await?;
-        if current.iter().copied().eq(versions.iter().map(|row| row.0)) {
-            break (tx, versions, targets);
-        }
-        tx.rollback().await?;
-    };
-
-    let cleanup =
-        delete_many_in_locked_tx(&mut transaction, ids, &entity_versions, &targets).await?;
-    transaction.commit().await?;
-    Ok(cleanup)
+        delete_many_in_locked_tx(tx, &self.versions, &self.targets).await
+    }
 }
 
 async fn delete_many_in_locked_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    ids: &[i64],
-    entity_versions: &[(i64, i64, i64, Option<i64>)],
+    entity_versions: &[LockedVersion],
     targets: &[(i64, i64)],
 ) -> AppResult<DeletedMediaCleanup> {
-    let requested_set: std::collections::HashSet<_> = ids.iter().copied().collect();
+    let ids: Vec<_> = targets.iter().map(|&(id, _)| id).collect();
+    let requested_set: HashSet<_> = ids.iter().copied().collect();
 
     // For any entity that retains at least one surviving sibling version, pick
     // the exact sibling that `refresh_media_entity_primary_version` will
     // promote and migrate sessions / activity_log before `DELETE FROM media_versions`.
-    let mut survivors_by_entity: std::collections::HashMap<i64, (i64, bool)> =
-        std::collections::HashMap::new();
-    for &(ver_id, _, entity_id, run_time_ticks) in entity_versions {
+    let mut survivors_by_entity: HashMap<i64, (bool, i64)> = HashMap::new();
+    for version in entity_versions {
+        let ver_id = version.id;
         if requested_set.contains(&ver_id) {
             continue;
         }
-        let candidate_rank = (run_time_ticks.is_none(), ver_id);
+        let candidate_rank = (version.run_time_ticks.is_none(), ver_id);
         survivors_by_entity
-            .entry(entity_id)
-            .and_modify(|current| {
-                if candidate_rank < (current.1, current.0) {
-                    *current = (ver_id, candidate_rank.0);
-                }
-            })
-            .or_insert((ver_id, candidate_rank.0));
+            .entry(version.entity_id)
+            .and_modify(|current| *current = (*current).min(candidate_rank))
+            .or_insert(candidate_rank);
     }
     let mut migrate_old_ids = Vec::new();
     let mut migrate_new_ids = Vec::new();
     for &(deleted_id, entity_id) in targets {
-        if let Some(&(survivor_id, _)) = survivors_by_entity.get(&entity_id) {
+        if let Some(&(_, survivor_id)) = survivors_by_entity.get(&entity_id) {
             migrate_old_ids.push(deleted_id);
             migrate_new_ids.push(survivor_id);
         }
@@ -2600,7 +2527,7 @@ async fn delete_many_in_locked_tx(
         r#"DELETE FROM media_versions WHERE id = ANY($1)
            RETURNING id, entity_id, presentation_id, path"#,
     )
-    .bind(ids)
+    .bind(&ids)
     .fetch_all(&mut **transaction)
     .await?;
     debug_assert!(!deleted.is_empty());
@@ -2699,10 +2626,52 @@ pub async fn delete_orphaned_synthetic_tv_containers(
         return Ok(DeletedMediaCleanup::default());
     }
 
-    let mut tx = pool.begin().await?;
-    let locked: Vec<(i64, i64, i64, Option<i64>)> = sqlx::query_as(trusted_sql!(
-        r#"SELECT version.id, version.presentation_id, version.entity_id,
-                  version.run_time_ticks
+    loop {
+        let mut tx = pool.begin().await?;
+        let ids = orphaned_tv_ids(
+            &mut tx,
+            library_id,
+            container_type,
+            child_link_col,
+            candidate_ids,
+        )
+        .await?;
+        if ids.is_empty() {
+            tx.commit().await?;
+            return Ok(DeletedMediaCleanup::default());
+        }
+        let mut deletion = lock_deletion_versions(&mut tx, &ids, None, &[]).await?;
+        if !deletion.lock_parents(&mut tx, None, Vec::new()).await? {
+            tx.rollback().await?;
+            continue;
+        }
+        // Verify the type and absence of children after taking the parent
+        // locks. Only a verified subset may be passed to reference migration.
+        let verified = orphaned_tv_ids(
+            &mut tx,
+            library_id,
+            container_type,
+            child_link_col,
+            Some(&ids),
+        )
+        .await?;
+        let verified: HashSet<_> = verified.into_iter().collect();
+        deletion.targets.retain(|(id, _)| verified.contains(id));
+        let cleanup = deletion.execute(&mut tx).await?;
+        tx.commit().await?;
+        return Ok(cleanup);
+    }
+}
+
+async fn orphaned_tv_ids(
+    tx: &mut Transaction<'_, Postgres>,
+    library_id: i64,
+    container_type: &str,
+    child_link_col: &'static str,
+    candidate_ids: Option<&[i64]>,
+) -> AppResult<Vec<i64>> {
+    Ok(sqlx::query_scalar(trusted_sql!(
+        r#"SELECT version.id
            FROM media_versions version
            JOIN media_entities entity ON entity.id = version.entity_id
            WHERE entity.library_id = $1
@@ -2715,58 +2684,13 @@ pub async fn delete_orphaned_synthetic_tv_containers(
                  WHERE child.library_id = $1
                    AND (child.parent_id = version.id OR child.{child_link_col} = version.id)
              )
-           ORDER BY version.id
-           FOR UPDATE OF version"#
+           ORDER BY version.id"#
     ))
     .bind(library_id)
     .bind(container_type)
     .bind(candidate_ids)
-    .fetch_all(&mut *tx)
-    .await?;
-    if locked.is_empty() {
-        tx.commit().await?;
-        return Ok(DeletedMediaCleanup::default());
-    }
-
-    let presentations: Vec<i64> = locked.iter().map(|r| r.1).collect();
-    let entities: Vec<i64> = locked.iter().map(|r| r.2).collect();
-    lock_presentations_ordered(&mut tx, &presentations).await?;
-    lock_entities_ordered(&mut tx, &entities).await?;
-
-    // Re-check orphan condition AFTER locking entities so any concurrent episode
-    // insert that committed while waiting for locks prevents deletion.
-    let locked_ids: Vec<i64> = locked.iter().map(|r| r.0).collect();
-    let verified_ids: Vec<i64> = sqlx::query_scalar(trusted_sql!(
-        r#"SELECT version.id
-           FROM media_versions version
-           WHERE version.id = ANY($1)
-             AND version.is_synthetic = TRUE
-             AND NOT EXISTS (
-                 SELECT 1
-                 FROM media_entities child
-                 WHERE child.library_id = $2
-                   AND (child.parent_id = version.id OR child.{child_link_col} = version.id)
-             )
-           ORDER BY version.id"#
-    ))
-    .bind(&locked_ids)
-    .bind(library_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    if verified_ids.is_empty() {
-        tx.commit().await?;
-        return Ok(DeletedMediaCleanup::default());
-    }
-
-    let verified_set: std::collections::HashSet<i64> = verified_ids.iter().copied().collect();
-    let targets: Vec<(i64, i64)> = locked
-        .iter()
-        .filter(|(id, ..)| verified_set.contains(id))
-        .map(|&(id, _, entity_id, ..)| (id, entity_id))
-        .collect();
-    let cleanup = delete_many_in_locked_tx(&mut tx, &verified_ids, &locked, &targets).await?;
-    tx.commit().await?;
-    Ok(cleanup)
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 /// Trim the current JSON in one statement so a concurrent probe or subtitle

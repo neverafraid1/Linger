@@ -82,15 +82,89 @@ fn box_set_remote_search_matches_emby_result_shape() {
 }
 
 #[test]
+fn manual_identification_requires_usable_direct_provider_ids() {
+    for ids in [
+        Value::Null,
+        json!([]),
+        json!({}),
+        json!({ "Tmdb": "" }),
+        json!({ "Tmdb": "   " }),
+        json!({ "Unsupported": "123" }),
+        json!({ "TmdbSeries": "123" }),
+        json!({ "Tmdb": 123 }),
+        json!({ "Tmdb": "123", "Tvdb": null }),
+        json!({ "Tmdb": "123", "Imdb": " " }),
+        json!({ "Tmdb": "123", " tmdb ": "456" }),
+    ] {
+        assert!(
+            matches!(
+                normalize_manual_identification_provider_ids(&ids),
+                Err(AppError::ValidationError(_))
+            ),
+            "{ids}"
+        );
+    }
+}
+
+#[test]
+fn manual_identification_normalizes_only_trusted_direct_ids() {
+    let ids = normalize_manual_identification_provider_ids(&json!({
+        " TMDB ": " 79277 ",
+        "tvdb": "273361",
+        "IMDB": " tt1368471 ",
+        "Unsupported": "123"
+    }))
+    .unwrap();
+    assert_eq!(
+        json!(ids),
+        json!({ "Tmdb": "79277", "Tvdb": "273361", "Imdb": "tt1368471" })
+    );
+}
+
+#[test]
+fn series_search_result_requires_complete_child_numbering() {
+    let ids = normalize_manual_identification_provider_ids(&json!({ "Tmdb": "42" })).unwrap();
+    for (kind, season, index) in [
+        ("Season", None, None),
+        ("Episode", None, None),
+        ("Episode", Some(1), None),
+        ("Episode", None, Some(2)),
+    ] {
+        assert!(matches!(
+            series_search_ids_for_child_fields(kind, season, index, &ids),
+            Err(AppError::ValidationError(_))
+        ));
+    }
+    assert_eq!(
+        series_search_ids_for_child_fields("Episode", Some(0), Some(1), &ids).unwrap(),
+        json!({ "Tmdb": "42:0:1", "TmdbSeries": "42" })
+    );
+}
+
+#[test]
+fn series_search_result_requires_a_provider_that_can_identify_children() {
+    let ids = normalize_manual_identification_provider_ids(&json!({ "Imdb": "tt42" })).unwrap();
+    assert!(matches!(
+        series_search_ids_for_child_fields("Season", None, Some(1), &ids),
+        Err(AppError::ValidationError(_))
+    ));
+    assert_eq!(
+        series_search_ids_for_child_fields("Series", None, None, &ids).unwrap(),
+        json!({ "Imdb": "tt42" })
+    );
+}
+
+#[test]
 fn series_search_result_is_scoped_to_the_selected_episode() {
-    let ids = json!({
+    let ids = normalize_manual_identification_provider_ids(&json!({
         "Tmdb": "79277",
         "Tvdb": "273361",
         "Imdb": "tt1368471"
-    });
+    }))
+    .unwrap();
 
     assert_eq!(
-        series_search_ids_for_child_fields("Episode", Some(1), Some(1), &ids),
+        series_search_ids_for_child_fields("Episode", Some(1), Some(1), &ids).unwrap(),
         json!({
             "Tmdb": "79277:1:1",
             "TmdbSeries": "79277",
@@ -101,13 +175,13 @@ fn series_search_result_is_scoped_to_the_selected_episode() {
 
 #[test]
 fn series_search_result_is_scoped_to_the_selected_season() {
+    let ids = normalize_manual_identification_provider_ids(&json!({
+        "Tmdb": "79277",
+        "Tvdb": "273361"
+    }))
+    .unwrap();
     assert_eq!(
-        series_search_ids_for_child_fields(
-            "Season",
-            None,
-            Some(2),
-            &json!({ "Tmdb": "79277", "Tvdb": "273361" }),
-        ),
+        series_search_ids_for_child_fields("Season", None, Some(2), &ids).unwrap(),
         json!({
             "Tmdb": "79277:2",
             "TmdbSeries": "79277",

@@ -183,8 +183,7 @@ async fn initialize_storage(
     config: &mut AppConfig,
 ) -> (
     emby_db::PgPool,
-    std::collections::HashMap<String, String>,
-    bool,
+    Option<std::collections::HashMap<String, String>>,
 ) {
     let mut pool = connect_database(config).await;
     migrate_database(&pool).await;
@@ -200,16 +199,35 @@ async fn initialize_storage(
     }
     // 7. Load persisted runtime settings from PostgreSQL once so database pool
     // sizing and runtime concurrency gates are configured before building state.
-    let (settings, settings_loaded) = match emby_db::repo::settings::get_all(&pool).await {
-        Ok(settings) => (settings, true),
+    let settings = match emby_db::repo::settings::get_all(&pool).await {
+        Ok(settings) => {
+            maybe_resize_database_pool(config, &mut pool, &settings).await;
+            Some(settings)
+        }
         Err(error) => {
-            warn!("Cannot load persisted runtime settings: {error}");
-            (std::collections::HashMap::new(), false)
+            warn!(
+                %error,
+                "Cannot load persisted settings, scanner deletions suspended until retry"
+            );
+            None
         }
     };
-    maybe_resize_database_pool(config, &mut pool, &settings).await;
+    (pool, settings)
+}
 
-    (pool, settings, settings_loaded)
+fn apply_delete_settings(
+    rt: &mut emby_core::state::RuntimeConfig,
+    settings: &std::collections::HashMap<String, String>,
+) {
+    rt.scan_delete_protect_min_items = settings
+        .get("scan_delete_protect_min_items")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS);
+    rt.scan_delete_protect_max_ratio_percent = settings
+        .get("scan_delete_protect_max_ratio_percent")
+        .and_then(|v| v.parse::<u8>().ok())
+        .map(|v| v.min(100))
+        .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT);
 }
 
 async fn load_runtime_config(
@@ -259,15 +277,7 @@ async fn load_runtime_config(
         .get("discovery_advertise_url")
         .map(|v| v.trim().trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty());
-    rt.scan_delete_protect_min_items = settings
-        .get("scan_delete_protect_min_items")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS);
-    rt.scan_delete_protect_max_ratio_percent = settings
-        .get("scan_delete_protect_max_ratio_percent")
-        .and_then(|v| v.parse::<u8>().ok())
-        .map(|v| v.min(100))
-        .unwrap_or(DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT);
+    apply_delete_settings(&mut rt, settings);
     if let Some(raw_enhancements) = settings.get(emby_core::state::ENHANCEMENTS_SETTING_KEY) {
         rt.enhancements = emby_core::state::EnhancementConfig::from_json_str(raw_enhancements);
     }
@@ -326,7 +336,9 @@ async fn main() {
         "Media probe concurrency configured"
     );
 
-    let (pool, settings, settings_loaded) = initialize_storage(&mut config).await;
+    let (pool, persisted_settings) = initialize_storage(&mut config).await;
+    let settings_loaded = persisted_settings.is_some();
+    let settings = persisted_settings.unwrap_or_default();
 
     // 8. Build AppState
     let redis_cache = match config.redis_url.as_deref().map(str::trim) {
@@ -530,7 +542,7 @@ async fn main() {
     // batching workers can flush pending writes cleanly before process exit.
     let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
     let mount_protection = Arc::new(std::sync::Mutex::new(
-        mount_guard::MountProtectionState::new(),
+        mount_guard::MountProtectionState::with_settings_loaded(settings_loaded),
     ));
     let deleted_media_handle = start_fs_watcher(
         fs_event_rx,

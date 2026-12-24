@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::ImageRenderPermit;
 
 pub(crate) fn format_to_mime(format: &str) -> &'static str {
     match format.to_lowercase().as_str() {
@@ -286,11 +287,15 @@ pub(crate) async fn render_cached_stored_image(
         return Ok((data, target_mime));
     }
 
-    let _render_permit = state
+    let permit = state
         .acquire_image_render_permit()
         .await
         .map_err(|error| image::ImageError::IoError(std::io::Error::other(error.to_string())))?;
-    render_and_cache_bytes(source, source_mime, &q, &cache_path).await
+    let source_mime = source_mime.to_owned();
+    render_and_cache(permit, &cache_path, move || {
+        render_image_bytes(source, &source_mime, &q)
+    })
+    .await
 }
 
 /// Read and render a disk-backed image in one bounded lane.
@@ -329,34 +334,35 @@ pub(super) async fn render_cached_stored_image_from_path(
         return Ok((data, target_mime));
     }
 
-    let _render_permit = state
+    let permit = state
         .acquire_image_render_permit_for_user(user_id)
         .await
         .map_err(|error| image::ImageError::IoError(std::io::Error::other(error.to_string())))?;
-    let source = read_image_source_for_render(path)
-        .await
-        .map_err(image::ImageError::IoError)?;
-    render_and_cache_bytes(source, source_mime, &q, &cache_path).await
-}
-
-async fn render_and_cache_bytes(
-    source: Vec<u8>,
-    source_mime: &str,
-    q: &ImageQuery,
-    cache_path: &FsPath,
-) -> Result<(Vec<u8>, String), image::ImageError> {
-    let render_mime = source_mime.to_string();
-    let render_query = q.clone();
-    let rendered = tokio::task::spawn_blocking(move || {
-        render_image_bytes(source, &render_mime, &render_query)
+    let path = path.to_path_buf();
+    let source_mime = source_mime.to_owned();
+    render_and_cache(permit, &cache_path, move || {
+        let source = read_image_source_for_render_blocking(&path)?;
+        render_image_bytes(source, &source_mime, &q)
     })
     .await
-    .unwrap_or_else(|error| Err(image::ImageError::IoError(std::io::Error::other(error))));
+}
 
-    if let Ok((data, _)) = &rendered {
-        write_rendered_cache_file(cache_path, data).await;
-    }
-    rendered
+pub(super) async fn render_and_cache(
+    permit: ImageRenderPermit,
+    cache_path: &FsPath,
+    render: impl FnOnce() -> Result<(Vec<u8>, String), image::ImageError> + Send + 'static,
+) -> Result<(Vec<u8>, String), image::ImageError> {
+    // Cancelling the request drops the JoinHandle, but a running blocking
+    // task keeps consuming CPU and memory until the renderer returns.
+    let rendered = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        render()
+    })
+    .await
+    .map_err(|error| image::ImageError::IoError(std::io::Error::other(error)))??;
+
+    write_rendered_cache_file(cache_path, &rendered.0).await;
+    Ok(rendered)
 }
 
 async fn write_rendered_cache_file(cache_path: &FsPath, data: &[u8]) {
@@ -407,26 +413,18 @@ pub(super) async fn render_cached_placeholder_image(
     if let Ok(data) = tokio::fs::read(&cache_path).await {
         return Ok((data, target_mime));
     }
-    let _render_permit = state
+    let permit = state
         .acquire_image_render_permit()
         .await
         .map_err(|error| image::ImageError::IoError(std::io::Error::other(error.to_string())))?;
-    let render_query = q.clone();
-    let rendered = tokio::task::spawn_blocking(move || {
+    render_and_cache(permit, &cache_path, move || {
         let source = match placeholder {
             PlaceholderImage::Library(library_id) => build_library_placeholder_png(library_id),
             PlaceholderImage::Person(seed) => build_person_placeholder_png(&seed),
         };
-        render_image_bytes(source, "image/png", &render_query)
+        render_image_bytes(source, "image/png", &q)
     })
     .await
-    .unwrap_or_else(|error| Err(image::ImageError::IoError(std::io::Error::other(error))));
-
-    if let Ok((data, _)) = &rendered {
-        write_rendered_cache_file(&cache_path, data).await;
-    }
-
-    rendered
 }
 
 pub(super) fn has_image_signature(body: &[u8]) -> bool {

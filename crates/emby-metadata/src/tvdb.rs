@@ -87,6 +87,72 @@ fn merge_tvdb_remote_ids(
     }
 }
 
+#[derive(Deserialize)]
+struct TvdbDetail<T> {
+    data: Option<T>,
+}
+
+impl<T> TvdbDetail<T> {
+    fn require(self, kind: &str) -> AppResult<T> {
+        self.data
+            .ok_or_else(|| AppError::BadGateway(format!("TVDB returned no {kind} detail data")))
+    }
+}
+
+// A missing list or missing pagination state cannot establish a complete catalogue.
+#[derive(Deserialize)]
+struct TvdbCatalogPage {
+    data: TvdbCatalogData,
+    links: TvdbCatalogLinks,
+}
+
+#[derive(Deserialize)]
+struct TvdbCatalogData {
+    episodes: Vec<TvdbCatalogEpisode>,
+}
+
+#[derive(Deserialize)]
+struct TvdbCatalogLinks {
+    // Only an explicit null denotes the last page.
+    #[serde(deserialize_with = "Option::deserialize")]
+    next: Option<String>,
+    total_items: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct TvdbCatalogEpisode {
+    name: Option<String>,
+    overview: Option<String>,
+    aired: Option<String>,
+    number: i32,
+    #[serde(rename = "seasonNumber")]
+    season_number: i32,
+    year: Option<String>,
+}
+
+impl From<TvdbCatalogEpisode> for EpisodeCatalogEntry {
+    fn from(episode: TvdbCatalogEpisode) -> Self {
+        Self {
+            season_number: episode.season_number,
+            episode_number: episode.number,
+            production_year: episode
+                .year
+                .as_deref()
+                .and_then(|year| year.parse().ok())
+                .or_else(|| {
+                    episode
+                        .aired
+                        .as_deref()
+                        .and_then(|date| date.split('-').next())
+                        .and_then(|year| year.parse().ok())
+                }),
+            name: episode.name,
+            overview: episode.overview,
+            premiere_date: episode.aired,
+        }
+    }
+}
+
 impl TvdbProvider {
     pub fn with_proxy(api_key: String, max_concurrent: usize, proxy_url: Option<&str>) -> Self {
         Self {
@@ -530,10 +596,6 @@ impl TvdbProvider {
 
     async fn movie_metadata(&self, external_id: &str) -> AppResult<MetadataResult> {
         #[derive(Deserialize)]
-        struct Response {
-            data: Option<Movie>,
-        }
-        #[derive(Deserialize, Default)]
         struct Movie {
             name: Option<String>,
             overview: Option<String>,
@@ -557,10 +619,10 @@ impl TvdbProvider {
         }
 
         let external_id = validate_numeric_external_id(external_id, "TVDB movie")?;
-        let response: Response = self
+        let response: TvdbDetail<Movie> = self
             .get(&format!("/movies/{external_id}/extended?short=true"))
             .await?;
-        let movie = response.data.unwrap_or_default();
+        let movie = response.require("movie")?;
         let premiere_date = movie.first_release.and_then(|release| release.date);
         let year = movie
             .year
@@ -606,8 +668,52 @@ impl TvdbProvider {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{TvdbProvider, TvdbTranslationSet, emby_community_rating};
+    use super::{
+        TvdbCatalogPage, TvdbDetail, TvdbProvider, TvdbRemoteId, TvdbTranslationSet,
+        emby_community_rating, merge_tvdb_remote_ids,
+    };
     use crate::provider::{MediaType, MetadataSearchQuery};
+
+    #[test]
+    fn detail_remote_ids_supply_evidence_for_cross_provider_checks() {
+        let remote: Vec<TvdbRemoteId> = serde_json::from_str(
+            r#"[{"sourceName":"TheMovieDB.com","id":"222"},{"sourceName":"IMDB","id":"tt42"}]"#,
+        )
+        .unwrap();
+        let mut ids = HashMap::from([("Tvdb".into(), "77".into())]);
+        merge_tvdb_remote_ids(&mut ids, remote);
+        assert_eq!(ids["Tmdb"], "222");
+        assert_eq!(ids["Imdb"], "tt42");
+        assert_eq!(ids["Tvdb"], "77");
+    }
+
+    #[test]
+    fn missing_detail_data_is_an_upstream_error() {
+        for kind in ["movie", "series"] {
+            for payload in [r#"{"data":null}"#, "{}"] {
+                let detail: TvdbDetail<serde_json::Value> = serde_json::from_str(payload).unwrap();
+                assert!(matches!(
+                    detail.require(kind),
+                    Err(emby_core::error::AppError::BadGateway(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_requires_episodes_numbering_and_pagination_state() {
+        for payload in [
+            r#"{"data":{},"links":{"next":null}}"#,
+            r#"{"data":{"episodes":[]},"links":{}}"#,
+            r#"{"data":{"episodes":[{"number":1}]},"links":{"next":null}}"#,
+            r#"{"data":{"episodes":[{"seasonNumber":0}]},"links":{"next":null}}"#,
+        ] {
+            assert!(serde_json::from_str::<TvdbCatalogPage>(payload).is_err());
+        }
+        let page: TvdbCatalogPage =
+            serde_json::from_str(r#"{"data":{"episodes":[]},"links":{"next":null}}"#).unwrap();
+        assert!(page.data.episodes.is_empty());
+    }
 
     #[test]
     fn parses_tvdb_hierarchy_ids() {
@@ -797,11 +903,9 @@ impl MetadataProvider for TvdbProvider {
         let path = format!("/series/{external_id}/extended");
 
         #[derive(Deserialize)]
-        struct SeriesResponse {
-            data: Option<TvdbSeries>,
-        }
-        #[derive(Deserialize, Default)]
         struct TvdbSeries {
+            #[serde(rename = "remoteIds")]
+            remote_ids: Option<Vec<TvdbRemoteId>>,
             name: Option<String>,
             overview: Option<String>,
             #[serde(rename = "firstAired")]
@@ -833,8 +937,8 @@ impl MetadataProvider for TvdbProvider {
             name: String,
         }
 
-        let resp: SeriesResponse = self.get(&format!("{path}?meta=translations")).await?;
-        let series = resp.data.unwrap_or_default();
+        let resp: TvdbDetail<TvdbSeries> = self.get(&format!("{path}?meta=translations")).await?;
+        let series = resp.require("series")?;
         let translated_name = series
             .translations
             .as_ref()
@@ -852,6 +956,7 @@ impl MetadataProvider for TvdbProvider {
 
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tvdb".into(), external_id.to_string());
+        merge_tvdb_remote_ids(&mut provider_ids, series.remote_ids.unwrap_or_default());
 
         let (actors, directors) = parse_tvdb_characters(&series.characters);
 
@@ -984,62 +1089,30 @@ impl MetadataProvider for TvdbProvider {
         _language: Option<&str>,
     ) -> AppResult<Vec<EpisodeCatalogEntry>> {
         let external_id = validate_numeric_external_id(external_id, "TVDB series")?;
-        #[derive(Deserialize)]
-        struct Response {
-            data: Episodes,
-            links: Links,
-        }
-        #[derive(Deserialize)]
-        struct Episodes {
-            #[serde(default)]
-            episodes: Vec<Episode>,
-        }
-        #[derive(Deserialize)]
-        struct Links {
-            next: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct Episode {
-            name: Option<String>,
-            overview: Option<String>,
-            aired: Option<String>,
-            number: Option<i32>,
-            #[serde(rename = "seasonNumber")]
-            season_number: Option<i32>,
-            year: Option<String>,
-        }
-
         let mut page = 0usize;
         let mut entries = Vec::new();
+        let mut expected_total = None;
         loop {
-            let response: Response = self
+            let response: TvdbCatalogPage = self
                 .get(&format!(
                     "/series/{external_id}/episodes/default?page={page}"
                 ))
                 .await?;
-            entries.extend(response.data.episodes.into_iter().filter_map(|episode| {
-                let season_number = episode.season_number?;
-                let episode_number = episode.number?;
-                (season_number >= 0 && episode_number >= 0).then(|| EpisodeCatalogEntry {
-                    season_number,
-                    episode_number,
-                    production_year: episode
-                        .year
-                        .as_deref()
-                        .and_then(|year| year.parse().ok())
-                        .or_else(|| {
-                            episode
-                                .aired
-                                .as_deref()
-                                .and_then(|date| date.split('-').next())
-                                .and_then(|year| year.parse().ok())
-                        }),
-                    name: episode.name,
-                    overview: episode.overview,
-                    premiere_date: episode.aired,
-                })
-            }));
-            if response.links.next.is_none() {
+            let next = response.links.next;
+            let episodes = response.data.episodes;
+            if episodes.is_empty() && (page > 0 || next.is_some()) {
+                return Err(AppError::BadGateway("Empty TVDB catalogue page".into()));
+            }
+            if let (Some(expected), Some(actual)) = (expected_total, response.links.total_items)
+                && expected != actual
+            {
+                return Err(AppError::BadGateway(
+                    "TVDB catalogue changed during paging".into(),
+                ));
+            }
+            expected_total = expected_total.or(response.links.total_items);
+            entries.extend(episodes.into_iter().map(EpisodeCatalogEntry::from));
+            if next.is_none() {
                 break;
             }
             page += 1;
@@ -1049,8 +1122,10 @@ impl MetadataProvider for TvdbProvider {
                 )));
             }
         }
+        if expected_total.is_some_and(|total| total != entries.len()) {
+            return Err(AppError::BadGateway("Incomplete TVDB catalogue".into()));
+        }
         entries.sort_by_key(|entry| (entry.season_number, entry.episode_number));
-        entries.dedup_by_key(|entry| (entry.season_number, entry.episode_number));
         Ok(entries)
     }
 }
