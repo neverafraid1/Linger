@@ -11,6 +11,11 @@ pub const DEFAULT_ITEM_DETAIL_CACHE_LIMIT: usize = 1024;
 pub const MIN_ITEM_DETAIL_CACHE_LIMIT: usize = 256;
 pub const MAX_ITEM_DETAIL_CACHE_LIMIT: usize = 65_536;
 pub const MAX_IMAGE_RENDER_CONCURRENCY: usize = 32;
+pub const DEFAULT_RENDERED_IMAGE_MEM_CACHE_MB: usize = 64;
+pub const MAX_RENDERED_IMAGE_MEM_CACHE_MB: usize = 512;
+pub const DEFAULT_RENDERED_IMAGE_MEM_CACHE_BYTES: usize =
+    DEFAULT_RENDERED_IMAGE_MEM_CACHE_MB * 1024 * 1024;
+pub const MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES: usize = 512 * 1024;
 pub const MAX_ITEM_DTO_CONCURRENCY: usize = 64;
 pub const MAX_PASSWORD_VERIFICATION_CONCURRENCY: usize = 32;
 pub const DEFAULT_IO_SEMAPHORE_LIMIT: usize = 50;
@@ -331,6 +336,18 @@ pub fn default_image_render_concurrency() -> usize {
     available_logical_cpus().clamp(1, 2)
 }
 
+pub fn parse_rendered_image_memory_cache_bytes(raw: Option<&str>) -> usize {
+    let Some(mb) = raw.and_then(|value| value.trim().parse::<i64>().ok()) else {
+        return DEFAULT_RENDERED_IMAGE_MEM_CACHE_BYTES;
+    };
+    mb.clamp(0, MAX_RENDERED_IMAGE_MEM_CACHE_MB as i64) as usize * 1024 * 1024
+}
+
+pub fn rendered_image_memory_cache_bytes() -> usize {
+    let raw = env_string("RENDERED_IMAGE_MEMORY_CACHE_MB");
+    parse_rendered_image_memory_cache_bytes(raw.as_deref())
+}
+
 pub fn default_item_dto_concurrency() -> usize {
     available_logical_cpus().clamp(2, 8)
 }
@@ -415,9 +432,30 @@ fn canonical_server_id(value: String) -> String {
 mod tests {
     use super::{
         auto_worker_concurrency_for_cpus, build_database_url, load_or_create_server_id,
-        normalize_hardware_acceleration,
+        normalize_hardware_acceleration, parse_rendered_image_memory_cache_bytes,
     };
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn rendered_image_memory_cache_budget_parses_defaults_zero_and_clamps() {
+        for (raw, expected_mb) in [
+            (None, 64_usize),
+            (Some(""), 64),
+            (Some("   "), 64),
+            (Some("invalid"), 64),
+            (Some("-1"), 0),
+            (Some("0"), 0),
+            (Some("128"), 128),
+            (Some(" 128 "), 128),
+            (Some("9999"), 512),
+        ] {
+            assert_eq!(
+                parse_rendered_image_memory_cache_bytes(raw),
+                expected_mb * 1024 * 1024,
+                "input = {raw:?}"
+            );
+        }
+    }
 
     #[test]
     fn concurrent_first_start_publishes_one_stable_server_id() {

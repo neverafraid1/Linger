@@ -1,7 +1,7 @@
 //! Extended application state for emby-api, wrapping AppState with TranscodeManager.
 
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 pub use emby_app::http_client::{ProxyClientBuildError, ProxyHttpClientCache};
 pub use emby_app::types::{BackupStatus, EMBY_COMPAT_VERSION, ServerControl, emby_date};
 use emby_clouddrive::{CloudDriveConfig, CloudDriveService};
@@ -11,8 +11,9 @@ use emby_core::{
     },
     config::{
         MAX_IMAGE_RENDER_CONCURRENCY, MAX_ITEM_DTO_CONCURRENCY,
-        MAX_PASSWORD_VERIFICATION_CONCURRENCY, default_image_render_concurrency,
-        default_item_dto_concurrency, default_password_verification_concurrency,
+        MAX_PASSWORD_VERIFICATION_CONCURRENCY, MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES,
+        default_image_render_concurrency, default_item_dto_concurrency,
+        default_password_verification_concurrency, rendered_image_memory_cache_bytes,
     },
     error::{AppError, AppResult},
     state::AppState,
@@ -31,6 +32,8 @@ use uuid::Uuid;
 const ACTIVE_SESSION_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
 const SESSION_CAPABILITY_CACHE_LIMIT: usize = 4096;
 const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
+pub(crate) const DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT: usize = 16_384;
+const RENDERED_IMAGE_DISK_WRITE_CONCURRENCY: usize = 8;
 
 /// A small, bounded set of image decode lanes with newest-first dispatch per
 /// user and round-robin fairness between users. This keeps a fast scroll
@@ -205,6 +208,380 @@ impl ImageRenderScheduler {
                     returned_permit.armed = false;
                 }
             }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedRenderedImage {
+    pub(crate) bytes: bytes::Bytes,
+    pub(crate) mime: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SharedRenderError {
+    NotFound,
+    InvalidData(String),
+    Unavailable {
+        kind: std::io::ErrorKind,
+        message: String,
+    },
+    Failed(String),
+}
+
+fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) struct RenderedImageMemoryCache {
+    max_bytes: usize,
+    max_entry_bytes: usize,
+    lru: StdMutex<RenderedImageLru>,
+}
+
+/// Occupied slots form a doubly linked list from most to least recently used.
+/// Only eviction frees a slot, so promotion never changes the index.
+#[derive(Default)]
+struct RenderedImageLru {
+    nodes: Vec<Option<LruNode>>,
+    free_slots: Vec<usize>,
+    index: HashMap<String, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    current_bytes: usize,
+}
+
+struct LruNode {
+    key: String,
+    value: CachedRenderedImage,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+impl RenderedImageLru {
+    fn detach(&mut self, slot: usize) -> Option<LruNode> {
+        let node = self.nodes[slot].take()?;
+        if let Some(prev) = node.prev.and_then(|i| self.nodes[i].as_mut()) {
+            prev.next = node.next;
+        } else {
+            self.head = node.next;
+        }
+        if let Some(next) = node.next.and_then(|i| self.nodes[i].as_mut()) {
+            next.prev = node.prev;
+        } else {
+            self.tail = node.prev;
+        }
+        Some(node)
+    }
+
+    fn push_front(&mut self, slot: usize, key: String, value: CachedRenderedImage) {
+        if let Some(head) = self.head.and_then(|i| self.nodes[i].as_mut()) {
+            head.prev = Some(slot);
+        } else {
+            self.tail = Some(slot);
+        }
+        self.nodes[slot] = Some(LruNode {
+            key,
+            value,
+            prev: None,
+            next: self.head,
+        });
+        self.head = Some(slot);
+    }
+
+    fn allocate_slot(&mut self, key: &str) -> usize {
+        let slot = self.free_slots.pop().unwrap_or_else(|| {
+            self.nodes.push(None);
+            self.nodes.len() - 1
+        });
+        self.index.insert(key.to_owned(), slot);
+        slot
+    }
+
+    fn pop_back(&mut self) -> Option<LruNode> {
+        let slot = self.tail?;
+        let node = self.detach(slot)?;
+        self.index.remove(&node.key);
+        self.free_slots.push(slot);
+        Some(node)
+    }
+}
+
+impl RenderedImageMemoryCache {
+    pub(crate) fn new(max_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            max_entry_bytes,
+            lru: StdMutex::default(),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<CachedRenderedImage> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let mut lru = lock_unpoisoned(&self.lru);
+        let slot = *lru.index.get(key)?;
+        if lru.head != Some(slot) {
+            let node = lru.detach(slot)?;
+            lru.push_front(slot, node.key, node.value);
+        }
+        Some(lru.nodes[slot].as_ref()?.value.clone())
+    }
+
+    pub(crate) fn insert(&self, key: String, value: CachedRenderedImage) -> bool {
+        let size = value.bytes.len();
+        if self.max_bytes == 0 || size > self.max_entry_bytes || size > self.max_bytes {
+            return false;
+        }
+        let mut lru = lock_unpoisoned(&self.lru);
+        let slot = if let Some(&slot) = lru.index.get(&key) {
+            let Some(previous) = lru.detach(slot) else {
+                return false;
+            };
+            lru.current_bytes -= previous.value.bytes.len();
+            slot
+        } else {
+            lru.allocate_slot(&key)
+        };
+        lru.push_front(slot, key, value);
+        lru.current_bytes += size;
+
+        while lru.current_bytes > self.max_bytes
+            && let Some(evicted) = lru.pop_back()
+        {
+            lru.current_bytes -= evicted.value.bytes.len();
+        }
+        true
+    }
+
+    pub(crate) fn current_bytes(&self) -> usize {
+        lock_unpoisoned(&self.lru).current_bytes
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        lock_unpoisoned(&self.lru).index.len()
+    }
+}
+
+pub(crate) struct ImageDimensionCache {
+    max_entries: usize,
+    inner: StdMutex<ImageDimensions>,
+}
+
+#[derive(Default)]
+struct ImageDimensions {
+    entries: HashMap<String, (u32, u32)>,
+    order: VecDeque<String>,
+}
+
+impl ImageDimensionCache {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            inner: StdMutex::default(),
+        }
+    }
+
+    pub(crate) fn get(&self, source_tag: &str) -> Option<(u32, u32)> {
+        lock_unpoisoned(&self.inner)
+            .entries
+            .get(source_tag)
+            .copied()
+    }
+
+    pub(crate) fn insert(&self, source_tag: String, dimensions: (u32, u32)) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let mut cache = lock_unpoisoned(&self.inner);
+        if let Some(existing) = cache.entries.get_mut(&source_tag) {
+            *existing = dimensions;
+            return;
+        }
+        if cache.entries.len() == self.max_entries
+            && let Some(oldest) = cache.order.pop_front()
+        {
+            cache.entries.remove(&oldest);
+        }
+        cache.order.push_back(source_tag.clone());
+        cache.entries.insert(source_tag, dimensions);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        lock_unpoisoned(&self.inner).entries.len()
+    }
+}
+
+enum InflightPhase {
+    Queued { waiters: usize },
+    Running,
+    CancelledBeforeStart,
+    Completed,
+}
+
+pub(crate) struct InflightRenderJob {
+    phase: StdMutex<InflightPhase>,
+    cancel_notify: tokio::sync::Notify,
+    result_tx: watch::Sender<Option<Result<CachedRenderedImage, SharedRenderError>>>,
+}
+
+impl InflightRenderJob {
+    fn new() -> Self {
+        Self {
+            phase: StdMutex::new(InflightPhase::Queued { waiters: 1 }),
+            cancel_notify: tokio::sync::Notify::new(),
+            result_tx: watch::channel(None).0,
+        }
+    }
+
+    fn try_join(&self) -> bool {
+        match &mut *lock_unpoisoned(&self.phase) {
+            InflightPhase::Queued { waiters } => {
+                *waiters += 1;
+                true
+            }
+            InflightPhase::Running | InflightPhase::Completed => true,
+            InflightPhase::CancelledBeforeStart => false,
+        }
+    }
+
+    pub(crate) async fn wait_until_cancelled(&self) {
+        // Register before checking the phase so notify_waiters cannot race the await.
+        let notified = self.cancel_notify.notified();
+        if matches!(
+            *lock_unpoisoned(&self.phase),
+            InflightPhase::CancelledBeforeStart
+        ) {
+            return;
+        }
+        notified.await;
+    }
+
+    pub(crate) fn begin_running(&self) -> bool {
+        let mut phase = lock_unpoisoned(&self.phase);
+        if !matches!(*phase, InflightPhase::Queued { .. }) {
+            return false;
+        }
+        *phase = InflightPhase::Running;
+        true
+    }
+
+    pub(crate) fn finish(&self, outcome: Result<CachedRenderedImage, SharedRenderError>) {
+        let mut phase = lock_unpoisoned(&self.phase);
+        if matches!(*phase, InflightPhase::Completed) {
+            return;
+        }
+        *phase = InflightPhase::Completed;
+        self.result_tx.send_replace(Some(outcome));
+    }
+
+    pub(crate) async fn wait_result(&self) -> Result<CachedRenderedImage, SharedRenderError> {
+        let mut rx = self.result_tx.subscribe();
+        rx.wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|result| (*result).clone())
+            .unwrap_or_else(|| {
+                Err(SharedRenderError::Failed(
+                    "Image render task stopped".into(),
+                ))
+            })
+    }
+}
+
+/// Each HTTP request owns a waiter. Losing the last waiter cancels only queued jobs.
+pub(crate) struct InflightWaiterGuard {
+    key: String,
+    job: Arc<InflightRenderJob>,
+    map: Arc<DashMap<String, Arc<InflightRenderJob>>>,
+}
+
+impl Drop for InflightWaiterGuard {
+    fn drop(&mut self) {
+        {
+            let mut phase = lock_unpoisoned(&self.job.phase);
+            let InflightPhase::Queued { waiters } = &mut *phase else {
+                return;
+            };
+            *waiters -= 1;
+            if *waiters != 0 {
+                return;
+            }
+            *phase = InflightPhase::CancelledBeforeStart;
+        }
+        self.map
+            .remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.job));
+        self.job.cancel_notify.notify_waiters();
+    }
+}
+
+/// The render task owns the entry through publication and the disk write.
+pub(crate) struct InflightEntryGuard {
+    key: String,
+    job: Arc<InflightRenderJob>,
+    map: Arc<DashMap<String, Arc<InflightRenderJob>>>,
+}
+
+impl Drop for InflightEntryGuard {
+    fn drop(&mut self) {
+        self.map
+            .remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.job));
+        let mut phase = lock_unpoisoned(&self.job.phase);
+        if matches!(
+            *phase,
+            InflightPhase::Queued { .. } | InflightPhase::Running
+        ) {
+            *phase = InflightPhase::Completed;
+            let error = SharedRenderError::Failed("Image render task aborted".into());
+            self.job.result_tx.send_replace(Some(Err(error)));
+        }
+    }
+}
+
+pub(crate) enum InflightRenderJoin {
+    Leader {
+        job: Arc<InflightRenderJob>,
+        waiter: InflightWaiterGuard,
+        entry: InflightEntryGuard,
+    },
+    Follower {
+        job: Arc<InflightRenderJob>,
+        waiter: InflightWaiterGuard,
+    },
+}
+
+impl InflightRenderJoin {
+    fn join_or_start(map: &Arc<DashMap<String, Arc<InflightRenderJob>>>, key: String) -> Self {
+        let (job, entry) = loop {
+            // Release the shard before taking the phase lock, even on a cancelled job.
+            let job = match map.entry(key.clone()) {
+                Entry::Vacant(vacant) => {
+                    let job = Arc::new(InflightRenderJob::new());
+                    vacant.insert(Arc::clone(&job));
+                    let entry = InflightEntryGuard {
+                        key: key.clone(),
+                        job: Arc::clone(&job),
+                        map: Arc::clone(map),
+                    };
+                    break (job, Some(entry));
+                }
+                Entry::Occupied(occupied) => Arc::clone(occupied.get()),
+            };
+            if job.try_join() {
+                break (job, None);
+            }
+            // The last waiter has cancelled but may still be removing this job.
+            map.remove_if(&key, |_, existing| Arc::ptr_eq(existing, &job));
+        };
+        let waiter = InflightWaiterGuard {
+            key,
+            job: Arc::clone(&job),
+            map: Arc::clone(map),
+        };
+        match entry {
+            Some(entry) => Self::Leader { job, waiter, entry },
+            None => Self::Follower { job, waiter },
         }
     }
 }
@@ -556,6 +933,10 @@ pub struct ApiState {
     remote_image_download_pending: Arc<InflightClaimSet<String>>,
     /// Collapses cache misses for the same rendered artwork variant.
     rendered_image_locks: Arc<KeyedAsyncLocks<String>>,
+    rendered_image_memory_cache: Arc<RenderedImageMemoryCache>,
+    image_dimension_cache: Arc<ImageDimensionCache>,
+    inflight_renders: Arc<DashMap<String, Arc<InflightRenderJob>>>,
+    rendered_image_disk_write_semaphore: Arc<tokio::sync::Semaphore>,
     /// Collapses concurrent expensive shared media-read cache misses, such as
     /// the title-prefix index built during a burst of client logins.
     media_read_cache_locks: Arc<KeyedAsyncLocks<String>>,
@@ -640,6 +1021,17 @@ impl ApiState {
             metadata_refresh_pending: Arc::new(InflightClaimSet::new()),
             remote_image_download_pending: Arc::new(InflightClaimSet::new()),
             rendered_image_locks: Arc::new(KeyedAsyncLocks::default()),
+            rendered_image_memory_cache: Arc::new(RenderedImageMemoryCache::new(
+                rendered_image_memory_cache_bytes(),
+                MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES,
+            )),
+            image_dimension_cache: Arc::new(ImageDimensionCache::new(
+                DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT,
+            )),
+            inflight_renders: Arc::new(DashMap::new()),
+            rendered_image_disk_write_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                RENDERED_IMAGE_DISK_WRITE_CONCURRENCY,
+            )),
             media_read_cache_locks: Arc::new(KeyedAsyncLocks::default()),
             media_extraction_locks: Arc::new(KeyedAsyncLocks::default()),
             remote_image_download_locks: Arc::new(KeyedAsyncLocks::default()),
@@ -666,6 +1058,14 @@ impl ApiState {
             emby_migration_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
         }
+    }
+
+    pub(crate) fn with_rendered_image_memory_cache_budget(mut self, max_bytes: usize) -> Self {
+        self.rendered_image_memory_cache = Arc::new(RenderedImageMemoryCache::new(
+            max_bytes,
+            MAX_RENDERED_IMAGE_MEM_ENTRY_BYTES,
+        ));
+        self
     }
 
     pub fn with_server_control(mut self, tx: watch::Sender<ServerControl>) -> Self {
@@ -805,6 +1205,47 @@ impl ApiState {
 
     pub(crate) fn rendered_image_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
         self.rendered_image_locks.lock_for(cache_key)
+    }
+
+    pub(crate) fn get_cached_rendered_image(
+        &self,
+        canonical_key: &str,
+    ) -> Option<CachedRenderedImage> {
+        self.rendered_image_memory_cache.get(canonical_key)
+    }
+
+    pub(crate) fn insert_cached_rendered_image(
+        &self,
+        canonical_key: String,
+        image: CachedRenderedImage,
+    ) -> bool {
+        self.rendered_image_memory_cache
+            .insert(canonical_key, image)
+    }
+
+    pub(crate) fn cached_image_dimensions(&self, source_tag: &str) -> Option<(u32, u32)> {
+        self.image_dimension_cache.get(source_tag)
+    }
+
+    pub(crate) fn cache_image_dimensions(&self, source_tag: String, dimensions: (u32, u32)) {
+        self.image_dimension_cache.insert(source_tag, dimensions);
+    }
+
+    pub(crate) fn join_or_start_inflight_render(
+        &self,
+        canonical_key: String,
+    ) -> InflightRenderJoin {
+        InflightRenderJoin::join_or_start(&self.inflight_renders, canonical_key)
+    }
+
+    pub(crate) async fn acquire_rendered_image_disk_write_permit(
+        &self,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.rendered_image_disk_write_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .ok()
     }
 
     pub(crate) fn media_read_cache_lock(&self, cache_key: String) -> Arc<Mutex<()>> {
@@ -1044,10 +1485,170 @@ impl std::ops::Deref for ApiState {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageRenderScheduler, KeyedAsyncLocks, normalize_log_level};
-    use std::sync::Arc;
+    use super::{
+        CachedRenderedImage, ImageDimensionCache, ImageRenderScheduler, InflightRenderJoin,
+        KeyedAsyncLocks, RenderedImageMemoryCache, SharedRenderError, normalize_log_level,
+    };
+    use dashmap::DashMap;
+    use std::{sync::Arc, time::Duration};
     use tokio::sync::{mpsc, oneshot};
+    use tokio::time::timeout;
     use uuid::Uuid;
+
+    fn rendered_image(size: usize) -> CachedRenderedImage {
+        CachedRenderedImage {
+            bytes: bytes::Bytes::from(vec![0; size]),
+            mime: "image/jpeg",
+        }
+    }
+
+    #[test]
+    fn rendered_image_memory_cache_enforces_byte_budget_lru_order_entry_cap_and_zero_disable() {
+        let cache = RenderedImageMemoryCache::new(100, 60);
+        let a = rendered_image(40);
+        assert!(cache.insert("a".into(), a.clone()));
+        assert!(cache.insert("b".into(), rendered_image(40)));
+        let hit = cache.get("a").unwrap();
+        assert_eq!(hit.bytes.as_ptr(), a.bytes.as_ptr());
+        assert!(cache.insert("c".into(), rendered_image(40)));
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.current_bytes(), 80);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get("a"), Some(a.clone()));
+        assert!(cache.get("c").is_some());
+
+        assert!(!cache.insert("big".into(), rendered_image(61)));
+        assert_eq!(cache.get("a"), Some(a));
+        assert!(cache.get("c").is_some());
+        assert_eq!(cache.current_bytes(), 80);
+
+        // Replacing the older key promotes it and charges only its new size.
+        assert!(cache.insert("a".into(), rendered_image(60)));
+        assert_eq!(cache.current_bytes(), 100);
+        assert!(cache.insert("d".into(), rendered_image(10)));
+        assert_eq!(cache.get("c"), None);
+        assert_eq!(cache.get("a"), Some(rendered_image(60)));
+        assert_eq!(cache.current_bytes(), 70);
+        assert_eq!(cache.len(), 2);
+
+        // Reuse a freed slot, then evict multiple entries in one insertion.
+        assert!(cache.insert("e".into(), rendered_image(30)));
+        assert!(cache.insert("f".into(), rendered_image(60)));
+        assert_eq!(cache.current_bytes(), 90);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("e").is_some());
+        assert!(cache.get("f").is_some());
+
+        let small = RenderedImageMemoryCache::new(10, 60);
+        assert!(small.insert("a".into(), rendered_image(10)));
+        assert!(!small.insert("a".into(), rendered_image(11)));
+        assert_eq!(small.get("a"), Some(rendered_image(10)));
+
+        let disabled = RenderedImageMemoryCache::new(0, 512 * 1024);
+        assert!(!disabled.insert("a".into(), rendered_image(1)));
+        assert_eq!(disabled.len(), 0);
+    }
+
+    #[test]
+    fn image_dimension_cache_bounds_entries_and_returns_cached_dimensions() {
+        let cache = ImageDimensionCache::new(2);
+        cache.insert("tag1".into(), (100, 150));
+        cache.insert("tag2".into(), (200, 300));
+        cache.insert("tag1".into(), (120, 180));
+        assert_eq!(cache.get("tag1"), Some((120, 180)));
+        cache.insert("tag3".into(), (300, 450));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get("tag1"), None);
+        assert_eq!(cache.get("tag2"), Some((200, 300)));
+        assert_eq!(cache.get("tag3"), Some((300, 450)));
+
+        let disabled = ImageDimensionCache::new(0);
+        disabled.insert("tag1".into(), (100, 150));
+        assert_eq!(disabled.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn inflight_render_cancels_only_when_all_queued_waiters_drop_and_completes_once_running()
+    {
+        let inflight_renders = Arc::new(DashMap::new());
+        let join = |key: &str| InflightRenderJoin::join_or_start(&inflight_renders, key.to_owned());
+        let leader = |key: &str| {
+            let InflightRenderJoin::Leader { job, waiter, entry } = join(key) else {
+                panic!("expected a leader for {key}");
+            };
+            (job, waiter, entry)
+        };
+        let follower = |key: &str| {
+            let InflightRenderJoin::Follower { job, waiter } = join(key) else {
+                panic!("expected a follower for {key}");
+            };
+            (job, waiter)
+        };
+        let limit = Duration::from_secs(1);
+
+        let (job, waiter, entry) = leader("key1");
+        let (shared, other) = follower("key1");
+        assert!(Arc::ptr_eq(&job, &shared));
+        drop(waiter);
+        assert!(job.begin_running());
+        job.finish(Ok(rendered_image(10)));
+        assert_eq!(
+            timeout(limit, shared.wait_result()).await.unwrap().unwrap(),
+            rendered_image(10)
+        );
+        drop(other);
+        drop(entry);
+
+        let (job, waiter, entry) = leader("key2");
+        let (_, other) = follower("key2");
+        drop(waiter);
+        let mut cancelled = Box::pin(job.wait_until_cancelled());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        drop(other);
+        timeout(limit, cancelled).await.unwrap();
+        timeout(limit, job.wait_until_cancelled()).await.unwrap();
+        assert!(!job.begin_running());
+        assert!(!inflight_renders.contains_key("key2"));
+        // Recreate the window between marking a job cancelled and removing its entry.
+        inflight_renders.insert("key2".into(), Arc::clone(&job));
+        let (replacement, new_waiter, new_entry) = leader("key2");
+        assert!(!Arc::ptr_eq(&job, &replacement));
+        drop(entry);
+        assert!(inflight_renders.contains_key("key2"));
+        drop(new_waiter);
+        drop(new_entry);
+
+        let (job, waiter, entry) = leader("key3");
+        assert!(job.begin_running());
+        assert!(!job.begin_running());
+        drop(waiter);
+        assert!(inflight_renders.contains_key("key3"));
+        job.finish(Ok(rendered_image(20)));
+        job.finish(Err(SharedRenderError::Failed("late result".into())));
+        assert_eq!(
+            timeout(limit, job.wait_result()).await.unwrap().unwrap(),
+            rendered_image(20)
+        );
+        drop(entry);
+        assert!(!inflight_renders.contains_key("key3"));
+
+        for running in [false, true] {
+            let (job, _waiter, entry) = leader("aborted");
+            let (shared, _other) = follower("aborted");
+            let mut result = Box::pin(shared.wait_result());
+            if running {
+                assert!(job.begin_running());
+                assert!(result.as_mut().poll(&mut cx).is_pending());
+            }
+            drop(entry);
+            assert!(matches!(
+                timeout(limit, result).await.unwrap(),
+                Err(SharedRenderError::Failed(message)) if message == "Image render task aborted"
+            ));
+            assert!(!inflight_renders.contains_key("aborted"));
+        }
+    }
 
     #[test]
     fn session_events_coalesce_and_only_one_publisher_owns_refreshes() {
