@@ -4,6 +4,7 @@
 //! 2. Trigger-maintained `media_versions.has_subtitles` across all stream mutation paths.
 //! 3. PG18 planner verification for pruned & partialized indexes (and 0 GIN on `media_versions`).
 //! 4. Short and mixed-length search branches across items, people, taxonomy and collections.
+//! 5. Home, TV browse and person-credit page plans against an analyzed catalog.
 
 use serde_json::json;
 use sqlx::Connection;
@@ -1162,4 +1163,481 @@ async fn test_pg18_planner_uses_pruned_partial_indexes() {
     );
 
     tx.rollback().await.unwrap();
+}
+
+// Finish each level before inserting its children. The hierarchy points at
+// public version IDs, which the primary-version trigger publishes on the entity.
+async fn add_plan_versions(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, libraries: &[i64]) {
+    sqlx::query(
+        r#"WITH added AS (
+               INSERT INTO media_presentations (entity_id, library_id)
+               SELECT id, library_id FROM media_entities
+               WHERE library_id = ANY($1) AND primary_version_id IS NULL
+               RETURNING id, entity_id, library_id
+           )
+           INSERT INTO media_versions (entity_id, presentation_id, library_id, is_synthetic, path)
+           SELECT e.id, p.id, e.library_id, e.is_folder,
+                  CASE WHEN NOT e.is_folder THEN '/tmp/plan/' || e.id || '.mkv' END
+           FROM added p JOIN media_entities e ON e.id = p.entity_id"#,
+    )
+    .bind(libraries)
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+}
+
+async fn seed_core_plan_media(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    libraries: &[i64; 3],
+    prefix: &str,
+) {
+    let [movies, archive, tv] = *libraries;
+    // Each actor has one credit in each movie library. Let the production
+    // trigger populate person_credits from the cast, including the library ID.
+    sqlx::query(
+        r#"INSERT INTO media_entities (library_id, type, name, sort_name, date_created, people)
+           SELECT CASE WHEN i % 2 = 0 THEN $1 ELSE $2 END, 'Movie', 'Movie ' || i, 'movie ' || i,
+                  now() - i * interval '1 hour',
+                  jsonb_build_array(jsonb_build_object(
+                      'Id', $3::text || ((i + 1) / 2), 'Name', 'Actor ' || ((i + 1) / 2),
+                      'Type', 'Actor'))
+           FROM generate_series(1, 4000) AS g(i)"#,
+    )
+    .bind(movies)
+    .bind(archive)
+    .bind(prefix)
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO people (identity_key, name)
+         SELECT identity_key, name FROM person_credits WHERE library_id = $1",
+    )
+    .bind(movies)
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media_entities (library_id, type, name, is_folder)
+         SELECT $1, 'Series', 'Show ' || i, TRUE FROM generate_series(1, 100) AS g(i)",
+    )
+    .bind(tv)
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+    add_plan_versions(tx, libraries).await;
+    sqlx::query(
+        r#"INSERT INTO media_entities
+               (library_id, type, name, is_folder, parent_id, series_id, index_number)
+           SELECT $1, 'Season', s.name || ' S' || i, TRUE,
+                  s.primary_version_id, s.primary_version_id, i
+           FROM media_entities s CROSS JOIN generate_series(1, 2) AS g(i)
+           WHERE s.library_id = $1 AND s.type = 'Series'"#,
+    )
+    .bind(tv)
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+    add_plan_versions(tx, &[tv]).await;
+    // Leave one episode per season reachable only through the parent fallback.
+    sqlx::query(
+        r#"INSERT INTO media_entities
+               (library_id, type, name, parent_id, series_id, season_id,
+                parent_index_number, index_number)
+           SELECT $1, 'Episode', s.name || ' E' || i, s.primary_version_id, s.series_id,
+                  CASE WHEN i > 1 THEN s.primary_version_id END, s.index_number, i
+           FROM media_entities s CROSS JOIN generate_series(1, 10) AS g(i)
+           WHERE s.library_id = $1 AND s.type = 'Season'"#,
+    )
+    .bind(tv)
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+    add_plan_versions(tx, &[tv]).await;
+}
+
+async fn seed_plan_history(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    movies: i64,
+    prefix: &str,
+) -> Vec<Uuid> {
+    let users: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO users (name, password_hash)
+         SELECT $1::text || i, '' FROM generate_series(1, 64) AS g(i) RETURNING id",
+    )
+    .bind(prefix)
+    .fetch_all(&mut **tx)
+    .await
+    .unwrap();
+    // Only 24 of each user's 160 entries are visible, unfinished movies.
+    sqlx::query(
+        r#"WITH history AS (
+               SELECT user_data_key, row_number() OVER (ORDER BY id) AS n
+               FROM media_entities WHERE library_id = $2 ORDER BY id LIMIT 160
+           )
+           INSERT INTO user_item_data
+               (user_id, data_key, last_played_date, playback_position_ticks,
+                played, hide_from_resume)
+           SELECT u.id, h.user_data_key, now() - h.n * interval '1 hour',
+                  CASE WHEN h.n <= 28 THEN 1200000000 ELSE 0 END, h.n > 28, h.n <= 4
+           FROM unnest($1::uuid[]) AS u(id) CROSS JOIN history h"#,
+    )
+    .bind(&users)
+    .bind(movies)
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+    users
+}
+
+fn assert_core_page_plan(
+    case: &str,
+    plan: &serde_json::Value,
+    rows: usize,
+    btrees: &[String],
+    required: &[&[&str]],
+) {
+    let root = &plan[0]["Plan"];
+    assert_eq!(
+        root["Actual Rows"].as_f64(),
+        Some(rows as f64),
+        "{case} returned an unexpected page\n{plan:#}"
+    );
+    // Walk the entire page, including the projection joins and both arms of
+    // bitmap ORs. Bitmap Index Scan nodes carry the index but no relation name.
+    let mut pending = vec![(root, None)];
+    let mut used = Vec::new();
+    while let Some((node, parent_alias)) = pending.pop() {
+        let alias = node["Alias"].as_str().or(parent_alias);
+        if node["Node Type"] == "Seq Scan" {
+            assert!(
+                !matches!(
+                    node["Relation Name"].as_str(),
+                    Some("media_entities" | "media_versions" | "user_item_data" | "person_credits")
+                ),
+                "{case} scanned a base table\n{plan:#}"
+            );
+        }
+        // The DatePlayed sort join cannot stand in for the resumable filter.
+        if let Some(index) = node["Index Name"].as_str()
+            && node["Actual Loops"].as_f64().is_some_and(|n| n > 0.0)
+            && alias != Some("sort_user_data")
+        {
+            if index == "person_credits_identity_library_idx" {
+                let cond = node["Index Cond"].as_str().unwrap_or_default();
+                assert!(
+                    cond.contains("identity_key") && cond.contains("library_id"),
+                    "{case} expected credits indexed by identity and library\n{plan:#}"
+                );
+            }
+            used.push(index);
+        }
+        if let Some(children) = node["Plans"].as_array() {
+            pending.extend(children.iter().map(|child| (child, alias)));
+        }
+    }
+    for &choices in required {
+        for &name in choices {
+            assert!(
+                btrees.iter().any(|index| index == name),
+                "{case} expected a public btree named {name}"
+            );
+        }
+        assert!(
+            choices.iter().any(|name| used.contains(name)),
+            "{case} expected one of {choices:?}\n{plan:#}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_pg18_core_home_and_credits_explain_plans() {
+    use emby_db::repo::{people, playstate, taxonomy};
+
+    let pool = test_pool().await;
+    let capture = search_query_pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    let prefix = format!("core-plan-{}-", Uuid::new_v4().simple());
+    let mut libraries = [0_i64; 3];
+    for (id, (name, kind)) in libraries.iter_mut().zip([
+        ("Movies", "movies"),
+        ("Archive", "movies"),
+        ("Shows", "tvshows"),
+    ]) {
+        *id = sqlx::query_scalar("INSERT INTO libraries (name, type) VALUES ($1, $2) RETURNING id")
+            .bind(format!("{prefix}{name}"))
+            .bind(kind)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let [movies, _, tv] = libraries;
+    seed_core_plan_media(&mut tx, &libraries, &prefix).await;
+    let users = seed_plan_history(&mut tx, movies, &prefix).await;
+    let user = users[0];
+    let visible = vec![movies, tv];
+    let (series, season): (i64, i64) = sqlx::query_as(
+        "SELECT series_id, primary_version_id FROM media_entities
+         WHERE library_id = $1 AND type = 'Season' LIMIT 1",
+    )
+    .bind(tv)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "ANALYZE media_entities, media_presentations, media_versions,
+                 people, person_credits, user_item_data",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let btrees: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE schemaname = 'public'
+         AND tablename IN ('media_entities', 'user_item_data', 'person_credits')
+         AND indexdef LIKE '% USING btree %'",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+
+    // The single-connection pool captures only the SQL. Replay its bindings in
+    // the transaction that can see the fixtures, with normal planner settings.
+    macro_rules! check_page {
+        ($case:literal, $call:expr, [$($bind:expr),+ $(,)?], $rows:expr, $indexes:expr $(,)?) => {{
+            clear_search_statements(&capture).await;
+            $call.await.unwrap();
+            let statements: Vec<String> = sqlx::query_scalar(
+                "SELECT statement FROM pg_prepared_statements
+                 WHERE statement LIKE '%media_entities%'
+                   AND statement NOT LIKE '%pg_prepared_statements%'",
+            )
+            .fetch_all(&capture)
+            .await
+            .unwrap();
+            assert_eq!(statements.len(), 1, "{} SQL {statements:#?}", $case);
+            let explain = sqlx::AssertSqlSafe(format!(
+                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
+                statements[0]
+            ));
+            let plan = sqlx::query_scalar::<_, serde_json::Value>(explain)
+                $(.bind($bind))+
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            assert_core_page_plan($case, &plan, $rows, &btrees, $indexes);
+        }};
+    }
+
+    let page = ItemQuery {
+        collapse_media_versions: true,
+        skip_total_count: true,
+        limit: Some(20),
+        ..Default::default()
+    };
+    let latest = ItemQuery {
+        library_id: Some(movies),
+        item_types: Some(vec!["Movie".into()]),
+        sort_by: Some("DateCreated".into()),
+        sort_order: Some("Descending".into()),
+        ..page.clone()
+    };
+    check_page!(
+        "Home Latest",
+        items::query_items(&capture, &latest),
+        [movies, 0_i64, 20_i64],
+        20,
+        &[&[
+            "media_entities_library_type_created_idx",
+            "media_entities_catalog_type_created_idx",
+            "media_entities_catalog_created_idx",
+        ]],
+    );
+
+    // Items joins sort_user_data first and filters user_data with EXISTS.
+    // Only the dedicated Resume page also requires a non-null last_played_date,
+    // which makes the partial resume index eligible.
+    let resumable = ItemQuery {
+        user_id: Some(user),
+        library_ids: Some(visible.clone()),
+        is_resumable: Some(true),
+        sort_by: Some("DatePlayed".into()),
+        sort_order: Some("Descending".into()),
+        ..page.clone()
+    };
+    check_page!(
+        "Items IsResumable",
+        items::query_items(&capture, &resumable),
+        [user, &visible, user, 0_i64, 20_i64],
+        20,
+        &[
+            &["user_item_data_pkey"],
+            &["idx_media_entities_user_data_key"]
+        ],
+    );
+    check_page!(
+        "Home Resume",
+        playstate::get_resume_item_page(
+            &capture, user, &visible, None, None, None, None, false, 0, 20,
+        ),
+        [
+            user,
+            &visible,
+            None::<i64>,
+            None::<Vec<String>>,
+            None::<i32>,
+            None::<Vec<String>>,
+            false,
+            0_i64,
+            20_i64,
+        ],
+        20,
+        &[
+            &["idx_user_item_data_resume_page"],
+            &["idx_media_entities_user_data_key"],
+        ],
+    );
+
+    let credit_index: &[&[&str]] = &[&["person_credits_identity_library_idx"]];
+    let person_ids = vec![format!("{prefix}1024")];
+    let by_person = ItemQuery {
+        person_ids: Some(person_ids.clone()),
+        ..latest
+    };
+    check_page!(
+        "Items PersonIds",
+        items::query_items(&capture, &by_person),
+        [movies, &person_ids, movies, 0_i64, 20_i64],
+        1,
+        credit_index,
+    );
+
+    // /Persons searches names via matched_people, then hydrates the visible
+    // records for that page. The unfiltered taxonomy has no identity predicate.
+    let actor = "actor 1024";
+    let pattern = format!("%{actor}%");
+    let video_types: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
+    check_page!(
+        "/Persons search",
+        taxonomy::list_person_page(
+            &capture,
+            video_types,
+            &visible,
+            None,
+            None,
+            true,
+            None,
+            None,
+            false,
+            Some(actor),
+            false,
+            false,
+            0,
+            20,
+        ),
+        [
+            video_types,
+            &visible,
+            None::<Vec<String>>,
+            None::<i64>,
+            true,
+            None::<i32>,
+            None::<Vec<String>>,
+            false,
+            actor,
+            &pattern,
+            0_i64,
+            20_i64,
+        ],
+        1,
+        credit_index,
+    );
+    let names = vec![actor.to_string()];
+    check_page!(
+        "/Persons visible records",
+        people::get_by_names_in_libraries(&capture, &names, &visible, VisibilityPolicy::default()),
+        [&names, &visible, None::<i32>, None::<Vec<String>>, false],
+        1,
+        credit_index,
+    );
+    check_page!(
+        "Visible people page",
+        people::list_page_in_libraries(
+            &capture,
+            &visible,
+            VisibilityPolicy::default(),
+            Some(actor),
+            false,
+            false,
+            false,
+            0,
+            20,
+        ),
+        [&visible, actor, &pattern, 0_i64, 20_i64],
+        1,
+        credit_index,
+    );
+
+    let browse = ItemQuery {
+        library_ids: Some(visible.clone()),
+        sort_by: Some("ParentIndexNumber".into()),
+        ..page
+    };
+    let seasons = ItemQuery {
+        series_id: Some(series),
+        item_type: Some("Season".into()),
+        ..browse.clone()
+    };
+    check_page!(
+        "Show seasons",
+        items::query_items(&capture, &seasons),
+        [&visible, series, "Season", 0_i64, 20_i64],
+        2,
+        &[&["media_entities_series_idx"]],
+    );
+    let episodes = ItemQuery {
+        season_id: Some(season),
+        item_type: Some("Episode".into()),
+        ..browse
+    };
+    // SeasonId also matches episodes linked only by parent_id.
+    check_page!(
+        "Season episodes",
+        items::query_items(&capture, &episodes),
+        [&visible, season, season, "Episode", 0_i64, 20_i64],
+        10,
+        &[
+            &[
+                "media_entities_season_idx",
+                "media_entities_episode_season_created_idx"
+            ],
+            &["media_entities_parent_idx"],
+        ],
+    );
+
+    tx.rollback().await.unwrap();
+    // Other tests may have committed unrelated rows while this one ran.
+    let leftovers: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM libraries WHERE id = ANY($1)
+               UNION ALL SELECT 1 FROM media_entities WHERE library_id = ANY($1)
+               UNION ALL SELECT 1 FROM media_presentations WHERE library_id = ANY($1)
+               UNION ALL SELECT 1 FROM media_versions WHERE library_id = ANY($1)
+               UNION ALL SELECT 1 FROM person_credits WHERE library_id = ANY($1)
+               UNION ALL SELECT 1 FROM users WHERE id = ANY($2)
+               UNION ALL SELECT 1 FROM user_item_data WHERE user_id = ANY($2)
+               UNION ALL SELECT 1 FROM people WHERE identity_key LIKE $3
+           )"#,
+    )
+    .bind(&libraries[..])
+    .bind(&users)
+    .bind(format!("{prefix}%"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!leftovers, "rollback left rows for {prefix}");
 }
