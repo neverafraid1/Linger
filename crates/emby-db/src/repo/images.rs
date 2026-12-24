@@ -382,7 +382,7 @@ pub async fn get_media_version_image_target(
     }))
 }
 
-/// Fill only missing dimensions if the image still matches the inspected file.
+/// Replace an incomplete dimension pair if the image still matches the inspected file.
 pub async fn backfill_dimensions_if_missing(
     pool: &PgPool,
     image_id: i64,
@@ -395,7 +395,7 @@ pub async fn backfill_dimensions_if_missing(
         return Ok(false);
     }
     let result = sqlx::query(
-        r#"UPDATE images SET width = COALESCE(width, $4), height = COALESCE(height, $5)
+        r#"UPDATE images SET width = $4, height = $5
            WHERE id = $1 AND tag = $2 AND path = $3 AND (width IS NULL OR height IS NULL)"#,
     )
     .bind(image_id)

@@ -34,6 +34,8 @@ const SESSION_CAPABILITY_CACHE_LIMIT: usize = 4096;
 const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
 pub(crate) const DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT: usize = 16_384;
 const RENDERED_IMAGE_DISK_WRITE_CONCURRENCY: usize = 8;
+// Includes both active writers and renders waiting for a writer.
+const RENDERED_IMAGE_DISK_WRITE_QUEUE_LIMIT: usize = 16;
 
 /// A small, bounded set of image decode lanes with newest-first dispatch per
 /// user and round-robin fairness between users. This keeps a fast scroll
@@ -220,7 +222,9 @@ pub(crate) struct CachedRenderedImage {
 
 #[derive(Debug, Clone)]
 pub(crate) enum SharedRenderError {
-    NotFound,
+    NotFound {
+        source_path: Option<std::path::PathBuf>,
+    },
     InvalidData(String),
     Unavailable {
         kind: std::io::ErrorKind,
@@ -420,7 +424,8 @@ enum InflightPhase {
     Queued { waiters: usize },
     Running,
     CancelledBeforeStart,
-    Completed,
+    Succeeded,
+    Failed,
 }
 
 pub(crate) struct InflightRenderJob {
@@ -444,8 +449,9 @@ impl InflightRenderJob {
                 *waiters += 1;
                 true
             }
-            InflightPhase::Running | InflightPhase::Completed => true,
-            InflightPhase::CancelledBeforeStart => false,
+            InflightPhase::Running | InflightPhase::Succeeded => true,
+            // A retry can arrive before the failed task drops its entry guard.
+            InflightPhase::CancelledBeforeStart | InflightPhase::Failed => false,
         }
     }
 
@@ -472,10 +478,17 @@ impl InflightRenderJob {
 
     pub(crate) fn finish(&self, outcome: Result<CachedRenderedImage, SharedRenderError>) {
         let mut phase = lock_unpoisoned(&self.phase);
-        if matches!(*phase, InflightPhase::Completed) {
+        if !matches!(
+            *phase,
+            InflightPhase::Queued { .. } | InflightPhase::Running
+        ) {
             return;
         }
-        *phase = InflightPhase::Completed;
+        *phase = if outcome.is_ok() {
+            InflightPhase::Succeeded
+        } else {
+            InflightPhase::Failed
+        };
         self.result_tx.send_replace(Some(outcome));
     }
 
@@ -535,7 +548,7 @@ impl Drop for InflightEntryGuard {
             *phase,
             InflightPhase::Queued { .. } | InflightPhase::Running
         ) {
-            *phase = InflightPhase::Completed;
+            *phase = InflightPhase::Failed;
             let error = SharedRenderError::Failed("Image render task aborted".into());
             self.job.result_tx.send_replace(Some(Err(error)));
         }
@@ -574,7 +587,7 @@ impl InflightRenderJoin {
             if job.try_join() {
                 break (job, None);
             }
-            // The last waiter has cancelled but may still be removing this job.
+            // Cancellation or failure may still be removing this job.
             map.remove_if(&key, |_, existing| Arc::ptr_eq(existing, &job));
         };
         let waiter = InflightWaiterGuard {
@@ -938,6 +951,7 @@ pub struct ApiState {
     image_dimension_cache: Arc<ImageDimensionCache>,
     inflight_renders: Arc<DashMap<String, Arc<InflightRenderJob>>>,
     rendered_image_disk_write_semaphore: Arc<tokio::sync::Semaphore>,
+    rendered_image_disk_write_queue_semaphore: Arc<tokio::sync::Semaphore>,
     /// Collapses concurrent expensive shared media-read cache misses, such as
     /// the title-prefix index built during a burst of client logins.
     media_read_cache_locks: Arc<KeyedAsyncLocks<String>>,
@@ -1031,6 +1045,9 @@ impl ApiState {
             inflight_renders: Arc::new(DashMap::new()),
             rendered_image_disk_write_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 RENDERED_IMAGE_DISK_WRITE_CONCURRENCY,
+            )),
+            rendered_image_disk_write_queue_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                RENDERED_IMAGE_DISK_WRITE_QUEUE_LIMIT,
             )),
             media_read_cache_locks: Arc::new(KeyedAsyncLocks::default()),
             media_extraction_locks: Arc::new(KeyedAsyncLocks::default()),
@@ -1233,6 +1250,24 @@ impl ApiState {
         canonical_key: String,
     ) -> InflightRenderJoin {
         InflightRenderJoin::join_or_start(&self.inflight_renders, canonical_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight_render_queued_waiters(&self, key: &str) -> Option<usize> {
+        let job = self.inflight_renders.get(key)?.clone();
+        Some(match *lock_unpoisoned(&job.phase) {
+            InflightPhase::Queued { waiters } => waiters,
+            _ => 0,
+        })
+    }
+
+    pub(crate) fn try_acquire_rendered_image_disk_write_queue_permit(
+        &self,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.rendered_image_disk_write_queue_semaphore
+            .clone()
+            .try_acquire_owned()
+            .ok()
     }
 
     pub(crate) async fn acquire_rendered_image_disk_write_permit(

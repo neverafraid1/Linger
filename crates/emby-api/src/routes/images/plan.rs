@@ -1,12 +1,13 @@
 //! Resolve the representation before opening or decoding the source image.
 
-use super::{ImageQuery, format_from_content_type, quoted_etag, stable_tag};
+use super::{ImageQuery, format_from_content_type, quoted_etag};
 use crate::middleware::etag::if_none_match_matches;
 use axum::{
     body::Body,
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
+use sha2::{Digest, Sha256};
 
 pub(super) const IMAGE_CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 pub(super) const IMAGE_CACHE_CONTROL_REVALIDATE: &str = "public, max-age=0, must-revalidate";
@@ -153,6 +154,10 @@ pub(super) fn plan_render(
     })
 }
 
+fn sha256_prefix_16(input: &str) -> String {
+    hex::encode(&Sha256::digest(input.as_bytes())[..8])
+}
+
 pub(super) fn canonical_v2_cache_key(source_tag: &str, plan: RenderPlan) -> Option<String> {
     let (geometry, format, jpeg_quality) = match plan {
         RenderPlan::Original => return None,
@@ -172,7 +177,7 @@ pub(super) fn canonical_v2_cache_key(source_tag: &str, plan: RenderPlan) -> Opti
         Some(ResizeGeometry::Fit { width, height }) => ("fit", width, height),
         Some(ResizeGeometry::Fill { width, height }) => ("fill", width, height),
     };
-    let source_key = stable_tag(source_tag);
+    let source_key = sha256_prefix_16(source_tag);
     let q = jpeg_quality.unwrap_or(0);
     let ext = format.extension();
     Some(format!(
@@ -182,21 +187,21 @@ pub(super) fn canonical_v2_cache_key(source_tag: &str, plan: RenderPlan) -> Opti
 
 pub(super) fn canonical_placeholder_v2_cache_key(source_tag: &str, plan: RenderPlan) -> String {
     canonical_v2_cache_key(source_tag, plan)
-        .unwrap_or_else(|| format!("v2_{}_orig_0x0_q0.png", stable_tag(source_tag)))
+        .unwrap_or_else(|| format!("v2_{}_orig_0x0_q0.png", sha256_prefix_16(source_tag)))
 }
 
 pub(super) fn effective_etag_tag(source_tag: &str, plan: RenderPlan) -> String {
     match canonical_v2_cache_key(source_tag, plan) {
         None => source_tag.to_owned(),
-        Some(key) => format!("{source_tag}-{}", stable_tag(&key)),
+        Some(key) => format!("{source_tag}-{}", sha256_prefix_16(&key)),
     }
 }
 
-pub(super) fn image_cache_control(
-    requested_tag: Option<&str>,
+pub(super) fn image_cache_control_for_query(
+    q: &ImageQuery,
     current_source_tag: &str,
 ) -> &'static str {
-    if !current_source_tag.is_empty() && requested_tag.map(str::trim) == Some(current_source_tag) {
+    if q.matches_current_tag(current_source_tag) {
         IMAGE_CACHE_CONTROL_IMMUTABLE
     } else {
         IMAGE_CACHE_CONTROL_REVALIDATE
@@ -355,7 +360,8 @@ mod tests {
     #[test]
     fn canonical_v2_key_and_etag_collapse_equivalents_and_separate_variants() {
         let tag = "tag1";
-        let key = stable_tag(tag);
+        let key = "75e8dafb2eb89a1d";
+        assert_eq!(sha256_prefix_16(tag), key);
         let source = Some((400, 200));
         let cache_key = |plan| canonical_v2_cache_key(tag, plan).unwrap();
         let etag = |plan| effective_etag_tag(tag, plan);
@@ -378,7 +384,7 @@ mod tests {
             let expected = format!("v2_{key}_fit_200x100_q0.png");
             assert_eq!(cache_key(resized), expected);
             assert_eq!(canonical_placeholder_v2_cache_key(tag, resized), expected);
-            assert_eq!(etag(resized), format!("{tag}-{}", stable_tag(&expected)));
+            assert_eq!(etag(resized), "tag1-9e38d0f5a84a1329");
         }
         let fit = plan(source, "image/png", "width=100").unwrap();
         let fill = plan(source, "image/png", "width=100&height=50").unwrap();
@@ -391,20 +397,24 @@ mod tests {
 
     #[test]
     fn cache_control_and_rfc9110_weak_etag_304() {
+        let query = |tag: Option<&str>| ImageQuery {
+            tag: tag.map(str::to_owned),
+            ..Default::default()
+        };
         for tag in ["tag1", " tag1 "] {
             assert_eq!(
-                image_cache_control(Some(tag), "tag1"),
+                image_cache_control_for_query(&query(Some(tag)), "tag1"),
                 IMAGE_CACHE_CONTROL_IMMUTABLE
             );
         }
         for tag in [None, Some("old")] {
             assert_eq!(
-                image_cache_control(tag, "tag1"),
+                image_cache_control_for_query(&query(tag), "tag1"),
                 IMAGE_CACHE_CONTROL_REVALIDATE
             );
         }
         assert_eq!(
-            image_cache_control(Some(""), ""),
+            image_cache_control_for_query(&query(Some("")), ""),
             IMAGE_CACHE_CONTROL_REVALIDATE
         );
 

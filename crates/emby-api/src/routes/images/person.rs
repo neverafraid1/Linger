@@ -163,15 +163,10 @@ impl RemotePortrait {
         }))
     }
 
-    /// Return the published content tag, or None if a newer portrait won.
-    async fn publish(
-        &self,
-        state: &ApiState,
-        bytes: &[u8],
-        mime: &str,
-    ) -> AppResult<Option<String>> {
+    /// Return false if a newer portrait won and the caller must reload it.
+    async fn publish(&self, state: &ApiState, bytes: &[u8], mime: &str) -> AppResult<bool> {
         let Some(identity_key) = self.identity_key.as_deref() else {
-            return Ok(Some(self.cache_tag()));
+            return Ok(true);
         };
         let format = format_from_content_type(mime).unwrap_or_else(|| infer_image_format(bytes));
         let stored = emby_metadata::images::store_image_blob(
@@ -197,13 +192,13 @@ impl RemotePortrait {
                 if let Some(old_path) = previous.filter(|old| old != &path) {
                     remove_unreferenced_image_paths(state, &[old_path]).await;
                 }
-                Ok(Some(stored.tag))
+                Ok(true)
             }
             ConditionalLocalImageUpdate::Stale => {
                 // Shared blobs are reclaimed by the pruner after its grace
                 // period. Never unlink a path another writer may be adopting.
                 remove_unreferenced_image_paths(state, &[path]).await;
-                Ok(None)
+                Ok(false)
             }
         }
     }
@@ -219,30 +214,38 @@ async fn serve_remote_portrait(
     request_headers: &HeaderMap,
 ) -> AppResult<Option<Response>> {
     let tag = remote.cache_tag();
-    let cache_control = image_cache_control(q.tag.as_deref(), &tag);
+    let cache_control = image_cache_control_for_query(q, &tag);
     let transform = query_has_dimension_bounds(q) || q.format.is_some() || q.quality.is_some();
     let needs_bytes = include_body || transform;
     if !transform
+        && remote.image_path.is_none()
+        && remote.primary_image_tag.is_some()
         && let Some(response) =
             not_modified_image_response_with_cache_control(request_headers, &tag, cache_control)
     {
         return Ok(Some(response));
     }
 
-    let download_lock =
-        needs_bytes.then(|| state.remote_image_download_lock(remote_person_download_key(remote)));
-    let (_download_guard, waited) = match download_lock.as_ref() {
-        None => (None, false),
-        Some(lock) => match lock.try_lock() {
-            Ok(guard) => (Some(guard), false),
-            Err(_) => (Some(lock.lock().await), true),
-        },
+    let download_guard = if needs_bytes {
+        let download_lock = state.remote_image_download_lock(remote_person_download_key(remote));
+        let guard = download_lock.lock_owned().await;
+        // Another request may have finished before we reached the lock, even
+        // restoring a shared blob without changing any of the database fields.
+        if !remote.is_current(state).await? {
+            return Ok(None);
+        }
+        if let Some(path) = remote.image_path.as_deref()
+            && matches!(
+                probe_local_file(FsPath::new(path)).await,
+                LocalFileProbe::File(_)
+            )
+        {
+            return Ok(None);
+        }
+        Some(guard)
+    } else {
+        None
     };
-    // A preceding download publishes under the content tag. Its waiter must
-    // reload that local portrait before looking up the old remote tag again.
-    if waited && !remote.is_current(state).await? {
-        return Ok(None);
-    }
 
     let download_permit = state.acquire_remote_image_download_permit().await?;
     let method = if needs_bytes {
@@ -265,31 +268,31 @@ async fn serve_remote_portrait(
         AppError::plain_text_status(502, "Invalid remote image")
     })?;
 
-    // Use the same signature-based MIME as the published local blob.
+    // Fresh bytes retain their content identity even when publication fails.
+    let content_tag = emby_metadata::images::image_content_tag(&bytes);
     let mime = format_to_mime(infer_image_format(&bytes));
-    let tag = match remote.publish(state, &bytes, mime).await {
-        Ok(Some(content_tag)) => content_tag,
-        Ok(None) => return Ok(None),
+    match remote.publish(state, &bytes, mime).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
         Err(error) => {
             tracing::warn!(person = ?remote.identity_key, %error, "Cannot cache remote portrait");
-            tag
         }
-    };
+    }
     let dims = positive_dimensions(width, height);
     if let Some(dims) = dims {
-        state.cache_image_dimensions(tag.clone(), dims);
+        state.cache_image_dimensions(content_tag.clone(), dims);
     }
-    drop(_download_guard);
+    drop(download_guard);
 
     let plan = plan_render(dims, mime, q).unwrap_or(RenderPlan::Original);
-    let etag_tag = effective_etag_tag(&tag, plan);
-    let cache_control = image_cache_control(q.tag.as_deref(), &tag);
+    let etag_tag = effective_etag_tag(&content_tag, plan);
+    let cache_control = image_cache_control_for_query(q, &content_tag);
     if let Some(response) =
         not_modified_image_response_with_cache_control(request_headers, &etag_tag, cache_control)
     {
         return Ok(Some(response));
     }
-    let Some(key) = canonical_v2_cache_key(&tag, plan) else {
+    let Some(key) = canonical_v2_cache_key(&content_tag, plan) else {
         return Ok(Some(image_bytes_response(
             Bytes::from(bytes),
             mime,
@@ -304,6 +307,7 @@ async fn serve_remote_portrait(
         key,
         plan.output_mime(mime),
         include_body,
+        None,
         move || render_bytes_with_plan(bytes, mime, plan),
     )
     .await;

@@ -134,6 +134,7 @@ async fn cached_jpeg(state: &ApiState, key: &str) -> CachedRenderedImage {
         key.to_owned(),
         "image/jpeg",
         true,
+        None,
         || panic!("cache hit must not start a second render"),
     )
     .await
@@ -142,6 +143,58 @@ async fn cached_jpeg(state: &ApiState, key: &str) -> CachedRenderedImage {
         panic!("GET must return bytes");
     };
     image
+}
+
+#[tokio::test]
+async fn render_leader_rechecks_memory_before_waiting_for_a_permit() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    state.set_image_render_concurrency(1);
+    let _permit = state.acquire_image_render_permit().await.unwrap();
+    let key = canonical_v2_cache_key("published", jpeg_plan(16, 16, 8)).unwrap();
+    let request = cached_jpeg(&state, &key);
+    tokio::pin!(request);
+    // The initial RAM lookup missed. On this single-threaded runtime the
+    // spawned leader cannot run until we yield back to the executor.
+    assert!(futures_util::poll!(request.as_mut()).is_pending());
+    let cached = CachedRenderedImage {
+        bytes: test_jpeg(8, 8).into(),
+        mime: "image/jpeg",
+    };
+    assert!(state.insert_cached_rendered_image(key.clone(), cached.clone()));
+    let hit = timeout(Duration::from_secs(5), request).await.unwrap();
+    assert_eq!(hit.bytes.as_ptr(), cached.bytes.as_ptr());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rendered_cache_lookup_errors_preserve_the_failure_for_head_and_get() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    let key = canonical_v2_cache_key("blocked", jpeg_plan(16, 16, 8)).unwrap();
+    tokio::fs::write(root.path().join("images"), b"not a directory")
+        .await
+        .unwrap();
+    for include_body in [false, true] {
+        let result = render_or_fetch_cached_variant(
+            &state,
+            Uuid::nil(),
+            key.clone(),
+            "image/jpeg",
+            include_body,
+            None,
+            || panic!("a storage failure must not start a render"),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SharedRenderError::Unavailable {
+                kind: std::io::ErrorKind::NotADirectory,
+                ..
+            })
+        ));
+        assert!(state.get_cached_rendered_image(&key).is_none());
+    }
 }
 
 #[tokio::test]
@@ -163,6 +216,7 @@ async fn cancelled_request_keeps_permit_until_blocking_render_finishes() {
             key,
             "image/jpeg",
             true,
+            None,
             move || {
                 started.send(()).unwrap();
                 paused.blocking_recv().unwrap();
@@ -214,6 +268,7 @@ async fn cancelled_render_publishes_to_memory_lru_and_disk_for_returning_scroll(
             request_key,
             "image/jpeg",
             true,
+            Some(poster.clone()),
             move || {
                 started.send(()).unwrap();
                 paused.blocking_recv().unwrap();
@@ -266,6 +321,7 @@ async fn oversized_variant_stays_shared_during_disk_write_and_skips_memory_lru()
             key.clone(),
             "image/jpeg",
             true,
+            None,
             || Ok((vec![42; 600 * 1024], "image/jpeg")),
         ),
     )
@@ -291,6 +347,7 @@ async fn oversized_variant_stays_shared_during_disk_write_and_skips_memory_lru()
         key.clone(),
         "image/jpeg",
         false,
+        None,
         || panic!("HEAD must use metadata"),
     )
     .await
@@ -304,6 +361,48 @@ async fn oversized_variant_stays_shared_during_disk_write_and_skips_memory_lru()
     ));
     assert_eq!(cached_jpeg(&fresh, &key).await, first);
     assert!(fresh.get_cached_rendered_image(&key).is_none());
+}
+
+#[tokio::test]
+async fn saturated_disk_queue_publishes_the_render_and_releases_the_job() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    let key = canonical_v2_cache_key("saturated", jpeg_plan(16, 16, 8)).unwrap();
+    let path = rendered_image_cache_path(&state, &key);
+    let _permits: Vec<_> = (0..16)
+        .map(|_| {
+            state
+                .try_acquire_rendered_image_disk_write_queue_permit()
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        state
+            .try_acquire_rendered_image_disk_write_queue_permit()
+            .is_none()
+    );
+
+    let hit = timeout(
+        Duration::from_secs(5),
+        render_or_fetch_cached_variant(
+            &state,
+            Uuid::nil(),
+            key.clone(),
+            "image/jpeg",
+            true,
+            None,
+            || Ok((test_jpeg(8, 8), "image/jpeg")),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let CachedVariantHit::Bytes(rendered) = hit else {
+        panic!("GET must return the rendered bytes");
+    };
+    assert_eq!(state.get_cached_rendered_image(&key), Some(rendered));
+    assert_eq!(state.inflight_render_queued_waiters(&key), None);
+    assert!(!tokio::fs::try_exists(path).await.unwrap());
 }
 
 #[test]
@@ -444,6 +543,99 @@ fn stored_poster(path: &FsPath) -> ImageRow {
 }
 
 #[tokio::test]
+async fn missing_render_leader_allows_another_owner_to_retry_its_valid_source() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    let bytes = test_jpeg(32, 48);
+    let valid_path = root.path().join("valid.jpg");
+    tokio::fs::write(&valid_path, &bytes).await.unwrap();
+    let missing = ImageRow {
+        tag: emby_metadata::images::image_content_tag(&bytes),
+        width: Some(32),
+        height: Some(48),
+        ..stored_poster(&root.path().join("missing.jpg"))
+    };
+    let valid = ImageRow {
+        id: 3,
+        item_id: 4,
+        path: valid_path.to_string_lossy().into_owned(),
+        ..missing.clone()
+    };
+    let q = ImageQuery {
+        max_width: Some(16),
+        ..Default::default()
+    };
+    let headers = HeaderMap::new();
+    let key = canonical_v2_cache_key(&missing.tag, jpeg_plan(32, 48, 16)).unwrap();
+
+    // Hold the only render slot until the missing owner leads and both
+    // requests are waiting on that exact job.
+    state.set_image_render_concurrency(1);
+    let permit = state.acquire_image_render_permit().await.unwrap();
+    let wait_for = async |count| {
+        while state.inflight_render_queued_waiters(&key) != Some(count) {
+            tokio::task::yield_now().await;
+        }
+    };
+    let (leader, follower, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            serve_stored_image_row(&state, Uuid::nil(), &missing, &q, &headers, true),
+            async {
+                wait_for(1).await;
+                serve_stored_image_row(&state, Uuid::nil(), &valid, &q, &headers, true).await
+            },
+            async {
+                wait_for(2).await;
+                drop(permit);
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(leader, StoredImageOutcome::Missing));
+    let StoredImageOutcome::Served(response) = follower else {
+        panic!("the follower's row must be retained");
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        image::load_from_memory(&bytes).unwrap().dimensions(),
+        (16, 24)
+    );
+    let disk_path = rendered_image_cache_path(&state, &key);
+    assert_eq!(bytes, published_bytes(&disk_path).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_regular_sources_are_missing_even_with_a_stored_size() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    let socket = root.path().join("image.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    for path in [root.path(), socket.as_path(), FsPath::new("/dev/null")] {
+        let row = ImageRow {
+            size: Some(100),
+            ..stored_poster(path)
+        };
+        let outcome = serve_stored_image_row(
+            &state,
+            Uuid::nil(),
+            &row,
+            &ImageQuery::default(),
+            &HeaderMap::new(),
+            true,
+        )
+        .await;
+        assert!(matches!(outcome, StoredImageOutcome::Missing));
+        let error = read_image_source_for_render_blocking(path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+}
+
+#[tokio::test]
 async fn stored_image_uses_disk_then_memory_and_original_304_without_source() {
     let root = tempfile::tempdir().unwrap();
     let state = render_test_state(root.path());
@@ -508,6 +700,35 @@ async fn stored_image_uses_disk_then_memory_and_original_304_without_source() {
 }
 
 #[tokio::test]
+async fn truncated_webp_header_returns_render_failure_and_retains_the_row() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    let path = root.path().join("truncated.webp");
+    tokio::fs::write(&path, b"RIFF\x20\x00\x00\x00WEBPVP8 ")
+        .await
+        .unwrap();
+    let row = ImageRow {
+        format: Some("webp".into()),
+        ..stored_poster(&path)
+    };
+    let q = ImageQuery {
+        max_width: Some(100),
+        ..Default::default()
+    };
+    let outcome =
+        serve_stored_image_row(&state, Uuid::nil(), &row, &q, &HeaderMap::new(), true).await;
+    let StoredImageOutcome::Served(response) = outcome else {
+        panic!("a truncated header must not trigger cleanup");
+    };
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(body, "Failed to render image");
+    assert!(state.cached_image_dimensions(&row.tag).is_none());
+}
+
+#[tokio::test]
 async fn legacy_header_errors_preserve_corrupt_and_unavailable_references() {
     let root = tempfile::tempdir().unwrap();
     let state = render_test_state(root.path());
@@ -546,9 +767,11 @@ async fn failed_renders_are_classified_and_never_cached() {
     let root = tempfile::tempdir().unwrap();
     let state = render_test_state(root.path());
     let key = canonical_v2_cache_key("fault", jpeg_plan(200, 300, 100)).unwrap();
+    let source = root.path().join("fault.jpg");
     for kind in [
         ErrorKind::NotFound,
         ErrorKind::InvalidData,
+        ErrorKind::UnexpectedEof,
         ErrorKind::Other,
         ErrorKind::PermissionDenied,
     ] {
@@ -558,12 +781,16 @@ async fn failed_renders_are_classified_and_never_cached() {
             key.clone(),
             "image/jpeg",
             true,
+            Some(source.clone()),
             move || Err(image::ImageError::IoError(kind.into())),
         )
         .await
         .unwrap_err();
         match kind {
-            ErrorKind::NotFound => assert!(matches!(error, SharedRenderError::NotFound)),
+            ErrorKind::NotFound => assert!(matches!(
+                error,
+                SharedRenderError::NotFound { source_path: Some(path) } if path == source
+            )),
             ErrorKind::PermissionDenied => {
                 assert!(matches!(
                     error,
@@ -717,18 +944,25 @@ fn image_query_accepts_emby_case_insensitive_parameter_spellings() {
 }
 
 #[test]
-fn path_tag_is_trimmed_and_never_overrides_a_query_tag() {
-    let apply = |q: ImageQuery, tag: &str| {
-        q.with_path_options(tag.into(), "jpg".into(), "100".into(), "0".into())
-            .tag
-    };
-    assert_eq!(apply(ImageQuery::default(), "  "), None);
-    assert_eq!(
-        apply(ImageQuery::default(), " abc ").as_deref(),
-        Some("abc")
-    );
-    let q = serde_urlencoded::from_str("tag=query").unwrap();
-    assert_eq!(apply(q, "path").as_deref(), Some("query"));
+fn path_and_query_tags_must_all_match_for_immutable_caching() {
+    for (path, query, expected) in [
+        ("current", "tag=old", IMAGE_CACHE_CONTROL_REVALIDATE),
+        ("old", "tag=current", IMAGE_CACHE_CONTROL_REVALIDATE),
+        (" current ", "tag=current", IMAGE_CACHE_CONTROL_IMMUTABLE),
+        (" current ", "", IMAGE_CACHE_CONTROL_IMMUTABLE),
+        ("  ", "tag=current", IMAGE_CACHE_CONTROL_IMMUTABLE),
+        ("  ", "", IMAGE_CACHE_CONTROL_REVALIDATE),
+    ] {
+        let q: ImageQuery = serde_urlencoded::from_str(query).unwrap();
+        let query_tag = q.tag.clone();
+        let q = q.with_path_options(path.into(), "jpg".into(), "100".into(), "0".into());
+        assert_eq!(q.tag, query_tag);
+        assert_eq!(
+            q.path_tag.as_deref(),
+            Some(path.trim()).filter(|s| !s.is_empty())
+        );
+        assert_eq!(image_cache_control_for_query(&q, "current"), expected);
+    }
 }
 
 #[test]

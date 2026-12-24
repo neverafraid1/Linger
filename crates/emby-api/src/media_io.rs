@@ -106,6 +106,13 @@ pub(crate) fn image_unavailable_response(
         .into_response()
 }
 
+pub(crate) fn is_image_data_error(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof | ErrorKind::Other
+    )
+}
+
 /// Map an `image::ImageError` during on-demand rendering without disguising
 /// transient storage errors or worker failures as `404 Not Found`.
 pub(crate) fn image_render_error_response(path: &str, error: image::ImageError) -> Response {
@@ -113,9 +120,7 @@ pub(crate) fn image_render_error_response(path: &str, error: image::ImageError) 
         image::ImageError::IoError(io_error) if io_error.kind() == ErrorKind::NotFound => {
             (StatusCode::NOT_FOUND, "Image not found").into_response()
         }
-        image::ImageError::IoError(io_error)
-            if matches!(io_error.kind(), ErrorKind::InvalidData | ErrorKind::Other) =>
-        {
+        image::ImageError::IoError(io_error) if is_image_data_error(io_error.kind()) => {
             tracing::warn!(path, kind = ?io_error.kind(), error = %io_error, "Cannot render stored image");
             (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image").into_response()
         }

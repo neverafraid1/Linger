@@ -148,8 +148,11 @@ pub async fn visible_library_ids(state: &AppState, user_id: Uuid) -> AppResult<V
     }
 
     if user_id.is_nil() {
+        let epoch = state.visible_library_ids_epoch();
         let ids = emby_db::repo::libraries::list_ids(&state.db).await?;
-        state.cache_visible_library_ids(user_id, ids.clone()).await;
+        state
+            .cache_visible_library_ids_if_current(user_id, ids.clone(), epoch)
+            .await;
         return Ok(ids);
     }
 
@@ -166,34 +169,24 @@ async fn visible_library_ids_with_policy(
         return Ok(library_ids);
     }
 
-    let all_ids = emby_db::repo::libraries::list_ids(&state.db).await?;
-
-    if policy
+    let epoch = state.visible_library_ids_epoch();
+    let mut ids = emby_db::repo::libraries::list_ids(&state.db).await?;
+    let is_admin = policy
         .get("IsAdministrator")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        state
-            .cache_visible_library_ids(user_id, all_ids.clone())
-            .await;
-        return Ok(all_ids);
-    }
-
+        .unwrap_or(false);
     let enable_all = policy
         .get("EnableAllFolders")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let enabled: std::collections::HashSet<i64> =
-        policy_ids(policy, "EnabledFolders").into_iter().collect();
-
-    let library_ids: Vec<i64> = all_ids
-        .into_iter()
-        .filter(|id| enable_all || enabled.contains(id))
-        .collect();
+    if !is_admin && !enable_all {
+        let enabled: HashSet<i64> = policy_ids(policy, "EnabledFolders").into_iter().collect();
+        ids.retain(|id| enabled.contains(id));
+    }
     state
-        .cache_visible_library_ids(user_id, library_ids.clone())
+        .cache_visible_library_ids_if_current(user_id, ids.clone(), epoch)
         .await;
-    Ok(library_ids)
+    Ok(ids)
 }
 
 pub async fn can_access_library(

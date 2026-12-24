@@ -447,6 +447,7 @@ pub struct AppState {
 
     /// 用户可见媒体库缓存: user_id -> library ids
     pub visible_library_ids: Arc<DashMap<Uuid, Vec<i64>>>,
+    visible_library_ids_epoch: Arc<AtomicU64>,
 
     /// UserPolicy changes far less often than media browse requests. Keeping
     /// its JSON available avoids separately loading the same user for library
@@ -631,6 +632,7 @@ impl AppState {
             session_local_expiry: Arc::new(DashMap::new()),
             device_disabled: Arc::new(DashMap::new()),
             visible_library_ids: Arc::new(DashMap::new()),
+            visible_library_ids_epoch: Arc::new(AtomicU64::new(0)),
             user_policies: Arc::new(DashMap::new()),
             media_resource_kinds: Arc::new(DashMap::new()),
             item_detail_local_cache: Arc::default(),
@@ -1102,7 +1104,7 @@ impl AppState {
         self.device_disabled.clear();
         self.user_policies.clear();
         self.media_resource_kinds.clear();
-        self.visible_library_ids.clear();
+        self.clear_local_visible_library_ids();
         self.clear_local_media_read_cache();
         // The full prefix sweep also removes the Redis invalidation indexes.
         if let Some(redis) = &self.redis {
@@ -1148,6 +1150,16 @@ impl AppState {
         }
     }
 
+    fn clear_local_visible_library_ids(&self) {
+        self.visible_library_ids_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        self.visible_library_ids.clear();
+    }
+
+    pub fn visible_library_ids_epoch(&self) -> u64 {
+        self.visible_library_ids_epoch.load(Ordering::Acquire)
+    }
+
     pub async fn cached_visible_library_ids(&self, user_id: Uuid) -> Option<Vec<i64>> {
         if let Some(redis) = &self.redis {
             return redis
@@ -1175,6 +1187,27 @@ impl AppState {
             return;
         }
         self.visible_library_ids.insert(user_id, library_ids);
+    }
+
+    pub async fn cache_visible_library_ids_if_current(
+        &self,
+        user_id: Uuid,
+        library_ids: Vec<i64>,
+        expected_epoch: u64,
+    ) {
+        if self.visible_library_ids_epoch() != expected_epoch {
+            return;
+        }
+        self.cache_visible_library_ids(user_id, library_ids).await;
+        // Invalidation can race either the local insert or the Redis write.
+        if self.visible_library_ids_epoch() != expected_epoch {
+            self.visible_library_ids.remove(&user_id);
+            if let Some(redis) = &self.redis {
+                let _ = redis
+                    .delete_critical(&format!("visible-libraries:{user_id}"))
+                    .await;
+            }
+        }
     }
 
     /// Gets a current UserPolicy snapshot. When Redis is configured it is the
@@ -1208,7 +1241,7 @@ impl AppState {
     }
 
     pub async fn invalidate_all_visible_library_ids(&self) {
-        self.visible_library_ids.clear();
+        self.clear_local_visible_library_ids();
         if let Some(redis) = &self.redis {
             let _ = redis
                 .delete_indexed_members_critical("visible-library-keys", &[])
@@ -1861,6 +1894,34 @@ mod tests {
         };
         let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(4);
         super::AppState::new(pool, config, fs_tx, None).0
+    }
+
+    #[tokio::test]
+    async fn visible_library_ids_reject_fills_started_before_invalidation() {
+        let state = test_state();
+        let reader = state.clone();
+        let user_id = Uuid::nil();
+        let epoch = reader.visible_library_ids_epoch();
+        state.invalidate_all_visible_library_ids().await;
+        reader
+            .cache_visible_library_ids_if_current(user_id, vec![10], epoch)
+            .await;
+        assert_eq!(state.cached_visible_library_ids(user_id).await, None);
+
+        let current = reader.visible_library_ids_epoch();
+        reader
+            .cache_visible_library_ids_if_current(user_id, vec![20], current)
+            .await;
+        assert_eq!(
+            state.cached_visible_library_ids(user_id).await,
+            Some(vec![20])
+        );
+
+        state.invalidate_all_caches().await.unwrap();
+        reader
+            .cache_visible_library_ids_if_current(user_id, vec![20], current)
+            .await;
+        assert_eq!(state.cached_visible_library_ids(user_id).await, None);
     }
 
     #[tokio::test]

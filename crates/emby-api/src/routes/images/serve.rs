@@ -1,5 +1,7 @@
 use super::*;
-use crate::media_io::{LocalFileProbe, image_unavailable_response, probe_local_file};
+use crate::media_io::{
+    LocalFileProbe, image_unavailable_response, is_image_data_error, probe_local_file,
+};
 use crate::state::SharedRenderError;
 use emby_core::state::MediaResourceKind;
 use emby_db::models::ImageRow;
@@ -393,18 +395,19 @@ impl ItemImageRequest<'_> {
             index,
         )
         .await?;
-        if let Some(img) = row {
-            if let Some(response) = self.serve_row(owner.storage_type, &img).await {
-                return Ok(response);
-            }
-        } else if kind == MediaResourceKind::Library {
+        if let Some(img) = row
+            && let Some(response) = self.serve_row(owner.storage_type, &img).await
+        {
+            return Ok(response);
+        }
+        if owner.storage_type == "Library" {
             if index != 0 || !image_type.eq_ignore_ascii_case("Primary") {
                 return Ok(missing_image_response(id, image_type, self.include_body));
             }
             return Ok(fallback_library_image_response(
                 self.state,
                 self.user_id,
-                item_id,
+                owner.storage_id,
                 self.include_body,
                 self.q,
                 self.request_headers,
@@ -565,7 +568,7 @@ impl ImageFile<'_> {
             image::ImageError::IoError(error) if error.kind() == ErrorKind::NotFound => {
                 LocalImageOutcome::Missing
             }
-            image::ImageError::IoError(error) if error.kind() != ErrorKind::InvalidData => {
+            image::ImageError::IoError(error) if !is_image_data_error(error.kind()) => {
                 match self.row {
                     Some(row) => LocalImageOutcome::Served(image_unavailable_response(
                         &row.path,
@@ -596,7 +599,7 @@ impl ImageFile<'_> {
         };
         let plan = plan_render(dims, self.mime, q).unwrap_or(RenderPlan::Original);
         let etag_tag = effective_etag_tag(self.tag, plan);
-        let cache_control = image_cache_control(q.tag.as_deref(), self.tag);
+        let cache_control = image_cache_control_for_query(q, self.tag);
         if let Some(response) = not_modified_image_response_with_cache_control(
             request_headers,
             &etag_tag,
@@ -608,35 +611,75 @@ impl ImageFile<'_> {
         let Some(key) = canonical_v2_cache_key(self.tag, plan) else {
             return self.original(&etag_tag, cache_control, include_body).await;
         };
+        let mut retried = false;
+        loop {
+            match self
+                .render_variant(state, user_id, &key, plan, include_body)
+                .await
+            {
+                Ok(hit) => {
+                    return LocalImageOutcome::Served(hit.into_image_response(
+                        &etag_tag,
+                        cache_control,
+                        include_body,
+                    ));
+                }
+                Err(SharedRenderError::NotFound { source_path }) => {
+                    if source_path.as_deref() == Some(self.path) {
+                        return LocalImageOutcome::Missing;
+                    }
+                    // The key identifies content shared by potentially distinct paths.
+                    // Only our own path can authorize deletion of this row.
+                    match probe_local_file(self.path).await {
+                        LocalFileProbe::Missing => return LocalImageOutcome::Missing,
+                        LocalFileProbe::Unavailable(error) => {
+                            return LocalImageOutcome::Unavailable(error);
+                        }
+                        LocalFileProbe::File(_) if !retried => retried = true,
+                        LocalFileProbe::File(_) => {
+                            return LocalImageOutcome::Unavailable(io::Error::new(
+                                ErrorKind::WouldBlock,
+                                "Another image source failed during render retry",
+                            ));
+                        }
+                    }
+                }
+                Err(SharedRenderError::Unavailable { kind, message }) if self.row.is_none() => {
+                    return LocalImageOutcome::Unavailable(io::Error::new(kind, message));
+                }
+                Err(error) => {
+                    return LocalImageOutcome::Served(shared_render_error_response(
+                        &self.path.to_string_lossy(),
+                        error,
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn render_variant(
+        &self,
+        state: &ApiState,
+        user_id: Uuid,
+        key: &str,
+        plan: RenderPlan,
+        include_body: bool,
+    ) -> Result<CachedVariantHit, SharedRenderError> {
         let path = self.path.to_path_buf();
         let source_mime = self.mime;
-        let result = render_or_fetch_cached_variant(
+        render_or_fetch_cached_variant(
             state,
             user_id,
-            key,
+            key.to_owned(),
             plan.output_mime(source_mime),
             include_body,
+            Some(path.clone()),
             move || {
                 let source = read_image_source_for_render_blocking(&path)?;
                 render_bytes_with_plan(source, source_mime, plan)
             },
         )
-        .await;
-        match result {
-            Ok(hit) => LocalImageOutcome::Served(hit.into_image_response(
-                &etag_tag,
-                cache_control,
-                include_body,
-            )),
-            Err(SharedRenderError::NotFound) => LocalImageOutcome::Missing,
-            Err(SharedRenderError::Unavailable { kind, message }) if self.row.is_none() => {
-                LocalImageOutcome::Unavailable(io::Error::new(kind, message))
-            }
-            Err(error) => LocalImageOutcome::Served(shared_render_error_response(
-                &self.path.to_string_lossy(),
-                error,
-            )),
-        }
+        .await
     }
 
     async fn original(
@@ -674,19 +717,32 @@ impl ImageFile<'_> {
 }
 
 async fn stream_original(path: &FsPath, size: Option<u64>) -> io::Result<(Body, u64)> {
-    let file = tokio::fs::File::open(path).await?;
-    let length = match size {
-        Some(size) => size,
-        None => {
-            let meta = file.metadata().await?;
-            if !meta.is_file() {
-                return Err(ErrorKind::NotFound.into());
-            }
-            meta.len()
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    if !tokio::fs::metadata(path).await?.is_file() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let file = match options.open(path).await {
+        Ok(file) => file,
+        Err(error)
+            if error.kind() != ErrorKind::NotFound
+                && tokio::fs::metadata(path)
+                    .await
+                    .is_ok_and(|meta| !meta.is_file()) =>
+        {
+            return Err(ErrorKind::NotFound.into());
         }
+        Err(error) => return Err(error),
     };
-    // An open directory can look like a file on Unix. Read the first chunk
-    // before sending 200 so the stored-size path needs no extra metadata call.
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let length = size.unwrap_or(meta.len());
+    // Surface initial read errors before sending the 200 response.
     let mut stream = ReaderStream::with_capacity(file, 64 * 1024);
     let first = stream.next().await.transpose()?;
     let body = Body::from_stream(futures_util::stream::iter(first.map(Ok)).chain(stream));

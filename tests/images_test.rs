@@ -108,6 +108,47 @@ async fn primary_row(pool: &sqlx::PgPool, kind: &str, owner: i64) -> ImageRow {
         .unwrap()
 }
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn missing_library_primary_is_pruned_and_replaced_by_placeholder_on_first_get() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (admin, token, _) = app
+        .create_and_login_user(&pool, &format!("library-image-{suffix}"), true)
+        .await;
+    let library = insert_test_library(&pool, &format!("Artwork {suffix}"), "movies").await;
+    upload_primary(&app, &token, library, POSTER).await;
+    let row = primary_row(&pool, "Library", library).await;
+    tokio::fs::remove_file(&row.path).await.unwrap();
+
+    let endpoint = format!("/Items/{library}/Images/Primary");
+    let first = app.get_auth(&endpoint, &token).send().await.unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.headers()[CONTENT_TYPE], "image/png");
+    assert_ne!(first.headers()[ETAG], format!("\"{}\"", row.tag).as_str());
+    let placeholder = first.bytes().await.unwrap();
+    assert_eq!(
+        emby_metadata::images::read_image_dimensions_with_limits(&placeholder).unwrap(),
+        (512, 288)
+    );
+    assert!(
+        images::get_owner_image(&pool, "Library", library, "Primary", 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let indexed = app
+        .get_auth(&format!("{endpoint}/1"), &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(indexed.status(), 404);
+
+    libraries::delete(&pool, library).await.unwrap();
+    users::delete(&pool, admin).await.unwrap();
+}
+
 async fn poster_movie(
     app: &TestApp,
     pool: &sqlx::PgPool,

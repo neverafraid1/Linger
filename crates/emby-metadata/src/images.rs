@@ -1,5 +1,6 @@
 //! Image download and local cache management.
 
+use std::io::{self, BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use emby_core::error::{AppError, AppResult};
@@ -10,6 +11,10 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+// Each seek past a JPEG segment discards the reader's prefetched bytes.
+const IMAGE_HEADER_BUFFER_BYTES: usize = 512;
+const MAX_JPEG_MARKERS: usize = 1024;
+const MAX_JPEG_FILL_BYTES: usize = 64 * 1024;
 
 pub const MAX_STORED_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_RENDER_DIMENSION: u32 = 8192;
@@ -51,37 +56,44 @@ pub fn read_image_dimensions_with_limits(source: &[u8]) -> Result<(u32, u32), im
 pub fn read_image_dimensions_from_file_with_limits(
     path: &Path,
 ) -> Result<(u32, u32), image::ImageError> {
+    // Opening a FIFO can block before we get a descriptor to check.
+    validate_image_file(&std::fs::metadata(path)?)?;
     let file = std::fs::File::open(path)?;
-    let metadata = file.metadata()?;
+    validate_image_file(&file.metadata()?)?;
+    read_image_dimensions(io::BufReader::with_capacity(
+        IMAGE_HEADER_BUFFER_BYTES,
+        file,
+    ))
+}
+
+fn validate_image_file(metadata: &std::fs::Metadata) -> Result<(), image::ImageError> {
     if !metadata.is_file() {
-        return Err(image::ImageError::IoError(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "image path is not a regular file",
-        )));
+        let error = io::Error::new(io::ErrorKind::NotFound, "image path is not a regular file");
+        return Err(error.into());
     }
-    validate_image_header_source_len(metadata.len())?;
-    read_image_dimensions(std::io::BufReader::new(file))
+    validate_image_header_source_len(metadata.len())
+}
+
+fn invalid_image_data(message: &'static str) -> image::ImageError {
+    io::Error::new(io::ErrorKind::InvalidData, message).into()
 }
 
 fn validate_image_header_source_len(len: u64) -> Result<(), image::ImageError> {
     if len == 0 {
-        return Err(image::ImageError::IoError(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "image source is empty",
-        )));
+        return Err(invalid_image_data("image source is empty"));
     }
     if len > MAX_STORED_IMAGE_BYTES {
-        return Err(image::ImageError::IoError(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(invalid_image_data(
             "image source exceeds the 64 MiB render limit",
-        )));
+        ));
     }
     Ok(())
 }
 
-fn read_image_dimensions(
-    reader: impl std::io::BufRead + std::io::Seek,
-) -> Result<(u32, u32), image::ImageError> {
+fn read_image_dimensions(mut reader: impl BufRead + Seek) -> Result<(u32, u32), image::ImageError> {
+    if let Some(dimensions) = read_jpeg_dimensions_bounded(&mut reader)? {
+        return Ok(dimensions);
+    }
     let mut reader = image::ImageReader::new(reader).with_guessed_format()?;
     if reader.format().is_none() {
         return Err(image::ImageError::Unsupported(
@@ -93,13 +105,94 @@ fn read_image_dimensions(
     }
     reader.limits(image_limits());
     let (width, height) = reader.into_dimensions()?;
+    validate_image_dimensions(width, height)
+}
+
+fn validate_image_dimensions(width: u32, height: u32) -> Result<(u32, u32), image::ImageError> {
     if width == 0 || height == 0 || width > MAX_RENDER_DIMENSION || height > MAX_RENDER_DIMENSION {
-        return Err(image::ImageError::IoError(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "image dimensions exceed limits",
-        )));
+        return Err(invalid_image_data("image dimensions exceed limits"));
     }
     Ok((width, height))
+}
+
+fn read_jpeg_bytes<const N: usize>(
+    reader: &mut impl io::Read,
+) -> Result<[u8; N], image::ImageError> {
+    let mut bytes = [0; N];
+    match reader.read_exact(&mut bytes) {
+        Ok(()) => Ok(bytes),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            Err(invalid_image_data("truncated JPEG header"))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+// Bound fill bytes separately so a run of 0xff cannot bypass the marker limit.
+fn read_jpeg_marker(
+    reader: &mut impl io::Read,
+    fill_bytes: &mut usize,
+) -> Result<u8, image::ImageError> {
+    let [prefix] = read_jpeg_bytes::<1>(reader)?;
+    if prefix != 0xff {
+        return Err(invalid_image_data("invalid JPEG marker prefix"));
+    }
+    loop {
+        let [marker] = read_jpeg_bytes::<1>(reader)?;
+        if marker != 0xff {
+            return Ok(marker);
+        }
+        *fill_bytes += 1;
+        if *fill_bytes > MAX_JPEG_FILL_BYTES {
+            return Err(invalid_image_data("too many JPEG fill bytes"));
+        }
+    }
+}
+
+/// The JPEG decoder buffers the entire source even for dimensions. Stop at
+/// the first frame header and seek past metadata without reading its payload.
+fn read_jpeg_dimensions_bounded(
+    reader: &mut (impl BufRead + Seek),
+) -> Result<Option<(u32, u32)>, image::ImageError> {
+    let mut signature = [0; 2];
+    let is_jpeg = match reader.read_exact(&mut signature) {
+        Ok(()) => signature == [0xff, 0xd8],
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
+        Err(error) => return Err(error.into()),
+    };
+    if !is_jpeg {
+        reader.rewind()?;
+        return Ok(None);
+    }
+
+    let mut fill_bytes = 0;
+    for _ in 0..MAX_JPEG_MARKERS {
+        let marker = read_jpeg_marker(reader, &mut fill_bytes)?;
+        match marker {
+            0xd9 | 0xda => return Err(invalid_image_data("JPEG SOS or EOI before SOF")),
+            0x00 | 0x01 | 0xd0..=0xd8 => continue,
+            _ => {}
+        }
+
+        let seg_len = u16::from_be_bytes(read_jpeg_bytes(reader)?);
+        if seg_len < 2 {
+            return Err(invalid_image_data("invalid JPEG segment length"));
+        }
+        if matches!(
+            marker,
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+        ) {
+            if seg_len < 7 {
+                return Err(invalid_image_data("short JPEG frame header"));
+            }
+            let [_precision, h1, h2, w1, w2] = read_jpeg_bytes::<5>(reader)?;
+            let height = u32::from(u16::from_be_bytes([h1, h2]));
+            let width = u32::from(u16::from_be_bytes([w1, w2]));
+            return validate_image_dimensions(width, height).map(Some);
+        }
+        reader.seek(SeekFrom::Current(i64::from(seg_len - 2)))?;
+    }
+    Err(invalid_image_data("too many JPEG markers before SOF"))
 }
 
 #[derive(Debug, Clone)]
@@ -191,10 +284,6 @@ pub async fn store_image_blob(
 /// Remove managed cache files after all database owners release their paths.
 /// Looking up live references at deletion time avoids a mutable refcount that
 /// could drift after crashes, restores, or manual database maintenance.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: separate image reference checks and removal"
-)]
 pub async fn remove_unreferenced_image_paths(
     pool: &sqlx::PgPool,
     cache_dir: &Path,
@@ -240,24 +329,9 @@ pub async fn remove_unreferenced_image_paths(
     ];
     let mut removed = 0;
     for path in unreferenced {
-        let path = match tokio::fs::canonicalize(&path).await {
-            Ok(resolved) => resolved,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                warn!(path, %error, "Cannot resolve unreferenced artwork path");
-                continue;
-            }
+        let Some(path) = removable_image_path(&path, &cache_root, &shared_blob_roots).await else {
+            continue;
         };
-        if !path.starts_with(&cache_root) {
-            warn!(path = %path.display(), "Refusing to delete artwork outside cache directory");
-            continue;
-        }
-        // Shared content-addressed paths are reclaimed by the daily worker
-        // after a grace period. Immediate unlinking could race a concurrent
-        // owner that has observed the blob but has not committed its row yet.
-        if shared_blob_roots.iter().any(|root| path.starts_with(root)) {
-            continue;
-        }
         match tokio::fs::remove_file(&path).await {
             Ok(()) => removed += 1,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -267,6 +341,32 @@ pub async fn remove_unreferenced_image_paths(
         }
     }
     Ok(removed)
+}
+
+async fn removable_image_path(
+    path: &str,
+    cache_root: &Path,
+    shared_blob_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let path = match tokio::fs::canonicalize(path).await {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn!(path, %error, "Cannot resolve unreferenced artwork path");
+            return None;
+        }
+    };
+    if !path.starts_with(cache_root) {
+        warn!(path = %path.display(), "Refusing to delete artwork outside cache directory");
+        return None;
+    }
+    // Shared content-addressed paths are reclaimed by the daily worker
+    // after a grace period. Immediate unlinking could race a concurrent
+    // owner that has observed the blob but has not committed its row yet.
+    if shared_blob_roots.iter().any(|root| path.starts_with(root)) {
+        return None;
+    }
+    Some(path)
 }
 
 /// Download a remote image and place its content-addressed blob in the cache.
@@ -520,6 +620,113 @@ mod tests {
         let mut oversized = png_bytes.clone();
         oversized[16..20].copy_from_slice(&(MAX_RENDER_DIMENSION + 1).to_be_bytes());
         assert!(read_image_dimensions_with_limits(&oversized).is_err());
+    }
+
+    #[test]
+    fn jpeg_dimensions_skip_large_exif_and_stop_at_the_frame_header() {
+        use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+
+        struct CountedReader {
+            source: Cursor<Vec<u8>>,
+            bytes_read: usize,
+        }
+
+        impl Read for CountedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let count = self.source.read(buf)?;
+                self.bytes_read += count;
+                Ok(count)
+            }
+        }
+
+        impl Seek for CountedReader {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.source.seek(pos)
+            }
+        }
+
+        let mut encoded = Cursor::new(Vec::new());
+        image::RgbImage::new(321, 479)
+            .write_to(&mut encoded, image::ImageFormat::Jpeg)
+            .unwrap();
+        // Insert a maximum-length APP1 segment immediately after SOI.
+        let mut jpeg = b"\xff\xd8\xff\xe1\xff\xffExif\0\0".to_vec();
+        jpeg.resize(4 + usize::from(u16::MAX), 0);
+        jpeg.extend_from_slice(&encoded.get_ref()[2..]);
+        let source = CountedReader {
+            source: Cursor::new(jpeg),
+            bytes_read: 0,
+        };
+        let mut reader = BufReader::with_capacity(super::IMAGE_HEADER_BUFFER_BYTES, source);
+        assert_eq!(
+            super::read_image_dimensions(&mut reader).unwrap(),
+            (321, 479)
+        );
+        assert!(reader.get_ref().bytes_read <= 4096);
+
+        let end = reader.stream_position().unwrap() as usize;
+        let jpeg = reader.get_ref().source.get_ref();
+        assert_eq!(&jpeg[end - 4..end - 2], &479_u16.to_be_bytes());
+        assert_eq!(&jpeg[end - 2..end], &321_u16.to_be_bytes());
+        assert!(read_image_dimensions_with_limits(&jpeg[..end - 1]).is_err());
+    }
+
+    #[test]
+    fn jpeg_dimensions_reject_invalid_segments_and_dimensions() {
+        use std::io::ErrorKind;
+
+        for header in [
+            b"\xff\xd8\xff".as_slice(),
+            b"\xff\xd8\xff\xe1\xff\xffExif",
+            b"\xff\xd8\xff\xdb\x00\x01",
+            b"\xff\xd8\xff\xda",
+            b"\xff\xd8\xff\xd9",
+            b"\xff\xd8\xff\xc0\x00\x06\x08\x00\x01\x00\x01",
+            b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x00\x00\x01",
+            b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x20\x01",
+        ] {
+            assert!(matches!(
+                read_image_dimensions_with_limits(header),
+                Err(image::ImageError::IoError(error)) if error.kind() == ErrorKind::InvalidData
+            ));
+        }
+    }
+
+    #[test]
+    fn jpeg_dimensions_bound_markers_and_fill_bytes_separately() {
+        let frame = b"\xff\xff\xc2\x00\x0b\x08\x00\x1d\x00\x11";
+        let mut jpeg = b"\xff\xd8".to_vec();
+        jpeg.extend([0xff, 0x01].repeat(super::MAX_JPEG_MARKERS - 1));
+        jpeg.extend_from_slice(frame);
+        assert_eq!(read_image_dimensions_with_limits(&jpeg).unwrap(), (17, 29));
+
+        jpeg.splice(2..2, [0xff, 0xd0]);
+        assert!(read_image_dimensions_with_limits(&jpeg).is_err());
+        let mut fill = b"\xff\xd8".to_vec();
+        fill.resize(2 + super::MAX_JPEG_FILL_BYTES, 0xff);
+        fill.extend_from_slice(frame);
+        assert!(read_image_dimensions_with_limits(&fill).is_err());
+    }
+
+    #[test]
+    fn truncated_webp_header_is_rejected() {
+        assert!(read_image_dimensions_with_limits(b"RIFF\x20\x00\x00\x00WEBPVP8 ").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_header_reader_rejects_special_files_before_open() {
+        // Opening a socket would return an OS error, so this catches a missing
+        // preflight check without risking a blocked test on a FIFO.
+        let path = std::env::temp_dir().join(format!("{}.sock", uuid::Uuid::new_v4()));
+        let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let result = read_image_dimensions_from_file_with_limits(&path);
+        drop(socket);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            result,
+            Err(image::ImageError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
     }
 
     #[test]

@@ -134,6 +134,7 @@ pub(crate) struct ImageQuery {
     pub(super) height: Option<u32>,
     pub(super) quality: Option<u32>,
     pub(super) tag: Option<String>,
+    pub(super) path_tag: Option<String>,
     pub(super) format: Option<String>,
 }
 
@@ -188,10 +189,8 @@ impl ImageQuery {
         max_width: String,
         max_height: String,
     ) -> Self {
-        let tag = tag.trim();
-        if self.tag.is_none() && !tag.is_empty() {
-            self.tag = Some(tag.to_owned());
-        }
+        let trimmed = tag.trim();
+        self.path_tag = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         if !format.is_empty() {
             self.format = Some(format);
         }
@@ -202,6 +201,15 @@ impl ImageQuery {
             self.max_height = Some(value);
         }
         self
+    }
+
+    pub(super) fn matches_current_tag(&self, current_source_tag: &str) -> bool {
+        !current_source_tag.is_empty()
+            && (self.tag.is_some() || self.path_tag.is_some())
+            && [self.tag.as_deref(), self.path_tag.as_deref()]
+                .into_iter()
+                .flatten()
+                .all(|tag| tag.trim() == current_source_tag)
     }
 }
 

@@ -560,7 +560,7 @@ async fn backfill_dimensions_if_missing_updates_null_once_and_skips_concurrent_r
             .await
             .unwrap()
     );
-    assert_eq!(dimensions().await.unwrap(), (Some(1000), Some(750)));
+    assert_eq!(dimensions().await.unwrap(), (Some(500), Some(750)));
 
     libraries::delete(&pool, library_id).await.unwrap();
 }
