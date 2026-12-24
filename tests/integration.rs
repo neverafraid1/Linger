@@ -19,6 +19,8 @@ mod system_test;
 // 认证流程与访问策略契约
 mod access_policy_test;
 mod auth_test;
+// Emby client compatibility
+mod client_compat_test;
 // Items / UserLibrary
 mod db_multiversion_test;
 mod image_integrity_test;
