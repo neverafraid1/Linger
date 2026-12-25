@@ -67,8 +67,67 @@ use crate::workers::{
     start_rendered_image_cache_retention_worker, start_scheduled_task_runner, wait_for_shutdown,
 };
 
+#[cfg(not(target_env = "msvc"))]
 #[global_allocator]
-static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(not(target_env = "msvc"))]
+#[repr(transparent)]
+struct JemallocConf(*const std::ffi::c_char);
+
+// SAFETY: Points to a static NUL-terminated ASCII configuration string read-only
+// by jemalloc during early process initialization.
+#[cfg(not(target_env = "msvc"))]
+unsafe impl Sync for JemallocConf {}
+
+/// Default jemalloc runtime configuration on Linux.
+///
+/// With `override_allocator_on_supported_platforms` enabled, `tikv-jemalloc-sys`
+/// builds unprefixed symbols on Linux so both Rust allocations and C FFI
+/// allocations (e.g. libavformat/libavcodec) route through jemalloc, reading
+/// this `malloc_conf` symbol. `thp:never` asks jemalloc to issue
+/// `MADV_NOHUGEPAGE` on extents before `main()` runs.
+#[cfg(target_os = "linux")]
+#[unsafe(export_name = "malloc_conf")]
+#[used]
+static MALLOC_CONF: JemallocConf = JemallocConf(
+    c"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:2,thp:never".as_ptr(),
+);
+
+#[cfg(all(
+    not(target_env = "msvc"),
+    not(target_os = "linux"),
+    not(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_vendor = "apple",
+        target_os = "aix",
+        target_os = "windows"
+    ))
+))]
+#[unsafe(export_name = "malloc_conf")]
+#[used]
+static MALLOC_CONF: JemallocConf = JemallocConf(
+    c"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:2".as_ptr(),
+);
+
+#[cfg(target_vendor = "apple")]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+#[used]
+static MALLOC_CONF: JemallocConf =
+    JemallocConf(c"dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:2".as_ptr());
+
+/// Best-effort process-wide opt-out from Linux Transparent Huge Pages so a host
+/// configured with THP=`[always]` does not pin 2 MiB huge pages on small heap
+/// fragments.
+fn disable_transparent_huge_pages() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `PR_SET_THP_DISABLE` takes no pointer arguments and toggles the
+    // process THP-disable flag for subsequent anonymous mappings.
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+}
 
 mod episode_catch_up;
 mod intro_detection;
@@ -377,6 +436,7 @@ async fn load_runtime_config(
 
 #[tokio::main]
 async fn main() {
+    disable_transparent_huge_pages();
     // 1. Load configuration
     let mut config = match AppConfig::from_env() {
         Ok(c) => c,

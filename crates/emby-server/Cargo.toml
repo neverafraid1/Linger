@@ -33,11 +33,16 @@ anyhow = { workspace = true }
 futures-util = { workspace = true }
 regex = { workspace = true }
 async-trait = { workspace = true }
-mimalloc = { workspace = true }
 tempfile = { workspace = true }
 butu-markers = "0.1"
 rusty-chromaprint = "0.3"
 urlencoding = { workspace = true }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 argon2 = { workspace = true }

@@ -4034,3 +4034,113 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
         .await
         .unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn disable_transparent_huge_pages_sets_prctl_flag() {
+    crate::disable_transparent_huge_pages();
+    // SAFETY: `PR_GET_THP_DISABLE` takes no pointers and returns 1 when THP is disabled.
+    let status = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+    assert_eq!(
+        status, 1,
+        "PR_GET_THP_DISABLE should report 1 after opt-out"
+    );
+}
+
+#[tokio::test]
+async fn jemalloc_process_probes_real_media_clip_via_libavformat_without_crash() {
+    let ffmpeg_check = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output();
+    if !matches!(ffmpeg_check, Ok(out) if out.status.success()) {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "linlang-server-jemalloc-probe-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip_path = dir.join("smoke.mp4");
+    let output = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=320x240:r=24:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-shortest",
+        ])
+        .arg(&clip_path)
+        .output()
+        .expect("ffmpeg should run");
+    assert!(
+        output.status.success(),
+        "ffmpeg smoke clip failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let source = emby_media::strm::MediaSource::local(&clip_path);
+    let probe_semaphore = Arc::new(tokio::sync::Semaphore::new(2));
+    let resolved = emby_media::probe::resolve_media_probe(emby_media::probe::MediaProbeRequest {
+        intent: emby_media::probe::ProbeIntent::Playback,
+        source: &source,
+        media_path: Some(&clip_path),
+        data_dir: &dir,
+        prefer_sidecar: false,
+        persist_mode: emby_core::state::MediaInfoPersistMode::Off,
+        allow_live_probe: true,
+        allow_remote_strm_probe: false,
+        remote_strm_interval_ms: 0,
+        probe_semaphore: &probe_semaphore,
+        background_cpu_budget: None,
+        background_probe_gate: None,
+        remote_strm_throttle: None,
+        known_sibling_sidecar: Some(None),
+        check_central_sidecar: false,
+        known_local_file_size: None,
+    })
+    .await
+    .expect("resolve_media_probe should succeed under jemalloc")
+    .expect("live probe should return metadata");
+
+    let db_fields = resolved.result.to_db_fields();
+    assert!(db_fields.has_av_stream);
+    assert_eq!(db_fields.video_codec.as_deref(), Some("h264"));
+    assert_eq!(db_fields.audio_codec.as_deref(), Some("aac"));
+    assert_eq!(db_fields.width, Some(320));
+    assert_eq!(db_fields.height, Some(240));
+
+    let streams = &resolved.result.source_info.media_streams;
+    let video = streams
+        .iter()
+        .find(|s| s.width.is_some())
+        .expect("video stream should be extracted");
+    assert_eq!(video.width, Some(320));
+    assert_eq!(video.height, Some(240));
+    assert_eq!(video.bit_depth, Some(8));
+
+    let audio = streams
+        .iter()
+        .find(|s| s.channels.is_some())
+        .expect("audio stream should be extracted");
+    assert_eq!(audio.channels, Some(2));
+    assert_eq!(audio.sample_rate, Some(48_000));
+    assert_eq!(audio.channel_layout.as_deref(), Some("stereo"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
