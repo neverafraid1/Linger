@@ -13,59 +13,21 @@ async fn global_subtitle_mode(state: &ApiState) -> String {
         .clone()
 }
 
-fn apply_global_user_configuration(
-    item: &mut Value,
-    row: &emby_db::models::UserRow,
-    global_mode: &str,
-) {
-    if let Some(obj) = item.as_object_mut() {
-        obj.insert(
-            "Configuration".into(),
-            emby_app::user_helpers::effective_user_configuration_with_global(
-                &row.configuration,
-                global_mode,
-            ),
-        );
-    }
-}
-
-fn apply_custom_subtitle_mode_marker(
-    obj: &mut serde_json::Map<String, Value>,
-    prev_effective_subtitle_mode: Option<&str>,
+struct SubtitleOverrideContext {
+    prev_effective_mode: String,
     prev_custom: bool,
     incoming_explicit_custom: Option<bool>,
-    incoming_subtitle_mode: Option<&str>,
-) {
-    let custom = match incoming_explicit_custom {
-        Some(explicit) => explicit,
-        None => {
-            prev_custom
-                || incoming_subtitle_mode.is_some_and(|mode| {
-                    prev_effective_subtitle_mode.is_none_or(|prev| !prev.eq_ignore_ascii_case(mode))
-                })
-        }
-    };
-    if custom {
-        obj.insert("LinlangCustomSubtitleMode".into(), Value::Bool(true));
-    } else {
-        obj.remove("LinlangCustomSubtitleMode");
-    }
+    incoming_subtitle_mode: Option<String>,
 }
 
-fn merge_user_configuration_with_subtitle_override(
+fn extract_subtitle_override_context(
     existing: &Value,
     incoming: &Value,
     global_mode: &str,
-) -> Value {
-    let prev_effective_subtitle_mode =
-        emby_app::user_helpers::effective_user_configuration_with_global(existing, global_mode)
-            .get("SubtitleMode")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-    let prev_custom = existing
-        .get("LinlangCustomSubtitleMode")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+) -> SubtitleOverrideContext {
+    let prev_effective_mode =
+        emby_app::user_helpers::resolve_effective_subtitle_mode(existing, global_mode);
+    let prev_custom = emby_app::user_helpers::has_explicit_custom_subtitle_mode(existing);
     let incoming_explicit_custom = match incoming.get("LinlangCustomSubtitleMode") {
         Some(Value::Bool(explicit)) => Some(*explicit),
         Some(Value::Null) => Some(false),
@@ -75,17 +37,47 @@ fn merge_user_configuration_with_subtitle_override(
         .get("SubtitleMode")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|mode| !mode.is_empty());
+        .filter(|mode| !mode.is_empty())
+        .map(emby_core::state::sanitize_subtitle_mode);
+    SubtitleOverrideContext {
+        prev_effective_mode,
+        prev_custom,
+        incoming_explicit_custom,
+        incoming_subtitle_mode,
+    }
+}
 
+fn apply_custom_subtitle_mode_marker(
+    obj: &mut serde_json::Map<String, Value>,
+    ctx: &SubtitleOverrideContext,
+) {
+    let custom = match ctx.incoming_explicit_custom {
+        Some(explicit) => explicit,
+        None => {
+            ctx.prev_custom
+                || ctx
+                    .incoming_subtitle_mode
+                    .as_deref()
+                    .is_some_and(|mode| !ctx.prev_effective_mode.eq_ignore_ascii_case(mode))
+        }
+    };
+    if custom {
+        obj.insert("LinlangCustomSubtitleMode".into(), Value::Bool(true));
+    } else {
+        obj.remove("LinlangCustomSubtitleMode");
+        obj.remove("SubtitleMode");
+    }
+}
+
+fn merge_user_configuration_with_subtitle_override(
+    existing: &Value,
+    incoming: &Value,
+    global_mode: &str,
+) -> Value {
+    let ctx = extract_subtitle_override_context(existing, incoming, global_mode);
     let mut merged = preserve_private_user_configuration(existing, incoming);
     if let Some(obj) = merged.as_object_mut() {
-        apply_custom_subtitle_mode_marker(
-            obj,
-            prev_effective_subtitle_mode.as_deref(),
-            prev_custom,
-            incoming_explicit_custom,
-            incoming_subtitle_mode,
-        );
+        apply_custom_subtitle_mode_marker(obj, &ctx);
     }
     merged
 }
@@ -104,11 +96,7 @@ pub(super) async fn get_users(
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let rows = emby_db::repo::users::get_all(&state.db).await?;
-    let mut items = user_rows_to_emby_json(&state, &rows, true).await?;
-    let global_mode = global_subtitle_mode(&state).await;
-    for (item, row) in items.iter_mut().zip(&rows) {
-        apply_global_user_configuration(item, row, &global_mode);
-    }
+    let items = user_rows_to_emby_json(&state, &rows, true).await?;
     Ok(Json(items))
 }
 
@@ -191,11 +179,7 @@ pub(super) async fn query_users(
     let rows = filter_user_rows(emby_db::repo::users::get_all(&state.db).await?, &params);
     let total = rows.len();
     let rows = page_user_rows(&rows, &params);
-    let mut items = user_rows_to_emby_json(&state, &rows, true).await?;
-    let global_mode = global_subtitle_mode(&state).await;
-    for (item, row) in items.iter_mut().zip(&rows) {
-        apply_global_user_configuration(item, row, &global_mode);
-    }
+    let items = user_rows_to_emby_json(&state, &rows, true).await?;
     Ok(Json(json!({
         "Items": items,
         "TotalRecordCount": total
@@ -471,9 +455,7 @@ pub(super) async fn get_user(
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
-    let mut user = user_row_to_emby_json_with_state(&state, &row, true).await?;
-    let global_mode = global_subtitle_mode(&state).await;
-    apply_global_user_configuration(&mut user, &row, &global_mode);
+    let user = user_row_to_emby_json_with_state(&state, &row, true).await?;
     Ok(Json(user))
 }
 
@@ -662,9 +644,7 @@ pub(super) async fn create_user(
         .ok_or_else(|| AppError::InternalError("Failed to retrieve created user".into()))?;
     activity::record_user_created(&state, row.id, &row.name).await?;
     emit_user_change(&state, UserWebhookKind::Created, row.id, row.name.clone());
-    let mut user = user_row_to_emby_json_with_state(&state, &row, true).await?;
-    let global_mode = global_subtitle_mode(&state).await;
-    apply_global_user_configuration(&mut user, &row, &global_mode);
+    let user = user_row_to_emby_json_with_state(&state, &row, true).await?;
     Ok((StatusCode::OK, Json(user)))
 }
 
@@ -987,25 +967,7 @@ pub(super) async fn update_typed_setting(
 }
 
 fn apply_partial_configuration_update(config: &mut Value, body: &Value, global_mode: &str) {
-    let prev_effective_subtitle_mode =
-        emby_app::user_helpers::effective_user_configuration_with_global(config, global_mode)
-            .get("SubtitleMode")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-    let prev_custom = config
-        .get("LinlangCustomSubtitleMode")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let incoming_explicit_custom = match body.get("LinlangCustomSubtitleMode") {
-        Some(Value::Bool(explicit)) => Some(*explicit),
-        Some(Value::Null) => Some(false),
-        _ => None,
-    };
-    let incoming_subtitle_mode = body
-        .get("SubtitleMode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty());
+    let ctx = extract_subtitle_override_context(config, body, global_mode);
     let Some(new_obj) = body.as_object() else {
         return;
     };
@@ -1020,15 +982,15 @@ fn apply_partial_configuration_update(config: &mut Value, body: &Value, global_m
         ) {
             continue;
         }
+        if v.is_null()
+            && emby_app::user_helpers::LINLANG_TRACK_PREFERENCE_CONFIG_KEYS.contains(&k.as_str())
+        {
+            obj.remove(k);
+            continue;
+        }
         obj.insert(k.clone(), v.clone());
     }
-    apply_custom_subtitle_mode_marker(
-        obj,
-        prev_effective_subtitle_mode.as_deref(),
-        prev_custom,
-        incoming_explicit_custom,
-        incoming_subtitle_mode,
-    );
+    apply_custom_subtitle_mode_marker(obj, &ctx);
 }
 
 /// POST /Users/{user_id}/Configuration/Partial — 部分更新用户配置

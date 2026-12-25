@@ -85,6 +85,7 @@ function EditUserModal({
   const [libraries, setLibraries] = useState<Library[]>([])
   const [devices, setDevices] = useState<Device[]>([])
   const [parentalRatings, setParentalRatings] = useState<ParentalRatingOption[]>([])
+  const [globalSubtitleMode, setGlobalSubtitleMode] = useState<string | null>(null)
   const [newPw, setNewPw] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
   const [clearingTracks, setClearingTracks] = useState(false)
@@ -100,8 +101,13 @@ function EditUserModal({
 
   useEffect(() => {
     let disposed = false
-    void Promise.allSettled([api.getLibraries(), api.getDevices({ limit: 300 }), api.getParentalRatings()]).then(
-      ([librariesResult, devicesResult, ratingsResult]) => {
+    void Promise.allSettled([
+      api.getLibraries(),
+      api.getDevices({ limit: 300 }),
+      api.getParentalRatings(),
+      api.getServerConfiguration(),
+    ]).then(
+      ([librariesResult, devicesResult, ratingsResult, serverConfigResult]) => {
         if (disposed) return
         const failures: string[] = []
         if (librariesResult.status === 'fulfilled') setLibraries(librariesResult.value.Items)
@@ -110,6 +116,10 @@ function EditUserModal({
         else failures.push('设备')
         if (ratingsResult.status === 'fulfilled') setParentalRatings(ratingsResult.value)
         else failures.push('分级')
+        if (serverConfigResult.status === 'fulfilled') {
+          const mode = serverConfigResult.value.PlaybackTrackPreferences?.SubtitleMode
+          if (typeof mode === 'string' && mode.trim()) setGlobalSubtitleMode(mode.trim())
+        }
         if (failures.length > 0) setErr(`加载失败：${failures.join('、')}`)
       },
     )
@@ -124,15 +134,37 @@ function EditUserModal({
     setConfiguration(current => ({ ...current, [key]: value }))
   }
 
+  function hasSavedCustomSubtitleMode() {
+    return !!savedConfiguration.current.LinlangCustomSubtitleMode
+      || (savedConfiguration.current.LinlangCustomSubtitleMode == null
+        && !!globalSubtitleMode
+        && !!savedConfiguration.current.SubtitleMode
+        && savedConfiguration.current.SubtitleMode !== globalSubtitleMode)
+  }
+
   function updateSubtitleMode(mode: string) {
     setConfiguration(current => {
       const next: Partial<UserConfiguration> = { ...current, SubtitleMode: mode }
-      if (mode !== savedConfiguration.current.SubtitleMode) {
+      if (mode !== savedConfiguration.current.SubtitleMode || hasSavedCustomSubtitleMode()) {
         next.LinlangCustomSubtitleMode = true
       } else if (savedConfiguration.current.LinlangCustomSubtitleMode === undefined) {
         delete next.LinlangCustomSubtitleMode
       } else {
         next.LinlangCustomSubtitleMode = savedConfiguration.current.LinlangCustomSubtitleMode
+      }
+      return next
+    })
+  }
+
+  function resetSubtitleMode() {
+    setConfiguration(current => {
+      const next: Partial<UserConfiguration> = { ...current }
+      const fallbackMode = globalSubtitleMode || savedConfiguration.current.SubtitleMode
+      if (fallbackMode) next.SubtitleMode = fallbackMode
+      if (hasSavedCustomSubtitleMode()) {
+        next.LinlangCustomSubtitleMode = false
+      } else {
+        delete next.LinlangCustomSubtitleMode
       }
       return next
     })
@@ -278,7 +310,20 @@ function EditUserModal({
       const patch = changedFields(savedConfiguration.current, configuration)
       if (Object.keys(patch).length) {
         await api.updateUserConfiguration(user.Id, patch)
-        savedConfiguration.current = configuration
+        if (patch.LinlangCustomSubtitleMode === false || patch.LinlangCustomSubtitleMode === null) {
+          const refreshed = await api.getUser(user.Id).catch(() => null)
+          if (refreshed?.Configuration) {
+            savedConfiguration.current = refreshed.Configuration
+            setConfiguration(refreshed.Configuration)
+          } else {
+            const nextSaved = { ...configuration }
+            delete nextSaved.LinlangCustomSubtitleMode
+            savedConfiguration.current = nextSaved
+            setConfiguration(nextSaved)
+          }
+        } else {
+          savedConfiguration.current = configuration
+        }
       }
       toast.success('播放偏好已保存')
       onSaved()
@@ -325,6 +370,13 @@ function EditUserModal({
     ? configuration.LinlangSubtitleLanguageOrder
     : []
   const hasTrackOrderOverrides = userAudioOrder.length > 0 || userSubtitleOrder.length > 0
+  const isCustomSubtitleMode = !!configuration.LinlangCustomSubtitleMode
+    || (configuration.LinlangCustomSubtitleMode == null
+      && !!globalSubtitleMode
+      && !!configuration.SubtitleMode
+      && configuration.SubtitleMode !== globalSubtitleMode)
+  const pendingSubtitleModeReset = configuration.LinlangCustomSubtitleMode === false
+    && hasSavedCustomSubtitleMode()
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !saving) onClose() }}>
@@ -530,7 +582,22 @@ function EditUserModal({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <Field label="字幕模式">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[13px] font-medium text-ink">字幕模式</label>
+                      {isCustomSubtitleMode && (
+                        <Button
+                          type="button"
+                          variant="link"
+                          size="sm"
+                          className="h-auto px-1 py-0 leading-none"
+                          disabled={saving}
+                          onClick={resetSubtitleMode}
+                        >
+                          重置为继承全局
+                        </Button>
+                      )}
+                    </div>
                     <Select
                       value={configuration.SubtitleMode || 'Default'}
                       onValueChange={updateSubtitleMode}
@@ -543,7 +610,10 @@ function EditUserModal({
                         { value: 'None', label: '关闭' },
                       ]}
                     />
-                  </Field>
+                    {pendingSubtitleModeReset && (
+                      <p className="text-xs leading-snug text-ink-faint">保存后恢复继承全局默认</p>
+                    )}
+                  </div>
                   <Field label="恢复播放回退（秒）">
                     <Input
                       type="number"

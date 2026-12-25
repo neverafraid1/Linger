@@ -28,6 +28,7 @@ const BANGUMI_USER_AGENT: &str = "Linlang/0.1 (https://github.com/neverafraid1/L
 const EPISODE_PAGE_LIMIT: usize = 100;
 const MAX_EPISODE_PAGES: usize = 10;
 const MAX_SEQUEL_SEASON: i32 = 50;
+const MAX_CATALOG_SEASONS: i32 = 20;
 const MAX_GENRES: usize = 6;
 const MAX_TAGS: usize = 12;
 const MAX_ACTORS: usize = 20;
@@ -344,11 +345,21 @@ impl BangumiProvider {
         self.http.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
     }
 
+    fn auth_scope(&self) -> &'static str {
+        if self.access_token.is_some() {
+            "auth"
+        } else {
+            "anon"
+        }
+    }
+
     async fn get_cached<T: DeserializeOwned>(&self, path: &str) -> AppResult<T> {
         let request = self
             .http
             .send_with_rate_limit_retry(Method::GET, path, |req| self.apply_headers(req));
-        self.http.cached_get(path, &[], request).await
+        self.http
+            .cached_get(path, &[("meta", self.auth_scope())], request)
+            .await
     }
 
     async fn get_optional_list<T: DeserializeOwned>(&self, path: &str) -> AppResult<Vec<T>> {
@@ -376,11 +387,6 @@ impl BangumiProvider {
             }
         });
         let nsfw = if include_adult { "true" } else { "false" };
-        let auth_scope = if self.access_token.is_some() {
-            "auth"
-        } else {
-            "anon"
-        };
         let request =
             self.http
                 .send_with_rate_limit_retry(Method::POST, "/v0/search/subjects", |req| {
@@ -394,7 +400,7 @@ impl BangumiProvider {
                 &[
                     ("query", keyword),
                     ("include_adult", nsfw),
-                    ("meta", auth_scope),
+                    ("meta", self.auth_scope()),
                 ],
                 request,
             )
@@ -421,8 +427,9 @@ impl BangumiProvider {
                 ])
             });
         // ProviderHttp::cached_get keeps only allowlisted query names in its
-        // normalized cache key (`id`, `type`, `page`), so map `(subject_id,
-        // ep_type, offset)` onto those keys to prevent cross-subject collisions.
+        // normalized cache key (`id`, `type`, `page`, `meta`), so map
+        // `(subject_id, ep_type, offset, auth_scope)` onto those keys to
+        // prevent cross-subject and anon/auth cache collisions.
         self.http
             .cached_get(
                 "/v0/episodes",
@@ -430,6 +437,7 @@ impl BangumiProvider {
                     ("id", subject_id),
                     ("type", ep_type_str.as_str()),
                     ("page", offset_str.as_str()),
+                    ("meta", self.auth_scope()),
                 ],
                 request,
             )
@@ -457,6 +465,43 @@ impl BangumiProvider {
         Ok(all)
     }
 
+    async fn fetch_related_subjects(
+        &self,
+        subject_id: &str,
+    ) -> AppResult<Vec<BangumiRelatedSubject>> {
+        let path = format!("/v0/subjects/{subject_id}/subjects");
+        match self.get_cached(&path).await {
+            Ok(items) => Ok(items),
+            Err(AppError::NotFound(_)) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn next_catalog_sequel(
+        &self,
+        current_id: &str,
+        season_num: i32,
+        visited: &mut HashSet<String>,
+    ) -> AppResult<Option<String>> {
+        let relations = match self.fetch_related_subjects(current_id).await {
+            Ok(items) => items,
+            Err(error) if self.is_cancelled() => return Err(error),
+            Err(error) => {
+                tracing::debug!(
+                    subject_id = %current_id,
+                    season_num,
+                    %error,
+                    "Bangumi related subjects unavailable while building catalog"
+                );
+                return Ok(None);
+            }
+        };
+        let Some(next_id) = pick_sequel(&relations, visited) else {
+            return Ok(None);
+        };
+        Ok(visited.insert(next_id.clone()).then_some(next_id))
+    }
+
     async fn resolve_season_subject_id(
         &self,
         series_subject_id: &str,
@@ -472,12 +517,7 @@ impl BangumiProvider {
         let mut current = series_subject_id.to_string();
         let mut visited = HashSet::from([current.clone()]);
         for _ in 1..season_num {
-            let path = format!("/v0/subjects/{current}/subjects");
-            let relations: Vec<BangumiRelatedSubject> = match self.get_cached(&path).await {
-                Ok(items) => items,
-                Err(AppError::NotFound(_)) => return Ok(None),
-                Err(error) => return Err(error),
-            };
+            let relations = self.fetch_related_subjects(&current).await?;
             let Some(next_id) = pick_sequel(&relations, &visited) else {
                 return Ok(None);
             };
@@ -678,17 +718,45 @@ impl MetadataProvider for BangumiProvider {
         _language: Option<&str>,
     ) -> AppResult<Vec<EpisodeCatalogEntry>> {
         let subject_id = validate_numeric_external_id(external_id, "Bangumi")?;
-        let main_eps = self.fetch_subject_episodes(subject_id, 0).await?;
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+
         let sp_eps = match self.fetch_subject_episodes(subject_id, 1).await {
             Ok(eps) => eps,
             Err(AppError::NotFound(_)) => Vec::new(),
             Err(error) => return Err(error),
         };
-
-        let mut seen = HashSet::new();
-        let mut entries = Vec::new();
-        append_catalog_entries(&mut entries, &mut seen, 1, main_eps);
         append_catalog_entries(&mut entries, &mut seen, 0, sp_eps);
+
+        let mut current_id = subject_id.to_string();
+        let mut visited = HashSet::from([current_id.clone()]);
+        for season_num in 1..=MAX_CATALOG_SEASONS {
+            let main_eps = match self.fetch_subject_episodes(&current_id, 0).await {
+                Ok(eps) => eps,
+                Err(error) if season_num == 1 || self.is_cancelled() => return Err(error),
+                Err(error) => {
+                    tracing::debug!(
+                        subject_id = %current_id,
+                        season_num,
+                        %error,
+                        "Bangumi sequel episode list unavailable while building catalog"
+                    );
+                    break;
+                }
+            };
+            append_catalog_entries(&mut entries, &mut seen, season_num, main_eps);
+            if season_num == MAX_CATALOG_SEASONS {
+                break;
+            }
+            let Some(next_id) = self
+                .next_catalog_sequel(&current_id, season_num, &mut visited)
+                .await?
+            else {
+                break;
+            };
+            current_id = next_id;
+        }
+
         entries.sort_by_key(|entry| (entry.season_number, entry.episode_number));
         Ok(entries)
     }
@@ -1824,15 +1892,193 @@ mod tests {
                 .is_empty()
         );
 
-        // Catalog merges Season 0 (type=1) + Season 1 (type=0) and skips fractional/duplicates
+        // Catalog merges Season 0 (type=1), Season 1 (type=0), and sequel Season 2 (type=0)
+        // while skipping fractional/duplicate episodes
         let catalog = provider.get_episode_catalog("400602", None).await?;
-        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.len(), 3);
         assert_eq!(catalog[0].season_number, 0);
         assert_eq!(catalog[0].episode_number, 1);
         assert_eq!(catalog[0].name.as_deref(), Some("圆滚滚魔法"));
         assert_eq!(catalog[1].season_number, 1);
         assert_eq!(catalog[1].episode_number, 1);
         assert_eq!(catalog[1].name.as_deref(), Some("冒险的终点"));
+        assert_eq!(catalog[2].season_number, 2);
+        assert_eq!(catalog[2].episode_number, 3);
+        assert_eq!(catalog[2].name.as_deref(), Some("北方之旅"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn episode_catalog_follows_sequel_chain_and_stops_on_cycles() -> AppResult<()> {
+        let server = MockBangumiServer::start(|req| match req.target.as_str() {
+            "/v0/episodes?subject_id=600001&type=1&limit=100&offset=0" => (
+                200,
+                serde_json::json!({
+                    "total": 1,
+                    "data": [
+                        { "id": 610001, "type": 1, "name": "SP1", "name_cn": "特别篇1", "sort": 1.0, "ep": 1.0, "airdate": "2023-10-01" }
+                    ]
+                })
+                .to_string(),
+            ),
+            "/v0/episodes?subject_id=600001&type=0&limit=100&offset=0" => (
+                200,
+                serde_json::json!({
+                    "total": 1,
+                    "data": [
+                        { "id": 610101, "type": 0, "name": "S1E1", "name_cn": "第一季第一话", "sort": 1.0, "ep": 1.0, "airdate": "2023-10-08" }
+                    ]
+                })
+                .to_string(),
+            ),
+            "/v0/subjects/600001/subjects" => (
+                200,
+                serde_json::json!([
+                    { "id": 600002, "type": 2, "relation": "续集", "name": "Season 2", "platform": "TV" }
+                ])
+                .to_string(),
+            ),
+            "/v0/episodes?subject_id=600002&type=0&limit=100&offset=0" => (
+                200,
+                serde_json::json!({
+                    "total": 1,
+                    "data": [
+                        { "id": 610201, "type": 0, "name": "S2E1", "name_cn": "第二季第一话", "sort": 13.0, "ep": 1.0, "airdate": "2025-01-05" }
+                    ]
+                })
+                .to_string(),
+            ),
+            // Cycle back to 600001 must terminate gracefully without infinite loops.
+            "/v0/subjects/600002/subjects" => (
+                200,
+                serde_json::json!([
+                    { "id": 600001, "type": 2, "relation": "续集", "name": "Cycle", "platform": "TV" }
+                ])
+                .to_string(),
+            ),
+            _ => (404, r#"{}"#.into()),
+        })
+        .await;
+
+        let provider = BangumiProvider::with_base_url(None, &server.base_url, 2);
+        let catalog = provider.get_episode_catalog("600001", None).await?;
+        assert_eq!(catalog.len(), 3);
+        assert_eq!(
+            catalog
+                .iter()
+                .map(|ep| (ep.season_number, ep.episode_number, ep.name.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 1, Some("特别篇1")),
+                (1, 1, Some("第一季第一话")),
+                (2, 1, Some("第二季第一话")),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auth_scope_isolates_cached_subject_and_episode_responses() -> AppResult<()> {
+        let server = MockBangumiServer::start(|req| {
+            let is_authed = req
+                .headers
+                .get("authorization")
+                .is_some_and(|val| val == "Bearer secret-pat");
+            if !is_authed {
+                return (404, r#"{"title":"Not Found"}"#.into());
+            }
+            match req.target.as_str() {
+                "/v0/subjects/777001" => (
+                    200,
+                    serde_json::json!({
+                        "name": "Private Subject",
+                        "name_cn": "私密番剧",
+                        "summary": "仅认证可见",
+                        "date": "2024-04-01"
+                    })
+                    .to_string(),
+                ),
+                "/v0/subjects/777001/characters" | "/v0/subjects/777001/persons" => {
+                    (200, "[]".into())
+                }
+                "/v0/episodes?subject_id=777001&type=0&limit=100&offset=0" => (
+                    200,
+                    serde_json::json!({
+                        "total": 1,
+                        "data": [
+                            {
+                                "id": 777101,
+                                "type": 0,
+                                "name": "Secret Ep 1",
+                                "name_cn": "私密第一话",
+                                "sort": 1.0,
+                                "ep": 1.0,
+                                "airdate": "2024-04-01"
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ),
+                _ => (404, r#"{"title":"Not Found"}"#.into()),
+            }
+        })
+        .await;
+
+        let anon = BangumiProvider::with_base_url(None, &server.base_url, 2);
+        let authed = BangumiProvider::with_base_url(Some("secret-pat".into()), &server.base_url, 2);
+
+        // Unauthenticated 404 is cached under `meta=anon` and must NOT poison `meta=auth`.
+        assert!(matches!(
+            anon.get_metadata("777001", MediaType::Series, None).await,
+            Err(AppError::NotFound(_))
+        ));
+        let detail = authed
+            .get_metadata("777001", MediaType::Series, None)
+            .await?;
+        assert_eq!(detail.title.as_deref(), Some("私密番剧"));
+
+        // Conversely, the cached authenticated 200 must NOT leak to anonymous lookups.
+        assert!(matches!(
+            anon.get_metadata("777001", MediaType::Series, None).await,
+            Err(AppError::NotFound(_))
+        ));
+
+        // Same isolation holds for `get_episodes_page`.
+        assert!(matches!(
+            anon.get_metadata("777001:1:1", MediaType::Episode, None)
+                .await,
+            Err(AppError::NotFound(_))
+        ));
+        let ep = authed
+            .get_metadata("777001:1:1", MediaType::Episode, None)
+            .await?;
+        assert_eq!(ep.title.as_deref(), Some("私密第一话"));
+        assert!(matches!(
+            anon.get_metadata("777001:1:1", MediaType::Episode, None)
+                .await,
+            Err(AppError::NotFound(_))
+        ));
+        let ep_cached = authed
+            .get_metadata("777001:1:1", MediaType::Episode, None)
+            .await?;
+        assert_eq!(ep_cached.title.as_deref(), Some("私密第一话"));
+
+        // Verify each scope made exactly one upstream request per endpoint and served repeats from cache.
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|req| req.target == "/v0/subjects/777001")
+                .count(),
+            2
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|req| req.target.starts_with("/v0/episodes"))
+                .count(),
+            2
+        );
         Ok(())
     }
 }

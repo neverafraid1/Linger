@@ -462,7 +462,7 @@ export default function ItemDetailModal({
       if (matched.length === 0) {
         setScrapeError(
           searchProvider === 'Bangumi'
-            ? '未找到 Bangumi 匹配结果。请确认该媒体库已启用 Bangumi，或修改搜索词、年份后重试。'
+            ? '未找到 Bangumi 匹配结果。请修改搜索词、年份后重试。'
             : '未找到匹配结果。请修改搜索词、年份后重试。',
         )
       }

@@ -171,7 +171,14 @@ async fn refresh_one_item_metadata(
         .clone_from(&provider_cfg.library_name);
     scrape_opts.replace_metadata = replace_metadata;
     scrape_opts.replace_images = replace_images;
-    let sources = provider_cfg.sources(&scrape_opts);
+    let has_effective_remote = provider_cfg
+        .providers
+        .has_effective_sources_for_options(&scrape_opts);
+    let sources = if has_effective_remote {
+        provider_cfg.sources(&scrape_opts)
+    } else {
+        Vec::new()
+    };
 
     let mpath = row.path.as_deref().map(PathBuf::from);
     // Skip directory enumeration completely when neither local NFO nor local

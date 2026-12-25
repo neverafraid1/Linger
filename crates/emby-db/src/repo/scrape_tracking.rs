@@ -303,7 +303,7 @@ impl MetadataIssue {
                         CASE WHEN jsonb_typeof(media_items.provider_ids) = 'object'
                              THEN media_items.provider_ids ELSE '{}'::jsonb END
                     ) p
-                    WHERE lower(p.key) IN ('tmdb', 'tvdb', 'imdb')
+                    WHERE lower(p.key) IN ('tmdb', 'tvdb', 'imdb', 'bangumi')
                       AND jsonb_typeof(p.value) IN ('number', 'string')
                       AND (p.value #>> '{}') ~ '[^[:space:]]'
                 )"#
@@ -379,5 +379,10 @@ mod tests {
             previous = Some(minutes);
         }
         assert_eq!(retry_delay(Some(0), previous), Duration::minutes(5));
+    }
+
+    #[test]
+    fn unmatched_issue_predicate_recognizes_bangumi_provider_id() {
+        assert!(MetadataIssue::Unmatched.predicate().contains("'bangumi'"));
     }
 }

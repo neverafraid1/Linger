@@ -161,7 +161,7 @@ pub fn effective_user_policy(policy: &Value) -> Value {
     effective
 }
 
-const LINLANG_TRACK_PREFERENCE_CONFIG_KEYS: [&str; 6] = [
+pub const LINLANG_TRACK_PREFERENCE_CONFIG_KEYS: [&str; 6] = [
     "LinlangAudioLanguageOrder",
     "LinlangSubtitleLanguageOrder",
     "LinlangPreferExternalSubtitles",
@@ -169,6 +169,44 @@ const LINLANG_TRACK_PREFERENCE_CONFIG_KEYS: [&str; 6] = [
     "LinlangPreferTextSubtitles",
     "LinlangCustomSubtitleMode",
 ];
+
+fn non_empty_subtitle_mode(user_config: &Value) -> Option<String> {
+    user_config
+        .get("SubtitleMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .map(emby_core::state::sanitize_subtitle_mode)
+}
+
+/// Returns whether a stored user configuration carries an explicit per-user
+/// `SubtitleMode` override rather than inheriting the server global default.
+pub fn has_explicit_custom_subtitle_mode(user_config: &Value) -> bool {
+    match user_config
+        .get("LinlangCustomSubtitleMode")
+        .and_then(Value::as_bool)
+    {
+        Some(custom) => custom,
+        None => non_empty_subtitle_mode(user_config).is_some_and(|mode| mode != "Smart"),
+    }
+}
+
+/// Resolves the effective `SubtitleMode` consistently for both User API
+/// responses and `PlaybackInfo` track selection.
+pub fn resolve_effective_subtitle_mode(user_config: &Value, global_mode: &str) -> String {
+    let fallback = emby_core::state::sanitize_subtitle_mode(global_mode);
+    match user_config
+        .get("LinlangCustomSubtitleMode")
+        .and_then(Value::as_bool)
+    {
+        Some(true) => non_empty_subtitle_mode(user_config).unwrap_or(fallback),
+        Some(false) => fallback,
+        None => match non_empty_subtitle_mode(user_config) {
+            Some(mode) if mode != "Smart" => mode,
+            _ => fallback,
+        },
+    }
+}
 
 pub fn effective_user_configuration(configuration: &Value) -> Value {
     apply_user_defaults(
@@ -193,19 +231,9 @@ pub fn effective_user_configuration_with_global(
     global_subtitle_mode: &str,
 ) -> Value {
     let mut effective = effective_user_configuration(configuration);
-    let has_custom_mode = configuration
-        .get("LinlangCustomSubtitleMode")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let global_mode = global_subtitle_mode.trim();
-    if !has_custom_mode
-        && !global_mode.is_empty()
-        && let Some(obj) = effective.as_object_mut()
-    {
-        obj.insert(
-            "SubtitleMode".into(),
-            Value::String(global_mode.to_string()),
-        );
+    let effective_mode = resolve_effective_subtitle_mode(configuration, global_subtitle_mode);
+    if let Some(obj) = effective.as_object_mut() {
+        obj.insert("SubtitleMode".into(), Value::String(effective_mode));
     }
     effective
 }
@@ -260,6 +288,35 @@ mod tests {
     fn effective_user_configuration_with_global_applies_global_mode_unless_custom() {
         let inherited = effective_user_configuration_with_global(&json!({}), "Always");
         assert_eq!(inherited["SubtitleMode"], "Always");
+
+        let default_smart_inherits =
+            effective_user_configuration_with_global(&json!({ "SubtitleMode": "Smart" }), "Always");
+        assert_eq!(default_smart_inherits["SubtitleMode"], "Always");
+
+        let explicit_false_inherits = effective_user_configuration_with_global(
+            &json!({
+                "LinlangCustomSubtitleMode": false,
+                "SubtitleMode": "None"
+            }),
+            "Always",
+        );
+        assert_eq!(explicit_false_inherits["SubtitleMode"], "Always");
+
+        // Upgraded or migrated users who had an explicit non-Smart SubtitleMode
+        // without LinlangCustomSubtitleMode preserve their override in both User API and PlaybackInfo.
+        let upgraded_custom =
+            effective_user_configuration_with_global(&json!({ "SubtitleMode": "Always" }), "Smart");
+        assert_eq!(upgraded_custom["SubtitleMode"], "Always");
+        assert_eq!(
+            resolve_effective_subtitle_mode(&json!({ "SubtitleMode": "Always" }), "Smart"),
+            "Always"
+        );
+        assert!(has_explicit_custom_subtitle_mode(
+            &json!({ "SubtitleMode": "Always" })
+        ));
+        assert!(!has_explicit_custom_subtitle_mode(
+            &json!({ "SubtitleMode": "Smart" })
+        ));
 
         let custom = effective_user_configuration_with_global(
             &json!({

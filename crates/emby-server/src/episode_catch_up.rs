@@ -133,17 +133,6 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
             .map(|v| v.to_ascii_uppercase())
             .unwrap_or_else(|| default_country.clone());
 
-        let providers = ProviderBundle::from_app_state(state, &rt, &lang, &country)
-            .with_cancellation(cancel_rx.clone())
-            .without_response_cache();
-        if providers.scrape_sources().is_empty() {
-            debug!(
-                library = %lib.name,
-                "Skipping catch-up refresh: no metadata providers configured"
-            );
-            continue;
-        }
-
         let mut scrape_opts = ScrapeOptions::from_library_options(options, "Episode");
         scrape_opts.library_name = Some(lib.name.clone());
         // Ignore stale local placeholder NFOs so newly published remote translations
@@ -154,6 +143,17 @@ pub async fn refresh_recent_episodes(state: &AppState, task_key: &str) -> Result
         scrape_opts.fill_missing_only = true;
         scrape_opts.refresh_non_chinese_title =
             refresh_non_chinese && lang.to_ascii_lowercase().starts_with("zh");
+
+        let providers = ProviderBundle::from_app_state(state, &rt, &lang, &country)
+            .with_cancellation(cancel_rx.clone())
+            .without_response_cache();
+        if !providers.has_effective_sources_for_options(&scrape_opts) {
+            debug!(
+                library = %lib.name,
+                "Skipping catch-up refresh: no metadata providers configured"
+            );
+            continue;
+        }
 
         inspected += collect_library_catch_up_work(
             state,
@@ -296,10 +296,13 @@ async fn refresh_queued_episodes(
                 if *cancel_rx.borrow() {
                     return;
                 }
-                let sources = item.providers.scrape_sources();
-                if sources.is_empty() {
+                if !item
+                    .providers
+                    .has_effective_sources_for_options(&item.scrape_opts)
+                {
                     return;
                 }
+                let sources = item.providers.scrape_sources();
                 let media_path = item.row.path.as_deref().map(PathBuf::from);
                 let request = ScrapeRequest {
                     item_id: item.row.id,

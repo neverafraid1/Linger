@@ -691,6 +691,29 @@ impl ProviderBundle {
         }
         sources
     }
+
+    pub fn has_effective_sources_for_options(&self, options: &ScrapeOptions) -> bool {
+        let all = self.scrape_sources();
+        !ordered_metadata_sources(&all, options, false).is_empty()
+            || !ordered_images(&all, options).is_empty()
+    }
+
+    pub fn has_effective_sources_for_library(
+        &self,
+        lib_opts: &serde_json::Value,
+        content_type: &str,
+    ) -> bool {
+        let item_types: &[&str] = if content_type.eq_ignore_ascii_case("tvshows") {
+            &["Series", "Season", "Episode"]
+        } else {
+            &["Movie"]
+        };
+        item_types.iter().any(|item_type| {
+            self.has_effective_sources_for_options(&ScrapeOptions::from_library_options(
+                lib_opts, item_type,
+            ))
+        })
+    }
 }
 
 #[derive(Default)]
@@ -4858,6 +4881,71 @@ mod tests {
             .collect();
         assert_eq!(meta_names, vec!["Bangumi", "TheMovieDb"]);
         assert_eq!(img_names, vec!["Bangumi", "TheMovieDb"]);
+    }
+
+    #[test]
+    fn provider_bundle_effective_sources_respect_bangumi_opt_in() {
+        let bangumi_only = super::ProviderBundle {
+            bangumi: Some(std::sync::Arc::new(crate::bangumi::BangumiProvider::new(
+                None, 2,
+            ))),
+            ..Default::default()
+        };
+
+        // Raw scrape_sources() includes Bangumi, but unconfigured libraries must remain inactive.
+        assert!(!bangumi_only.scrape_sources().is_empty());
+        assert!(!bangumi_only.has_effective_sources_for_options(&ScrapeOptions::default()));
+        assert!(!bangumi_only.has_effective_sources_for_library(&serde_json::json!({}), "movies"));
+        assert!(!bangumi_only.has_effective_sources_for_library(&serde_json::json!({}), "tvshows"));
+
+        // Configured non-Bangumi libraries (e.g. default TMDB-only without an API key) remain inactive.
+        let tmdb_only_lib = serde_json::json!({
+            "TypeOptions": [{
+                "Type": "Movie",
+                "MetadataFetchers": ["TheMovieDb"],
+                "ImageFetchers": ["TheMovieDb"]
+            }]
+        });
+        assert!(!bangumi_only.has_effective_sources_for_library(&tmdb_only_lib, "movies"));
+        assert!(!bangumi_only.has_effective_sources_for_options(
+            &ScrapeOptions::from_library_options(&tmdb_only_lib, "Movie")
+        ));
+
+        // Enabling Bangumi in MetadataFetchers activates matching options and TV library.
+        let bangumi_meta_lib = serde_json::json!({
+            "TypeOptions": [
+                {
+                    "Type": "Series",
+                    "MetadataFetchers": [],
+                    "ImageFetchers": []
+                },
+                {
+                    "Type": "Episode",
+                    "MetadataFetchers": ["Bangumi"],
+                    "ImageFetchers": []
+                }
+            ]
+        });
+        assert!(!bangumi_only.has_effective_sources_for_options(
+            &ScrapeOptions::from_library_options(&bangumi_meta_lib, "Series")
+        ));
+        assert!(bangumi_only.has_effective_sources_for_options(
+            &ScrapeOptions::from_library_options(&bangumi_meta_lib, "Episode")
+        ));
+        assert!(bangumi_only.has_effective_sources_for_library(&bangumi_meta_lib, "tvshows"));
+
+        // Enabling Bangumi in ImageFetchers alone also activates the options and movie library.
+        let bangumi_image_lib = serde_json::json!({
+            "TypeOptions": [{
+                "Type": "Movie",
+                "MetadataFetchers": [],
+                "ImageFetchers": ["Bangumi"]
+            }]
+        });
+        assert!(bangumi_only.has_effective_sources_for_options(
+            &ScrapeOptions::from_library_options(&bangumi_image_lib, "Movie")
+        ));
+        assert!(bangumi_only.has_effective_sources_for_library(&bangumi_image_lib, "movies"));
     }
 
     #[test]

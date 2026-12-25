@@ -334,6 +334,17 @@ async fn test_global_playback_track_preferences_and_playback_info_selection() {
         viewer_after_restore["Configuration"]["SubtitleMode"],
         json!("Smart")
     );
+    let info_a_after_restore = post_playback_info(
+        &app,
+        movie_a_id,
+        &viewer_token,
+        json!({ "UserId": viewer_id.to_string() }),
+    )
+    .await;
+    assert!(
+        info_a_after_restore["MediaSources"][0]["DefaultSubtitleStreamIndex"].is_null(),
+        "Restoring global Smart after an unrelated user save must restore Smart behavior in PlaybackInfo too: {info_a_after_restore}"
+    );
 
     // Explicitly setting viewer SubtitleMode to None overrides global Smart even for Japanese audio.
     assert_eq!(
@@ -358,6 +369,57 @@ async fn test_global_playback_track_preferences_and_playback_info_selection() {
     assert!(
         info_b_none["MediaSources"][0]["DefaultSubtitleStreamIndex"].is_null(),
         "Explicit user SubtitleMode=None must override global Smart: {info_b_none}"
+    );
+
+    // Resetting LinlangCustomSubtitleMode via partial update removes the override and restores inheritance.
+    assert_eq!(
+        app.post_auth(
+            &format!("/Users/{}/Configuration/Partial", viewer_id.simple()),
+            &admin_token,
+        )
+        .json(&json!({
+            "LinlangCustomSubtitleMode": false,
+            "LinlangAudioLanguageOrder": null
+        }))
+        .send()
+        .await
+        .expect("POST /Users/{id}/Configuration/Partial reset override")
+        .status(),
+        204
+    );
+    let viewer_after_reset: Value = app
+        .get_auth(&format!("/Users/{}", viewer_id.simple()), &viewer_token)
+        .send()
+        .await
+        .expect("GET /Users/{id} after reset")
+        .json()
+        .await
+        .expect("user JSON");
+    assert_eq!(
+        viewer_after_reset["Configuration"]["SubtitleMode"],
+        json!("Smart")
+    );
+    assert!(
+        viewer_after_reset["Configuration"]
+            .get("LinlangCustomSubtitleMode")
+            .is_none()
+    );
+    assert!(
+        viewer_after_reset["Configuration"]
+            .get("LinlangAudioLanguageOrder")
+            .is_none()
+    );
+    let info_b_after_reset = post_playback_info(
+        &app,
+        movie_b_id,
+        &viewer_token,
+        json!({ "UserId": viewer_id.to_string() }),
+    )
+    .await;
+    assert_eq!(
+        info_b_after_reset["MediaSources"][0]["DefaultSubtitleStreamIndex"],
+        json!(4),
+        "Resetting custom SubtitleMode must restore global Smart selection in PlaybackInfo: {info_b_after_reset}"
     );
 
     // Cleanup global settings and test fixtures.
@@ -769,6 +831,241 @@ async fn test_cross_episode_semantic_track_memory_and_clear() {
         ep2_from_playback_info["MediaSources"][0]["DefaultSubtitleStreamIndex"],
         json!(2),
         "IsPlayback=true PlaybackInfo must persist semantic selection for Episode 2: {ep2_from_playback_info}"
+    );
+
+    // Cleanup global settings and test fixtures.
+    restore_global_track_preferences(&app, &pool, &admin_token).await;
+    emby_db::repo::libraries::delete(&pool, library_id)
+        .await
+        .expect("cleanup library");
+    emby_db::repo::users::delete(&pool, viewer_id)
+        .await
+        .expect("cleanup viewer");
+    emby_db::repo::users::delete(&pool, admin_id)
+        .await
+        .expect("cleanup admin");
+}
+
+/// Echoing server-computed default tracks or `-1` when no subtitle matched on
+/// Episode 1 via `PlaybackInfo(IsPlayback=true)` or `/Sessions/Playing` must
+/// never pollute series track memory and suppress subtitle auto-selection on
+/// Episode 2.
+#[tokio::test]
+#[ignore = "requires running PostgreSQL (run with --include-ignored)"]
+async fn test_echoed_default_and_disabled_subtitle_do_not_pollute_series_memory() {
+    let _guard = global_config_lock().lock().await;
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+
+    let (admin_id, admin_token, _admin_sess) = app
+        .create_and_login_user(&pool, &format!("echo_admin_{suffix}"), true)
+        .await;
+    let (viewer_id, viewer_token, _viewer_sess) = app
+        .create_and_login_user(&pool, &format!("echo_viewer_{suffix}"), false)
+        .await;
+
+    assert_eq!(
+        app.post_auth("/System/Configuration", &admin_token)
+            .json(&json!({
+                "PlaybackTrackPreferences": default_playback_track_preferences_json()
+            }))
+            .send()
+            .await
+            .expect("set default track preferences")
+            .status(),
+        204
+    );
+
+    let library_id = insert_test_library(&pool, &format!("TrackEchoLib_{suffix}"), "tvshows").await;
+    let (series_id, episodes) = insert_test_series_and_episodes(
+        &pool,
+        library_id,
+        &format!("EchoSeries_{suffix}"),
+        unique_tmdb_id(),
+        14_400_000_000,
+        &[(1, 1, "Episode 1"), (1, 2, "Episode 2")],
+    )
+    .await;
+    let [ep1, ep2] = [episodes[0], episodes[1]];
+    let dir = format!("/media/trackecho_{suffix}");
+
+    // Episode 1 has NO matching Chinese subtitle (only English) -> Smart returns DefaultSubtitleStreamIndex: null.
+    let ep1_streams = json!([
+        { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 1920, "Height": 1080 },
+        { "Index": 1, "Type": "Audio", "Codec": "flac", "Language": "jpn", "Title": "Japanese", "IsDefault": true },
+        {
+            "Index": 2,
+            "Type": "Subtitle",
+            "Codec": "subrip",
+            "Language": "eng",
+            "Title": "English",
+            "IsExternal": true,
+            "IsTextSubtitleStream": true,
+            "Path": format!("{dir}/Show.S01E01.eng.srt")
+        }
+    ]);
+    sqlx::query(
+        "UPDATE media_versions SET path = $2, media_streams = $3, container = 'mkv', size = 500000000 WHERE id = $1",
+    )
+    .bind(ep1)
+    .bind(format!("{dir}/Show.S01E01.mkv"))
+    .bind(&ep1_streams)
+    .execute(&pool)
+    .await
+    .expect("update ep1 streams");
+
+    // Episode 2 has Japanese audio + external zh-hans-bilingual ASS.
+    let ep2_streams = json!([
+        { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 1920, "Height": 1080 },
+        { "Index": 1, "Type": "Audio", "Codec": "flac", "Language": "jpn", "Title": "Japanese", "IsDefault": true },
+        {
+            "Index": 2,
+            "Type": "Subtitle",
+            "Codec": "ass",
+            "Language": "chi",
+            "Title": "简日双语",
+            "IsExternal": true,
+            "IsTextSubtitleStream": true,
+            "Path": format!("{dir}/Show.S01E02.chs&jpn.ass")
+        }
+    ]);
+    sqlx::query(
+        "UPDATE media_versions SET path = $2, media_streams = $3, container = 'mkv', size = 500000000 WHERE id = $1",
+    )
+    .bind(ep2)
+    .bind(format!("{dir}/Show.S01E02.mkv"))
+    .bind(&ep2_streams)
+    .execute(&pool)
+    .await
+    .expect("update ep2 streams");
+
+    // 1. Episode 1 PlaybackInfo returns null subtitle.
+    let ep1_probe = post_playback_info(
+        &app,
+        ep1,
+        &viewer_token,
+        json!({ "UserId": viewer_id.to_string() }),
+    )
+    .await;
+    assert_eq!(
+        ep1_probe["MediaSources"][0]["DefaultAudioStreamIndex"],
+        json!(1)
+    );
+    assert!(ep1_probe["MediaSources"][0]["DefaultSubtitleStreamIndex"].is_null());
+
+    // 2. Client echoes IsPlayback=true + AudioStreamIndex=1 + SubtitleStreamIndex=-1 on Episode 1
+    //    and reports the same initial tracks via /Sessions/Playing.
+    let ep1_play = post_playback_info(
+        &app,
+        ep1,
+        &viewer_token,
+        json!({
+            "UserId": viewer_id.to_string(),
+            "IsPlayback": true,
+            "AudioStreamIndex": 1,
+            "SubtitleStreamIndex": -1
+        }),
+    )
+    .await;
+    assert!(ep1_play["MediaSources"][0]["DefaultSubtitleStreamIndex"].is_null());
+
+    let ps1 = format!("ps-echo-ep1-{suffix}");
+    assert_eq!(
+        app.post_auth("/Sessions/Playing", &viewer_token)
+            .json(&json!({
+                "ItemId": ep1.to_string(),
+                "PlaySessionId": ps1,
+                "PositionTicks": 0,
+                "AudioStreamIndex": 1,
+                "SubtitleStreamIndex": -1
+            }))
+            .send()
+            .await
+            .expect("start ep1")
+            .status(),
+        204
+    );
+    assert_eq!(
+        app.post_auth("/Sessions/Playing/Stopped", &viewer_token)
+            .json(&json!({
+                "ItemId": ep1.to_string(),
+                "PlaySessionId": ps1,
+                "PositionTicks": 500_000_000i64,
+                "AudioStreamIndex": 1,
+                "SubtitleStreamIndex": -1
+            }))
+            .send()
+            .await
+            .expect("stop ep1")
+            .status(),
+        204
+    );
+
+    let saved_after_ep1 =
+        emby_db::repo::track_selections::get_for_playback(&pool, viewer_id, ep1, Some(series_id))
+            .await
+            .expect("query track selections after ep1");
+    assert!(
+        saved_after_ep1.is_empty(),
+        "Echoed defaults on Episode 1 must not write user_track_selections: {saved_after_ep1:?}"
+    );
+
+    // 3. Episode 2 MUST still auto-select zh-hans-bilingual.ass (index 2), NOT null.
+    let ep2_info = post_playback_info(
+        &app,
+        ep2,
+        &viewer_token,
+        json!({ "UserId": viewer_id.to_string() }),
+    )
+    .await;
+    assert_eq!(
+        ep2_info["MediaSources"][0]["DefaultSubtitleStreamIndex"],
+        json!(2),
+        "Episode 2 must still auto-select zh-hans-bilingual ASS after Episode 1 echoed -1: {ep2_info}"
+    );
+
+    // 4. Echoing Episode 2's auto-selected defaults (audio 1, subtitle 2) must also not freeze into DB.
+    let ep2_play = post_playback_info(
+        &app,
+        ep2,
+        &viewer_token,
+        json!({
+            "UserId": viewer_id.to_string(),
+            "IsPlayback": true,
+            "AudioStreamIndex": 1,
+            "SubtitleStreamIndex": 2
+        }),
+    )
+    .await;
+    assert_eq!(
+        ep2_play["MediaSources"][0]["DefaultSubtitleStreamIndex"],
+        json!(2)
+    );
+
+    let ps2 = format!("ps-echo-ep2-{suffix}");
+    assert_eq!(
+        app.post_auth("/Sessions/Playing", &viewer_token)
+            .json(&json!({
+                "ItemId": ep2.to_string(),
+                "PlaySessionId": ps2,
+                "PositionTicks": 0,
+                "AudioStreamIndex": 1,
+                "SubtitleStreamIndex": 2
+            }))
+            .send()
+            .await
+            .expect("start ep2")
+            .status(),
+        204
+    );
+    let saved_after_ep2 =
+        emby_db::repo::track_selections::get_for_playback(&pool, viewer_id, ep2, Some(series_id))
+            .await
+            .expect("query track selections after ep2");
+    assert!(
+        saved_after_ep2.is_empty(),
+        "Echoed auto-selected defaults on Episode 2 must not write user_track_selections: {saved_after_ep2:?}"
     );
 
     // Cleanup global settings and test fixtures.

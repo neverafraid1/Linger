@@ -80,7 +80,7 @@ fn normalized_provider_id(provider_ids: &JsonValue, provider: &str) -> Option<St
 }
 
 fn trusted_provider_ids(value: &JsonValue) -> impl Iterator<Item = (&'static str, String)> {
-    ["tmdb", "tvdb", "imdb"]
+    ["tmdb", "tvdb", "imdb", "bangumi"]
         .into_iter()
         .filter_map(move |provider| {
             normalized_provider_id(value, provider).map(|id| (provider, id))
@@ -162,10 +162,10 @@ pub fn derive_entity_user_data_keys(
             }
         }
         other => {
-            // Movies and other non-TV items prefer IMDb over TVDB.
+            // Movies and other non-TV items prefer IMDb over TVDB, with Bangumi lowest priority.
             let prefix = other.trim().to_ascii_lowercase();
             if !prefix.is_empty() {
-                for provider in ["tmdb", "imdb", "tvdb"] {
+                for provider in ["tmdb", "imdb", "tvdb", "bangumi"] {
                     if let Some(id) = normalized_provider_id(provider_ids, provider) {
                         push_unique(
                             &mut candidates,
@@ -286,7 +286,7 @@ pub fn cross_library_key_lock_scope(data_key: &str) -> Option<String> {
 
 /// Derive Tier 1d cross-library advisory lock scopes from the exact keys
 /// [`derive_entity_user_data_keys`] would emit for `(item_type, provider_ids)`
-/// (covering `Tmdb`/`Tvdb`/`Imdb` AND standalone `TmdbSeries` on Season/Episode).
+/// (covering `Tmdb`/`Tvdb`/`Imdb`/`Bangumi` AND standalone `TmdbSeries` on Season/Episode).
 pub fn cross_library_scopes_for_provider_ids(
     item_type: &str,
     provider_ids: &JsonValue,
@@ -419,7 +419,7 @@ pub async fn resolve_single_version_data_key_locked(
 }
 
 /// Extracts normalized `(provider_lower, external_id_lower)` pairs for trusted
-/// external providers (`Tmdb`, `Tvdb`, `Imdb`) from a `provider_ids` JSON object.
+/// external providers (`Tmdb`, `Tvdb`, `Imdb`, `Bangumi`) from a `provider_ids` JSON object.
 pub fn trusted_provider_pairs_from_json(value: &serde_json::Value) -> Vec<(String, String)> {
     trusted_provider_ids(value)
         .map(|(provider, id)| (provider.to_owned(), id))
@@ -1722,6 +1722,86 @@ mod tests {
         assert!(
             collect_safe_merge_source_keys(id, "movie:tmdb:111", &reset_keys, KeySyncMode::Enrich)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn bangumi_keys_generate_stable_identity_and_yield_to_tmdb() {
+        let id = 42_i64;
+
+        let bgm_movie = derive_entity_user_data_keys(
+            id,
+            "Movie",
+            &json!({ "Bangumi": " 400603 " }),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(bgm_movie.canonical_key, "movie:bangumi:400603");
+        assert!(bgm_movie.alias_keys.is_empty());
+
+        let bgm_series = derive_entity_user_data_keys(
+            id,
+            "Series",
+            &json!({ "Bangumi": "400602" }),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(bgm_series.canonical_key, "series:bangumi:400602");
+        assert!(bgm_series.alias_keys.is_empty());
+
+        let bgm_episode = derive_entity_user_data_keys(
+            id,
+            "Episode",
+            &json!({ "Bangumi": "900101" }),
+            Some(&json!({ "Bangumi": "400602" })),
+            Some(1),
+            Some(1),
+        );
+        assert_eq!(bgm_episode.canonical_key, "episode:bangumi:400602:s1:e1");
+        assert_eq!(bgm_episode.alias_keys, vec!["episode:bangumi_id:900101"]);
+
+        // Dual TMDB + Bangumi items keep TMDB as canonical key and Bangumi as lowest-priority alias.
+        let dual_movie = derive_entity_user_data_keys(
+            id,
+            "Movie",
+            &json!({ "Bangumi": "400603", "Tmdb": "27205" }),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(dual_movie.canonical_key, "movie:tmdb:27205");
+        assert_eq!(dual_movie.alias_keys, vec!["movie:bangumi:400603"]);
+
+        let dual_series = derive_entity_user_data_keys(
+            id,
+            "Series",
+            &json!({
+                "Bangumi": "400602",
+                "Imdb": "tt22248376",
+                "Tvdb": "424536",
+                "Tmdb": "209867"
+            }),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(dual_series.canonical_key, "series:tmdb:209867");
+        assert_eq!(
+            dual_series.alias_keys,
+            vec![
+                "series:tvdb:424536",
+                "series:imdb:tt22248376",
+                "series:bangumi:400602",
+            ]
+        );
+        assert_eq!(
+            trusted_provider_pairs_from_json(&json!({ "Bangumi": "400602", "Tmdb": "209867" })),
+            vec![
+                ("tmdb".to_string(), "209867".to_string()),
+                ("bangumi".to_string(), "400602".to_string()),
+            ]
         );
     }
 }

@@ -219,20 +219,7 @@ fn user_string_array(config: &Value, key: &str) -> Option<Vec<String>> {
 }
 
 fn resolve_subtitle_mode(global: &PlaybackTrackPreferences, user_config: &Value) -> String {
-    let global_mode = sanitize_subtitle_mode(&global.subtitle_mode);
-    match user_config
-        .get("LinlangCustomSubtitleMode")
-        .and_then(Value::as_bool)
-    {
-        Some(true) => user_non_empty_str(user_config, "SubtitleMode")
-            .map(sanitize_subtitle_mode)
-            .unwrap_or(global_mode),
-        Some(false) => global_mode,
-        None => match user_non_empty_str(user_config, "SubtitleMode").map(sanitize_subtitle_mode) {
-            Some(mode) if mode != "Smart" => mode,
-            _ => global_mode,
-        },
-    }
+    crate::user_helpers::resolve_effective_subtitle_mode(user_config, &global.subtitle_mode)
 }
 
 fn resolve_audio_language_order(
@@ -1352,6 +1339,32 @@ fn match_remembered_track(
     best.map(|(_, _, std::cmp::Reverse(index))| index)
 }
 
+fn remembered_candidate_is_compatible(
+    candidate: &ClassifiedStream<'_>,
+    remembered: &TrackFingerprint,
+    is_audio: bool,
+    remembered_is_commentary: bool,
+    signature_matches: bool,
+    language_matches: bool,
+) -> bool {
+    if !signature_matches && !language_matches {
+        return false;
+    }
+    if remembered.language.is_some() && candidate.language.is_some() && !language_matches {
+        return false;
+    }
+    if is_audio && candidate.is_commentary != remembered_is_commentary {
+        return false;
+    }
+    if remembered.variant.is_some()
+        && candidate.variant != remembered.variant
+        && (!signature_matches || candidate.variant.is_some())
+    {
+        return false;
+    }
+    true
+}
+
 fn score_remembered_candidate(
     candidate: &ClassifiedStream<'_>,
     remembered: &TrackFingerprint,
@@ -1369,19 +1382,15 @@ fn score_remembered_candidate(
         .as_deref()
         .is_some_and(|lang| candidate.language.as_deref() == Some(lang));
 
-    if !signature_matches && !language_matches {
+    if !remembered_candidate_is_compatible(
+        candidate,
+        remembered,
+        is_audio,
+        remembered_is_commentary,
+        signature_matches,
+        language_matches,
+    ) {
         return None;
-    }
-    if !signature_matches {
-        if remembered.language.is_some() && candidate.language.is_some() && !language_matches {
-            return None;
-        }
-        if remembered.variant.is_some() && candidate.variant != remembered.variant {
-            return None;
-        }
-        if is_audio && candidate.is_commentary != remembered_is_commentary {
-            return None;
-        }
     }
 
     let mut score = 0_i32;
@@ -2536,5 +2545,140 @@ mod tests {
         assert_eq!(custom_smart.subtitle_language_order, vec!["eng"]);
         assert!(!custom_smart.prefer_external_subtitles);
         assert!(custom_smart.prefer_text_subtitles);
+    }
+
+    #[test]
+    fn remembered_track_rejects_language_and_variant_conflicts_with_generic_titles() {
+        // Episode 1 remembered English audio titled "5.1" must NOT match Episode 2 Japanese audio titled "5.1".
+        let ep1_eng_audio = audio_stream(1, Some("eng"), Some("5.1"), false);
+        let remembered_audio = RememberedTracks {
+            series_audio: Some(TrackFingerprint::from_stream(&ep1_eng_audio, None)),
+            ..Default::default()
+        };
+        let ep2_audio_streams = vec![
+            audio_stream(1, Some("jpn"), Some("5.1"), false),
+            audio_stream(2, Some("chi"), Some("国语"), true),
+        ];
+        let mut prefs = default_effective_prefs();
+        prefs.audio_language_order = vec!["zh-mandarin".into(), "original".into()];
+        let selected_audio = select_default_tracks(
+            &ep2_audio_streams,
+            None,
+            &prefs,
+            &remembered_audio,
+            None,
+            None,
+        );
+        assert_eq!(selected_audio.audio_index, Some(2));
+
+        // Episode 1 remembered English subtitle titled "Forced" must NOT match Episode 2 Chinese subtitle titled "Forced".
+        let ep1_eng_forced = subtitle_stream(
+            2,
+            Some("eng"),
+            Some("Forced"),
+            "subrip",
+            false,
+            None,
+            false,
+            true,
+            None,
+        );
+        let remembered_sub = RememberedTracks {
+            series_subtitle: Some(TrackFingerprint::from_stream(&ep1_eng_forced, None)),
+            ..Default::default()
+        };
+        let ep2_sub_streams = vec![
+            audio_stream(1, Some("jpn"), Some("Japanese"), true),
+            subtitle_stream(
+                2,
+                Some("chi"),
+                Some("Forced"),
+                "subrip",
+                false,
+                None,
+                false,
+                true,
+                None,
+            ),
+            subtitle_stream(
+                3,
+                Some("chi"),
+                Some("简日双语"),
+                "ass",
+                false,
+                None,
+                false,
+                false,
+                None,
+            ),
+        ];
+        let selected_sub = select_default_tracks(
+            &ep2_sub_streams,
+            None,
+            &default_effective_prefs(),
+            &remembered_sub,
+            None,
+            None,
+        );
+        assert_eq!(selected_sub.subtitle_index, Some(3));
+
+        // Even with SubtitleMode=None, English "Forced" must not cross-match Chinese "Forced".
+        let mut prefs_none = default_effective_prefs();
+        prefs_none.subtitle_mode = "None".into();
+        assert_eq!(
+            select_default_tracks(
+                &ep2_sub_streams,
+                None,
+                &prefs_none,
+                &remembered_sub,
+                None,
+                None
+            )
+            .subtitle_index,
+            None
+        );
+
+        // Explicit script variant conflict with identical generic title ("Forced") must also be rejected.
+        let ep1_hans_forced = subtitle_stream(
+            2,
+            Some("zh-hans"),
+            Some("Forced"),
+            "subrip",
+            false,
+            None,
+            false,
+            true,
+            None,
+        );
+        let remembered_hans = RememberedTracks {
+            series_subtitle: Some(TrackFingerprint::from_stream(&ep1_hans_forced, None)),
+            ..Default::default()
+        };
+        let ep2_hant_forced = vec![
+            audio_stream(1, Some("jpn"), Some("Japanese"), true),
+            subtitle_stream(
+                2,
+                Some("zh-hant"),
+                Some("Forced"),
+                "subrip",
+                false,
+                None,
+                false,
+                true,
+                None,
+            ),
+        ];
+        assert_eq!(
+            select_default_tracks(
+                &ep2_hant_forced,
+                None,
+                &prefs_none,
+                &remembered_hans,
+                None,
+                None,
+            )
+            .subtitle_index,
+            None
+        );
     }
 }

@@ -92,7 +92,9 @@ impl PostScan {
             work.persist_scrapes(
                 &state.db,
                 self.scan.lib.id,
-                !self.scan.provider_bundle.scrape_sources().is_empty(),
+                self.scan
+                    .provider_bundle
+                    .has_effective_sources_for_library(&self.scan.opts, &self.scan.lib.r#type),
                 cancel_rx.as_ref(),
             )
             .await?;
@@ -352,25 +354,30 @@ impl PostScan {
         let name = &queued.name;
         let item_type = &queued.item_type;
         let defer_movie_collection_sync = self.defer_movie_collection_sync;
-        let sources = if queued.local_sidecar_only {
-            Vec::new()
-        } else {
-            self.scan.provider_bundle.scrape_sources()
-        };
-        if sources.is_empty() && queued.nfo_path.is_none() && queued.image_paths.is_empty() {
-            debug!("No providers or local metadata configured, skipping scrape for '{name}'");
-            return;
-        }
-        let mpath = queued
-            .media_path
-            .as_deref()
-            .or_else(|| stored_row.path.as_deref().map(Path::new));
         let mut scrape_opts = scrape_options_for_item(&self.scan.opts, item_type);
         scrape_opts.library_name = Some(self.scan.lib.name.clone());
         scrape_opts.force_title_search = queued.force_title_search;
         scrape_opts.defer_collection_sync =
             defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
         scrape_opts.replace_local_image_paths = queued.replace_local_image_paths.clone();
+        let has_effective_remote = !queued.local_sidecar_only
+            && self
+                .scan
+                .provider_bundle
+                .has_effective_sources_for_options(&scrape_opts);
+        if !has_effective_remote && queued.nfo_path.is_none() && queued.image_paths.is_empty() {
+            debug!("No providers or local metadata configured, skipping scrape for '{name}'");
+            return;
+        }
+        let sources = if has_effective_remote {
+            self.scan.provider_bundle.scrape_sources()
+        } else {
+            Vec::new()
+        };
+        let mpath = queued
+            .media_path
+            .as_deref()
+            .or_else(|| stored_row.path.as_deref().map(Path::new));
         let scrape_mode = if queued.local_sidecar_only {
             scrape_opts.reuse_existing_canonical = false;
             scrape_opts.save_local_metadata = false;

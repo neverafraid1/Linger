@@ -489,7 +489,7 @@ async fn local_series_provider_ids(
             }
         }
     }
-    let nfo_has_trusted_id = ["Tmdb", "Tvdb", "Imdb"].iter().any(|provider| {
+    let nfo_has_trusted_id = ["Tmdb", "Tvdb", "Imdb", "Bangumi"].iter().any(|provider| {
         raw.iter()
             .any(|(k, v)| k.eq_ignore_ascii_case(provider) && !v.trim().is_empty())
     });
@@ -501,7 +501,12 @@ async fn local_series_provider_ids(
         }
     }
     let mut ordered = Vec::new();
-    for (key, norm) in [("Tmdb", "tmdb"), ("Tvdb", "tvdb"), ("Imdb", "imdb")] {
+    for (key, norm) in [
+        ("Tmdb", "tmdb"),
+        ("Tvdb", "tvdb"),
+        ("Imdb", "imdb"),
+        ("Bangumi", "bangumi"),
+    ] {
         if let Some(val) = raw
             .iter()
             .find_map(|(k, v)| k.eq_ignore_ascii_case(key).then_some(v))
@@ -794,4 +799,52 @@ pub(crate) async fn ensure_season_item(
         backdrop_image_tags: serde_json::json!([]),
         has_provider_ids: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_series_provider_ids_extracts_bangumi_from_nfo_and_folder() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let tagged_folder = dir.path().join("Frieren (2023) [bangumiid=400602]");
+        tokio::fs::create_dir_all(&tagged_folder).await?;
+
+        let from_folder = local_series_provider_ids(Some(&tagged_folder), None, true).await?;
+        assert_eq!(from_folder, vec![("bangumi".into(), "400602".into())]);
+
+        let nfo_path = tagged_folder.join("tvshow.nfo");
+        tokio::fs::write(
+            &nfo_path,
+            "<tvshow><tmdbid>209867</tmdbid><bangumiid>400602</bangumiid></tvshow>",
+        )
+        .await?;
+        let from_nfo =
+            local_series_provider_ids(Some(&tagged_folder), Some(&nfo_path), true).await?;
+        assert_eq!(
+            from_nfo,
+            vec![
+                ("tmdb".into(), "209867".into()),
+                ("bangumi".into(), "400602".into()),
+            ]
+        );
+
+        let bangumi_only_nfo = dir.path().join("bangumi_only.nfo");
+        tokio::fs::write(
+            &bangumi_only_nfo,
+            "<tvshow><bangumiid>400602</bangumiid></tvshow>",
+        )
+        .await?;
+        let other_folder = dir.path().join("Frieren [tmdbid=999999]");
+        tokio::fs::create_dir_all(&other_folder).await?;
+        let nfo_anchors_identity =
+            local_series_provider_ids(Some(&other_folder), Some(&bangumi_only_nfo), true).await?;
+        assert_eq!(
+            nfo_anchors_identity,
+            vec![("bangumi".into(), "400602".into())]
+        );
+        Ok(())
+    }
 }

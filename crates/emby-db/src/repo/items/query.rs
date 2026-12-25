@@ -594,7 +594,7 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
                 } else if provider_filters.iter().all(|(provider, _)| {
                     matches!(
                         provider.to_ascii_lowercase().as_str(),
-                        "tmdb" | "tvdb" | "imdb"
+                        "tmdb" | "tvdb" | "imdb" | "bangumi"
                     )
                 }) {
                     // Canonical identity providers are normalized for both

@@ -542,14 +542,25 @@ async fn build_playback_info_inner(
         effective_prefs: &effective_prefs,
         remembered: &remembered,
     };
+    let mut track_selections = Vec::with_capacity(media_sources.len());
     for source in &mut media_sources {
-        configure_media_source_for_playback(source, &source_ctx);
+        let default_selected = emby_app::track_selection::select_default_tracks(
+            &source.media_streams,
+            source.path.as_deref(),
+            &effective_prefs,
+            &remembered,
+            None,
+            None,
+        );
+        let selected = configure_media_source_for_playback(source, &source_ctx);
+        track_selections.push((default_selected, selected));
     }
     persist_playback_info_track_selections(
         state,
         user_id,
         &row,
         &media_sources,
+        &track_selections,
         &q,
         &effective_prefs,
     )
@@ -629,7 +640,7 @@ async fn load_track_selection_context(
 fn configure_media_source_for_playback(
     source: &mut MediaSourceInfo,
     ctx: &PlaybackSourceConfigContext<'_>,
-) {
+) -> emby_app::track_selection::SelectedTracks {
     let source_item_id = source
         .item_id
         .clone()
@@ -717,6 +728,7 @@ fn configure_media_source_for_playback(
         source.transcoding_sub_protocol = None;
         source.transcoding_container = None;
     }
+    selected
 }
 
 async fn persist_playback_info_track_selections(
@@ -724,29 +736,35 @@ async fn persist_playback_info_track_selections(
     user_id: uuid::Uuid,
     row: &emby_db::models::MediaItemRow,
     media_sources: &[MediaSourceInfo],
+    track_selections: &[(
+        emby_app::track_selection::SelectedTracks,
+        emby_app::track_selection::SelectedTracks,
+    )],
     q: &PlaybackInfoQuery,
     prefs: &emby_app::track_selection::EffectiveTrackPreferences,
 ) {
     if q.is_playback != Some(true) {
         return;
     }
-    let save_audio = q
-        .audio_stream_index
-        .filter(|_| prefs.remember_audio_selections);
-    let save_subtitle = q
-        .subtitle_stream_index
-        .filter(|_| prefs.remember_subtitle_selections);
-    if save_audio.is_none() && save_subtitle.is_none() {
-        return;
-    }
     let row_id_str = row.id.to_string();
-    let Some(source) = media_sources
+    let Some((source, &(default_selected, selected))) = media_sources
         .iter()
-        .find(|source| source.item_id.as_deref() == Some(row_id_str.as_str()))
-        .or_else(|| media_sources.first())
+        .zip(track_selections)
+        .find(|(source, _)| source.item_id.as_deref() == Some(row_id_str.as_str()))
+        .or_else(|| media_sources.first().zip(track_selections.first()))
     else {
         return;
     };
+    let save_audio = q.audio_stream_index.filter(|_| {
+        prefs.remember_audio_selections && selected.audio_index != default_selected.audio_index
+    });
+    let save_subtitle = q.subtitle_stream_index.filter(|_| {
+        prefs.remember_subtitle_selections
+            && selected.subtitle_index != default_selected.subtitle_index
+    });
+    if save_audio.is_none() && save_subtitle.is_none() {
+        return;
+    }
     if let Some(audio_index) = save_audio
         && let Some(stream) = source.media_streams.iter().find(|stream| {
             stream.index == audio_index && stream.stream_type == Some(MediaStreamType::Audio)
@@ -778,7 +796,7 @@ fn subtitle_fingerprint_for_index(
     source: &MediaSourceInfo,
     subtitle_index: i32,
 ) -> Option<emby_app::track_selection::TrackFingerprint> {
-    if subtitle_index == -1 {
+    if subtitle_index < 0 {
         return Some(emby_app::track_selection::TrackFingerprint::disabled());
     }
     source
