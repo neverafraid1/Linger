@@ -1,0 +1,47 @@
+# 极简单 Cookie 115 302 网关（Linlang 官方 DirectLink 伴生示例）
+#
+# 使用方法：
+# 1. 复制本目录到你的服务器，填好下方 COOKIE_115 和 PATH_PREFIX（或建一个 .env 文件）
+# 2. 执行：docker compose up -d
+# 3. 打开 Linlang 管理端「扩展 → 302 直链」：
+#    - Resolver URL 填：http://linlang-115-gateway:19803/resolve
+#    - 网络范围选「仅外网」，保存并点击「测试解析」即可！
+
+services:
+  directlink-115:
+    container_name: linlang-115-gateway
+    image: python:3.13-alpine
+    command: ["python3", "-u", "/app/gateway.py"]
+    user: "65534:65534"
+    read_only: true
+    volumes:
+      - ./gateway.py:/app/gateway.py:ro
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 必填：你的 115 Cookie（至少包含 UID=...; CID=...; SEID=...）
+      COOKIE_115: ${COOKIE_115:?请在 .env 或此处填写 COOKIE_115}
+      # Linlang 容器内看到的 115 挂载路径前缀（多个用英文逗号分隔）
+      PATH_PREFIX: ${PATH_PREFIX:-/CloudNAS/CloudDrive/115}
+      # 可选：如果挂载的不是 115 根目录，填写 115 网盘内对应的前缀路径（留空表示根目录）
+      REMOTE_PREFIX: ${REMOTE_PREFIX:-}
+      # 可选：Bearer 鉴权令牌（仅内网 Docker 桥接调用时可留空）
+      AUTH_TOKEN: ${AUTH_TOKEN:-}
+      # 可选：直链缓存秒数（默认 900 秒 = 15 分钟）
+      LINK_CACHE_TTL_SEC: ${LINK_CACHE_TTL_SEC:-900}
+      # 可选：外发 115 API 最小间隔毫秒数（默认 300ms，降低风控风险）
+      MIN_REQUEST_INTERVAL_MS: ${MIN_REQUEST_INTERVAL_MS:-300}
+    # 仅在 Docker 内网监听，默认不暴露任何公网端口
+    networks:
+      - linlang_default
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:19803/healthz', timeout=2)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+networks:
+  # 与 Linlang 主 compose 默认网络（name: linlang → linlang_default）互通；
+  # 如果你的 Linlang compose 项目名不同，请把下方 name 改成对应的网络名（docker network ls 可查）。
+  linlang_default:
+    external: true
