@@ -70,6 +70,7 @@ pub(crate) fn config_to_dto(config: &VirtualLibraryConfig) -> VirtualLibraryConf
         mode: match config.mode {
             VirtualLibraryMode::Rules => VirtualLibraryModeDto::Rules,
             VirtualLibraryMode::TasteRecommend => VirtualLibraryModeDto::TasteRecommend,
+            VirtualLibraryMode::ExternalList => VirtualLibraryModeDto::ExternalList,
         },
         source_library_ids: config
             .source_library_ids
@@ -120,10 +121,11 @@ pub(crate) fn config_to_dto(config: &VirtualLibraryConfig) -> VirtualLibraryConf
             .iter()
             .map(ToString::to_string)
             .collect(),
+        external_list_id: config.external_list_id.map(|id| id.to_string()),
     }
 }
 
-fn parse_positive_ids(values: &[String], field_name: &str) -> Result<Vec<i64>, String> {
+pub(crate) fn parse_positive_ids(values: &[String], field_name: &str) -> Result<Vec<i64>, String> {
     let mut ids = Vec::with_capacity(values.len());
     for raw in values {
         let trimmed = raw.trim();
@@ -142,10 +144,22 @@ fn parse_positive_ids(values: &[String], field_name: &str) -> Result<Vec<i64>, S
 pub(crate) fn dto_to_config(dto: &VirtualLibraryConfigDto) -> Result<VirtualLibraryConfig, String> {
     let source_library_ids = parse_positive_ids(&dto.source_library_ids, "SourceLibraryIds")?;
     let pinned_item_ids = parse_positive_ids(&dto.pinned_item_ids, "PinnedItemIds")?;
+    let external_list_id = dto
+        .external_list_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|raw| {
+            raw.parse::<i64>().ok().filter(|&id| id > 0).ok_or_else(|| {
+                format!("Invalid ExternalListId '{raw}': must be a positive integer")
+            })
+        })
+        .transpose()?;
     Ok(VirtualLibraryConfig {
         mode: match dto.mode {
             VirtualLibraryModeDto::Rules => VirtualLibraryMode::Rules,
             VirtualLibraryModeDto::TasteRecommend => VirtualLibraryMode::TasteRecommend,
+            VirtualLibraryModeDto::ExternalList => VirtualLibraryMode::ExternalList,
         },
         source_library_ids,
         genres: dto.genres.clone(),
@@ -188,6 +202,7 @@ pub(crate) fn dto_to_config(dto: &VirtualLibraryConfigDto) -> Result<VirtualLibr
         },
         max_items: dto.max_items,
         pinned_item_ids,
+        external_list_id,
     }
     .normalized())
 }
@@ -207,7 +222,10 @@ fn build_virtual_library_dto(
     })
 }
 
-async fn validate_source_libraries(state: &ApiState, source_ids: &[i64]) -> AppResult<()> {
+pub(crate) async fn validate_source_libraries(
+    state: &ApiState,
+    source_ids: &[i64],
+) -> AppResult<()> {
     if source_ids.is_empty() {
         return Ok(());
     }

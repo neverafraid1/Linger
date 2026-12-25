@@ -63,3 +63,5 @@ mod search_and_index_regression_test;
 mod playback_track_preferences_test;
 // Dynamic virtual smart libraries (rules, taste recommendations, ACL, Emby integration)
 mod virtual_libraries_test;
+// External lists (MDBList & TMDB List), full-chart virtual items, and smart collection BoxSets
+mod external_lists_test;

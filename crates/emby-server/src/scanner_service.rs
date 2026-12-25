@@ -478,6 +478,172 @@ async fn run_scheduled_refresh(
         .map_err(|_| "Library scan worker stopped".to_string())?
 }
 
+async fn run_refresh_external_lists_task(state: AppState, task_key: String) -> Result<(), String> {
+    let Some((_cancel_rx, _cancel_guard)) =
+        register_task_unless_cancelling(&state, &task_key).await
+    else {
+        return Ok(());
+    };
+    let (succeeded, failed) = emby_app::external_lists::sync_due_external_lists(&state)
+        .await
+        .map_err(|err| format!("Failed to sync due external lists: {err}"))?;
+    if succeeded > 0 || failed > 0 {
+        info!(succeeded, failed, "Finished scheduled external list sync");
+    }
+    Ok(())
+}
+
+fn dispatch_scheduled_task(
+    state: &AppState,
+    key: String,
+    pending_scans: &Arc<tokio::sync::Mutex<PendingScanQueue>>,
+    scan_notify: &Arc<tokio::sync::Notify>,
+    scrobble_state: &Arc<emby_app::scrobble::ScrobbleState>,
+) {
+    if key == emby_db::repo::tasks::INTRO_MARKERS_TASK_KEY {
+        let state = state.clone();
+        let task_state = state.clone();
+        let task_key = key.clone();
+        spawn_supervised_scheduled_task(state, key, async move {
+            if intro_detection::tasks_is_cancelling(&task_state.db, &task_key).await {
+                return Ok(());
+            }
+            intro_detection::detect_intro_markers_for_task(&task_state, None, Some(&task_key))
+                .await
+                .map_err(|error| error.to_string())
+        });
+    } else if key == emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY {
+        spawn_supervised_scheduled_task(
+            state.clone(),
+            key,
+            run_scheduled_refresh(
+                state.clone(),
+                Arc::clone(pending_scans),
+                Arc::clone(scan_notify),
+            ),
+        );
+    } else if key == emby_db::repo::tasks::REFRESH_CHAPTER_IMAGES_TASK_KEY {
+        let state = state.clone();
+        let task_state = state.clone();
+        let task_key = key.clone();
+        spawn_supervised_scheduled_task(state, key, async move {
+            video_previews::extract_video_preview_thumbnails(&task_state, &task_key)
+                .await
+                .map_err(|error| error.to_string())
+        });
+    } else if key == emby_db::repo::tasks::REFRESH_RECENT_EPISODES_TASK_KEY {
+        let state = state.clone();
+        let task_state = state.clone();
+        let task_key = key.clone();
+        spawn_supervised_scheduled_task(state, key, async move {
+            crate::episode_catch_up::refresh_recent_episodes(&task_state, &task_key)
+                .await
+                .map_err(|error| error.to_string())
+        });
+    } else if let Some((provider, is_import)) = match key.as_str() {
+        emby_db::repo::tasks::DUCKLOG_IMPORT_TASK_KEY => {
+            Some((emby_app::scrobble::ScrobbleProvider::DuckLog, true))
+        }
+        emby_db::repo::tasks::TRAKT_IMPORT_TASK_KEY => {
+            Some((emby_app::scrobble::ScrobbleProvider::Trakt, true))
+        }
+        emby_db::repo::tasks::DUCKLOG_EXPORT_TASK_KEY => {
+            Some((emby_app::scrobble::ScrobbleProvider::DuckLog, false))
+        }
+        emby_db::repo::tasks::TRAKT_EXPORT_TASK_KEY => {
+            Some((emby_app::scrobble::ScrobbleProvider::Trakt, false))
+        }
+        _ => None,
+    } {
+        let state = state.clone();
+        let task_state = state.clone();
+        let task_scrobble = Arc::clone(scrobble_state);
+        let task_key = key.clone();
+        spawn_supervised_scheduled_task(state, key, async move {
+            let Some((mut cancel_rx, _cancel_guard)) =
+                register_task_unless_cancelling(&task_state, &task_key).await
+            else {
+                return Ok(());
+            };
+            if is_import {
+                emby_app::scrobble::run_scheduled_import_provider(
+                    &task_state,
+                    &task_scrobble,
+                    provider,
+                    &task_key,
+                    &mut cancel_rx,
+                )
+                .await
+            } else {
+                emby_app::scrobble::run_scheduled_export_provider(
+                    &task_state,
+                    &task_scrobble,
+                    provider,
+                    &task_key,
+                    &mut cancel_rx,
+                )
+                .await
+            }
+        });
+    } else if key == emby_db::repo::tasks::CLEAN_PLAYBACK_REPORTING_TASK_KEY {
+        let state = state.clone();
+        let task_state = state.clone();
+        let task_key = key.clone();
+        spawn_supervised_scheduled_task(state, key, async move {
+            let Some((cancel_rx, _cancel_guard)) =
+                register_task_unless_cancelling(&task_state, &task_key).await
+            else {
+                return Ok(());
+            };
+            let cfg = match emby_db::repo::settings::get(
+                &task_state.db,
+                emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY,
+            )
+            .await
+            {
+                Ok(Some(raw)) => {
+                    emby_core::playback_reporting::PlaybackReportingConfig::from_json_str(&raw)
+                }
+                Ok(None) => emby_core::playback_reporting::PlaybackReportingConfig::default(),
+                Err(err) => return Err(format!("Cannot load playback reporting config: {err}")),
+            };
+            if cfg.retention_days <= 0 {
+                info!("Playback reporting retention_days is 0; skipping history prune");
+                return Ok(());
+            }
+            let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(cfg.retention_days));
+            let deleted = emby_db::repo::playback_reporting::delete_older_than_batched(
+                &task_state.db,
+                cutoff,
+                1_000,
+                Some(&cancel_rx),
+            )
+            .await
+            .map_err(|err| format!("Failed to prune playback history: {err}"))?;
+            if deleted > 0 {
+                info!(
+                    deleted,
+                    retention_days = cfg.retention_days,
+                    "Pruned expired playback reporting records"
+                );
+            }
+            Ok(())
+        });
+    } else if key == emby_db::repo::tasks::REFRESH_EXTERNAL_LISTS_TASK_KEY {
+        let task_state = state.clone();
+        let task_key = key.clone();
+        spawn_supervised_scheduled_task(
+            state.clone(),
+            key,
+            run_refresh_external_lists_task(task_state, task_key),
+        );
+    } else {
+        spawn_supervised_scheduled_task(state.clone(), key, async {
+            Err("Scheduled task is not implemented by Linlang.".into())
+        });
+    }
+}
+
 // Bound each delete transaction so row locks, WAL retention and rollback work
 // cannot monopolize PostgreSQL while active clients are reading the catalog.
 pub(crate) const SCAN_RECONCILE_DELETE_BATCH_SIZE: usize = 1_000;
@@ -553,149 +719,13 @@ pub(crate) async fn start_fs_watcher(
             debug!("FS event: {:?} at {}", event.kind, event.path.display());
 
             if let FsEventKind::RunScheduledTask { key } = event.kind {
-                if key == emby_db::repo::tasks::INTRO_MARKERS_TASK_KEY {
-                    let state = state_for_events.clone();
-                    let task_state = state.clone();
-                    let task_key = key.clone();
-                    spawn_supervised_scheduled_task(state, key, async move {
-                        if intro_detection::tasks_is_cancelling(&task_state.db, &task_key).await {
-                            return Ok(());
-                        }
-                        intro_detection::detect_intro_markers_for_task(
-                            &task_state,
-                            None,
-                            Some(&task_key),
-                        )
-                        .await
-                        .map_err(|error| error.to_string())
-                    });
-                } else if key == emby_db::repo::tasks::REFRESH_LIBRARY_TASK_KEY {
-                    spawn_supervised_scheduled_task(
-                        state_for_events.clone(),
-                        key,
-                        run_scheduled_refresh(
-                            state_for_events.clone(),
-                            Arc::clone(&pending_for_events),
-                            Arc::clone(&notify_for_events),
-                        ),
-                    );
-                } else if key == emby_db::repo::tasks::REFRESH_CHAPTER_IMAGES_TASK_KEY {
-                    let state = state_for_events.clone();
-                    let task_state = state.clone();
-                    let task_key = key.clone();
-                    spawn_supervised_scheduled_task(state, key, async move {
-                        video_previews::extract_video_preview_thumbnails(&task_state, &task_key)
-                            .await
-                            .map_err(|error| error.to_string())
-                    });
-                } else if key == emby_db::repo::tasks::REFRESH_RECENT_EPISODES_TASK_KEY {
-                    let state = state_for_events.clone();
-                    let task_state = state.clone();
-                    let task_key = key.clone();
-                    spawn_supervised_scheduled_task(state, key, async move {
-                        crate::episode_catch_up::refresh_recent_episodes(&task_state, &task_key)
-                            .await
-                            .map_err(|error| error.to_string())
-                    });
-                } else if let Some((provider, is_import)) = match key.as_str() {
-                    emby_db::repo::tasks::DUCKLOG_IMPORT_TASK_KEY => {
-                        Some((emby_app::scrobble::ScrobbleProvider::DuckLog, true))
-                    }
-                    emby_db::repo::tasks::TRAKT_IMPORT_TASK_KEY => {
-                        Some((emby_app::scrobble::ScrobbleProvider::Trakt, true))
-                    }
-                    emby_db::repo::tasks::DUCKLOG_EXPORT_TASK_KEY => {
-                        Some((emby_app::scrobble::ScrobbleProvider::DuckLog, false))
-                    }
-                    emby_db::repo::tasks::TRAKT_EXPORT_TASK_KEY => {
-                        Some((emby_app::scrobble::ScrobbleProvider::Trakt, false))
-                    }
-                    _ => None,
-                } {
-                    let state = state_for_events.clone();
-                    let task_state = state.clone();
-                    let task_scrobble = Arc::clone(&scrobble_for_events);
-                    let task_key = key.clone();
-                    spawn_supervised_scheduled_task(state, key, async move {
-                        let Some((mut cancel_rx, _cancel_guard)) =
-                            register_task_unless_cancelling(&task_state, &task_key).await
-                        else {
-                            return Ok(());
-                        };
-                        if is_import {
-                            emby_app::scrobble::run_scheduled_import_provider(
-                                &task_state,
-                                &task_scrobble,
-                                provider,
-                                &task_key,
-                                &mut cancel_rx,
-                            )
-                            .await
-                        } else {
-                            emby_app::scrobble::run_scheduled_export_provider(
-                                &task_state,
-                                &task_scrobble,
-                                provider,
-                                &task_key,
-                                &mut cancel_rx,
-                            )
-                            .await
-                        }
-                    });
-                } else if key == emby_db::repo::tasks::CLEAN_PLAYBACK_REPORTING_TASK_KEY {
-                    let state = state_for_events.clone();
-                    let task_state = state.clone();
-                    let task_key = key.clone();
-                    spawn_supervised_scheduled_task(state, key, async move {
-                        let Some((cancel_rx, _cancel_guard)) =
-                            register_task_unless_cancelling(&task_state, &task_key).await
-                        else {
-                            return Ok(());
-                        };
-                        let cfg = match emby_db::repo::settings::get(
-                            &task_state.db,
-                            emby_core::playback_reporting::PLAYBACK_REPORTING_SETTING_KEY,
-                        )
-                        .await
-                        {
-                            Ok(Some(raw)) => {
-                                emby_core::playback_reporting::PlaybackReportingConfig::from_json_str(
-                                    &raw,
-                                )
-                            }
-                            Ok(None) => {
-                                emby_core::playback_reporting::PlaybackReportingConfig::default()
-                            }
-                            Err(err) => return Err(format!("Cannot load playback reporting config: {err}")),
-                        };
-                        if cfg.retention_days <= 0 {
-                            info!("Playback reporting retention_days is 0; skipping history prune");
-                            return Ok(());
-                        }
-                        let cutoff = chrono::Utc::now()
-                            - chrono::Duration::days(i64::from(cfg.retention_days));
-                        let deleted = emby_db::repo::playback_reporting::delete_older_than_batched(
-                            &task_state.db,
-                            cutoff,
-                            1_000,
-                            Some(&cancel_rx),
-                        )
-                        .await
-                        .map_err(|err| format!("Failed to prune playback history: {err}"))?;
-                        if deleted > 0 {
-                            info!(
-                                deleted,
-                                retention_days = cfg.retention_days,
-                                "Pruned expired playback reporting records"
-                            );
-                        }
-                        Ok(())
-                    });
-                } else {
-                    spawn_supervised_scheduled_task(state_for_events.clone(), key, async {
-                        Err("Scheduled task is not implemented by Linlang.".into())
-                    });
-                }
+                dispatch_scheduled_task(
+                    &state_for_events,
+                    key,
+                    &pending_for_events,
+                    &notify_for_events,
+                    &scrobble_for_events,
+                );
                 continue;
             }
 

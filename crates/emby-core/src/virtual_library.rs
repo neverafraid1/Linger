@@ -32,6 +32,7 @@ pub enum VirtualLibraryMode {
     #[default]
     Rules,
     TasteRecommend,
+    ExternalList,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -101,6 +102,7 @@ pub struct VirtualLibraryConfig {
     pub random_pick_every: VirtualRandomPickEvery,
     pub max_items: Option<i64>,
     pub pinned_item_ids: Vec<i64>,
+    pub external_list_id: Option<i64>,
 }
 
 impl Default for VirtualLibraryConfig {
@@ -130,6 +132,7 @@ impl Default for VirtualLibraryConfig {
             random_pick_every: VirtualRandomPickEvery::None,
             max_items: None,
             pinned_item_ids: Vec::new(),
+            external_list_id: None,
         }
     }
 }
@@ -270,6 +273,7 @@ impl VirtualLibraryConfig {
             .max_items
             .filter(|&count| count > 0)
             .map(|count| count.clamp(MIN_MAX_ITEMS, MAX_MAX_ITEMS));
+        self.external_list_id = self.external_list_id.filter(|&id| id > 0);
 
         self.default_sort_by = normalize_sort_by(&self.default_sort_by);
         self.default_sort_order = normalize_sort_order(&self.default_sort_order);
@@ -293,8 +297,10 @@ impl VirtualLibraryConfig {
     }
 
     pub fn is_dynamic_per_user_or_time(&self) -> bool {
-        self.mode == VirtualLibraryMode::TasteRecommend
-            || self.watched_filter != VirtualWatchedFilter::Any
+        matches!(
+            self.mode,
+            VirtualLibraryMode::TasteRecommend | VirtualLibraryMode::ExternalList
+        ) || self.watched_filter != VirtualWatchedFilter::Any
             || self.random_pick_every != VirtualRandomPickEvery::None
             || self.added_within_days.is_some()
     }
@@ -590,9 +596,51 @@ mod tests {
 
         let recent = VirtualLibraryConfig {
             added_within_days: Some(7),
-            ..base
+            ..base.clone()
         };
         assert!(recent.is_dynamic_per_user_or_time());
+
+        let external = VirtualLibraryConfig {
+            mode: VirtualLibraryMode::ExternalList,
+            external_list_id: Some(99),
+            ..base
+        };
+        assert!(external.is_dynamic_per_user_or_time());
+    }
+
+    #[test]
+    fn external_list_mode_round_trips_and_normalizes_id() {
+        let mut options = json!({});
+        let cfg = VirtualLibraryConfig {
+            mode: VirtualLibraryMode::ExternalList,
+            external_list_id: Some(42),
+            ..VirtualLibraryConfig::default()
+        };
+        VirtualLibraryConfig::write_into_library_options(&mut options, &cfg);
+        assert_eq!(options[VIRTUAL_LIBRARY_OPTION_KEY]["Mode"], "external_list");
+        assert_eq!(options[VIRTUAL_LIBRARY_OPTION_KEY]["ExternalListId"], 42);
+
+        let parsed = VirtualLibraryConfig::parse_from_library_options(&options).unwrap();
+        assert_eq!(parsed.mode, VirtualLibraryMode::ExternalList);
+        assert_eq!(parsed.external_list_id, Some(42));
+
+        let non_positive = VirtualLibraryConfig {
+            mode: VirtualLibraryMode::ExternalList,
+            external_list_id: Some(0),
+            ..VirtualLibraryConfig::default()
+        }
+        .normalized();
+        assert_eq!(non_positive.external_list_id, None);
+
+        let legacy_json = json!({
+            VIRTUAL_LIBRARY_OPTION_KEY: {
+                "Mode": "rules",
+                "Genres": ["Sci-Fi"]
+            }
+        });
+        let legacy_parsed = VirtualLibraryConfig::parse_from_library_options(&legacy_json).unwrap();
+        assert_eq!(legacy_parsed.mode, VirtualLibraryMode::Rules);
+        assert_eq!(legacy_parsed.external_list_id, None);
     }
 
     #[test]

@@ -283,7 +283,7 @@ interface InitialSetupStatus {
   NeedsInitialAdmin: boolean
 }
 
-export type VirtualLibraryMode = 'rules' | 'taste_recommend'
+export type VirtualLibraryMode = 'rules' | 'taste_recommend' | 'external_list'
 export type VirtualResolutionFilter = 'any' | '4k' | 'hd'
 export type VirtualHdrFilter = 'any' | 'hdr' | 'dolby_vision' | 'hdr10'
 export type VirtualWatchedFilter = 'any' | 'unplayed' | 'played' | 'favorite'
@@ -314,6 +314,7 @@ export interface VirtualLibraryConfig {
   RandomPickEvery: VirtualRandomPickEvery
   MaxItems?: number | null
   PinnedItemIds: string[]
+  ExternalListId?: string | null
 }
 
 export interface VirtualLibrary {
@@ -358,6 +359,81 @@ export interface VirtualLibraryTemplate {
   Description: string
   CollectionType: string
   Config: VirtualLibraryConfig
+}
+
+export type ExternalListProvider = 'mdblist' | 'tmdb_list'
+export type ExternalListOutputMode = 'virtual_library' | 'collection'
+
+export interface ExternalList {
+  Id: string
+  Name: string
+  Provider: ExternalListProvider
+  SourceUrl: string
+  SourceListId: string
+  OutputMode: ExternalListOutputMode
+  TargetLibraryId?: string | null
+  TargetCollectionId?: string | null
+  ShowMissingItems: boolean
+  CollectionType: string
+  SourceLibraryIds: string[]
+  PinnedItemIds: string[]
+  MaxItems?: number | null
+  AutoRefreshHours: number
+  Enabled: boolean
+  LastSyncedAt?: string | null
+  LastSyncStatus: string
+  LastError?: string | null
+  TotalEntries: number
+  MatchedEntries: number
+  CreatedAt: string
+}
+
+export interface CreateExternalListRequest {
+  Name: string
+  Provider: ExternalListProvider
+  SourceUrl: string
+  SourceListId: string
+  OutputMode: ExternalListOutputMode
+  ShowMissingItems: boolean
+  CollectionType: string
+  SourceLibraryIds: string[]
+  PinnedItemIds: string[]
+  MaxItems?: number | null
+  AutoRefreshHours: number
+  Enabled: boolean
+  SyncNow: boolean
+}
+
+export interface UpdateExternalListRequest {
+  Name: string
+  Provider: ExternalListProvider
+  SourceUrl: string
+  SourceListId: string
+  ShowMissingItems: boolean
+  CollectionType: string
+  SourceLibraryIds: string[]
+  PinnedItemIds: string[]
+  MaxItems?: number | null
+  AutoRefreshHours: number
+  Enabled: boolean
+}
+
+export interface ExternalListSyncResponse {
+  List: ExternalList
+  TotalEntries: number
+  MatchedEntries: number
+  SyncedCollectionItems?: number | null
+}
+
+export interface ExternalListPreset {
+  Id: string
+  Name: string
+  Description: string
+  Provider: ExternalListProvider
+  SourceUrl: string
+  SourceListId: string
+  CollectionType: string
+  ShowMissingItems: boolean
 }
 
 export interface Library {
@@ -1099,6 +1175,28 @@ export const api = {
   },
 
   previewVirtualLibrary: postBody<VirtualLibraryPreviewRequest, VirtualLibraryPreviewResponse>('/Linlang/VirtualLibraries/Preview'),
+
+  // 外部榜单
+  getExternalLists: noBody<{ Items: ExternalList[] }>('GET', '/Linlang/ExternalLists'),
+
+  getExternalListPresets: noBody<{ Items: ExternalListPreset[] }>('GET', '/Linlang/ExternalLists/Presets'),
+
+  createExternalList: postBody<CreateExternalListRequest, ExternalList>('/Linlang/ExternalLists'),
+
+  async updateExternalList(id: string, payload: UpdateExternalListRequest): Promise<ExternalList> {
+    return request('PUT', `/Linlang/ExternalLists/${encodeURIComponent(id)}`, payload)
+  },
+
+  async deleteExternalList(id: string, deleteTarget?: boolean): Promise<void> {
+    return request(
+      'DELETE',
+      `/Linlang/ExternalLists/${encodeURIComponent(id)}${queryString({ DeleteTarget: deleteTarget })}`,
+    )
+  },
+
+  async syncExternalList(id: string): Promise<ExternalListSyncResponse> {
+    return request('POST', `/Linlang/ExternalLists/${encodeURIComponent(id)}/Sync`)
+  },
 
   async getItemImages(id: string): Promise<Array<{ ImageType: string; ImageIndex?: number; Width?: number; Height?: number }>> {
     return request('GET', `/Items/${id}/Images`)

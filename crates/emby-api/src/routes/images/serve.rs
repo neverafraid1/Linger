@@ -289,7 +289,33 @@ pub(super) async fn serve_image(
             .await;
     };
     let kind = match resolve_media_resource_kind_cached(&state.inner, item_id).await {
-        Ok(Some(MediaResourceKind::Person) | None) => {
+        Ok(Some(MediaResourceKind::Person)) => {
+            return serve_unresolved_item_image(
+                state,
+                user_id,
+                id,
+                include_body,
+                &q,
+                request_headers,
+            )
+            .await;
+        }
+        Ok(None) => {
+            let canonical_type = canonical_image_type(image_type);
+            if let Some(response) = serve_external_list_item_image(
+                state,
+                user_id,
+                item_id,
+                &canonical_type,
+                index,
+                &q,
+                request_headers,
+                include_body,
+            )
+            .await
+            {
+                return response;
+            }
             return serve_unresolved_item_image(
                 state,
                 user_id,
@@ -441,6 +467,107 @@ impl ItemImageRequest<'_> {
             }
         }
     }
+}
+
+fn resolve_external_list_image_target<'a>(
+    item: &'a emby_db::models::ExternalListItemRow,
+    image_type: &str,
+    index: i32,
+) -> Option<(&'a str, String)> {
+    if index != 0 {
+        return None;
+    }
+    if image_type.eq_ignore_ascii_case("Primary") {
+        let url = item
+            .poster_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())?;
+        return Some((
+            url,
+            crate::routes::external_lists::external_item_primary_image_tag(item.id, url),
+        ));
+    }
+    if image_type.eq_ignore_ascii_case("Backdrop") {
+        let url = item
+            .backdrop_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())?;
+        return Some((
+            url,
+            crate::routes::external_lists::external_item_backdrop_image_tag(item.id, url),
+        ));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_external_list_item_image(
+    state: &ApiState,
+    user_id: Uuid,
+    item_id: i64,
+    image_type: &str,
+    index: i32,
+    q: &ImageQuery,
+    request_headers: &HeaderMap,
+    include_body: bool,
+) -> Option<Response> {
+    let (item, list) = match emby_db::repo::external_lists::get_item_by_id(&state.db, item_id).await
+    {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return None,
+        Err(error) => return Some(error.into_response()),
+    };
+    if let Some(target_lib_id) = list.target_library_id {
+        match can_access_library(state, user_id, target_lib_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Some(missing_image_response(
+                    &item_id.to_string(),
+                    image_type,
+                    include_body,
+                ));
+            }
+            Err(error) => return Some(error.into_response()),
+        }
+    }
+
+    let Some((remote_url, tag)) = resolve_external_list_image_target(&item, image_type, index)
+    else {
+        return Some(missing_image_response(
+            &item_id.to_string(),
+            image_type,
+            include_body,
+        ));
+    };
+
+    let cache_control = if q.matches_current_tag(&tag) {
+        IMAGE_CACHE_CONTROL_IMMUTABLE
+    } else {
+        "public, max-age=86400"
+    };
+    if let Some(not_modified) =
+        not_modified_image_response_with_cache_control(request_headers, &tag, cache_control)
+    {
+        return Some(not_modified);
+    }
+
+    let mut response = proxy_remote_image_response(state, remote_url).await;
+    if response.status() == StatusCode::OK {
+        if let Ok(etag_val) = axum::http::HeaderValue::from_str(&quoted_etag(&tag)) {
+            response.headers_mut().insert(header::ETAG, etag_val);
+        }
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static(cache_control),
+        );
+        if !include_body {
+            let (parts, _) = response.into_parts();
+            response = Response::from_parts(parts, Body::empty());
+        }
+    }
+    Some(response)
 }
 
 pub(super) async fn serve_unresolved_item_image(

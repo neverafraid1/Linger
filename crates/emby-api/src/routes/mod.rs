@@ -13,6 +13,7 @@ pub mod emby_migration;
 pub mod encoding;
 pub mod enhancements;
 pub mod environment;
+pub mod external_lists;
 pub mod images;
 pub mod items;
 pub mod library;

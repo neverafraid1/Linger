@@ -9,6 +9,7 @@ pub enum VirtualLibraryModeDto {
     #[default]
     Rules,
     TasteRecommend,
+    ExternalList,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +87,8 @@ pub struct VirtualLibraryConfigDto {
     pub max_items: Option<i64>,
     #[serde(default, deserialize_with = "super::deserialize_media_id_vec")]
     pub pinned_item_ids: Vec<String>,
+    #[serde(default, deserialize_with = "super::deserialize_opt_media_id_str")]
+    pub external_list_id: Option<String>,
 }
 
 impl Default for VirtualLibraryConfigDto {
@@ -115,6 +118,7 @@ impl Default for VirtualLibraryConfigDto {
             random_pick_every: VirtualRandomPickEveryDto::None,
             max_items: None,
             pinned_item_ids: Vec::new(),
+            external_list_id: None,
         }
     }
 }
@@ -231,7 +235,8 @@ mod tests {
             "DefaultSortOrder": "Descending",
             "RandomPickEvery": "none",
             "MaxItems": null,
-            "PinnedItemIds": []
+            "PinnedItemIds": [],
+            "ExternalListId": null
         });
         let parsed: VirtualLibraryConfigDto = from_value(json!({}))?;
         assert_eq!(to_value(parsed)?, defaults);
@@ -249,6 +254,13 @@ mod tests {
         assert_eq!(mixed_ids.pinned_item_ids, vec!["20", "21"]);
         assert_eq!(mixed_ids.resolution, VirtualResolutionFilterDto::Uhd4k);
         assert_eq!(mixed_ids.hdr_mode, VirtualHdrFilterDto::DolbyVision);
+
+        let external: VirtualLibraryConfigDto = from_value(json!({
+            "Mode": "external_list",
+            "ExternalListId": 77
+        }))?;
+        assert_eq!(external.mode, VirtualLibraryModeDto::ExternalList);
+        assert_eq!(external.external_list_id.as_deref(), Some("77"));
         Ok(())
     }
 

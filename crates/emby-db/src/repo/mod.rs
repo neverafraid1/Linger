@@ -250,6 +250,7 @@ pub mod api_keys;
 pub mod collections;
 pub mod devices;
 pub mod episode_catalog;
+pub mod external_lists;
 pub mod images;
 pub mod import_jobs;
 pub mod items;

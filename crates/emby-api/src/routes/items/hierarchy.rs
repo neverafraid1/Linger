@@ -22,8 +22,8 @@ use super::projection::{
     project_items_with_image_options, projection_keys, requested_fields,
 };
 use super::query::{
-    ItemsQuery, RequestedItemId, SystemRootItem, csv_values, requested_is_folder,
-    root_total_record_count,
+    ItemsQuery, RequestedItemId, SystemRootItem, csv_values,
+    external_list_filters_from_items_query, requested_is_folder, root_total_record_count,
 };
 use super::user_data::{
     apply_user_download_policy_to_items, attach_user_data_to_items, default_user_data_with_favorite,
@@ -1047,6 +1047,15 @@ async fn count_virtual_library_children(
     library: &emby_db::models::LibraryRow,
     config: &emby_core::virtual_library::VirtualLibraryConfig,
 ) -> AppResult<i64> {
+    if config.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
+        return crate::routes::external_lists::external_list_visible_count_for_library(
+            state,
+            library.id,
+            config.external_list_id,
+            access,
+        )
+        .await;
+    }
     let mut query = ItemQuery {
         user_id: Some(visibility_user_id),
         limit: Some(0),
@@ -1738,6 +1747,37 @@ pub(super) async fn collection_child_items(
         return Err(AppError::NotFound(format!(
             "Item {collection_id} not found"
         )));
+    }
+    if let Some(ext_list) =
+        emby_db::repo::external_lists::get_by_target_collection_id(&state.db, collection_id).await?
+        && ext_list.show_missing_items
+    {
+        if query.force_empty {
+            return Ok((Vec::new(), 0));
+        }
+        let (filters, force_empty) = external_list_filters_from_items_query(q)?;
+        if force_empty {
+            return Ok((Vec::new(), 0));
+        }
+        let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
+        return crate::routes::external_lists::evaluate_external_list_page(
+            state,
+            &ext_list,
+            &access,
+            viewer_user_id,
+            &filters,
+            ItemListOptions {
+                projection: ItemProjection::Browse,
+                fields: q.fields.as_deref(),
+                enable_images: q.enable_images,
+                enable_image_types: q.enable_image_types.as_deref(),
+                image_type_limit: q.image_type_limit,
+                enable_user_data: q.enable_user_data,
+                include_tv_counts: true,
+            },
+            false,
+        )
+        .await;
     }
     query.collection_id = Some(collection_id);
     query.user_id = Some(viewer_user_id);

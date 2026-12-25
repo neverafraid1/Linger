@@ -847,6 +847,39 @@ pub(super) fn parse_requested_item_ids(value: Option<&str>) -> AppResult<Request
     Ok(requested)
 }
 
+pub(super) fn external_list_filters_from_items_query(
+    q: &ItemsQuery,
+) -> AppResult<(
+    crate::routes::external_lists::ExternalListEvalFilters<'_>,
+    bool,
+)> {
+    let (include_item_types, exclude_item_types, force_empty) = item_type_filters(
+        q.include_item_types.as_deref(),
+        q.exclude_item_types.as_deref(),
+        q.media_types.as_deref(),
+    );
+    let years = parse_item_years(q.years.as_deref())?;
+    let exclude_ids: Vec<i64> = csv_values(q.exclude_item_ids.as_deref())
+        .iter()
+        .filter_map(|token| parse_media_id(token))
+        .collect();
+    Ok((
+        crate::routes::external_lists::ExternalListEvalFilters {
+            include_item_types,
+            exclude_item_types,
+            search_term: q.search_term.as_deref(),
+            years,
+            is_played: played_filter(q.is_played, q.filters.as_deref()),
+            is_favorite: requested_is_favorite(q),
+            is_folder: requested_is_folder(q),
+            exclude_ids,
+            start_index: q.start_index.unwrap_or(0),
+            limit: q.limit,
+        },
+        force_empty,
+    ))
+}
+
 #[derive(Clone, Copy)]
 struct ItemsQueryContext {
     visibility_user_id: Uuid,
@@ -1030,6 +1063,43 @@ async fn execute_items_query(
     };
     apply_shared_items_query_filters(state, q, &mut query, &access.visible_library_ids).await?;
     if let Some((ref vlib, ref vcfg)) = parent_virtual_library {
+        if vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
+            if query.force_empty {
+                return Ok(empty_items_value());
+            }
+            let (filters, force_empty) = external_list_filters_from_items_query(q)?;
+            if force_empty {
+                return Ok(empty_items_value());
+            }
+            let has_search_term = q
+                .search_term
+                .as_deref()
+                .is_some_and(|term| !term.trim().is_empty());
+            let projection = if has_search_term {
+                ItemProjection::Search
+            } else {
+                ItemProjection::Browse
+            };
+            let (items, total) = crate::routes::external_lists::evaluate_external_list_for_library(
+                state,
+                vlib.id,
+                vcfg.external_list_id,
+                &access,
+                ctx.visibility_user_id,
+                &filters,
+                ItemListOptions {
+                    projection,
+                    fields: q.fields.as_deref(),
+                    enable_images: q.enable_images,
+                    enable_image_types: q.enable_image_types.as_deref(),
+                    image_type_limit: q.image_type_limit,
+                    enable_user_data: q.enable_user_data,
+                    include_tv_counts: true,
+                },
+            )
+            .await?;
+            return Ok(q.paged_items(items, total));
+        }
         let has_explicit_client_sort = q.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty());
         crate::routes::virtual_libraries::apply_virtual_library_to_item_query(
             state,
@@ -1901,6 +1971,12 @@ pub(super) async fn get_user_item(
         return Err(AppError::NotFound(format!("Item {id_str} not found")));
     };
     let Some(kind) = resolve_media_resource_kind_cached(&state.inner, resource_id).await? else {
+        if let Some(virtual_item) =
+            crate::routes::external_lists::virtual_item_detail_json(&state, user_id, resource_id)
+                .await?
+        {
+            return Ok(Json(virtual_item).into_response());
+        }
         return Err(AppError::NotFound(format!("Item {id_str} not found")));
     };
     let item_id = match kind {
@@ -2186,6 +2262,53 @@ fn configure_latest_physical_query(
     true
 }
 
+async fn latest_external_list_items(
+    state: &ApiState,
+    library_id: i64,
+    external_list_id: Option<i64>,
+    access: &UserAccessContext,
+    user_id: Uuid,
+    q: &LatestQuery,
+    group_items: bool,
+) -> AppResult<Vec<Value>> {
+    let mapped_types: Vec<String> = canonical_item_types(q.include_item_types.as_deref())
+        .into_iter()
+        .map(|item_type| {
+            if group_items && item_type == "Episode" {
+                "Series".into()
+            } else {
+                item_type
+            }
+        })
+        .collect();
+    let filters = crate::routes::external_lists::ExternalListEvalFilters {
+        include_item_types: mapped_types,
+        is_played: q.is_played,
+        start_index: 0,
+        limit: q.limit,
+        ..Default::default()
+    };
+    let (items, _) = crate::routes::external_lists::evaluate_external_list_for_library(
+        state,
+        library_id,
+        external_list_id,
+        access,
+        user_id,
+        &filters,
+        ItemListOptions {
+            projection: ItemProjection::Latest,
+            fields: q.fields.as_deref(),
+            enable_images: q.enable_images,
+            enable_image_types: q.enable_image_types.as_deref(),
+            image_type_limit: q.image_type_limit,
+            enable_user_data: q.enable_user_data,
+            include_tv_counts: true,
+        },
+    )
+    .await?;
+    Ok(items)
+}
+
 pub(super) async fn get_latest_items(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -2229,6 +2352,19 @@ pub(super) async fn get_latest_items(
     let group_items = q.group_items.unwrap_or(true);
     let is_virtual = virtual_library.is_some();
     if let Some((ref vlib, ref vcfg)) = virtual_library {
+        if vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
+            let items = latest_external_list_items(
+                &state,
+                vlib.id,
+                vcfg.external_list_id,
+                &access,
+                user_id,
+                &q,
+                group_items,
+            )
+            .await?;
+            return Ok(Json(items).into_response());
+        }
         configure_latest_virtual_library_query(
             &state,
             vlib,

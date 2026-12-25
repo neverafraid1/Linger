@@ -547,6 +547,54 @@ pub async fn remove_items(pool: &PgPool, collection_id: i64, item_ids: &[i64]) -
     Ok(())
 }
 
+/// Atomically replace all members of a collection with `item_ids` in exact
+/// order (deduplicating by resolved `user_data_key`), updating
+/// `collections.date_modified` and returning the number of inserted entries.
+pub async fn replace_items_ordered(
+    pool: &PgPool,
+    collection_id: i64,
+    item_ids: &[i64],
+) -> AppResult<usize> {
+    let mut transaction = pool.begin().await?;
+    // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection lock.
+    let data_keys = resolve_ordered_unique_keys_tx(&mut transaction, item_ids).await?;
+
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM collections WHERE id = $1 FOR UPDATE")
+            .bind(collection_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+    if exists.is_none() {
+        transaction.rollback().await?;
+        return Ok(0);
+    }
+
+    sqlx::query("DELETE FROM collection_items WHERE collection_id = $1")
+        .bind(collection_id)
+        .execute(&mut *transaction)
+        .await?;
+
+    if !data_keys.is_empty() {
+        sqlx::query(
+            r#"INSERT INTO collection_items (collection_id, data_key, sort_order)
+               SELECT $1, entry.data_key, (entry.ordinality - 1)::integer
+                 FROM unnest($2::text[]) WITH ORDINALITY AS entry(data_key, ordinality)
+               ON CONFLICT (collection_id, data_key) DO NOTHING"#,
+        )
+        .bind(collection_id)
+        .bind(&data_keys)
+        .execute(&mut *transaction)
+        .await?;
+    }
+
+    sqlx::query("UPDATE collections SET date_modified = NOW() WHERE id = $1")
+        .bind(collection_id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(data_keys.len())
+}
+
 pub struct CollectionBrowseQuery<'a> {
     pub viewer_user_id: Uuid,
     pub is_admin: bool,

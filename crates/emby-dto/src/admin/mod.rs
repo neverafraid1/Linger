@@ -7,6 +7,7 @@ pub mod backups;
 pub mod clouddrive;
 pub mod direct_link;
 pub mod enhancements;
+pub mod external_lists;
 pub mod import_emby;
 pub mod metadata_issues;
 pub mod playback_stats;
@@ -19,6 +20,7 @@ pub use backups::*;
 pub use clouddrive::*;
 pub use direct_link::*;
 pub use enhancements::*;
+pub use external_lists::*;
 pub use import_emby::*;
 pub use metadata_issues::*;
 pub use playback_stats::*;
@@ -164,6 +166,15 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         VirtualLibraryPreviewResponse,
         VirtualLibraryTemplateDto,
         VirtualLibraryTemplatesResponse,
+        ExternalListProviderDto,
+        ExternalListOutputModeDto,
+        ExternalListDto,
+        ExternalListListResponse,
+        CreateExternalListRequest,
+        UpdateExternalListRequest,
+        ExternalListSyncResponse,
+        ExternalListPresetDto,
+        ExternalListPresetsResponse,
     );
 
     let mut modules = Vec::new();

@@ -443,3 +443,52 @@ pub struct ScrapeQueueItem {
     #[serde(skip)]
     pub last_error: Option<String>,
 }
+
+// ============================================================
+// external_lists / external_list_items
+// ============================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ExternalListRow {
+    pub id: i64,
+    pub name: String,
+    pub provider: String,
+    pub source_url: String,
+    pub source_list_id: String,
+    pub output_mode: String,
+    pub target_library_id: Option<i64>,
+    pub target_collection_id: Option<i64>,
+    pub show_missing_items: bool,
+    pub collection_type: String,
+    pub source_library_ids: Vec<i64>,
+    pub pinned_item_ids: Vec<i64>,
+    pub max_items: Option<i32>,
+    pub auto_refresh_hours: i32,
+    pub enabled: bool,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub last_sync_status: String,
+    pub last_error: Option<String>,
+    pub total_entries: i32,
+    pub matched_entries: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ExternalListItemRow {
+    pub id: i64,
+    pub list_id: i64,
+    pub position: i32,
+    pub media_type: String,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub production_year: Option<i32>,
+    pub overview: Option<String>,
+    pub community_rating: Option<f32>,
+    pub tmdb_id: Option<String>,
+    pub imdb_id: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub genres: JsonValue,
+    pub updated_at: DateTime<Utc>,
+}

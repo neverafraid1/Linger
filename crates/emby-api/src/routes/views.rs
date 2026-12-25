@@ -551,6 +551,34 @@ async fn get_section_items(
     if let Some(lib) = libs.iter().find(|lib| {
         section_id.eq_ignore_ascii_case(&home_section_id(&format!("latestmedia:{}", lib.id)))
     }) {
+        if let Some(vcfg) = lib.virtual_library_config()
+            && vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList
+        {
+            let filters = crate::routes::external_lists::ExternalListEvalFilters {
+                start_index: start,
+                limit: Some(limit),
+                ..Default::default()
+            };
+            let (items, total) = crate::routes::external_lists::evaluate_external_list_for_library(
+                &state,
+                lib.id,
+                vcfg.external_list_id,
+                &access,
+                user_id,
+                &filters,
+                ItemListOptions {
+                    projection: ItemProjection::Latest,
+                    fields: q.fields.as_deref(),
+                    enable_images: q.enable_images,
+                    enable_image_types: q.enable_image_types.as_deref(),
+                    image_type_limit: q.image_type_limit,
+                    enable_user_data: q.enable_user_data,
+                    include_tv_counts: true,
+                },
+            )
+            .await?;
+            return Ok(page(items, total));
+        }
         let query = if let Some(vcfg) = lib.virtual_library_config() {
             let mut query = ItemQuery {
                 user_id: Some(user_id),
