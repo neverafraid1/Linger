@@ -1597,6 +1597,7 @@ async fn test_pg18_core_home_and_credits_explain_plans() {
             None::<i32>,
             None::<Vec<String>>,
             false,
+            None::<Vec<i64>>,
             actor,
             &pattern,
             0_i64,
