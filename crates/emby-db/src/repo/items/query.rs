@@ -53,16 +53,12 @@ fn push_indexed_search_branch_predicate(
              AND search_entity.primary_version_id IS NOT NULL AND ",
         );
     }
-    let index_fn = if search.has_bigrams() {
-        "linlang_search_bigrams"
+    let index_predicate = if search.has_bigrams() {
+        "search_entity.search_text <> '' AND linlang_search_bigrams(search_entity.search_text) @> linlang_search_bigrams("
     } else {
-        "linlang_search_cjk_unigrams"
+        "search_entity.search_text <> '' AND linlang_search_cjk_unigrams(search_entity.search_text) @> linlang_search_cjk_unigrams("
     };
-    qb.push("search_entity.search_text <> '' AND ")
-        .push(index_fn)
-        .push("(search_entity.search_text) @> ")
-        .push(index_fn)
-        .push("(")
+    qb.push(index_predicate)
         .push_bind(&search.term)
         .push(") AND ");
 }
