@@ -546,6 +546,7 @@ async fn delete_virtual_folder(
     state.invalidate_media_resource_kind(library.id);
     crate::routes::images::remove_unreferenced_image_paths(&state, &removed_images).await;
     state.invalidate_all_visible_library_ids().await;
+    state.invalidate_media_read_cache().await;
     state.notify_library_watchers();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -560,6 +561,15 @@ async fn rename_virtual_folder(
     let library = virtual_folder_by_id(&state, &id_str).await?;
     if let Some(new_name) = body.get("NewName").and_then(Value::as_str) {
         emby_db::repo::libraries::update(&state.db, library.id, Some(new_name), None, None).await?;
+        if library.is_virtual() {
+            let trimmed = new_name.trim();
+            if !trimmed.is_empty() {
+                let _ = emby_db::repo::external_lists::update_name_by_target_library_id(
+                    &state.db, library.id, trimmed,
+                )
+                .await?;
+            }
+        }
         state.invalidate_media_read_cache().await;
         state.notify_library_watchers();
     }

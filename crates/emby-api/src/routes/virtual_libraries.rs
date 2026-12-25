@@ -89,6 +89,7 @@ pub(crate) fn config_to_dto(config: &VirtualLibraryConfig) -> VirtualLibraryConf
         max_runtime_minutes: config.max_runtime_minutes,
         production_locations: config.production_locations.clone(),
         studios: config.studios.clone(),
+        people: config.people.clone(),
         resolution: match config.resolution {
             VirtualResolutionFilter::Any => VirtualResolutionFilterDto::Any,
             VirtualResolutionFilter::Uhd4k => VirtualResolutionFilterDto::Uhd4k,
@@ -174,6 +175,7 @@ pub(crate) fn dto_to_config(dto: &VirtualLibraryConfigDto) -> Result<VirtualLibr
         max_runtime_minutes: dto.max_runtime_minutes,
         production_locations: dto.production_locations.clone(),
         studios: dto.studios.clone(),
+        people: dto.people.clone(),
         resolution: match dto.resolution {
             VirtualResolutionFilterDto::Any => VirtualResolutionFilter::Any,
             VirtualResolutionFilterDto::Uhd4k => VirtualResolutionFilter::Uhd4k,
@@ -304,6 +306,11 @@ async fn create_virtual_library(
     require_admin(&auth)?;
     let (name, collection_type, config) =
         validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
+    if config.mode == VirtualLibraryMode::ExternalList {
+        return Err(AppError::ValidationError(
+            "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口创建与管理".into(),
+        ));
+    }
     validate_source_libraries(&state, &config.source_library_ids).await?;
 
     let mut options = json!({});
@@ -335,6 +342,14 @@ async fn update_virtual_library(
     let existing = load_existing_virtual_library(&state, &id_str).await?;
     let (name, collection_type, config) =
         validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
+    let existing_is_external = existing
+        .virtual_library_config()
+        .is_some_and(|cfg| cfg.mode == VirtualLibraryMode::ExternalList);
+    if existing_is_external || config.mode == VirtualLibraryMode::ExternalList {
+        return Err(AppError::ValidationError(
+            "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理".into(),
+        ));
+    }
     validate_source_libraries(&state, &config.source_library_ids).await?;
 
     let mut options = if existing.options.is_object() {
@@ -421,6 +436,11 @@ async fn preview_virtual_library(
         ));
     }
     let config = dto_to_config(&body.config).map_err(AppError::ValidationError)?;
+    if config.mode == VirtualLibraryMode::ExternalList {
+        return Err(AppError::ValidationError(
+            "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理".into(),
+        ));
+    }
     validate_source_libraries(&state, &config.source_library_ids).await?;
 
     let access = UserAccessContext::load(&state, auth.user_id).await?;
@@ -634,7 +654,10 @@ async fn apply_virtual_library_config_to_item_query(
         }
     };
 
-    let taste_profile = if config.mode == VirtualLibraryMode::TasteRecommend {
+    // Count-only queries (`limit == Some(0)`) never need taste-profile scoring
+    // because taste scoring only affects ranking, not pool cardinality.
+    let skip_taste_load = query.limit == Some(0);
+    let taste_profile = if !skip_taste_load && config.mode == VirtualLibraryMode::TasteRecommend {
         if let Some(uid) = effective_user_id {
             query.user_id = Some(uid);
             Some(
@@ -668,6 +691,7 @@ async fn apply_virtual_library_config_to_item_query(
         required_genres_any: (!config.genres.is_empty()).then(|| config.genres.clone()),
         exclude_genres: (!config.exclude_genres.is_empty()).then(|| config.exclude_genres.clone()),
         required_studios_any: (!config.studios.is_empty()).then(|| config.studios.clone()),
+        people: config.people.clone(),
         required_tags_all: (!config.tags.is_empty()).then(|| config.tags.clone()),
         exclude_tags: (!config.exclude_tags.is_empty()).then(|| config.exclude_tags.clone()),
         production_locations: (!config.production_locations.is_empty())
@@ -751,11 +775,24 @@ pub(crate) async fn is_virtual_library_parent_str(
     }
 }
 
-pub(crate) async fn resolve_virtual_library_effective_sources(
+pub(crate) struct ResolvedVirtualLibraryScope {
+    pub effective_library_ids: Vec<i64>,
+    pub allowed_lowercase_types: Vec<String>,
+    pub matched_entity_ids: Vec<i64>,
+    pub matched_version_ids: Vec<i64>,
+}
+
+/// Resolve a virtual (rule, taste, or external-list) library `ParentId` to its
+/// exact matched local entity/version target set for taxonomy (`/Genres`,
+/// `/Studios`, `/Persons`, `/OfficialRatings`), dictionaries (`/Years`, `/Tags`,
+/// codecs), `/Items/Prefixes`, and `/Shows/NextUp`.
+pub(crate) async fn resolve_virtual_library_matched_scope(
     state: &ApiState,
     parent_id: Option<i64>,
     access: &UserAccessContext,
-) -> AppResult<Option<(Vec<i64>, Option<Vec<String>>)>> {
+    viewer_user_id: Uuid,
+    requested_include_types: Option<Vec<String>>,
+) -> AppResult<Option<ResolvedVirtualLibraryScope>> {
     let Some(pid) = parent_id else {
         return Ok(None);
     };
@@ -766,11 +803,94 @@ pub(crate) async fn resolve_virtual_library_effective_sources(
         return Ok(None);
     };
     if !access.visible_library_ids.contains(&library.id) {
-        return Ok(Some((Vec::new(), None)));
+        return Ok(Some(ResolvedVirtualLibraryScope {
+            effective_library_ids: Vec::new(),
+            allowed_lowercase_types: Vec::new(),
+            matched_entity_ids: Vec::new(),
+            matched_version_ids: Vec::new(),
+        }));
     }
-    let effective_sources = effective_physical_source_library_ids(state, &config, access).await?;
-    let allowed = virtual_library_allowed_lowercase_types(&library.r#type);
-    Ok(Some((effective_sources, Some(allowed))))
+    let allowed_types = virtual_library_allowed_lowercase_types(&library.r#type);
+    let merged_types =
+        intersect_lowercase_types(requested_include_types, Some(allowed_types)).unwrap_or_default();
+    if merged_types.is_empty() {
+        return Ok(Some(ResolvedVirtualLibraryScope {
+            effective_library_ids: Vec::new(),
+            allowed_lowercase_types: Vec::new(),
+            matched_entity_ids: Vec::new(),
+            matched_version_ids: Vec::new(),
+        }));
+    }
+
+    if config.mode == VirtualLibraryMode::ExternalList {
+        let (effective_library_ids, pairs) =
+            crate::routes::external_lists::matched_local_targets_for_library(
+                state,
+                library.id,
+                config.external_list_id,
+                access,
+                Some(&merged_types),
+            )
+            .await?;
+        let mut matched_entity_ids = Vec::with_capacity(pairs.len());
+        let mut matched_version_ids = Vec::with_capacity(pairs.len());
+        for (entity_id, version_id) in pairs {
+            matched_entity_ids.push(entity_id);
+            matched_version_ids.push(version_id);
+        }
+        return Ok(Some(ResolvedVirtualLibraryScope {
+            effective_library_ids,
+            allowed_lowercase_types: merged_types,
+            matched_entity_ids,
+            matched_version_ids,
+        }));
+    }
+
+    let mut query = ItemQuery {
+        user_id: Some(viewer_user_id),
+        collapse_media_versions: true,
+        skip_total_count: true,
+        ..Default::default()
+    };
+    let canonical_types: Vec<String> = merged_types
+        .iter()
+        .map(|t| emby_db::repo::items::canonical_item_type(t))
+        .collect();
+    if canonical_types.len() == 1 {
+        query.item_type = canonical_types.into_iter().next();
+    } else {
+        query.item_types = Some(canonical_types);
+    }
+    access.apply_to_item_query(&mut query);
+    // Only load taste profile when `max_items` bounds which items enter the pool.
+    if config.mode == VirtualLibraryMode::TasteRecommend && config.max_items.is_none() {
+        query.limit = Some(0);
+    }
+    apply_virtual_library_to_item_query(
+        state,
+        &library,
+        &config,
+        access,
+        Some(viewer_user_id),
+        &mut query,
+        false,
+    )
+    .await?;
+    query.limit = None;
+    let effective_library_ids = query.library_ids.clone().unwrap_or_default();
+    let pairs = emby_db::repo::items::query_matching_targets(&state.db, &query).await?;
+    let mut matched_entity_ids = Vec::with_capacity(pairs.len());
+    let mut matched_version_ids = Vec::with_capacity(pairs.len());
+    for (entity_id, version_id) in pairs {
+        matched_entity_ids.push(entity_id);
+        matched_version_ids.push(version_id);
+    }
+    Ok(Some(ResolvedVirtualLibraryScope {
+        effective_library_ids,
+        allowed_lowercase_types: merged_types,
+        matched_entity_ids,
+        matched_version_ids,
+    }))
 }
 
 pub(crate) fn intersect_lowercase_types(

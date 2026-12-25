@@ -122,6 +122,7 @@ pub struct VirtualLibraryQuery {
     pub required_genres_any: Option<Vec<String>>,
     pub exclude_genres: Option<Vec<String>>,
     pub required_studios_any: Option<Vec<String>>,
+    pub people: Vec<String>,
     pub required_tags_all: Option<Vec<String>>,
     pub exclude_tags: Option<Vec<String>>,
     pub production_locations: Option<Vec<String>>,
@@ -300,6 +301,7 @@ pub(super) fn virtual_rule_has_predicates(vr: &VirtualLibraryQuery, has_user_id:
         || has_non_empty_strings(vr.required_genres_any.as_deref())
         || has_non_empty_strings(vr.exclude_genres.as_deref())
         || has_non_empty_strings(vr.required_studios_any.as_deref())
+        || has_non_empty_strings(Some(&vr.people))
         || has_non_empty_strings(vr.required_tags_all.as_deref())
         || has_non_empty_strings(vr.exclude_tags.as_deref())
         || has_non_empty_strings(vr.production_locations.as_deref())
@@ -394,6 +396,47 @@ fn push_virtual_taxonomy_and_user_predicates(
     let required_studios = normalize_lower_values(vr.required_studios_any.as_deref());
     if !required_studios.is_empty() {
         push_jsonb_name_array_match(qb, "studios", "vs", required_studios, false);
+    }
+    let required_people = normalize_lower_values(Some(&vr.people));
+    if !required_people.is_empty() {
+        let can_include_series = item_query_can_include_series(q);
+        qb.push(
+            " AND media_items.id IN (SELECT vp.entity_id FROM person_credits AS vp \
+              WHERE LOWER(vp.name) = ANY(",
+        )
+        .push_bind(required_people.clone())
+        .push(")");
+        if let Some(v) = q.library_id {
+            qb.push(" AND vp.library_id = ").push_bind(v);
+        }
+        if let Some(ref lib_ids) = q.library_ids
+            && !lib_ids.is_empty()
+        {
+            qb.push(" AND vp.library_id = ANY(")
+                .push_bind(lib_ids.clone())
+                .push(")");
+        }
+        if can_include_series {
+            qb.push(
+                " UNION SELECT vsv.entity_id FROM person_credits AS vcp \
+                  JOIN media_entities AS vchild ON vchild.id = vcp.entity_id \
+                  JOIN media_versions AS vsv ON vsv.id = vchild.series_id \
+                  WHERE vchild.series_id IS NOT NULL AND LOWER(vcp.name) = ANY(",
+            )
+            .push_bind(required_people)
+            .push(")");
+            if let Some(v) = q.library_id {
+                qb.push(" AND vcp.library_id = ").push_bind(v);
+            }
+            if let Some(ref lib_ids) = q.library_ids
+                && !lib_ids.is_empty()
+            {
+                qb.push(" AND vcp.library_id = ANY(")
+                    .push_bind(lib_ids.clone())
+                    .push(")");
+            }
+        }
+        qb.push(")");
     }
     for tag in normalize_lower_values(vr.required_tags_all.as_deref()) {
         qb.push(
@@ -783,11 +826,40 @@ fn expand_container_aliases(containers: &[String]) -> Vec<String> {
     expanded
 }
 
+enum ItemQueryExecution {
+    Rows(PagedResult<MediaItemRow>),
+    Targets(Vec<(i64, i64)>),
+}
+
+pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<MediaItemRow>> {
+    match execute_item_query(pool, q, false).await? {
+        ItemQueryExecution::Rows(result) => Ok(result),
+        ItemQueryExecution::Targets(_) => unreachable!("full query returns rows"),
+    }
+}
+
+/// Evaluate `ItemQuery` (including any virtual library rules, deterministic
+/// sampling, pinning, and `max_pool_items` cap) returning only matching
+/// `(entity_id, primary_version_id)` pairs without projecting wide JSONB columns.
+pub async fn query_matching_targets(pool: &PgPool, q: &ItemQuery) -> AppResult<Vec<(i64, i64)>> {
+    if q.force_empty {
+        return Ok(Vec::new());
+    }
+    match execute_item_query(pool, q, true).await? {
+        ItemQueryExecution::Targets(targets) => Ok(targets),
+        ItemQueryExecution::Rows(_) => unreachable!("targets query returns id pairs"),
+    }
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "subproject-3: split item query filters and pagination"
 )]
-pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<MediaItemRow>> {
+async fn execute_item_query(
+    pool: &PgPool,
+    q: &ItemQuery,
+    targets_only: bool,
+) -> AppResult<ItemQueryExecution> {
     let mut normalized_query = q.clone();
     if let Some(ref mut item_type) = normalized_query.item_type {
         *item_type = canonical_item_type(item_type);
@@ -834,13 +906,6 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     let name_patterns: Option<Vec<_>> = q.name_contains.as_deref().map(|term| {
         search_patterns(term, q.enable_chinese_search, escaped_substring_pattern).collect()
     });
-    // A user browsing a movie or episode library normally needs a single
-    // representative version for each playback group.  Selecting the full
-    // JSON-heavy DTO before DISTINCT ON makes PostgreSQL carry every media
-    // row through that sort even though a page returns only a few items.
-    // When all filters and ordering live on media_entities, we can page
-    // directly over media_entities.primary_version_id without scanning or
-    // sorting media_versions at all.
     let page_before_projection = entity_fast_path || collapse_version_groups;
     let sort_user_id = (sort_spec.needs_user_data() && !entity_fast_path)
         .then_some(q.user_id)
@@ -881,55 +946,6 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     } else {
         "CASE WHEN media_items.type IN ('Series', 'Season') AND version.is_synthetic THEN media_items.id ELSE version.id END"
     };
-    let mut select_qb: QueryBuilder<Postgres> =
-        if let Some(vr) = q.virtual_rule.as_ref().filter(|_| use_virtual_pool_cte) {
-            let mut qb = QueryBuilder::new(format!(
-                "WITH pool_all AS (\
-                 SELECT DISTINCT ON (_version_group) * \
-                 FROM (\
-                     SELECT version.id AS _selected_version_id, \
-                            version.run_time_ticks, \
-                            {version_group} AS _version_group\
-                            {projected_sort_cols}"
-            ));
-            push_virtual_pool_projections(&mut qb, vr);
-            qb.push(format!(" FROM {MEDIA_ITEM_FROM}{collection_join}"));
-            qb
-        } else if entity_fast_path {
-            QueryBuilder::new(format!(
-                "WITH page AS (\
-                 SELECT media_items.id AS _selected_entity_id, \
-                        media_items.primary_version_id AS _selected_version_id\
-                        {projected_sort_cols} \
-                 FROM media_entities media_items \
-                 WHERE media_items.primary_version_id IS NOT NULL"
-            ))
-        } else if page_before_projection {
-            QueryBuilder::new(format!(
-                "WITH page AS (\
-                 SELECT * FROM (\
-                     SELECT DISTINCT ON (_version_group) * \
-                     FROM (\
-                         SELECT version.id AS _selected_version_id, \
-                                version.run_time_ticks, \
-                                {version_group} AS _version_group\
-                                {projected_sort_cols} \
-                         FROM {MEDIA_ITEM_FROM}{collection_join}"
-            ))
-        } else {
-            QueryBuilder::new(format!(
-                "SELECT {SELECT_COLS} FROM {MEDIA_ITEM_FROM}{collection_join}"
-            ))
-        };
-    if !entity_fast_path {
-        if let Some(uid) = sort_user_id {
-            select_qb
-                .push(" LEFT JOIN user_item_data sort_user_data ON sort_user_data.user_id = ")
-                .push_bind(uid)
-                .push(" AND sort_user_data.data_key = media_items.user_data_key");
-        }
-        select_qb.push(" WHERE 1=1");
-    }
 
     macro_rules! push_filter {
         ($qb:expr) => {
@@ -1443,20 +1459,6 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
         };
     }
 
-    push_filter!(select_qb);
-    if has_user_filters && let Some(uid) = q.user_id {
-        push_user_filters!(select_qb, uid);
-    }
-    if let Some(ref vr) = q.virtual_rule {
-        push_virtual_rule_filter(
-            &mut select_qb,
-            vr,
-            q,
-            hierarchy_id_col,
-            can_include_tv_folder,
-        );
-    }
-
     let primary_dir = sort_spec.primary_direction.sql();
     let start_index = q.start_index.max(0);
     // A missing Limit in an Emby list request means the caller did not ask
@@ -1465,141 +1467,306 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
     // returned list.  Explicit limits remain bounded at the public API cap.
     let effective_limit = effective_item_query_limit(q);
 
-    if let Some(vr) = q.virtual_rule.as_ref().filter(|_| use_virtual_pool_cte) {
-        let pool_order = virtual_pool_order_sql(vr, &sql_terms, "", primary_dir);
-        let final_order = if vr.has_explicit_client_sort {
-            projected_sort_order_parts(&sql_terms, "", "_selected_version_id", primary_dir)
-                .join(", ")
-        } else {
-            pool_order.clone()
-        };
-        let outer_final_order = if vr.has_explicit_client_sort {
-            projected_sort_order_parts(&sql_terms, "page.", "_selected_version_id", primary_dir)
-                .join(", ")
-        } else {
-            virtual_pool_order_sql(vr, &sql_terms, "page.", primary_dir)
-        };
-        select_qb.push(
-            ") AS version_candidates \
-             ORDER BY _version_group, \
-                      _v_pin_rank ASC, \
-                      _v_pin_pos ASC, \
-                      CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END, \
-                      _selected_version_id ASC\
-             ), bounded_pool AS (\
-                 SELECT * FROM pool_all ORDER BY ",
-        );
-        select_qb.push(&pool_order);
-        if let Some(cap) = vr.max_pool_items {
-            select_qb.push(" LIMIT ").push_bind(cap.max(0));
-        }
-        select_qb.push("), page AS (SELECT * FROM bounded_pool ORDER BY ");
-        select_qb.push(&final_order);
-        select_qb.push(" OFFSET ").push_bind(start_index);
-        if let Some(limit) = effective_limit {
-            select_qb.push(" LIMIT ").push_bind(limit);
-        }
-        select_qb.push(format!(
-            ") SELECT {SELECT_COLS} \
-               FROM page \
-               JOIN media_versions version ON version.id = page._selected_version_id \
-               JOIN media_entities media_items ON media_items.id = version.entity_id \
-               ORDER BY {outer_final_order}"
-        ));
-    } else {
-        if collapse_version_groups && !entity_fast_path {
-            // PostgreSQL requires the DISTINCT ON key to lead the inner ordering.
-            // Prefer the version that has a known duration, so browse responses
-            // retain technical metadata when another variant is not probed yet.
-            // The outer query below applies the caller's intended browse order.
-            select_qb.push(
+    if targets_only {
+        if let Some(vr) = q.virtual_rule.as_ref().filter(|_| use_virtual_pool_cte) {
+            let mut target_qb = QueryBuilder::<Postgres>::new(format!(
+                "WITH pool_all AS (\
+                 SELECT DISTINCT ON (_version_group) * \
+                 FROM (\
+                     SELECT media_items.id AS _selected_entity_id, \
+                            version.id AS _selected_version_id, \
+                            version.run_time_ticks, \
+                            {version_group} AS _version_group\
+                            {projected_sort_cols}"
+            ));
+            push_virtual_pool_projections(&mut target_qb, vr);
+            target_qb.push(format!(" FROM {MEDIA_ITEM_FROM}{collection_join}"));
+            if let Some(uid) = sort_user_id {
+                target_qb
+                    .push(" LEFT JOIN user_item_data sort_user_data ON sort_user_data.user_id = ")
+                    .push_bind(uid)
+                    .push(" AND sort_user_data.data_key = media_items.user_data_key");
+            }
+            target_qb.push(" WHERE 1=1");
+            push_filter!(target_qb);
+            if has_user_filters && let Some(uid) = q.user_id {
+                push_user_filters!(target_qb, uid);
+            }
+            push_virtual_rule_filter(
+                &mut target_qb,
+                vr,
+                q,
+                hierarchy_id_col,
+                can_include_tv_folder,
+            );
+            let pool_order = virtual_pool_order_sql(vr, &sql_terms, "", primary_dir);
+            target_qb.push(
                 ") AS version_candidates \
                  ORDER BY _version_group, \
+                          _v_pin_rank ASC, \
+                          _v_pin_pos ASC, \
                           CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END, \
                           _selected_version_id ASC\
-                 ) AS version_groups",
+                 ), bounded_pool AS (\
+                     SELECT * FROM pool_all ORDER BY ",
+            );
+            target_qb.push(&pool_order);
+            if let Some(cap) = vr.max_pool_items {
+                target_qb.push(" LIMIT ").push_bind(cap.max(0));
+            }
+            target_qb.push(") SELECT _selected_entity_id, _selected_version_id FROM bounded_pool");
+            let pairs: Vec<(i64, i64)> = target_qb
+                .build_query_as()
+                .fetch_all(pool)
+                .await
+                .map_err(AppError::DatabaseError)?;
+            return Ok(ItemQueryExecution::Targets(pairs));
+        }
+
+        let mut target_qb: QueryBuilder<Postgres> = if entity_fast_path {
+            QueryBuilder::new(
+                "SELECT media_items.id, media_items.primary_version_id \
+                 FROM media_entities media_items \
+                 WHERE media_items.primary_version_id IS NOT NULL",
+            )
+        } else {
+            QueryBuilder::new(format!(
+                "SELECT DISTINCT media_items.id, COALESCE(media_items.primary_version_id, version.id) \
+                 FROM {MEDIA_ITEM_FROM}{collection_join} WHERE 1=1"
+            ))
+        };
+        push_filter!(target_qb);
+        if has_user_filters && let Some(uid) = q.user_id {
+            push_user_filters!(target_qb, uid);
+        }
+        if let Some(ref vr) = q.virtual_rule {
+            push_virtual_rule_filter(
+                &mut target_qb,
+                vr,
+                q,
+                hierarchy_id_col,
+                can_include_tv_folder,
+            );
+        }
+        let pairs: Vec<(i64, i64)> = target_qb
+            .build_query_as()
+            .fetch_all(pool)
+            .await
+            .map_err(AppError::DatabaseError)?;
+        return Ok(ItemQueryExecution::Targets(pairs));
+    }
+
+    // Count-only queries (`limit == Some(0)`) skip constructing and executing
+    // the full data-fetch CTE and wide JSONB projection altogether.
+    let rows = if effective_limit == Some(0) {
+        if q.skip_total_count {
+            return Ok(ItemQueryExecution::Rows(PagedResult {
+                items: Vec::new(),
+                total_count: 0,
+            }));
+        }
+        Vec::new()
+    } else {
+        let mut select_qb: QueryBuilder<Postgres> =
+            if let Some(vr) = q.virtual_rule.as_ref().filter(|_| use_virtual_pool_cte) {
+                let mut qb = QueryBuilder::new(format!(
+                    "WITH pool_all AS (\
+                     SELECT DISTINCT ON (_version_group) * \
+                     FROM (\
+                         SELECT version.id AS _selected_version_id, \
+                                version.run_time_ticks, \
+                                {version_group} AS _version_group\
+                                {projected_sort_cols}"
+                ));
+                push_virtual_pool_projections(&mut qb, vr);
+                qb.push(format!(" FROM {MEDIA_ITEM_FROM}{collection_join}"));
+                qb
+            } else if entity_fast_path {
+                QueryBuilder::new(format!(
+                    "WITH page AS (\
+                     SELECT media_items.id AS _selected_entity_id, \
+                            media_items.primary_version_id AS _selected_version_id\
+                            {projected_sort_cols} \
+                     FROM media_entities media_items \
+                     WHERE media_items.primary_version_id IS NOT NULL"
+                ))
+            } else if page_before_projection {
+                QueryBuilder::new(format!(
+                    "WITH page AS (\
+                     SELECT * FROM (\
+                         SELECT DISTINCT ON (_version_group) * \
+                         FROM (\
+                             SELECT version.id AS _selected_version_id, \
+                                    version.run_time_ticks, \
+                                    {version_group} AS _version_group\
+                                    {projected_sort_cols} \
+                             FROM {MEDIA_ITEM_FROM}{collection_join}"
+                ))
+            } else {
+                QueryBuilder::new(format!(
+                    "SELECT {SELECT_COLS} FROM {MEDIA_ITEM_FROM}{collection_join}"
+                ))
+            };
+        if !entity_fast_path {
+            if let Some(uid) = sort_user_id {
+                select_qb
+                    .push(" LEFT JOIN user_item_data sort_user_data ON sort_user_data.user_id = ")
+                    .push_bind(uid)
+                    .push(" AND sort_user_data.data_key = media_items.user_data_key");
+            }
+            select_qb.push(" WHERE 1=1");
+        }
+        push_filter!(select_qb);
+        if has_user_filters && let Some(uid) = q.user_id {
+            push_user_filters!(select_qb, uid);
+        }
+        if let Some(ref vr) = q.virtual_rule {
+            push_virtual_rule_filter(
+                &mut select_qb,
+                vr,
+                q,
+                hierarchy_id_col,
+                can_include_tv_folder,
             );
         }
 
-        let use_projected_sort_aliases = collapse_version_groups && !entity_fast_path;
-        let stable_id_col = if entity_fast_path {
-            "media_items.id"
-        } else if page_before_projection {
-            "_selected_version_id"
-        } else {
-            "version.id"
-        };
-        let page_stable_id_col = if entity_fast_path {
-            "page._selected_entity_id"
-        } else {
-            "page._selected_version_id"
-        };
-
-        let mut inner_order_parts = Vec::with_capacity(sql_terms.len() + 1);
-        for (index, term) in sql_terms.iter().enumerate() {
-            if term.is_random {
-                if entity_fast_path || page_before_projection || collapse_version_groups {
-                    inner_order_parts.push(format!("{} ASC", SqlSortTerm::alias(index)));
-                } else {
-                    inner_order_parts.push("RANDOM()".to_string());
-                }
+        if let Some(vr) = q.virtual_rule.as_ref().filter(|_| use_virtual_pool_cte) {
+            let pool_order = virtual_pool_order_sql(vr, &sql_terms, "", primary_dir);
+            let final_order = if vr.has_explicit_client_sort {
+                projected_sort_order_parts(&sql_terms, "", "_selected_version_id", primary_dir)
+                    .join(", ")
             } else {
-                let expr =
-                    if use_projected_sort_aliases || (entity_fast_path && !term.is_plain_column) {
-                        SqlSortTerm::alias(index)
-                    } else {
-                        term.expr.clone()
-                    };
-                inner_order_parts.push(format!("{expr} {} NULLS LAST", term.direction.sql()));
-            }
-        }
-        inner_order_parts.push(format!("{stable_id_col} {primary_dir}"));
-        select_qb.push(" ORDER BY ");
-        select_qb.push(inner_order_parts.join(", "));
-        select_qb.push(" OFFSET ").push_bind(start_index);
-        if let Some(limit) = effective_limit {
-            select_qb.push(" LIMIT ").push_bind(limit);
-        }
-
-        if page_before_projection {
-            // Only now fetch the wide API projection (including JSON metadata and
-            // parent public-id lookups) for the versions on this page.  Reapply
-            // the identical page ordering after the join so the public response
-            // preserves the established item sequence.
-            let entity_join = if entity_fast_path {
-                "JOIN media_entities media_items ON media_items.id = page._selected_entity_id"
-            } else {
-                "JOIN media_entities media_items ON media_items.id = version.entity_id"
+                pool_order.clone()
             };
+            let outer_final_order = if vr.has_explicit_client_sort {
+                projected_sort_order_parts(&sql_terms, "page.", "_selected_version_id", primary_dir)
+                    .join(", ")
+            } else {
+                virtual_pool_order_sql(vr, &sql_terms, "page.", primary_dir)
+            };
+            select_qb.push(
+                ") AS version_candidates \
+                 ORDER BY _version_group, \
+                          _v_pin_rank ASC, \
+                          _v_pin_pos ASC, \
+                          CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END, \
+                          _selected_version_id ASC\
+                 ), bounded_pool AS (\
+                     SELECT * FROM pool_all ORDER BY ",
+            );
+            select_qb.push(&pool_order);
+            if let Some(cap) = vr.max_pool_items {
+                select_qb.push(" LIMIT ").push_bind(cap.max(0));
+            }
+            select_qb.push("), page AS (SELECT * FROM bounded_pool ORDER BY ");
+            select_qb.push(&final_order);
+            select_qb.push(" OFFSET ").push_bind(start_index);
+            if let Some(limit) = effective_limit {
+                select_qb.push(" LIMIT ").push_bind(limit);
+            }
             select_qb.push(format!(
                 ") SELECT {SELECT_COLS} \
                    FROM page \
                    JOIN media_versions version ON version.id = page._selected_version_id \
-                   {entity_join}"
+                   JOIN media_entities media_items ON media_items.id = version.entity_id \
+                   ORDER BY {outer_final_order}"
             ));
-            let mut outer_order_parts = Vec::with_capacity(sql_terms.len() + 1);
+        } else {
+            if collapse_version_groups && !entity_fast_path {
+                // PostgreSQL requires the DISTINCT ON key to lead the inner ordering.
+                // Prefer the version that has a known duration, so browse responses
+                // retain technical metadata when another variant is not probed yet.
+                // The outer query below applies the caller's intended browse order.
+                select_qb.push(
+                    ") AS version_candidates \
+                     ORDER BY _version_group, \
+                              CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END, \
+                              _selected_version_id ASC\
+                     ) AS version_groups",
+                );
+            }
+
+            let use_projected_sort_aliases = collapse_version_groups && !entity_fast_path;
+            let stable_id_col = if entity_fast_path {
+                "media_items.id"
+            } else if page_before_projection {
+                "_selected_version_id"
+            } else {
+                "version.id"
+            };
+            let page_stable_id_col = if entity_fast_path {
+                "page._selected_entity_id"
+            } else {
+                "page._selected_version_id"
+            };
+
+            let mut inner_order_parts = Vec::with_capacity(sql_terms.len() + 1);
             for (index, term) in sql_terms.iter().enumerate() {
                 if term.is_random {
-                    outer_order_parts.push(format!("page.{} ASC", SqlSortTerm::alias(index)));
-                    continue;
+                    if entity_fast_path || page_before_projection || collapse_version_groups {
+                        inner_order_parts.push(format!("{} ASC", SqlSortTerm::alias(index)));
+                    } else {
+                        inner_order_parts.push("RANDOM()".to_string());
+                    }
+                } else {
+                    let expr = if use_projected_sort_aliases
+                        || (entity_fast_path && !term.is_plain_column)
+                    {
+                        SqlSortTerm::alias(index)
+                    } else {
+                        term.expr.clone()
+                    };
+                    inner_order_parts.push(format!("{expr} {} NULLS LAST", term.direction.sql()));
                 }
-                outer_order_parts.push(format!(
-                    "page.{} {} NULLS LAST",
-                    SqlSortTerm::alias(index),
-                    term.direction.sql()
-                ));
             }
-            outer_order_parts.push(format!("{page_stable_id_col} {primary_dir}"));
+            inner_order_parts.push(format!("{stable_id_col} {primary_dir}"));
             select_qb.push(" ORDER BY ");
-            select_qb.push(outer_order_parts.join(", "));
-        }
-    }
+            select_qb.push(inner_order_parts.join(", "));
+            select_qb.push(" OFFSET ").push_bind(start_index);
+            if let Some(limit) = effective_limit {
+                select_qb.push(" LIMIT ").push_bind(limit);
+            }
 
-    let rows = select_qb
-        .build_query_as::<MediaItemRow>()
-        .fetch_all(pool)
-        .await
-        .map_err(AppError::DatabaseError)?;
+            if page_before_projection {
+                // Only now fetch the wide API projection (including JSON metadata and
+                // parent public-id lookups) for the versions on this page.  Reapply
+                // the identical page ordering after the join so the public response
+                // preserves the established item sequence.
+                let entity_join = if entity_fast_path {
+                    "JOIN media_entities media_items ON media_items.id = page._selected_entity_id"
+                } else {
+                    "JOIN media_entities media_items ON media_items.id = version.entity_id"
+                };
+                select_qb.push(format!(
+                    ") SELECT {SELECT_COLS} \
+                       FROM page \
+                       JOIN media_versions version ON version.id = page._selected_version_id \
+                       {entity_join}"
+                ));
+                let mut outer_order_parts = Vec::with_capacity(sql_terms.len() + 1);
+                for (index, term) in sql_terms.iter().enumerate() {
+                    if term.is_random {
+                        outer_order_parts.push(format!("page.{} ASC", SqlSortTerm::alias(index)));
+                        continue;
+                    }
+                    outer_order_parts.push(format!(
+                        "page.{} {} NULLS LAST",
+                        SqlSortTerm::alias(index),
+                        term.direction.sql()
+                    ));
+                }
+                outer_order_parts.push(format!("{page_stable_id_col} {primary_dir}"));
+                select_qb.push(" ORDER BY ");
+                select_qb.push(outer_order_parts.join(", "));
+            }
+        }
+
+        select_qb
+            .build_query_as::<MediaItemRow>()
+            .fetch_all(pool)
+            .await
+            .map_err(AppError::DatabaseError)?
+    };
 
     let mut total_count = if q.skip_total_count {
         0
@@ -1663,10 +1830,10 @@ pub async fn query_items(pool: &PgPool, q: &ItemQuery) -> AppResult<PagedResult<
         total_count = total_count.min(cap.max(0));
     }
 
-    Ok(PagedResult {
+    Ok(ItemQueryExecution::Rows(PagedResult {
         items: rows,
         total_count,
-    })
+    }))
 }
 
 /// Returns the exact total record count directly from the fetched page whenever

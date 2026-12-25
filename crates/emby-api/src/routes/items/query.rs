@@ -847,10 +847,11 @@ pub(super) fn parse_requested_item_ids(value: Option<&str>) -> AppResult<Request
     Ok(requested)
 }
 
-pub(super) fn external_list_filters_from_items_query(
-    q: &ItemsQuery,
+pub(super) fn external_list_filters_from_items_query<'a>(
+    q: &'a ItemsQuery,
+    resolved_query: &ItemQuery,
 ) -> AppResult<(
-    crate::routes::external_lists::ExternalListEvalFilters<'_>,
+    crate::routes::external_lists::ExternalListEvalFilters<'a>,
     bool,
 )> {
     let (include_item_types, exclude_item_types, force_empty) = item_type_filters(
@@ -863,16 +864,31 @@ pub(super) fn external_list_filters_from_items_query(
         .iter()
         .filter_map(|token| parse_media_id(token))
         .collect();
+    let requested_ids = parse_requested_item_ids(q.ids.as_deref())?;
+    let ids = (!requested_ids.entries.is_empty()).then_some(requested_ids.resources);
     Ok((
         crate::routes::external_lists::ExternalListEvalFilters {
             include_item_types,
             exclude_item_types,
             search_term: q.search_term.as_deref(),
             years,
+            genres: resolved_query.genres.clone().unwrap_or_default(),
+            studios: resolved_query.studios.clone().unwrap_or_default(),
+            tags: resolved_query.tags.clone().unwrap_or_default(),
+            exclude_tags: resolved_query.exclude_tags.clone().unwrap_or_default(),
+            min_community_rating: q.min_community_rating,
+            ids,
+            name_starts_with: q.name_starts_with.as_deref(),
+            name_starts_with_or_greater: q.name_starts_with_or_greater.as_deref(),
+            name_less_than: q.name_less_than.as_deref(),
+            sort_by: q.sort_by.as_deref(),
+            sort_order: q.sort_order.as_deref(),
             is_played: played_filter(q.is_played, q.filters.as_deref()),
             is_favorite: requested_is_favorite(q),
+            is_resumable: resumable_filter(q.is_resumable, q.filters.as_deref()),
             is_folder: requested_is_folder(q),
             exclude_ids,
+            local_only: false,
             start_index: q.start_index.unwrap_or(0),
             limit: q.limit,
         },
@@ -1067,7 +1083,7 @@ async fn execute_items_query(
             if query.force_empty {
                 return Ok(empty_items_value());
             }
-            let (filters, force_empty) = external_list_filters_from_items_query(q)?;
+            let (filters, force_empty) = external_list_filters_from_items_query(q, &query)?;
             if force_empty {
                 return Ok(empty_items_value());
             }
@@ -1476,36 +1492,53 @@ pub(super) async fn get_item_prefixes(
             "Cannot access another user's item prefixes".into(),
         ));
     }
-    let mut access = UserAccessContext::load(&state, user_id).await?;
-    let mut parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
+    let access = UserAccessContext::load(&state, user_id).await?;
+    let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let recursive = q.recursive.unwrap_or(true);
-    let mut include_types = q.include_item_types.as_deref().map(|raw| {
+    let include_types = q.include_item_types.as_deref().map(|raw| {
         raw.split(',')
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_ascii_lowercase)
             .collect::<Vec<_>>()
     });
-    if let Some((effective_sources, allowed_types)) =
-        crate::routes::virtual_libraries::resolve_virtual_library_effective_sources(
-            &state, parent_id, &access,
-        )
-        .await?
+    let use_pinyin_sort = state.search_sort_flags().await.enable_pinyin_sort;
+    if let Some(vscope) = crate::routes::virtual_libraries::resolve_virtual_library_matched_scope(
+        &state,
+        parent_id,
+        &access,
+        user_id,
+        include_types.clone(),
+    )
+    .await?
     {
-        access.visible_library_ids = effective_sources;
-        parent_id = None;
-        include_types = crate::routes::virtual_libraries::intersect_lowercase_types(
-            include_types,
-            allowed_types,
-        );
-        if access.visible_library_ids.is_empty()
-            || include_types.as_ref().is_some_and(Vec::is_empty)
+        if vscope.effective_library_ids.is_empty()
+            || vscope.allowed_lowercase_types.is_empty()
+            || vscope.matched_entity_ids.is_empty()
         {
             return Ok(Json(Value::Array(Vec::new())).into_response());
         }
+        let rows = emby_db::repo::taxonomy::list_name_prefixes_scoped(
+            &state.db,
+            &vscope.effective_library_ids,
+            Some(&vscope.allowed_lowercase_types),
+            None,
+            recursive,
+            use_pinyin_sort,
+            access.parental_rating_limit,
+            access.policy_tags(),
+            access.policy_inclusive(),
+            Some(&vscope.matched_entity_ids),
+        )
+        .await?;
+        let items: Vec<Value> = rows
+            .into_iter()
+            .filter(|prefix| !prefix.is_empty())
+            .map(|prefix| json!({ "Name": prefix }))
+            .collect();
+        return Ok(Json(Value::Array(items)).into_response());
     }
     let scope = catalog_cache_key_fragment(&access, parent_id, recursive, include_types.as_deref());
-    let use_pinyin_sort = state.search_sort_flags().await.enable_pinyin_sort;
     let cache_key = format!("item-prefixes:{scope}:pinyin={use_pinyin_sort}");
     let value = state
         .get_or_compute_media_read_json(&cache_key, Duration::from_secs(60), || async {
@@ -1971,9 +2004,13 @@ pub(super) async fn get_user_item(
         return Err(AppError::NotFound(format!("Item {id_str} not found")));
     };
     let Some(kind) = resolve_media_resource_kind_cached(&state.inner, resource_id).await? else {
-        if let Some(virtual_item) =
-            crate::routes::external_lists::virtual_item_detail_json(&state, user_id, resource_id)
-                .await?
+        if let Some(virtual_item) = crate::routes::external_lists::virtual_item_detail_json(
+            &state,
+            user_id,
+            auth.is_admin,
+            resource_id,
+        )
+        .await?
         {
             return Ok(Json(virtual_item).into_response());
         }

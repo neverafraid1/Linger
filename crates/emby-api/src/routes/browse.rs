@@ -25,8 +25,8 @@ use crate::routes::access::{
 };
 use crate::routes::items::{
     ItemListOptions, ItemProjection, empty_items_value, favorite_filter, finalize_inline_rows,
-    find_person_record_for_user, next_up_episode_rows, next_up_global_episode_rows, played_filter,
-    project_items_with_image_options, rows_to_list_dtos_with_server_id,
+    find_person_record_for_user, next_up_episode_rows, next_up_global_scoped_episode_rows,
+    played_filter, project_items_with_image_options, rows_to_list_dtos_with_server_id,
 };
 use crate::state::{ApiState, SearchSortFlags};
 use emby_core::state::MediaResourceKind;
@@ -665,28 +665,53 @@ async fn get_next_up(
     };
 
     let access = UserAccessContext::load(&state, user_id).await?;
-    let visible_library_ids = access.visible_library_ids;
-    let effective_library_ids = if let Some(parent_id) = q
+    let (effective_library_ids, allowed_series_ids) = if let Some(parent_id) = q
         .parent_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
         validate_recommendation_parent_id(parent_id)?;
-        match parse_media_id(parent_id) {
-            Some(resolved) if visible_library_ids.contains(&resolved) => vec![resolved],
-            Some(resolved)
-                if emby_db::repo::libraries::get_by_id(&state.db, resolved)
-                    .await?
-                    .is_some() =>
+        if let Some(resolved) = parse_media_id(parent_id) {
+            if let Some(vscope) =
+                crate::routes::virtual_libraries::resolve_virtual_library_matched_scope(
+                    &state,
+                    Some(resolved),
+                    &access,
+                    user_id,
+                    Some(vec!["series".into()]),
+                )
+                .await?
             {
-                Vec::new()
+                (
+                    vscope.effective_library_ids,
+                    Some(vscope.matched_version_ids),
+                )
+            } else if access.visible_library_ids.contains(&resolved) {
+                (vec![resolved], None)
+            } else if emby_db::repo::libraries::get_by_id(&state.db, resolved)
+                .await?
+                .is_some()
+            {
+                (Vec::new(), None)
+            } else {
+                (access.visible_library_ids.clone(), None)
             }
-            _ => visible_library_ids,
+        } else {
+            (access.visible_library_ids.clone(), None)
         }
     } else {
-        visible_library_ids
+        (access.visible_library_ids.clone(), None)
     };
+    if effective_library_ids.is_empty()
+        || allowed_series_ids.as_ref().is_some_and(Vec::is_empty)
+        || (selected_series_id.is_some()
+            && allowed_series_ids
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&selected_series_id.unwrap_or_default())))
+    {
+        return Ok(Json(empty_items_value()));
+    }
     let rating_limit = access.parental_rating_limit;
     let tag_policy = access.tag_visibility_policy;
     // Next Up performs a per-user watched-history aggregation twice (for the
@@ -697,6 +722,7 @@ async fn get_next_up(
         "Query": &q,
         "SelectedSeriesId": selected_series_id,
         "Libraries": crate::state::hash_sorted_id_list(&effective_library_ids),
+        "AllowedSeries": allowed_series_ids.as_deref().map(crate::state::hash_sorted_id_list),
         "RatingLimit": rating_limit,
         "TagPolicy": tag_policy.as_ref().map(|policy| (policy.inclusive, &policy.tags)),
     }))
@@ -728,10 +754,11 @@ async fn get_next_up(
                         .await?
                     }
                     None => {
-                        next_up_global_episode_rows(
+                        next_up_global_scoped_episode_rows(
                             &state,
                             user_id,
                             &effective_library_ids,
+                            allowed_series_ids.as_deref(),
                             tag_policy.as_ref(),
                             rating_limit,
                             start,

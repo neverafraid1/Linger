@@ -83,6 +83,7 @@ test('formatVirtualLibrarySummary formats all rule filter categories accurately'
       ExcludeTags: ['试看'],
       ProductionLocations: ['中国', '日本'],
       Studios: ['A24'],
+      People: ['Christopher Nolan', '宫崎骏'],
       MinCommunityRating: 7.5,
       MaxCommunityRating: 9,
       MinYear: 2020,
@@ -108,6 +109,7 @@ test('formatVirtualLibrarySummary formats all rule filter categories accurately'
     '排除标签：试看',
     '地区：中国 / 日本',
     '出品：A24',
+    '人物：Christopher Nolan / 宫崎骏',
     '评分 7.5–9.0',
     '2020–2025',
     '时长 75–120 分钟',
@@ -162,6 +164,7 @@ test('createVirtualLibraryDraft and buildVirtualLibraryConfig round-trip and val
     Config: {
       ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
       Genres: ['科幻', '剧情'],
+      People: ['Christopher Nolan', 'Denis Villeneuve'],
       MinCommunityRating: 7.8,
       MaxRuntimeMinutes: 120,
       PinnedItemIds: ['101', '202'],
@@ -170,14 +173,19 @@ test('createVirtualLibraryDraft and buildVirtualLibraryConfig round-trip and val
   const built = buildVirtualLibraryConfig(draft)
   assert.equal(built.error, undefined)
   assert.deepEqual(built.config?.Genres, ['科幻', '剧情'])
+  assert.deepEqual(built.config?.People, ['Christopher Nolan', 'Denis Villeneuve'])
   assert.equal(built.config?.MinCommunityRating, 7.8)
   assert.equal(built.config?.MaxRuntimeMinutes, 120)
   assert.deepEqual(built.config?.PinnedItemIds, ['101', '202'])
 
+  assert.ok(buildVirtualLibraryConfig({ ...draft, minYear: '1869' }).error)
+  assert.ok(buildVirtualLibraryConfig({ ...draft, maxYear: '2151' }).error)
   assert.ok(buildVirtualLibraryConfig({ ...draft, minYear: '2025', maxYear: '2020' }).error)
   assert.ok(buildVirtualLibraryConfig({ ...draft, minCommunityRating: '10.5' }).error)
   assert.ok(buildVirtualLibraryConfig({ ...draft, maxItems: '501' }).error)
   assert.ok(buildVirtualLibraryConfig({ ...draft, mode: 'taste_recommend', tasteSeedDays: '0' }).error)
   assert.equal(buildVirtualLibraryConfig({ ...draft, mode: 'rules', tasteSeedDays: '0' }).config?.TasteSeedDays, 90)
+  assert.ok(buildVirtualLibraryConfig({ ...draft, minRuntimeMinutes: '0' }).error)
+  assert.ok(buildVirtualLibraryConfig({ ...draft, maxRuntimeMinutes: '1441' }).error)
   assert.ok(buildVirtualLibraryConfig({ ...draft, minRuntimeMinutes: '90', maxRuntimeMinutes: '60' }).error)
 })

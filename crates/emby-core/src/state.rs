@@ -362,6 +362,9 @@ pub struct RuntimeConfig {
     pub enhancements: EnhancementConfig,
     /// 全局默认音轨与字幕语言偏好策略
     pub playback_track_preferences: PlaybackTrackPreferences,
+    /// Test-only TMDB API base override (never populated from production config, env, or routes).
+    #[doc(hidden)]
+    pub tmdb_api_base_override: Option<String>,
 }
 
 impl RuntimeConfig {
@@ -400,6 +403,7 @@ impl Default for RuntimeConfig {
             scan_delete_protect_max_ratio_percent: DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT,
             enhancements: EnhancementConfig::default(),
             playback_track_preferences: PlaybackTrackPreferences::default(),
+            tmdb_api_base_override: None,
         }
     }
 }

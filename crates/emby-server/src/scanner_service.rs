@@ -479,16 +479,22 @@ async fn run_scheduled_refresh(
 }
 
 async fn run_refresh_external_lists_task(state: AppState, task_key: String) -> Result<(), String> {
-    let Some((_cancel_rx, _cancel_guard)) =
-        register_task_unless_cancelling(&state, &task_key).await
+    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(&state, &task_key).await
     else {
         return Ok(());
     };
-    let (succeeded, failed) = emby_app::external_lists::sync_due_external_lists(&state)
-        .await
-        .map_err(|err| format!("Failed to sync due external lists: {err}"))?;
+    let (succeeded, failed) =
+        emby_app::external_lists::sync_due_external_lists_cancelable(&state, Some(&cancel_rx))
+            .await
+            .map_err(|err| format!("Failed to sync due external lists: {err}"))?;
+    if *cancel_rx.borrow() {
+        return Ok(());
+    }
     if succeeded > 0 || failed > 0 {
         info!(succeeded, failed, "Finished scheduled external list sync");
+    }
+    if succeeded == 0 && failed > 0 {
+        return Err(format!("Failed to sync all {failed} due external list(s)"));
     }
     Ok(())
 }

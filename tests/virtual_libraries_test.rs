@@ -1238,3 +1238,200 @@ async fn virtual_library_deterministic_daily_random_cap_and_taste_recommend() {
         let _ = emby_db::repo::users::delete(&pool, uid).await;
     }
 }
+
+/// Rule-based `People` filter (case-insensitive person_credits matching),
+/// rule-scoped `/Years`, `/Genres`, `/Studios`, `/Items/Prefixes`, and
+/// `/Shows/NextUp?ParentId={vlib}`.
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn virtual_library_people_filter_scoped_discovery_and_next_up() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+
+    let (admin_id, admin_token, _) = app
+        .create_and_login_user(&pool, &format!("vl_people_admin_{suffix}"), true)
+        .await;
+    let movie_lib = insert_test_library(&pool, &format!("VlPeopleMov_{suffix}"), "movies").await;
+    let tv_lib = insert_test_library(&pool, &format!("VlPeopleTv_{suffix}"), "tvshows").await;
+
+    let mut nolan_film = empty_media_insert(format!("NolanSciFi_{suffix}"), "Movie", movie_lib);
+    nolan_film.path = Some(format!("/media/vl_ppl_{suffix}/nolan.mkv"));
+    nolan_film.production_year = Some(2014);
+    nolan_film.genres = json!(["Sci-Fi"]);
+    nolan_film.studios = json!(["Syncopy"]);
+    nolan_film.people = json!([
+        { "Id": format!("nolan_{suffix}"), "Name": "Christopher Nolan", "Type": "Director" }
+    ]);
+    let nolan_id = emby_db::repo::items::insert(&pool, &nolan_film)
+        .await
+        .unwrap();
+
+    let mut tarantino_film =
+        empty_media_insert(format!("TarantinoCrime_{suffix}"), "Movie", movie_lib);
+    tarantino_film.path = Some(format!("/media/vl_ppl_{suffix}/tarantino.mkv"));
+    tarantino_film.production_year = Some(1994);
+    tarantino_film.genres = json!(["Crime"]);
+    tarantino_film.studios = json!(["Miramax"]);
+    tarantino_film.people = json!([
+        { "Id": format!("tarantino_{suffix}"), "Name": "Quentin Tarantino", "Type": "Director" }
+    ]);
+    let _tarantino_id = emby_db::repo::items::insert(&pool, &tarantino_film)
+        .await
+        .unwrap();
+
+    // TV Shows for NextUp scoping
+    let (scifi_show_id, scifi_eps) = insert_test_series_and_episodes(
+        &pool,
+        tv_lib,
+        &format!("SciFiNextShow_{suffix}"),
+        unique_tmdb_id(),
+        45 * 600_000_000,
+        &[(1, 1, "S1E1"), (1, 2, "S1E2")],
+    )
+    .await;
+    sqlx::query(
+        "UPDATE media_entities SET genres = '[\"Sci-Fi\"]'::jsonb WHERE primary_version_id = $1",
+    )
+    .bind(scifi_show_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (comedy_show_id, comedy_eps) = insert_test_series_and_episodes(
+        &pool,
+        tv_lib,
+        &format!("ComedyNextShow_{suffix}"),
+        unique_tmdb_id(),
+        45 * 600_000_000,
+        &[(1, 1, "C1E1"), (1, 2, "C1E2")],
+    )
+    .await;
+    sqlx::query(
+        "UPDATE media_entities SET genres = '[\"Comedy\"]'::jsonb WHERE primary_version_id = $1",
+    )
+    .bind(comedy_show_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. People rule virtual library (case-insensitive)
+    let (nolan_vlib, created) = create_virtual_library(
+        &app,
+        &admin_token,
+        &format!("NolanCollection_{suffix}"),
+        "movies",
+        json!({
+            "SourceLibraryIds": [movie_lib.to_string()],
+            "People": ["christopher nolan"]
+        }),
+    )
+    .await;
+    assert_eq!(created["Config"]["People"], json!(["christopher nolan"]));
+
+    let items: Value = app
+        .get_auth(
+            &format!("/Users/{admin_id}/Items?ParentId={nolan_vlib}&Recursive=true"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(items["TotalRecordCount"], 1);
+    assert_eq!(item_ids_from_envelope(&items), vec![nolan_id]);
+
+    // 2. Scoped /Years, /Genres, /Studios, /Items/Prefixes exclude TarantinoFilm
+    let years: Value = app
+        .get_auth(&format!("/Years?ParentId={nolan_vlib}"), &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let year_names = item_names_from_envelope(&years);
+    assert_eq!(year_names, vec!["2014"]);
+
+    let genres: Value = app
+        .get_auth(&format!("/Genres?ParentId={nolan_vlib}"), &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(item_names_from_envelope(&genres), vec!["Sci-Fi"]);
+
+    let studios: Value = app
+        .get_auth(&format!("/Studios?ParentId={nolan_vlib}"), &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(item_names_from_envelope(&studios), vec!["Syncopy"]);
+
+    let prefixes: Value = app
+        .get_auth(
+            &format!("/Items/Prefixes?ParentId={nolan_vlib}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prefix_names: Vec<&str> = prefixes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["Name"].as_str().unwrap())
+        .collect();
+    assert_eq!(prefix_names, vec!["N"]);
+
+    // 3. /Shows/NextUp?ParentId={scifi_tv_vlib} scoped to SciFiShow only
+    let (scifi_tv_vlib, _) = create_virtual_library(
+        &app,
+        &admin_token,
+        &format!("SciFiTvOnly_{suffix}"),
+        "tvshows",
+        json!({
+            "SourceLibraryIds": [tv_lib.to_string()],
+            "Genres": ["Sci-Fi"]
+        }),
+    )
+    .await;
+    for ep in [scifi_eps[0], comedy_eps[0]] {
+        assert_eq!(
+            app.post_auth(&format!("/Users/{admin_id}/PlayedItems/{ep}"), &admin_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+
+    let next_up: Value = app
+        .get_auth(
+            &format!("/Shows/NextUp?UserId={admin_id}&ParentId={scifi_tv_vlib}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(item_ids_from_envelope(&next_up), vec![scifi_eps[1]]);
+
+    for lib in [nolan_vlib, scifi_tv_vlib, movie_lib, tv_lib] {
+        let _ = emby_db::repo::libraries::delete(&pool, lib).await;
+    }
+    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+}

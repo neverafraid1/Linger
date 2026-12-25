@@ -29,7 +29,7 @@ pub(crate) use hierarchy::finalize_inline_rows;
 pub use hierarchy::{
     ItemListOptions, apply_parent_or_library_filter, attach_tv_folder_metadata,
     attach_tv_folder_metadata_for_projection, finalize_item_list, next_up_episode_rows,
-    next_up_global_episode_rows,
+    next_up_global_episode_rows, next_up_global_scoped_episode_rows,
 };
 pub use people::{
     PersonRecord, find_person_item_dto_for_user, find_person_record_for_user, public_person_id,

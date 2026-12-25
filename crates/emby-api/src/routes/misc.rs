@@ -185,19 +185,52 @@ async fn list_tag_dictionary(
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let recursive = q.recursive.unwrap_or(true);
-    let values = emby_db::repo::taxonomy::list_dictionary_values(
-        &state.db,
-        kind,
-        &video_item_types(),
-        &access.visible_library_ids,
-        include_types.as_deref(),
-        parent_id,
-        recursive,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
-    )
-    .await?;
+    let values = if let Some(vscope) =
+        crate::routes::virtual_libraries::resolve_virtual_library_matched_scope(
+            &state,
+            parent_id,
+            &access,
+            user_id,
+            include_types.clone(),
+        )
+        .await?
+    {
+        if vscope.effective_library_ids.is_empty()
+            || vscope.allowed_lowercase_types.is_empty()
+            || vscope.matched_entity_ids.is_empty()
+        {
+            Vec::new()
+        } else {
+            emby_db::repo::taxonomy::list_dictionary_values_scoped(
+                &state.db,
+                kind,
+                &video_item_types(),
+                &vscope.effective_library_ids,
+                Some(&vscope.allowed_lowercase_types),
+                None,
+                recursive,
+                access.parental_rating_limit,
+                access.policy_tags(),
+                access.policy_inclusive(),
+                Some(&vscope.matched_entity_ids),
+            )
+            .await?
+        }
+    } else {
+        emby_db::repo::taxonomy::list_dictionary_values(
+            &state.db,
+            kind,
+            &video_item_types(),
+            &access.visible_library_ids,
+            include_types.as_deref(),
+            parent_id,
+            recursive,
+            access.parental_rating_limit,
+            access.policy_tags(),
+            access.policy_inclusive(),
+        )
+        .await?
+    };
 
     Ok(Json(tag_result(values, &q, &kind)))
 }

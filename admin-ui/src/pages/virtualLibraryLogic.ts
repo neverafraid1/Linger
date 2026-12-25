@@ -25,6 +25,7 @@ export const DEFAULT_VIRTUAL_LIBRARY_CONFIG: VirtualLibraryConfig = {
   MaxRuntimeMinutes: null,
   ProductionLocations: [],
   Studios: [],
+  People: [],
   Resolution: 'any',
   HdrMode: 'any',
   AddedWithinDays: null,
@@ -41,25 +42,32 @@ export const FALLBACK_VIRTUAL_LIBRARY_TEMPLATES: VirtualLibraryTemplate[] = [
   {
     Id: 'taste_recommend',
     Name: '猜你喜欢',
-    Description: '根据当前用户近期观看与收藏偏好实时推荐',
+    Description: '根据你近 90 天的观看与收藏偏好动态推荐未看影片与剧集',
     CollectionType: 'mixed',
     Config: {
       ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
       Mode: 'taste_recommend',
       WatchedFilter: 'unplayed',
       TasteSeedDays: 90,
-      MaxItems: 30,
+      RandomPickEvery: 'day',
+      MaxItems: 20,
+      DefaultSortBy: 'CommunityRating',
+      DefaultSortOrder: 'Descending',
     },
   },
   {
     Id: 'short_high_rated_movies',
     Name: '两小时内的高分电影',
-    Description: '时长不超过 120 分钟且评分 7.5 以上的精选电影',
+    Description: '75–120 分钟、8.0 分以上的未看精选电影，每日随机推荐 20 部',
     CollectionType: 'movies',
     Config: {
       ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
-      MinCommunityRating: 7.5,
+      MinCommunityRating: 8.0,
+      MinRuntimeMinutes: 75,
       MaxRuntimeMinutes: 120,
+      WatchedFilter: 'unplayed',
+      RandomPickEvery: 'day',
+      MaxItems: 20,
       DefaultSortBy: 'CommunityRating',
       DefaultSortOrder: 'Descending',
     },
@@ -67,12 +75,15 @@ export const FALLBACK_VIRTUAL_LIBRARY_TEMPLATES: VirtualLibraryTemplate[] = [
   {
     Id: 'recent_high_rated_series',
     Name: '近年高分剧集',
-    Description: '近年上映且评分 8.0 以上的优质剧集',
+    Description: '2024 年及以后、8.0 分以上的未看高分剧集，每日随机推荐 20 部',
     CollectionType: 'tvshows',
     Config: {
       ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
-      MinYear: 2021,
+      MinYear: 2024,
       MinCommunityRating: 8.0,
+      WatchedFilter: 'unplayed',
+      RandomPickEvery: 'day',
+      MaxItems: 20,
       DefaultSortBy: 'CommunityRating',
       DefaultSortOrder: 'Descending',
     },
@@ -80,7 +91,7 @@ export const FALLBACK_VIRTUAL_LIBRARY_TEMPLATES: VirtualLibraryTemplate[] = [
   {
     Id: 'uhd_dolby_vision',
     Name: '4K 杜比视界',
-    Description: '4K 分辨率且支持杜比视界的高规格片源',
+    Description: '聚合全库 4K 分辨率且带杜比视界视频轨的电影与剧集',
     CollectionType: 'mixed',
     Config: {
       ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
@@ -91,9 +102,9 @@ export const FALLBACK_VIRTUAL_LIBRARY_TEMPLATES: VirtualLibraryTemplate[] = [
     },
   },
   {
-    Id: 'recently_added_unplayed',
+    Id: 'recent_unwatched',
     Name: '最近入库未看',
-    Description: '近 30 天入库且尚未观看的新片与剧集',
+    Description: '近 30 天新入库且尚未观看的影片与剧集',
     CollectionType: 'mixed',
     Config: {
       ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
@@ -101,6 +112,7 @@ export const FALLBACK_VIRTUAL_LIBRARY_TEMPLATES: VirtualLibraryTemplate[] = [
       WatchedFilter: 'unplayed',
       DefaultSortBy: 'DateCreated',
       DefaultSortOrder: 'Descending',
+      MaxItems: 50,
     },
   },
 ]
@@ -158,6 +170,7 @@ export function normalizeVirtualLibraryConfig(
     ExcludeTags: [...(config?.ExcludeTags ?? [])],
     ProductionLocations: [...(config?.ProductionLocations ?? [])],
     Studios: [...(config?.Studios ?? [])],
+    People: [...(config?.People ?? [])],
     PinnedItemIds: [...(config?.PinnedItemIds ?? [])],
   }
 }
@@ -269,6 +282,10 @@ export function formatVirtualLibrarySummary(
     tags.push(`出品：${config.Studios.join(' / ')}`)
   }
 
+  if (config.People?.length > 0) {
+    tags.push(`人物：${config.People.join(' / ')}`)
+  }
+
   const minRating = config.MinCommunityRating ?? null
   const maxRating = config.MaxCommunityRating ?? null
   if (minRating !== null && maxRating !== null) {
@@ -353,6 +370,7 @@ export interface VirtualLibraryFormDraft {
   excludeTagsText: string
   productionLocationsText: string
   studiosText: string
+  peopleText: string
   minYear: string
   maxYear: string
   minCommunityRating: string
@@ -392,6 +410,7 @@ export function createVirtualLibraryDraft(initial?: {
     excludeTagsText: config.ExcludeTags.join(', '),
     productionLocationsText: config.ProductionLocations.join(', '),
     studiosText: config.Studios.join(', '),
+    peopleText: config.People.join(', '),
     minYear: optionalNumberToText(config.MinYear),
     maxYear: optionalNumberToText(config.MaxYear),
     minCommunityRating: optionalNumberToText(config.MinCommunityRating),
@@ -415,12 +434,12 @@ export function buildVirtualLibraryConfig(
   draft: VirtualLibraryFormDraft,
 ): { config?: VirtualLibraryConfig; error?: string } {
   const minYear = draft.minYear.trim() ? parseOptionalInt(draft.minYear) : null
-  if (draft.minYear.trim() && (minYear === null || minYear < 1800 || minYear > 2200)) {
-    return { error: '起始年份须为 1800 至 2200 的整数' }
+  if (draft.minYear.trim() && (minYear === null || minYear < 1870 || minYear > 2150)) {
+    return { error: '起始年份须为 1870 至 2150 的整数' }
   }
   const maxYear = draft.maxYear.trim() ? parseOptionalInt(draft.maxYear) : null
-  if (draft.maxYear.trim() && (maxYear === null || maxYear < 1800 || maxYear > 2200)) {
-    return { error: '结束年份须为 1800 至 2200 的整数' }
+  if (draft.maxYear.trim() && (maxYear === null || maxYear < 1870 || maxYear > 2150)) {
+    return { error: '结束年份须为 1870 至 2150 的整数' }
   }
   if (minYear !== null && maxYear !== null && minYear > maxYear) {
     return { error: '起始年份不能大于结束年份' }
@@ -439,12 +458,12 @@ export function buildVirtualLibraryConfig(
   }
 
   const minRuntime = draft.minRuntimeMinutes.trim() ? parseOptionalInt(draft.minRuntimeMinutes) : null
-  if (draft.minRuntimeMinutes.trim() && (minRuntime === null || minRuntime < 0)) {
-    return { error: '最小时长须为非负整数' }
+  if (draft.minRuntimeMinutes.trim() && (minRuntime === null || minRuntime < 1 || minRuntime > 1440)) {
+    return { error: '最小时长须为 1 至 1440 分钟的整数' }
   }
   const maxRuntime = draft.maxRuntimeMinutes.trim() ? parseOptionalInt(draft.maxRuntimeMinutes) : null
-  if (draft.maxRuntimeMinutes.trim() && (maxRuntime === null || maxRuntime < 0)) {
-    return { error: '最大时长须为非负整数' }
+  if (draft.maxRuntimeMinutes.trim() && (maxRuntime === null || maxRuntime < 1 || maxRuntime > 1440)) {
+    return { error: '最大时长须为 1 至 1440 分钟的整数' }
   }
   if (minRuntime !== null && maxRuntime !== null && minRuntime > maxRuntime) {
     return { error: '最小时长不能大于最大时长' }
@@ -487,6 +506,7 @@ export function buildVirtualLibraryConfig(
       MaxRuntimeMinutes: maxRuntime,
       ProductionLocations: parseCsvTokens(draft.productionLocationsText),
       Studios: parseCsvTokens(draft.studiosText),
+      People: parseCsvTokens(draft.peopleText),
       Resolution: draft.resolution,
       HdrMode: draft.hdrMode,
       AddedWithinDays: addedWithinDays,

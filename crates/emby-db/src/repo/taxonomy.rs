@@ -24,13 +24,19 @@ pub enum TaxonomyKind {
     People,
 }
 
-fn taxonomy_scope_sql(alias: &'static str, parent_scope: &str, policy_filter: &str) -> String {
+fn taxonomy_scope_sql(
+    alias: &'static str,
+    parent_scope: &str,
+    policy_filter: &str,
+    entity_ids_param: &str,
+) -> String {
     format!(
         "{alias}.type = ANY($1) \
          AND {alias}.library_id = ANY($2) \
          AND ($3::text[] IS NULL OR LOWER({alias}.type) = ANY($3)) \
          AND {parent_scope} \
-         AND {policy_filter}"
+         AND {policy_filter} \
+         AND ({entity_ids_param}::bigint[] IS NULL OR {alias}.id = ANY({entity_ids_param}))"
     )
 }
 
@@ -47,10 +53,43 @@ pub async fn list_values(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
 ) -> AppResult<Vec<String>> {
+    list_values_scoped(
+        pool,
+        kind,
+        video_item_types,
+        visible_library_ids,
+        include_item_types,
+        parent_id,
+        recursive,
+        parental_rating_limit,
+        policy_tags,
+        policy_inclusive,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_values_scoped(
+    pool: &PgPool,
+    kind: TaxonomyKind,
+    video_item_types: &[&str],
+    visible_library_ids: &[i64],
+    include_item_types: Option<&[String]>,
+    parent_id: Option<i64>,
+    recursive: bool,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    scoped_entity_ids: Option<&[i64]>,
+) -> AppResult<Vec<String>> {
+    if visible_library_ids.is_empty() || scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
+        return Ok(Vec::new());
+    }
     let parent_scope = parent_scope_sql("media_items", "$4", "$5");
     let (normalized_tags, policy_filter) =
         positional_policy_filter("media_items", 6, policy_tags, policy_inclusive);
-    let scope = taxonomy_scope_sql("media_items", &parent_scope, &policy_filter);
+    let scope = taxonomy_scope_sql("media_items", &parent_scope, &policy_filter, "$9");
     let values_source = match kind {
         TaxonomyKind::People => format!(
             r#"SELECT BTRIM(credit.name) AS taxonomy_name,
@@ -99,6 +138,7 @@ pub async fn list_values(
         .bind(parental_rating_limit)
         .bind(normalized_tags)
         .bind(policy_inclusive)
+        .bind(scoped_entity_ids)
         .fetch_all(pool)
         .await?;
     Ok(values.into_iter().map(|(value,)| value).collect())
@@ -118,6 +158,41 @@ pub async fn find_visible_value(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
 ) -> AppResult<Option<(String, DateTime<Utc>)>> {
+    find_visible_value_scoped(
+        pool,
+        kind,
+        visible_library_ids,
+        video_item_types,
+        include_item_types,
+        parent_id,
+        recursive,
+        requested_name,
+        parental_rating_limit,
+        policy_tags,
+        policy_inclusive,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn find_visible_value_scoped(
+    pool: &PgPool,
+    kind: TaxonomyKind,
+    visible_library_ids: &[i64],
+    video_item_types: &[&str],
+    include_item_types: Option<&[String]>,
+    parent_id: Option<i64>,
+    recursive: bool,
+    requested_name: &str,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    scoped_entity_ids: Option<&[i64]>,
+) -> AppResult<Option<(String, DateTime<Utc>)>> {
+    if visible_library_ids.is_empty() || scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
+        return Ok(None);
+    }
     let parent_scope = parent_scope_sql("media_items", "$4", "$5");
     let (normalized_tags, policy_filter) =
         positional_policy_filter("media_items", 7, policy_tags, policy_inclusive);
@@ -132,6 +207,7 @@ pub async fn find_visible_value(
                AND {parent_scope}
                AND LOWER(credit.name) = LOWER(BTRIM($6))
                AND {policy_filter}
+               AND ($10::bigint[] IS NULL OR media_items.id = ANY($10))
              ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, credit.sort_order
              LIMIT 1"#
         ),
@@ -151,6 +227,7 @@ pub async fn find_visible_value(
                AND {parent_scope}
                AND LOWER(BTRIM(CASE WHEN jsonb_typeof(value) = 'string' THEN value #>> '{{}}' WHEN jsonb_typeof(value) = 'object' THEN COALESCE(value->>'Name', value->>'name', '') ELSE '' END)) = LOWER($6)
                AND {policy_filter}
+               AND ($10::bigint[] IS NULL OR media_items.id = ANY($10))
              ORDER BY media_items.date_created ASC, media_items.sort_name, media_items.name, source.ordinality
              LIMIT 1"#,
             )
@@ -166,6 +243,7 @@ pub async fn find_visible_value(
         .bind(parental_rating_limit)
         .bind(normalized_tags)
         .bind(policy_inclusive)
+        .bind(scoped_entity_ids)
         .fetch_optional(pool)
         .await?;
     Ok(found)
@@ -253,10 +331,51 @@ pub async fn list_person_page(
     start: i64,
     limit: i64,
 ) -> AppResult<Vec<(Option<String>, i64)>> {
+    list_person_page_scoped(
+        pool,
+        video_item_types,
+        visible_library_ids,
+        include_item_types,
+        parent_id,
+        recursive,
+        parental_rating_limit,
+        policy_tags,
+        policy_inclusive,
+        None,
+        search,
+        enable_chinese_search,
+        descending,
+        start,
+        limit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_person_page_scoped(
+    pool: &PgPool,
+    video_item_types: &[&str],
+    visible_library_ids: &[i64],
+    include_item_types: Option<&[String]>,
+    parent_id: Option<i64>,
+    recursive: bool,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    scoped_entity_ids: Option<&[i64]>,
+    search: Option<&str>,
+    enable_chinese_search: bool,
+    descending: bool,
+    start: i64,
+    limit: i64,
+) -> AppResult<Vec<(Option<String>, i64)>> {
+    if visible_library_ids.is_empty() || scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
+        return Ok(Vec::new());
+    }
     let parent_scope = parent_scope_sql("media_items", "$4", "$5");
     let (normalized_tags, policy_filter) =
         positional_policy_filter("media_items", 6, policy_tags, policy_inclusive);
-    let scope = taxonomy_scope_sql("media_items", &parent_scope, &policy_filter);
+    let scope = taxonomy_scope_sql("media_items", &parent_scope, &policy_filter, "$9");
     let order_dir = if descending { "DESC" } else { "ASC" };
     let mut binds = Vec::new();
     let search = search.map(str::trim).filter(|value| !value.is_empty());
@@ -267,7 +386,7 @@ pub async fn list_person_page(
         let mut predicates = Vec::new();
         for search in patterns {
             let bigram = if use_bigram_index {
-                let param = 9 + binds.len();
+                let param = 10 + binds.len();
                 binds.push(search.term);
                 format!(
                     "linlang_search_bigrams(person.search_text) \
@@ -281,7 +400,7 @@ pub async fn list_person_page(
             } else {
                 "person.search_text LIKE"
             };
-            let param = 9 + binds.len();
+            let param = 10 + binds.len();
             predicates.push(format!(
                 "(person.search_text <> '' AND {bigram}{comparison} ${param} ESCAPE '\\')"
             ));
@@ -298,7 +417,7 @@ pub async fn list_person_page(
     } else {
         (String::new(), "person_credits credit")
     };
-    let offset_param = 9 + binds.len();
+    let offset_param = 10 + binds.len();
     let limit_param = offset_param + 1;
     let sql = trusted_sql!(
         r#"WITH {matched_people_cte} values_with_source AS (
@@ -332,7 +451,8 @@ pub async fn list_person_page(
         .bind(recursive)
         .bind(parental_rating_limit)
         .bind(normalized_tags)
-        .bind(policy_inclusive);
+        .bind(policy_inclusive)
+        .bind(scoped_entity_ids);
     for value in binds {
         query = query.bind(value);
     }
@@ -350,7 +470,33 @@ pub async fn list_official_ratings(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
 ) -> AppResult<Vec<String>> {
-    if visible_library_ids.is_empty() {
+    list_official_ratings_scoped(
+        pool,
+        visible_library_ids,
+        include_item_types,
+        parent_id,
+        recursive,
+        parental_rating_limit,
+        policy_tags,
+        policy_inclusive,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_official_ratings_scoped(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    include_item_types: Option<&[String]>,
+    parent_id: Option<i64>,
+    recursive: bool,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    scoped_entity_ids: Option<&[i64]>,
+) -> AppResult<Vec<String>> {
+    if visible_library_ids.is_empty() || scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok(Vec::new());
     }
     let parent_scope = parent_scope_sql("media_entities", "$3", "$4");
@@ -364,6 +510,7 @@ pub async fn list_official_ratings(
              AND ($2::text[] IS NULL OR LOWER(type) = ANY($2))
              AND {parent_scope}
              AND {policy_filter}
+             AND ($8::bigint[] IS NULL OR media_entities.id = ANY($8))
            ORDER BY official_rating"#
     );
     let rows: Vec<String> = sqlx::query_scalar(sql)
@@ -374,6 +521,7 @@ pub async fn list_official_ratings(
         .bind(parental_rating_limit)
         .bind(normalized_tags)
         .bind(policy_inclusive)
+        .bind(scoped_entity_ids)
         .fetch_all(pool)
         .await?;
     Ok(rows)
@@ -391,7 +539,35 @@ pub async fn list_name_prefixes(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
 ) -> AppResult<Vec<String>> {
-    if visible_library_ids.is_empty() {
+    list_name_prefixes_scoped(
+        pool,
+        visible_library_ids,
+        include_item_types,
+        parent_id,
+        recursive,
+        use_pinyin_sort,
+        parental_rating_limit,
+        policy_tags,
+        policy_inclusive,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_name_prefixes_scoped(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    include_item_types: Option<&[String]>,
+    parent_id: Option<i64>,
+    recursive: bool,
+    use_pinyin_sort: bool,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    scoped_entity_ids: Option<&[i64]>,
+) -> AppResult<Vec<String>> {
+    if visible_library_ids.is_empty() || scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok(Vec::new());
     }
     let parent_scope = parent_scope_sql("media_entities", "$3", "$4");
@@ -410,6 +586,7 @@ pub async fn list_name_prefixes(
                  AND ($2::text[] IS NULL OR LOWER(type) = ANY($2))
                  AND {parent_scope}
                  AND {policy_filter}
+                 AND ($8::bigint[] IS NULL OR media_entities.id = ANY($8))
                ORDER BY prefix"#
         )
     } else {
@@ -421,6 +598,7 @@ pub async fn list_name_prefixes(
                  AND ($2::text[] IS NULL OR LOWER(type) = ANY($2))
                  AND {parent_scope}
                  AND {policy_filter}
+                 AND ($8::bigint[] IS NULL OR media_entities.id = ANY($8))
                ORDER BY prefix"#
         )
     };
@@ -432,6 +610,7 @@ pub async fn list_name_prefixes(
         .bind(parental_rating_limit)
         .bind(normalized_tags)
         .bind(policy_inclusive)
+        .bind(scoped_entity_ids)
         .fetch_all(pool)
         .await?;
     Ok(rows)
@@ -464,13 +643,43 @@ pub async fn list_dictionary_values(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
 ) -> AppResult<Vec<String>> {
-    if visible_library_ids.is_empty() {
+    list_dictionary_values_scoped(
+        pool,
+        kind,
+        video_item_types,
+        visible_library_ids,
+        include_item_types,
+        parent_id,
+        recursive,
+        parental_rating_limit,
+        policy_tags,
+        policy_inclusive,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_dictionary_values_scoped(
+    pool: &PgPool,
+    kind: DictionaryKind,
+    video_item_types: &[&str],
+    visible_library_ids: &[i64],
+    include_item_types: Option<&[String]>,
+    parent_id: Option<i64>,
+    recursive: bool,
+    parental_rating_limit: Option<i32>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    scoped_entity_ids: Option<&[i64]>,
+) -> AppResult<Vec<String>> {
+    if visible_library_ids.is_empty() || scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok(Vec::new());
     }
     let parent_scope = parent_scope_sql("entity", "$4", "$5");
     let (normalized_tags, policy_filter) =
         positional_policy_filter("entity", 6, policy_tags, policy_inclusive);
-    let scope = taxonomy_scope_sql("entity", &parent_scope, &policy_filter);
+    let scope = taxonomy_scope_sql("entity", &parent_scope, &policy_filter, "$9");
     let stream_source = || {
         format!(
             r#"FROM media_versions version
@@ -569,6 +778,7 @@ pub async fn list_dictionary_values(
         .bind(parental_rating_limit)
         .bind(normalized_tags)
         .bind(policy_inclusive)
+        .bind(scoped_entity_ids)
         .fetch_all(pool)
         .await?;
     Ok(rows)

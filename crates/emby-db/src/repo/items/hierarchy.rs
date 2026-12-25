@@ -406,12 +406,43 @@ pub async fn get_next_up_global(
     start_index: i64,
     limit: i64,
 ) -> AppResult<(Vec<MediaItemRow>, i32)> {
+    get_next_up_global_scoped(
+        pool,
+        user_id,
+        visible_library_ids,
+        None,
+        policy_tags,
+        policy_inclusive,
+        rating_limit,
+        start_index,
+        limit,
+    )
+    .await
+}
+
+/// Global Next Up feed optionally restricted to a specific set of Series
+/// primary version IDs (used when `ParentId` points to a virtual / external-list library).
+#[allow(clippy::too_many_arguments)]
+pub async fn get_next_up_global_scoped(
+    pool: &PgPool,
+    user_id: Uuid,
+    visible_library_ids: &[i64],
+    allowed_series_ids: Option<&[i64]>,
+    policy_tags: Option<&[String]>,
+    policy_inclusive: bool,
+    rating_limit: Option<i32>,
+    start_index: i64,
+    limit: i64,
+) -> AppResult<(Vec<MediaItemRow>, i32)> {
+    if visible_library_ids.is_empty() || allowed_series_ids.is_some_and(|ids| ids.is_empty()) {
+        return Ok((Vec::new(), 0));
+    }
     let (normalized_tags, candidate_policy_filter) =
-        crate::repo::positional_policy_filter("m", 3, policy_tags, policy_inclusive);
+        crate::repo::positional_policy_filter("m", 4, policy_tags, policy_inclusive);
     let watched_tag_filter = crate::repo::tag_policy_filter_sql(
         "m",
-        "$4",
         "$5",
+        "$6",
         normalized_tags.is_some(),
         policy_inclusive,
     );
@@ -431,6 +462,7 @@ pub async fn get_next_up_global(
              AND uid.user_id = $1
             WHERE m.type = 'Episode'
               AND m.series_id IS NOT NULL
+              AND ($3::bigint[] IS NULL OR m.series_id = ANY($3))
               AND m.primary_version_id IS NOT NULL
               AND m.library_id = ANY($2)
               AND {watched_tag_filter}
@@ -454,6 +486,7 @@ pub async fn get_next_up_global(
             JOIN latest_watched
               ON latest_watched.series_key = COALESCE(series_entity.user_data_key, 'series:' || m.series_id::text)
             WHERE m.type = 'Episode'
+              AND ($3::bigint[] IS NULL OR m.series_id = ANY($3))
               AND m.primary_version_id IS NOT NULL
               AND version.library_id = ANY($2)
               AND COALESCE(m.parent_index_number, 0) > 0
@@ -483,12 +516,13 @@ pub async fn get_next_up_global(
         ORDER BY candidates.last_played_date DESC,
                  media_items.sort_name ASC,
                  version.id ASC
-        LIMIT $6 OFFSET $7
+        LIMIT $7 OFFSET $8
         "#,
     );
     let rows = sqlx::query_as::<_, MediaItemRow>(sqlx::AssertSqlSafe(rows_sql))
         .bind(user_id)
         .bind(visible_library_ids)
+        .bind(allowed_series_ids)
         .bind(rating_limit)
         .bind(normalized_tags.as_deref())
         .bind(policy_inclusive)
@@ -503,6 +537,7 @@ pub async fn get_next_up_global(
         sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(total_sql))
             .bind(user_id)
             .bind(visible_library_ids)
+            .bind(allowed_series_ids)
             .bind(rating_limit)
             .bind(normalized_tags.as_deref())
             .bind(policy_inclusive)

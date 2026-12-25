@@ -329,6 +329,38 @@ pub async fn set_targets(
     Ok(())
 }
 
+pub async fn update_name_by_target_library_id(
+    pool: &PgPool,
+    library_id: i64,
+    name: &str,
+) -> AppResult<u64> {
+    let result = sqlx::query(
+        r#"UPDATE external_lists
+              SET name = $2,
+                  updated_at = NOW()
+            WHERE target_library_id = $1"#,
+    )
+    .bind(library_id)
+    .bind(name)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+pub async fn update_matched_entries(pool: &PgPool, id: i64, matched_entries: i32) -> AppResult<()> {
+    sqlx::query(
+        r#"UPDATE external_lists
+              SET matched_entries = $2,
+                  updated_at = NOW()
+            WHERE id = $1"#,
+    )
+    .bind(id)
+    .bind(matched_entries)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn delete(pool: &PgPool, id: i64) -> AppResult<bool> {
     let result = sqlx::query("DELETE FROM external_lists WHERE id = $1")
         .bind(id)
@@ -607,92 +639,74 @@ pub async fn get_item_by_id(
     Ok(row.map(Into::into))
 }
 
-/// Match entries of an external list to locally available primary media version
-/// IDs inside `allowed_library_ids`, enforcing the caller's [`VisibilityPolicy`].
-///
-/// Checks both normalized `media_entity_provider_ids` (case-insensitive) and
-/// `media_entities.provider_ids` JSONB (so newly scanned NFO items also match
-/// before background scraping finishes). Prefers TMDB matches over IMDb matches
-/// and breaks ties deterministically by lowest `primary_version_id`. Returns an
-/// empty map when `allowed_library_ids` is empty.
-pub async fn match_items_to_local_versions(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalMatchTarget {
+    pub entity_id: i64,
+    pub version_id: i64,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ExternalListItemStub {
+    pub id: i64,
+    pub position: i32,
+    pub media_type: String,
+    pub tmdb_id: Option<String>,
+    pub imdb_id: Option<String>,
+}
+
+pub async fn list_item_stubs(pool: &PgPool, list_id: i64) -> AppResult<Vec<ExternalListItemStub>> {
+    let rows = sqlx::query_as::<_, ExternalListItemStub>(
+        r#"SELECT id, position, media_type, tmdb_id, imdb_id
+             FROM external_list_items
+            WHERE list_id = $1
+            ORDER BY position ASC, id ASC"#,
+    )
+    .bind(list_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedMatchTarget {
+    pub entity_id: i64,
+    pub version_id: i64,
+    pub media_type: String,
+}
+
+/// Filter `pinned_ids` to locally visible `(entity_id, version_id, media_type)`
+/// targets inside `allowed_library_ids` matching `collection_type` and `policy`,
+/// preserving the original `pinned_ids` order without hydrating wide JSONB rows.
+pub async fn filter_visible_pinned_targets(
     pool: &PgPool,
-    list_id: i64,
+    pinned_ids: &[i64],
     allowed_library_ids: &[i64],
+    collection_type: &str,
     policy: VisibilityPolicy<'_>,
-) -> AppResult<HashMap<i64, i64>> {
-    if allowed_library_ids.is_empty() {
-        return Ok(HashMap::new());
+) -> AppResult<Vec<PinnedMatchTarget>> {
+    if pinned_ids.is_empty() || allowed_library_ids.is_empty() {
+        return Ok(Vec::new());
     }
     let normalized_tags = normalize_policy_tags(policy.blocked_tags);
-    let lib_ids = allowed_library_ids.to_vec();
     let mut qb = QueryBuilder::<Postgres>::new(
-        r#"SELECT DISTINCT ON (eli.id)
-                  eli.id AS list_item_id,
-                  e.primary_version_id AS version_id
-             FROM external_list_items eli
-             JOIN (
-                 SELECT p.entity_id,
-                        p.media_type,
-                        LOWER(p.provider) AS provider,
-                        LOWER(BTRIM(p.external_id)) AS external_id,
-                        0 AS source_rank
-                   FROM media_entity_provider_ids p
-                  WHERE p.library_id = ANY("#,
+        r#"SELECT v.id AS version_id, e.id AS entity_id, e.type AS media_type
+             FROM media_versions v
+             JOIN media_entities e ON e.id = v.entity_id
+            WHERE v.id = ANY("#,
     );
-    qb.push_bind(lib_ids.clone());
-    qb.push(
-        r#")
-                    AND LOWER(p.provider) IN ('tmdb', 'imdb')
-                 UNION ALL
-                 SELECT e_tmdb.id AS entity_id,
-                        e_tmdb.type AS media_type,
-                        'tmdb' AS provider,
-                        LOWER(BTRIM(COALESCE(e_tmdb.provider_ids->>'Tmdb', e_tmdb.provider_ids->>'tmdb', e_tmdb.provider_ids->>'TMDB'))) AS external_id,
-                        1 AS source_rank
-                   FROM media_entities e_tmdb
-                  WHERE e_tmdb.library_id = ANY("#,
-    );
-    qb.push_bind(lib_ids.clone());
-    qb.push(
-        r#")
-                    AND e_tmdb.primary_version_id IS NOT NULL
-                    AND e_tmdb.type IN ('Movie', 'Series')
-                    AND NULLIF(BTRIM(COALESCE(e_tmdb.provider_ids->>'Tmdb', e_tmdb.provider_ids->>'tmdb', e_tmdb.provider_ids->>'TMDB', '')), '') IS NOT NULL
-                 UNION ALL
-                 SELECT e_imdb.id AS entity_id,
-                        e_imdb.type AS media_type,
-                        'imdb' AS provider,
-                        LOWER(BTRIM(COALESCE(e_imdb.provider_ids->>'Imdb', e_imdb.provider_ids->>'imdb', e_imdb.provider_ids->>'IMDB'))) AS external_id,
-                        1 AS source_rank
-                   FROM media_entities e_imdb
-                  WHERE e_imdb.library_id = ANY("#,
-    );
-    qb.push_bind(lib_ids.clone());
-    qb.push(
-        r#")
-                    AND e_imdb.primary_version_id IS NOT NULL
-                    AND e_imdb.type IN ('Movie', 'Series')
-                    AND NULLIF(BTRIM(COALESCE(e_imdb.provider_ids->>'Imdb', e_imdb.provider_ids->>'imdb', e_imdb.provider_ids->>'IMDB', '')), '') IS NOT NULL
-             ) p
-               ON p.media_type = eli.media_type
-              AND (
-                  (eli.tmdb_id IS NOT NULL AND p.provider = 'tmdb' AND p.external_id = LOWER(BTRIM(eli.tmdb_id)))
-                  OR
-                  (eli.imdb_id IS NOT NULL AND p.provider = 'imdb' AND p.external_id = LOWER(BTRIM(eli.imdb_id)))
-              )
-             JOIN media_entities e
-               ON e.id = p.entity_id
-              AND e.library_id = ANY("#,
-    );
-    qb.push_bind(lib_ids);
-    qb.push(
-        r#")
-              AND e.primary_version_id IS NOT NULL
-              AND e.type = eli.media_type
-            WHERE eli.list_id = "#,
-    );
-    qb.push_bind(list_id);
+    qb.push_bind(pinned_ids.to_vec());
+    qb.push(") AND e.library_id = ANY(")
+        .push_bind(allowed_library_ids.to_vec())
+        .push(")");
+    match collection_type.trim().to_ascii_lowercase().as_str() {
+        "movies" => {
+            qb.push(" AND e.type = 'Movie'");
+        }
+        "tvshows" => {
+            qb.push(" AND e.type = 'Series'");
+        }
+        _ => {}
+    }
     push_parental_rating_filter(&mut qb, "e", policy.parental_rating_limit);
     push_normalized_tag_filter(
         &mut qb,
@@ -700,21 +714,279 @@ pub async fn match_items_to_local_versions(
         normalized_tags,
         policy.tag_blocking_mode_inclusive,
     );
-    qb.push(
-        r#" ORDER BY eli.id,
-                     CASE WHEN p.provider = 'tmdb' THEN 0 ELSE 1 END ASC,
-                     p.source_rank ASC,
-                     e.primary_version_id ASC"#,
-    );
+    let rows: Vec<(i64, i64, String)> = qb.build_query_as().fetch_all(pool).await?;
+    let mut by_version: HashMap<i64, (i64, String)> = rows
+        .into_iter()
+        .map(|(version_id, entity_id, media_type)| (version_id, (entity_id, media_type)))
+        .collect();
+    let mut out = Vec::with_capacity(by_version.len());
+    for &version_id in pinned_ids {
+        if let Some((entity_id, media_type)) = by_version.remove(&version_id) {
+            out.push(PinnedMatchTarget {
+                entity_id,
+                version_id,
+                media_type,
+            });
+        }
+    }
+    Ok(out)
+}
 
-    let rows: Vec<(i64, i64)> = qb.build_query_as::<(i64, i64)>().fetch_all(pool).await?;
-    Ok(rows.into_iter().collect())
+fn normalized_non_empty_lower(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+async fn query_indexed_provider_targets(
+    pool: &PgPool,
+    provider_lower: &str,
+    external_ids_lower: &[String],
+    allowed_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> AppResult<HashMap<(String, String), LocalMatchTarget>> {
+    if external_ids_lower.is_empty() || allowed_library_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let mut qb = QueryBuilder::<Postgres>::new(
+        r#"SELECT p.media_type,
+                  LOWER(p.external_id) AS external_id,
+                  e.id AS entity_id,
+                  e.primary_version_id AS version_id
+             FROM media_entity_provider_ids p
+             JOIN media_entities e
+               ON e.id = p.entity_id
+              AND e.library_id = ANY("#,
+    );
+    qb.push_bind(allowed_library_ids.to_vec());
+    qb.push(
+        r#")
+              AND e.primary_version_id IS NOT NULL
+              AND e.type = p.media_type
+            WHERE LOWER(p.provider) = "#,
+    );
+    qb.push_bind(provider_lower);
+    qb.push(" AND LOWER(p.external_id) = ANY(")
+        .push_bind(external_ids_lower.to_vec())
+        .push(") AND p.library_id = ANY(")
+        .push_bind(allowed_library_ids.to_vec())
+        .push(")");
+    push_parental_rating_filter(&mut qb, "e", policy.parental_rating_limit);
+    push_normalized_tag_filter(
+        &mut qb,
+        "e",
+        normalized_tags,
+        policy.tag_blocking_mode_inclusive,
+    );
+    qb.push(" ORDER BY e.primary_version_id ASC");
+
+    let rows: Vec<(String, String, i64, i64)> = qb.build_query_as().fetch_all(pool).await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for (media_type, external_id, entity_id, version_id) in rows {
+        out.entry((media_type, external_id))
+            .or_insert(LocalMatchTarget {
+                entity_id,
+                version_id,
+            });
+    }
+    Ok(out)
+}
+
+async fn query_jsonb_fallback_provider_targets(
+    pool: &PgPool,
+    provider_lower: &str,
+    external_ids_lower: &[String],
+    allowed_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> AppResult<HashMap<(String, String), LocalMatchTarget>> {
+    if external_ids_lower.is_empty() || allowed_library_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let json_extract_sql = match provider_lower {
+        "tmdb" => {
+            "LOWER(BTRIM(COALESCE(e.provider_ids->>'Tmdb', e.provider_ids->>'tmdb', e.provider_ids->>'TMDB', '')))"
+        }
+        "imdb" => {
+            "LOWER(BTRIM(COALESCE(e.provider_ids->>'Imdb', e.provider_ids->>'imdb', e.provider_ids->>'IMDB', '')))"
+        }
+        _ => return Ok(HashMap::new()),
+    };
+    let normalized_tags = normalize_policy_tags(policy.blocked_tags);
+    let mut qb = QueryBuilder::<Postgres>::new(format!(
+        r#"SELECT e.type AS media_type,
+                  {json_extract_sql} AS external_id,
+                  e.id AS entity_id,
+                  e.primary_version_id AS version_id
+             FROM media_entities e
+            WHERE e.library_id = ANY("#
+    ));
+    qb.push_bind(allowed_library_ids.to_vec());
+    qb.push(
+        r#")
+              AND e.primary_version_id IS NOT NULL
+              AND e.type IN ('Movie', 'Series')
+              AND NOT EXISTS (
+                  SELECT 1
+                    FROM media_entity_provider_ids p
+                   WHERE p.entity_id = e.id
+                     AND LOWER(p.provider) = "#,
+    );
+    qb.push_bind(provider_lower);
+    qb.push(format!(") AND {json_extract_sql} = ANY("));
+    qb.push_bind(external_ids_lower.to_vec());
+    qb.push(")");
+    push_parental_rating_filter(&mut qb, "e", policy.parental_rating_limit);
+    push_normalized_tag_filter(
+        &mut qb,
+        "e",
+        normalized_tags,
+        policy.tag_blocking_mode_inclusive,
+    );
+    qb.push(" ORDER BY e.primary_version_id ASC");
+
+    let rows: Vec<(String, String, i64, i64)> = qb.build_query_as().fetch_all(pool).await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for (media_type, external_id, entity_id, version_id) in rows {
+        out.entry((media_type, external_id))
+            .or_insert(LocalMatchTarget {
+                entity_id,
+                version_id,
+            });
+    }
+    Ok(out)
+}
+
+/// Match entries of an external list to locally available `(entity_id, version_id)`
+/// targets inside `allowed_library_ids`, enforcing the caller's [`VisibilityPolicy`].
+///
+/// Queries `media_entity_provider_ids` directly via `media_entity_provider_ids_lookup_idx`
+/// (`(lower(provider), lower(external_id), entity_id)`) without wrapping `p.external_id`
+/// in `BTRIM`, and only falls back to `media_entities.provider_ids` JSONB for entities
+/// lacking a normalized provider row. Prefers TMDB matches over IMDb matches and breaks
+/// ties deterministically by lowest `primary_version_id`.
+pub async fn match_items_to_local_targets(
+    pool: &PgPool,
+    list_id: i64,
+    allowed_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> AppResult<HashMap<i64, LocalMatchTarget>> {
+    if allowed_library_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let stubs = list_item_stubs(pool, list_id).await?;
+    if stubs.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut tmdb_set = HashSet::new();
+    let mut imdb_set = HashSet::new();
+    for stub in &stubs {
+        if let Some(id) = normalized_non_empty_lower(stub.tmdb_id.as_deref()) {
+            tmdb_set.insert(id);
+        }
+        if let Some(id) = normalized_non_empty_lower(stub.imdb_id.as_deref()) {
+            imdb_set.insert(id);
+        }
+    }
+
+    let tmdb_ids: Vec<String> = tmdb_set.into_iter().collect();
+    let imdb_ids: Vec<String> = imdb_set.into_iter().collect();
+
+    let mut tmdb_matches =
+        query_indexed_provider_targets(pool, "tmdb", &tmdb_ids, allowed_library_ids, policy)
+            .await?;
+    let mut imdb_matches =
+        query_indexed_provider_targets(pool, "imdb", &imdb_ids, allowed_library_ids, policy)
+            .await?;
+
+    // Collect only keys that still need a JSONB fallback (entities without a
+    // normalized `media_entity_provider_ids` row).
+    let mut missing_tmdb = HashSet::new();
+    let mut missing_imdb = HashSet::new();
+    for stub in &stubs {
+        let tmdb_norm = normalized_non_empty_lower(stub.tmdb_id.as_deref());
+        let imdb_norm = normalized_non_empty_lower(stub.imdb_id.as_deref());
+        let has_tmdb = tmdb_norm
+            .as_ref()
+            .is_some_and(|id| tmdb_matches.contains_key(&(stub.media_type.clone(), id.clone())));
+        let has_imdb = imdb_norm
+            .as_ref()
+            .is_some_and(|id| imdb_matches.contains_key(&(stub.media_type.clone(), id.clone())));
+        if !has_tmdb && let Some(id) = tmdb_norm {
+            missing_tmdb.insert(id);
+        }
+        if !has_tmdb
+            && !has_imdb
+            && let Some(id) = imdb_norm
+        {
+            missing_imdb.insert(id);
+        }
+    }
+
+    if !missing_tmdb.is_empty() {
+        let fallback_ids: Vec<String> = missing_tmdb.into_iter().collect();
+        let fallback = query_jsonb_fallback_provider_targets(
+            pool,
+            "tmdb",
+            &fallback_ids,
+            allowed_library_ids,
+            policy,
+        )
+        .await?;
+        for (key, target) in fallback {
+            tmdb_matches.entry(key).or_insert(target);
+        }
+    }
+    if !missing_imdb.is_empty() {
+        let fallback_ids: Vec<String> = missing_imdb.into_iter().collect();
+        let fallback = query_jsonb_fallback_provider_targets(
+            pool,
+            "imdb",
+            &fallback_ids,
+            allowed_library_ids,
+            policy,
+        )
+        .await?;
+        for (key, target) in fallback {
+            imdb_matches.entry(key).or_insert(target);
+        }
+    }
+
+    let mut out = HashMap::new();
+    for stub in stubs {
+        let matched = normalized_non_empty_lower(stub.tmdb_id.as_deref())
+            .and_then(|id| tmdb_matches.get(&(stub.media_type.clone(), id)).copied())
+            .or_else(|| {
+                normalized_non_empty_lower(stub.imdb_id.as_deref())
+                    .and_then(|id| imdb_matches.get(&(stub.media_type.clone(), id)).copied())
+            });
+        if let Some(target) = matched {
+            out.insert(stub.id, target);
+        }
+    }
+    Ok(out)
+}
+
+/// Match entries of an external list to locally available primary media version
+/// IDs inside `allowed_library_ids`, enforcing the caller's [`VisibilityPolicy`].
+pub async fn match_items_to_local_versions(
+    pool: &PgPool,
+    list_id: i64,
+    allowed_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> AppResult<HashMap<i64, i64>> {
+    let targets = match_items_to_local_targets(pool, list_id, allowed_library_ids, policy).await?;
+    Ok(targets
+        .into_iter()
+        .map(|(item_id, target)| (item_id, target.version_id))
+        .collect())
 }
 
 /// Bulk-check which `(media_type, tmdb_id)` and `(media_type, imdb_id_lower)`
-/// keys already exist locally (via `media_entity_provider_ids` or
-/// `media_entities.provider_ids` JSONB) within `allowed_library_ids`. Used to
-/// skip unnecessary upstream enrichment for locally available items.
+/// keys already exist locally within `allowed_library_ids`. Uses
+/// `media_entity_provider_ids_lookup_idx` directly and only checks JSONB for
+/// entities without normalized provider rows.
 pub async fn find_matched_provider_keys(
     pool: &PgPool,
     allowed_library_ids: &[i64],
@@ -725,67 +997,90 @@ pub async fn find_matched_provider_keys(
         return Ok((HashSet::new(), HashSet::new()));
     }
 
+    let policy = VisibilityPolicy::default();
+
     let mut matched_tmdb = HashSet::new();
     if !tmdb_pairs.is_empty() {
-        let types: Vec<&str> = tmdb_pairs.iter().map(|(t, _)| t.as_str()).collect();
-        let ids: Vec<&str> = tmdb_pairs.iter().map(|(_, id)| id.as_str()).collect();
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            r#"SELECT DISTINCT q.media_type, q.external_id
-                 FROM UNNEST($1::text[], $2::text[]) AS q(media_type, external_id)
-                 JOIN media_entities e
-                   ON e.library_id = ANY($3)
-                  AND e.primary_version_id IS NOT NULL
-                  AND e.type = q.media_type
-                WHERE EXISTS (
-                          SELECT 1
-                            FROM media_entity_provider_ids p
-                           WHERE p.entity_id = e.id
-                             AND p.library_id = ANY($3)
-                             AND p.media_type = q.media_type
-                             AND LOWER(p.provider) = 'tmdb'
-                             AND LOWER(BTRIM(p.external_id)) = LOWER(BTRIM(q.external_id))
-                      )
-                   OR LOWER(BTRIM(COALESCE(e.provider_ids->>'Tmdb', e.provider_ids->>'tmdb', e.provider_ids->>'TMDB', ''))) = LOWER(BTRIM(q.external_id))"#,
-        )
-        .bind(&types)
-        .bind(&ids)
-        .bind(allowed_library_ids)
-        .fetch_all(pool)
-        .await?;
-        matched_tmdb.extend(rows);
+        let mut unique_ids = HashSet::new();
+        for (_, id) in tmdb_pairs {
+            if let Some(norm) = normalized_non_empty_lower(Some(id)) {
+                unique_ids.insert(norm);
+            }
+        }
+        let ids: Vec<String> = unique_ids.into_iter().collect();
+        let mut found =
+            query_indexed_provider_targets(pool, "tmdb", &ids, allowed_library_ids, policy).await?;
+        let missing_ids: Vec<String> = tmdb_pairs
+            .iter()
+            .filter_map(|(media_type, raw_id)| {
+                let norm = normalized_non_empty_lower(Some(raw_id))?;
+                (!found.contains_key(&(media_type.clone(), norm.clone()))).then_some(norm)
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !missing_ids.is_empty() {
+            let fallback = query_jsonb_fallback_provider_targets(
+                pool,
+                "tmdb",
+                &missing_ids,
+                allowed_library_ids,
+                policy,
+            )
+            .await?;
+            for (k, v) in fallback {
+                found.entry(k).or_insert(v);
+            }
+        }
+        for (media_type, raw_id) in tmdb_pairs {
+            if let Some(norm) = normalized_non_empty_lower(Some(raw_id))
+                && found.contains_key(&(media_type.clone(), norm))
+            {
+                matched_tmdb.insert((media_type.clone(), raw_id.clone()));
+            }
+        }
     }
 
     let mut matched_imdb = HashSet::new();
     if !imdb_pairs.is_empty() {
-        let types: Vec<&str> = imdb_pairs.iter().map(|(t, _)| t.as_str()).collect();
-        let ids: Vec<String> = imdb_pairs
+        let mut unique_ids = HashSet::new();
+        for (_, id) in imdb_pairs {
+            if let Some(norm) = normalized_non_empty_lower(Some(id)) {
+                unique_ids.insert(norm);
+            }
+        }
+        let ids: Vec<String> = unique_ids.into_iter().collect();
+        let mut found =
+            query_indexed_provider_targets(pool, "imdb", &ids, allowed_library_ids, policy).await?;
+        let missing_ids: Vec<String> = imdb_pairs
             .iter()
-            .map(|(_, id)| id.to_ascii_lowercase())
+            .filter_map(|(media_type, raw_id)| {
+                let norm = normalized_non_empty_lower(Some(raw_id))?;
+                (!found.contains_key(&(media_type.clone(), norm.clone()))).then_some(norm)
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
             .collect();
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            r#"SELECT DISTINCT q.media_type, q.external_id
-                 FROM UNNEST($1::text[], $2::text[]) AS q(media_type, external_id)
-                 JOIN media_entities e
-                   ON e.library_id = ANY($3)
-                  AND e.primary_version_id IS NOT NULL
-                  AND e.type = q.media_type
-                WHERE EXISTS (
-                          SELECT 1
-                            FROM media_entity_provider_ids p
-                           WHERE p.entity_id = e.id
-                             AND p.library_id = ANY($3)
-                             AND p.media_type = q.media_type
-                             AND LOWER(p.provider) = 'imdb'
-                             AND LOWER(BTRIM(p.external_id)) = q.external_id
-                      )
-                   OR LOWER(BTRIM(COALESCE(e.provider_ids->>'Imdb', e.provider_ids->>'imdb', e.provider_ids->>'IMDB', ''))) = q.external_id"#,
-        )
-        .bind(&types)
-        .bind(&ids)
-        .bind(allowed_library_ids)
-        .fetch_all(pool)
-        .await?;
-        matched_imdb.extend(rows);
+        if !missing_ids.is_empty() {
+            let fallback = query_jsonb_fallback_provider_targets(
+                pool,
+                "imdb",
+                &missing_ids,
+                allowed_library_ids,
+                policy,
+            )
+            .await?;
+            for (k, v) in fallback {
+                found.entry(k).or_insert(v);
+            }
+        }
+        for (media_type, raw_id) in imdb_pairs {
+            if let Some(norm) = normalized_non_empty_lower(Some(raw_id))
+                && found.contains_key(&(media_type.clone(), norm.clone()))
+            {
+                matched_imdb.insert((media_type.clone(), norm));
+            }
+        }
     }
 
     Ok((matched_tmdb, matched_imdb))

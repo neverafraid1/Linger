@@ -1048,6 +1048,7 @@ export default function LibrariesPage() {
       invalidateLibraryRelatedCaches()
       toast.success('已重命名')
       loadLibraries()
+      if (lib.IsVirtual) void loadExternalLists()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '重命名失败')
     }
@@ -1407,10 +1408,12 @@ export default function LibrariesPage() {
                           </Button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end">
-                          <DropdownMenuItem onSelect={() => void handleRename(lib)}>
-                            <Pencil className="h-3.5 w-3.5 text-ink-muted" />
-                            重命名
-                          </DropdownMenuItem>
+                          {!isExternalListLibrary && (
+                            <DropdownMenuItem onSelect={() => void handleRename(lib)}>
+                              <Pencil className="h-3.5 w-3.5 text-ink-muted" />
+                              重命名
+                            </DropdownMenuItem>
+                          )}
                           <DropdownMenuItem onSelect={() => coverInputs.current[lib.Id]?.click()}>
                             <ImagePlus className="h-3.5 w-3.5 text-ink-muted" />
                             上传封面

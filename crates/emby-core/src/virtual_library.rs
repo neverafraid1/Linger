@@ -92,6 +92,8 @@ pub struct VirtualLibraryConfig {
     pub max_runtime_minutes: Option<i32>,
     pub production_locations: Vec<String>,
     pub studios: Vec<String>,
+    #[serde(default)]
+    pub people: Vec<String>,
     pub resolution: VirtualResolutionFilter,
     pub hdr_mode: VirtualHdrFilter,
     pub added_within_days: Option<i32>,
@@ -122,6 +124,7 @@ impl Default for VirtualLibraryConfig {
             max_runtime_minutes: None,
             production_locations: Vec::new(),
             studios: Vec::new(),
+            people: Vec::new(),
             resolution: VirtualResolutionFilter::Any,
             hdr_mode: VirtualHdrFilter::Any,
             added_within_days: None,
@@ -244,6 +247,7 @@ impl VirtualLibraryConfig {
         self.production_locations =
             normalize_string_list(self.production_locations, MAX_STRING_LIST_LEN);
         self.studios = normalize_string_list(self.studios, MAX_STRING_LIST_LEN);
+        self.people = normalize_string_list(self.people, MAX_STRING_LIST_LEN);
 
         self.source_library_ids = normalize_positive_ids(self.source_library_ids, None);
         self.pinned_item_ids = normalize_positive_ids(self.pinned_item_ids, Some(MAX_PINNED_ITEMS));
@@ -430,6 +434,12 @@ mod tests {
             exclude_tags: vec!["Cam".into(), "CAM".into()],
             production_locations: vec!["Japan".into(), "japan".into()],
             studios: vec!["A24".into(), " a24 ".into(), "Pixar".into()],
+            people: vec![
+                " Christopher Nolan ".into(),
+                "christopher nolan".into(),
+                "  ".into(),
+                "Denis Villeneuve".into(),
+            ],
             min_year: Some(2030),
             max_year: Some(1999),
             min_community_rating: Some(9.5),
@@ -454,6 +464,7 @@ mod tests {
         assert_eq!(cfg.exclude_tags, vec!["Cam"]);
         assert_eq!(cfg.production_locations, vec!["Japan"]);
         assert_eq!(cfg.studios, vec!["A24", "Pixar"]);
+        assert_eq!(cfg.people, vec!["Christopher Nolan", "Denis Villeneuve"]);
 
         assert_eq!(cfg.min_year, Some(1999));
         assert_eq!(cfg.max_year, Some(2030));

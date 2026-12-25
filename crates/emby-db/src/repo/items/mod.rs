@@ -19,8 +19,8 @@ mod tests;
 pub use counts::{count_by_type_for_user_in_libraries, refresh_library_item_counts};
 pub use hierarchy::{
     TvFolderCountRow, get_library_root_entity_counts, get_next_up_for_series, get_next_up_global,
-    get_series_backdrop_tags, get_series_child_people, get_tv_folder_avg_runtimes,
-    get_tv_folder_child_paths, get_tv_folder_counts,
+    get_next_up_global_scoped, get_series_backdrop_tags, get_series_child_people,
+    get_tv_folder_avg_runtimes, get_tv_folder_child_paths, get_tv_folder_counts,
 };
 pub use lookup::{
     CatchUpEpisodeRow, MarkerEpisodeRow, MarkerSeriesRow, MigrationMediaCandidate,
@@ -40,7 +40,10 @@ pub use lookup::{
     playback_history_item_meta_by_versions, tv_child_candidates_by_series_providers,
     user_data_keys_for_versions, version_candidates_by_emby_import, version_candidates_by_paths,
 };
-pub use query::{ItemQuery, PagedResult, VirtualLibraryQuery, canonical_item_type, query_items};
+pub use query::{
+    ItemQuery, PagedResult, VirtualLibraryQuery, canonical_item_type, query_items,
+    query_matching_targets,
+};
 pub use sort::{SortClause, SortDirection, SortKey, SortSpec};
 pub use taste::{UserTasteProfile, load_user_taste_profile};
 pub use versions::{

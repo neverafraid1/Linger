@@ -29,6 +29,7 @@ const TRAKT_EXPORT_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770008";
 const CLEAN_PLAYBACK_REPORTING_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770009";
 const REFRESH_EXTERNAL_LISTS_TASK_ID: &str = "e5f76bba9f97427ebaa36e0467770010";
 const CATCH_UP_DEFAULT_INTERVAL_TICKS: i64 = 432_000_000_000; // 12 hours
+const TICKS_PER_HOUR: i64 = 36_000_000_000;
 const TICKS_PER_DAY: i64 = 864_000_000_000;
 
 const TASK_SELECT_COLS: &str = "id, key, name, description, category, state, current_progress, \
@@ -138,9 +139,13 @@ const BUILTIN_TASKS: [BuiltinTask; 10] = [
         name: "同步外部榜单",
         description: "按配置周期自动拉取 MDBList 与 TMDB 外部榜单并同步关联虚拟库或合集。",
         category: "媒体库",
-        default_triggers: daily_triggers,
+        default_triggers: hourly_triggers,
     },
 ];
+
+fn hourly_triggers() -> Value {
+    interval_triggers(TICKS_PER_HOUR)
+}
 
 fn daily_triggers() -> Value {
     interval_triggers(TICKS_PER_DAY)
@@ -916,7 +921,7 @@ mod tests {
         assert_eq!(external_lists.category, "媒体库");
         assert_eq!(
             builtin_task_triggers(external_lists),
-            interval_triggers(TICKS_PER_DAY)
+            interval_triggers(TICKS_PER_HOUR)
         );
     }
 

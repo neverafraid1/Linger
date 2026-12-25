@@ -1750,34 +1750,48 @@ pub(super) async fn collection_child_items(
     }
     if let Some(ext_list) =
         emby_db::repo::external_lists::get_by_target_collection_id(&state.db, collection_id).await?
-        && ext_list.show_missing_items
     {
-        if query.force_empty {
-            return Ok((Vec::new(), 0));
-        }
-        let (filters, force_empty) = external_list_filters_from_items_query(q)?;
-        if force_empty {
-            return Ok((Vec::new(), 0));
-        }
         let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
-        return crate::routes::external_lists::evaluate_external_list_page(
+        if !crate::routes::external_lists::can_access_external_list_collection(
             state,
+            viewer_user_id,
+            is_admin,
             &ext_list,
             &access,
-            viewer_user_id,
-            &filters,
-            ItemListOptions {
-                projection: ItemProjection::Browse,
-                fields: q.fields.as_deref(),
-                enable_images: q.enable_images,
-                enable_image_types: q.enable_image_types.as_deref(),
-                image_type_limit: q.image_type_limit,
-                enable_user_data: q.enable_user_data,
-                include_tv_counts: true,
-            },
-            false,
         )
-        .await;
+        .await?
+        {
+            return Err(AppError::NotFound(format!(
+                "Item {collection_id} not found"
+            )));
+        }
+        if ext_list.show_missing_items {
+            if query.force_empty {
+                return Ok((Vec::new(), 0));
+            }
+            let (filters, force_empty) = external_list_filters_from_items_query(q, &query)?;
+            if force_empty {
+                return Ok((Vec::new(), 0));
+            }
+            return crate::routes::external_lists::evaluate_external_list_page(
+                state,
+                &ext_list,
+                &access,
+                viewer_user_id,
+                &filters,
+                ItemListOptions {
+                    projection: ItemProjection::Browse,
+                    fields: q.fields.as_deref(),
+                    enable_images: q.enable_images,
+                    enable_image_types: q.enable_image_types.as_deref(),
+                    image_type_limit: q.image_type_limit,
+                    enable_user_data: q.enable_user_data,
+                    include_tv_counts: true,
+                },
+                false,
+            )
+            .await;
+        }
     }
     query.collection_id = Some(collection_id);
     query.user_id = Some(viewer_user_id);
@@ -1848,10 +1862,35 @@ pub async fn next_up_global_episode_rows(
     start_index: i64,
     limit: i64,
 ) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
-    emby_db::repo::items::get_next_up_global(
+    next_up_global_scoped_episode_rows(
+        state,
+        user_id,
+        visible_library_ids,
+        None,
+        tag_policy,
+        rating_limit,
+        start_index,
+        limit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn next_up_global_scoped_episode_rows(
+    state: &ApiState,
+    user_id: Uuid,
+    visible_library_ids: &[i64],
+    allowed_series_ids: Option<&[i64]>,
+    tag_policy: Option<&crate::routes::access::TagVisibilityPolicy>,
+    rating_limit: Option<i32>,
+    start_index: i64,
+    limit: i64,
+) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+    emby_db::repo::items::get_next_up_global_scoped(
         &state.db,
         user_id,
         visible_library_ids,
+        allowed_series_ids,
         tag_policy.map(|policy| policy.tags.as_slice()),
         tag_policy.is_some_and(|policy| policy.inclusive),
         rating_limit,

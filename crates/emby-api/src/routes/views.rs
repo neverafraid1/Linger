@@ -698,6 +698,55 @@ async fn get_user_suggestions(
         if let Some((vlib, vcfg)) =
             crate::routes::virtual_libraries::load_virtual_library_by_parent_id(&state, pid).await?
         {
+            if vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
+                if force_empty {
+                    return Ok(Json(empty_items_value()));
+                }
+                let (ext_include, ext_exclude, _) = item_type_filters(
+                    q.include_item_types.as_deref(),
+                    q.exclude_item_types.as_deref(),
+                    q.media_types.as_deref(),
+                );
+                let ext_filters = crate::routes::external_lists::ExternalListEvalFilters {
+                    include_item_types: ext_include,
+                    exclude_item_types: ext_exclude,
+                    sort_by: q.sort_by.as_deref(),
+                    sort_order: q.sort_order.as_deref(),
+                    is_played,
+                    is_favorite,
+                    is_resumable,
+                    local_only: true,
+                    start_index: q.start_index.unwrap_or(0).max(0),
+                    limit: q.limit,
+                    ..Default::default()
+                };
+                let (items, total) =
+                    crate::routes::external_lists::evaluate_external_list_for_library(
+                        &state,
+                        vlib.id,
+                        vcfg.external_list_id,
+                        &access,
+                        user_id,
+                        &ext_filters,
+                        ItemListOptions {
+                            projection: ItemProjection::Suggestions,
+                            fields: q.fields.as_deref(),
+                            enable_images: q.enable_images,
+                            enable_image_types: q.enable_image_types.as_deref(),
+                            image_type_limit: q.image_type_limit,
+                            enable_user_data: q.enable_user_data,
+                            include_tv_counts: false,
+                        },
+                    )
+                    .await?;
+                return Ok(Json(paged_items_value(
+                    items,
+                    total,
+                    q.start_index,
+                    q.limit,
+                    q.enable_total_record_count,
+                )));
+            }
             if q.include_item_types.is_none() && q.media_types.is_none() {
                 query.item_type = None;
                 query.item_types = None;

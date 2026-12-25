@@ -304,6 +304,7 @@ export interface VirtualLibraryConfig {
   MaxRuntimeMinutes?: number | null
   ProductionLocations: string[]
   Studios: string[]
+  People: string[]
   Resolution: VirtualResolutionFilter
   HdrMode: VirtualHdrFilter
   AddedWithinDays?: number | null

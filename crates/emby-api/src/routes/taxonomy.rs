@@ -131,33 +131,36 @@ struct ResolvedTaxonomyScope {
     access: crate::routes::access::UserAccessContext,
     parent_id: Option<i64>,
     include_types: Option<Vec<String>>,
+    scoped_entity_ids: Option<Vec<i64>>,
     force_empty: bool,
 }
 
 async fn resolve_taxonomy_scope(
     state: &ApiState,
     access: crate::routes::access::UserAccessContext,
+    viewer_user_id: Uuid,
     parent_id: Option<i64>,
     include_types: Option<Vec<String>>,
 ) -> AppResult<ResolvedTaxonomyScope> {
-    if let Some((effective_sources, allowed_types)) =
-        crate::routes::virtual_libraries::resolve_virtual_library_effective_sources(
-            state, parent_id, &access,
-        )
-        .await?
+    if let Some(vscope) = crate::routes::virtual_libraries::resolve_virtual_library_matched_scope(
+        state,
+        parent_id,
+        &access,
+        viewer_user_id,
+        include_types.clone(),
+    )
+    .await?
     {
         let mut effective_access = access;
-        effective_access.visible_library_ids = effective_sources;
-        let merged_types = crate::routes::virtual_libraries::intersect_lowercase_types(
-            include_types,
-            allowed_types,
-        );
+        effective_access.visible_library_ids = vscope.effective_library_ids;
         let force_empty = effective_access.visible_library_ids.is_empty()
-            || merged_types.as_ref().is_some_and(Vec::is_empty);
+            || vscope.allowed_lowercase_types.is_empty()
+            || vscope.matched_entity_ids.is_empty();
         return Ok(ResolvedTaxonomyScope {
             access: effective_access,
             parent_id: None,
-            include_types: merged_types,
+            include_types: Some(vscope.allowed_lowercase_types),
+            scoped_entity_ids: Some(vscope.matched_entity_ids),
             force_empty,
         });
     }
@@ -165,6 +168,7 @@ async fn resolve_taxonomy_scope(
         access,
         parent_id,
         include_types,
+        scoped_entity_ids: None,
         force_empty: false,
     })
 }
@@ -187,11 +191,28 @@ async fn taxonomy_values_for_query(
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let policy_user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let access = crate::routes::access::UserAccessContext::load(state, policy_user_id).await?;
-    let resolved = resolve_taxonomy_scope(state, access, parent_id, include_types).await?;
+    let resolved =
+        resolve_taxonomy_scope(state, access, policy_user_id, parent_id, include_types).await?;
     if resolved.force_empty {
         return Ok(Vec::new());
     }
     let recursive = q.recursive.unwrap_or(true);
+    if let Some(scoped_ids) = resolved.scoped_entity_ids.as_deref() {
+        return emby_db::repo::taxonomy::list_values_scoped(
+            &state.db,
+            kind,
+            &video_item_types(),
+            &resolved.access.visible_library_ids,
+            resolved.include_types.as_deref(),
+            resolved.parent_id,
+            recursive,
+            resolved.access.parental_rating_limit,
+            resolved.access.policy_tags(),
+            resolved.access.policy_inclusive(),
+            Some(scoped_ids),
+        )
+        .await;
+    }
     let scope = catalog_cache_key_fragment(
         &resolved.access,
         resolved.parent_id,
@@ -344,16 +365,14 @@ async fn visible_taxonomy_value(
 ) -> AppResult<(String, chrono::DateTime<chrono::Utc>)> {
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
-    let access = crate::routes::access::UserAccessContext::load(
-        state,
-        taxonomy_user_id(auth, q.user_id.as_deref())?,
-    )
-    .await?;
-    let resolved = resolve_taxonomy_scope(state, access, parent_id, include_types).await?;
+    let viewer_user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
+    let access = crate::routes::access::UserAccessContext::load(state, viewer_user_id).await?;
+    let resolved =
+        resolve_taxonomy_scope(state, access, viewer_user_id, parent_id, include_types).await?;
     if resolved.force_empty {
         return Err(emby_object_ref_error());
     }
-    let found = emby_db::repo::taxonomy::find_visible_value(
+    let found = emby_db::repo::taxonomy::find_visible_value_scoped(
         &state.db,
         kind,
         &resolved.access.visible_library_ids,
@@ -365,6 +384,7 @@ async fn visible_taxonomy_value(
         resolved.access.parental_rating_limit,
         resolved.access.policy_tags(),
         resolved.access.policy_inclusive(),
+        resolved.scoped_entity_ids.as_deref(),
     )
     .await?
     .ok_or_else(emby_object_ref_error)?;
@@ -593,7 +613,7 @@ async fn person_taxonomy_page_for_query(
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let access = crate::routes::access::UserAccessContext::load(state, user_id).await?;
-    let resolved = resolve_taxonomy_scope(state, access, parent_id, include_types).await?;
+    let resolved = resolve_taxonomy_scope(state, access, user_id, parent_id, include_types).await?;
     if resolved.force_empty {
         return Ok(PagedTaxonomyValues {
             items: Vec::new(),
@@ -611,6 +631,29 @@ async fn person_taxonomy_page_for_query(
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     let descending = SortDirection::parse_first(q.sort_order.as_deref()).is_descending();
+    if let Some(scoped_ids) = resolved.scoped_entity_ids.as_deref() {
+        let rows = emby_db::repo::taxonomy::list_person_page_scoped(
+            &state.db,
+            &video_item_types(),
+            &resolved.access.visible_library_ids,
+            resolved.include_types.as_deref(),
+            resolved.parent_id,
+            recursive,
+            resolved.access.parental_rating_limit,
+            resolved.access.policy_tags(),
+            resolved.access.policy_inclusive(),
+            Some(scoped_ids),
+            search.as_deref(),
+            enable_chinese_search,
+            descending,
+            start,
+            limit,
+        )
+        .await?;
+        let total = rows.first().map(|(_, total)| *total as usize).unwrap_or(0);
+        let items: Vec<String> = rows.into_iter().filter_map(|(name, _)| name).collect();
+        return Ok(PagedTaxonomyValues { items, total });
+    }
     let scope = catalog_cache_key_fragment(
         &resolved.access,
         resolved.parent_id,
@@ -765,7 +808,8 @@ async fn list_persons(
         let access = crate::routes::access::UserAccessContext::load(&state, user_id).await?;
         let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
         let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
-        let resolved = resolve_taxonomy_scope(&state, access, parent_id, include_types).await?;
+        let resolved =
+            resolve_taxonomy_scope(&state, access, user_id, parent_id, include_types).await?;
         if resolved.force_empty {
             return Ok(Json(empty_items_value()));
         }
@@ -1030,11 +1074,12 @@ async fn list_official_ratings(
     let access = crate::routes::access::UserAccessContext::load(&state, policy_user_id).await?;
     let include_types = q.include_item_types.as_deref().map(parse_csv_lowercase);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
-    let resolved = resolve_taxonomy_scope(&state, access, parent_id, include_types).await?;
+    let resolved =
+        resolve_taxonomy_scope(&state, access, policy_user_id, parent_id, include_types).await?;
     if resolved.force_empty {
         return Ok(Json(empty_items_value()));
     }
-    let rows = emby_db::repo::taxonomy::list_official_ratings(
+    let rows = emby_db::repo::taxonomy::list_official_ratings_scoped(
         &state.db,
         &resolved.access.visible_library_ids,
         resolved.include_types.as_deref(),
@@ -1043,6 +1088,7 @@ async fn list_official_ratings(
         resolved.access.parental_rating_limit,
         resolved.access.policy_tags(),
         resolved.access.policy_inclusive(),
+        resolved.scoped_entity_ids.as_deref(),
     )
     .await?;
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;

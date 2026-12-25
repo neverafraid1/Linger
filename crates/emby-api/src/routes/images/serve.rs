@@ -170,6 +170,7 @@ pub(super) async fn serve_item_image(
     serve_image(
         &state,
         auth.user_id,
+        auth.is_admin,
         &id,
         &image_type,
         0,
@@ -191,6 +192,7 @@ pub(super) async fn serve_item_image_by_index(
     serve_image(
         &state,
         auth.user_id,
+        auth.is_admin,
         &id,
         &image_type,
         index,
@@ -239,6 +241,7 @@ pub(super) async fn serve_item_image_with_params(
     serve_image(
         &state,
         auth.user_id,
+        auth.is_admin,
         &id,
         &image_type,
         index,
@@ -262,6 +265,7 @@ pub(super) async fn serve_item_image_with_played_percentage(
     serve_image(
         &state,
         auth.user_id,
+        auth.is_admin,
         &id,
         &image_type,
         index,
@@ -276,6 +280,7 @@ pub(super) async fn serve_item_image_with_played_percentage(
 pub(super) async fn serve_image(
     state: &ApiState,
     user_id: Uuid,
+    is_admin: bool,
     id: &str,
     image_type: &str,
     index: i32,
@@ -305,6 +310,7 @@ pub(super) async fn serve_image(
             if let Some(response) = serve_external_list_item_image(
                 state,
                 user_id,
+                is_admin,
                 item_id,
                 &canonical_type,
                 index,
@@ -506,6 +512,7 @@ fn resolve_external_list_image_target<'a>(
 async fn serve_external_list_item_image(
     state: &ApiState,
     user_id: Uuid,
+    is_admin: bool,
     item_id: i64,
     image_type: &str,
     index: i32,
@@ -519,18 +526,20 @@ async fn serve_external_list_item_image(
         Ok(None) => return None,
         Err(error) => return Some(error.into_response()),
     };
-    if let Some(target_lib_id) = list.target_library_id {
-        match can_access_library(state, user_id, target_lib_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return Some(missing_image_response(
-                    &item_id.to_string(),
-                    image_type,
-                    include_body,
-                ));
-            }
-            Err(error) => return Some(error.into_response()),
+    match crate::routes::external_lists::can_access_external_list_virtual_item(
+        state, user_id, is_admin, &list,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return Some(missing_image_response(
+                &item_id.to_string(),
+                image_type,
+                include_body,
+            ));
         }
+        Err(error) => return Some(error.into_response()),
     }
 
     let Some((remote_url, tag)) = resolve_external_list_image_target(&item, image_type, index)

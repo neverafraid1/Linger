@@ -477,7 +477,7 @@ export default function VirtualLibraryModal({
                 </div>
                 <Field
                   label="偏好参考窗口（天）"
-                  hint="实时统计当前登录用户近 N 天内的观看与收藏偏好（类型、标签、导演/演员等）；对尚无观看历史的新用户自动回退为高分精选。"
+                  hint="实时统计当前登录用户近 N 天内的观看与收藏偏好（类型、制作方、标签等）；对尚无观看历史的新用户自动回退为高分精选。"
                 >
                   <Input
                     type="number"
@@ -552,13 +552,22 @@ export default function VirtualLibraryModal({
                 </Field>
               </div>
 
+              <Field label="演职员 / 导演">
+                <Input
+                  value={draft.peopleText}
+                  onChange={e => updateDraft({ peopleText: e.target.value })}
+                  placeholder="逗号分隔，如 Christopher Nolan, 宫崎骏（命中任意演职员即匹配）"
+                  disabled={saving}
+                />
+              </Field>
+
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
                 <Field label="年份范围">
                   <div className="flex items-center gap-2">
                     <Input
                       type="number"
-                      min={1800}
-                      max={2200}
+                      min={1870}
+                      max={2150}
                       value={draft.minYear}
                       onChange={e => updateDraft({ minYear: e.target.value })}
                       placeholder="起始年"
@@ -567,8 +576,8 @@ export default function VirtualLibraryModal({
                     <span className="text-xs text-ink-faint shrink-0">~</span>
                     <Input
                       type="number"
-                      min={1800}
-                      max={2200}
+                      min={1870}
+                      max={2150}
                       value={draft.maxYear}
                       onChange={e => updateDraft({ maxYear: e.target.value })}
                       placeholder="结束年"
@@ -607,7 +616,8 @@ export default function VirtualLibraryModal({
                   <div className="flex items-center gap-2">
                     <Input
                       type="number"
-                      min={0}
+                      min={1}
+                      max={1440}
                       value={draft.minRuntimeMinutes}
                       onChange={e => updateDraft({ minRuntimeMinutes: e.target.value })}
                       placeholder="如 75"
@@ -616,7 +626,8 @@ export default function VirtualLibraryModal({
                     <span className="text-xs text-ink-faint shrink-0">~</span>
                     <Input
                       type="number"
-                      min={0}
+                      min={1}
+                      max={1440}
                       value={draft.maxRuntimeMinutes}
                       onChange={e => updateDraft({ maxRuntimeMinutes: e.target.value })}
                       placeholder="如 120"
