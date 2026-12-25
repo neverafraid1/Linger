@@ -7,6 +7,7 @@ use emby_core::state::MediaResourceKind;
 use emby_db::models::ImageRow;
 use emby_db::repo::images;
 use std::io::{self, ErrorKind};
+use std::sync::Arc;
 
 pub(super) async fn list_item_images(
     State(state): State<ApiState>,
@@ -373,10 +374,29 @@ impl ItemImageRequest<'_> {
         index: i32,
     ) -> AppResult<Response> {
         let not_found = || AppError::NotFound(format!("Item or library {item_id} not found"));
-        let target =
-            images::get_media_version_image_target(&self.state.db, item_id, image_type, index)
-                .await?
-                .ok_or_else(not_found)?;
+        let cache_epoch = self.state.catalog_media_cache_epoch();
+        let target = if let Some(cached) =
+            self.state
+                .cached_media_version_image_target(item_id, image_type, index, cache_epoch)
+        {
+            cached
+        } else {
+            let target = Arc::new(
+                images::get_media_version_image_target(&self.state.db, item_id, image_type, index)
+                    .await?
+                    .ok_or_else(not_found)?,
+            );
+            if self.state.catalog_media_cache_epoch() == cache_epoch {
+                self.state.cache_media_version_image_target(
+                    item_id,
+                    image_type,
+                    index,
+                    Arc::clone(&target),
+                    cache_epoch,
+                );
+            }
+            target
+        };
         if !can_access_library(self.state, self.user_id, target.library_id).await? {
             return Err(not_found());
         }
@@ -394,10 +414,12 @@ impl ItemImageRequest<'_> {
         {
             return Ok(response);
         }
-        if let Some(img) = target.image
-            && let Some(response) = self.serve_row("Entity", &img).await
-        {
-            return Ok(response);
+        if let Some(ref img) = target.image {
+            if let Some(response) = self.serve_row("Entity", img).await {
+                return Ok(response);
+            }
+            self.state
+                .evict_cached_media_version_image_target(item_id, image_type, index);
         }
         Ok(missing_owned_image_response_for_type(
             "Item",

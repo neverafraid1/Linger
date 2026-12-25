@@ -19,12 +19,14 @@ use emby_core::{
     error::{AppError, AppResult},
     state::AppState,
 };
+use emby_db::repo::images::MediaVersionImageTarget;
 use emby_media::{strm::StrmRelayHandler, transcode::TranscodeManager};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
 };
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tracing_subscriber::{EnvFilter, Registry, reload};
@@ -38,6 +40,8 @@ const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
 /// unclean client disconnects trigger DB cleanup and then let idle polling stop.
 const PLAYBACK_ACTIVE_RUNTIME_TTL: Duration = Duration::from_secs(3 * 60);
 pub(crate) const DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT: usize = 16_384;
+pub(crate) const DEFAULT_IMAGE_TARGET_CACHE_LIMIT: usize = 16_384;
+const IMAGE_TARGET_CACHE_TTL: Duration = Duration::from_secs(60);
 const RENDERED_IMAGE_DISK_WRITE_CONCURRENCY: usize = 8;
 // Includes both active writers and renders waiting for a writer.
 const RENDERED_IMAGE_DISK_WRITE_QUEUE_LIMIT: usize = 16;
@@ -563,6 +567,160 @@ impl ImageDimensionCache {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         lock_unpoisoned(&self.inner).entries.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ImageTargetCacheKey {
+    item_id: i64,
+    image_type: Cow<'static, str>,
+    index: i32,
+}
+
+impl ImageTargetCacheKey {
+    fn new(item_id: i64, image_type: &str, index: i32) -> Self {
+        let image_type = match image_type {
+            "Primary" => Cow::Borrowed("Primary"),
+            "Backdrop" => Cow::Borrowed("Backdrop"),
+            "Logo" => Cow::Borrowed("Logo"),
+            "Thumb" => Cow::Borrowed("Thumb"),
+            "Banner" => Cow::Borrowed("Banner"),
+            "Art" => Cow::Borrowed("Art"),
+            "Disc" => Cow::Borrowed("Disc"),
+            "Chapter" => Cow::Borrowed("Chapter"),
+            other => Cow::Owned(other.to_owned()),
+        };
+        Self {
+            item_id,
+            image_type,
+            index,
+        }
+    }
+}
+
+struct ImageTargetCacheEntry {
+    target: Arc<MediaVersionImageTarget>,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct ImageTargetCacheInner {
+    epoch: u64,
+    entries: HashMap<ImageTargetCacheKey, ImageTargetCacheEntry>,
+    order: VecDeque<ImageTargetCacheKey>,
+}
+
+/// Bounded, read-mostly in-process cache of `MediaVersionImageTarget` metadata.
+/// Keeps thumbnail/poster wall bursts completely off PostgreSQL while honoring
+/// immediate catalog-wide epoch invalidation and a short TTL.
+pub(crate) struct ImageTargetCache {
+    max_entries: usize,
+    ttl: Duration,
+    inner: StdRwLock<ImageTargetCacheInner>,
+}
+
+impl ImageTargetCache {
+    pub(crate) fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries,
+            ttl,
+            inner: StdRwLock::default(),
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        item_id: i64,
+        image_type: &str,
+        index: i32,
+        epoch: u64,
+    ) -> Option<Arc<MediaVersionImageTarget>> {
+        self.get_at(item_id, image_type, index, epoch, Instant::now())
+    }
+
+    fn get_at(
+        &self,
+        item_id: i64,
+        image_type: &str,
+        index: i32,
+        epoch: u64,
+        now: Instant,
+    ) -> Option<Arc<MediaVersionImageTarget>> {
+        let key = ImageTargetCacheKey::new(item_id, image_type, index);
+        let cache = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if cache.epoch != epoch {
+            return None;
+        }
+        let entry = cache.entries.get(&key)?;
+        (entry.expires_at > now).then(|| Arc::clone(&entry.target))
+    }
+
+    pub(crate) fn insert(
+        &self,
+        item_id: i64,
+        image_type: &str,
+        index: i32,
+        target: Arc<MediaVersionImageTarget>,
+        epoch: u64,
+    ) {
+        self.insert_at(item_id, image_type, index, target, epoch, Instant::now());
+    }
+
+    fn insert_at(
+        &self,
+        item_id: i64,
+        image_type: &str,
+        index: i32,
+        target: Arc<MediaVersionImageTarget>,
+        epoch: u64,
+        now: Instant,
+    ) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let key = ImageTargetCacheKey::new(item_id, image_type, index);
+        let mut cache = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if cache.epoch != epoch {
+            cache.entries.clear();
+            cache.order.clear();
+            cache.epoch = epoch;
+        }
+        if cache.order.len() > self.max_entries.saturating_mul(2) {
+            cache.entries.clear();
+            cache.order.clear();
+        }
+        let expires_at = now + self.ttl;
+        if let Some(existing) = cache.entries.get_mut(&key) {
+            existing.target = target;
+            existing.expires_at = expires_at;
+            return;
+        }
+        while cache.entries.len() >= self.max_entries {
+            let Some(oldest) = cache.order.pop_front() else {
+                cache.entries.clear();
+                break;
+            };
+            cache.entries.remove(&oldest);
+        }
+        cache.order.push_back(key.clone());
+        cache
+            .entries
+            .insert(key, ImageTargetCacheEntry { target, expires_at });
+    }
+
+    pub(crate) fn evict(&self, item_id: i64, image_type: &str, index: i32) {
+        let key = ImageTargetCacheKey::new(item_id, image_type, index);
+        let mut cache = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        cache.entries.remove(&key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 }
 
@@ -1110,6 +1268,7 @@ pub struct ApiState {
     remote_image_download_pending: Arc<InflightClaimSet<String>>,
     rendered_image_memory_cache: Arc<RenderedImageMemoryCache>,
     image_dimension_cache: Arc<ImageDimensionCache>,
+    image_target_cache: Arc<ImageTargetCache>,
     inflight_renders: Arc<DashMap<String, Arc<InflightRenderJob>>>,
     rendered_image_disk_write_semaphore: Arc<tokio::sync::Semaphore>,
     rendered_image_disk_write_queue_semaphore: Arc<tokio::sync::Semaphore>,
@@ -1221,6 +1380,10 @@ impl ApiState {
             )),
             image_dimension_cache: Arc::new(ImageDimensionCache::new(
                 DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT,
+            )),
+            image_target_cache: Arc::new(ImageTargetCache::new(
+                DEFAULT_IMAGE_TARGET_CACHE_LIMIT,
+                IMAGE_TARGET_CACHE_TTL,
             )),
             inflight_renders: Arc::new(DashMap::new()),
             rendered_image_disk_write_semaphore: Arc::new(tokio::sync::Semaphore::new(
@@ -1405,6 +1568,38 @@ impl ApiState {
 
     pub(crate) fn cache_image_dimensions(&self, source_tag: String, dimensions: (u32, u32)) {
         self.image_dimension_cache.insert(source_tag, dimensions);
+    }
+
+    pub(crate) fn cached_media_version_image_target(
+        &self,
+        item_id: i64,
+        image_type: &str,
+        index: i32,
+        epoch: u64,
+    ) -> Option<Arc<MediaVersionImageTarget>> {
+        self.image_target_cache
+            .get(item_id, image_type, index, epoch)
+    }
+
+    pub(crate) fn cache_media_version_image_target(
+        &self,
+        item_id: i64,
+        image_type: &str,
+        index: i32,
+        target: Arc<MediaVersionImageTarget>,
+        epoch: u64,
+    ) {
+        self.image_target_cache
+            .insert(item_id, image_type, index, target, epoch);
+    }
+
+    pub(crate) fn evict_cached_media_version_image_target(
+        &self,
+        item_id: i64,
+        image_type: &str,
+        index: i32,
+    ) {
+        self.image_target_cache.evict(item_id, image_type, index);
     }
 
     pub(crate) fn join_or_start_inflight_render(
@@ -2226,6 +2421,65 @@ mod tests {
                 now + PLAYBACK_ACTIVE_RUNTIME_TTL + std::time::Duration::from_secs(1)
             ),
             "uncleanly disconnected playback must expire so background DB polling can go idle"
+        );
+    }
+
+    #[test]
+    fn image_target_cache_enforces_epoch_ttl_capacity_and_eviction() {
+        use super::ImageTargetCache;
+        use emby_db::repo::images::MediaVersionImageTarget;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let make_target = |entity_id: i64, library_id: i64| {
+            Arc::new(MediaVersionImageTarget {
+                entity_id,
+                library_id,
+                item_type: "Movie".into(),
+                image: None,
+            })
+        };
+
+        let cache = ImageTargetCache::new(2, Duration::from_secs(60));
+        let t0 = Instant::now();
+        cache.insert_at(10, "Primary", 0, make_target(100, 1), 1, t0);
+        cache.insert_at(20, "Backdrop", 1, make_target(200, 2), 1, t0);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.get_at(10, "Primary", 0, 1, t0).unwrap().entity_id,
+            100
+        );
+
+        // Capacity bound evicts the oldest entry (10).
+        cache.insert_at(30, "Primary", 0, make_target(300, 3), 1, t0);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get_at(10, "Primary", 0, 1, t0).is_none());
+        assert_eq!(
+            cache.get_at(20, "Backdrop", 1, 1, t0).unwrap().entity_id,
+            200
+        );
+        assert_eq!(
+            cache.get_at(30, "Primary", 0, 1, t0).unwrap().entity_id,
+            300
+        );
+
+        // TTL expiry hides entries without mutating epoch.
+        let after_ttl = t0 + Duration::from_secs(61);
+        assert!(cache.get_at(20, "Backdrop", 1, 1, after_ttl).is_none());
+
+        // Single-entry eviction removes only the targeted slot.
+        cache.evict(20, "Backdrop", 1);
+        assert!(cache.get_at(20, "Backdrop", 1, 1, t0).is_none());
+        assert!(cache.get_at(30, "Primary", 0, 1, t0).is_some());
+
+        // Advancing catalog epoch immediately invalidates all prior entries and
+        // clears stale slots on the next fill.
+        assert!(cache.get_at(30, "Primary", 0, 2, t0).is_none());
+        cache.insert_at(40, "Primary", 0, make_target(400, 4), 2, t0);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(
+            cache.get_at(40, "Primary", 0, 2, t0).unwrap().entity_id,
+            400
         );
     }
 }

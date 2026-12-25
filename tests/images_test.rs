@@ -286,11 +286,13 @@ async fn assert_lazy_backfill(app: &TestApp, pool: &sqlx::PgPool, token: &str, l
     );
     assert_eq!(dimensions().await.unwrap(), (Some(204), Some(306)));
 
-    // Force a fresh header read. Hold a replacement uncommitted so the HTTP
-    // read observes the old tag while its background UPDATE waits on our lock.
+    // Force a fresh header read on a cold movie. Hold a replacement uncommitted
+    // so the HTTP read observes the old tag while its background UPDATE waits on our lock.
+    let (race_url, race_row) = poster_movie(app, pool, token, library, LEGACY).await;
+    let race_url = format!("{race_url}?maxWidth=100");
     let old_tag = Uuid::new_v4().to_string();
     sqlx::query("UPDATE images SET tag = $2, width = NULL, height = NULL WHERE id = $1")
-        .bind(row.id)
+        .bind(race_row.id)
         .bind(&old_tag)
         .execute(pool)
         .await
@@ -298,13 +300,13 @@ async fn assert_lazy_backfill(app: &TestApp, pool: &sqlx::PgPool, token: &str, l
     let mut replacement = pool.begin().await.unwrap();
     let blocker: i32 =
         sqlx::query_scalar("UPDATE images SET tag = $2 WHERE id = $1 RETURNING pg_backend_pid()")
-            .bind(row.id)
+            .bind(race_row.id)
             .bind(Uuid::new_v4().to_string())
             .fetch_one(&mut *replacement)
             .await
             .unwrap();
     let response = app
-        .get_auth(&url, token)
+        .get_auth(&race_url, token)
         .timeout(Duration::from_secs(5))
         .send()
         .await
@@ -333,7 +335,7 @@ async fn assert_lazy_backfill(app: &TestApp, pool: &sqlx::PgPool, token: &str, l
     // Queue behind the writer before checking what it committed.
     let after: (Option<i32>, Option<i32>) =
         sqlx::query_as("SELECT width, height FROM images WHERE id = $1 FOR UPDATE")
-            .bind(row.id)
+            .bind(race_row.id)
             .fetch_one(pool)
             .await
             .unwrap();
@@ -496,6 +498,146 @@ async fn poster_wall_hot_path_enforces_access_tag_caching_variant_304_and_lazy_b
         .execute(&pool)
         .await
         .unwrap();
+    users::delete(&pool, viewer).await.unwrap();
+    users::delete(&pool, admin).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18"]
+async fn image_target_cache_hits_locally_enforces_acl_and_invalidates_on_mutations() {
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let visible_lib = insert_test_library(&pool, &format!("ImgCacheVis {suffix}"), "movies").await;
+    let hidden_lib = insert_test_library(&pool, &format!("ImgCacheHid {suffix}"), "movies").await;
+    let (admin, admin_token, _) = app
+        .create_and_login_user(&pool, &format!("img-cache-admin-{suffix}"), true)
+        .await;
+    let viewer_name = format!("img-cache-viewer-{suffix}");
+    let viewer = users::insert(
+        &pool,
+        &viewer_name,
+        "",
+        &json!({
+            "IsAdministrator": false,
+            "IsDisabled": false,
+            "EnableAllDevices": true,
+            "EnableAllFolders": false,
+            "EnabledFolders": [visible_lib.to_string()]
+        }),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let viewer_token = app.authenticate_token(&viewer_name, &viewer_name).await;
+
+    let mut movie = empty_media_insert(format!("CachedPoster {suffix}"), "Movie", hidden_lib);
+    movie.path = Some(format!("/media/img-cache-{suffix}.mkv"));
+    let (id, entity, _) = items::insert_with_status(&pool, &movie).await.unwrap();
+    upload_primary(&app, &admin_token, id, POSTER).await;
+    let initial_row = primary_row(&pool, "Entity", entity).await;
+
+    let endpoint = format!("/Items/{id}/Images/Primary");
+    let variant_url = format!("{endpoint}?maxWidth=100");
+
+    // 1. Admin warms the in-process image target cache + rendered variant cache.
+    let first = app
+        .get_auth(&variant_url, &admin_token)
+        .send()
+        .await
+        .unwrap();
+    let first_etag = variant_etag(&first, &initial_row.tag, REVALIDATE);
+
+    // 2. Out-of-band DB tag change must NOT bypass the warm cache (proves local hit).
+    sqlx::query("UPDATE images SET tag = 'out-of-band-tag' WHERE id = $1")
+        .bind(initial_row.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let warm_hit = app
+        .get_auth(&variant_url, &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        variant_etag(&warm_hit, &initial_row.tag, REVALIDATE),
+        first_etag
+    );
+
+    // 3. Even while the target is cached, restricted user without library access gets 404.
+    let denied = app
+        .get_auth(&variant_url, &viewer_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 404);
+
+    // 4. Playstate update must NOT flush the catalog image target cache.
+    let played = app
+        .post_auth(&format!("/Users/{admin}/PlayedItems/{id}"), &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(played.status(), 200);
+    let still_warm = app
+        .get_auth(&variant_url, &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        variant_etag(&still_warm, &initial_row.tag, REVALIDATE),
+        first_etag
+    );
+
+    // 5. Uploading a replacement image immediately invalidates the cache.
+    upload_primary(&app, &admin_token, id, RESTRICTED).await;
+    let replaced_row = primary_row(&pool, "Entity", entity).await;
+    assert_ne!(replaced_row.tag, initial_row.tag);
+    let after_upload = app
+        .get_auth(&variant_url, &admin_token)
+        .send()
+        .await
+        .unwrap();
+    let replaced_etag = variant_etag(&after_upload, &replaced_row.tag, REVALIDATE);
+    assert_ne!(replaced_etag, first_etag);
+
+    // 6. Removing the backing file on disk (without rendered cache hit via raw original)
+    //    evicts the cached target and deletes the stale DB row (Emby returns 500 for a
+    //    playable Movie's missing Primary image).
+    tokio::fs::remove_file(&replaced_row.path).await.unwrap();
+    let after_missing = app.get_auth(&endpoint, &admin_token).send().await.unwrap();
+    assert_eq!(after_missing.status(), 500);
+    assert!(
+        images::get_owner_image(&pool, "Entity", entity, "Primary", 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 7. Re-upload then DELETE via API immediately invalidates the cache back to missing (500).
+    upload_primary(&app, &admin_token, id, GENRE).await;
+    let reuploaded_row = primary_row(&pool, "Entity", entity).await;
+    let warm_before_delete = app
+        .get_auth(&variant_url, &admin_token)
+        .send()
+        .await
+        .unwrap();
+    variant_etag(&warm_before_delete, &reuploaded_row.tag, REVALIDATE);
+    let del_resp = app
+        .delete_auth(&endpoint, &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 204);
+    let after_delete = app
+        .get_auth(&variant_url, &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_delete.status(), 500);
+
+    libraries::delete(&pool, hidden_lib).await.unwrap();
+    libraries::delete(&pool, visible_lib).await.unwrap();
     users::delete(&pool, viewer).await.unwrap();
     users::delete(&pool, admin).await.unwrap();
 }

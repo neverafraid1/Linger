@@ -559,6 +559,10 @@ pub struct AppState {
     /// invalidates it coherently with Redis.
     item_detail_local_cache: Arc<StdRwLock<LocalItemDetailCache>>,
     media_read_cache_epoch: Arc<AtomicU64>,
+    /// Advances only on catalog/artwork/global invalidations (never on per-user
+    /// playstate updates), so shared catalog caches such as image target
+    /// metadata stay hot while users play media.
+    catalog_media_cache_epoch: Arc<AtomicU64>,
     global_cache_epoch: Arc<AtomicU64>,
     item_detail_cache_limit: Arc<AtomicUsize>,
 
@@ -741,6 +745,7 @@ impl AppState {
             media_resource_kinds: Arc::new(DashMap::new()),
             item_detail_local_cache: Arc::default(),
             media_read_cache_epoch: Arc::new(AtomicU64::new(0)),
+            catalog_media_cache_epoch: Arc::new(AtomicU64::new(0)),
             global_cache_epoch: Arc::new(AtomicU64::new(0)),
             item_detail_cache_limit: Arc::new(AtomicUsize::new(DEFAULT_ITEM_DETAIL_CACHE_LIMIT)),
             active_library_imports: Arc::new(DashMap::new()),
@@ -1491,14 +1496,28 @@ impl AppState {
         self.media_read_cache_epoch.load(Ordering::Acquire)
     }
 
+    /// Epoch for catalog-wide metadata caches (such as image targets) that must
+    /// survive per-user playstate updates while invalidating immediately on any
+    /// catalog, artwork, or global cache clear.
+    pub fn catalog_media_cache_epoch(&self) -> u64 {
+        self.catalog_media_cache_epoch.load(Ordering::Acquire)
+    }
+
     fn advance_media_read_cache_epoch(&self) -> u64 {
         self.media_read_cache_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn advance_catalog_media_cache_epoch(&self) -> u64 {
+        self.catalog_media_cache_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            + 1
     }
 
     fn clear_local_media_read_cache(&self) {
         let old = {
             let mut cache = self.local_item_cache_mut();
             self.advance_media_read_cache_epoch();
+            self.advance_catalog_media_cache_epoch();
             std::mem::take(&mut *cache)
         };
         drop(old);
@@ -1684,6 +1703,7 @@ impl AppState {
 
     pub fn invalidate_media_resource_kind(&self, id: i64) {
         self.advance_media_read_cache_epoch();
+        self.advance_catalog_media_cache_epoch();
         self.media_resource_kinds.remove(&id);
     }
 
@@ -2261,6 +2281,28 @@ mod tests {
         // Global invalidation clears remaining users as well.
         state.invalidate_media_read_cache().await;
         assert!(state.cached_item_detail_response_locally(&key_b).is_none());
+    }
+
+    #[tokio::test]
+    async fn catalog_media_cache_epoch_survives_user_playstate_but_advances_on_catalog_invalidation()
+     {
+        let state = test_state();
+        let user_id = Uuid::new_v4();
+        let start = state.catalog_media_cache_epoch();
+
+        // User playstate and single-item detail invalidations must not churn
+        // catalog-wide artwork metadata caches.
+        state.invalidate_user_media_read_cache(user_id).await;
+        state.invalidate_item_detail_caches(&[42]).await;
+        assert_eq!(state.catalog_media_cache_epoch(), start);
+
+        // Catalog, resource-kind, and full cache invalidations advance immediately.
+        state.invalidate_media_read_cache().await;
+        assert_eq!(state.catalog_media_cache_epoch(), start + 1);
+        state.invalidate_media_resource_kind(42);
+        assert_eq!(state.catalog_media_cache_epoch(), start + 2);
+        state.invalidate_all_caches().await.unwrap();
+        assert_eq!(state.catalog_media_cache_epoch(), start + 3);
     }
 
     #[test]

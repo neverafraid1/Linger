@@ -378,7 +378,7 @@ pub async fn cleanup_missing_image_record(
     owner_type: &'static str,
     image: &emby_db::models::ImageRow,
 ) {
-    if let Err(error) = emby_db::repo::images::delete_missing_file_record(
+    match emby_db::repo::images::delete_missing_file_record(
         &state.db,
         image.id,
         &image.path,
@@ -387,12 +387,16 @@ pub async fn cleanup_missing_image_record(
     )
     .await
     {
-        tracing::warn!(
-            image_id = %image.id,
-            path = %image.path,
-            %error,
-            "Cannot remove stale image record"
-        );
+        Ok(true) => state.invalidate_media_read_cache().await,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                image_id = %image.id,
+                path = %image.path,
+                %error,
+                "Cannot remove stale image record"
+            );
+        }
     }
 }
 
