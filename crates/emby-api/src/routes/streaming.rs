@@ -385,10 +385,8 @@ async fn transcode_policy_denial(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_transcode_params(
+async fn build_transcode_params_without_item(
     state: &ApiState,
-    row: &emby_db::models::MediaItemRow,
-    input: String,
     q: &StreamQuery,
     video_codec: String,
     audio_codec: String,
@@ -405,7 +403,7 @@ async fn build_transcode_params(
         (q.timing.start_time_secs(), None)
     };
     let mut params = TranscodeParams {
-        input,
+        input: String::new(),
         video_codec: Some(video_codec),
         audio_codec: Some(audio_codec),
         max_width: q.max_width,
@@ -422,13 +420,40 @@ async fn build_transcode_params(
         subtitle_stream_index: q.subtitle_stream_index,
         hls_segment_duration,
         play_session_id,
-        source_video_codec: row.video_codec.clone(),
+        source_video_codec: None,
         hw_accel,
         ..Default::default()
     };
     if let Some(settings) = encoder_settings {
         settings.apply_to(&mut params);
     }
+    params
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_transcode_params(
+    state: &ApiState,
+    row: &emby_db::models::MediaItemRow,
+    input: String,
+    q: &StreamQuery,
+    video_codec: String,
+    audio_codec: String,
+    container: String,
+    hls_segment_duration: Option<u32>,
+    play_session_id: Option<String>,
+) -> TranscodeParams {
+    let mut params = build_transcode_params_without_item(
+        state,
+        q,
+        video_codec,
+        audio_codec,
+        container,
+        hls_segment_duration,
+        play_session_id,
+    )
+    .await;
+    params.input = input;
+    params.source_video_codec = row.video_codec.clone();
     params
 }
 
@@ -1034,12 +1059,118 @@ fn hls_session_id(
     format!("implicit-{:016x}", key.finish())
 }
 
+fn normalized_media_source_id(q: &StreamQuery) -> Option<String> {
+    q.media_source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+async fn hls_playlist_response(
+    handle: emby_media::transcode::HlsSessionHandle,
+    session_id: &str,
+    item_id: &str,
+    auth: &AuthenticatedUser,
+    media_source_id: Option<&str>,
+) -> Response {
+    match wait_for_playlist(
+        &handle.playlist_path,
+        handle.exit_rx,
+        std::time::Duration::from_secs(12),
+    )
+    .await
+    {
+        Ok(content) => {
+            let token = query_token(auth);
+            let content = rewrite_hls_playlist_urls(&content, &token, media_source_id);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                .body(Body::from(content))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(error) => {
+            tracing::warn!(
+                session_id = %session_id,
+                item_id = %item_id,
+                playlist = %handle.playlist_path.display(),
+                %error,
+                "HLS playlist did not become ready"
+            );
+            (StatusCode::SERVICE_UNAVAILABLE, "Playlist not ready yet").into_response()
+        }
+    }
+}
+
 async fn hls_media_playlist(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
+    let media_source_id = normalized_media_source_id(&q);
+    let user_id_str = auth.user_id.to_string();
+
+    // Fast path for repeated `main.m3u8` refreshes on an already-authorized HLS
+    // session: reuse in memory with zero PG queries as long as permissions,
+    // catalog epochs, and transcode/encoder parameters are unchanged.
+    if let Some(parsed_id) = parse_media_id(&id) {
+        let candidate = hls_playback(&q, &auth, parsed_id);
+        if state
+            .transcode_manager
+            .has_hls_session(&candidate.session_id)
+        {
+            if let Some(response) = media_playback_denial(&state, auth.user_id).await {
+                return response;
+            }
+            if let Some(response) = transcode_policy_denial(
+                &state,
+                auth.user_id,
+                &candidate.video_codec,
+                &candidate.audio_codec,
+            )
+            .await
+            {
+                return response;
+            }
+            let request_meta = emby_media::transcode::HlsRequestMetadata {
+                requested_item_id: parsed_id.to_string(),
+                media_source_id: media_source_id.clone(),
+                access_epoch: state.visible_library_ids_epoch(),
+                catalog_epoch: state.media_read_cache_epoch(),
+            };
+            let candidate_params = build_transcode_params_without_item(
+                &state,
+                &q,
+                candidate.video_codec,
+                candidate.audio_codec,
+                "hls".into(),
+                Some(3),
+                Some(candidate.session_id.clone()),
+            )
+            .await;
+            if let Some(handle) = state.transcode_manager.try_reuse_hls_session(
+                &candidate.session_id,
+                &candidate.device_id,
+                &user_id_str,
+                &request_meta,
+                &candidate_params,
+            ) {
+                return hls_playlist_response(
+                    handle,
+                    &candidate.session_id,
+                    &request_meta.requested_item_id,
+                    &auth,
+                    q.media_source_id.as_deref(),
+                )
+                .await;
+            }
+        }
+    }
+
+    let access_epoch = state.visible_library_ids_epoch();
+    let catalog_epoch = state.media_read_cache_epoch();
     let (item_id, row) =
         match resolve_streaming_item(&state, &auth, &id, q.media_source_id.as_deref()).await {
             Ok(item) => item,
@@ -1079,6 +1210,13 @@ async fn hls_media_playlist(
     )
     .await;
 
+    let request_meta = emby_media::transcode::HlsRequestMetadata {
+        requested_item_id: parse_media_id(&id).unwrap_or(item_id).to_string(),
+        media_source_id,
+        access_epoch,
+        catalog_epoch,
+    };
+
     match state
         .transcode_manager
         .start_hls(
@@ -1086,39 +1224,20 @@ async fn hls_media_playlist(
             session_id.clone(),
             device_id,
             item_id.to_string(),
-            auth.user_id.to_string(),
+            user_id_str,
+            request_meta,
         )
         .await
     {
         Ok(handle) => {
-            match wait_for_playlist(
-                &handle.playlist_path,
-                handle.exit_rx,
-                std::time::Duration::from_secs(12),
+            hls_playlist_response(
+                handle,
+                &session_id,
+                &item_id.to_string(),
+                &auth,
+                q.media_source_id.as_deref(),
             )
             .await
-            {
-                Ok(content) => {
-                    let token = query_token(&auth);
-                    let content =
-                        rewrite_hls_playlist_urls(&content, &token, q.media_source_id.as_deref());
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
-                        .body(Body::from(content))
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        item_id = %item_id,
-                        playlist = %handle.playlist_path.display(),
-                        %error,
-                        "HLS playlist did not become ready"
-                    );
-                    (StatusCode::SERVICE_UNAVAILABLE, "Playlist not ready yet").into_response()
-                }
-            }
         }
         Err(e) => e.into_response(),
     }
@@ -1741,6 +1860,28 @@ async fn fixed_hls_segment(
     extension: &str,
     content_type: &str,
 ) -> Response {
+    let user_id = auth.user_id.to_string();
+    if let Some(parsed_id) = parse_media_id(&id) {
+        let segment_name = format!("{segment_id}{extension}");
+        let media_source_id = normalized_media_source_id(&q);
+        match state
+            .transcode_manager
+            .resolve_hls_segment_for_request(
+                &parsed_id.to_string(),
+                media_source_id.as_deref(),
+                &user_id,
+                state.visible_library_ids_epoch(),
+                &segment_name,
+            )
+            .await
+        {
+            Ok(Some(path)) => {
+                return serve_hls_segment_file(&path, content_type, false, true).await;
+            }
+            Ok(None) => {}
+            Err(error) => return error.into_response(),
+        }
+    }
     let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
         Ok(Some(item_id)) => item_id,
         Ok(None) => return streaming_id_error(&id),
@@ -1749,7 +1890,7 @@ async fn fixed_hls_segment(
     serve_hls_segment(
         &state,
         &item_id.to_string(),
-        &auth.user_id.to_string(),
+        &user_id,
         &segment_id,
         extension,
         content_type,
@@ -1828,27 +1969,59 @@ async fn hls_segment_dynamic(
         return serve_hls_subtitle_segment(&state, &auth, &id, &segment_file, &q, include_body)
             .await;
     }
-    let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
-        Ok(Some(item_id)) => item_id,
-        Ok(None) => return missing_dynamic_hls_segment_response(include_body),
-        Err(response) => return response,
-    };
     let (segment_id, segment_container) = match split_hls_segment_file(&segment_file) {
         Some(parts) => parts,
         None => {
-            return if include_body {
-                crate::router::emby_file_not_found_response(uri.path())
-            } else {
-                crate::router::emby_file_not_found_head_response(uri.path())
+            return match resolve_segment_item_id(&state, &auth, &id, &q).await {
+                Err(response) => response,
+                Ok(None) => missing_dynamic_hls_segment_response(include_body),
+                Ok(Some(_)) => {
+                    if include_body {
+                        crate::router::emby_file_not_found_response(uri.path())
+                    } else {
+                        crate::router::emby_file_not_found_head_response(uri.path())
+                    }
+                }
             };
         }
     };
     let ext = format!(".{}", segment_container.trim_start_matches('.'));
     let content_type = container_to_mime(segment_container);
+    let user_id = auth.user_id.to_string();
+
+    // Fast path: verify opaque 32-hex storage_id + user + requested item/source
+    // + permission epoch purely in memory (0 PG queries per 3-second segment).
+    if let Some(parsed_id) = parse_media_id(&id) {
+        let segment_name = format!("{segment_id}{ext}");
+        let media_source_id = normalized_media_source_id(&q);
+        match state
+            .transcode_manager
+            .resolve_hls_segment_for_request(
+                &parsed_id.to_string(),
+                media_source_id.as_deref(),
+                &user_id,
+                state.visible_library_ids_epoch(),
+                &segment_name,
+            )
+            .await
+        {
+            Ok(Some(path)) => {
+                return serve_hls_segment_file(&path, content_type, true, include_body).await;
+            }
+            Ok(None) => {}
+            Err(error) => return error.into_response(),
+        }
+    }
+
+    let item_id = match resolve_segment_item_id(&state, &auth, &id, &q).await {
+        Ok(Some(item_id)) => item_id,
+        Ok(None) => return missing_dynamic_hls_segment_response(include_body),
+        Err(response) => return response,
+    };
     serve_hls_segment(
         &state,
         &item_id.to_string(),
-        &auth.user_id.to_string(),
+        &user_id,
         segment_id,
         &ext,
         content_type,
@@ -1865,19 +2038,14 @@ fn split_hls_segment_file(segment_file: &str) -> Option<(&str, &str)> {
     segment_file.rsplit_once('.')
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn serve_hls_segment(
-    state: &ApiState,
-    item_id: &str,
-    user_id: &str,
-    segment_id: &str,
-    ext: &str,
+async fn serve_hls_segment_file(
+    path: &std::path::Path,
     content_type: &str,
     dynamic_hls: bool,
     include_body: bool,
 ) -> Response {
-    match find_hls_segment_path(state, item_id, user_id, segment_id, ext).await {
-        Ok(Some(path)) if include_body => match tokio::fs::File::open(&path).await {
+    if include_body {
+        match tokio::fs::File::open(path).await {
             Ok(file) => {
                 let stream =
                     ReaderStream::with_capacity(file, crate::media_io::MEDIA_STREAM_BUFFER_BYTES);
@@ -1894,8 +2062,9 @@ async fn serve_hls_segment(
                 tracing::warn!(path = %path.display(), %error, "Failed to open HLS segment");
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
-        },
-        Ok(Some(path)) => match tokio::fs::metadata(&path).await {
+        }
+    } else {
+        match tokio::fs::metadata(path).await {
             Ok(metadata) => Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, content_type)
@@ -1909,7 +2078,25 @@ async fn serve_hls_segment(
                 tracing::warn!(path = %path.display(), %error, "Failed to inspect HLS segment");
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
-        },
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_hls_segment(
+    state: &ApiState,
+    item_id: &str,
+    user_id: &str,
+    segment_id: &str,
+    ext: &str,
+    content_type: &str,
+    dynamic_hls: bool,
+    include_body: bool,
+) -> Response {
+    match find_hls_segment_path(state, item_id, user_id, segment_id, ext).await {
+        Ok(Some(path)) => {
+            serve_hls_segment_file(&path, content_type, dynamic_hls, include_body).await
+        }
         Ok(None) => hls_segment_not_found_response(dynamic_hls, include_body),
         Err(error) => error.into_response(),
     }
@@ -2112,6 +2299,7 @@ mod tests {
     fn hls_auth() -> AuthenticatedUser {
         AuthenticatedUser {
             user_id: uuid::Uuid::nil(),
+            user_name: None,
             is_admin: false,
             is_api_key: false,
             device_id: "phone".into(),
@@ -2521,5 +2709,144 @@ mod tests {
             normalize_requested_audio_codec(Some("AAC,MP3"), "copy"),
             "aac"
         );
+    }
+
+    #[tokio::test]
+    async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_queries() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let root =
+            std::env::temp_dir().join(format!("linlang-hls-zero-db-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let config = emby_core::config::AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            redis_url: None,
+            redis_key_prefix: "test".into(),
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "/bin/true".into(),
+            ffprobe_path: "/bin/true".into(),
+            transcode_dir: root.clone(),
+            cache_dir: root.clone(),
+            config_dir: root.clone(),
+            data_dir: root.clone(),
+            server_id: "hls-zero-db".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        pool.close().await;
+        let tm = std::sync::Arc::new(emby_media::transcode::TranscodeManager::new(
+            &config.ffmpeg_path,
+            &config.transcode_dir,
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (app_state, _, _) = emby_core::state::AppState::new(pool, config, tx, None);
+        let state = ApiState::new(app_state, std::sync::Arc::clone(&tm));
+
+        let user_id = uuid::Uuid::new_v4();
+        let auth = AuthenticatedUser {
+            user_id,
+            user_name: Some("alice".into()),
+            is_admin: false,
+            is_api_key: false,
+            device_id: "phone".into(),
+            client_name: Some("Emby".into()),
+            token: "tok".into(),
+            session_id: "sess".into(),
+        };
+        // Pre-populate cached user policy & software encoder settings (steady-state after first request).
+        state
+            .cache_user_policy(
+                user_id,
+                json!({
+                    "EnableMediaPlayback": true,
+                    "EnableVideoPlaybackTranscoding": true,
+                    "EnableAudioPlaybackTranscoding": true,
+                }),
+            )
+            .await;
+        let default_h264 = configured_software_encoder_settings(&state, "h264")
+            .await
+            .unwrap();
+        state
+            .software_encoder_settings
+            .insert("V-E-libx264", default_h264.clone());
+
+        let mut params = TranscodeParams {
+            input: "/media/movie.mkv".into(),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            container: "hls".into(),
+            hls_segment_duration: Some(3),
+            play_session_id: Some("ps-hot".into()),
+            hls_timestamp_map: Some(0),
+            ..Default::default()
+        };
+        default_h264.apply_to(&mut params);
+
+        let request_meta = emby_media::transcode::HlsRequestMetadata {
+            requested_item_id: "42".into(),
+            media_source_id: Some("mediasource_99".into()),
+            access_epoch: state.visible_library_ids_epoch(),
+            catalog_epoch: state.media_read_cache_epoch(),
+        };
+        let mut handle = tm
+            .start_hls(
+                params,
+                "ps-hot".into(),
+                "phone".into(),
+                "99".into(),
+                user_id.to_string(),
+                request_meta,
+            )
+            .await
+            .unwrap();
+        let _ = handle.exit_rx.wait_for(|done| *done).await;
+
+        let output_dir = handle.playlist_path.parent().unwrap().to_path_buf();
+        let storage_id = output_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let seg_name = format!("{storage_id}_00000.ts");
+        tokio::fs::write(
+            &handle.playlist_path,
+            format!("#EXTM3U\n#EXTINF:3.0,\n{seg_name}\n#EXT-X-ENDLIST\n"),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(output_dir.join(&seg_name), b"ts-bytes")
+            .await
+            .unwrap();
+
+        let routes = router().with_state(state.clone()).layer(Extension(auth));
+
+        // 1) Repeated `main.m3u8` refresh reuses the session with 0 DB queries.
+        let req = axum::http::Request::get(
+            "/Videos/42/main.m3u8?PlaySessionId=ps-hot&MediaSourceId=mediasource_99&VideoCodec=h264&AudioCodec=aac",
+        )
+        .body(Body::empty())
+        .unwrap();
+        let resp = routes.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+        assert!(body.contains(&format!("hls1/main/{seg_name}")));
+
+        // 2) `.ts` segment fetch with `MediaSourceId` resolves in memory with 0 DB queries.
+        let seg_req = axum::http::Request::get(format!(
+            "/Videos/42/hls1/main/{seg_name}?MediaSourceId=mediasource_99"
+        ))
+        .body(Body::empty())
+        .unwrap();
+        let seg_resp = routes.oneshot(seg_req).await.unwrap();
+        assert_eq!(seg_resp.status(), StatusCode::OK);
+        let seg_bytes = to_bytes(seg_resp.into_body(), 4096).await.unwrap();
+        assert_eq!(&seg_bytes[..], b"ts-bytes");
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

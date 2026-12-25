@@ -59,6 +59,7 @@ struct CodecParametersQuery {
 }
 
 struct CodecParameterDefinition {
+    codec_id: &'static str,
     setting_key: &'static str,
     type_name: &'static str,
     display_name: &'static str,
@@ -93,7 +94,7 @@ const X265_PRESETS: &[&str] = &[
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub(super) struct SoftwareEncoderSettings {
+pub(crate) struct SoftwareEncoderSettings {
     preset: String,
     constant_rate_factor: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1021,6 +1022,7 @@ async fn resolve_codec_parameter_definition(
 fn codec_parameter_definition(codec_id: &str) -> Option<CodecParameterDefinition> {
     match codec_id {
         "V-E-libx264" => Some(CodecParameterDefinition {
+            codec_id: "V-E-libx264",
             setting_key: "encoding_codec_parameters_libx264",
             type_name: "EncoderParametersH264LibX",
             display_name: "x264",
@@ -1046,6 +1048,7 @@ fn codec_parameter_definition(codec_id: &str) -> Option<CodecParameterDefinition
             supported_profiles: AVC_PROFILES,
         }),
         "V-E-libx265" => Some(CodecParameterDefinition {
+            codec_id: "V-E-libx265",
             setting_key: "encoding_codec_parameters_libx265",
             type_name: "EncoderParametersH265LibX",
             display_name: "x265",
@@ -1100,9 +1103,17 @@ pub(super) async fn configured_software_encoder_settings(
         "hevc" => "V-E-libx265",
         _ => return None,
     };
+    if let Some(cached) = state.software_encoder_settings.get(codec_id) {
+        return Some(cached.clone());
+    }
     let definition = codec_parameter_definition(codec_id)?;
     match saved_codec_parameters(state, &definition).await {
-        Ok(settings) => Some(settings),
+        Ok(settings) => {
+            state
+                .software_encoder_settings
+                .insert(definition.codec_id, settings.clone());
+            Some(settings)
+        }
         Err(error) => {
             tracing::warn!(codec_id, %error, "Failed to load encoder settings; using defaults");
             Some(definition.defaults)
@@ -1127,7 +1138,11 @@ async fn save_codec_parameters(
     let settings = definition.resolve(&object, ParameterOrigin::Update)?;
     let encoded = serde_json::to_string(&settings)
         .map_err(|error| AppError::InternalError(error.to_string()))?;
-    emby_db::repo::settings::set(&state.db, definition.setting_key, &encoded).await
+    emby_db::repo::settings::set(&state.db, definition.setting_key, &encoded).await?;
+    state
+        .software_encoder_settings
+        .insert(definition.codec_id, settings);
+    Ok(())
 }
 
 fn filtered_encoding_fields<'a>(

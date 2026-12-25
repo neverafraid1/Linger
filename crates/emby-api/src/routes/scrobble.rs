@@ -396,6 +396,7 @@ mod tests {
     fn unknown_scrobble_provider_precedes_interactive_login_check() {
         let auth = AuthenticatedUser {
             user_id: Uuid::nil(),
+            user_name: None,
             is_admin: true,
             is_api_key: true,
             device_id: String::new(),

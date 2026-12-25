@@ -212,6 +212,13 @@ async fn lookup_username(state: &ApiState, auth: &AuthenticatedUser) -> AppResul
     if auth.user_id.is_nil() {
         // Server-wide admin API keys have no associated user row.
         Ok(Some("API Key".into()))
+    } else if let Some(name) = auth
+        .user_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        Ok(Some(name.to_owned()))
     } else {
         get_name_by_id(&state.db, auth.user_id).await
     }
@@ -471,6 +478,7 @@ mod tests {
     fn test_user(is_admin: bool) -> AuthenticatedUser {
         AuthenticatedUser {
             user_id: Uuid::new_v4(),
+            user_name: None,
             is_admin,
             is_api_key: false,
             device_id: "test".into(),
@@ -875,6 +883,54 @@ mod tests {
         assert_eq!(
             parse_request_type(Some("test"))?,
             DirectLinkRequestType::Test
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_client_network_and_username_avoid_db_queries_on_direct_link_hot_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // `test_router` uses a closed PgPool so any accidental DB query fails immediately.
+        let (_, state) = test_router(false).await?;
+        state.runtime_config.write().await.client_network =
+            Some(emby_core::state::ClientNetworkConfig {
+                is_behind_proxy: true,
+                local_networks: vec!["10.99.0.0/16".into()],
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let resolver = Router::new().route(
+            "/resolve",
+            post(|| async { Json(json!({"url": "https://cdn.example/hot-path.mkv"})) }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, resolver).await });
+        state.direct_link.apply_config(DirectLinkConfig {
+            enabled: true,
+            allow_fallback: false,
+            network_policy: DirectLinkNetworkPolicy::WanOnly,
+            resolver_url: format!("http://{addr}/resolve"),
+            ..Default::default()
+        });
+
+        let mut auth = test_user(false);
+        auth.user_name = Some("cached-alice".into());
+        let item = test_item(7);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.42".parse()?);
+        let response = try_direct_link_redirect(
+            &state,
+            &auth,
+            &item,
+            "/media/example.mkv",
+            stream_request(&headers),
+        )
+        .await
+        .ok_or("expected 302 redirect without DB access")?;
+        task.abort();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "https://cdn.example/hot-path.mkv"
         );
         Ok(())
     }

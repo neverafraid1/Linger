@@ -407,6 +407,7 @@ mod tests {
     fn item_paths_allow_the_owner_or_an_admin_after_parsing() -> AppResult<()> {
         let mut auth = AuthenticatedUser {
             user_id: Uuid::new_v4(),
+            user_name: None,
             is_admin: false,
             is_api_key: false,
             device_id: String::new(),

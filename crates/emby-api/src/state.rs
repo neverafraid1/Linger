@@ -1148,6 +1148,10 @@ pub struct ApiState {
     /// Cache it after the first administrator opens the encoding page instead
     /// of spawning FFmpeg for each codec definition request.
     pub(crate) video_codec_info: Arc<tokio::sync::OnceCell<Vec<Value>>>,
+    /// Cached per-codec software encoder parameters (`V-E-libx264` / `V-E-libx265`)
+    /// so HLS playlist refreshes avoid hitting PostgreSQL on every request.
+    pub(crate) software_encoder_settings:
+        Arc<DashMap<&'static str, crate::routes::encoding::SoftwareEncoderSettings>>,
     /// A complete Emby migration can scan many files and download many cached
     /// images. Only one request may perform that work at a time.
     emby_migration_semaphore: Arc<tokio::sync::Semaphore>,
@@ -1228,6 +1232,7 @@ impl ApiState {
             item_dto_gate: Arc::new(DynamicGate::new(default_item_dto_concurrency())),
             image_http_client: Arc::new(ProxyHttpClientCache::new()),
             video_codec_info: Arc::new(tokio::sync::OnceCell::new()),
+            software_encoder_settings: Arc::new(DashMap::new()),
             emby_migration_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             backup_operation: Arc::new(StdMutex::new(BackupStatus::default())),
             login_rate_limiter: Arc::new(LoginRateLimiter::default()),

@@ -45,6 +45,7 @@ async fn migration_router(is_admin: bool) -> Result<(Router, ApiState), AppError
     let state = ApiState::new(app, Arc::new(transcode));
     let auth = AuthenticatedUser {
         user_id: Uuid::new_v4(),
+        user_name: None,
         is_admin,
         is_api_key: false,
         device_id: "test".into(),

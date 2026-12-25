@@ -433,6 +433,9 @@ pub(super) async fn update_user(
         return Err(AppError::NotFound(format!("User {user_id} not found")));
     }
     state.invalidate_user_media_read_cache(uid).await;
+    if let Some(ref name) = new_name {
+        state.refresh_cached_user_name(uid, name).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -108,6 +108,17 @@ impl<S> Drop for CancelOnDropStream<S> {
     }
 }
 
+/// Authorization and request-scope metadata captured when an HLS session starts,
+/// allowing subsequent `.ts` segment fetches and `main.m3u8` refreshes to verify
+/// ownership in memory without hitting PostgreSQL unless epochs advance.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HlsRequestMetadata {
+    pub requested_item_id: String,
+    pub media_source_id: Option<String>,
+    pub access_epoch: u64,
+    pub catalog_epoch: u64,
+}
+
 #[derive(Clone)]
 struct HlsOutputInfo {
     session_id: String,
@@ -115,6 +126,7 @@ struct HlsOutputInfo {
     generation: Uuid,
     item_id: String,
     user_id: String,
+    request_meta: HlsRequestMetadata,
     is_remux_only: bool,
     output_dir: PathBuf,
     last_access_unix: Arc<AtomicI64>,
@@ -127,6 +139,7 @@ struct HlsSessionInfo {
     storage_id: String,
     item_id: String,
     user_id: String,
+    request_meta: HlsRequestMetadata,
     params: TranscodeParams,
     playlist_path: PathBuf,
     exit_tx: watch::Sender<bool>,
@@ -377,12 +390,60 @@ impl TranscodeManager {
         device_id: String,
         item_id: String,
         user_id: String,
+        request_meta: HlsRequestMetadata,
     ) -> AppResult<HlsSessionHandle> {
         self.ensure_hls_reaper();
         let session_lock = self.session_locks.lock_for(session_id.clone());
         let _gate = session_lock.lock().await;
-        self.start_hls_locked(params, session_id, device_id, item_id, user_id)
-            .await
+        self.start_hls_locked(
+            params,
+            session_id,
+            device_id,
+            item_id,
+            user_id,
+            request_meta,
+        )
+        .await
+    }
+
+    /// Cheap lock-free probe used before checking whether a `main.m3u8` refresh
+    /// can reuse an active/completed HLS session without querying the database.
+    pub fn has_hls_session(&self, session_id: &str) -> bool {
+        self.hls_sessions.contains_key(session_id)
+    }
+
+    /// Attempt to reuse an existing HLS session purely in memory when the
+    /// request metadata (item, media source, permission/catalog epochs),
+    /// device/user ownership, and request/encoder transcode parameters match.
+    pub fn try_reuse_hls_session(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        user_id: &str,
+        request_meta: &HlsRequestMetadata,
+        candidate_params: &TranscodeParams,
+    ) -> Option<HlsSessionHandle> {
+        let existing = self.hls_sessions.get(session_id)?;
+        if existing.user_id != user_id || existing.request_meta != *request_meta {
+            return None;
+        }
+        let mut normalized = candidate_params.clone();
+        normalized.input = existing.params.input.clone();
+        normalized.source_video_codec = existing.params.source_video_codec.clone();
+        if existing.params != normalized {
+            return None;
+        }
+        let output = self.hls_outputs.get(&existing.storage_id)?;
+        if output.device_id != device_id {
+            return None;
+        }
+        output
+            .last_access_unix
+            .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+        Some(HlsSessionHandle {
+            playlist_path: existing.playlist_path.clone(),
+            exit_rx: existing.exit_tx.subscribe(),
+        })
     }
 
     fn ensure_hls_reaper(&self) {
@@ -442,6 +503,7 @@ impl TranscodeManager {
         device_id: String,
         item_id: String,
         user_id: String,
+        request_meta: HlsRequestMetadata,
     ) -> AppResult<HlsSessionHandle> {
         if let Some(existing) = self.hls_sessions.get(&session_id)
             && existing.item_id == item_id
@@ -509,6 +571,7 @@ impl TranscodeManager {
                 generation,
                 item_id: item_id.clone(),
                 user_id: user_id.clone(),
+                request_meta: request_meta.clone(),
                 is_remux_only,
                 output_dir: output_dir.clone(),
                 last_access_unix: Arc::new(AtomicI64::new(chrono::Utc::now().timestamp())),
@@ -526,6 +589,7 @@ impl TranscodeManager {
                 storage_id: storage_id.clone(),
                 item_id: item_id.clone(),
                 user_id,
+                request_meta,
                 params: session_params,
                 playlist_path: playlist.clone(),
                 exit_tx: exit_tx.clone(),
@@ -821,6 +885,59 @@ impl TranscodeManager {
         }
     }
 
+    /// Resolve a generated HLS segment in memory using the opaque 32-hex
+    /// `storage_id` prefix, verifying user ownership, requested item/source
+    /// binding, and access epoch so steady-state segment fetches avoid PG.
+    pub async fn resolve_hls_segment_for_request(
+        &self,
+        requested_item_id: &str,
+        media_source_id: Option<&str>,
+        user_id: &str,
+        access_epoch: u64,
+        segment_name: &str,
+    ) -> AppResult<Option<PathBuf>> {
+        let Some((storage_id, _)) = segment_name.split_once('_') else {
+            return Ok(None);
+        };
+        if storage_id.len() != 32
+            || !storage_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || segment_name.contains(['/', '\\'])
+        {
+            return Ok(None);
+        }
+
+        let Some(output) = self.hls_outputs.get(storage_id) else {
+            return Ok(None);
+        };
+        let item_matches = output.request_meta.requested_item_id == requested_item_id
+            || output.item_id == requested_item_id;
+        let source_matches = match media_source_id {
+            Some(source) => output.request_meta.media_source_id.as_deref() == Some(source),
+            None => true,
+        };
+        if output.user_id != user_id
+            || output.request_meta.access_epoch != access_epoch
+            || !item_matches
+            || !source_matches
+        {
+            return Ok(None);
+        }
+        output
+            .last_access_unix
+            .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+        let path = output.output_dir.join(segment_name);
+        drop(output);
+
+        match tokio::fs::try_exists(&path).await {
+            Ok(true) => Ok(Some(path)),
+            Ok(false) => Ok(None),
+            Err(error) => Err(AppError::IoError(std::io::Error::new(
+                error.kind(),
+                format!("Cannot inspect HLS segment {}: {error}", path.display()),
+            ))),
+        }
+    }
+
     /// Stop the session and clean up its HLS outputs in one operation. Used
     /// for administrator cancellation where there is no device restriction.
     pub async fn cleanup_hls(&self, session_id: &str) {
@@ -1064,6 +1181,7 @@ mod tests {
             generation: Uuid::new_v4(),
             item_id: task.item_id.clone(),
             user_id: "user".into(),
+            request_meta: HlsRequestMetadata::default(),
             is_remux_only: true,
             output_dir: PathBuf::new(),
             last_access_unix: Arc::new(AtomicI64::new(0)),
@@ -1188,6 +1306,12 @@ mod tests {
                 generation: Uuid::new_v4(),
                 item_id: "item-a".into(),
                 user_id: "user-a".into(),
+                request_meta: HlsRequestMetadata {
+                    requested_item_id: "parent-a".into(),
+                    media_source_id: Some("mediasource_item-a".into()),
+                    access_epoch: 7,
+                    catalog_epoch: 3,
+                },
                 output_dir: output_dir.clone(),
                 last_access_unix: Arc::new(AtomicI64::new(0)),
                 completed_at_unix: Arc::new(AtomicI64::new(0)),
@@ -1201,7 +1325,47 @@ mod tests {
                 .resolve_hls_segment("item-a", "user-a", &segment_name)
                 .await
                 .unwrap(),
+            Some(segment_path.clone())
+        );
+        assert_eq!(
+            manager
+                .resolve_hls_segment_for_request(
+                    "parent-a",
+                    Some("mediasource_item-a"),
+                    "user-a",
+                    7,
+                    &segment_name,
+                )
+                .await
+                .unwrap(),
             Some(segment_path)
+        );
+        // Mismatched media source or advanced access epoch must miss the memory fast path.
+        assert!(
+            manager
+                .resolve_hls_segment_for_request(
+                    "parent-a",
+                    Some("mediasource_other"),
+                    "user-a",
+                    7,
+                    &segment_name,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            manager
+                .resolve_hls_segment_for_request(
+                    "parent-a",
+                    Some("mediasource_item-a"),
+                    "user-a",
+                    8,
+                    &segment_name,
+                )
+                .await
+                .unwrap()
+                .is_none()
         );
         assert!(
             manager
@@ -1244,6 +1408,12 @@ mod tests {
             ..Default::default()
         };
         let manager = TranscodeManager::new("/definitely-not-started", &root);
+        let request_meta = HlsRequestMetadata {
+            requested_item_id: "item-a".into(),
+            media_source_id: Some("mediasource_item-a".into()),
+            access_epoch: 2,
+            catalog_epoch: 5,
+        };
         manager.hls_outputs.insert(
             storage_id.clone(),
             HlsOutputInfo {
@@ -1252,6 +1422,7 @@ mod tests {
                 generation: Uuid::new_v4(),
                 item_id: "item-a".into(),
                 user_id: "user-a".into(),
+                request_meta: request_meta.clone(),
                 output_dir,
                 last_access_unix: Arc::new(AtomicI64::new(0)),
                 completed_at_unix: Arc::new(AtomicI64::new(0)),
@@ -1266,10 +1437,48 @@ mod tests {
                 storage_id,
                 item_id: "item-a".into(),
                 user_id: "user-a".into(),
+                request_meta: request_meta.clone(),
                 params: params.clone(),
                 playlist_path: playlist_path.clone(),
                 exit_tx,
             },
+        );
+
+        // Memory-only reuse matches even without DB-derived input/source_video_codec.
+        let candidate = TranscodeParams {
+            input: String::new(),
+            video_codec: Some("h264".into()),
+            container: "hls".into(),
+            hls_segment_duration: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            manager
+                .try_reuse_hls_session("session-a", "device-a", "user-a", &request_meta, &candidate)
+                .unwrap()
+                .playlist_path,
+            playlist_path
+        );
+        // Any epoch change or bitrate change must miss memory reuse.
+        let mut stale_meta = request_meta.clone();
+        stale_meta.access_epoch += 1;
+        assert!(
+            manager
+                .try_reuse_hls_session("session-a", "device-a", "user-a", &stale_meta, &candidate)
+                .is_none()
+        );
+        let mut changed_params = candidate.clone();
+        changed_params.video_bitrate = Some(2000);
+        assert!(
+            manager
+                .try_reuse_hls_session(
+                    "session-a",
+                    "device-a",
+                    "user-a",
+                    &request_meta,
+                    &changed_params,
+                )
+                .is_none()
         );
 
         assert_eq!(
@@ -1280,6 +1489,7 @@ mod tests {
                     "device-a".into(),
                     "item-a".into(),
                     "user-a".into(),
+                    request_meta,
                 )
                 .await
                 .unwrap()
@@ -1322,6 +1532,7 @@ mod tests {
                 generation: Uuid::new_v4(),
                 item_id: "item-a".into(),
                 user_id: "user-a".into(),
+                request_meta: HlsRequestMetadata::default(),
                 output_dir: output_dir.clone(),
                 last_access_unix: Arc::new(AtomicI64::new(1)),
                 completed_at_unix: Arc::new(AtomicI64::new(1)),
@@ -1359,6 +1570,7 @@ mod tests {
                 generation,
                 item_id: "item-a".into(),
                 user_id: "user-a".into(),
+                request_meta: HlsRequestMetadata::default(),
                 output_dir,
                 last_access_unix: Arc::new(AtomicI64::new(1)),
                 completed_at_unix: Arc::new(AtomicI64::new(0)),
@@ -1374,6 +1586,7 @@ mod tests {
                 storage_id: storage_id.clone(),
                 item_id: "item-a".into(),
                 user_id: "user-a".into(),
+                request_meta: HlsRequestMetadata::default(),
                 params: TranscodeParams::default(),
                 playlist_path: root.join("playlist.m3u8"),
                 exit_tx,
@@ -1426,6 +1639,7 @@ mod tests {
                 device.into(),
                 "item".into(),
                 "user".into(),
+                HlsRequestMetadata::default(),
             )
             .await
             .unwrap();
@@ -1513,6 +1727,7 @@ mod tests {
             generation,
             item_id: "test-item".into(),
             user_id: "test-user".into(),
+            request_meta: HlsRequestMetadata::default(),
             is_remux_only: false,
             output_dir: root.join(id),
             last_access_unix: Arc::new(AtomicI64::new(1)),
@@ -1541,6 +1756,7 @@ mod tests {
                     storage_id: "new".into(),
                     item_id: "test-item".into(),
                     user_id: "test-user".into(),
+                    request_meta: HlsRequestMetadata::default(),
                     params: TranscodeParams::default(),
                     playlist_path: root.join("new/playlist.m3u8"),
                     exit_tx: watch::channel(false).0,
@@ -1681,6 +1897,7 @@ mod tests {
                 generation: Uuid::new_v4(),
                 item_id: "item-1".into(),
                 user_id: "user-1".into(),
+                request_meta: HlsRequestMetadata::default(),
                 output_dir: dir_a.clone(),
                 last_access_unix: Arc::new(AtomicI64::new(0)),
                 completed_at_unix: Arc::new(AtomicI64::new(1)),
@@ -1696,6 +1913,7 @@ mod tests {
                 generation: Uuid::new_v4(),
                 item_id: "item-2".into(),
                 user_id: "user-2".into(),
+                request_meta: HlsRequestMetadata::default(),
                 output_dir: dir_b.clone(),
                 last_access_unix: Arc::new(AtomicI64::new(0)),
                 completed_at_unix: Arc::new(AtomicI64::new(1)),

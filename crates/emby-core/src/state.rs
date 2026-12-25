@@ -280,6 +280,8 @@ pub fn non_empty_config_value(value: Option<String>) -> Option<String> {
 pub struct SessionCache {
     pub session_id: String,
     pub user_id: Uuid,
+    #[serde(default)]
+    pub user_name: Option<String>,
     pub device_id: String,
     pub is_admin: bool,
     pub is_api_key: bool,
@@ -1085,6 +1087,7 @@ impl AppState {
         self.device_disabled.clear();
         self.user_policies.clear();
         self.media_resource_kinds.clear();
+        self.runtime_config.write().await.client_network = None;
         self.clear_local_visible_library_ids();
         self.clear_local_media_read_cache();
         // The full prefix sweep also removes the Redis invalidation indexes.
@@ -1092,6 +1095,26 @@ impl AppState {
             redis.delete_all_prefixed_critical().await?;
         }
         Ok(())
+    }
+
+    /// Update cached username for a user's active sessions without disconnecting
+    /// live WebSockets; when Redis is configured, evict shared session entries
+    /// so sibling instances reload the new username cleanly.
+    pub async fn refresh_cached_user_name(&self, user_id: Uuid, user_name: &str) {
+        let mut matched_tokens = Vec::new();
+        for mut entry in self.sessions.iter_mut() {
+            if entry.value().user_id == user_id {
+                entry.value_mut().user_name = Some(user_name.to_owned());
+                matched_tokens.push(entry.key().clone());
+            }
+        }
+        if let Some(redis) = &self.redis {
+            for token in matched_tokens {
+                self.session_local_expiry.remove(&token);
+            }
+            let index_key = user_session_index_key(user_id);
+            let _ = redis.delete_indexed_members_critical(&index_key, &[]).await;
+        }
     }
 
     pub async fn remove_cached_device_sessions(&self, device_id: &str) {
@@ -1706,6 +1729,7 @@ mod tests {
                 SessionCache {
                     session_id: token.clone(),
                     user_id: Uuid::nil(),
+                    user_name: None,
                     device_id: "device".into(),
                     is_admin: false,
                     is_api_key: false,
@@ -1721,6 +1745,7 @@ mod tests {
             SessionCache {
                 session_id: "fresh".into(),
                 user_id: Uuid::nil(),
+                user_name: None,
                 device_id: "device".into(),
                 is_admin: false,
                 is_api_key: false,

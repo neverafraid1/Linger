@@ -1823,6 +1823,7 @@ mod tests {
     fn invalid_browse_user_id_matches_emby_plain_text_error() {
         let auth = AuthenticatedUser {
             user_id: Uuid::nil(),
+            user_name: None,
             is_admin: true,
             is_api_key: true,
             device_id: String::new(),

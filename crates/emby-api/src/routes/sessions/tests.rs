@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 fn test_auth(user_id: Uuid, is_admin: bool) -> AuthenticatedUser {
     AuthenticatedUser {
         user_id,
+        user_name: None,
         is_admin,
         is_api_key: false,
         device_id: "test-device".into(),

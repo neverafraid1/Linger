@@ -756,6 +756,7 @@ mod tests {
         let own_id = Uuid::new_v4();
         let auth = AuthenticatedUser {
             user_id: own_id,
+            user_name: None,
             is_admin: false,
             is_api_key: false,
             device_id: String::new(),

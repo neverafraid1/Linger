@@ -400,6 +400,7 @@ async fn complete_user_authentication(
             emby_core::state::SessionCache {
                 session_id: session_id.clone(),
                 user_id: row.id,
+                user_name: Some(row.name.clone()),
                 device_id: device.device_id.clone(),
                 is_admin,
                 is_api_key: false,

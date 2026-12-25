@@ -382,6 +382,7 @@ mod tests {
     fn unbound_api_key_display_preferences_allow_empty_user_id() {
         let auth = AuthenticatedUser {
             user_id: Uuid::nil(),
+            user_name: None,
             is_admin: true,
             is_api_key: true,
             device_id: "test".into(),

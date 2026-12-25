@@ -27,6 +27,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser {
     pub user_id: uuid::Uuid,
+    pub user_name: Option<String>,
     pub is_admin: bool,
     pub is_api_key: bool,
     pub device_id: String,
@@ -480,6 +481,7 @@ pub async fn auth_middleware(
             if is_image_request_without_auth_allowed(&req) {
                 req.extensions_mut().insert(AuthenticatedUser {
                     user_id: uuid::Uuid::nil(),
+                    user_name: None,
                     is_admin: false,
                     is_api_key: false,
                     device_id: "anonymous-image-request".into(),
@@ -502,6 +504,7 @@ pub async fn auth_middleware(
         (
             s.session_id.clone(),
             s.user_id,
+            s.user_name.clone(),
             s.is_admin,
             s.is_api_key,
             s.device_id.clone(),
@@ -509,7 +512,16 @@ pub async fn auth_middleware(
         )
     });
 
-    if let Some((session_id, user_id, is_admin, is_api_key, device_id, cached_client)) = cached {
+    if let Some((
+        session_id,
+        user_id,
+        cached_user_name,
+        is_admin,
+        is_api_key,
+        device_id,
+        cached_client,
+    )) = cached
+    {
         // An API key may be reused across multiple caller DeviceIds. Only take
         // the cached fast path when the request's explicit DeviceId matches the
         // validated device (or is omitted); otherwise fall through to the full
@@ -532,6 +544,7 @@ pub async fn auth_middleware(
 
             req.extensions_mut().insert(AuthenticatedUser {
                 user_id,
+                user_name: cached_user_name,
                 is_admin,
                 is_api_key,
                 device_id,
@@ -657,12 +670,14 @@ async fn authenticate_api_key(
         return error.into_response();
     }
 
+    let user_name_owned = user_name.map(str::to_owned);
     state
         .cache_session(
             token.clone(),
             emby_core::state::SessionCache {
                 session_id: session_id.clone(),
                 user_id,
+                user_name: user_name_owned.clone(),
                 device_id: request_device.device_id.clone(),
                 is_admin,
                 is_api_key: true,
@@ -674,6 +689,7 @@ async fn authenticate_api_key(
 
     req.extensions_mut().insert(AuthenticatedUser {
         user_id,
+        user_name: user_name_owned,
         is_admin,
         is_api_key: true,
         device_id: request_device.device_id,
@@ -741,6 +757,7 @@ async fn authenticate_stored_session(
         })
         .unwrap_or(false);
 
+    let user_name_owned = user_row.as_ref().map(|row| row.name.clone());
     // Cache the session
     state
         .cache_session(
@@ -748,6 +765,7 @@ async fn authenticate_stored_session(
             emby_core::state::SessionCache {
                 session_id: session_row.id.clone(),
                 user_id: session_user_id,
+                user_name: user_name_owned.clone(),
                 device_id: session_row.device_id.clone(),
                 is_admin,
                 is_api_key: false,
@@ -790,6 +808,7 @@ async fn authenticate_stored_session(
     }
     req.extensions_mut().insert(AuthenticatedUser {
         user_id: session_user_id,
+        user_name: user_name_owned,
         is_admin,
         is_api_key: false,
         device_id: session_row.device_id,
