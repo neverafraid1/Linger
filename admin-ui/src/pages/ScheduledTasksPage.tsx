@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { usePendingIds } from '../lib/usePendingIds'
 import { Clock3, LoaderCircle, Play, Plus, Settings2, Square } from 'lucide-react'
 import { api, type ScheduledTask } from '../api'
@@ -9,6 +9,7 @@ import { Field, Input } from '../components/ui/input'
 import { AlertBanner, Badge, Card, LoadingState, PageHeader } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { formatElapsedDuration, formatRelativeTime } from '../lib/format'
+import { createSingleFlightPoller } from '../lib/singleFlightPoller'
 import { useCachedList } from '../lib/useCachedList'
 import { cn } from '../lib/utils'
 import {
@@ -106,37 +107,26 @@ export default function ScheduledTasksPage() {
   }
 
   const hasRunningTasks = tasks.some(t => t.State === 'Running' || t.State === 'Cancelling')
+  const loadRef = useRef(load)
+  loadRef.current = load
+
+  const poller = useMemo(
+    () =>
+      createSingleFlightPoller(async isInitial => {
+        if (isInitial) return
+        await loadRef.current({ silent: true })
+      }, 2000),
+    [],
+  )
 
   useEffect(() => {
-    if (!hasRunningTasks) return
-    let disposed = false
-    let timer: number | undefined
-    const schedule = () => {
-      if (disposed) return
-      timer = window.setTimeout(() => void refresh(), 2000)
-    }
-    const refresh = async () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        schedule()
-        return
-      }
-      await load({ silent: true })
-      schedule()
-    }
-    const onVisibilityChange = () => {
-      if (!disposed && typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        if (timer !== undefined) window.clearTimeout(timer)
-        void refresh()
-      }
-    }
-    schedule()
-    document.addEventListener('visibilitychange', onVisibilityChange)
-    return () => {
-      disposed = true
-      if (timer !== undefined) window.clearTimeout(timer)
-      document.removeEventListener('visibilitychange', onVisibilityChange)
-    }
-  }, [hasRunningTasks, load])
+    poller.start()
+    return () => poller.stop()
+  }, [poller])
+
+  useEffect(() => {
+    poller.setPolling(hasRunningTasks)
+  }, [poller, hasRunningTasks])
 
   const categories = [...new Set(tasks.map(t => t.Category || '其他'))].sort()
 

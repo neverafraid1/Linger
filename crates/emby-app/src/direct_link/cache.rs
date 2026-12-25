@@ -17,7 +17,6 @@ pub(super) fn clamped_ttl(config: &DirectLinkConfig, ttl: Option<u64>) -> u64 {
         .min(config.max_cache_ttl_seconds)
 }
 
-#[allow(dead_code)]
 pub(super) fn fallback_negative_ttl(config: &DirectLinkConfig) -> Duration {
     if config.max_cache_ttl_seconds == 0 {
         return Duration::ZERO;
@@ -106,7 +105,6 @@ impl CacheState {
             .retain(|_, entry| entry.expires_at > now);
     }
 
-    #[allow(dead_code)]
     fn clear(&mut self) {
         self.entries.clear();
         self.negative_entries.clear();
@@ -138,7 +136,6 @@ impl CacheState {
         }
     }
 
-    #[allow(dead_code)]
     fn insert_negative(
         &mut self,
         key: CacheKey,
@@ -171,13 +168,14 @@ impl CacheState {
         }
     }
 
-    #[allow(dead_code)]
     fn insert_fallback(&mut self, key: CacheKey, config: &DirectLinkConfig, now: Instant) {
+        if !config.allow_fallback {
+            return;
+        }
         let ttl = fallback_negative_ttl(config);
         self.insert_negative(key, Ok(None), ttl, now);
     }
 
-    #[allow(dead_code)]
     fn record_transient_failure(
         &mut self,
         key: CacheKey,
@@ -224,24 +222,8 @@ impl Cache {
         state.entries.len()
     }
 
-    #[allow(dead_code)]
     pub(super) fn clear(&self) {
         lock_unpoisoned(&self.state).clear();
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn record_transient_failure(
-        &self,
-        key: CacheKey,
-        allow_fallback: bool,
-        message: String,
-    ) {
-        lock_unpoisoned(&self.state).record_transient_failure(
-            key,
-            allow_fallback,
-            message,
-            Instant::now(),
-        );
     }
 
     // Cache lookup and leader election share one critical section. A completed
@@ -263,6 +245,7 @@ impl Cache {
         })
     }
 
+    #[cfg(test)]
     pub(super) async fn resolve(
         &self,
         key: CacheKey,
@@ -292,7 +275,6 @@ impl Cache {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) async fn resolve_with_config(
         &self,
         key: CacheKey,

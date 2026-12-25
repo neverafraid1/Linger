@@ -358,14 +358,31 @@ const AV_PROFILE_H264_HIGH_444_PREDICTIVE: std::ffi::c_int = 244;
 const AV_PROFILE_HEVC_MAIN: std::ffi::c_int = 1;
 const AV_PROFILE_HEVC_MAIN_10: std::ffi::c_int = 2;
 
+const AAC_CODEC_ID_RAW: std::ffi::c_int =
+    ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_AAC as std::ffi::c_int;
+const DTS_CODEC_ID_RAW: std::ffi::c_int =
+    ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_DTS as std::ffi::c_int;
+const H264_CODEC_ID_RAW: std::ffi::c_int =
+    ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_H264 as std::ffi::c_int;
+const HEVC_CODEC_ID_RAW: std::ffi::c_int =
+    ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_HEVC as std::ffi::c_int;
+const NONE_CODEC_ID_RAW: std::ffi::c_int =
+    ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_NONE as std::ffi::c_int;
+
+#[cfg(test)]
 fn audio_profile_name(
     codec_id: ffmpeg_sys_next::AVCodecID,
     profile: std::ffi::c_int,
 ) -> Option<&'static str> {
-    use ffmpeg_sys_next::AVCodecID;
+    audio_profile_name_raw(codec_id as std::ffi::c_int, profile)
+}
 
+fn audio_profile_name_raw(
+    codec_id: std::ffi::c_int,
+    profile: std::ffi::c_int,
+) -> Option<&'static str> {
     match codec_id {
-        AVCodecID::AV_CODEC_ID_AAC => match profile {
+        AAC_CODEC_ID_RAW => match profile {
             AV_PROFILE_AAC_MAIN => Some("Main"),
             AV_PROFILE_AAC_LOW => Some("LC"),
             AV_PROFILE_AAC_SSR => Some("SSR"),
@@ -378,7 +395,7 @@ fn audio_profile_name(
             AV_PROFILE_MPEG2_AAC_HE => Some("MPEG-2 HE-AAC"),
             _ => None,
         },
-        AVCodecID::AV_CODEC_ID_DTS => match profile {
+        DTS_CODEC_ID_RAW => match profile {
             AV_PROFILE_DTS_HD_MA => Some("DTS-HD MA"),
             AV_PROFILE_DTS_HD_MA_X | AV_PROFILE_DTS_HD_MA_IMAX => Some("DTS:X"),
             AV_PROFILE_DTS_HD_HRA => Some("DTS-HD HRA"),
@@ -392,8 +409,8 @@ fn audio_profile_name(
     }
 }
 
-fn audio_bit_depth(codec_id: ffmpeg_sys_next::AVCodecID, profile: std::ffi::c_int) -> Option<i32> {
-    if codec_id == ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_DTS
+fn audio_bit_depth_raw(codec_id: std::ffi::c_int, profile: std::ffi::c_int) -> Option<i32> {
+    if codec_id == DTS_CODEC_ID_RAW
         && matches!(
             profile,
             AV_PROFILE_DTS_HD_MA | AV_PROFILE_DTS_HD_MA_X | AV_PROFILE_DTS_HD_MA_IMAX
@@ -405,14 +422,12 @@ fn audio_bit_depth(codec_id: ffmpeg_sys_next::AVCodecID, profile: std::ffi::c_in
     }
 }
 
-fn video_profile_name(
-    codec_id: ffmpeg_sys_next::AVCodecID,
+fn video_profile_name_raw(
+    codec_id: std::ffi::c_int,
     profile: std::ffi::c_int,
 ) -> Option<&'static str> {
-    use ffmpeg_sys_next::AVCodecID;
-
     match codec_id {
-        AVCodecID::AV_CODEC_ID_H264 => match profile {
+        H264_CODEC_ID_RAW => match profile {
             AV_PROFILE_H264_BASELINE => Some("Baseline"),
             AV_PROFILE_H264_CONSTRAINED_BASELINE => Some("Constrained Baseline"),
             AV_PROFILE_H264_MAIN => Some("Main"),
@@ -424,7 +439,7 @@ fn video_profile_name(
             }
             _ => None,
         },
-        AVCodecID::AV_CODEC_ID_HEVC => match profile {
+        HEVC_CODEC_ID_RAW => match profile {
             AV_PROFILE_HEVC_MAIN => Some("Main"),
             AV_PROFILE_HEVC_MAIN_10 => Some("Main 10"),
             _ => None,
@@ -483,6 +498,22 @@ fn pixel_format_bit_depth(pix_fmt: std::ffi::c_int) -> Option<i32> {
     }
 }
 
+/// Read a C `enum` field through a raw pointer as `c_int` without materializing
+/// a Rust `enum` value or `&AVCodecParameters` reference (corrupt container VUI
+/// bytes such as H.273 8-bit color codes 0..=255 can exceed `ffmpeg-sys-next`
+/// enum variants).
+unsafe fn read_c_enum_as_int<T>(field_ptr: *const T) -> std::ffi::c_int {
+    const {
+        assert!(
+            std::mem::size_of::<T>() == std::mem::size_of::<std::ffi::c_int>(),
+            "FFmpeg C enum size must match c_int"
+        );
+    }
+    // SAFETY: Caller passes the address of a 4-byte C enum field inside a valid
+    // FFmpeg struct; reading as `c_int` avoids Rust enum discriminant UB.
+    unsafe { field_ptr.cast::<std::ffi::c_int>().read_unaligned() }
+}
+
 unsafe fn known_color_label(ptr: *const std::ffi::c_char) -> Option<String> {
     if ptr.is_null() {
         return None;
@@ -496,36 +527,75 @@ unsafe fn known_color_label(ptr: *const std::ffi::c_char) -> Option<String> {
     .then(|| name.to_string())
 }
 
-fn populate_video_stream_params(ms: &mut MediaStream, params: &ffmpeg_sys_next::AVCodecParameters) {
-    ms.width = (params.width > 0).then_some(params.width);
-    ms.height = (params.height > 0).then_some(params.height);
-    ms.profile = video_profile_name(params.codec_id, params.profile).map(str::to_string);
-    ms.level = codec_level(params.level);
-    ms.bit_depth = pixel_format_bit_depth(params.format)
-        .or_else(|| (params.bits_per_raw_sample > 0).then_some(params.bits_per_raw_sample));
-    // SAFETY: `av_color_*_name` functions read static lookup tables and return
-    // either NULL or static NUL-terminated strings for any enum integer value.
+unsafe fn populate_video_stream_params(
+    ms: &mut MediaStream,
+    params: *const ffmpeg_sys_next::AVCodecParameters,
+) {
+    if params.is_null() {
+        return;
+    }
+    unsafe extern "C" {
+        #[link_name = "av_color_transfer_name"]
+        fn av_color_transfer_name_raw(color_trc: std::ffi::c_int) -> *const std::ffi::c_char;
+        #[link_name = "av_color_primaries_name"]
+        fn av_color_primaries_name_raw(primaries: std::ffi::c_int) -> *const std::ffi::c_char;
+        #[link_name = "av_color_space_name"]
+        fn av_color_space_name_raw(space: std::ffi::c_int) -> *const std::ffi::c_char;
+        #[link_name = "av_color_range_name"]
+        fn av_color_range_name_raw(range: std::ffi::c_int) -> *const std::ffi::c_char;
+    }
+    // SAFETY: `params` is a valid non-null `AVCodecParameters` pointer. All C enum
+    // fields are read as raw `c_int` via `addr_of!` without creating `&AVCodecParameters`,
+    // and FFmpeg's `av_color_*_name` functions bounds-check `(unsigned)val < NB`.
     unsafe {
-        ms.color_transfer =
-            known_color_label(ffmpeg_sys_next::av_color_transfer_name(params.color_trc));
-        ms.color_primaries = known_color_label(ffmpeg_sys_next::av_color_primaries_name(
-            params.color_primaries,
-        ));
-        ms.color_space =
-            known_color_label(ffmpeg_sys_next::av_color_space_name(params.color_space));
-        ms.color_range =
-            known_color_label(ffmpeg_sys_next::av_color_range_name(params.color_range));
+        let width = (*params).width;
+        let height = (*params).height;
+        let codec_id = read_c_enum_as_int(std::ptr::addr_of!((*params).codec_id));
+        let profile = (*params).profile;
+        let level = (*params).level;
+        let format = (*params).format;
+        let bits_per_raw_sample = (*params).bits_per_raw_sample;
+        let color_trc = read_c_enum_as_int(std::ptr::addr_of!((*params).color_trc));
+        let color_primaries = read_c_enum_as_int(std::ptr::addr_of!((*params).color_primaries));
+        let color_space = read_c_enum_as_int(std::ptr::addr_of!((*params).color_space));
+        let color_range = read_c_enum_as_int(std::ptr::addr_of!((*params).color_range));
+
+        ms.width = (width > 0).then_some(width);
+        ms.height = (height > 0).then_some(height);
+        ms.profile = video_profile_name_raw(codec_id, profile).map(str::to_string);
+        ms.level = codec_level(level);
+        ms.bit_depth = pixel_format_bit_depth(format)
+            .or_else(|| (bits_per_raw_sample > 0).then_some(bits_per_raw_sample));
+        ms.color_transfer = known_color_label(av_color_transfer_name_raw(color_trc));
+        ms.color_primaries = known_color_label(av_color_primaries_name_raw(color_primaries));
+        ms.color_space = known_color_label(av_color_space_name_raw(color_space));
+        ms.color_range = known_color_label(av_color_range_name_raw(color_range));
     }
 }
 
-fn populate_audio_stream_params(ms: &mut MediaStream, params: &ffmpeg_sys_next::AVCodecParameters) {
-    let nb_channels = params.ch_layout.nb_channels;
-    ms.channels = (nb_channels > 0).then_some(nb_channels);
-    ms.sample_rate = (params.sample_rate > 0).then_some(params.sample_rate);
-    ms.channel_layout = channel_layout_label(ms.channels);
-    ms.profile = audio_profile_name(params.codec_id, params.profile).map(str::to_string);
-    ms.bit_depth = audio_bit_depth(params.codec_id, params.profile)
-        .or_else(|| (params.bits_per_raw_sample > 0).then_some(params.bits_per_raw_sample));
+unsafe fn populate_audio_stream_params(
+    ms: &mut MediaStream,
+    params: *const ffmpeg_sys_next::AVCodecParameters,
+) {
+    if params.is_null() {
+        return;
+    }
+    // SAFETY: `params` is a valid non-null `AVCodecParameters` pointer; `codec_id`
+    // is read as raw `c_int` without forming `&AVCodecParameters`.
+    unsafe {
+        let nb_channels = (*params).ch_layout.nb_channels;
+        let sample_rate = (*params).sample_rate;
+        let codec_id = read_c_enum_as_int(std::ptr::addr_of!((*params).codec_id));
+        let profile = (*params).profile;
+        let bits_per_raw_sample = (*params).bits_per_raw_sample;
+
+        ms.channels = (nb_channels > 0).then_some(nb_channels);
+        ms.sample_rate = (sample_rate > 0).then_some(sample_rate);
+        ms.channel_layout = channel_layout_label(ms.channels);
+        ms.profile = audio_profile_name_raw(codec_id, profile).map(str::to_string);
+        ms.bit_depth = audio_bit_depth_raw(codec_id, profile)
+            .or_else(|| (bits_per_raw_sample > 0).then_some(bits_per_raw_sample));
+    }
 }
 
 fn estimate_bitrate_from_size_and_ticks(size_bytes: i64, run_time_ticks: i64) -> Option<i32> {
@@ -783,13 +853,18 @@ fn ensure_ffmpeg_network_initialized(error_path: &str) -> AppResult<()> {
     })
 }
 
-fn codec_name_for_id(codec_id: ffmpeg_sys_next::AVCodecID) -> Option<String> {
-    if codec_id == ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_NONE {
+fn codec_name_for_raw_id(codec_id: std::ffi::c_int) -> Option<String> {
+    if codec_id == NONE_CODEC_ID_RAW || codec_id < 0 {
         return None;
     }
-    // SAFETY: `avcodec_get_name` performs a static descriptor lookup without opening a decoder.
+    unsafe extern "C" {
+        #[link_name = "avcodec_get_name"]
+        fn avcodec_get_name_raw(id: std::ffi::c_int) -> *const std::ffi::c_char;
+    }
+    // SAFETY: `avcodec_get_name` performs a static descriptor lookup and returns
+    // `"unknown_codec"` for unrecognized integer IDs without opening a decoder.
     let raw = unsafe {
-        let ptr = ffmpeg_sys_next::avcodec_get_name(codec_id);
+        let ptr = avcodec_get_name_raw(codec_id);
         if ptr.is_null() {
             return None;
         }
@@ -879,16 +954,32 @@ fn probe_sync_with_timeout(
                 (*stream_ptr).r_frame_rate,
             )
         };
-        let Some(codecpar) = (unsafe { codecpar_ptr.as_ref() }) else {
+        if codecpar_ptr.is_null() {
             continue;
+        }
+        // SAFETY: `codecpar_ptr` belongs to `stream_ptr`; reading enum fields as
+        // raw `c_int` avoids Rust enum validity UB on corrupt container headers.
+        let (codec_type_raw, codec_id_raw) = unsafe {
+            (
+                read_c_enum_as_int(std::ptr::addr_of!((*codecpar_ptr).codec_type)),
+                read_c_enum_as_int(std::ptr::addr_of!((*codecpar_ptr).codec_id)),
+            )
         };
 
-        let stream_type = match codecpar.codec_type {
-            AVMediaType::AVMEDIA_TYPE_VIDEO => MediaStreamType::Video,
-            AVMediaType::AVMEDIA_TYPE_AUDIO => MediaStreamType::Audio,
-            AVMediaType::AVMEDIA_TYPE_SUBTITLE => MediaStreamType::Subtitle,
-            AVMediaType::AVMEDIA_TYPE_ATTACHMENT => MediaStreamType::Attachment,
-            AVMediaType::AVMEDIA_TYPE_DATA => MediaStreamType::Data,
+        const VIDEO_TYPE: std::ffi::c_int = AVMediaType::AVMEDIA_TYPE_VIDEO as std::ffi::c_int;
+        const AUDIO_TYPE: std::ffi::c_int = AVMediaType::AVMEDIA_TYPE_AUDIO as std::ffi::c_int;
+        const SUBTITLE_TYPE: std::ffi::c_int =
+            AVMediaType::AVMEDIA_TYPE_SUBTITLE as std::ffi::c_int;
+        const ATTACHMENT_TYPE: std::ffi::c_int =
+            AVMediaType::AVMEDIA_TYPE_ATTACHMENT as std::ffi::c_int;
+        const DATA_TYPE: std::ffi::c_int = AVMediaType::AVMEDIA_TYPE_DATA as std::ffi::c_int;
+
+        let stream_type = match codec_type_raw {
+            VIDEO_TYPE => MediaStreamType::Video,
+            AUDIO_TYPE => MediaStreamType::Audio,
+            SUBTITLE_TYPE => MediaStreamType::Subtitle,
+            ATTACHMENT_TYPE => MediaStreamType::Attachment,
+            DATA_TYPE => MediaStreamType::Data,
             _ => MediaStreamType::Unknown,
         };
 
@@ -904,7 +995,7 @@ fn probe_sync_with_timeout(
         let mut ms = MediaStream {
             index: stream_idx as i32,
             stream_type: Some(stream_type.clone()),
-            codec: codec_name_for_id(codecpar.codec_id),
+            codec: codec_name_for_raw_id(codec_id_raw),
             is_default: (disposition & default_flag) != 0,
             is_forced: (disposition & forced_flag) != 0,
             ..Default::default()
@@ -912,7 +1003,8 @@ fn probe_sync_with_timeout(
 
         match stream_type {
             MediaStreamType::Video => {
-                populate_video_stream_params(&mut ms, codecpar);
+                // SAFETY: `codecpar_ptr` is non-null and owned by `stream_ptr`.
+                unsafe { populate_video_stream_params(&mut ms, codecpar_ptr) };
                 ms.average_frame_rate = rational_frame_rate(avg_rate);
                 ms.real_frame_rate = rational_frame_rate(r_rate);
 
@@ -929,7 +1021,8 @@ fn probe_sync_with_timeout(
                 apply_video_range_classification(&mut ms, detected_dv);
             }
             MediaStreamType::Audio => {
-                populate_audio_stream_params(&mut ms, codecpar);
+                // SAFETY: `codecpar_ptr` is non-null and owned by `stream_ptr`.
+                unsafe { populate_audio_stream_params(&mut ms, codecpar_ptr) };
             }
             MediaStreamType::Subtitle => {
                 set_embedded_subtitle_delivery(&mut ms);
@@ -2298,7 +2391,7 @@ mod tests {
             (*p).color_range = ffi::AVColorRange::AVCOL_RANGE_MPEG;
         }
         let mut ms = MediaStream::default();
-        populate_video_stream_params(&mut ms, unsafe { &*h264.as_ptr() });
+        unsafe { populate_video_stream_params(&mut ms, h264.as_ptr()) };
         assert_eq!(ms.width, Some(1920));
         assert_eq!(ms.height, Some(1080));
         assert_eq!(ms.profile.as_deref(), Some("High"));
@@ -2326,7 +2419,7 @@ mod tests {
             (*p).color_range = ffi::AVColorRange::AVCOL_RANGE_MPEG;
         }
         let mut hdr_ms = MediaStream::default();
-        populate_video_stream_params(&mut hdr_ms, unsafe { &*hevc.as_ptr() });
+        unsafe { populate_video_stream_params(&mut hdr_ms, hevc.as_ptr()) };
         apply_video_range_classification(&mut hdr_ms, None);
         assert_eq!(hdr_ms.width, Some(3840));
         assert_eq!(hdr_ms.height, Some(2160));
@@ -2359,7 +2452,7 @@ mod tests {
             (*p).color_range = ffi::AVColorRange::AVCOL_RANGE_UNSPECIFIED;
         }
         let mut unknown_ms = MediaStream::default();
-        populate_video_stream_params(&mut unknown_ms, unsafe { &*unknown.as_ptr() });
+        unsafe { populate_video_stream_params(&mut unknown_ms, unknown.as_ptr()) };
         assert_eq!(unknown_ms.width, None);
         assert_eq!(unknown_ms.height, None);
         assert_eq!(unknown_ms.level, None);
@@ -2370,6 +2463,41 @@ mod tests {
         assert_eq!(unknown_ms.color_range, None);
         assert_eq!(pixel_format_bit_depth(-1), None);
         assert_eq!(pixel_format_bit_depth(999_999), None);
+    }
+
+    #[test]
+    fn safely_handles_corrupt_vui_discriminants_and_dovi_side_data() {
+        use ffmpeg_sys_next as ffi;
+
+        // Corrupt container VUI bytes exceeding Rust enum discriminants
+        let mut corrupt_vui = OwnedCodecParameters::new();
+        unsafe {
+            let p = corrupt_vui.as_mut_ptr();
+            std::ptr::addr_of_mut!((*p).codec_id)
+                .cast::<std::ffi::c_int>()
+                .write(999_999);
+            std::ptr::addr_of_mut!((*p).color_trc)
+                .cast::<std::ffi::c_int>()
+                .write(250);
+            std::ptr::addr_of_mut!((*p).color_primaries)
+                .cast::<std::ffi::c_int>()
+                .write(251);
+            std::ptr::addr_of_mut!((*p).color_space)
+                .cast::<std::ffi::c_int>()
+                .write(252);
+            std::ptr::addr_of_mut!((*p).color_range)
+                .cast::<std::ffi::c_int>()
+                .write(-7);
+        }
+        let mut corrupt_ms = MediaStream::default();
+        unsafe { populate_video_stream_params(&mut corrupt_ms, corrupt_vui.as_ptr()) };
+        assert_eq!(corrupt_ms.profile, None);
+        assert_eq!(corrupt_ms.color_transfer, None);
+        assert_eq!(corrupt_ms.color_primaries, None);
+        assert_eq!(corrupt_ms.color_space, None);
+        assert_eq!(corrupt_ms.color_range, None);
+        assert_eq!(codec_name_for_raw_id(999_999), None);
+        assert_eq!(codec_name_for_raw_id(-1), None);
 
         // 4. Dolby Vision configuration record side data on AVCodecParameters
         let mut dovi_record = [1_u8, 0, 8, 6];
@@ -2406,7 +2534,7 @@ mod tests {
             (*p).bits_per_raw_sample = 0;
         }
         let mut aac_ms = MediaStream::default();
-        populate_audio_stream_params(&mut aac_ms, unsafe { &*aac.as_ptr() });
+        unsafe { populate_audio_stream_params(&mut aac_ms, aac.as_ptr()) };
         assert_eq!(aac_ms.channels, Some(2));
         assert_eq!(aac_ms.sample_rate, Some(48_000));
         assert_eq!(aac_ms.channel_layout.as_deref(), Some("stereo"));
@@ -2425,7 +2553,7 @@ mod tests {
             (*p).bits_per_raw_sample = 0;
         }
         let mut dts_ms = MediaStream::default();
-        populate_audio_stream_params(&mut dts_ms, unsafe { &*dts.as_ptr() });
+        unsafe { populate_audio_stream_params(&mut dts_ms, dts.as_ptr()) };
         assert_eq!(dts_ms.channels, Some(6));
         assert_eq!(dts_ms.sample_rate, Some(48_000));
         assert_eq!(dts_ms.channel_layout.as_deref(), Some("5.1"));
@@ -2443,7 +2571,7 @@ mod tests {
             (*p).bits_per_raw_sample = 24;
         }
         let mut flac_ms = MediaStream::default();
-        populate_audio_stream_params(&mut flac_ms, unsafe { &*flac.as_ptr() });
+        unsafe { populate_audio_stream_params(&mut flac_ms, flac.as_ptr()) };
         assert_eq!(flac_ms.channels, Some(8));
         assert_eq!(flac_ms.sample_rate, Some(96_000));
         assert_eq!(flac_ms.channel_layout.as_deref(), Some("7.1"));
@@ -2453,7 +2581,7 @@ mod tests {
         // 4. Zero/unknown channel count and sample rate yield None
         let empty = OwnedCodecParameters::new();
         let mut empty_ms = MediaStream::default();
-        populate_audio_stream_params(&mut empty_ms, unsafe { &*empty.as_ptr() });
+        unsafe { populate_audio_stream_params(&mut empty_ms, empty.as_ptr()) };
         assert_eq!(empty_ms.channels, None);
         assert_eq!(empty_ms.sample_rate, None);
         assert_eq!(empty_ms.channel_layout, None);

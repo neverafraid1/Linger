@@ -15,7 +15,8 @@ fn remote_image_lock_key(
     canonical_image_type: &str,
     index: Option<i32>,
 ) -> String {
-    format!("remote-image:{owner_type}:{owner_id}:{canonical_image_type}:{index:?}")
+    let effective_index = index.or_else(|| (canonical_image_type != "Backdrop").then_some(0));
+    format!("remote-image:{owner_type}:{owner_id}:{canonical_image_type}:{effective_index:?}")
 }
 
 async fn save_uploaded_image(
@@ -488,8 +489,11 @@ mod remote_tests {
             remote_image_lock_key("Entity", 42, &canonical_image_type("primary"), Some(0));
         let primary_b =
             remote_image_lock_key("Entity", 42, &canonical_image_type("PRIMARY"), Some(0));
+        let primary_none =
+            remote_image_lock_key("Entity", 42, &canonical_image_type("Primary"), None);
         assert_eq!(primary_a, "remote-image:Entity:42:Primary:Some(0)");
         assert_eq!(primary_a, primary_b);
+        assert_eq!(primary_a, primary_none);
 
         let backdrop_0 =
             remote_image_lock_key("Entity", 42, &canonical_image_type("backdrop"), Some(0));

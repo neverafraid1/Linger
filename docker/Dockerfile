@@ -61,7 +61,7 @@ RUN printf '%s\n' \
     '} CUDA_ARRAY3D_DESCRIPTOR;' \
     > /tmp/ff9_cuda_shim.h \
     && if [ ! -d /opt/ffmpeg/include ]; then \
-         ff_ver="$(LD_LIBRARY_PATH=/opt/ffmpeg/lib /opt/ffmpeg/bin/ffmpeg -version | sed -n '1s/^ffmpeg version \([^ ]*\).*/\1/p')" && \
+         ff_ver="$(grep -haoE 'FFmpeg version [0-9]+\.[0-9]+(\.[0-9]+)?' /opt/ffmpeg/lib/libavutil.so* | head -n 1 | awk '{print $3}')" && \
          test -n "$ff_ver" && \
          mkdir -p /tmp/ff-hdrs /opt/ffmpeg/include /opt/ffmpeg/lib/pkgconfig && \
          curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors \
@@ -254,6 +254,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libfontconfig1 \
     libfreetype6 \
     libfribidi0 \
+    libgnutls30t64 \
     liblcms2-2 \
     libmp3lame0 \
     libdrm2 \

@@ -125,13 +125,115 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
-fn operating_system_display_name() -> &'static str {
-    match std::env::consts::OS {
-        "linux" => "Unix",
-        "macos" => "MacOS",
-        "windows" => "Windows",
-        other => other,
+fn parse_os_release_field(raw: &str, key: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim() != key {
+            continue;
+        }
+        let mut value = v.trim();
+        if ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+            && value.len() >= 2
+        {
+            value = &value[1..value.len() - 1];
+        }
+        let unescaped = value.replace("\\\"", "\"").replace("\\\\", "\\");
+        let cleaned = unescaped.trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
     }
+    None
+}
+
+fn format_linux_os_display_name(
+    os_release: Option<&str>,
+    debian_version: Option<&str>,
+    kernel_release: Option<&str>,
+) -> String {
+    let distro = os_release.and_then(|raw| {
+        let mut pretty = parse_os_release_field(raw, "PRETTY_NAME").or_else(|| {
+            let name = parse_os_release_field(raw, "NAME")?;
+            match parse_os_release_field(raw, "VERSION")
+                .or_else(|| parse_os_release_field(raw, "VERSION_ID"))
+            {
+                Some(ver) => Some(format!("{name} {ver}")),
+                None => Some(name),
+            }
+        })?;
+
+        // Debian's PRETTY_NAME omits the point release (e.g. "13" instead of "13.8"),
+        // whereas DEBIAN_VERSION_FULL or /etc/debian_version carries the full version.
+        let full_ver = parse_os_release_field(raw, "DEBIAN_VERSION_FULL").or_else(|| {
+            debian_version
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                .map(str::to_string)
+        });
+        let major_ver = parse_os_release_field(raw, "VERSION_ID");
+        if let (Some(full), Some(major)) = (full_ver, major_ver)
+            && full != major
+            && full.starts_with(&format!("{major}."))
+        {
+            let target = format!(" {major} ");
+            if pretty.contains(&target) {
+                pretty = pretty.replacen(&target, &format!(" {full} "), 1);
+            } else if pretty.ends_with(&format!(" {major}")) {
+                let prefix_len = pretty.len() - major.len();
+                pretty.replace_range(prefix_len.., &full);
+            }
+        }
+        Some(pretty)
+    });
+
+    let kernel = kernel_release
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    match (kernel, distro) {
+        (Some(k), Some(d)) => format!("Linux {k} · {d}"),
+        (Some(k), None) => format!("Linux {k}"),
+        (None, Some(d)) if d.to_ascii_lowercase().contains("linux") => d,
+        (None, Some(d)) => format!("Linux · {d}"),
+        (None, None) => "Linux".to_string(),
+    }
+}
+
+async fn operating_system_display_name() -> &'static str {
+    static DISPLAY_NAME: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    DISPLAY_NAME
+        .get_or_init(|| async {
+            match std::env::consts::OS {
+                "linux" => {
+                    let os_release = match tokio::fs::read_to_string("/etc/os-release").await {
+                        Ok(content) => Some(content),
+                        Err(_) => tokio::fs::read_to_string("/usr/lib/os-release").await.ok(),
+                    };
+                    let debian_version =
+                        tokio::fs::read_to_string("/etc/debian_version").await.ok();
+                    let kernel_release = tokio::fs::read_to_string("/proc/sys/kernel/osrelease")
+                        .await
+                        .ok();
+                    format_linux_os_display_name(
+                        os_release.as_deref(),
+                        debian_version.as_deref(),
+                        kernel_release.as_deref(),
+                    )
+                }
+                "macos" => "MacOS".to_string(),
+                "windows" => "Windows".to_string(),
+                other => other.to_string(),
+            }
+        })
+        .await
+        .as_str()
 }
 
 fn operating_system_name() -> &'static str {
@@ -198,7 +300,7 @@ async fn build_system_info(state: &ApiState) -> Value {
     let wake_on_lan_info = collect_wake_on_lan_info().await;
     json!({
         "SystemUpdateLevel": "Release",
-        "OperatingSystemDisplayName": operating_system_display_name(),
+        "OperatingSystemDisplayName": operating_system_display_name().await,
         "HasPendingRestart": false,
         "IsShuttingDown": false,
         "HasImageEnhancers": false,
@@ -2477,5 +2579,46 @@ mod tests {
             .unwrap();
         assert_eq!(total_tail, 4);
         assert_eq!(tail, vec!["line-3".to_string()]);
+    }
+
+    #[test]
+    fn linux_os_display_name_includes_kernel_distro_and_point_release() {
+        use super::format_linux_os_display_name;
+        let trixie = r#"
+PRETTY_NAME="Debian GNU/Linux 13 (trixie)"
+NAME="Debian GNU/Linux"
+VERSION_ID="13"
+DEBIAN_VERSION_FULL=13.8
+ID=debian
+"#;
+        assert_eq!(
+            format_linux_os_display_name(Some(trixie), None, Some("6.18.15\n")),
+            "Linux 6.18.15 · Debian GNU/Linux 13.8 (trixie)"
+        );
+
+        let ubuntu = r#"
+PRETTY_NAME="Ubuntu 24.04.2 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+"#;
+        assert_eq!(
+            format_linux_os_display_name(Some(ubuntu), None, Some("6.8.0-51-generic")),
+            "Linux 6.8.0-51-generic · Ubuntu 24.04.2 LTS"
+        );
+
+        assert_eq!(
+            format_linux_os_display_name(None, None, Some("6.12.1")),
+            "Linux 6.12.1"
+        );
+        assert_eq!(format_linux_os_display_name(None, None, None), "Linux");
+    }
+
+    #[tokio::test]
+    async fn live_operating_system_display_name_is_never_unix() {
+        assert!(
+            !super::operating_system_display_name()
+                .await
+                .eq_ignore_ascii_case("Unix")
+        );
     }
 }

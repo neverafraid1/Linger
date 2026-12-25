@@ -37,8 +37,6 @@ const LOCAL_DEVICE_DISABLED_CACHE_LIMIT: usize = 16_384;
 const LOCAL_MEDIA_RESOURCE_KIND_CACHE_LIMIT: usize = 262_144;
 const RECENTLY_DELETED_PATH_TTL: Duration = Duration::from_secs(60);
 const RECENTLY_DELETED_PATH_LIMIT: usize = 4096;
-const RECENTLY_WRITTEN_PATH_TTL: Duration = Duration::from_secs(10);
-const RECENTLY_WRITTEN_PATH_LIMIT: usize = 16_384;
 const LOG_BROADCAST_CAPACITY: usize = 512;
 
 pub const TMDB_MIN_INTERVAL: Duration = Duration::from_millis(100);
@@ -95,25 +93,32 @@ impl LocalItemDetailCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
         key: String,
         value: LocalItemDetailCacheValue,
         ttl: Duration,
         epoch: u64,
+        expected_user_epoch: Option<u64>,
         user_epochs: &DashMap<Uuid, u64>,
         limit: usize,
     ) {
+        let (user, item) = item_detail_scopes(&key);
+        let user_epoch = user
+            .and_then(|id| user_epochs.get(&id).map(|v| *v))
+            .unwrap_or(0);
+        if let Some(expected_u) = expected_user_epoch
+            && user_epoch != expected_u
+        {
+            return;
+        }
         let key: Arc<str> = key.into();
         if let Some(old) = self.entries.remove(&key) {
             self.expiry.remove(&(old.expires_at, key.clone()));
             self.release_scopes(old);
         }
         self.trim_to(limit.saturating_sub(1));
-        let (user, item) = item_detail_scopes(&key);
-        let user_epoch = user
-            .and_then(|id| user_epochs.get(&id).map(|v| *v))
-            .unwrap_or(0);
         if let Some(id) = user {
             self.users.entry(id).or_default().entries += 1;
         }
@@ -647,10 +652,6 @@ pub struct AppState {
     /// echo is ignored only for the library that already removed the catalog row.
     recently_deleted_paths: Arc<DashMap<(i64, String), Instant>>,
 
-    /// Short-TTL paths recently written by Linlang itself (e.g. NFO / sidecar
-    /// writes) so filesystem watchers can suppress self-triggered echo events.
-    recently_written_paths: Arc<DashMap<std::path::PathBuf, Instant>>,
-
     /// Serializes `/System/Configuration` and `/Linlang/Enhancements` updates
     /// so concurrent admin writes apply in the same order in DB and memory.
     pub system_config_update_lock: Arc<tokio::sync::Mutex<()>>,
@@ -835,7 +836,6 @@ impl AppState {
             item_detail_cache_limit: Arc::new(AtomicUsize::new(DEFAULT_ITEM_DETAIL_CACHE_LIMIT)),
             active_library_imports: Arc::new(DashMap::new()),
             recently_deleted_paths: Arc::new(DashMap::new()),
-            recently_written_paths: Arc::new(DashMap::new()),
             system_config_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             library_scan_locks: Arc::new(DashMap::new()),
             pending_tv_orphan_prunes: Arc::new(DashMap::new()),
@@ -1045,27 +1045,6 @@ impl AppState {
         )
     }
 
-    /// Record a file path written by Linlang itself so filesystem watchers can
-    /// suppress self-triggered modification echoes within a short TTL window.
-    pub fn record_recent_app_write(&self, path: &std::path::Path) {
-        record_recently_written_path_at(
-            &self.recently_written_paths,
-            path,
-            Instant::now(),
-            RECENTLY_WRITTEN_PATH_TTL,
-        );
-    }
-
-    /// Returns `true` if `path` was written by Linlang within the self-write TTL window.
-    pub fn was_recently_written_by_app(&self, path: &std::path::Path) -> bool {
-        check_recently_written_path_at(
-            &self.recently_written_paths,
-            path,
-            Instant::now(),
-            RECENTLY_WRITTEN_PATH_TTL,
-        )
-    }
-
     /// Per-library mutex coordinating library scans with realtime TV orphan pruning.
     pub fn library_scan_lock(&self, library_id: i64) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(
@@ -1217,6 +1196,34 @@ impl AppState {
         }
     }
 
+    pub async fn cache_session_if_current(
+        &self,
+        token: &str,
+        session: SessionCache,
+        expected_epoch: u64,
+    ) {
+        if self.auth_cache_epoch() != expected_epoch {
+            return;
+        }
+        let user_id = session.user_id;
+        let session_device_id = session.device_id.clone();
+        self.cache_session(token.to_owned(), session).await;
+        if self.auth_cache_epoch() != expected_epoch {
+            self.sessions.remove(token);
+            self.session_local_expiry.remove(token);
+            if let Some(redis) = &self.redis {
+                let key = session_cache_key(token);
+                let _ = redis.delete_critical(&key).await;
+                let _ = redis
+                    .remove_from_set_critical(&user_session_index_key(user_id), &key)
+                    .await;
+                let _ = redis
+                    .remove_from_set_critical(&device_session_index_key(&session_device_id), &key)
+                    .await;
+            }
+        }
+    }
+
     fn local_session_ttl(&self) -> Duration {
         if self.redis.is_some() {
             LOCAL_SHARED_SESSION_TTL
@@ -1245,6 +1252,7 @@ impl AppState {
             {
                 return Some(session.clone());
             }
+            let epoch = self.auth_cache_epoch();
             match redis
                 .get_json::<SessionCache>(&session_cache_key(token))
                 .await
@@ -1255,7 +1263,13 @@ impl AppState {
                     // HLS clients request many adjacent segments; without the
                     // expiry marker every segment would make another Redis
                     // round trip even though the session was just read.
-                    self.cache_session_locally(token.to_string(), session.clone());
+                    if self.auth_cache_epoch() == epoch {
+                        self.cache_session_locally(token.to_string(), session.clone());
+                        if self.auth_cache_epoch() != epoch {
+                            self.sessions.remove(token);
+                            self.session_local_expiry.remove(token);
+                        }
+                    }
                     return Some(session);
                 }
                 Ok(None) => {
@@ -1301,19 +1315,63 @@ impl AppState {
             let key = api_key_session_cache_key(&token, &device_id);
             let token_index = api_key_token_index_key(&token);
             let user_index = user_session_index_key(session.user_id);
-            let device_index = device_session_index_key(&device_id);
+            let session_device_index = device_session_index_key(&session.device_id);
+            let extra_device_index =
+                (device_id != session.device_id).then(|| device_session_index_key(&device_id));
+            let ttl = Duration::from_secs(600);
+            let mut indexes = [
+                (token_index.as_str(), ttl),
+                (user_index.as_str(), ttl),
+                (session_device_index.as_str(), ttl),
+                ("", ttl),
+            ];
+            let mut count = 3;
+            if let Some(ref lookup_device_index) = extra_device_index {
+                indexes[count].0 = lookup_device_index.as_str();
+                count += 1;
+            }
             redis
-                .set_json_indexed(
-                    &key,
-                    &session,
-                    Duration::from_secs(600),
-                    &[
-                        (&token_index, Duration::from_secs(600)),
-                        (&user_index, Duration::from_secs(600)),
-                        (&device_index, Duration::from_secs(600)),
-                    ],
-                )
+                .set_json_indexed(&key, &session, ttl, &indexes[..count])
                 .await;
+        }
+    }
+
+    pub async fn cache_api_key_session_if_current(
+        &self,
+        token: &str,
+        device_id: &str,
+        session: SessionCache,
+        expected_epoch: u64,
+    ) {
+        if self.auth_cache_epoch() != expected_epoch {
+            return;
+        }
+        let user_id = session.user_id;
+        let session_device_id = session.device_id.clone();
+        self.cache_api_key_session(token.to_owned(), device_id.to_owned(), session)
+            .await;
+        if self.auth_cache_epoch() != expected_epoch {
+            let local_key = (token.to_owned(), device_id.to_owned());
+            self.api_key_sessions.remove(&local_key);
+            self.api_key_session_local_expiry.remove(&local_key);
+            if let Some(redis) = &self.redis {
+                let key = api_key_session_cache_key(token, device_id);
+                let _ = redis.delete_critical(&key).await;
+                let _ = redis
+                    .remove_from_set_critical(&api_key_token_index_key(token), &key)
+                    .await;
+                let _ = redis
+                    .remove_from_set_critical(&user_session_index_key(user_id), &key)
+                    .await;
+                let _ = redis
+                    .remove_from_set_critical(&device_session_index_key(&session_device_id), &key)
+                    .await;
+                if device_id != session_device_id {
+                    let _ = redis
+                        .remove_from_set_critical(&device_session_index_key(device_id), &key)
+                        .await;
+                }
+            }
         }
     }
 
@@ -1350,12 +1408,23 @@ impl AppState {
             {
                 return Some(session.clone());
             }
+            let epoch = self.auth_cache_epoch();
             match redis
                 .get_json::<SessionCache>(&api_key_session_cache_key(token, device_id))
                 .await
             {
                 Ok(Some(session)) => {
-                    self.cache_api_key_session_locally(local_key.0, local_key.1, session.clone());
+                    if self.auth_cache_epoch() == epoch {
+                        self.cache_api_key_session_locally(
+                            local_key.0.clone(),
+                            local_key.1.clone(),
+                            session.clone(),
+                        );
+                        if self.auth_cache_epoch() != epoch {
+                            self.api_key_sessions.remove(&local_key);
+                            self.api_key_session_local_expiry.remove(&local_key);
+                        }
+                    }
                     return Some(session);
                 }
                 Ok(None) => {
@@ -1418,6 +1487,7 @@ impl AppState {
     }
 
     pub async fn remove_cached_session(&self, token: &str) {
+        self.advance_auth_cache_epoch();
         let session = self.sessions.remove(token).map(|(_, session)| session);
         self.session_local_expiry.remove(token);
         if let Some(ref session) = session {
@@ -1483,6 +1553,7 @@ impl AppState {
     /// inactive sessions are timed out in PostgreSQL) and drop their WebSocket
     /// channels so timed-out sessions cannot stay cached in memory.
     pub async fn evict_cached_sessions_by_ids(&self, session_ids: &[String]) {
+        self.advance_auth_cache_epoch();
         if session_ids.is_empty() {
             return;
         }
@@ -1532,8 +1603,13 @@ impl AppState {
                     .remove_from_set_critical(&user_session_index_key(session.user_id), &key)
                     .await;
                 let _ = redis
-                    .remove_from_set_critical(&device_session_index_key(&device_id), &key)
+                    .remove_from_set_critical(&device_session_index_key(&session.device_id), &key)
                     .await;
+                if device_id != session.device_id {
+                    let _ = redis
+                        .remove_from_set_critical(&device_session_index_key(&device_id), &key)
+                        .await;
+                }
             }
         }
     }
@@ -1593,6 +1669,7 @@ impl AppState {
     }
 
     pub async fn remove_cached_device_sessions(&self, device_id: &str) {
+        self.advance_auth_cache_epoch();
         self.ws_connections
             .retain(|_, conn| conn.device_id != device_id);
         self.evict_local_sessions_where(|session| session.device_id == device_id);
@@ -1603,6 +1680,7 @@ impl AppState {
     }
 
     pub async fn remove_cached_user_sessions(&self, user_id: Uuid) {
+        self.advance_auth_cache_epoch();
         self.ws_connections
             .retain(|_, conn| conn.user_id != user_id);
         self.evict_local_sessions_where(|session| session.user_id == user_id);
@@ -1785,6 +1863,7 @@ impl AppState {
             LocalItemDetailCacheValue::Json(value),
             ttl,
             None,
+            None,
         );
     }
 
@@ -1800,6 +1879,7 @@ impl AppState {
             LocalItemDetailCacheValue::Json(value),
             ttl,
             Some(expected_epoch),
+            None,
         );
     }
 
@@ -1825,6 +1905,7 @@ impl AppState {
             LocalItemDetailCacheValue::Encoded(value),
             ttl,
             None,
+            None,
         );
     }
 
@@ -1840,6 +1921,23 @@ impl AppState {
             LocalItemDetailCacheValue::Encoded(value),
             ttl,
             Some(expected_epoch),
+            None,
+        );
+    }
+
+    pub fn cache_item_detail_response_locally_for_user_if_current(
+        &self,
+        cache_key: String,
+        value: Bytes,
+        ttl: Duration,
+        expected_epoch: (u64, u64),
+    ) {
+        self.insert_local_item_detail_cache(
+            cache_key,
+            LocalItemDetailCacheValue::Encoded(value),
+            ttl,
+            Some(expected_epoch.0),
+            Some(expected_epoch.1),
         );
     }
 
@@ -1867,6 +1965,7 @@ impl AppState {
         value: LocalItemDetailCacheValue,
         ttl: Duration,
         expected_epoch: Option<u64>,
+        expected_user_epoch: Option<u64>,
     ) {
         let mut cache = self.local_item_cache_mut();
         let current_epoch = self.media_read_cache_epoch();
@@ -1880,6 +1979,7 @@ impl AppState {
             value,
             ttl,
             current_epoch,
+            expected_user_epoch,
             &self.user_media_cache_epochs,
             self.item_detail_cache_limit(),
         );
@@ -2071,6 +2171,37 @@ impl AppState {
     ) {
         self.cache_indexed_media_read_json(Some(user_id), Some(item_id), key, value, ttl)
             .await;
+    }
+
+    pub async fn cache_user_item_detail_json_if_current(
+        &self,
+        user_id: Uuid,
+        item_id: i64,
+        key: &str,
+        value: &serde_json::Value,
+        ttl: Duration,
+        expected_epoch: (u64, u64),
+    ) {
+        if self.user_media_read_cache_epoch(user_id) != expected_epoch {
+            return;
+        }
+        self.cache_user_item_detail_json(user_id, item_id, key, value, ttl)
+            .await;
+        if self.user_media_read_cache_epoch(user_id) != expected_epoch
+            && let Some(redis) = &self.redis
+        {
+            let scoped_key = user_media_read_cache_key(user_id, key);
+            let _ = redis.delete_critical(&scoped_key).await;
+            let _ = redis
+                .remove_from_set_critical(&user_media_read_index_key(user_id), &scoped_key)
+                .await;
+            let _ = redis
+                .remove_from_set_critical(&item_detail_index_key(item_id), &scoped_key)
+                .await;
+            let _ = redis
+                .remove_from_set_critical(MEDIA_READ_INDEX_KEY, &scoped_key)
+                .await;
+        }
     }
 
     /// Invalidate cached detail payloads for a specific set of item IDs
@@ -2408,58 +2539,6 @@ fn check_recently_deleted_path_at(
         true
     } else {
         map.remove_if(&full_key, |_, ts| *ts == recorded_at);
-        false
-    }
-}
-
-fn record_recently_written_path_at(
-    map: &DashMap<std::path::PathBuf, Instant>,
-    path: &std::path::Path,
-    now: Instant,
-    ttl: Duration,
-) {
-    let canonical = canonical_delete_suppression_key(path);
-    if canonical.is_empty() {
-        return;
-    }
-    let key = std::path::PathBuf::from(canonical);
-    if !map.contains_key(&key) && map.len() >= RECENTLY_WRITTEN_PATH_LIMIT {
-        map.retain(|_, recorded_at| now.saturating_duration_since(*recorded_at) <= ttl);
-        if map.len() >= RECENTLY_WRITTEN_PATH_LIMIT {
-            let excess = map.len() - RECENTLY_WRITTEN_PATH_LIMIT + 1;
-            let mut entries: Vec<(std::path::PathBuf, Instant)> = map
-                .iter()
-                .map(|entry| (entry.key().clone(), *entry.value()))
-                .collect();
-            entries.sort_unstable_by_key(|(_, ts)| *ts);
-            for (old_key, _) in entries.into_iter().take(excess) {
-                map.remove(&old_key);
-            }
-        }
-    }
-    map.insert(key, now);
-}
-
-fn check_recently_written_path_at(
-    map: &DashMap<std::path::PathBuf, Instant>,
-    path: &std::path::Path,
-    now: Instant,
-    ttl: Duration,
-) -> bool {
-    let canonical = canonical_delete_suppression_key(path);
-    if canonical.is_empty() {
-        return false;
-    }
-    let key = std::path::PathBuf::from(canonical);
-    let Some(entry) = map.get(&key) else {
-        return false;
-    };
-    let recorded_at = *entry.value();
-    drop(entry);
-    if now.saturating_duration_since(recorded_at) <= ttl {
-        true
-    } else {
-        map.remove_if(&key, |_, ts| *ts == recorded_at);
         false
     }
 }
@@ -3075,7 +3154,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_key_multi_device_sessions_auth_epochs_and_recent_writes_work_independently() {
+    async fn api_key_multi_device_sessions_and_auth_epochs_reject_stale_fills() {
         let state = test_state();
         let user_a = Uuid::new_v4();
         let user_b = Uuid::new_v4();
@@ -3091,25 +3170,29 @@ mod tests {
             device_name: Some(dev.into()),
         };
 
+        let init_epoch = state.auth_cache_epoch();
         state
-            .cache_api_key_session(
-                "shared-api-key".into(),
-                "apple-tv".into(),
+            .cache_api_key_session_if_current(
+                "shared-api-key",
+                "apple-tv",
                 mk_session("s1", user_a, "apple-tv"),
+                init_epoch,
             )
             .await;
         state
-            .cache_api_key_session(
-                "shared-api-key".into(),
-                "iphone".into(),
+            .cache_api_key_session_if_current(
+                "shared-api-key",
+                "iphone",
                 mk_session("s2", user_a, "iphone"),
+                init_epoch,
             )
             .await;
         state
-            .cache_api_key_session(
-                "other-api-key".into(),
-                "ipad".into(),
+            .cache_api_key_session_if_current(
+                "other-api-key",
+                "ipad",
                 mk_session("s3", user_b, "ipad"),
+                init_epoch,
             )
             .await;
 
@@ -3130,8 +3213,19 @@ mod tests {
             "s2"
         );
 
-        // Device eviction removes only that device's API-key slot.
+        // Device eviction bumps auth_cache_epoch, removes only that device's API-key slot,
+        // and rejects stale fills started before the eviction.
+        let before_device_evict = state.auth_cache_epoch();
         state.remove_cached_device_sessions("apple-tv").await;
+        assert!(state.auth_cache_epoch() > before_device_evict);
+        state
+            .cache_api_key_session_if_current(
+                "shared-api-key",
+                "apple-tv",
+                mk_session("s1-stale", user_a, "apple-tv"),
+                before_device_evict,
+            )
+            .await;
         assert!(
             state
                 .cached_api_key_session("shared-api-key", "apple-tv")
@@ -3145,8 +3239,19 @@ mod tests {
                 .is_some()
         );
 
-        // Token eviction removes remaining devices sharing that API key without touching other keys.
+        // Token eviction bumps auth_cache_epoch, removes remaining devices sharing that API key
+        // without touching other keys, and rejects stale session fills.
+        let before_token_evict = state.auth_cache_epoch();
         state.remove_cached_session("shared-api-key").await;
+        assert!(state.auth_cache_epoch() > before_token_evict);
+        state
+            .cache_session_if_current(
+                "shared-api-key",
+                mk_session("s2-stale", user_a, "iphone"),
+                before_token_evict,
+            )
+            .await;
+        assert!(state.cached_session("shared-api-key").await.is_none());
         assert!(
             state
                 .cached_api_key_session("shared-api-key", "iphone")
@@ -3160,16 +3265,25 @@ mod tests {
                 .is_some()
         );
 
-        // User authorization invalidation bumps auth_cache_epoch and rejects stale policy fills.
-        let old_auth_epoch = state.auth_cache_epoch();
-        state.invalidate_user_authorization_cache(user_b).await;
-        assert!(state.auth_cache_epoch() > old_auth_epoch);
+        // Session-ID eviction and user session eviction also bump auth_cache_epoch.
+        let before_id_evict = state.auth_cache_epoch();
+        state.evict_cached_sessions_by_ids(&["s3".into()]).await;
+        assert!(state.auth_cache_epoch() > before_id_evict);
         assert!(
             state
                 .cached_api_key_session("other-api-key", "ipad")
                 .await
                 .is_none()
         );
+
+        let before_user_evict = state.auth_cache_epoch();
+        state.remove_cached_user_sessions(user_a).await;
+        assert!(state.auth_cache_epoch() > before_user_evict);
+
+        // User authorization invalidation bumps auth_cache_epoch and rejects stale policy fills.
+        let old_auth_epoch = state.auth_cache_epoch();
+        state.invalidate_user_authorization_cache(user_b).await;
+        assert!(state.auth_cache_epoch() > old_auth_epoch);
         state
             .cache_user_policy_if_current(
                 user_b,
@@ -3192,12 +3306,37 @@ mod tests {
             Some(serde_json::json!({"IsAdministrator": false}))
         );
 
-        // Self-write path suppression normalizes duplicate slashes and expires after TTL.
-        let path = std::path::Path::new("/media/Movies//Inception/movie.nfo");
-        assert!(!state.was_recently_written_by_app(path));
-        state.record_recent_app_write(path);
-        assert!(state.was_recently_written_by_app(std::path::Path::new(
-            "/media/Movies/Inception/movie.nfo"
-        )));
+        // User-scoped local item-detail response fill rejects stale user_epoch
+        // even when global media_read_cache_epoch has NOT changed.
+        let ttl = std::time::Duration::from_secs(60);
+        let stale_user_epoch = state.user_media_read_cache_epoch(user_a);
+        let user_key = format!("item-detail:local:user:{user_a}:88");
+        state.invalidate_user_media_read_cache(user_a).await;
+        assert_eq!(state.media_read_cache_epoch(), stale_user_epoch.0);
+        state.cache_item_detail_response_locally_for_user_if_current(
+            user_key.clone(),
+            bytes::Bytes::from_static(b"{\"stale\":true}"),
+            ttl,
+            stale_user_epoch,
+        );
+        assert!(
+            state
+                .cached_item_detail_response_locally(&user_key)
+                .is_none(),
+            "stale user_epoch fill must be rejected even when global media_read_cache_epoch is unchanged"
+        );
+        let fresh_user_epoch = state.user_media_read_cache_epoch(user_a);
+        state.cache_item_detail_response_locally_for_user_if_current(
+            user_key.clone(),
+            bytes::Bytes::from_static(b"{\"fresh\":true}"),
+            ttl,
+            fresh_user_epoch,
+        );
+        assert_eq!(
+            state
+                .cached_item_detail_response_locally(&user_key)
+                .as_deref(),
+            Some(&b"{\"fresh\":true}"[..])
+        );
     }
 }

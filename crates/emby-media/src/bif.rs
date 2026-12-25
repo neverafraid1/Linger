@@ -6,7 +6,7 @@
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::error::{AppError, AppResult};
@@ -25,24 +25,72 @@ const MAX_THUMBNAILS: u32 = 720;
 const BIF_TAG_METADATA_CONCURRENCY: usize = 16;
 const FFPROBE_DURATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const FFMPEG_BIF_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const VULKAN_RETRY_COOLDOWN_SECS: u64 = 300;
 
 static BIF_GENERATION_LOCKS: LazyLock<KeyedAsyncLocks<(i64, i32)>> =
     LazyLock::new(KeyedAsyncLocks::default);
-static VULKAN_TONEMAP_DISABLED: AtomicBool = AtomicBool::new(false);
+static VULKAN_CLOCK_START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+
+pub(crate) struct VulkanCooldown {
+    retry_after_secs: AtomicU64,
+}
+
+impl VulkanCooldown {
+    pub(crate) const fn new() -> Self {
+        Self {
+            retry_after_secs: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn is_in_cooldown_at(&self, now_secs: u64) -> bool {
+        now_secs < self.retry_after_secs.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_failure_at(&self, now_secs: u64) {
+        self.retry_after_secs.store(
+            now_secs.saturating_add(VULKAN_RETRY_COOLDOWN_SECS),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+static VULKAN_TONEMAP_COOLDOWN: VulkanCooldown = VulkanCooldown::new();
+
+fn vulkan_monotonic_now_secs() -> u64 {
+    // Offset by 1 so `0` always represents "no active failure cooldown".
+    VULKAN_CLOCK_START.elapsed().as_secs().saturating_add(1)
+}
 
 pub(crate) fn is_vulkan_tonemap_disabled() -> bool {
-    VULKAN_TONEMAP_DISABLED.load(Ordering::Relaxed)
+    VULKAN_TONEMAP_COOLDOWN.is_in_cooldown_at(vulkan_monotonic_now_secs())
 }
 
 pub(crate) fn mark_vulkan_tonemap_disabled() {
-    VULKAN_TONEMAP_DISABLED.store(true, Ordering::Relaxed);
+    VULKAN_TONEMAP_COOLDOWN.record_failure_at(vulkan_monotonic_now_secs());
+}
+
+async fn has_vulkan_gpu_node_at(nvidiactl: &Path, dri_dir: &Path) -> bool {
+    if tokio::fs::try_exists(nvidiactl).await.unwrap_or(false) {
+        return true;
+    }
+    let Ok(mut entries) = tokio::fs::read_dir(dri_dir).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("renderD") && name.len() > "renderD".len())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) async fn can_attempt_vulkan_tonemap() -> bool {
     !is_vulkan_tonemap_disabled()
-        && tokio::fs::try_exists("/dev/dri/renderD128")
-            .await
-            .unwrap_or(false)
+        && has_vulkan_gpu_node_at(Path::new("/dev/nvidiactl"), Path::new("/dev/dri")).await
 }
 
 pub(crate) fn is_hdr_video_stream_json(stream: &serde_json::Value) -> bool {
@@ -96,7 +144,7 @@ pub(crate) fn ffprobe_json_has_hdr_video(json: &serde_json::Value) -> bool {
 
 pub(crate) fn vulkan_libplacebo_tonemap_filter(width: i32, prefix: Option<&str>) -> String {
     let core = format!(
-        "hwupload,libplacebo=w={width}:h=-2:colorspace=bt709:color_primaries=bt709:color_trc=iec61966-2-1:tonemapping=hable:apply_dovi=1:format=yuv420p,hwdownload,format=yuv420p"
+        "libplacebo=w={width}:h=-2:colorspace=bt709:color_primaries=bt709:color_trc=iec61966-2-1:range=pc:tonemapping=hable:apply_dolbyvision=1:format=yuvj420p"
     );
     match prefix {
         Some(pre) if !pre.is_empty() => format!("{pre},{core}"),
@@ -106,7 +154,7 @@ pub(crate) fn vulkan_libplacebo_tonemap_filter(width: i32, prefix: Option<&str>)
 
 pub(crate) fn software_zscale_tonemap_filter(width: i32, prefix: Option<&str>) -> String {
     let core = format!(
-        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,scale={width}:-2"
+        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=pc,format=yuvj420p,scale={width}:-2:in_range=pc:out_range=pc"
     );
     match prefix {
         Some(pre) if !pre.is_empty() => format!("{pre},{core}"),
@@ -834,11 +882,44 @@ mod tests {
         })));
 
         let vk = vulkan_libplacebo_tonemap_filter(320, Some("fps=1/10"));
-        assert!(vk.starts_with("fps=1/10,hwupload,libplacebo=w=320:h=-2:"));
-        assert!(vk.contains("apply_dovi=1"));
+        assert!(vk.starts_with("fps=1/10,libplacebo=w=320:h=-2:"));
+        assert!(!vk.contains("hwupload") && !vk.contains("hwdownload"));
+        assert!(vk.contains("range=pc:tonemapping=hable:apply_dolbyvision=1:format=yuvj420p"));
         let sw = software_zscale_tonemap_filter(320, Some("fps=1/10"));
         assert!(sw.starts_with("fps=1/10,zscale=t=linear:npl=100"));
-        assert!(sw.ends_with("scale=320:-2"));
+        assert!(sw.contains("zscale=t=bt709:m=bt709:r=pc,format=yuvj420p"));
+        assert!(sw.ends_with("scale=320:-2:in_range=pc:out_range=pc"));
+    }
+
+    #[tokio::test]
+    async fn detects_nvidia_and_any_dri_render_node_and_expires_vulkan_cooldown() {
+        let root = std::env::temp_dir().join(format!("linlang-vk-detect-{}", Uuid::new_v4()));
+        let nvidiactl = root.join("nvidiactl");
+        let dri_dir = root.join("dri");
+        tokio::fs::create_dir_all(&dri_dir).await.unwrap();
+
+        assert!(!has_vulkan_gpu_node_at(&nvidiactl, &dri_dir).await);
+        tokio::fs::write(dri_dir.join("card0"), b"").await.unwrap();
+        assert!(!has_vulkan_gpu_node_at(&nvidiactl, &dri_dir).await);
+
+        // Non-128 render node (e.g. renderD129 on multi-GPU systems) is detected.
+        let render129 = dri_dir.join("renderD129");
+        tokio::fs::write(&render129, b"").await.unwrap();
+        assert!(has_vulkan_gpu_node_at(&nvidiactl, &dri_dir).await);
+        tokio::fs::remove_file(&render129).await.unwrap();
+
+        // Headless NVIDIA container with `/dev/nvidiactl` and no `/dev/dri/renderD*` is detected.
+        tokio::fs::write(&nvidiactl, b"").await.unwrap();
+        assert!(has_vulkan_gpu_node_at(&nvidiactl, &dri_dir).await);
+
+        let cooldown = VulkanCooldown::new();
+        assert!(!cooldown.is_in_cooldown_at(1));
+        cooldown.record_failure_at(10);
+        assert!(cooldown.is_in_cooldown_at(10));
+        assert!(cooldown.is_in_cooldown_at(10 + VULKAN_RETRY_COOLDOWN_SECS - 1));
+        assert!(!cooldown.is_in_cooldown_at(10 + VULKAN_RETRY_COOLDOWN_SECS));
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
     #[cfg(unix)]

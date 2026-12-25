@@ -562,10 +562,14 @@ export default function MetadataManagerPage() {
         void load()
       }
     }
-    document.addEventListener('visibilitychange', onVisibilityChange)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
     return () => {
       window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', onVisibilityChange)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
     }
   }, [list, rowsCurrent, loading, identifying, editingId, load])
 

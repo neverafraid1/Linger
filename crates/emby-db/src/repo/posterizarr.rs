@@ -97,6 +97,7 @@ async fn find_indexed_assets(
         SELECT e.primary_version_id, e.id, e.is_locked
         FROM targets t
         JOIN media_entities e ON e.id = t.id
+        ORDER BY (NOT e.is_locked AND e.primary_version_id IS NOT NULL) DESC, e.id ASC
         LIMIT 3"#
     );
     let rows = sqlx::query_as::<_, (Option<i64>, i64, bool)>(sql)
@@ -138,6 +139,9 @@ pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> AppResult<Vec<
             FROM media_entities e
             JOIN media_versions v ON v.entity_id = e.id
             WHERE e.library_id = $1 AND e.type = $2
+              AND (NOT $10::boolean OR NOT EXISTS (
+                  SELECT 1 FROM media_entity_provider_ids p WHERE p.entity_id = e.id
+              ))
               AND ($3::text IS NULL OR e.provider_ids->>'Tmdb' = $3
                    OR (NOT $10::boolean AND e.provider_ids->>'Tmdb' IS NULL))
               AND ($4::text IS NULL OR e.provider_ids->>'Tvdb' = $4

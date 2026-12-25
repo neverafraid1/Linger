@@ -861,8 +861,7 @@ pub(crate) async fn start_fs_watcher(
                 // refreshes remain complete-library operations.
                 FsEventKind::Created | FsEventKind::Modified => {
                     if is_sidecar_file(&event.path)
-                        && (emby_scanner::was_recently_written_by_linlang(&event.path).await
-                            || state_for_events.was_recently_written_by_app(&event.path))
+                        && emby_scanner::was_recently_written_by_linlang(&event.path).await
                     {
                         debug!(
                             path = %event.path.display(),
@@ -1066,16 +1065,25 @@ fn release_finished_scan_slot(
     }
 }
 
+const SHUTDOWN_SCAN_WORKER_STOPPED_ERR: &str = "Library scan worker stopped during server shutdown";
+
 async fn fail_unstarted_scans_on_shutdown(
     pending_scans: &Arc<tokio::sync::Mutex<PendingScanQueue>>,
 ) {
-    while let Some(unstarted) = take_scan_request(pending_scans).await {
-        let err = Err("Library scan worker stopped during server shutdown".to_string());
-        if let Some(refresh) = unstarted.refresh {
-            let _ = refresh.completion.send(err.clone());
-        }
-        for completion in unstarted.completions {
-            let _ = completion.send(err.clone());
+    let drained = {
+        let mut queue = pending_scans.lock().await;
+        queue.close();
+        queue.drain_all_ordered()
+    };
+    for (_, requests) in drained {
+        for unstarted in requests {
+            let err = Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string());
+            if let Some(refresh) = unstarted.refresh {
+                let _ = refresh.completion.send(err.clone());
+            }
+            for completion in unstarted.completions {
+                let _ = completion.send(err.clone());
+            }
         }
     }
 }
@@ -1240,7 +1248,7 @@ where
 pub(crate) struct PendingScan {
     pub(crate) refresh: Option<ScheduledRefresh>,
     has_non_scheduled_work: bool,
-    pub(crate) incremental_paths: std::collections::HashSet<PathBuf>,
+    pub(crate) incremental_paths: Vec<PathBuf>,
     pub(crate) changed_sidecars: std::collections::HashSet<PathBuf>,
     pub(crate) full_scan: bool,
     pub(crate) skip_enrichment: bool,
@@ -1266,6 +1274,7 @@ impl PendingScan {
 pub(crate) struct PendingScanQueue {
     requests: std::collections::HashMap<Option<i64>, std::collections::VecDeque<PendingScan>>,
     fifo_order: std::collections::VecDeque<i64>,
+    closed: bool,
 }
 
 impl PendingScanQueue {
@@ -1285,6 +1294,10 @@ pub(crate) trait PendingScanQueueStorage {
     fn drain_all_ordered(&mut self) -> Vec<(Option<i64>, std::collections::VecDeque<PendingScan>)>;
     fn pop_next_runnable_library(&mut self, active_libraries: &HashSet<i64>) -> Option<i64>;
     fn requeue_library_tail(&mut self, library_id: i64);
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn close(&mut self) {}
 }
 
 impl PendingScanQueueStorage for PendingScanQueue {
@@ -1304,6 +1317,14 @@ impl PendingScanQueueStorage for PendingScanQueue {
         if !self.fifo_order.contains(&library_id) {
             self.fifo_order.push_back(library_id);
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
     }
 
     fn drain_all_ordered(&mut self) -> Vec<(Option<i64>, std::collections::VecDeque<PendingScan>)> {
@@ -1402,20 +1423,57 @@ pub(crate) struct ScanRequest {
     pub(crate) completions: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
+fn is_trackable_changed_sidecar(path: &Path) -> bool {
+    emby_scanner::formats::is_nfo_file(path) || emby_scanner::formats::is_image_file(path)
+}
+
+fn record_changed_sidecar_bounded(changed_sidecars: &mut HashSet<PathBuf>, path: &Path) {
+    if is_trackable_changed_sidecar(path) && changed_sidecars.len() < MAX_TRACKED_CHANGED_SIDECARS {
+        changed_sidecars.insert(path.to_path_buf());
+    }
+}
+
+fn extend_changed_sidecars_bounded(
+    target: &mut HashSet<PathBuf>,
+    incoming: impl IntoIterator<Item = PathBuf>,
+) {
+    for sidecar in incoming {
+        if target.len() >= MAX_TRACKED_CHANGED_SIDECARS {
+            break;
+        }
+        target.insert(sidecar);
+    }
+}
+
+fn collapse_exact_incremental_dirs(paths: &mut Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::with_capacity(paths.len());
+    paths
+        .drain(..)
+        .map(|p| collapse_incremental_target_dir(&p))
+        .filter(|dir| seen.insert(dir.clone()))
+        .collect()
+}
+
 fn partition_sidecars_for_chunk(
     all_sidecars: &HashSet<PathBuf>,
     chunk_dirs: &[PathBuf],
+    all_collapsed_dirs: &HashSet<PathBuf>,
 ) -> HashSet<PathBuf> {
     if all_sidecars.is_empty() {
         return HashSet::new();
     }
+    let chunk_set: HashSet<&Path> = chunk_dirs.iter().map(PathBuf::as_path).collect();
     all_sidecars
         .iter()
         .filter(|sidecar| {
             let parent_dir = collapse_incremental_target_dir(sidecar);
-            chunk_dirs
-                .iter()
-                .any(|dir| sidecar.starts_with(dir) || parent_dir.starts_with(dir))
+            if all_collapsed_dirs.contains(&parent_dir) {
+                chunk_set.contains(parent_dir.as_path())
+            } else {
+                chunk_dirs
+                    .iter()
+                    .any(|dir| sidecar.starts_with(dir) || parent_dir.starts_with(dir))
+            }
         })
         .cloned()
         .collect()
@@ -1426,6 +1484,12 @@ pub(crate) async fn queue_synchronous_scan_request<Q: PendingScanQueueStorage>(
     request: LibraryScanRequest,
 ) {
     let mut pending = pending.lock().await;
+    if pending.is_closed() {
+        let _ = request
+            .completion
+            .send(Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string()));
+        return;
+    }
     pending.record_library_queued(request.library_id);
     let scans = pending
         .requests_mut()
@@ -1466,6 +1530,171 @@ pub(crate) async fn queue_incremental_scan_request<Q: PendingScanQueueStorage>(
     queue_scan_request_with_path(pending, Some(library_id), None, Some(path)).await;
 }
 
+fn coalesce_global_scan_request<Q: PendingScanQueueStorage>(
+    pending: &mut Q,
+    refresh: Option<ScheduledRefresh>,
+    incremental_path: Option<&Path>,
+) {
+    let mut synchronous = Vec::<(Option<i64>, std::collections::VecDeque<PendingScan>)>::new();
+    let mut global = PendingScan {
+        enqueued_seq: next_pending_scan_seq(),
+        ..PendingScan::default()
+    };
+    for (queued_lib_id, requests) in pending.drain_all_ordered() {
+        let mut kept_sync = std::collections::VecDeque::new();
+        for request in requests {
+            if request.completions.is_empty() {
+                global.has_non_scheduled_work |= request.has_non_scheduled_work;
+                global.refresh = global.refresh.or(request.refresh);
+                extend_changed_sidecars_bounded(
+                    &mut global.changed_sidecars,
+                    request.changed_sidecars,
+                );
+            } else {
+                kept_sync.push_back(request);
+            }
+        }
+        if !kept_sync.is_empty() {
+            synchronous.push((queued_lib_id, kept_sync));
+        }
+    }
+    global.merge_work(refresh);
+    global.full_scan = true;
+    if let Some(path) = incremental_path {
+        record_changed_sidecar_bounded(&mut global.changed_sidecars, path);
+    }
+    pending
+        .requests_mut()
+        .insert(None, std::collections::VecDeque::from([global]));
+    for (queued_lib_id, kept_sync) in synchronous {
+        if let Some(id) = queued_lib_id {
+            pending.record_library_queued(id);
+        }
+        pending.requests_mut().insert(queued_lib_id, kept_sync);
+    }
+}
+
+fn enqueue_library_incremental_path(
+    requests: &mut std::collections::VecDeque<PendingScan>,
+    refresh: Option<ScheduledRefresh>,
+    path: PathBuf,
+) {
+    if let Some(full_request) = requests
+        .iter_mut()
+        .find(|request| request.completions.is_empty() && request.full_scan)
+    {
+        full_request.merge_work(refresh);
+        record_changed_sidecar_bounded(&mut full_request.changed_sidecars, &path);
+        return;
+    }
+    let regular_index = match requests
+        .iter()
+        .rposition(|request| request.completions.is_empty())
+    {
+        Some(idx) => idx,
+        None => {
+            requests.push_back(PendingScan {
+                enqueued_seq: next_pending_scan_seq(),
+                ..PendingScan::default()
+            });
+            requests.len() - 1
+        }
+    };
+    let request = &mut requests[regular_index];
+    request.merge_work(refresh);
+    record_changed_sidecar_bounded(&mut request.changed_sidecars, &path);
+    let already_covered = request.incremental_paths.iter().any(|existing| {
+        existing == &path
+            || path
+                .parent()
+                .is_some_and(|parent| parent == existing.as_path())
+    });
+    if !already_covered {
+        request.incremental_paths.push(path);
+    }
+    if request.incremental_paths.len() <= MAX_INCREMENTAL_SCAN_PATHS {
+        return;
+    }
+
+    // Collapse file paths to parent directories and deduplicate exact PathBufs
+    // (preserving order) WITHOUT ancestor elimination before library roots are
+    // known, so a root-level file cannot wipe out nested subdirectory targets.
+    let collapsed_dirs = collapse_exact_incremental_dirs(&mut request.incremental_paths);
+    if collapsed_dirs.len() <= MAX_INCREMENTAL_SCAN_PATHS {
+        request.incremental_paths = collapsed_dirs;
+        return;
+    }
+
+    // Split large bursts into bounded targeted incremental batches instead of
+    // degrading into a full recursive cloud-drive scan, partitioning
+    // `changed_sidecars` alongside each directory chunk.
+    let all_sidecars = std::mem::take(&mut request.changed_sidecars);
+    let all_collapsed_set: HashSet<PathBuf> = collapsed_dirs.iter().cloned().collect();
+    let mut chunks = collapsed_dirs.chunks(MAX_INCREMENTAL_SCAN_PATHS);
+    if let Some(first_chunk) = chunks.next() {
+        request.changed_sidecars =
+            partition_sidecars_for_chunk(&all_sidecars, first_chunk, &all_collapsed_set);
+        request.incremental_paths.extend_from_slice(first_chunk);
+    }
+    let extra_batches: Vec<PendingScan> = chunks
+        .map(|extra_chunk| PendingScan {
+            has_non_scheduled_work: true,
+            incremental_paths: extra_chunk.to_vec(),
+            changed_sidecars: partition_sidecars_for_chunk(
+                &all_sidecars,
+                extra_chunk,
+                &all_collapsed_set,
+            ),
+            enqueued_seq: next_pending_scan_seq(),
+            ..PendingScan::default()
+        })
+        .collect();
+    requests.extend(extra_batches);
+}
+
+fn coalesce_library_full_scan(
+    requests: &mut std::collections::VecDeque<PendingScan>,
+    refresh: Option<ScheduledRefresh>,
+) {
+    // Coalesce all pending non-completion incremental batches for this
+    // library into one full library scan while preserving changed sidecars.
+    let mut merged = PendingScan {
+        full_scan: true,
+        enqueued_seq: next_pending_scan_seq(),
+        ..PendingScan::default()
+    };
+    let mut kept = std::collections::VecDeque::with_capacity(requests.len() + 1);
+    let mut inserted_full = false;
+    for existing in requests.drain(..) {
+        if existing.completions.is_empty() {
+            if existing.enqueued_seq != 0 && existing.enqueued_seq < merged.enqueued_seq {
+                merged.enqueued_seq = existing.enqueued_seq;
+            }
+            merged.has_non_scheduled_work |= existing.has_non_scheduled_work;
+            merged.refresh = merged.refresh.or(existing.refresh);
+            extend_changed_sidecars_bounded(
+                &mut merged.changed_sidecars,
+                existing.changed_sidecars,
+            );
+            if !inserted_full {
+                kept.push_back(PendingScan::default());
+                inserted_full = true;
+            }
+        } else {
+            kept.push_back(existing);
+        }
+    }
+    merged.merge_work(refresh);
+    if inserted_full {
+        if let Some(slot) = kept.iter_mut().find(|r| r.completions.is_empty()) {
+            *slot = merged;
+        }
+    } else {
+        kept.push_back(merged);
+    }
+    *requests = kept;
+}
+
 pub(crate) async fn queue_scan_request_with_path<Q: PendingScanQueueStorage>(
     pending: &tokio::sync::Mutex<Q>,
     library_id: Option<i64>,
@@ -1473,168 +1702,43 @@ pub(crate) async fn queue_scan_request_with_path<Q: PendingScanQueueStorage>(
     incremental_path: Option<PathBuf>,
 ) {
     let mut pending = pending.lock().await;
+    if pending.is_closed() {
+        if let Some(refresh) = refresh {
+            let _ = refresh
+                .completion
+                .send(Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string()));
+        }
+        return;
+    }
     if refresh.as_ref().is_some_and(|r| r.completion.is_closed()) {
         return;
     }
     if library_id.is_none() {
-        let mut synchronous = Vec::<(Option<i64>, std::collections::VecDeque<PendingScan>)>::new();
-        let mut global = PendingScan {
-            enqueued_seq: next_pending_scan_seq(),
-            ..PendingScan::default()
-        };
-        for (queued_lib_id, requests) in pending.drain_all_ordered() {
-            let mut kept_sync = std::collections::VecDeque::new();
-            for request in requests {
-                if request.completions.is_empty() {
-                    global.has_non_scheduled_work |= request.has_non_scheduled_work;
-                    global.refresh = global.refresh.or(request.refresh);
-                } else {
-                    kept_sync.push_back(request);
-                }
-            }
-            if !kept_sync.is_empty() {
-                synchronous.push((queued_lib_id, kept_sync));
-            }
-        }
-        global.merge_work(refresh);
-        global.full_scan = true;
-        pending
-            .requests_mut()
-            .insert(None, std::collections::VecDeque::from([global]));
-        for (queued_lib_id, kept_sync) in synchronous {
-            if let Some(id) = queued_lib_id {
-                pending.record_library_queued(id);
-            }
-            pending.requests_mut().insert(queued_lib_id, kept_sync);
-        }
-    } else if let Some(global) = pending
+        coalesce_global_scan_request(&mut *pending, refresh, incremental_path.as_deref());
+        return;
+    }
+    if let Some(global) = pending
         .requests_mut()
         .get_mut(&None)
         .and_then(|scans| scans.front_mut())
     {
         global.merge_work(refresh);
-    } else {
-        if let Some(id) = library_id {
-            pending.record_library_queued(id);
+        if let Some(path) = incremental_path.as_deref() {
+            record_changed_sidecar_bounded(&mut global.changed_sidecars, path);
         }
-        let requests = pending.requests_mut().entry(library_id).or_default();
-        match incremental_path {
-            Some(path) => {
-                if let Some(full_request) = requests
-                    .iter_mut()
-                    .find(|request| request.completions.is_empty() && request.full_scan)
-                {
-                    full_request.merge_work(refresh);
-                    return;
-                }
-                let regular_index = match requests
-                    .iter()
-                    .rposition(|request| request.completions.is_empty())
-                {
-                    Some(idx) => idx,
-                    None => {
-                        requests.push_back(PendingScan {
-                            enqueued_seq: next_pending_scan_seq(),
-                            ..PendingScan::default()
-                        });
-                        requests.len() - 1
-                    }
-                };
-                let request = &mut requests[regular_index];
-                request.merge_work(refresh);
-                if (emby_scanner::formats::is_nfo_file(&path)
-                    || emby_scanner::formats::is_image_file(&path))
-                    && request.changed_sidecars.len() < MAX_TRACKED_CHANGED_SIDECARS
-                {
-                    request.changed_sidecars.insert(path.clone());
-                }
-                let already_covered = request
-                    .incremental_paths
-                    .iter()
-                    .any(|existing| existing != &path && path.starts_with(existing));
-                if !already_covered {
-                    request.incremental_paths.insert(path);
-                }
-                if request.incremental_paths.len() > MAX_INCREMENTAL_SCAN_PATHS {
-                    // Collapse file paths in the same folder to their parent
-                    // directories and deduplicate parent/child directories.
-                    let collapsed_dirs: std::collections::HashSet<PathBuf> = request
-                        .incremental_paths
-                        .drain()
-                        .map(|p| collapse_incremental_target_dir(&p))
-                        .collect();
-                    let minimized = minimize_scan_candidates(collapsed_dirs);
-                    if minimized.len() <= MAX_INCREMENTAL_SCAN_PATHS {
-                        request.incremental_paths.extend(minimized);
-                    } else {
-                        // Split large bursts into bounded targeted incremental batches
-                        // instead of degrading into a full recursive cloud-drive scan,
-                        // partitioning `changed_sidecars` alongside each directory chunk.
-                        let all_sidecars = std::mem::take(&mut request.changed_sidecars);
-                        let mut chunks = minimized.chunks(MAX_INCREMENTAL_SCAN_PATHS);
-                        if let Some(first_chunk) = chunks.next() {
-                            request.changed_sidecars =
-                                partition_sidecars_for_chunk(&all_sidecars, first_chunk);
-                            request
-                                .incremental_paths
-                                .extend(first_chunk.iter().cloned());
-                        }
-                        for extra_chunk in chunks {
-                            let mut batch = PendingScan {
-                                has_non_scheduled_work: true,
-                                changed_sidecars: partition_sidecars_for_chunk(
-                                    &all_sidecars,
-                                    extra_chunk,
-                                ),
-                                enqueued_seq: next_pending_scan_seq(),
-                                ..PendingScan::default()
-                            };
-                            batch.incremental_paths.extend(extra_chunk.iter().cloned());
-                            requests.push_back(batch);
-                        }
-                    }
-                }
-            }
-            None => {
-                // Coalesce all pending non-completion incremental batches for this
-                // library into one full library scan.
-                let mut merged = PendingScan {
-                    full_scan: true,
-                    enqueued_seq: next_pending_scan_seq(),
-                    ..PendingScan::default()
-                };
-                let mut kept = std::collections::VecDeque::with_capacity(requests.len() + 1);
-                let mut inserted_full = false;
-                for existing in requests.drain(..) {
-                    if existing.completions.is_empty() {
-                        if existing.enqueued_seq != 0 && existing.enqueued_seq < merged.enqueued_seq
-                        {
-                            merged.enqueued_seq = existing.enqueued_seq;
-                        }
-                        merged.has_non_scheduled_work |= existing.has_non_scheduled_work;
-                        merged.refresh = merged.refresh.or(existing.refresh);
-                        if !inserted_full {
-                            kept.push_back(PendingScan::default());
-                            inserted_full = true;
-                        }
-                    } else {
-                        kept.push_back(existing);
-                    }
-                }
-                merged.merge_work(refresh);
-                if inserted_full {
-                    if let Some(slot) = kept.iter_mut().find(|r| r.completions.is_empty()) {
-                        *slot = merged;
-                    }
-                } else {
-                    kept.push_back(merged);
-                }
-                *requests = kept;
-            }
-        }
+        return;
+    }
+    if let Some(id) = library_id {
+        pending.record_library_queued(id);
+    }
+    let requests = pending.requests_mut().entry(library_id).or_default();
+    match incremental_path {
+        Some(path) => enqueue_library_incremental_path(requests, refresh, path),
+        None => coalesce_library_full_scan(requests, refresh),
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn take_scan_request<Q: PendingScanQueueStorage>(
     pending: &tokio::sync::Mutex<Q>,
 ) -> Option<ScanRequest> {
@@ -1672,18 +1776,13 @@ pub(crate) async fn take_next_runnable_scan_request<Q: PendingScanQueueStorage>(
     }
     let incremental_paths =
         (library_id.is_some() && !request.full_scan && !request.incremental_paths.is_empty())
-            .then_some(request.incremental_paths);
-    let changed_sidecars = if incremental_paths.is_some() {
-        request.changed_sidecars
-    } else {
-        std::collections::HashSet::new()
-    };
+            .then(|| request.incremental_paths.into_iter().collect());
     Some(ScanRequest {
         library_id,
         refresh: request.refresh,
         has_non_scheduled_work: request.has_non_scheduled_work,
         incremental_paths,
-        changed_sidecars,
+        changed_sidecars: request.changed_sidecars,
         skip_enrichment: request.skip_enrichment,
         completions: request.completions,
     })
@@ -3450,13 +3549,23 @@ async fn scan_single_library(
             };
             (resolved, sidecars)
         }
-        None => (
-            minimize_scan_candidates(library_paths.iter().cloned().collect())
+        None => {
+            let targets = minimize_scan_candidates(library_paths.iter().cloned().collect())
                 .into_iter()
                 .map(ScanTarget::RecursiveDir)
-                .collect(),
-            HashSet::new(),
-        ),
+                .collect();
+            let sidecars = if changed_sidecars.is_empty() {
+                HashSet::new()
+            } else {
+                let roots = collect_incremental_roots(&library_paths, protection).await;
+                if roots.is_empty() {
+                    changed_sidecars.clone()
+                } else {
+                    rebase_changed_sidecars_for_roots(&roots, changed_sidecars, protection).await
+                }
+            };
+            (targets, sidecars)
+        }
     };
 
     let scan = LibraryScan::new(
@@ -4536,5 +4645,163 @@ mod tests {
         }
         assert_eq!(chunk_count, 2);
         assert_eq!(observed_sidecars, expected_sidecars);
+    }
+
+    #[tokio::test]
+    async fn root_file_plus_over_64_subdirs_preserves_all_nested_targets_across_chunks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Movies");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_file = root.join("LooseRoot.mkv");
+        let root_poster = root.join("poster.jpg");
+        std::fs::write(&root_file, b"video").unwrap();
+        std::fs::write(&root_poster, b"poster").unwrap();
+
+        let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+        let library_id = 88_i64;
+        queue_incremental_scan_request(&pending, library_id, root_file).await;
+        queue_incremental_scan_request(&pending, library_id, root_poster.clone()).await;
+
+        let mut expected_recursive = HashSet::new();
+        let mut expected_sidecars = HashSet::from([root_poster]);
+        for idx in 0..70 {
+            let sub = root.join(format!("Film{idx:03}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let mkv = sub.join(format!("Film{idx:03}.mkv"));
+            std::fs::write(&mkv, b"video").unwrap();
+            queue_incremental_scan_request(&pending, library_id, mkv).await;
+            if idx == 68 {
+                let nfo = sub.join("movie.nfo");
+                std::fs::write(&nfo, b"<movie/>").unwrap();
+                expected_sidecars.insert(nfo.clone());
+                queue_incremental_scan_request(&pending, library_id, nfo).await;
+            }
+            expected_recursive.insert(ScanTarget::RecursiveDir(sub));
+        }
+
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let mut observed_targets = HashSet::new();
+        let mut observed_sidecars = HashSet::new();
+        let mut chunks = 0usize;
+        while let Some(req) = take_scan_request(&pending).await {
+            let paths = req.incremental_paths.expect("must stay incremental");
+            assert!(paths.len() <= MAX_INCREMENTAL_SCAN_PATHS);
+            let targets =
+                incremental_scan_targets_async(std::slice::from_ref(&root), &paths, &protection)
+                    .await;
+            observed_targets.extend(targets);
+            observed_sidecars.extend(req.changed_sidecars);
+            chunks += 1;
+        }
+        assert_eq!(chunks, 2);
+        assert!(observed_targets.contains(&ScanTarget::ShallowDir(root.clone())));
+        for expected in &expected_recursive {
+            assert!(
+                observed_targets.contains(expected),
+                "missing nested recursive target {expected:?} after root-file collapse"
+            );
+        }
+        assert_eq!(observed_sidecars, expected_sidecars);
+    }
+
+    #[tokio::test]
+    async fn full_scan_coalescing_preserves_and_rebases_changed_sidecars_and_closed_queue_fails_late_callers()
+     {
+        let pending = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
+        let library_id = 42_i64;
+        let nfo_before = PathBuf::from("/real/Movies/FilmA/movie.nfo");
+        let poster_before = PathBuf::from("/real/Movies/FilmB/poster.jpg");
+        let nfo_after = PathBuf::from("/real/Movies/FilmC/movie.nfo");
+
+        queue_incremental_scan_request(&pending, library_id, nfo_before.clone()).await;
+        queue_incremental_scan_request(&pending, library_id, poster_before.clone()).await;
+        // Coalesce pending incremental requests into a per-library full scan.
+        queue_scan_request(&pending, Some(library_id), None).await;
+        // An incremental sidecar arriving while the full scan is queued must also be retained.
+        queue_incremental_scan_request(&pending, library_id, nfo_after.clone()).await;
+
+        let full_req = take_next_runnable_scan_request(&pending, &HashSet::new(), false)
+            .await
+            .expect("full scan request must be runnable");
+        assert_eq!(full_req.library_id, Some(library_id));
+        assert!(full_req.incremental_paths.is_none());
+        assert_eq!(
+            full_req.changed_sidecars,
+            HashSet::from([nfo_before, poster_before, nfo_after])
+        );
+
+        #[cfg(unix)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let real_root = temp.path().join("real_movies");
+            let symlink_root = temp.path().join("configured_link");
+            let film_dir = real_root.join("FilmA");
+            std::fs::create_dir_all(&film_dir).unwrap();
+            std::os::unix::fs::symlink(&real_root, &symlink_root).unwrap();
+            let watcher_nfo = film_dir.join("movie.nfo");
+            std::fs::write(&watcher_nfo, b"<movie/>").unwrap();
+
+            let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+            let configured = [symlink_root.clone()];
+            let roots = collect_incremental_roots(&configured, &protection).await;
+            let rebased = rebase_changed_sidecars_for_roots(
+                &roots,
+                &HashSet::from([watcher_nfo]),
+                &protection,
+            )
+            .await;
+            assert_eq!(
+                rebased,
+                HashSet::from([symlink_root.join("FilmA/movie.nfo")])
+            );
+        }
+
+        // Shutdown closes the queue and fails both queued and late completion requests.
+        let (queued_tx, queued_rx) = oneshot::channel();
+        queue_synchronous_scan_request(
+            &pending,
+            LibraryScanRequest {
+                library_id,
+                skip_enrichment: true,
+                completion: queued_tx,
+            },
+        )
+        .await;
+        fail_unstarted_scans_on_shutdown(&pending).await;
+        assert_eq!(
+            queued_rx.await.unwrap(),
+            Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string())
+        );
+
+        let (late_sync_tx, late_sync_rx) = oneshot::channel();
+        queue_synchronous_scan_request(
+            &pending,
+            LibraryScanRequest {
+                library_id,
+                skip_enrichment: true,
+                completion: late_sync_tx,
+            },
+        )
+        .await;
+        assert_eq!(
+            late_sync_rx.await.unwrap(),
+            Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string())
+        );
+
+        let (late_refresh_tx, late_refresh_rx) = oneshot::channel();
+        queue_scan_request(
+            &pending,
+            Some(library_id),
+            Some(ScheduledRefresh {
+                cancel_rx: watch::channel(false).1,
+                completion: late_refresh_tx,
+            }),
+        )
+        .await;
+        assert_eq!(
+            late_refresh_rx.await.unwrap(),
+            Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string())
+        );
+        assert!(take_scan_request(&pending).await.is_none());
     }
 }

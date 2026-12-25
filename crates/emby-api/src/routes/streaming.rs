@@ -487,7 +487,7 @@ async fn stream_item_head(
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
 
-    if q.static_param == Some(false) {
+    if !is_direct_stream_request(q) {
         let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "copy");
         let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "copy");
         if let Some(response) =

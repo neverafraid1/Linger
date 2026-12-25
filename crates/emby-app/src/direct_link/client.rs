@@ -102,6 +102,7 @@ impl DirectLinkService {
     pub fn clear_cache(&self) -> usize {
         let mut active = lock_unpoisoned(&self.active);
         let count = active.cache.entry_count();
+        active.cache.clear();
         *active = Arc::new(Snapshot {
             config: active.config.clone(),
             load_failure: active.load_failure,
@@ -164,7 +165,7 @@ impl DirectLinkService {
         let started = Instant::now();
         let result = snapshot
             .cache
-            .resolve((&ctx).into(), self.post(config, &ctx))
+            .resolve_with_config((&ctx).into(), config, self.post(config, &ctx))
             .await;
         let report = summarize(&result, config.allow_fallback, started);
         self.record(ctx, report);
@@ -620,7 +621,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_failures_are_shared_only_until_the_next_attempt() {
+    async fn concurrent_failures_coalesce_and_hit_short_negative_cache_until_cleared() {
         let mock = MockResolver::start(500, "", 80).await;
         let service = DirectLinkService::new();
         service.apply_config(mock.config());
@@ -628,6 +629,14 @@ mod tests {
         assert_eq!(first, DirectLinkResolution::Fallback);
         assert_eq!(second, first);
         assert_eq!(mock.requests.len(), 1);
+        // Immediate follow-up Range request hits the 5s transient negative cache.
+        assert_eq!(
+            service.resolve(context()).await,
+            DirectLinkResolution::Fallback
+        );
+        assert_eq!(mock.requests.len(), 1);
+        // Explicit cache clear immediately forces a fresh upstream resolution.
+        service.clear_cache();
         assert_eq!(
             service.resolve(context()).await,
             DirectLinkResolution::Fallback
@@ -669,11 +678,14 @@ mod tests {
                 assert_eq!(service.config_view().cache_entry_count, 0);
             }
         }
-        assert_eq!(mock.requests.len(), 4);
+        // `allow_fallback == true` caches the negative outcome across sequential
+        // Range requests (1 POST), while `allow_fallback == false` never caches
+        // blocked/error rejections (2 POSTs).
+        assert_eq!(mock.requests.len(), 3);
     }
 
     #[tokio::test]
-    async fn explicit_fallback_is_never_cached_and_respects_policy() {
+    async fn explicit_fallback_caches_negatively_for_fallback_ranges_and_respects_policy() {
         check_policies(204, "", 0, true).await;
         for body in [
             r#"{"fallback":true,"url":"https://ignored"}"#,
@@ -715,7 +727,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_bodies_status_redirects_and_timeouts_are_uncached_errors() {
+    async fn invalid_bodies_status_redirects_and_timeouts_short_cache_only_on_fallback() {
         check_policies(200, "{malformed secret", 0, false).await;
         check_policies(200, r#"["https://example.com",600,false,{}]"#, 0, false).await;
         check_policies(200, &format!("{{}}{}", " ".repeat(65_535)), 0, false).await;

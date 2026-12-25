@@ -3688,8 +3688,110 @@ async fn save_local_artwork_copy(
     write_artwork_copy(&dest, &bytes, overwrite).await;
 }
 
-async fn write_artwork_copy(dest: &Path, bytes: &[u8], overwrite: bool) {
+async fn record_artwork_self_write(dest: &Path, bytes: &[u8]) {
+    emby_scanner::record_recent_linlang_write(dest, bytes);
+    if let Ok(Ok(canonical)) = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        tokio::fs::canonicalize(dest),
+    )
+    .await
+        && canonical != dest
+    {
+        emby_scanner::record_recent_linlang_write(&canonical, bytes);
+    }
+}
+
+async fn fallback_create_new_artwork(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .await
+    {
+        Ok(mut file) => {
+            let write_result = async {
+                file.write_all(bytes).await?;
+                file.flush().await
+            }
+            .await;
+            drop(file);
+            match write_result {
+                Ok(()) => {
+                    record_artwork_self_write(dest, bytes).await;
+                    Ok(())
+                }
+                Err(error) => {
+                    emby_scanner::remove_recent_linlang_write(dest);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    Err(error)
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => {
+            emby_scanner::remove_recent_linlang_write(dest);
+            Err(error)
+        }
+    }
+}
+
+async fn write_artwork_copy_no_clobber(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    if tokio::fs::try_exists(dest).await.unwrap_or(false) {
+        return Ok(());
+    }
+    let file_name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("artwork");
+    let temp_path = dest.with_file_name(format!(
+        ".{file_name}.linlang-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let stage_result = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .await?;
+        file.write_all(bytes).await?;
+        file.flush().await
+    }
+    .await;
+    if let Err(error) = stage_result {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(error);
+    }
+
+    emby_scanner::record_recent_linlang_write(dest, bytes);
+    let link_result = tokio::fs::hard_link(&temp_path, dest).await;
+    let _ = tokio::fs::remove_file(&temp_path).await;
+
+    match link_result {
+        Ok(()) => {
+            record_artwork_self_write(dest, bytes).await;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            fallback_create_new_artwork(dest, bytes).await
+        }
+        Err(error) => {
+            emby_scanner::remove_recent_linlang_write(dest);
+            Err(error)
+        }
+    }
+}
+
+async fn write_artwork_copy(dest: &Path, bytes: &[u8], overwrite: bool) {
     if overwrite {
         if let Err(error) = emby_scanner::atomic_write_bytes(dest, bytes, "artwork").await {
             warn!(
@@ -3700,54 +3802,12 @@ async fn write_artwork_copy(dest: &Path, bytes: &[u8], overwrite: bool) {
         }
         return;
     }
-    // Atomic no-clobber write avoids concurrent race conditions when sibling
-    // files or parallel scrapes target the same artwork filename.
-    match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .await
-    {
-        Ok(mut file) => {
-            emby_scanner::record_recent_linlang_write(dest, bytes);
-            let write_result = async {
-                file.write_all(bytes).await?;
-                file.flush().await
-            }
-            .await;
-            drop(file);
-            match write_result {
-                Ok(()) => {
-                    emby_scanner::record_recent_linlang_write(dest, bytes);
-                    if let Ok(Ok(canonical)) = tokio::time::timeout(
-                        std::time::Duration::from_millis(100),
-                        tokio::fs::canonicalize(dest),
-                    )
-                    .await
-                        && canonical != dest
-                    {
-                        emby_scanner::record_recent_linlang_write(&canonical, bytes);
-                    }
-                }
-                Err(error) => {
-                    emby_scanner::remove_recent_linlang_write(dest);
-                    warn!(
-                        dest = %dest.display(),
-                        %error,
-                        "Cannot write local artwork copy alongside media file"
-                    );
-                    let _ = tokio::fs::remove_file(dest).await;
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            warn!(
-                dest = %dest.display(),
-                %error,
-                "Cannot save local artwork copy alongside media file"
-            );
-        }
+    if let Err(error) = write_artwork_copy_no_clobber(dest, bytes).await {
+        warn!(
+            dest = %dest.display(),
+            %error,
+            "Cannot save local artwork copy alongside media file"
+        );
     }
 }
 
@@ -6082,6 +6142,35 @@ mod decoupling_unit_tests {
         tokio::fs::write(&file, b"poster-bytes-v2").await.unwrap();
         let tag_v2 = compute_tag(&file).await;
         assert_ne!(tag_v1, tag_v2);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn staged_no_clobber_artwork_write_publishes_atomically_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!("linlang-art-write-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let dest = dir.join("poster.jpg");
+
+        write_artwork_copy(&dest, b"initial-artwork-bytes", false).await;
+        assert_eq!(
+            tokio::fs::read(&dest).await.unwrap(),
+            b"initial-artwork-bytes"
+        );
+        assert!(emby_scanner::is_recent_linlang_self_write_sync(&dest));
+
+        // Second no-clobber write must leave existing bytes untouched and leave no staging temp files.
+        write_artwork_copy(&dest, b"replacement-bytes", false).await;
+        assert_eq!(
+            tokio::fs::read(&dest).await.unwrap(),
+            b"initial-artwork-bytes"
+        );
+        let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(names, vec!["poster.jpg"]);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

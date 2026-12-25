@@ -368,6 +368,48 @@ pub async fn logout_by_access_token(pool: &PgPool, token: &str) -> AppResult<()>
     Ok(())
 }
 
+/// Atomically delete access tokens and mark sessions inactive for `user_id`
+/// (excluding `keep_session_id` when `Some`), returning affected
+/// `(session_id, access_token)` pairs in a single CTE statement.
+pub async fn revoke_for_user_except(
+    pool: &PgPool,
+    user_id: Uuid,
+    keep_session_id: Option<&str>,
+) -> AppResult<Vec<(String, Option<String>)>> {
+    let rows = sqlx::query_as::<_, (String, Option<String>)>(
+        r#"WITH revoked_tokens AS (
+               DELETE FROM session_access_tokens AS tokens
+               USING sessions
+               WHERE tokens.session_id = sessions.id
+                 AND sessions.user_id = $1
+                 AND ($2::text IS NULL OR sessions.id <> $2)
+               RETURNING tokens.session_id, tokens.token
+           ),
+           deactivated_sessions AS (
+               UPDATE sessions
+               SET is_active = FALSE,
+                   now_playing_item_id = NULL,
+                   now_playing_position_ticks = NULL,
+                   last_activity_date = NOW()
+               WHERE user_id = $1
+                 AND ($2::text IS NULL OR id <> $2)
+                 AND (is_active = TRUE OR id IN (SELECT session_id FROM revoked_tokens))
+               RETURNING id
+           )
+           SELECT ds.id, rt.token
+           FROM deactivated_sessions ds
+           LEFT JOIN revoked_tokens rt ON rt.session_id = ds.id
+           UNION
+           SELECT rt.session_id, rt.token
+           FROM revoked_tokens rt"#,
+    )
+    .bind(user_id)
+    .bind(keep_session_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 /// 批量更新多个 session 的 last_activity_date，并同步推进关联用户的
 /// `users.last_activity_at`（单调递增，供后台 30s 批次任务调用）。
 ///

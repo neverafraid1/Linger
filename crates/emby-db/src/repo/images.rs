@@ -336,11 +336,15 @@ pub async fn get_media_version_image_target(
 ) -> emby_core::error::AppResult<Option<MediaVersionImageTarget>> {
     let row = sqlx::query_as::<_, MediaVersionImageTargetRow>(
         r#"SELECT v.entity_id, e.library_id, e.type AS item_type,
-                  e.official_rating, e.tags,
+                  COALESCE(NULLIF(btrim(e.official_rating), ''), series_e.official_rating) AS official_rating,
+                  e.tags,
                   i.id AS id, i.owner_id, i.owner_type, i.image_type,
                   i.image_index, i.path, i.tag, i.width, i.height, i.size, i.format
            FROM media_versions v
            JOIN media_entities e ON e.id = v.entity_id
+           LEFT JOIN media_versions series_v ON series_v.id = e.series_id
+           LEFT JOIN media_entities series_e ON series_e.id = series_v.entity_id
+                                            AND series_e.type = 'Series'
            LEFT JOIN images i ON i.owner_type = 'Entity'
                              AND i.owner_id = v.entity_id
                              AND i.image_type = $2

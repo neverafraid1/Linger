@@ -14,7 +14,7 @@ pub mod provider_ids;
 pub mod scanner;
 pub mod watcher;
 
-const RECENT_SELF_WRITE_TTL: Duration = Duration::from_secs(12);
+const RECENT_SELF_WRITE_TTL: Duration = Duration::from_secs(45);
 const FULL_DIGEST_MAX_BYTES: usize = 256 * 1024;
 const SAMPLE_SLICE_BYTES: usize = 64 * 1024;
 

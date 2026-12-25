@@ -7,7 +7,7 @@ import ItemDetailModal from '../components/ItemDetailModal'
 import SafeImage from '../components/SafeImage'
 import { Button, RefreshButton } from '../components/ui/button'
 import { AlertBanner, Card, EmptyState, LoadingState } from '../components/ui/primitives'
-import { getCachedView, setCachedView } from '../lib/viewCache'
+import { getCachedView, invalidateUserMediaStateCaches, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 
 const ITEM_FIELDS = ['Overview', 'RunTimeTicks', 'OfficialRating', 'CommunityRating', 'UserData'].join(',')
@@ -330,7 +330,10 @@ export default function HomePage() {
           itemId={detailItem.Id}
           initialItem={detailItem}
           onClose={() => setDetailItem(null)}
-          onRefresh={() => void loadHome()}
+          onRefresh={() => {
+            invalidateUserMediaStateCaches()
+            void loadHome()
+          }}
         />
       )}
     </div>

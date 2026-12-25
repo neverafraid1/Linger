@@ -61,12 +61,12 @@ export default function PosterizarrPage() {
     const seq = saveSeqRef.current
     try {
       const [view, rows] = await Promise.all([client.getConfig(), client.getLogs()])
+      if (seq !== saveSeqRef.current || busyRef.current === 'save') return
       setLogs(rows)
       setPollError('')
-      if (seq === saveSeqRef.current && busyRef.current !== 'save') {
-        setLive(view)
-      }
+      setLive(view)
     } catch (error) {
+      if (seq !== saveSeqRef.current || busyRef.current === 'save') return
       const message = error instanceof Error && error.message ? error.message : '请求失败，请检查配置。'
       setPollError(message)
     }
@@ -110,6 +110,7 @@ export default function PosterizarrPage() {
 
   async function submit(action: 'test' | 'save') {
     if (busy || stale || invalid) return
+    busyRef.current = action
     setBusy(action)
     setFeedback('')
     setActionError('')
@@ -131,8 +132,10 @@ export default function PosterizarrPage() {
       } else {
         const next = await client.updateConfig(updatePayload(base, draft))
         saveSeqRef.current += 1
+        busyRef.current = undefined
         setLive(next)
         setForm(undefined)
+        setPollError('')
         setFeedback('配置已保存')
         toast.success('配置已保存')
         poller.refresh()
@@ -148,6 +151,7 @@ export default function PosterizarrPage() {
       setFeedback(message)
       toast.error(message)
     } finally {
+      busyRef.current = undefined
       setBusy(undefined)
     }
   }

@@ -383,7 +383,11 @@ pub(super) async fn get_remote_image_providers(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let resource = require_metadata_read_resource(&state, &auth, &id).await?;
+    let resource = match require_metadata_read_resource(&state, &auth, &id).await {
+        Ok(resource) => resource,
+        Err(AppError::NotFound(_)) => return Err(emby_object_ref_error()),
+        Err(error) => return Err(error),
+    };
     let item_type = resource.item_type();
     let provider_order = match &resource {
         MetadataReadResource::Collection(_) => vec![RemoteImageProvider::TheMovieDb],
@@ -519,14 +523,14 @@ pub(super) async fn download_remote_image(
     require_admin(&auth)?;
     let item_id = parse_metadata_download_resource_id(&id)?;
 
-    let (owner_type, storage_type, storage_id) =
+    let (storage_type, storage_id) =
         if let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? {
-            ("Item", "Entity", item.entity_id)
+            ("Entity", item.entity_id)
         } else if emby_db::repo::collections::get_by_id(&state.db, item_id)
             .await?
             .is_some()
         {
-            ("Collection", "Collection", item_id)
+            ("Collection", item_id)
         } else {
             return Err(metadata_requested_item_not_found_error());
         };
@@ -575,7 +579,7 @@ pub(super) async fn download_remote_image(
 
     let download = async move {
         let _download_claim = download_claim;
-        save_remote_image(&state, owner_type, item_id, &image_type, None, &url).await?;
+        save_remote_image(&state, storage_type, storage_id, &image_type, None, &url).await?;
         state.broadcast_image_change(item_id);
         Ok::<(), AppError>(())
     };
@@ -609,15 +613,67 @@ pub(super) async fn collection_for_metadata_access(
     auth: &AuthenticatedUser,
     collection_id: i64,
 ) -> AppResult<Option<emby_db::models::CollectionRow>> {
-    let collection = emby_db::repo::collections::get_by_id(&state.db, collection_id).await?;
-    if let Some(collection) = collection {
-        if auth.is_admin || collection.user_id.is_none() || collection.user_id == Some(auth.user_id)
-        {
+    let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, collection_id).await?
+    else {
+        return Ok(None);
+    };
+    if auth.is_admin || collection.user_id == Some(auth.user_id) {
+        return Ok(Some(collection));
+    }
+    if collection.user_id.is_none() {
+        let access =
+            crate::routes::access::UserAccessContext::for_user(&state.inner, auth.user_id).await?;
+        if access.is_admin {
             return Ok(Some(collection));
         }
-        return Err(AppError::NotFound(format!(
-            "Item {collection_id} not found"
-        )));
+        if access.visible_library_ids.is_empty() {
+            return Ok(None);
+        }
+        if let Some(ext_list) =
+            emby_db::repo::external_lists::get_by_target_collection_id(&state.db, collection_id)
+                .await?
+        {
+            if crate::routes::external_lists::can_access_external_list_collection(
+                state,
+                auth.user_id,
+                auth.is_admin,
+                &ext_list,
+                &access,
+            )
+            .await?
+            {
+                return Ok(Some(collection));
+            }
+            return Ok(None);
+        }
+        let browse = emby_db::repo::collections::browse_page(
+            &state.db,
+            &emby_db::repo::collections::CollectionBrowseQuery {
+                viewer_user_id: auth.user_id,
+                is_admin: false,
+                visible_library_ids: &access.visible_library_ids,
+                policy: access.visibility_policy(),
+                collection_ids: &[collection_id],
+                requested_item_ids: &[],
+                exclude_tokens: &[],
+                include_user_data: false,
+                is_favorite: None,
+                search_term: None,
+                enable_chinese_search: false,
+                enable_pinyin_sort: false,
+                name_starts_with: None,
+                name_starts_with_or_greater: None,
+                name_less_than: None,
+                sort_by: None,
+                sort_order: None,
+                start_index: 0,
+                limit: Some(0),
+            },
+        )
+        .await?;
+        if browse.total_count > 0 {
+            return Ok(Some(collection));
+        }
     }
     Ok(None)
 }

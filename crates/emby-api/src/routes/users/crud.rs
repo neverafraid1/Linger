@@ -311,6 +311,9 @@ async fn resolve_password_reset_rate_limit_ip(
 }
 
 async fn hash_password_off_thread(state: &ApiState, password: &str) -> AppResult<String> {
+    if password.is_empty() {
+        return Ok(String::new());
+    }
     let permit = state.acquire_password_verification_permit().await?;
     let password = password.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -326,22 +329,17 @@ async fn revoke_user_sessions(
     user_id: Uuid,
     keep_session_id: Option<&str>,
 ) -> AppResult<()> {
-    let active_sessions = emby_db::repo::sessions::get_active(&state.db).await?;
-    let mut revoked_session_ids = Vec::new();
-    for session in active_sessions {
-        if session.user_id != Some(user_id) {
-            continue;
-        }
-        if keep_session_id.is_some_and(|keep| session.id == keep) {
-            continue;
-        }
-        while let Some(token) =
-            emby_db::repo::sessions::access_token_for_session(&state.db, &session.id).await?
-        {
-            emby_db::repo::sessions::logout_by_access_token(&state.db, &token).await?;
+    let revoked =
+        emby_db::repo::sessions::revoke_for_user_except(&state.db, user_id, keep_session_id)
+            .await?;
+    let mut revoked_session_ids = Vec::with_capacity(revoked.len());
+    for (session_id, token) in revoked {
+        if let Some(token) = token {
             state.remove_cached_session(&token).await;
         }
-        revoked_session_ids.push(session.id);
+        if !revoked_session_ids.contains(&session_id) {
+            revoked_session_ids.push(session_id);
+        }
     }
     if !revoked_session_ids.is_empty() {
         state
@@ -362,6 +360,14 @@ async fn revoke_user_sessions(
     for token in extra_tokens {
         state.remove_cached_session(&token).await;
     }
+    state.ws_connections.retain(|sid, conn| {
+        conn.user_id != user_id
+            || keep_session_id.is_some_and(|keep| {
+                sid == keep
+                    || sid.starts_with(&format!("{keep}:"))
+                    || sid.starts_with(&format!("log-stream:{keep}:"))
+            })
+    });
     state.invalidate_active_sessions_snapshot();
     Ok(())
 }
@@ -819,11 +825,14 @@ pub(super) async fn change_password(
         }
     }
 
-    let new_pw = body
-        .new_pw
-        .as_deref()
-        .or(body.new_password.as_deref())
-        .unwrap_or("");
+    let new_pw = if body.reset_password == Some(true) {
+        ""
+    } else {
+        body.new_pw
+            .as_deref()
+            .or(body.new_password.as_deref())
+            .unwrap_or("")
+    };
     let hash = hash_password_off_thread(&state, new_pw).await?;
     emby_db::repo::users::update_password(&state.db, uid, &hash).await?;
     if body.reset_password == Some(true) || auth.user_id != uid {

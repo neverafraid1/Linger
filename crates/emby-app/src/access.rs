@@ -130,22 +130,28 @@ impl UserAccessContext {
         let Some(policy) = self.tag_visibility_policy.as_ref() else {
             return true;
         };
-        let normalized_policy_tags: Vec<String> = policy
-            .tags
-            .iter()
-            .map(|tag| tag.trim().to_lowercase())
-            .filter(|tag| !tag.is_empty())
-            .collect();
-        if normalized_policy_tags.is_empty() {
+        if !policy.tags.iter().any(|tag| !tag.trim().is_empty()) {
             return true;
         }
         let has_match = tags.as_array().is_some_and(|entries| {
             entries.iter().filter_map(Value::as_str).any(|entry| {
-                let normalized = entry.trim().to_lowercase();
-                !normalized.is_empty()
-                    && normalized_policy_tags
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                if trimmed.is_ascii() {
+                    policy
+                        .tags
                         .iter()
-                        .any(|policy_tag| policy_tag == &normalized)
+                        .map(|tag| tag.trim())
+                        .any(|policy_tag| policy_tag.eq_ignore_ascii_case(trimmed))
+                } else {
+                    let normalized = trimmed.to_lowercase();
+                    policy.tags.iter().any(|policy_tag| {
+                        let pt = policy_tag.trim();
+                        pt == normalized || (!pt.is_ascii() && pt.to_lowercase() == normalized)
+                    })
+                }
             })
         });
         if policy.inclusive {
@@ -191,7 +197,7 @@ fn extract_tag_visibility_policy(policy: &Value) -> Option<TagVisibilityPolicy> 
                 .filter_map(Value::as_str)
                 .map(str::trim)
                 .filter(|tag| !tag.is_empty())
-                .map(str::to_string)
+                .map(str::to_lowercase)
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -615,5 +621,12 @@ mod tests {
             }))
             .is_none()
         );
+        let extracted = extract_tag_visibility_policy(&json!({
+            "BlockedTags": ["  NSFW ", "兒童不宜", "Sci-Fi"],
+            "IsTagBlockingModeInclusive": false
+        }))
+        .unwrap();
+        assert_eq!(extracted.tags, vec!["nsfw", "兒童不宜", "sci-fi"]);
+        assert!(!extracted.inclusive);
     }
 }

@@ -938,14 +938,14 @@ pub async fn get_resume_item_page(
                       LIMIT 1
                  ) resolved ON TRUE
                 WHERE {RESUME_DATA_FILTER_SQL}
-                ORDER BY data.last_played_date DESC NULLS LAST, data.data_key ASC
+                ORDER BY data.last_played_date DESC, data.data_key ASC
                 OFFSET $8 LIMIT $9
            )
            SELECT {}
              FROM paged_resume
              JOIN media_entities media_items ON media_items.id = paged_resume.entity_id
              JOIN media_versions version ON version.id = paged_resume.version_id
-            ORDER BY paged_resume.last_played_date DESC NULLS LAST, paged_resume.data_key ASC"#,
+            ORDER BY paged_resume.last_played_date DESC, paged_resume.data_key ASC"#,
         crate::repo::items::media_item_select_cols(),
     );
     let rows = sqlx::query_as::<_, crate::models::MediaItemRow>(sql)

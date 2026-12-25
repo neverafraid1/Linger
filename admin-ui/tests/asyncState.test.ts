@@ -145,3 +145,109 @@ test('visibility-aware polling pauses interval ticks while hidden and triggers a
     }
   }
 })
+
+test('setPolling transitions and visibility changes during in-flight reads never fork duplicate loops', async () => {
+  const listeners = new Set<() => void>()
+  const mockDoc = {
+    visibilityState: 'visible' as 'visible' | 'hidden',
+    addEventListener(event: string, cb: () => void) {
+      if (event === 'visibilitychange') listeners.add(cb)
+    },
+    removeEventListener(event: string, cb: () => void) {
+      if (event === 'visibilitychange') listeners.delete(cb)
+    },
+  }
+  const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  Object.defineProperty(globalThis, 'document', {
+    value: mockDoc,
+    configurable: true,
+    writable: true,
+  })
+
+  const emitVisibility = (state: 'visible' | 'hidden') => {
+    mockDoc.visibilityState = state
+    for (const cb of listeners) cb()
+  }
+  const wait = (ms = 20) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+  try {
+    let calls = 0
+    let inFlight = 0
+    let maxConcurrent = 0
+    const pending: Array<() => void> = []
+
+    const poller = createSingleFlightPoller(() => {
+      calls += 1
+      inFlight += 1
+      if (inFlight > maxConcurrent) maxConcurrent = inFlight
+      return new Promise<void>(resolve => {
+        pending.push(() => {
+          inFlight -= 1
+          resolve()
+        })
+      })
+    }, 8)
+
+    // Read #1 starts immediately; toggling setPolling and visibility while in-flight
+    // must not spawn concurrent reads or extra timers.
+    poller.start()
+    poller.setPolling(true)
+    poller.setPolling(false)
+    poller.setPolling(true)
+    assert.equal(calls, 1)
+    assert.equal(inFlight, 1)
+
+    emitVisibility('hidden')
+    emitVisibility('visible')
+    emitVisibility('hidden')
+    emitVisibility('visible')
+    await wait(20)
+    assert.equal(calls, 1)
+    assert.equal(maxConcurrent, 1)
+
+    // Completing read #1 drains at most one queued visibility refresh (read #2).
+    pending.shift()!()
+    await Promise.resolve()
+    assert.equal(calls, 2)
+    assert.equal(inFlight, 1)
+
+    // Disabling polling while read #2 is in-flight prevents visibility wakeups and
+    // prevents arming a trailing interval timer when read #2 completes.
+    poller.setPolling(false)
+    emitVisibility('hidden')
+    emitVisibility('visible')
+    pending.shift()!()
+    await wait(25)
+    assert.equal(calls, 2)
+    assert.equal(inFlight, 0)
+
+    // Re-enabling polling schedules a single loop; completing read #3 while hidden pauses the loop.
+    poller.setPolling(true)
+    await wait(20)
+    assert.equal(calls, 3)
+    assert.equal(inFlight, 1)
+    emitVisibility('hidden')
+    pending.shift()!()
+    await wait(25)
+    assert.equal(calls, 3)
+    assert.equal(inFlight, 0)
+
+    // Returning to visible resumes immediately without duplicate loops.
+    emitVisibility('visible')
+    assert.equal(calls, 4)
+    assert.equal(inFlight, 1)
+    poller.setPolling(false)
+    poller.stop()
+    pending.shift()!()
+    await wait(20)
+    assert.equal(calls, 4)
+    assert.equal(maxConcurrent, 1)
+    assert.equal(listeners.size, 0)
+  } finally {
+    if (originalDescriptor) {
+      Object.defineProperty(globalThis, 'document', originalDescriptor)
+    } else {
+      delete (globalThis as { document?: unknown }).document
+    }
+  }
+})

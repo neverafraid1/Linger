@@ -671,15 +671,23 @@ fn path_matches_clouddrive_prefixes(
         .any(|prefix| PathFormat::is_under(path, prefix).is_some())
 }
 
-fn path_matches_enabled_direct_link(
+pub(crate) fn path_matches_enabled_direct_link(
     config: &emby_app::direct_link::DirectLinkConfig,
     library_id: Option<i64>,
     path: &str,
 ) -> bool {
+    use emby_dto::admin::DirectLinkNetworkPolicy;
+
+    if config.library_ids.is_empty()
+        && config.path_prefixes.is_empty()
+        && config.network_policy == DirectLinkNetworkPolicy::WanOnly
+    {
+        return false;
+    }
     config.matches_scope(library_id, path, false, false)
 }
 
-async fn is_path_managed_by_clouddrive(state: &ApiState, path: &str) -> bool {
+pub(crate) async fn is_path_managed_by_clouddrive(state: &ApiState, path: &str) -> bool {
     use emby_core::concurrency::lock_unpoisoned;
     use std::time::{Duration, Instant};
 
@@ -1689,6 +1697,30 @@ mod tests {
             &dl_cfg,
             Some(7),
             "/local/Movie.mkv"
+        ));
+
+        // Unscoped `WanOnly` 302 rules must NOT treat every local disk path as
+        // 302-managed, whereas unscoped `All` or explicitly scoped `WanOnly` does.
+        let unscoped_wan = emby_app::direct_link::DirectLinkConfig {
+            enabled: true,
+            resolver_url: "http://127.0.0.1:8097/resolve".into(),
+            network_policy: emby_dto::admin::DirectLinkNetworkPolicy::WanOnly,
+            ..Default::default()
+        }
+        .sanitized();
+        assert!(!path_matches_enabled_direct_link(
+            &unscoped_wan,
+            Some(1),
+            "/srv/local/Movie.mkv"
+        ));
+        let unscoped_all = emby_app::direct_link::DirectLinkConfig {
+            network_policy: emby_dto::admin::DirectLinkNetworkPolicy::All,
+            ..unscoped_wan
+        };
+        assert!(path_matches_enabled_direct_link(
+            &unscoped_all,
+            Some(1),
+            "/srv/local/Movie.mkv"
         ));
 
         assert!(path_matches_clouddrive_prefixes(

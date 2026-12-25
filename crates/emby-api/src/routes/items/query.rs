@@ -2058,9 +2058,11 @@ pub(super) async fn get_user_item(
             return Ok(Json(genre).into_response());
         }
     };
-    // The shared DTO also uses this row. Carry one epoch through access
-    // checks, both single-flight locks and both levels of cache fills.
-    let cache_epoch = state.media_read_cache_epoch();
+    // The shared DTO also uses this row. Carry both the global catalog epoch
+    // and the user-scoped media epoch through access checks, single-flight
+    // locks, and both levels of cache fills.
+    let user_cache_epoch = state.user_media_read_cache_epoch(user_id);
+    let cache_epoch = user_cache_epoch.0;
     let row = item_if_accessible(&state, user_id, item_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
@@ -2085,7 +2087,7 @@ pub(super) async fn get_user_item(
         user_id,
         &user_cache_key,
         &local_user_cache_key,
-        cache_epoch,
+        user_cache_epoch,
     )
     .await?
     {
@@ -2098,7 +2100,7 @@ pub(super) async fn get_user_item(
         user_id,
         &user_cache_key,
         &local_user_cache_key,
-        cache_epoch,
+        user_cache_epoch,
     )
     .await?
     {
@@ -2140,28 +2142,26 @@ pub(super) async fn get_user_item(
         ))
         .map_err(|error| AppError::InternalError(format!("Cannot encode item detail: {error}")))?
     };
-    if state.media_read_cache_epoch() == cache_epoch {
-        state
-            .cache_user_item_detail_json(
-                user_id,
-                item_id,
-                &user_cache_key,
-                &payload,
-                ITEM_DETAIL_USER_CACHE_TTL,
-            )
-            .await;
-    }
+    state
+        .cache_user_item_detail_json_if_current(
+            user_id,
+            item_id,
+            &user_cache_key,
+            &payload,
+            ITEM_DETAIL_USER_CACHE_TTL,
+            user_cache_epoch,
+        )
+        .await;
     let bytes =
         Bytes::from(serde_json::to_vec(&payload).map_err(|error| {
             AppError::InternalError(format!("Cannot encode item detail: {error}"))
         })?);
-    if state.media_read_cache_epoch() == cache_epoch {
-        state.cache_item_detail_response_locally(
-            local_user_cache_key,
-            bytes.clone(),
-            ITEM_DETAIL_USER_CACHE_TTL,
-        );
-    }
+    state.cache_item_detail_response_locally_for_user_if_current(
+        local_user_cache_key,
+        bytes.clone(),
+        ITEM_DETAIL_USER_CACHE_TTL,
+        user_cache_epoch,
+    );
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
@@ -2170,7 +2170,7 @@ async fn cached_user_item_detail_bytes(
     user_id: Uuid,
     user_cache_key: &str,
     local_user_cache_key: &str,
-    cache_epoch: u64,
+    user_cache_epoch: (u64, u64),
 ) -> AppResult<Option<Bytes>> {
     if let Some(bytes) = state.cached_item_detail_response_locally(local_user_cache_key) {
         return Ok(Some(bytes));
@@ -2182,13 +2182,12 @@ async fn cached_user_item_detail_bytes(
         let bytes = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
             AppError::InternalError(format!("Cannot encode item detail: {error}"))
         })?);
-        if state.media_read_cache_epoch() == cache_epoch {
-            state.cache_item_detail_response_locally(
-                local_user_cache_key.to_owned(),
-                bytes.clone(),
-                ITEM_DETAIL_USER_CACHE_TTL,
-            );
-        }
+        state.cache_item_detail_response_locally_for_user_if_current(
+            local_user_cache_key.to_owned(),
+            bytes.clone(),
+            ITEM_DETAIL_USER_CACHE_TTL,
+            user_cache_epoch,
+        );
         return Ok(Some(bytes));
     }
     Ok(None)

@@ -358,10 +358,19 @@ async fn read_directory_files_with(
     Some(files)
 }
 
+const MAX_SCAN_DIRECTORY_DEPTH: usize = 64;
+
 #[cfg(unix)]
-type VisitedDirKey = (u64, u64);
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VisitedDirKey(u64, u64);
 #[cfg(not(unix))]
-type VisitedDirKey = PathBuf;
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VisitedDirKey(PathBuf);
+
+enum TraversalStep {
+    Enter { dir: PathBuf, depth: usize },
+    Exit(VisitedDirKey),
+}
 
 async fn resolve_visited_dir_key(
     dir: &Path,
@@ -370,12 +379,13 @@ async fn resolve_visited_dir_key(
 ) -> Result<Option<VisitedDirKey>, bool> {
     match traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::metadata(dir)).await {
         #[cfg(unix)]
-        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+        Ok(meta) => Ok((meta.ino() != 0).then_some(VisitedDirKey(meta.dev(), meta.ino()))),
         #[cfg(not(unix))]
         Ok(_) => Ok(
             traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::canonicalize(dir))
                 .await
-                .ok(),
+                .ok()
+                .map(VisitedDirKey),
         ),
         Err(error) if !is_root && error.kind() == std::io::ErrorKind::NotFound => {
             debug!("Skipping vanished subdirectory {}: {error}", dir.display());
@@ -397,8 +407,64 @@ async fn resolve_visited_dir_key(
     }
 }
 
-/// Iterative depth-first directory traversal (preserves deterministic sorted
-/// pre-order traversal without heap-boxing every recursive async frame).
+async fn emit_discovered_directory_items(
+    dir: &Path,
+    media_files: Vec<PathBuf>,
+    companion_files: Vec<PathBuf>,
+    sender: &mpsc::Sender<DiscoveredItem>,
+) -> bool {
+    if media_files.is_empty() {
+        return true;
+    }
+    let single_media_in_dir = media_files.len() == 1;
+    let directory_movie_nfo_is_shared = directory_contains_one_movie(&media_files);
+    let companion_index = CompanionIndex::new(companion_files);
+    for media_path in media_files {
+        let item = build_discovered_item(
+            dir,
+            media_path,
+            &companion_index,
+            single_media_in_dir,
+            directory_movie_nfo_is_shared,
+        );
+        if sender.send(item).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_recursive_subdirs(
+    stack: &mut Vec<TraversalStep>,
+    dir: &Path,
+    depth: usize,
+    recursive: bool,
+    subdirs: Vec<PathBuf>,
+) {
+    if !recursive || subdirs.is_empty() {
+        return;
+    }
+    if depth >= MAX_SCAN_DIRECTORY_DEPTH {
+        debug!(
+            depth,
+            "Skipping subdirectories beyond max recursion depth: {}",
+            dir.display()
+        );
+        return;
+    }
+    // Push subdirectories in reverse sorted order so stack.pop() visits them
+    // in ascending alphabetical order, matching recursive traversal.
+    for subdir in subdirs.into_iter().rev() {
+        stack.push(TraversalStep::Enter {
+            dir: subdir,
+            depth: depth + 1,
+        });
+    }
+}
+
+/// Iterative depth-first directory traversal with active-ancestor cycle
+/// detection (preserves deterministic sorted pre-order traversal without
+/// heap-boxing recursive async frames or skipping non-cyclic sibling links).
 #[allow(clippy::too_many_arguments)]
 async fn scan_tree(
     root: &Path,
@@ -410,10 +476,20 @@ async fn scan_tree(
     sender: &mpsc::Sender<DiscoveredItem>,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> bool {
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![TraversalStep::Enter {
+        dir: root.to_path_buf(),
+        depth: 0,
+    }];
     let mut visited_dirs = HashSet::<VisitedDirKey>::new();
 
-    while let Some(dir) = stack.pop() {
+    while let Some(step) = stack.pop() {
+        let (dir, depth) = match step {
+            TraversalStep::Exit(key) => {
+                visited_dirs.remove(&key);
+                continue;
+            }
+            TraversalStep::Enter { dir, depth } => (dir, depth),
+        };
         if cancel_rx.is_some_and(|rx| *rx.borrow()) {
             return false;
         }
@@ -434,22 +510,20 @@ async fn scan_tree(
             }
         };
 
-        let is_root = dir == root;
-        match resolve_visited_dir_key(&dir, is_root, result).await {
-            Ok(Some(key)) if !visited_dirs.insert(key) => {
-                debug!(
-                    "Skipping already-visited directory (symlink cycle or duplicate target): {}",
-                    dir.display()
-                );
-                continue;
-            }
-            Ok(_) => {}
-            Err(timed_out) => {
-                if timed_out {
-                    break;
+        match resolve_visited_dir_key(&dir, depth == 0, result).await {
+            Ok(Some(key)) => {
+                if !visited_dirs.insert(key.clone()) {
+                    debug!(
+                        "Skipping active ancestor directory (symlink cycle): {}",
+                        dir.display()
+                    );
+                    continue;
                 }
-                continue;
+                stack.push(TraversalStep::Exit(key));
             }
+            Ok(None) => {}
+            Err(true) => break,
+            Err(false) => continue,
         }
 
         let timeouts_before = result.timed_out_directories.len();
@@ -480,29 +554,11 @@ async fn scan_tree(
             continue;
         }
 
-        let single_media_in_dir = media_files.len() == 1;
-        let directory_movie_nfo_is_shared = directory_contains_one_movie(&media_files);
-        let companion_index = CompanionIndex::new(companion_files);
-        for media_path in media_files {
-            let item = build_discovered_item(
-                &dir,
-                media_path,
-                &companion_index,
-                single_media_in_dir,
-                directory_movie_nfo_is_shared,
-            );
-            if sender.send(item).await.is_err() {
-                return false;
-            }
+        if !emit_discovered_directory_items(&dir, media_files, companion_files, sender).await {
+            return false;
         }
 
-        if recursive {
-            // Push subdirectories in reverse sorted order so stack.pop() visits them
-            // in ascending alphabetical order, matching recursive traversal.
-            for subdir in subdirs.into_iter().rev() {
-                stack.push(subdir);
-            }
-        }
+        push_recursive_subdirs(&mut stack, &dir, depth, recursive, subdirs);
     }
 
     true
@@ -626,19 +682,27 @@ const DIRECTORY_IMAGE_STEMS: [&str; 14] = [
 ];
 
 fn is_tv_episode_in_directory(dir: &Path, media_stem: &str, companions: &CompanionIndex) -> bool {
-    companions.nfo_by_stem.contains_key("tvshow")
+    if companions.nfo_by_stem.contains_key("tvshow")
         || companions.nfo_by_stem.contains_key("season")
-        || is_season_directory_path(dir)
-        || looks_like_episode_stem(media_stem)
+    {
+        return true;
+    }
+    if companions.nfo_by_stem.contains_key("movie") {
+        return false;
+    }
+    is_season_directory_path(dir) || looks_like_episode_stem(media_stem)
 }
 
 fn is_season_directory_path(dir: &Path) -> bool {
     static SEASON_DIR_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)^(?:
-                (?:season|s)[\s._-]*[0-9]{1,4}
-                |第[\s._-]*[0-9一二三四五六七八九十百零〇两兩]+[\s._-]*季
-            )(?:[\s._-]+.*|[(（][0-9]+[)）])?$",
+                (?:
+                    season[\s._-]*[0-9]{1,4}
+                    |第[\s._-]*[0-9一二三四五六七八九十百零〇两兩]+[\s._-]*季
+                )(?:[\s._-]+.*|[(（][0-9]+[)）])?
+                |s[0-9]{1,4}
+            )$",
         )
         .ok()
     });
@@ -1395,5 +1459,99 @@ mod tests {
             "Single S01E01 episode in show folder must not inherit show poster.jpg, got {:?}",
             flat_ep.image_paths
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ancestor_cycle_detection_allows_non_cyclic_sibling_symlinks_and_caps_depth() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("library");
+        let shared = temp_dir.path().join("external_shared");
+        std::fs::create_dir_all(root.join("branch_a")).unwrap();
+        std::fs::create_dir_all(root.join("branch_b")).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("SharedMovie.mkv"), b"video").unwrap();
+
+        // Both sibling branches link to the same external folder (DAG, not an ancestor cycle).
+        std::os::unix::fs::symlink(&shared, root.join("branch_a").join("linked")).unwrap();
+        std::os::unix::fs::symlink(&shared, root.join("branch_b").join("linked")).unwrap();
+
+        // Also build a chain deeper than MAX_SCAN_DIRECTORY_DEPTH to verify ceiling enforcement.
+        let mut cursor = root.join("deep");
+        for idx in 0..=(MAX_SCAN_DIRECTORY_DEPTH + 4) {
+            cursor = cursor.join(format!("d{idx}"));
+        }
+        std::fs::create_dir_all(&cursor).unwrap();
+        std::fs::write(cursor.join("TooDeep.mkv"), b"video").unwrap();
+
+        let result = scan_directory(&root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+            .await
+            .unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let discovered: Vec<PathBuf> = result.items.into_iter().map(|i| i.media_path).collect();
+        assert!(
+            discovered.contains(&root.join("branch_a/linked/SharedMovie.mkv"))
+                && discovered.contains(&root.join("branch_b/linked/SharedMovie.mkv")),
+            "non-cyclic sibling symlinks must both be discovered: {discovered:?}"
+        );
+        assert!(
+            discovered.iter().all(|p| !p.ends_with("TooDeep.mkv")),
+            "files beyond MAX_SCAN_DIRECTORY_DEPTH must be skipped: {discovered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s_prefixed_movie_folders_and_movie_nfo_directories_inherit_folder_poster() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+
+        // 1. Movie folder starting with "S-21 ..." without movie.nfo must NOT match SEASON_DIR_RE.
+        let s21_dir = root.join("S-21 The Khmer Rouge Killing Machine (2003)");
+        std::fs::create_dir_all(&s21_dir).unwrap();
+        std::fs::write(
+            s21_dir.join("S-21 The Khmer Rouge Killing Machine (2003).mkv"),
+            b"video",
+        )
+        .unwrap();
+        let s21_poster = s21_dir.join("poster.jpg");
+        std::fs::write(&s21_poster, b"poster").unwrap();
+
+        // 2. Folder explicitly marked with movie.nfo (and no tvshow/season.nfo) inherits poster.jpg.
+        let explicit_movie_dir = root.join("Season of the Witch (2011)");
+        std::fs::create_dir_all(&explicit_movie_dir).unwrap();
+        std::fs::write(explicit_movie_dir.join("1x1_feature.mkv"), b"video").unwrap();
+        std::fs::write(explicit_movie_dir.join("movie.nfo"), b"<movie/>").unwrap();
+        let explicit_poster = explicit_movie_dir.join("poster.jpg");
+        std::fs::write(&explicit_poster, b"poster").unwrap();
+
+        // 3. Compact "S01" season directory still acts as TV season folder (does not attach poster.jpg).
+        let s01_dir = root.join("Show").join("S01");
+        std::fs::create_dir_all(&s01_dir).unwrap();
+        std::fs::write(s01_dir.join("01 - Pilot.mkv"), b"video").unwrap();
+        std::fs::write(s01_dir.join("poster.jpg"), b"season-poster").unwrap();
+
+        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+            .await
+            .unwrap();
+        let s21 = result
+            .items
+            .iter()
+            .find(|i| i.media_path.parent() == Some(s21_dir.as_path()))
+            .unwrap();
+        assert_eq!(s21.image_paths, vec![s21_poster]);
+
+        let explicit = result
+            .items
+            .iter()
+            .find(|i| i.media_path.parent() == Some(explicit_movie_dir.as_path()))
+            .unwrap();
+        assert_eq!(explicit.image_paths, vec![explicit_poster]);
+
+        let ep = result
+            .items
+            .iter()
+            .find(|i| i.media_path.parent() == Some(s01_dir.as_path()))
+            .unwrap();
+        assert!(ep.image_paths.is_empty());
     }
 }

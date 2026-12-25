@@ -1068,7 +1068,7 @@ async fn cached_show_episodes_bytes(
     state: &ApiState,
     user_id: Uuid,
     cache_key: &str,
-    cache_epoch: u64,
+    user_cache_epoch: (u64, u64),
 ) -> AppResult<Option<Bytes>> {
     if let Some(bytes) = state.cached_item_detail_response_locally(cache_key) {
         return Ok(Some(bytes));
@@ -1077,13 +1077,12 @@ async fn cached_show_episodes_bytes(
         let bytes = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
             AppError::InternalError(format!("Cannot encode show episodes: {error}"))
         })?);
-        if bytes.len() <= SHOW_EPISODES_LOCAL_CACHE_MAX_BYTES
-            && state.media_read_cache_epoch() == cache_epoch
-        {
-            state.cache_item_detail_response_locally(
+        if bytes.len() <= SHOW_EPISODES_LOCAL_CACHE_MAX_BYTES {
+            state.cache_item_detail_response_locally_for_user_if_current(
                 cache_key.to_owned(),
                 bytes.clone(),
                 SHOW_EPISODES_CACHE_TTL,
+                user_cache_epoch,
             );
         }
         return Ok(Some(bytes));
@@ -1101,7 +1100,7 @@ async fn get_episodes(
         return Err(requested_show_item_not_found());
     };
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
-    let cache_epoch = state.media_read_cache_epoch();
+    let user_cache_epoch = state.user_media_read_cache_epoch(user_id);
     let sort_flags = state.search_sort_flags().await;
     let access = UserAccessContext::load(&state, user_id).await?;
     let cache_key = show_episodes_cache_key(
@@ -1116,14 +1115,14 @@ async fn get_episodes(
         return Ok(Json(value).into_response());
     };
     if let Some(bytes) =
-        cached_show_episodes_bytes(&state, user_id, &cache_key, cache_epoch).await?
+        cached_show_episodes_bytes(&state, user_id, &cache_key, user_cache_epoch).await?
     {
         return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
     let cache_lock = state.media_read_cache_lock(cache_key.clone());
     let _guard = cache_lock.lock().await;
     if let Some(bytes) =
-        cached_show_episodes_bytes(&state, user_id, &cache_key, cache_epoch).await?
+        cached_show_episodes_bytes(&state, user_id, &cache_key, user_cache_epoch).await?
     {
         return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
@@ -1131,17 +1130,22 @@ async fn get_episodes(
     let bytes = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
         AppError::InternalError(format!("Cannot encode show episodes: {error}"))
     })?);
-    if state.media_read_cache_epoch() == cache_epoch {
-        state
-            .cache_user_media_read_json(user_id, &cache_key, &value, SHOW_EPISODES_CACHE_TTL)
-            .await;
-        if bytes.len() <= SHOW_EPISODES_LOCAL_CACHE_MAX_BYTES {
-            state.cache_item_detail_response_locally(
-                cache_key,
-                bytes.clone(),
-                SHOW_EPISODES_CACHE_TTL,
-            );
-        }
+    state
+        .cache_user_media_read_json_if_current(
+            user_id,
+            &cache_key,
+            &value,
+            SHOW_EPISODES_CACHE_TTL,
+            user_cache_epoch,
+        )
+        .await;
+    if bytes.len() <= SHOW_EPISODES_LOCAL_CACHE_MAX_BYTES {
+        state.cache_item_detail_response_locally_for_user_if_current(
+            cache_key,
+            bytes.clone(),
+            SHOW_EPISODES_CACHE_TTL,
+            user_cache_epoch,
+        );
     }
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }

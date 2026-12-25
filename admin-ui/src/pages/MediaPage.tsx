@@ -199,7 +199,6 @@ export default function MediaPage() {
   const listRequest = useRef(0)
   const sectionRequests = useRef<Record<string, number>>({})
   const pendingContextRefreshes = useRef<Set<string>>(new Set())
-  const viewSnapshots = useRef(getSharedSnapshots())
   const appliedViewKey = useRef<string | null>(null)
   const PAGE_SIZE = 50
   const currentParent = navigation[navigation.length - 1]
@@ -367,23 +366,25 @@ export default function MediaPage() {
 
   function rememberCurrentView() {
     if (hierarchyRoutePending || navigationError) return
-    viewSnapshots.current.set(browseViewKey, {
+    const snapshots = getSharedSnapshots()
+    snapshots.set(browseViewKey, {
       items,
       librarySections,
       total,
       page,
       scrollTop: mediaScrollContainer()?.scrollTop || 0,
     })
-    if (viewSnapshots.current.size > 20) {
-      const oldest = viewSnapshots.current.keys().next().value
-      if (oldest !== undefined) viewSnapshots.current.delete(oldest)
+    if (snapshots.size > 20) {
+      const oldest = snapshots.keys().next().value
+      if (oldest !== undefined) snapshots.delete(oldest)
     }
   }
 
   function restoreViewSnapshot(key: string): boolean {
-    if (appliedViewKey.current === key) return viewSnapshots.current.has(key)
+    const snapshots = getSharedSnapshots()
+    if (appliedViewKey.current === key) return snapshots.has(key)
     appliedViewKey.current = key
-    const snapshot = viewSnapshots.current.get(key)
+    const snapshot = snapshots.get(key)
     if (!snapshot) return false
 
     listRequest.current += 1
@@ -623,7 +624,7 @@ export default function MediaPage() {
       const error = typeof event.Data?.Error === 'string' ? event.Data.Error : ''
       if (status === 'Failed') toast.error(error || '元数据刷新失败')
       else toast.success('元数据刷新完成')
-      viewSnapshots.current.clear()
+      getSharedSnapshots().clear()
       invalidateUserMediaStateCaches()
       if (showLibrarySections) {
         loadLibrarySections()
@@ -639,7 +640,7 @@ export default function MediaPage() {
     try {
       const recursive = item.Type === 'Series' || item.Type === 'Season'
       await api.refreshItemMetadata(item.Id, replaceAll, recursive)
-      viewSnapshots.current.clear()
+      getSharedSnapshots().clear()
       invalidateUserMediaStateCaches()
       toast.info(replaceAll ? '重新刮削请求已提交' : '刷新元数据请求已提交')
     } catch (e) {
@@ -658,7 +659,7 @@ export default function MediaPage() {
         await api.setPlayed(item.Id, !item.UserData?.Played)
         toast.success(item.UserData?.Played ? '已标记为未播放' : '已标记为已播放')
       }
-      viewSnapshots.current.clear()
+      getSharedSnapshots().clear()
       invalidateUserMediaStateCaches()
       if (activeBrowseKeyRef.current !== browseViewKey) return
       if (showLibrarySections) loadLibrarySections()
@@ -706,7 +707,7 @@ export default function MediaPage() {
   }
 
   function handleRefresh() {
-    viewSnapshots.current.clear()
+    getSharedSnapshots().clear()
     if (navigationError) {
       setNavigationAttempt(attempt => attempt + 1)
     } else if (showLibrarySections) {
@@ -717,7 +718,7 @@ export default function MediaPage() {
   }
 
   function handleDetailRefresh() {
-    viewSnapshots.current.clear()
+    getSharedSnapshots().clear()
     invalidateUserMediaStateCaches()
     handleRefresh()
   }

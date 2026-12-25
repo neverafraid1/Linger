@@ -414,19 +414,6 @@ impl ItemImageRequest<'_> {
             ) {
                 return Err(not_found());
             }
-            if access.parental_rating_limit.is_some()
-                && target.official_rating.is_none()
-                && matches!(target.item_type.as_str(), "Season" | "Episode")
-                && crate::routes::access::require_item_access(
-                    &self.state.inner,
-                    self.user_id,
-                    item_id,
-                )
-                .await
-                .is_err()
-            {
-                return Err(not_found());
-            }
         }
         if image_type.eq_ignore_ascii_case("Chapter")
             && let Some(response) = serve_chapter_image(

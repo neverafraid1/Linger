@@ -152,7 +152,9 @@ async fn run_chapter_ffmpeg_once(
     command
         .args(["-ss", seek_time, "-i"])
         .arg(media_path)
-        .args(["-vframes", "1", "-q:v", "5", "-vf", filter, "-y"])
+        .args([
+            "-vframes", "1", "-q:v", "5", "-vf", filter, "-y", "-f", "image2", "-c:v", "mjpeg",
+        ])
         .arg(output_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -487,6 +489,8 @@ exit 0
         let ffmpeg_calls = tokio::fs::read_to_string(&ffmpeg_log).await.unwrap();
         assert!(ffmpeg_calls.contains("zscale="));
         assert!(ffmpeg_calls.contains("scale=320:-1"));
+        assert!(ffmpeg_calls.contains("-f image2 -c:v mjpeg"));
+        assert!(ffmpeg_calls.contains(".jpg.tmp"));
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

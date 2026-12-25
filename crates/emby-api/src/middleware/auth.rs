@@ -583,9 +583,10 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
+    let auth_epoch = state.auth_cache_epoch();
     match emby_db::repo::api_keys::get_by_key(&state.db, &token).await {
-        Ok(Some(key)) => authenticate_api_key(&state, req, next, token, key).await,
-        Ok(None) => authenticate_stored_session(&state, req, next, token).await,
+        Ok(Some(key)) => authenticate_api_key(&state, req, next, token, key, auth_epoch).await,
+        Ok(None) => authenticate_stored_session(&state, req, next, token, auth_epoch).await,
         Err(error) => error.into_response(),
     }
 }
@@ -596,6 +597,7 @@ async fn authenticate_api_key(
     next: Next,
     token: String,
     api_key: emby_db::models::ApiKeyRow,
+    auth_epoch: u64,
 ) -> Response {
     // API key auth — treat as admin if no user_id
     let user_id = api_key.user_id.unwrap_or(uuid::Uuid::nil());
@@ -703,18 +705,19 @@ async fn authenticate_api_key(
         device_name: request_device.device_name.clone(),
     };
     state
-        .cache_session(token.clone(), session_cache.clone())
+        .cache_session_if_current(&token, session_cache.clone(), auth_epoch)
         .await;
     state
-        .cache_api_key_session(
-            token.clone(),
-            request_device.device_id.clone(),
+        .cache_api_key_session_if_current(
+            &token,
+            &request_device.device_id,
             session_cache.clone(),
+            auth_epoch,
         )
         .await;
     if raw_req_device_id != request_device.device_id {
         state
-            .cache_api_key_session(token.clone(), raw_req_device_id, session_cache)
+            .cache_api_key_session_if_current(&token, &raw_req_device_id, session_cache, auth_epoch)
             .await;
     }
 
@@ -737,6 +740,7 @@ async fn authenticate_stored_session(
     mut req: Request<Body>,
     next: Next,
     token: String,
+    auth_epoch: u64,
 ) -> Response {
     let session_row = match emby_db::repo::sessions::get_by_token(&state.db, &token).await {
         Ok(Some(session)) if session.is_active => session,
@@ -791,8 +795,8 @@ async fn authenticate_stored_session(
     let user_name_owned = user_row.as_ref().map(|row| row.name.clone());
     // Cache the session
     state
-        .cache_session(
-            token.clone(),
+        .cache_session_if_current(
+            &token,
             emby_core::state::SessionCache {
                 session_id: session_row.id.clone(),
                 user_id: session_user_id,
@@ -803,6 +807,7 @@ async fn authenticate_stored_session(
                 client_name: session_row.client_name.clone(),
                 device_name: session_row.device_name.clone(),
             },
+            auth_epoch,
         )
         .await;
 

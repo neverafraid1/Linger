@@ -6,7 +6,18 @@ use quick_xml::{Reader, events::Event};
 
 use crate::nfo::{NfoActor, field_locked, parse_str};
 
-const MANAGED_PROVIDER_TAGS: [&str; 4] = ["tmdbid", "imdbid", "tvdbid", "bangumiid"];
+const MANAGED_PROVIDER_TAGS: [&str; 10] = [
+    "tmdbid",
+    "tmdb",
+    "imdbid",
+    "imdb",
+    "tvdbid",
+    "tvdb",
+    "bangumiid",
+    "bangumi",
+    "bgmid",
+    "bgm",
+];
 
 struct Child<'a> {
     name: String,
@@ -296,7 +307,10 @@ fn read_actor(xml: &str) -> Option<NfoActor> {
 }
 
 fn patch_actor(existing: &str, actors: &mut Vec<(NfoActor, &str)>) -> Option<Option<String>> {
-    let actor = read_actor(existing)?;
+    let parsed = parse_str(&format!("<movie>{existing}</movie>")).ok()?;
+    let Some(actor) = parsed.actors.into_iter().next() else {
+        return Some(None);
+    };
     let index = actors
         .iter()
         .position(|(other, _)| {
@@ -315,4 +329,118 @@ fn patch_actor(existing: &str, actors: &mut Vec<(NfoActor, &str)>) -> Option<Opt
     };
     let (_, updated) = actors.remove(index);
     patch(Document::parse(existing)?, updated, &[], true, false).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nameless_actor_is_dropped_without_aborting_patch_or_clobbering_locks() {
+        let existing = r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>Old Title</title>
+  <plot>Keep Locked Plot</plot>
+  <lockedfields>Overview</lockedfields>
+  <custom_vendor>keep-me</custom_vendor>
+  <actor/>
+  <actor><name>   </name><role>Background Extra</role></actor>
+  <actor custom="1"><name>Christian Bale</name><role>Old Role</role><thumb>local.jpg</thumb></actor>
+</movie>"#;
+        let generated = r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>The Dark Knight</title>
+  <plot>Overwritten Plot Should Be Blocked</plot>
+  <tmdbid>155</tmdbid>
+  <actor>
+    <name>Christian Bale</name>
+    <role>Bruce Wayne</role>
+  </actor>
+</movie>"#;
+
+        let patched = apply(existing, generated).expect("nameless <actor> must not abort patch");
+        assert!(patched.contains("<lockedfields>Overview</lockedfields>"));
+        assert!(patched.contains("<plot>Keep Locked Plot</plot>"));
+        assert!(patched.contains("<custom_vendor>keep-me</custom_vendor>"));
+        assert!(patched.contains(r#"<actor custom="1">"#));
+        assert!(patched.contains("<thumb>local.jpg</thumb>"));
+        assert!(!patched.contains("<actor/>"));
+        assert!(!patched.contains("Background Extra"));
+
+        let parsed = parse_str(&patched).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("The Dark Knight"));
+        assert_eq!(parsed.plot.as_deref(), Some("Keep Locked Plot"));
+        assert_eq!(parsed.actors.len(), 1);
+        assert_eq!(parsed.actors[0].name, "Christian Bale");
+        assert_eq!(parsed.actors[0].role.as_deref(), Some("Bruce Wayne"));
+
+        // Malformed actor XML still returns None.
+        assert!(patch_actor("<actor><name>Broken</actor>", &mut Vec::new()).is_none());
+    }
+
+    #[test]
+    fn reidentify_cleans_up_alias_provider_tags_and_respects_provider_locks() {
+        let existing = r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>Old Match</title>
+  <imdb>tt0468569</imdb>
+  <tmdb>155</tmdb>
+  <tvdb>81189</tvdb>
+  <bangumi>10001</bangumi>
+  <bgmid>10002</bgmid>
+  <bgm>10003</bgm>
+  <uniqueid type="imdb">tt0468569</uniqueid>
+  <uniqueid type="custom">keep-custom</uniqueid>
+</movie>"#;
+        let generated = r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>Inception</title>
+  <tmdbid>27205</tmdbid>
+  <imdbid>tt1375666</imdbid>
+</movie>"#;
+
+        let patched = apply(existing, generated).expect("patch should succeed");
+        for stale in [
+            "<imdb>",
+            "<tmdb>",
+            "<tvdb>",
+            "<bangumi>",
+            "<bgmid>",
+            "<bgm>",
+            "tt0468569",
+            "81189",
+            "10001",
+            "10002",
+            "10003",
+        ] {
+            assert!(
+                !patched.contains(stale),
+                "stale alias tag {stale} remained in:\n{patched}"
+            );
+        }
+        assert!(patched.contains(r#"<uniqueid type="custom">keep-custom</uniqueid>"#));
+        let parsed = parse_str(&patched).unwrap();
+        assert_eq!(
+            parsed.provider_ids.get("Tmdb").map(String::as_str),
+            Some("27205")
+        );
+        assert_eq!(
+            parsed.provider_ids.get("Imdb").map(String::as_str),
+            Some("tt1375666")
+        );
+        assert!(!parsed.provider_ids.contains_key("Tvdb"));
+        assert!(!parsed.provider_ids.contains_key("Bangumi"));
+
+        // When locked via ProviderIds or an alias tag name, existing alias IDs and uniqueid stay intact.
+        for lock in ["ProviderIds", "imdb", "uniqueid"] {
+            let locked_existing = format!(
+                "<movie><lockedfields>{lock}</lockedfields><imdb>tt0468569</imdb><tmdb>155</tmdb><uniqueid type=\"imdb\">tt0468569</uniqueid></movie>"
+            );
+            let locked_patched = apply(&locked_existing, generated).unwrap();
+            assert!(locked_patched.contains("<imdb>tt0468569</imdb>"));
+            assert!(locked_patched.contains("<tmdb>155</tmdb>"));
+            assert!(locked_patched.contains(r#"<uniqueid type="imdb">tt0468569</uniqueid>"#));
+            assert!(!locked_patched.contains("27205"));
+        }
+    }
 }

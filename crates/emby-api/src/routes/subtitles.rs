@@ -19,7 +19,7 @@ use emby_media::{
     strm::redact_media_urls_in_text,
     subtitle::{
         HlsSubtitleSegment, SubtitleCue, SubtitleFormat, convert_file, embedded_delivery_extension,
-        subtitle_mime,
+        format_vtt_timestamp, parse_file_cues, render_vtt_cues, subtitle_mime,
     },
 };
 use serde::Deserialize;
@@ -173,7 +173,7 @@ impl SubtitleRequest {
     ) -> AppResult<(Vec<u8>, &'static str)> {
         let data = convert_file(data, path, &format)?;
         let data = apply_subtitle_window(data, &format, window);
-        let data = apply_vtt_timestamp_map(data, &format, window.vtt_time_map_mpegts);
+        let data = apply_vtt_timestamp_map(data, &format, window);
         Ok((data, subtitle_mime(&format)))
     }
 }
@@ -486,12 +486,6 @@ async fn extract_embedded_subtitle_to_cache(
         .cache_dir
         .join("subtitles")
         .join(row.id.to_string());
-    tokio::fs::create_dir_all(&dir).await.map_err(|error| {
-        AppError::IoError(std::io::Error::new(
-            error.kind(),
-            format!("Cannot create embedded subtitle cache: {error}"),
-        ))
-    })?;
     let output_path = dir.join(format!("embedded-{index}.{extension}"));
     let cache_lock =
         state.media_extraction_lock(format!("subtitle:{}:{}:{}", row.id, index, extension));
@@ -505,6 +499,24 @@ async fn extract_embedded_subtitle_to_cache(
         Err(error) => return Err(AppError::IoError(error)),
     }
 
+    if crate::routes::media_info::is_path_managed_by_clouddrive(state, &input).await
+        || crate::routes::media_info::path_matches_enabled_direct_link(
+            &state.direct_link.config(),
+            Some(row.library_id),
+            &input,
+        )
+    {
+        return Err(AppError::NotFound(
+            "Embedded subtitle extraction is disabled for CloudDrive2 and 302 direct-link mounts"
+                .into(),
+        ));
+    }
+    tokio::fs::create_dir_all(&dir).await.map_err(|error| {
+        AppError::IoError(std::io::Error::new(
+            error.kind(),
+            format!("Cannot create embedded subtitle cache: {error}"),
+        ))
+    })?;
     if !input.contains("://") && !tokio::fs::try_exists(&input).await? {
         return Err(AppError::NotFound("Subtitle source file not found".into()));
     }
@@ -874,24 +886,7 @@ async fn read_bounded_subtitle_bytes(path: &str) -> AppResult<Vec<u8>> {
 }
 
 fn parse_and_index_cues_for_hls(path: &str, data: &[u8]) -> AppResult<IndexedSubtitleCues> {
-    let ext = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .ok_or_else(|| AppError::ValidationError("Unsupported WebVTT conversion".into()))?;
-    let from = SubtitleFormat::from_extension(ext)
-        .ok_or_else(|| AppError::ValidationError("Unsupported WebVTT conversion".into()))?;
-    let text = std::str::from_utf8(data)
-        .map_err(|_| AppError::ValidationError("Subtitle conversion requires UTF-8".into()))?;
-    let vtt = if from == SubtitleFormat::Vtt {
-        std::borrow::Cow::Borrowed(text)
-    } else {
-        std::borrow::Cow::Owned(emby_media::subtitle::convert(
-            text,
-            from,
-            SubtitleFormat::Vtt,
-        )?)
-    };
-    let mut cues = parse_webvtt_cues(&vtt)?;
+    let mut cues = parse_file_cues(path, data)?;
     cues.retain(|cue| cue.start_ms < cue.end_ms);
     cues.sort_by(|a, b| {
         a.start_ms
@@ -905,114 +900,6 @@ fn parse_and_index_cues_for_hls(path: &str, data: &[u8]) -> AppResult<IndexedSub
         prefix_max_end.push(running_max);
     }
     Ok((Arc::new(cues), Arc::new(prefix_max_end)))
-}
-
-fn parse_webvtt_cues(content: &str) -> AppResult<Vec<SubtitleCue>> {
-    let normalized = content
-        .strip_prefix('\u{feff}')
-        .unwrap_or(content)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let mut lines = normalized.lines().peekable();
-    if lines
-        .peek()
-        .is_some_and(|line| line.trim_start().starts_with("WEBVTT"))
-    {
-        lines.next();
-        while lines.peek().is_some_and(|line| !line.trim().is_empty()) {
-            lines.next();
-        }
-    }
-    let mut cues = Vec::new();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if ["NOTE", "STYLE", "REGION"].iter().any(|prefix| {
-            trimmed == *prefix
-                || trimmed
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with([' ', '\t']))
-        }) {
-            while lines.peek().is_some_and(|l| !l.trim().is_empty()) {
-                lines.next();
-            }
-            continue;
-        }
-        let timing_line = if trimmed.contains("-->") {
-            trimmed
-        } else {
-            match lines.next() {
-                Some(candidate) if candidate.contains("-->") => candidate.trim(),
-                _ => continue,
-            }
-        };
-        let (start_ms, end_ms) = parse_webvtt_cue_timing_ms(timing_line)?;
-        let text = lines
-            .by_ref()
-            .take_while(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        cues.push(SubtitleCue {
-            index: cues.len() + 1,
-            start_ms,
-            end_ms,
-            text,
-        });
-    }
-    Ok(cues)
-}
-
-fn parse_webvtt_cue_timing_ms(line: &str) -> AppResult<(u64, u64)> {
-    let invalid = || AppError::ValidationError(format!("Invalid WebVTT timestamp '{line}'"));
-    let (start_raw, end_and_settings) = line.split_once("-->").ok_or_else(invalid)?;
-    let end_raw = end_and_settings
-        .split_ascii_whitespace()
-        .next()
-        .ok_or_else(invalid)?;
-    Ok((
-        parse_strict_vtt_ts_ms(start_raw.trim()).ok_or_else(invalid)?,
-        parse_strict_vtt_ts_ms(end_raw).ok_or_else(invalid)?,
-    ))
-}
-
-fn parse_strict_vtt_ts_ms(ts: &str) -> Option<u64> {
-    let parts: Vec<&str> = ts.split(':').collect();
-    let (hours, minutes, sec_and_frac) = match parts.as_slice() {
-        [m, s] => (0_u64, m.parse::<u64>().ok()?, *s),
-        [h, m, s] => (h.parse::<u64>().ok()?, m.parse::<u64>().ok()?, *s),
-        _ => return None,
-    };
-    let (sec_str, frac_str) = sec_and_frac.split_once('.')?;
-    let seconds = sec_str.parse::<u64>().ok()?;
-    if minutes > 59
-        || seconds > 59
-        || frac_str.is_empty()
-        || !frac_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let digits = &frac_str[..frac_str.len().min(3)];
-    let raw_ms = digits.parse::<u64>().ok()?;
-    let millis = match digits.len() {
-        1 => raw_ms * 100,
-        2 => raw_ms * 10,
-        _ => raw_ms,
-    };
-    hours
-        .checked_mul(3_600_000)?
-        .checked_add(minutes * 60_000)?
-        .checked_add(seconds * 1_000)?
-        .checked_add(millis)
-}
-
-fn format_vtt_ms(ms: u64) -> String {
-    let h = ms / 3_600_000;
-    let m = (ms % 3_600_000) / 60_000;
-    let s = (ms % 60_000) / 1_000;
-    let millis = ms % 1_000;
-    format!("{h:02}:{m:02}:{s:02}.{millis:03}")
 }
 
 fn render_hls_window_from_cached_cues(
@@ -1034,21 +921,12 @@ fn render_hls_window_from_cached_cues(
         matched.sort_by_key(|cue| cue.index);
     }
 
-    let mut out = format!(
+    let header = format!(
         "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{},LOCAL:{}\n\n",
         window.clock.mpegts,
-        format_vtt_ms(window.clock.local_ms)
+        format_vtt_timestamp(window.clock.local_ms)
     );
-    for (idx, cue) in matched.into_iter().enumerate() {
-        out.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            idx + 1,
-            format_vtt_ms(cue.start_ms),
-            format_vtt_ms(cue.end_ms),
-            cue.text
-        ));
-    }
-    out.into_bytes()
+    render_vtt_cues(matched, &header).into_bytes()
 }
 
 async fn read_subtitle_payload(
@@ -1108,9 +986,9 @@ async fn read_subtitle_payload(
 fn apply_vtt_timestamp_map(
     data: Vec<u8>,
     requested_format: &str,
-    vtt_time_map_mpegts: Option<u64>,
+    window: SubtitleWindow,
 ) -> Vec<u8> {
-    let Some(mpegts) = vtt_time_map_mpegts else {
+    let Some(mpegts) = window.vtt_time_map_mpegts else {
         return data;
     };
     if !matches!(
@@ -1128,7 +1006,19 @@ fn apply_vtt_timestamp_map(
         .unwrap_or(&text)
         .replace("\r\n", "\n")
         .replace('\r', "\n");
-    let map_line = format!("X-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000");
+    let local_ms = if window.copy_timestamps {
+        window
+            .start_ticks
+            .filter(|&ticks| ticks > 0)
+            .map(|ticks| (ticks / 10_000) as u64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let map_line = format!(
+        "X-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:{}",
+        format_vtt_timestamp(local_ms)
+    );
     let (header_block, body_opt) = match normalized.split_once("\n\n") {
         Some((header, body)) => (header, Some(body)),
         None => (normalized.trim_end_matches('\n'), None),
@@ -2068,6 +1958,39 @@ mod tests {
         assert!(!hls_vtt.contains("Early"));
         assert!(hls_vtt.contains("Spanning"));
         assert!(hls_vtt.contains("Seeked"));
+
+        // 3. CopyTimestamps=true with StartTimeTicks > 0 anchors LOCAL: to the window start.
+        let copy_q: SubtitleStreamQuery = serde_urlencoded::from_str(
+            "AddVttTimeMap=true&VttTimestampMap=0&StartTimeTicks=300000000&CopyTimestamps=true",
+        )
+        .unwrap();
+        let (copy_bytes, _) = read_subtitle_payload(
+            srt_path.to_str().unwrap(),
+            SubtitleRequest::Direct {
+                format: "vtt".into(),
+                window: copy_q.window(None),
+            },
+        )
+        .await
+        .unwrap();
+        let copy_vtt = String::from_utf8(copy_bytes).unwrap();
+        assert!(copy_vtt.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:30.000\n\n"));
+        assert!(copy_vtt.contains("00:00:31.000 --> 00:00:34.000\nSeeked"));
+
+        // 4. Multi-paragraph ASS `\N\N` cues parse directly into PARSED_SUBTITLE_CACHE without splitting.
+        let ass_path = dir.path().join("multi.ass");
+        tokio::fs::write(
+            &ass_path,
+            "[Events]\nDialogue: 0,0:00:30.50,0:00:32.50,Default,,0,0,0,,Para one\\N\\NPara two\n",
+        )
+        .await
+        .unwrap();
+        let (ass_hls_bytes, _) =
+            read_subtitle_payload(ass_path.to_str().unwrap(), SubtitleRequest::Hls(hls_win))
+                .await
+                .unwrap();
+        let ass_hls_vtt = String::from_utf8(ass_hls_bytes).unwrap();
+        assert!(ass_hls_vtt.contains("00:00:30.500 --> 00:00:32.500\nPara one\nPara two\n\n"));
     }
 
     #[test]
@@ -2315,5 +2238,34 @@ mod tests {
         ));
         assert!(!dir.path().join("subtitles").exists());
         assert!(!dir.path().join("attachments").exists());
+
+        // 3. CloudDrive2 mounts and scoped 302 direct-link paths are blocked on cache miss,
+        //    while pre-existing cached subtitles remain readable.
+        state
+            .clouddrive
+            .reconfigure(emby_clouddrive::CloudDriveConfig {
+                cloud_drive_url: "http://127.0.0.1:19798".into(),
+                api_token: "tok".into(),
+                path_prefix_overrides: "/CloudNAS=>/mnt/cd2".into(),
+                ..Default::default()
+            });
+        let cd_row = test_media_row("/mnt/cd2/115/Movie.mkv", None);
+        assert!(matches!(
+            extract_embedded_subtitle_to_cache(&state, &cd_row, 2, "vtt").await,
+            Err(AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+        ));
+        assert!(!dir.path().join("subtitles").exists());
+
+        let pre_cached = dir.path().join("subtitles/42/embedded-2.vtt");
+        tokio::fs::create_dir_all(pre_cached.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&pre_cached, b"WEBVTT\n\n").await.unwrap();
+        assert_eq!(
+            extract_embedded_subtitle_to_cache(&state, &cd_row, 2, "vtt")
+                .await
+                .unwrap(),
+            pre_cached
+        );
     }
 }

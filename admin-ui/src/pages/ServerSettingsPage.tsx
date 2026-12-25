@@ -376,6 +376,7 @@ export default function ServerSettingsPage() {
     }
     const editVersionAtSubmit = editVersionRef.current
     loadSeqRef.current += 1
+    setLoading(false)
     setSaving(true)
     setError('')
     try {
@@ -412,6 +413,7 @@ export default function ServerSettingsPage() {
     const submitted = { [provider]: credentials[provider] }
     const editVersionAtSubmit = editVersionRef.current
     loadSeqRef.current += 1
+    setLoading(false)
     setSaving(true)
     try {
       await api.updateServerConfiguration({ [provider]: '' })
@@ -556,8 +558,8 @@ export default function ServerSettingsPage() {
       <div className="grid grid-cols-1 lg:grid-cols-[200px_minmax(0,760px)] gap-6 items-start">
         <SectionNav items={SECTIONS} value={section} onChange={setSection} />
 
-        <form onSubmit={handleSave} className="space-y-4">
-          <fieldset disabled={saving} className="contents">
+        <form onSubmit={handleSave} className="min-w-0">
+          <fieldset disabled={saving} className="space-y-4 min-w-0">
           {section === 'general' && (
             <>
               <SectionCard title="服务器" icon={<Server className="h-4 w-4" />}>
@@ -573,6 +575,7 @@ export default function ServerSettingsPage() {
                       <Select
                         value={merged.LogLevel || 'INFO'}
                         onValueChange={value => update('LogLevel', value)}
+                        disabled={saving}
                         options={[
                           { value: 'ERROR', label: 'ERROR' },
                           { value: 'WARN', label: 'WARN' },
@@ -733,6 +736,7 @@ export default function ServerSettingsPage() {
                       <Select
                         value={hwValue}
                         onValueChange={value => update('HardwareAcceleration', value)}
+                        disabled={saving}
                         options={[
                           { value: 'none', label: '关闭（软件编码）' },
                           { value: 'auto', label: '自动检测' },
@@ -853,6 +857,7 @@ export default function ServerSettingsPage() {
                     <Select
                       value={merged.PreferredMetadataLanguage || 'zh-CN'}
                       onValueChange={value => update('PreferredMetadataLanguage', value)}
+                      disabled={saving}
                       options={metadataLanguages.map(option => ({ value: option.Value, label: option.Name }))}
                     />
                   </Field>
@@ -860,6 +865,7 @@ export default function ServerSettingsPage() {
                     <Select
                       value={merged.MetadataCountryCode || 'US'}
                       onValueChange={value => update('MetadataCountryCode', value)}
+                      disabled={saving}
                       options={metadataCountries.map(country => ({
                         value: country.Name,
                         label: country.DisplayName || country.EnglishName || country.Name,

@@ -682,7 +682,10 @@ impl ImageTargetCache {
         }
         let key = ImageTargetCacheKey::new(item_id, image_type, index);
         let mut cache = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if cache.epoch != epoch {
+        if epoch < cache.epoch {
+            return;
+        }
+        if epoch > cache.epoch {
             cache.entries.clear();
             cache.order.clear();
             cache.epoch = epoch;
@@ -2511,6 +2514,18 @@ mod tests {
         assert_eq!(
             cache.get_at(40, "Primary", 0, 2, t0).unwrap().entity_id,
             400
+        );
+
+        // Stale inserts from an older epoch (< cache.epoch) must be ignored
+        // without wiping entries already populated at the newer epoch.
+        cache.insert_at(99, "Primary", 0, make_target(999, 9), 1, t0);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get_at(99, "Primary", 0, 1, t0).is_none());
+        assert!(cache.get_at(99, "Primary", 0, 2, t0).is_none());
+        assert_eq!(
+            cache.get_at(40, "Primary", 0, 2, t0).unwrap().entity_id,
+            400,
+            "stale epoch < cache.epoch insert must not wipe newer cache.epoch entries"
         );
 
         // Evicting and re-inserting a hot key must NOT let its stale FIFO queue

@@ -1419,18 +1419,11 @@ enum SyncStepError {
     Failed(AppError),
 }
 
-async fn sync_collection_for_external_list(
-    state: &AppState,
+fn ordered_collection_version_ids(
     list: &ExternalListRow,
     persisted_items: &[ExternalListItemRow],
     matched_map: &HashMap<i64, i64>,
-) -> AppResult<Option<usize>> {
-    if list.output_mode != "collection" {
-        return Ok(None);
-    }
-    let Some(collection_id) = list.target_collection_id else {
-        return Ok(None);
-    };
+) -> Vec<i64> {
     let cap = resolve_max_items(list.max_items);
     let mut ordered_ids = Vec::with_capacity(list.pinned_item_ids.len() + matched_map.len());
     let mut seen = HashSet::with_capacity(list.pinned_item_ids.len() + matched_map.len());
@@ -1455,6 +1448,22 @@ async fn sync_collection_for_external_list(
             ordered_ids.push(version_id);
         }
     }
+    ordered_ids
+}
+
+async fn sync_collection_for_external_list(
+    state: &AppState,
+    list: &ExternalListRow,
+    persisted_items: &[ExternalListItemRow],
+    matched_map: &HashMap<i64, i64>,
+) -> AppResult<Option<usize>> {
+    if list.output_mode != "collection" {
+        return Ok(None);
+    }
+    let Some(collection_id) = list.target_collection_id else {
+        return Ok(None);
+    };
+    let ordered_ids = ordered_collection_version_ids(list, persisted_items, matched_map);
     let count =
         emby_db::repo::collections::replace_items_ordered(&state.db, collection_id, &ordered_ids)
             .await?;
@@ -1630,8 +1639,8 @@ pub async fn refresh_local_matches_and_collection_locked(
     )
     .await?;
     let cap = resolve_max_items(list.max_items);
-    let eligible_items: Vec<&ExternalListItemRow> = persisted_items
-        .iter()
+    let eligible_items: Vec<ExternalListItemRow> = persisted_items
+        .into_iter()
         .filter(|item| matches_collection_type(&item.media_type, &list.collection_type))
         .take(cap)
         .collect();
@@ -1641,7 +1650,7 @@ pub async fn refresh_local_matches_and_collection_locked(
         .filter(|item| matched_map.contains_key(&item.id))
         .count();
     let synced_collection_items =
-        sync_collection_for_external_list(state, &list, &persisted_items, &matched_map).await?;
+        sync_collection_for_external_list(state, &list, &eligible_items, &matched_map).await?;
 
     external_lists::update_sync_status(
         &state.db,
@@ -2251,5 +2260,70 @@ mod tests {
             seen.iter().all(|line| !line.contains("evil.example.org")),
             "cross-origin redirect target must never be contacted: {seen:?}"
         );
+    }
+
+    #[test]
+    fn capped_eligible_items_truncate_backing_collection_to_top_max_items_window() {
+        let now = Utc::now();
+        let make_item = |id: i64, pos: i32| ExternalListItemRow {
+            id,
+            list_id: 1,
+            position: pos,
+            media_type: "Movie".to_owned(),
+            title: format!("Movie {pos}"),
+            original_title: None,
+            production_year: Some(2024),
+            overview: None,
+            community_rating: None,
+            tmdb_id: Some(pos.to_string()),
+            imdb_id: None,
+            poster_url: None,
+            backdrop_url: None,
+            genres: json!([]),
+            updated_at: now,
+        };
+        let persisted = vec![
+            make_item(10, 1),
+            make_item(20, 2),
+            make_item(30, 3),
+            make_item(40, 4),
+        ];
+        // Item 2 is missing locally; items 1, 3, and 4 exist locally.
+        let matched = HashMap::from([(10_i64, 1001_i64), (30, 1003), (40, 1004)]);
+        let list = ExternalListRow {
+            id: 1,
+            name: "Top Movies".to_owned(),
+            provider: "tmdb_list".to_owned(),
+            source_url: String::new(),
+            source_list_id: "1".to_owned(),
+            output_mode: "collection".to_owned(),
+            target_library_id: None,
+            target_collection_id: Some(99),
+            show_missing_items: false,
+            collection_type: "movies".to_owned(),
+            source_library_ids: vec![],
+            pinned_item_ids: vec![],
+            max_items: Some(2),
+            auto_refresh_hours: 24,
+            enabled: true,
+            last_synced_at: None,
+            last_sync_status: "ok".to_owned(),
+            last_error: None,
+            total_entries: 4,
+            matched_entries: 3,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let cap = resolve_max_items(list.max_items);
+        let eligible: Vec<ExternalListItemRow> = persisted
+            .into_iter()
+            .filter(|item| matches_collection_type(&item.media_type, &list.collection_type))
+            .take(cap)
+            .collect();
+        let ordered = ordered_collection_version_ids(&list, &eligible, &matched);
+        // Lowering max_items to 2 must only include local matches from the top-2 window ([1001]),
+        // never backfilling from rank 3 or 4 ([1003, 1004]).
+        assert_eq!(ordered, vec![1001]);
     }
 }

@@ -143,6 +143,22 @@ pub(super) async fn require_image_owner_access_for_kind(
                 if access.visible_library_ids.is_empty() {
                     return Err(not_found());
                 }
+                if let Some(ext_list) =
+                    emby_db::repo::external_lists::get_by_target_collection_id(&state.db, id)
+                        .await?
+                {
+                    if crate::routes::external_lists::can_access_external_list_collection(
+                        state, user_id, is_admin, &ext_list, &access,
+                    )
+                    .await?
+                    {
+                        return Ok(ImageOwner {
+                            storage_type: "Collection",
+                            storage_id: id,
+                        });
+                    }
+                    return Err(not_found());
+                }
                 let browse = emby_db::repo::collections::browse_page(
                     &state.db,
                     &emby_db::repo::collections::CollectionBrowseQuery {
@@ -168,11 +184,7 @@ pub(super) async fn require_image_owner_access_for_kind(
                     },
                 )
                 .await?;
-                if browse.total_count > 0
-                    || emby_db::repo::collections::get_item_ids(&state.db, id)
-                        .await?
-                        .is_empty()
-                {
+                if browse.total_count > 0 {
                     return Ok(ImageOwner {
                         storage_type: "Collection",
                         storage_id: id,

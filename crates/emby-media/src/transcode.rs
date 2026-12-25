@@ -955,14 +955,17 @@ impl TranscodeManager {
         if snapshot.is_empty() {
             return;
         }
-        let mut dirs_to_remove = Vec::new();
+        let mut cleanup_work: Vec<(Option<watch::Receiver<bool>>, Vec<PathBuf>)> = Vec::new();
         for (session_id, targets) in snapshot {
+            let mut exit_rx = None;
             if let Some(active_gen) = targets.active_generation
                 && let Some(control) = self.process_controls.get(&session_id)
                 && control.generation == active_gen
             {
                 let _ = control.cancel_tx.send(true);
+                exit_rx = Some(control.exit_rx.clone());
             }
+            let mut dirs_to_remove = Vec::new();
             for target in targets.outputs {
                 let removed = self.hls_outputs.remove_if(&target.storage_id, |_, output| {
                     output.generation == target.generation && output.output_dir == target.output_dir
@@ -974,13 +977,25 @@ impl TranscodeManager {
                     dirs_to_remove.push(output.output_dir);
                 }
             }
+            if !dirs_to_remove.is_empty() {
+                cleanup_work.push((exit_rx, dirs_to_remove));
+            }
         }
-        if !dirs_to_remove.is_empty()
+        if !cleanup_work.is_empty()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             handle.spawn(async move {
-                for dir in dirs_to_remove {
-                    remove_hls_dir(&dir).await;
+                for (exit_rx, dirs) in cleanup_work {
+                    if let Some(mut rx) = exit_rx {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            rx.wait_for(|done| *done),
+                        )
+                        .await;
+                    }
+                    for dir in dirs {
+                        remove_hls_dir(&dir).await;
+                    }
                 }
             });
         }
@@ -2083,8 +2098,29 @@ mod tests {
         assert!(!dir_a.exists(), "device-a HLS directory must be cleaned up");
         assert!(dir_b.exists(), "device-b HLS directory must stay intact");
 
-        // Also verify synchronous `cancel_by_device` evicts `hls_sessions` +
-        // `hls_outputs` and asynchronously deletes the device's HLS temp dir.
+        // Also verify synchronous `cancel_by_device` waits for the cancelled
+        // process to exit before removing its HLS temp directory.
+        let generation_b = manager.hls_outputs.get("bbbb").unwrap().generation;
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (proc_exit_tx, proc_exit_rx) = watch::channel(false);
+        manager.active_tasks.insert(
+            "ps-b".into(),
+            TranscodeTaskInfo {
+                session_id: "ps-b".into(),
+                device_id: "device-b".into(),
+                item_id: "item-2".into(),
+                is_remux_only: false,
+                generation: generation_b,
+            },
+        );
+        manager.process_controls.insert(
+            "ps-b".into(),
+            ProcessControl {
+                generation: generation_b,
+                cancel_tx,
+                exit_rx: proc_exit_rx,
+            },
+        );
         let (exit_tx, _) = watch::channel(false);
         manager.hls_sessions.insert(
             "ps-b".into(),
@@ -2101,15 +2137,24 @@ mod tests {
             },
         );
         manager.cancel_by_device("device-b");
+        assert!(*cancel_rx.borrow_and_update());
         assert!(!manager.hls_sessions.contains_key("ps-b"));
         assert!(!manager.hls_outputs.contains_key("bbbb"));
+        // Directory remains present until the process signals exit, preventing
+        // late segment flushes from recreating files after `remove_dir_all`.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(dir_b.exists());
+        tokio::fs::write(dir_b.join("late_flush.ts"), b"tail")
+            .await
+            .unwrap();
+        let _ = proc_exit_tx.send(true);
         tokio::time::timeout(Duration::from_secs(2), async {
             while dir_b.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("cancel_by_device should remove device-b HLS directory");
+        .expect("cancel_by_device should remove device-b HLS directory after exit");
 
         let _ = tokio::fs::remove_dir_all(root).await;
     }

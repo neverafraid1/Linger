@@ -250,7 +250,15 @@ async fn is_ws_auth_still_active(
     {
         return false;
     }
-    if state.cached_session(&auth.token).await.is_some() {
+    if state
+        .cached_session(&auth.token)
+        .await
+        .is_some_and(|cached| cached.device_id == device_id)
+        || state
+            .cached_api_key_session(&auth.token, device_id)
+            .await
+            .is_some()
+    {
         return true;
     }
     if auth.is_api_key {
@@ -279,6 +287,7 @@ async fn is_ws_auth_still_active(
             Ok(Some(user)) => {
                 !user_is_disabled(&user)
                     && user_policy_allows_device(&user.policy, &session.device_id)
+                    && user_policy_allows_device(&user.policy, device_id)
             }
             _ => false,
         },
@@ -411,6 +420,38 @@ mod tests {
             )
             .await;
         assert!(is_ws_auth_still_active(&state, &auth, "tv-1").await);
+        // Mismatched query `?deviceId=` must NOT short-circuit on `cached_session`
+        // (must verify against DB user device policy instead).
+        state.cache_device_disabled("other-tv".into(), false).await;
+        assert!(!is_ws_auth_still_active(&state, &auth, "other-tv").await);
+
+        // Multi-device API key cached per-(token, device_id) short-circuits cleanly.
+        let api_auth = AuthenticatedUser {
+            is_api_key: true,
+            token: "api-key-1".into(),
+            ..auth.clone()
+        };
+        state
+            .cache_api_key_session(
+                "api-key-1".into(),
+                "script-dev-2".into(),
+                SessionCache {
+                    session_id: "sess-api-2".into(),
+                    user_id,
+                    user_name: Some("alice".into()),
+                    device_id: "script-dev-2".into(),
+                    is_admin: true,
+                    is_api_key: true,
+                    client_name: Some("Script".into()),
+                    device_name: Some("Worker".into()),
+                },
+            )
+            .await;
+        state
+            .cache_device_disabled("script-dev-2".into(), false)
+            .await;
+        assert!(is_ws_auth_still_active(&state, &api_auth, "script-dev-2").await);
+        assert!(!is_ws_auth_still_active(&state, &api_auth, "other-tv").await);
 
         // Device disabled during upgrade window -> rejected immediately.
         state.cache_device_disabled("tv-1".into(), true).await;

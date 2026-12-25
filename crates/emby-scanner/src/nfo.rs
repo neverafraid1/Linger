@@ -65,7 +65,8 @@ pub fn field_locked(fields: &[String], field: &str) -> bool {
             "tag" => "tags",
             "country" => "productionlocations",
             "actor" | "director" | "credits" | "people" | "actors" => "cast",
-            "tmdbid" | "imdbid" | "tvdbid" | "bangumiid" => "providerids",
+            "tmdbid" | "imdbid" | "tvdbid" | "bangumiid" | "tmdb" | "imdb" | "tvdb" | "bangumi"
+            | "bgmid" | "bgm" | "uniqueid" => "providerids",
             "set" => "collection",
             "episode" => "indexnumber",
             _ => name,
@@ -584,6 +585,14 @@ mod tests {
         );
 
         assert!(field_locked(&["ProviderIds".into()], "bangumiid"));
+        for alias in [
+            "tmdb", "imdb", "tvdb", "bangumi", "bgmid", "bgm", "uniqueid",
+        ] {
+            assert!(
+                field_locked(&["ProviderIds".into()], alias),
+                "expected ProviderIds to lock {alias}"
+            );
+        }
         Ok(())
     }
 

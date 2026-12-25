@@ -40,56 +40,105 @@ export default function DashboardPage() {
   useEffect(() => {
     let disposed = false
     let timer: number | undefined
+    let inFlight = false
+    let queuedOnVisible = false
+    let nextFull = true
 
-    function scheduleNext(nextFull: boolean) {
-      if (disposed) return
+    const isDocumentHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden'
+
+    function clearScheduledTimer() {
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        timer = undefined
+      }
+    }
+
+    function scheduleNext() {
+      clearScheduledTimer()
+      if (disposed || inFlight || isDocumentHidden()) return
       timer = window.setTimeout(() => {
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-          scheduleNext(nextFull)
-          return
-        }
+        timer = undefined
+        if (isDocumentHidden()) return
         void refresh(nextFull)
       }, 30_000)
     }
 
     async function refresh(full: boolean) {
-      const [sessionResult, taskResult, systemResult, countResult, logResult] = await Promise.allSettled([
-        api.getSessions(),
-        api.getScheduledTasks(),
-        full ? api.getSystemInfo() : null,
-        full ? api.getItemCounts() : null,
-        full ? api.getActivityLog(12) : null,
-      ])
       if (disposed) return
-
-      const patch: Partial<DashboardSnapshot> = {}
-      const failed: string[] = []
-      if (sessionResult.status === 'fulfilled') patch.sessions = sessionResult.value
-      else failed.push('会话')
-      if (taskResult.status === 'fulfilled') patch.tasks = taskResult.value
-      else failed.push('计划任务')
-      setLiveError(failed.length ? `${failed.join('、')}刷新失败，数据可能已过期` : '')
-
-      const unavailable: string[] = []
-      if (full) {
-        if (systemResult.status === 'fulfilled' && systemResult.value) patch.info = systemResult.value
-        else unavailable.push('服务器信息')
-        if (countResult.status === 'fulfilled' && countResult.value) patch.counts = countResult.value
-        else unavailable.push('媒体统计')
-        if (logResult.status === 'fulfilled' && logResult.value) patch.activity = logResult.value.Items
-        else unavailable.push('活动记录')
-        setLoadError(unavailable.length ? `${unavailable.join('、')}加载失败` : '')
-        setRefreshing(false)
+      if (inFlight) {
+        queuedOnVisible = true
+        return
       }
-      setSnapshot(current => ({ ...current, ...patch }))
-      scheduleNext(unavailable.length > 0)
+      clearScheduledTimer()
+      inFlight = true
+      try {
+        const [sessionResult, taskResult, systemResult, countResult, logResult] = await Promise.allSettled([
+          api.getSessions(),
+          api.getScheduledTasks(),
+          full ? api.getSystemInfo() : null,
+          full ? api.getItemCounts() : null,
+          full ? api.getActivityLog(12) : null,
+        ])
+        if (disposed) return
+
+        const patch: Partial<DashboardSnapshot> = {}
+        const failed: string[] = []
+        if (sessionResult.status === 'fulfilled') patch.sessions = sessionResult.value
+        else failed.push('会话')
+        if (taskResult.status === 'fulfilled') patch.tasks = taskResult.value
+        else failed.push('计划任务')
+        setLiveError(failed.length ? `${failed.join('、')}刷新失败，数据可能已过期` : '')
+
+        if (full) {
+          const unavailable: string[] = []
+          if (systemResult.status === 'fulfilled' && systemResult.value) patch.info = systemResult.value
+          else unavailable.push('服务器信息')
+          if (countResult.status === 'fulfilled' && countResult.value) patch.counts = countResult.value
+          else unavailable.push('媒体统计')
+          if (logResult.status === 'fulfilled' && logResult.value) patch.activity = logResult.value.Items
+          else unavailable.push('活动记录')
+          nextFull = unavailable.length > 0
+          setLoadError(unavailable.length ? `${unavailable.join('、')}加载失败` : '')
+          setRefreshing(false)
+        }
+        setSnapshot(current => ({ ...current, ...patch }))
+      } finally {
+        inFlight = false
+        if (!disposed) {
+          if (queuedOnVisible && !isDocumentHidden()) {
+            queuedOnVisible = false
+            void refresh(nextFull)
+          } else {
+            queuedOnVisible = false
+            scheduleNext()
+          }
+        }
+      }
+    }
+
+    function onVisibilityChange() {
+      if (disposed) return
+      if (isDocumentHidden()) {
+        queuedOnVisible = false
+        clearScheduledTimer()
+      } else {
+        void refresh(nextFull)
+      }
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
     }
 
     setRefreshing(true)
     void refresh(true)
     return () => {
       disposed = true
-      if (timer !== undefined) window.clearTimeout(timer)
+      clearScheduledTimer()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
     }
   }, [reload])
 

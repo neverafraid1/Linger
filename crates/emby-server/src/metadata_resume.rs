@@ -117,6 +117,10 @@ async fn resolve_next_scrape_wait(
     Some(sleep_timeout)
 }
 
+fn should_stop_resume(cancel: &watch::Receiver<bool>, shutdown_rx: &watch::Receiver<bool>) -> bool {
+    *cancel.borrow() || *shutdown_rx.borrow()
+}
+
 pub(crate) async fn metadata_scrape_resume_worker(
     state: AppState,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -140,7 +144,7 @@ pub(crate) async fn metadata_scrape_resume_worker(
 
     let cancel = cancelled.clone();
     loop {
-        if *shutdown_rx.borrow() || *cancelled.borrow() {
+        if should_stop_resume(&cancel, &shutdown_rx) {
             break;
         }
         // Enable the wakeup listener before querying PostgreSQL so rows
@@ -149,12 +153,13 @@ pub(crate) async fn metadata_scrape_resume_worker(
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let drain_result = tokio::select! {
-            biased;
-            _ = wait_for_shutdown(&mut shutdown_rx) => break,
-            _ = wait_for_shutdown(&mut cancelled) => break,
-            result = drain_due(&state, &cancel) => result,
-        };
+        let drain_result = drain_due(&state, &cancel, &shutdown_rx).await;
+        if should_stop_resume(&cancel, &shutdown_rx) {
+            if let Err(error) = drain_result {
+                warn!(%error, "Could not finish flushing pending metadata scrapes during shutdown");
+            }
+            break;
+        }
         let sleep_timeout = if let Err(error) = drain_result {
             warn!(%error, "Could not resume pending metadata scrapes");
             Some(ERROR_RETRY_DELAY)
@@ -241,25 +246,48 @@ async fn load_or_build_resume_context<'a>(
     }
 }
 
-async fn drain_due(state: &AppState, cancel: &watch::Receiver<bool>) -> AppResult<()> {
+async fn drain_due(
+    state: &AppState,
+    cancel: &watch::Receiver<bool>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> AppResult<()> {
     let rt = state.runtime_config.read().await.clone();
     let mut contexts = HashMap::<i64, Option<LibraryResumeContext>>::new();
     let mut dirty_libraries = HashSet::<i64>::new();
     let mut last_flush = Instant::now();
     let mut busy = Vec::new();
+    let outcome = drain_due_batches(
+        state,
+        &rt,
+        cancel,
+        shutdown_rx,
+        &mut contexts,
+        &mut dirty_libraries,
+        &mut last_flush,
+        &mut busy,
+    )
+    .await;
+    let flush_result = flush_dirty_resume_libraries(state, &mut dirty_libraries).await;
+    outcome.and(flush_result)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_due_batches(
+    state: &AppState,
+    rt: &RuntimeConfig,
+    cancel: &watch::Receiver<bool>,
+    shutdown_rx: &watch::Receiver<bool>,
+    contexts: &mut HashMap<i64, Option<LibraryResumeContext>>,
+    dirty_libraries: &mut HashSet<i64>,
+    last_flush: &mut Instant,
+    busy: &mut Vec<i64>,
+) -> AppResult<()> {
     loop {
-        if *cancel.borrow() {
+        if should_stop_resume(cancel, shutdown_rx) {
             break;
         }
-        let due = match scrape_tracking::list_due_scrapes_excluding_libraries(&state.db, 64, &busy)
-            .await
-        {
-            Ok(due) => due,
-            Err(error) => {
-                let _ = flush_dirty_resume_libraries(state, &mut dirty_libraries).await;
-                return Err(error);
-            }
-        };
+        let due =
+            scrape_tracking::list_due_scrapes_excluding_libraries(&state.db, 64, busy).await?;
         if due.is_empty() {
             break;
         }
@@ -268,21 +296,16 @@ async fn drain_due(state: &AppState, cancel: &watch::Receiver<bool>) -> AppResul
             batches.entry(item.library_id).or_default().push(item);
         }
         for (library_id, batch) in batches {
-            let ctx =
-                match load_or_build_resume_context(state, &rt, cancel, &mut contexts, library_id)
-                    .await
-                {
-                    Ok(Some(ctx)) => ctx,
-                    Ok(None) => {
-                        busy.push(library_id);
-                        continue;
-                    }
-                    Err(error) => {
-                        let _ = flush_dirty_resume_libraries(state, &mut dirty_libraries).await;
-                        return Err(error);
-                    }
-                };
-            match resume_library(state, ctx, &rt, batch, cancel).await {
+            if should_stop_resume(cancel, shutdown_rx) {
+                return Ok(());
+            }
+            let Some(ctx) =
+                load_or_build_resume_context(state, rt, cancel, contexts, library_id).await?
+            else {
+                busy.push(library_id);
+                continue;
+            };
+            match resume_library(state, ctx, rt, batch, cancel, shutdown_rx).await {
                 Ok((finished, changed)) => {
                     if changed {
                         dirty_libraries.insert(library_id);
@@ -295,17 +318,19 @@ async fn drain_due(state: &AppState, cancel: &watch::Receiver<bool>) -> AppResul
                     if changed_before_err {
                         dirty_libraries.insert(library_id);
                     }
-                    let _ = flush_dirty_resume_libraries(state, &mut dirty_libraries).await;
                     return Err(error);
                 }
             }
         }
-        if !dirty_libraries.is_empty() && last_flush.elapsed() >= RESUME_CACHE_FLUSH_INTERVAL {
-            flush_dirty_resume_libraries(state, &mut dirty_libraries).await?;
-            last_flush = Instant::now();
+        if !dirty_libraries.is_empty()
+            && !should_stop_resume(cancel, shutdown_rx)
+            && last_flush.elapsed() >= RESUME_CACHE_FLUSH_INTERVAL
+        {
+            flush_dirty_resume_libraries(state, dirty_libraries).await?;
+            *last_flush = Instant::now();
         }
     }
-    flush_dirty_resume_libraries(state, &mut dirty_libraries).await
+    Ok(())
 }
 
 async fn resume_library(
@@ -314,6 +339,7 @@ async fn resume_library(
     rt: &RuntimeConfig,
     mut batch: Vec<ScrapeQueueItem>,
     cancel: &watch::Receiver<bool>,
+    shutdown_rx: &watch::Receiver<bool>,
 ) -> Result<(bool, bool), (bool, emby_core::error::AppError)> {
     let sources = ctx.providers.scrape_sources();
     let lock = LIBRARY_SCRAPES.lock_for(ctx.lib.id);
@@ -325,7 +351,7 @@ async fn resume_library(
         _ => 2,
     });
     for item in batch {
-        if *cancel.borrow() {
+        if should_stop_resume(cancel, shutdown_rx) {
             break;
         }
         let Ok(_guard) = lock.try_lock() else {
@@ -367,4 +393,23 @@ async fn resume_library(
         }
     }
     Ok((finished, changed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_stop_resume_reacts_to_either_job_cancel_or_worker_shutdown() {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        assert!(!should_stop_resume(&cancel_rx, &shutdown_rx));
+
+        shutdown_tx.send_replace(true);
+        assert!(should_stop_resume(&cancel_rx, &shutdown_rx));
+
+        shutdown_tx.send_replace(false);
+        cancel_tx.send_replace(true);
+        assert!(should_stop_resume(&cancel_rx, &shutdown_rx));
+    }
 }

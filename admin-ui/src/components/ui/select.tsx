@@ -43,7 +43,7 @@ export function Select({
         className={cn(
           'inline-flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-line-strong bg-surface dark:bg-subtle px-3 text-[13.5px] text-ink transition-colors',
           'hover:border-ink-faint/60 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25',
-          'disabled:opacity-50 disabled:cursor-not-allowed',
+          'disabled:pointer-events-none disabled:opacity-50 disabled:cursor-not-allowed',
           className,
         )}
       >

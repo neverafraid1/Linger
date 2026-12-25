@@ -218,7 +218,7 @@ fn classify_webhook_status(status: u16) -> Result<(), PostArrError> {
             message: "Authentication failed",
             retryable: false,
         }),
-        500..=599 => Err(PostArrError {
+        408 | 429 | 500..=599 => Err(PostArrError {
             message: "Webhook rejected",
             retryable: true,
         }),
@@ -303,13 +303,15 @@ mod tests {
         drop((c1, c2));
 
         assert_eq!(classify_webhook_status(200), Ok(()));
-        assert_eq!(
-            classify_webhook_status(503),
-            Err(PostArrError {
-                message: "Webhook rejected",
-                retryable: true,
-            })
-        );
+        for retryable_status in [408, 429, 503] {
+            assert_eq!(
+                classify_webhook_status(retryable_status),
+                Err(PostArrError {
+                    message: "Webhook rejected",
+                    retryable: true,
+                })
+            );
+        }
         assert_eq!(
             classify_webhook_status(401),
             Err(PostArrError {

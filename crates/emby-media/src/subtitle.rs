@@ -143,10 +143,7 @@ impl HlsSubtitleSegment {
     }
 
     pub fn render_file(self, path: &str, data: &[u8]) -> AppResult<Vec<u8>> {
-        let from = file_extension(path)
-            .and_then(SubtitleFormat::from_extension)
-            .ok_or_else(|| AppError::ValidationError("Unsupported WebVTT conversion".into()))?;
-        let mut cues = parse_cues(subtitle_text(data)?, from)?;
+        let mut cues = parse_file_cues(path, data)?;
         // Keep the full absolute timing of every cue visible during the
         // segment, including cues that began in an earlier segment.
         cues.retain(|cue| {
@@ -159,6 +156,14 @@ impl HlsSubtitleSegment {
         );
         Ok(render_vtt(&cues, &header).into_bytes())
     }
+}
+
+/// Parse subtitle bytes directly into [`SubtitleCue`]s based on the file extension.
+pub fn parse_file_cues(path: &str, data: &[u8]) -> AppResult<Vec<SubtitleCue>> {
+    let from = file_extension(path)
+        .and_then(SubtitleFormat::from_extension)
+        .ok_or_else(|| AppError::ValidationError("Unsupported WebVTT conversion".into()))?;
+    parse_cues(subtitle_text(data)?, from)
 }
 
 /// A single subtitle cue.
@@ -190,7 +195,8 @@ pub fn convert(content: &str, from: SubtitleFormat, to: SubtitleFormat) -> AppRe
     Ok(output)
 }
 
-fn parse_cues(content: &str, from: SubtitleFormat) -> AppResult<Vec<SubtitleCue>> {
+/// Parse subtitle text in `from` format into normalized [`SubtitleCue`]s.
+pub fn parse_cues(content: &str, from: SubtitleFormat) -> AppResult<Vec<SubtitleCue>> {
     match from {
         SubtitleFormat::Srt => parse_srt(content),
         SubtitleFormat::Ass => parse_ass(content),
@@ -461,6 +467,11 @@ fn fraction_to_milliseconds(fraction: &str) -> Result<u64, String> {
     })
 }
 
+/// Format a millisecond timestamp as WebVTT `HH:MM:SS.mmm`.
+pub fn format_vtt_timestamp(ms: u64) -> String {
+    ms_to_vtt_ts(ms)
+}
+
 fn ms_to_vtt_ts(ms: u64) -> String {
     let h = ms / 3_600_000;
     let m = (ms % 3_600_000) / 60_000;
@@ -469,18 +480,41 @@ fn ms_to_vtt_ts(ms: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}.{millis:03}")
 }
 
-fn render_vtt(cues: &[SubtitleCue], header: &str) -> String {
+fn sanitize_vtt_cue_payload(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_empty() || !text.lines().any(|line| line.trim().is_empty()) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        // WebVTT terminates a cue at the first blank line; collapse interior
+        // empty lines (e.g. ASS `\N\N`) so multi-paragraph cues stay intact.
+        std::borrow::Cow::Owned(
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+}
+
+/// Render an iterator of [`SubtitleCue`]s into a WebVTT document with `header`.
+pub fn render_vtt_cues<'a>(
+    cues: impl IntoIterator<Item = &'a SubtitleCue>,
+    header: &str,
+) -> String {
     let mut out = header.to_owned();
-    for (i, c) in cues.iter().enumerate() {
+    for (i, c) in cues.into_iter().enumerate() {
         out.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
             i + 1,
             ms_to_vtt_ts(c.start_ms),
             ms_to_vtt_ts(c.end_ms),
-            c.text
+            sanitize_vtt_cue_payload(&c.text)
         ));
     }
     out
+}
+
+fn render_vtt(cues: &[SubtitleCue], header: &str) -> String {
+    render_vtt_cues(cues, header)
 }
 
 // ============================================================
@@ -781,5 +815,15 @@ mod tests {
         let fallback_cues = parse_ass(no_format).unwrap();
         assert_eq!(fallback_cues.len(), 1);
         assert_eq!(fallback_cues[0].text, "Implicit layout");
+
+        let multi_para =
+            b"[Events]\nDialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,First para\\N\\NSecond para\n";
+        let direct_cues = parse_file_cues("episode.ass", multi_para).unwrap();
+        assert_eq!(direct_cues.len(), 1);
+        assert_eq!(direct_cues[0].text, "First para\n\nSecond para");
+        let rendered = render_vtt_cues(&direct_cues, "WEBVTT\n\n");
+        let reparsed = parse_vtt(&rendered).unwrap();
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].text, "First para\nSecond para");
     }
 }
