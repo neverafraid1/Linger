@@ -161,6 +161,15 @@ pub fn effective_user_policy(policy: &Value) -> Value {
     effective
 }
 
+const LINLANG_TRACK_PREFERENCE_CONFIG_KEYS: [&str; 6] = [
+    "LinlangAudioLanguageOrder",
+    "LinlangSubtitleLanguageOrder",
+    "LinlangPreferExternalSubtitles",
+    "LinlangPreferAssSubtitles",
+    "LinlangPreferTextSubtitles",
+    "LinlangCustomSubtitleMode",
+];
+
 pub fn effective_user_configuration(configuration: &Value) -> Value {
     apply_user_defaults(
         default_user_configuration(),
@@ -169,33 +178,128 @@ pub fn effective_user_configuration(configuration: &Value) -> Value {
             "AudioLanguagePreference",
             "SubtitleLanguagePreference",
             "EnableDisplayMirroring",
+            "LinlangAudioLanguageOrder",
+            "LinlangSubtitleLanguageOrder",
+            "LinlangPreferExternalSubtitles",
+            "LinlangPreferAssSubtitles",
+            "LinlangPreferTextSubtitles",
+            "LinlangCustomSubtitleMode",
         ],
     )
 }
 
+pub fn effective_user_configuration_with_global(
+    configuration: &Value,
+    global_subtitle_mode: &str,
+) -> Value {
+    let mut effective = effective_user_configuration(configuration);
+    let has_custom_mode = configuration
+        .get("LinlangCustomSubtitleMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let global_mode = global_subtitle_mode.trim();
+    if !has_custom_mode
+        && !global_mode.is_empty()
+        && let Some(obj) = effective.as_object_mut()
+    {
+        obj.insert(
+            "SubtitleMode".into(),
+            Value::String(global_mode.to_string()),
+        );
+    }
+    effective
+}
+
 pub fn preserve_private_user_configuration(existing: &Value, replacement: &Value) -> Value {
     let mut replacement = replacement.as_object().cloned().unwrap_or_default();
-    let Some(existing) = existing.as_object() else {
-        return Value::Object(replacement);
-    };
-    for key in [
-        "DisplayPreferences",
-        "TypedSettings",
-        // Displayed libraries are updated through the dedicated views
-        // endpoint. Keeping this value avoids a stale full-configuration
-        // update (for example from another tab in the admin UI) undoing a
-        // just-saved library order.
-        "OrderedViews",
-        // This marker makes an explicitly empty OrderedViews list mean
-        // "hide every library" instead of the legacy default "show all".
-        "LinlangLibraryDisplayConfigured",
-        // Keep the complete order, including hidden libraries, separate from
-        // the visible subset stored in OrderedViews.
-        "LinlangLibraryDisplayOrder",
-    ] {
-        if let Some(value) = existing.get(key) {
-            replacement.insert(key.to_string(), value.clone());
+    let existing = existing.as_object();
+    if let Some(existing) = existing {
+        for key in [
+            "DisplayPreferences",
+            "TypedSettings",
+            // Displayed libraries are updated through the dedicated views
+            // endpoint. Keeping this value avoids a stale full-configuration
+            // update (for example from another tab in the admin UI) undoing a
+            // just-saved library order.
+            "OrderedViews",
+            // This marker makes an explicitly empty OrderedViews list mean
+            // "hide every library" instead of the legacy default "show all".
+            "LinlangLibraryDisplayConfigured",
+            // Keep the complete order, including hidden libraries, separate from
+            // the visible subset stored in OrderedViews.
+            "LinlangLibraryDisplayOrder",
+        ] {
+            if let Some(value) = existing.get(key) {
+                replacement.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    for key in LINLANG_TRACK_PREFERENCE_CONFIG_KEYS {
+        match replacement.get(key) {
+            None => {
+                if let Some(value) = existing.and_then(|obj| obj.get(key))
+                    && !value.is_null()
+                {
+                    replacement.insert(key.to_string(), value.clone());
+                }
+            }
+            Some(Value::Null) => {
+                replacement.remove(key);
+            }
+            Some(_) => {}
         }
     }
     Value::Object(replacement)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_user_configuration_with_global_applies_global_mode_unless_custom() {
+        let inherited = effective_user_configuration_with_global(&json!({}), "Always");
+        assert_eq!(inherited["SubtitleMode"], "Always");
+
+        let custom = effective_user_configuration_with_global(
+            &json!({
+                "LinlangCustomSubtitleMode": true,
+                "SubtitleMode": "Smart",
+                "LinlangAudioLanguageOrder": ["zh-mandarin", "original"],
+                "LinlangPreferExternalSubtitles": false
+            }),
+            "Always",
+        );
+        assert_eq!(custom["SubtitleMode"], "Smart");
+        assert_eq!(custom["LinlangCustomSubtitleMode"], true);
+        assert_eq!(
+            custom["LinlangAudioLanguageOrder"],
+            json!(["zh-mandarin", "original"])
+        );
+        assert_eq!(custom["LinlangPreferExternalSubtitles"], false);
+    }
+
+    #[test]
+    fn preserve_private_user_configuration_preserves_missing_track_keys_and_allows_clear_or_replace()
+     {
+        let existing = json!({
+            "OrderedViews": ["1"],
+            "LinlangAudioLanguageOrder": ["zh-mandarin", "original"],
+            "LinlangSubtitleLanguageOrder": ["zh-hans"],
+            "LinlangPreferAssSubtitles": false,
+            "LinlangCustomSubtitleMode": true
+        });
+        // Emby client payload omits Linlang* keys -> preserved; Admin UI sends null -> removed; sends value -> replaced
+        let replacement = json!({
+            "OrderedViews": [],
+            "LinlangAudioLanguageOrder": null,
+            "LinlangSubtitleLanguageOrder": ["eng"]
+        });
+        let merged = preserve_private_user_configuration(&existing, &replacement);
+        assert_eq!(merged["OrderedViews"], json!(["1"]));
+        assert!(merged.get("LinlangAudioLanguageOrder").is_none());
+        assert_eq!(merged["LinlangSubtitleLanguageOrder"], json!(["eng"]));
+        assert_eq!(merged["LinlangPreferAssSubtitles"], false);
+        assert_eq!(merged["LinlangCustomSubtitleMode"], true);
+    }
 }

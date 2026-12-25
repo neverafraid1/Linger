@@ -332,6 +332,12 @@ async fn load_runtime_config(
     if let Some(raw_enhancements) = settings.get(emby_core::state::ENHANCEMENTS_SETTING_KEY) {
         rt.enhancements = emby_core::state::EnhancementConfig::from_json_str(raw_enhancements);
     }
+    if let Some(raw_track_prefs) =
+        settings.get(emby_core::state::PLAYBACK_TRACK_PREFERENCES_SETTING_KEY)
+    {
+        rt.playback_track_preferences =
+            emby_core::state::PlaybackTrackPreferences::from_json_str(raw_track_prefs);
+    }
     app_state.sync_enhancement_gates(&rt.enhancements);
     info!(
         "Runtime config loaded: tmdb_key={}, tvdb_key={}, fanart_key={}, opensubtitles_key={}, proxy={}, hw_accel={}, lan_discovery={}",

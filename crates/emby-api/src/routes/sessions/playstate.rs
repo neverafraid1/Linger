@@ -171,10 +171,13 @@ async fn resolve_runtime(
         let item = resolve_playback_media_item(state, user_id, item_id, source).await?;
         runtime.item_id = item_id;
         runtime.resolved_item_id = item.as_ref().map_or(item_id, |row| row.id);
+        runtime.series_id = item.as_ref().and_then(|row| row.series_id);
         runtime.run_time_ticks = item.as_ref().and_then(|row| row.run_time_ticks);
         runtime.library_id = item.as_ref().map(|row| row.library_id);
         runtime.item_path = item.as_ref().and_then(clouddrive_local_media_path);
         runtime.media_source_id = source.map(str::to_owned);
+        runtime.last_audio_stream_index = None;
+        runtime.last_subtitle_stream_index = None;
     } else if reauthorize && let Some(user_id) = user_id {
         require_item_access(state, user_id, item_id).await?;
     }
@@ -219,6 +222,9 @@ async fn apply_playback_started(
         &auth.device_id,
         Some(resolved_item_id),
     );
+    if let Some(user_id) = playback_user {
+        maybe_remember_track_selections(state, user_id, &mut runtime, report).await;
+    }
     runtime.accept_position(position_ticks, occurred_at);
     state.cache_playback_runtime(&auth.session_id, runtime);
     update_playback_runtime_state(state, &auth.session_id, report, true).await?;
@@ -366,12 +372,15 @@ async fn emit_progress_runtime_and_events(
 async fn apply_playback_stopped(
     state: &ApiState,
     auth: &AuthenticatedUser,
-    runtime: PlaybackRuntimeSnapshot,
+    mut runtime: PlaybackRuntimeSnapshot,
     report: &PlaybackProgressInfo,
     occurred_at: DateTime<Utc>,
 ) -> AppResult<()> {
     let playback_user = runtime.playback_user();
     let item_id = runtime.item_id;
+    if let Some(user_id) = playback_user {
+        maybe_remember_track_selections(state, user_id, &mut runtime, report).await;
+    }
     // A cached seek is the original observation, even if Stop arrives after
     // a manual reset. An explicit completion is a new observation.
     let (position_ticks, reported_at) = match (report.position_ticks, report.played_to_completion) {
@@ -682,6 +691,9 @@ async fn handle_playback_report(
                 starting,
             )
             .await?;
+            if let Some(user_id) = runtime.playback_user() {
+                maybe_remember_track_selections(state, user_id, &mut runtime, &report).await;
+            }
             state.cache_playback_runtime(&auth.session_id, runtime.clone());
             emit_progress_runtime_and_events(state, auth, &runtime, &report, client, occurred_at)
                 .await?;
@@ -963,5 +975,194 @@ fn trigger_clouddrive_prefetch_stopped(
         state
             .clouddrive
             .spawn_playback_stopped(session_id.to_string(), play_session_id, item_path);
+    }
+}
+
+async fn user_track_memory_flags(state: &ApiState, user_id: Uuid) -> (bool, bool) {
+    let user = match emby_db::repo::users::get_by_id(&state.db, user_id).await {
+        Ok(user) => user,
+        Err(error) => {
+            tracing::warn!(%user_id, %error, "Failed to read user track memory preferences");
+            return (false, false);
+        }
+    };
+    let Some(user) = user else {
+        return (false, false);
+    };
+    let remember_audio = user
+        .configuration
+        .get("RememberAudioSelections")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let remember_subtitle = user
+        .configuration
+        .get("RememberSubtitleSelections")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    (remember_audio, remember_subtitle)
+}
+
+fn item_media_streams(
+    row: &emby_db::models::MediaItemRow,
+) -> Vec<emby_dto::media_source::MediaStream> {
+    let stored_streams: Vec<emby_dto::media_source::MediaStream> =
+        serde_json::from_value(row.media_streams.clone()).unwrap_or_default();
+    if !stored_streams.is_empty() {
+        return crate::routes::items::normalize_media_streams(stored_streams);
+    }
+    let stored_sources: Vec<emby_dto::media_source::MediaSourceInfo> =
+        serde_json::from_value(row.media_sources.clone()).unwrap_or_default();
+    stored_sources
+        .into_iter()
+        .find(|source| !source.media_streams.is_empty())
+        .map(|source| crate::routes::items::normalize_media_streams(source.media_streams))
+        .unwrap_or_default()
+}
+
+async fn persist_reported_track_fingerprint(
+    state: &ApiState,
+    user_id: Uuid,
+    item_id: i64,
+    series_id: Option<i64>,
+    track_type: &str,
+    fingerprint: &emby_app::track_selection::TrackFingerprint,
+) {
+    let selection = match serde_json::to_value(fingerprint) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(
+                %user_id,
+                item_id,
+                track_type,
+                %error,
+                "Failed to serialize reported track fingerprint"
+            );
+            return;
+        }
+    };
+    if let Err(error) = emby_db::repo::track_selections::upsert_for_item_and_series(
+        &state.db, user_id, item_id, series_id, track_type, &selection,
+    )
+    .await
+    {
+        tracing::warn!(
+            %user_id,
+            item_id,
+            ?series_id,
+            track_type,
+            %error,
+            "Failed to persist reported track selection"
+        );
+    }
+}
+
+fn audio_fingerprint_for_streams(
+    streams: &[emby_dto::media_source::MediaStream],
+    media_path: Option<&str>,
+    audio_index: i32,
+) -> Option<emby_app::track_selection::TrackFingerprint> {
+    streams
+        .iter()
+        .find(|stream| {
+            stream.index == audio_index
+                && stream.stream_type == Some(emby_dto::enums::MediaStreamType::Audio)
+        })
+        .map(|stream| emby_app::track_selection::TrackFingerprint::from_stream(stream, media_path))
+}
+
+fn subtitle_fingerprint_for_streams(
+    streams: &[emby_dto::media_source::MediaStream],
+    media_path: Option<&str>,
+    subtitle_index: i32,
+) -> Option<emby_app::track_selection::TrackFingerprint> {
+    if subtitle_index == -1 {
+        return Some(emby_app::track_selection::TrackFingerprint::disabled());
+    }
+    streams
+        .iter()
+        .find(|stream| {
+            stream.index == subtitle_index
+                && stream.stream_type == Some(emby_dto::enums::MediaStreamType::Subtitle)
+        })
+        .map(|stream| emby_app::track_selection::TrackFingerprint::from_stream(stream, media_path))
+}
+
+async fn maybe_remember_track_selections(
+    state: &ApiState,
+    user_id: Uuid,
+    runtime: &mut PlaybackRuntimeSnapshot,
+    report: &PlaybackProgressInfo,
+) {
+    let audio_changed = report.audio_stream_index.is_some()
+        && report.audio_stream_index != runtime.last_audio_stream_index;
+    let subtitle_changed = report.subtitle_stream_index.is_some()
+        && report.subtitle_stream_index != runtime.last_subtitle_stream_index;
+    if !audio_changed && !subtitle_changed {
+        return;
+    }
+    if audio_changed {
+        runtime.last_audio_stream_index = report.audio_stream_index;
+    }
+    if subtitle_changed {
+        runtime.last_subtitle_stream_index = report.subtitle_stream_index;
+    }
+    let (remember_audio, remember_subtitle) = user_track_memory_flags(state, user_id).await;
+    let audio_index = audio_changed
+        .then_some(report.audio_stream_index)
+        .flatten()
+        .filter(|_| remember_audio);
+    let subtitle_index = subtitle_changed
+        .then_some(report.subtitle_stream_index)
+        .flatten()
+        .filter(|_| remember_subtitle);
+    if audio_index.is_none() && subtitle_index.is_none() {
+        return;
+    }
+    let item = match emby_db::repo::items::get_by_id(&state.db, runtime.resolved_item_id).await {
+        Ok(item) => item,
+        Err(error) => {
+            tracing::warn!(
+                %user_id,
+                item_id = runtime.resolved_item_id,
+                %error,
+                "Failed to load media item while remembering track selection"
+            );
+            return;
+        }
+    };
+    let series_id = item
+        .as_ref()
+        .and_then(|row| row.series_id)
+        .or(runtime.series_id);
+    let media_path = item
+        .as_ref()
+        .and_then(|row| row.play_path().map(str::to_owned));
+    let streams = item.as_ref().map(item_media_streams).unwrap_or_default();
+
+    if let Some(fp) = audio_index
+        .and_then(|idx| audio_fingerprint_for_streams(&streams, media_path.as_deref(), idx))
+    {
+        persist_reported_track_fingerprint(
+            state,
+            user_id,
+            runtime.item_id,
+            series_id,
+            "audio",
+            &fp,
+        )
+        .await;
+    }
+    if let Some(fp) = subtitle_index
+        .and_then(|idx| subtitle_fingerprint_for_streams(&streams, media_path.as_deref(), idx))
+    {
+        persist_reported_track_fingerprint(
+            state,
+            user_id,
+            runtime.item_id,
+            series_id,
+            "subtitle",
+            &fp,
+        )
+        .await;
     }
 }

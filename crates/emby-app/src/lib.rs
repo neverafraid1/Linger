@@ -17,6 +17,7 @@ pub mod posterizarr;
 pub mod resource_ids;
 pub mod scrobble;
 pub mod temp_file;
+pub mod track_selection;
 pub mod types;
 pub mod user_helpers;
 pub mod webhooks;

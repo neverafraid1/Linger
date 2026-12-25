@@ -3,6 +3,93 @@ use crate::routes::access::require_admin;
 use crate::routes::ensure_json_object;
 use crate::routes::system::require_server_feature;
 
+async fn global_subtitle_mode(state: &ApiState) -> String {
+    state
+        .runtime_config
+        .read()
+        .await
+        .playback_track_preferences
+        .subtitle_mode
+        .clone()
+}
+
+fn apply_global_user_configuration(
+    item: &mut Value,
+    row: &emby_db::models::UserRow,
+    global_mode: &str,
+) {
+    if let Some(obj) = item.as_object_mut() {
+        obj.insert(
+            "Configuration".into(),
+            emby_app::user_helpers::effective_user_configuration_with_global(
+                &row.configuration,
+                global_mode,
+            ),
+        );
+    }
+}
+
+fn apply_custom_subtitle_mode_marker(
+    obj: &mut serde_json::Map<String, Value>,
+    prev_effective_subtitle_mode: Option<&str>,
+    prev_custom: bool,
+    incoming_explicit_custom: Option<bool>,
+    incoming_subtitle_mode: Option<&str>,
+) {
+    let custom = match incoming_explicit_custom {
+        Some(explicit) => explicit,
+        None => {
+            prev_custom
+                || incoming_subtitle_mode.is_some_and(|mode| {
+                    prev_effective_subtitle_mode.is_none_or(|prev| !prev.eq_ignore_ascii_case(mode))
+                })
+        }
+    };
+    if custom {
+        obj.insert("LinlangCustomSubtitleMode".into(), Value::Bool(true));
+    } else {
+        obj.remove("LinlangCustomSubtitleMode");
+    }
+}
+
+fn merge_user_configuration_with_subtitle_override(
+    existing: &Value,
+    incoming: &Value,
+    global_mode: &str,
+) -> Value {
+    let prev_effective_subtitle_mode =
+        emby_app::user_helpers::effective_user_configuration_with_global(existing, global_mode)
+            .get("SubtitleMode")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    let prev_custom = existing
+        .get("LinlangCustomSubtitleMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let incoming_explicit_custom = match incoming.get("LinlangCustomSubtitleMode") {
+        Some(Value::Bool(explicit)) => Some(*explicit),
+        Some(Value::Null) => Some(false),
+        _ => None,
+    };
+    let incoming_subtitle_mode = incoming
+        .get("SubtitleMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty());
+
+    let mut merged = preserve_private_user_configuration(existing, incoming);
+    if let Some(obj) = merged.as_object_mut() {
+        apply_custom_subtitle_mode_marker(
+            obj,
+            prev_effective_subtitle_mode.as_deref(),
+            prev_custom,
+            incoming_explicit_custom,
+            incoming_subtitle_mode,
+        );
+    }
+    merged
+}
+
 pub(super) async fn get_public_users(
     State(state): State<ApiState>,
 ) -> AppResult<impl IntoResponse> {
@@ -17,7 +104,11 @@ pub(super) async fn get_users(
 ) -> AppResult<impl IntoResponse> {
     require_server_feature(&state, &auth, "ManageServer").await?;
     let rows = emby_db::repo::users::get_all(&state.db).await?;
-    let items = user_rows_to_emby_json(&state, &rows, true).await?;
+    let mut items = user_rows_to_emby_json(&state, &rows, true).await?;
+    let global_mode = global_subtitle_mode(&state).await;
+    for (item, row) in items.iter_mut().zip(&rows) {
+        apply_global_user_configuration(item, row, &global_mode);
+    }
     Ok(Json(items))
 }
 
@@ -100,7 +191,11 @@ pub(super) async fn query_users(
     let rows = filter_user_rows(emby_db::repo::users::get_all(&state.db).await?, &params);
     let total = rows.len();
     let rows = page_user_rows(&rows, &params);
-    let items = user_rows_to_emby_json(&state, &rows, true).await?;
+    let mut items = user_rows_to_emby_json(&state, &rows, true).await?;
+    let global_mode = global_subtitle_mode(&state).await;
+    for (item, row) in items.iter_mut().zip(&rows) {
+        apply_global_user_configuration(item, row, &global_mode);
+    }
     Ok(Json(json!({
         "Items": items,
         "TotalRecordCount": total
@@ -376,9 +471,10 @@ pub(super) async fn get_user(
     let row = emby_db::repo::users::get_by_id(&state.db, uid)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
-    Ok(Json(
-        user_row_to_emby_json_with_state(&state, &row, true).await?,
-    ))
+    let mut user = user_row_to_emby_json_with_state(&state, &row, true).await?;
+    let global_mode = global_subtitle_mode(&state).await;
+    apply_global_user_configuration(&mut user, &row, &global_mode);
+    Ok(Json(user))
 }
 
 #[derive(Deserialize, Default)]
@@ -420,12 +516,17 @@ pub(super) async fn update_user(
         }
         None => None,
     };
+    let global_mode = global_subtitle_mode(&state).await;
     let updated = emby_db::repo::users::update_name_and_configuration_with(
         &state.db,
         uid,
         new_name.as_deref(),
         |existing| {
-            *existing = preserve_private_user_configuration(existing, &configuration);
+            *existing = merge_user_configuration_with_subtitle_override(
+                existing,
+                &configuration,
+                &global_mode,
+            );
         },
     )
     .await?;
@@ -561,10 +662,10 @@ pub(super) async fn create_user(
         .ok_or_else(|| AppError::InternalError("Failed to retrieve created user".into()))?;
     activity::record_user_created(&state, row.id, &row.name).await?;
     emit_user_change(&state, UserWebhookKind::Created, row.id, row.name.clone());
-    Ok((
-        StatusCode::OK,
-        Json(user_row_to_emby_json_with_state(&state, &row, true).await?),
-    ))
+    let mut user = user_row_to_emby_json_with_state(&state, &row, true).await?;
+    let global_mode = global_subtitle_mode(&state).await;
+    apply_global_user_configuration(&mut user, &row, &global_mode);
+    Ok((StatusCode::OK, Json(user)))
 }
 
 #[derive(Deserialize, Default)]
@@ -744,8 +845,9 @@ pub(super) async fn update_user_configuration(
             "Cannot update another user's configuration".into(),
         ));
     }
+    let global_mode = global_subtitle_mode(&state).await;
     let updated = emby_db::repo::users::update_configuration_with(&state.db, uid, |existing| {
-        *existing = preserve_private_user_configuration(existing, &body);
+        *existing = merge_user_configuration_with_subtitle_override(existing, &body, &global_mode);
     })
     .await?;
     if !updated {
@@ -831,29 +933,19 @@ pub(super) async fn clear_track_selections(
 ) -> AppResult<impl IntoResponse> {
     let uid = parse_user_uuid(&user_id)?;
     require_user_scope(&auth, uid, "clear")?;
-    mutate_user_config_object(&state, uid, |config| {
-        match track_type.to_ascii_lowercase().as_str() {
-            "audio" => {
-                config.remove("AudioLanguagePreference");
-                config.remove("RememberAudioSelections");
-                config.insert("RememberAudioSelections".into(), json!(false));
-            }
-            "subtitle" | "subtitles" => {
-                config.remove("SubtitleLanguagePreference");
-                config.remove("SubtitleMode");
-                config.remove("RememberSubtitleSelections");
-                config.insert("RememberSubtitleSelections".into(), json!(false));
-            }
-            _ => {
-                config.remove("AudioLanguagePreference");
-                config.remove("SubtitleLanguagePreference");
-                config.remove("SubtitleMode");
-                config.insert("RememberAudioSelections".into(), json!(false));
-                config.insert("RememberSubtitleSelections".into(), json!(false));
-            }
-        }
-    })
-    .await
+    if emby_db::repo::users::get_by_id(&state.db, uid)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::NotFound(format!("User {user_id} not found")));
+    }
+    let track_filter = match track_type.to_ascii_lowercase().as_str() {
+        "audio" => Some("audio"),
+        "subtitle" | "subtitles" => Some("subtitle"),
+        _ => None,
+    };
+    emby_db::repo::track_selections::delete_for_user(&state.db, uid, track_filter).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn get_typed_setting(
@@ -894,6 +986,51 @@ pub(super) async fn update_typed_setting(
     .await
 }
 
+fn apply_partial_configuration_update(config: &mut Value, body: &Value, global_mode: &str) {
+    let prev_effective_subtitle_mode =
+        emby_app::user_helpers::effective_user_configuration_with_global(config, global_mode)
+            .get("SubtitleMode")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    let prev_custom = config
+        .get("LinlangCustomSubtitleMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let incoming_explicit_custom = match body.get("LinlangCustomSubtitleMode") {
+        Some(Value::Bool(explicit)) => Some(*explicit),
+        Some(Value::Null) => Some(false),
+        _ => None,
+    };
+    let incoming_subtitle_mode = body
+        .get("SubtitleMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty());
+    let Some(new_obj) = body.as_object() else {
+        return;
+    };
+    let obj = ensure_json_object(config);
+    for (k, v) in new_obj {
+        // Library display is updated atomically through
+        // /Users/{id}/Views/DisplayPreferences. Do not let an unrelated
+        // stale partial configuration overwrite it.
+        if matches!(
+            k.as_str(),
+            "OrderedViews" | "LinlangLibraryDisplayConfigured" | "LinlangLibraryDisplayOrder"
+        ) {
+            continue;
+        }
+        obj.insert(k.clone(), v.clone());
+    }
+    apply_custom_subtitle_mode_marker(
+        obj,
+        prev_effective_subtitle_mode.as_deref(),
+        prev_custom,
+        incoming_explicit_custom,
+        incoming_subtitle_mode,
+    );
+}
+
 /// POST /Users/{user_id}/Configuration/Partial — 部分更新用户配置
 pub(super) async fn update_user_configuration_partial(
     State(state): State<ApiState>,
@@ -907,23 +1044,9 @@ pub(super) async fn update_user_configuration_partial(
             "Cannot update another user's configuration".into(),
         ));
     }
+    let global_mode = global_subtitle_mode(&state).await;
     let updated = emby_db::repo::users::update_configuration_with(&state.db, uid, move |config| {
-        if let (Some(obj), Some(new_obj)) = (config.as_object_mut(), body.as_object()) {
-            for (k, v) in new_obj {
-                // Library display is updated atomically through
-                // /Users/{id}/Views/DisplayPreferences. Do not let an unrelated
-                // stale partial configuration overwrite it.
-                if matches!(
-                    k.as_str(),
-                    "OrderedViews"
-                        | "LinlangLibraryDisplayConfigured"
-                        | "LinlangLibraryDisplayOrder"
-                ) {
-                    continue;
-                }
-                obj.insert(k.clone(), v.clone());
-            }
-        }
+        apply_partial_configuration_update(config, &body, &global_mode);
     })
     .await?;
     if !updated {

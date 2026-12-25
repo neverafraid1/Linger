@@ -169,6 +169,8 @@ struct PlaybackInfoGetQuery {
     subtitle_stream_index: Option<i32>,
     #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
     max_streaming_bitrate: Option<i64>,
+    #[serde(deserialize_with = "empty_bool_as_none")]
+    is_playback: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -190,6 +192,7 @@ struct PlaybackInfoQuery {
     audio_stream_index: Option<i32>,
     subtitle_stream_index: Option<i32>,
     max_streaming_bitrate: Option<i64>,
+    is_playback: Option<bool>,
     enable_direct_play: Option<bool>,
     enable_direct_stream: Option<bool>,
     enable_transcoding: Option<bool>,
@@ -204,6 +207,7 @@ impl From<PlaybackInfoGetQuery> for PlaybackInfoQuery {
             audio_stream_index: query.audio_stream_index,
             subtitle_stream_index: query.subtitle_stream_index,
             max_streaming_bitrate: query.max_streaming_bitrate,
+            is_playback: query.is_playback,
             ..Default::default()
         }
     }
@@ -239,10 +243,51 @@ struct PlaybackInfoRequestBody {
     subtitle_stream_index: Option<i32>,
     #[serde(default, deserialize_with = "json_i64_or_string")]
     max_streaming_bitrate: Option<i64>,
+    #[serde(default, deserialize_with = "json_bool_or_string")]
+    is_playback: Option<bool>,
     enable_direct_play: Option<bool>,
     enable_direct_stream: Option<bool>,
     enable_transcoding: Option<bool>,
     device_profile: Option<PlaybackDeviceProfile>,
+}
+
+fn empty_bool_as_none<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    let Some(value) = raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    if value.eq_ignore_ascii_case("true") {
+        Ok(Some(true))
+    } else if value.eq_ignore_ascii_case("false") {
+        Ok(Some(false))
+    } else {
+        Ok(None)
+    }
+}
+
+fn json_bool_or_string<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(value)),
+        Some(Value::String(value)) => match value.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(None),
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            _ => Err(D::Error::custom("expected a boolean or string")),
+        },
+        _ => Err(D::Error::custom("expected a boolean or string")),
+    }
 }
 
 fn json_i64_or_string<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
@@ -314,6 +359,9 @@ impl PlaybackInfoQuery {
         }
         if request.enable_transcoding.is_some() {
             self.enable_transcoding = request.enable_transcoding;
+        }
+        if request.is_playback.is_some() {
+            self.is_playback = request.is_playback;
         }
     }
 }
@@ -470,87 +518,42 @@ async fn build_playback_info_inner(
         }
     }
 
-    let enable_subtitle_extraction = state.runtime_config.read().await.enable_subtitle_extraction;
+    let (enable_subtitle_extraction, global_track_prefs) = {
+        let rt = state.runtime_config.read().await;
+        (
+            rt.enable_subtitle_extraction,
+            rt.playback_track_preferences.clone(),
+        )
+    };
+    let (effective_prefs, remembered) =
+        load_track_selection_context(state, user_id, &row, &global_track_prefs).await?;
+    let source_ctx = PlaybackSourceConfigContext {
+        fallback_item_id: id,
+        play_session_id: &play_session_id,
+        device_id: &auth.device_id,
+        token: &auth.token,
+        query: &q,
+        enable_subtitle_extraction,
+        allow_direct_play,
+        allow_direct_stream,
+        allow_transcoding,
+        video_transcoding_allowed,
+        audio_transcoding_allowed,
+        effective_prefs: &effective_prefs,
+        remembered: &remembered,
+    };
     for source in &mut media_sources {
-        let source_item_id = source.item_id.clone().unwrap_or_else(|| id.to_string());
-        source.item_id.get_or_insert_with(|| source_item_id.clone());
-        let source_id = source
-            .id
-            .get_or_insert_with(|| format!("mediasource_{source_item_id}"))
-            .clone();
-        let is_remote_source = source.is_remote
-            || source.path.as_deref().is_some_and(|path| {
-                emby_media::strm::MediaSource::from_resolved_strm_target(path).is_remote()
-            });
-        let allow_embedded_extraction = enable_subtitle_extraction && !is_remote_source;
-        source.default_audio_stream_index =
-            resolve_audio_stream_index(source, q.audio_stream_index);
-        if q.subtitle_stream_index.is_some_and(|index| {
-            source.media_streams.iter().any(|stream| {
-                stream.index == index
-                    && stream.stream_type == Some(emby_dto::enums::MediaStreamType::Subtitle)
-            })
-        }) {
-            source.default_subtitle_stream_index = q.subtitle_stream_index;
-        }
-        for stream in &mut source.media_streams {
-            if stream.stream_type != Some(emby_dto::enums::MediaStreamType::Subtitle) {
-                continue;
-            }
-            configure_subtitle_delivery(
-                stream,
-                &source_item_id,
-                &source_id,
-                &auth.token,
-                allow_embedded_extraction,
-            );
-        }
-        let exceeds_max_bitrate = q
-            .max_streaming_bitrate
-            .filter(|&limit| limit > 0)
-            .is_some_and(|limit| source.bitrate.is_some_and(|br| i64::from(br) > limit));
-        source.supports_transcoding &= allow_transcoding;
-        source.supports_direct_play &= allow_direct_play && !exceeds_max_bitrate;
-        source.supports_direct_stream &= allow_direct_stream && !exceeds_max_bitrate;
-
-        if source.supports_direct_stream && source.direct_stream_url.is_none() {
-            source.direct_stream_url = Some(build_direct_stream_url(
-                &source_item_id,
-                direct_stream_container(source),
-                &auth.device_id,
-                &source_id,
-                &play_session_id,
-                &auth.token,
-            ));
-        } else if !source.supports_direct_stream {
-            source.direct_stream_url = None;
-        }
-        if source.supports_transcoding {
-            if source.transcoding_url.is_none() {
-                source.transcoding_url = Some(build_transcoding_url(
-                    &source_item_id,
-                    &auth.device_id,
-                    &source_id,
-                    &play_session_id,
-                    &auth.token,
-                    &q,
-                    source.default_audio_stream_index,
-                    video_transcoding_allowed,
-                    audio_transcoding_allowed,
-                ));
-            }
-            source
-                .transcoding_sub_protocol
-                .get_or_insert_with(|| "hls".to_string());
-            source
-                .transcoding_container
-                .get_or_insert_with(|| "ts".to_string());
-        } else {
-            source.transcoding_url = None;
-            source.transcoding_sub_protocol = None;
-            source.transcoding_container = None;
-        }
+        configure_media_source_for_playback(source, &source_ctx);
     }
+    persist_playback_info_track_selections(
+        state,
+        user_id,
+        &row,
+        &media_sources,
+        &q,
+        &effective_prefs,
+    )
+    .await;
 
     let media_sources_json: Vec<Value> = media_sources
         .into_iter()
@@ -570,6 +573,260 @@ async fn build_playback_info_inner(
         "MediaSources": media_sources_json,
         "PlaySessionId": play_session_id,
     })))
+}
+
+struct PlaybackSourceConfigContext<'a> {
+    fallback_item_id: &'a str,
+    play_session_id: &'a str,
+    device_id: &'a str,
+    token: &'a str,
+    query: &'a PlaybackInfoQuery,
+    enable_subtitle_extraction: bool,
+    allow_direct_play: bool,
+    allow_direct_stream: bool,
+    allow_transcoding: bool,
+    video_transcoding_allowed: bool,
+    audio_transcoding_allowed: bool,
+    effective_prefs: &'a emby_app::track_selection::EffectiveTrackPreferences,
+    remembered: &'a emby_app::track_selection::RememberedTracks,
+}
+
+async fn load_track_selection_context(
+    state: &ApiState,
+    user_id: uuid::Uuid,
+    row: &emby_db::models::MediaItemRow,
+    global_track_prefs: &emby_core::state::PlaybackTrackPreferences,
+) -> AppResult<(
+    emby_app::track_selection::EffectiveTrackPreferences,
+    emby_app::track_selection::RememberedTracks,
+)> {
+    let user_config = emby_db::repo::users::get_by_id(&state.db, user_id)
+        .await?
+        .map(|user| user.configuration)
+        .unwrap_or_else(|| json!({}));
+    let effective_prefs = emby_app::track_selection::EffectiveTrackPreferences::resolve(
+        global_track_prefs,
+        &user_config,
+    );
+    let remembered = if effective_prefs.remember_audio_selections
+        || effective_prefs.remember_subtitle_selections
+    {
+        let remembered_rows = emby_db::repo::track_selections::get_for_playback(
+            &state.db,
+            user_id,
+            row.id,
+            row.series_id,
+        )
+        .await
+        .unwrap_or_default();
+        emby_app::track_selection::RememberedTracks::from_rows(&remembered_rows)
+    } else {
+        emby_app::track_selection::RememberedTracks::from_rows(&[])
+    };
+    Ok((effective_prefs, remembered))
+}
+
+fn configure_media_source_for_playback(
+    source: &mut MediaSourceInfo,
+    ctx: &PlaybackSourceConfigContext<'_>,
+) {
+    let source_item_id = source
+        .item_id
+        .clone()
+        .unwrap_or_else(|| ctx.fallback_item_id.to_string());
+    source.item_id.get_or_insert_with(|| source_item_id.clone());
+    let source_id = source
+        .id
+        .get_or_insert_with(|| format!("mediasource_{source_item_id}"))
+        .clone();
+    let is_remote_source = source.is_remote
+        || source.path.as_deref().is_some_and(|path| {
+            emby_media::strm::MediaSource::from_resolved_strm_target(path).is_remote()
+        });
+    let allow_embedded_extraction = ctx.enable_subtitle_extraction && !is_remote_source;
+    let selected = emby_app::track_selection::select_default_tracks(
+        &source.media_streams,
+        source.path.as_deref(),
+        ctx.effective_prefs,
+        ctx.remembered,
+        ctx.query.audio_stream_index,
+        ctx.query.subtitle_stream_index,
+    );
+    source.default_audio_stream_index = selected.audio_index;
+    source.default_subtitle_stream_index = selected.subtitle_index;
+    for stream in &mut source.media_streams {
+        if stream.stream_type != Some(MediaStreamType::Subtitle) {
+            continue;
+        }
+        configure_subtitle_delivery(
+            stream,
+            &source_item_id,
+            &source_id,
+            ctx.token,
+            allow_embedded_extraction,
+        );
+    }
+    let exceeds_max_bitrate = ctx
+        .query
+        .max_streaming_bitrate
+        .filter(|&limit| limit > 0)
+        .is_some_and(|limit| source.bitrate.is_some_and(|br| i64::from(br) > limit));
+    source.supports_transcoding &= ctx.allow_transcoding;
+    source.supports_direct_play &= ctx.allow_direct_play && !exceeds_max_bitrate;
+    source.supports_direct_stream &= ctx.allow_direct_stream && !exceeds_max_bitrate;
+
+    if source.supports_direct_stream && source.direct_stream_url.is_none() {
+        source.direct_stream_url = Some(build_direct_stream_url(
+            &source_item_id,
+            direct_stream_container(source),
+            ctx.device_id,
+            &source_id,
+            ctx.play_session_id,
+            ctx.token,
+        ));
+    } else if !source.supports_direct_stream {
+        source.direct_stream_url = None;
+    }
+    if source.supports_transcoding {
+        if source.transcoding_url.is_none() {
+            let transcode_subtitle_index = ctx
+                .query
+                .subtitle_stream_index
+                .and(source.default_subtitle_stream_index);
+            source.transcoding_url = Some(build_transcoding_url(
+                &source_item_id,
+                ctx.device_id,
+                &source_id,
+                ctx.play_session_id,
+                ctx.token,
+                ctx.query,
+                source.default_audio_stream_index,
+                transcode_subtitle_index,
+                ctx.video_transcoding_allowed,
+                ctx.audio_transcoding_allowed,
+            ));
+        }
+        source
+            .transcoding_sub_protocol
+            .get_or_insert_with(|| "hls".to_string());
+        source
+            .transcoding_container
+            .get_or_insert_with(|| "ts".to_string());
+    } else {
+        source.transcoding_url = None;
+        source.transcoding_sub_protocol = None;
+        source.transcoding_container = None;
+    }
+}
+
+async fn persist_playback_info_track_selections(
+    state: &ApiState,
+    user_id: uuid::Uuid,
+    row: &emby_db::models::MediaItemRow,
+    media_sources: &[MediaSourceInfo],
+    q: &PlaybackInfoQuery,
+    prefs: &emby_app::track_selection::EffectiveTrackPreferences,
+) {
+    if q.is_playback != Some(true) {
+        return;
+    }
+    let save_audio = q
+        .audio_stream_index
+        .filter(|_| prefs.remember_audio_selections);
+    let save_subtitle = q
+        .subtitle_stream_index
+        .filter(|_| prefs.remember_subtitle_selections);
+    if save_audio.is_none() && save_subtitle.is_none() {
+        return;
+    }
+    let row_id_str = row.id.to_string();
+    let Some(source) = media_sources
+        .iter()
+        .find(|source| source.item_id.as_deref() == Some(row_id_str.as_str()))
+        .or_else(|| media_sources.first())
+    else {
+        return;
+    };
+    if let Some(audio_index) = save_audio
+        && let Some(stream) = source.media_streams.iter().find(|stream| {
+            stream.index == audio_index && stream.stream_type == Some(MediaStreamType::Audio)
+        })
+    {
+        let fingerprint = emby_app::track_selection::TrackFingerprint::from_stream(
+            stream,
+            source.path.as_deref(),
+        );
+        persist_track_fingerprint(state, user_id, row.id, row.series_id, "audio", &fingerprint)
+            .await;
+    }
+    if let Some(sub_index) = save_subtitle
+        && let Some(fingerprint) = subtitle_fingerprint_for_index(source, sub_index)
+    {
+        persist_track_fingerprint(
+            state,
+            user_id,
+            row.id,
+            row.series_id,
+            "subtitle",
+            &fingerprint,
+        )
+        .await;
+    }
+}
+
+fn subtitle_fingerprint_for_index(
+    source: &MediaSourceInfo,
+    subtitle_index: i32,
+) -> Option<emby_app::track_selection::TrackFingerprint> {
+    if subtitle_index == -1 {
+        return Some(emby_app::track_selection::TrackFingerprint::disabled());
+    }
+    source
+        .media_streams
+        .iter()
+        .find(|stream| {
+            stream.index == subtitle_index && stream.stream_type == Some(MediaStreamType::Subtitle)
+        })
+        .map(|stream| {
+            emby_app::track_selection::TrackFingerprint::from_stream(stream, source.path.as_deref())
+        })
+}
+
+async fn persist_track_fingerprint(
+    state: &ApiState,
+    user_id: uuid::Uuid,
+    item_id: i64,
+    series_id: Option<i64>,
+    track_type: &str,
+    fingerprint: &emby_app::track_selection::TrackFingerprint,
+) {
+    let selection = match serde_json::to_value(fingerprint) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(
+                %user_id,
+                item_id,
+                track_type,
+                %error,
+                "Failed to serialize playback track fingerprint"
+            );
+            return;
+        }
+    };
+    if let Err(error) = emby_db::repo::track_selections::upsert_for_item_and_series(
+        &state.db, user_id, item_id, series_id, track_type, &selection,
+    )
+    .await
+    {
+        tracing::warn!(
+            %user_id,
+            item_id,
+            ?series_id,
+            track_type,
+            %error,
+            "Failed to persist playback track selection"
+        );
+    }
 }
 
 fn configure_subtitle_delivery(
@@ -692,6 +949,7 @@ fn build_direct_stream_url(
     )
 }
 
+#[cfg(test)]
 fn resolve_audio_stream_index(source: &MediaSourceInfo, requested: Option<i32>) -> Option<i32> {
     let mut audio_indices = source
         .media_streams
@@ -714,6 +972,7 @@ fn build_transcoding_url(
     token: &str,
     q: &PlaybackInfoQuery,
     resolved_audio_index: Option<i32>,
+    resolved_subtitle_index: Option<i32>,
     video_transcoding_allowed: bool,
     audio_transcoding_allowed: bool,
 ) -> String {
@@ -748,7 +1007,7 @@ fn build_transcoding_url(
     if let Some(audio_index) = resolved_audio_index {
         params.push(format!("AudioStreamIndex={audio_index}"));
     }
-    if let Some(sub_index) = q.subtitle_stream_index {
+    if let Some(sub_index) = resolved_subtitle_index.filter(|&index| index >= 0) {
         params.push(format!("SubtitleStreamIndex={sub_index}"));
     }
     if let Some(start_ticks) = q.start_time_ticks.filter(|&ticks| ticks > 0) {
@@ -1292,6 +1551,7 @@ mod tests {
                 "",
                 &query,
                 resolve_audio_stream_index(source, query.audio_stream_index),
+                None,
                 true,
                 true,
             )
@@ -1304,6 +1564,23 @@ mod tests {
         assert!(url_for(&source).contains("AudioStreamIndex=2"));
         source.media_streams.clear();
         assert!(!url_for(&source).contains("AudioStreamIndex="));
+
+        let disabled_sub_url = build_transcoding_url(
+            "1",
+            "device",
+            "source",
+            "session",
+            "",
+            &PlaybackInfoQuery {
+                subtitle_stream_index: Some(-1),
+                ..Default::default()
+            },
+            Some(2),
+            Some(-1),
+            true,
+            true,
+        );
+        assert!(!disabled_sub_url.contains("SubtitleStreamIndex="));
     }
 
     #[test]
@@ -1379,6 +1656,7 @@ mod tests {
             "AudioStreamIndex": 99,
             "SubtitleStreamIndex": "2",
             "MaxStreamingBitrate": "8000000",
+            "IsPlayback": true,
         }))
         .expect("numeric PlaybackInfo body should deserialize");
 
@@ -1386,6 +1664,7 @@ mod tests {
         assert_eq!(request.audio_stream_index, Some(99));
         assert_eq!(request.subtitle_stream_index, Some(2));
         assert_eq!(request.max_streaming_bitrate, Some(8_000_000));
+        assert_eq!(request.is_playback, Some(true));
     }
 
     #[test]

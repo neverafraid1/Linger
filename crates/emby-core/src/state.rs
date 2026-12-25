@@ -186,6 +186,131 @@ pub enum MediaResourceKind {
 }
 
 pub const ENHANCEMENTS_SETTING_KEY: &str = "linlang_enhancements_v1";
+pub const PLAYBACK_TRACK_PREFERENCES_SETTING_KEY: &str = "playback_track_preferences";
+
+const MAX_TRACK_LANGUAGE_ORDER_LEN: usize = 16;
+
+const KNOWN_TRACK_LANGUAGE_TOKENS: &[&str] = &[
+    "original",
+    "zh-mandarin",
+    "zh-cantonese",
+    "zh-hans-bilingual",
+    "zh-hans",
+    "zh-hant-bilingual",
+    "zh-hant",
+    "zho",
+    "eng",
+    "jpn",
+    "kor",
+    "fra",
+    "deu",
+    "spa",
+    "rus",
+    "ita",
+    "por",
+    "ara",
+    "hin",
+    "tha",
+    "vie",
+    "ind",
+    "msa",
+];
+
+pub fn sanitize_track_language_token(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+    if normalized.is_empty() {
+        return None;
+    }
+    if KNOWN_TRACK_LANGUAGE_TOKENS.contains(&normalized.as_str()) {
+        return Some(normalized);
+    }
+    let is_iso_code =
+        (2..=3).contains(&normalized.len()) && normalized.bytes().all(|b| b.is_ascii_lowercase());
+    is_iso_code.then_some(normalized)
+}
+
+pub fn sanitize_track_language_tokens<I, S>(tokens: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for raw in tokens {
+        if out.len() >= MAX_TRACK_LANGUAGE_ORDER_LEN {
+            break;
+        }
+        if let Some(token) = sanitize_track_language_token(raw.as_ref())
+            && !out.contains(&token)
+        {
+            out.push(token);
+        }
+    }
+    out
+}
+
+pub fn sanitize_subtitle_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "smart" => "Smart",
+        "always" => "Always",
+        "default" => "Default",
+        "onlyforced" | "only_forced" | "only-forced" => "OnlyForced",
+        "hearingimpaired" | "hearing_impaired" | "hearing-impaired" => "HearingImpaired",
+        "none" => "None",
+        _ => "Smart",
+    }
+    .to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct PlaybackTrackPreferences {
+    pub audio_language_order: Vec<String>,
+    pub subtitle_language_order: Vec<String>,
+    pub subtitle_mode: String,
+    pub prefer_external_subtitles: bool,
+    pub prefer_ass_subtitles: bool,
+    pub prefer_text_subtitles: bool,
+}
+
+impl Default for PlaybackTrackPreferences {
+    fn default() -> Self {
+        Self {
+            audio_language_order: vec!["original".to_string()],
+            subtitle_language_order: vec![
+                "zh-hans-bilingual".into(),
+                "zh-hans".into(),
+                "zh-hant-bilingual".into(),
+                "zh-hant".into(),
+                "zho".into(),
+            ],
+            subtitle_mode: "Smart".to_string(),
+            prefer_external_subtitles: true,
+            prefer_ass_subtitles: true,
+            prefer_text_subtitles: true,
+        }
+    }
+}
+
+impl PlaybackTrackPreferences {
+    pub fn sanitized(mut self) -> Self {
+        self.audio_language_order = sanitize_track_language_tokens(self.audio_language_order);
+        self.subtitle_language_order = sanitize_track_language_tokens(self.subtitle_language_order);
+        self.subtitle_mode = sanitize_subtitle_mode(&self.subtitle_mode);
+        self
+    }
+
+    pub fn from_json_str(raw: &str) -> Self {
+        serde_json::from_str::<Self>(raw)
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    pub fn from_json_value(value: &serde_json::Value) -> Self {
+        serde_json::from_value::<Self>(value.clone())
+            .unwrap_or_default()
+            .sanitized()
+    }
+}
 
 pub use emby_dto::admin::enhancements::{
     EnhancementGlobalConfig as EnhancementConfig, MediaInfoPersistMode,
@@ -233,6 +358,8 @@ pub struct RuntimeConfig {
     pub scan_delete_protect_max_ratio_percent: u8,
     /// 全局媒体增强与后台自动化策略
     pub enhancements: EnhancementConfig,
+    /// 全局默认音轨与字幕语言偏好策略
+    pub playback_track_preferences: PlaybackTrackPreferences,
 }
 
 impl RuntimeConfig {
@@ -269,6 +396,7 @@ impl Default for RuntimeConfig {
             scan_delete_protect_min_items: DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,
             scan_delete_protect_max_ratio_percent: DEFAULT_SCAN_DELETE_PROTECT_MAX_RATIO_PERCENT,
             enhancements: EnhancementConfig::default(),
+            playback_track_preferences: PlaybackTrackPreferences::default(),
         }
     }
 }
@@ -2085,5 +2213,84 @@ mod tests {
         assert_eq!(cache.expiry.len(), 256);
         assert_eq!(cache.items.len(), 256);
         assert!(cache.users.is_empty());
+    }
+
+    #[test]
+    fn playback_track_preferences_defaults_and_sanitization() {
+        let defaults = super::PlaybackTrackPreferences::default();
+        assert_eq!(defaults.audio_language_order, vec!["original"]);
+        assert_eq!(
+            defaults.subtitle_language_order,
+            vec![
+                "zh-hans-bilingual",
+                "zh-hans",
+                "zh-hant-bilingual",
+                "zh-hant",
+                "zho"
+            ]
+        );
+        assert_eq!(defaults.subtitle_mode, "Smart");
+        assert!(defaults.prefer_external_subtitles);
+        assert!(defaults.prefer_ass_subtitles);
+        assert!(defaults.prefer_text_subtitles);
+
+        let serialized = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(serialized["SubtitleMode"], "Smart");
+        assert_eq!(
+            serialized["AudioLanguageOrder"],
+            serde_json::json!(["original"])
+        );
+
+        let dirty = super::PlaybackTrackPreferences {
+            audio_language_order: vec![
+                "  ZH-Mandarin ".into(),
+                "zh-mandarin".into(),
+                "bad-token!".into(),
+                "EN".into(),
+                "jpn".into(),
+                "a".into(),
+                "abcd".into(),
+                "Original".into(),
+            ],
+            subtitle_language_order: (0_u8..25)
+                .map(|i| {
+                    let c1 = (b'a' + (i / 26)) as char;
+                    let c2 = (b'a' + (i % 26)) as char;
+                    format!("{c1}{c2}")
+                })
+                .collect(),
+            subtitle_mode: "onlyforced".into(),
+            prefer_external_subtitles: false,
+            prefer_ass_subtitles: true,
+            prefer_text_subtitles: false,
+        }
+        .sanitized();
+
+        assert_eq!(
+            dirty.audio_language_order,
+            vec!["zh-mandarin", "en", "jpn", "original"]
+        );
+        assert_eq!(dirty.subtitle_language_order.len(), 16);
+        assert_eq!(dirty.subtitle_language_order[0], "aa");
+        assert_eq!(dirty.subtitle_language_order[15], "ap");
+        assert_eq!(dirty.subtitle_mode, "OnlyForced");
+
+        let from_invalid_json = super::PlaybackTrackPreferences::from_json_str("not json");
+        assert_eq!(from_invalid_json, defaults);
+
+        let from_val = super::PlaybackTrackPreferences::from_json_value(&serde_json::json!({
+            "SubtitleMode": "hearingimpaired",
+            "AudioLanguageOrder": ["ZH_CANTONESE", "invalid_123", "zh-cantonese", "yue"],
+            "PreferAssSubtitles": false
+        }));
+        assert_eq!(from_val.subtitle_mode, "HearingImpaired");
+        assert_eq!(from_val.audio_language_order, vec!["zh-cantonese", "yue"]);
+        assert!(!from_val.prefer_ass_subtitles);
+        assert!(from_val.prefer_external_subtitles);
+        assert_eq!(
+            super::PlaybackTrackPreferences::from_json_str(r#"{"SubtitleMode":"Bogus"}"#)
+                .subtitle_mode,
+            "Smart"
+        );
     }
 }

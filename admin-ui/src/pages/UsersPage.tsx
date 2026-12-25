@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Download, Pencil, Plus, UserRound } from 'lucide-react'
+import { ChevronDown, ChevronRight, Download, Pencil, Plus, RotateCcw, UserRound } from 'lucide-react'
 import { changedFields, policyChanges } from './usersLogic'
 import {
   api,
@@ -14,6 +14,11 @@ import {
 } from '../api'
 import SafeImage from '../components/SafeImage'
 import LibraryDisplayPreferencesEditor from '../components/LibraryDisplayPreferencesEditor'
+import {
+  AUDIO_TRACK_OPTIONS,
+  OrderedTrackTokenList,
+  SUBTITLE_TRACK_OPTIONS,
+} from '../components/TrackPreferenceEditor'
 import { useFeedback } from '../components/Feedback'
 import { Button, DeleteIconButton } from '../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
@@ -82,6 +87,13 @@ function EditUserModal({
   const [parentalRatings, setParentalRatings] = useState<ParentalRatingOption[]>([])
   const [newPw, setNewPw] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
+  const [clearingTracks, setClearingTracks] = useState(false)
+  const [advancedTracksOpen, setAdvancedTracksOpen] = useState(() => {
+    const audioOrder = user.Configuration?.LinlangAudioLanguageOrder
+    const subtitleOrder = user.Configuration?.LinlangSubtitleLanguageOrder
+    return (Array.isArray(audioOrder) && audioOrder.length > 0)
+      || (Array.isArray(subtitleOrder) && subtitleOrder.length > 0)
+  })
   const tabBodyRef = useRef<HTMLDivElement>(null)
 
   const isSelf = normalizeEntityId(user.Id) === normalizeEntityId(api.getCurrentUserId())
@@ -110,6 +122,54 @@ function EditUserModal({
 
   function updateConfiguration<K extends keyof UserConfiguration>(key: K, value: UserConfiguration[K]) {
     setConfiguration(current => ({ ...current, [key]: value }))
+  }
+
+  function updateSubtitleMode(mode: string) {
+    setConfiguration(current => {
+      const next: Partial<UserConfiguration> = { ...current, SubtitleMode: mode }
+      if (mode !== savedConfiguration.current.SubtitleMode) {
+        next.LinlangCustomSubtitleMode = true
+      } else if (savedConfiguration.current.LinlangCustomSubtitleMode === undefined) {
+        delete next.LinlangCustomSubtitleMode
+      } else {
+        next.LinlangCustomSubtitleMode = savedConfiguration.current.LinlangCustomSubtitleMode
+      }
+      return next
+    })
+  }
+
+  function setTrackOrderOverride(
+    key: 'LinlangAudioLanguageOrder' | 'LinlangSubtitleLanguageOrder',
+    next: string[] | null,
+  ) {
+    const normalized = next && next.length > 0 ? next : null
+    const baseline = savedConfiguration.current[key]
+    const baselineHadValue = Array.isArray(baseline) && baseline.length > 0
+    setConfiguration(current => {
+      if (normalized === null && !baselineHadValue && baseline === undefined) {
+        const copy = { ...current }
+        delete copy[key]
+        return copy
+      }
+      return { ...current, [key]: normalized }
+    })
+  }
+
+  async function handleClearTrackSelections() {
+    if (clearingTracks || saving) return
+    setClearingTracks(true)
+    setErr('')
+    try {
+      await api.clearUserTrackSelections(user.Id, 'all')
+      toast.success('已清空已记住的音轨与字幕选择')
+      onSaved()
+    } catch (ex) {
+      const message = ex instanceof Error ? ex.message : '清空失败'
+      setErr(message)
+      toast.error(message)
+    } finally {
+      setClearingTracks(false)
+    }
   }
 
   function updateLibraryAccess(libraryId: string, allowed: boolean) {
@@ -258,6 +318,13 @@ function EditUserModal({
   )
   const knownDeviceIdentifiers = new Set(userDevices.map(deviceIdentifier).filter(Boolean))
   const orphanEnabledDevices = enabledDeviceIds.filter(id => id && !knownDeviceIdentifiers.has(id))
+  const userAudioOrder = Array.isArray(configuration.LinlangAudioLanguageOrder)
+    ? configuration.LinlangAudioLanguageOrder
+    : []
+  const userSubtitleOrder = Array.isArray(configuration.LinlangSubtitleLanguageOrder)
+    ? configuration.LinlangSubtitleLanguageOrder
+    : []
+  const hasTrackOrderOverrides = userAudioOrder.length > 0 || userSubtitleOrder.length > 0
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !saving) onClose() }}>
@@ -466,7 +533,7 @@ function EditUserModal({
                   <Field label="字幕模式">
                     <Select
                       value={configuration.SubtitleMode || 'Default'}
-                      onValueChange={v => updateConfiguration('SubtitleMode', v)}
+                      onValueChange={updateSubtitleMode}
                       options={[
                         { value: 'Default', label: '默认' },
                         { value: 'Smart', label: '智能' },
@@ -504,11 +571,110 @@ function EditUserModal({
                     checked={!!configuration.RememberSubtitleSelections}
                     onCheckedChange={v => updateConfiguration('RememberSubtitleSelections', v)}
                   />
+                  <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-line">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium text-ink">已记住的轨道选择</div>
+                      <div className="mt-0.5 text-xs leading-snug text-ink-faint">
+                        重置跨剧集自动记住的音轨与字幕选择，下次播放将按优先级重新匹配
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={saving || clearingTracks}
+                      onClick={() => void handleClearTrackSelections()}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      {clearingTracks ? '清空中...' : '清空已记住的音轨与字幕选择'}
+                    </Button>
+                  </div>
                   <SwitchRow
                     label="自动播放下一集"
                     checked={!!configuration.EnableNextEpisodeAutoPlay}
                     onCheckedChange={v => updateConfiguration('EnableNextEpisodeAutoPlay', v)}
                   />
+                </div>
+
+                <div className="rounded-xl border border-line bg-canvas/40 overflow-hidden">
+                  <button
+                    type="button"
+                    aria-expanded={advancedTracksOpen}
+                    onClick={() => setAdvancedTracksOpen(open => !open)}
+                    className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-subtle/60"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {advancedTracksOpen ? (
+                        <ChevronDown className="h-4 w-4 shrink-0 text-ink-muted" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4 shrink-0 text-ink-muted" />
+                      )}
+                      <span className="text-[13.5px] font-medium text-ink truncate">
+                        高级精细覆盖（留空则继承全服默认）
+                      </span>
+                    </div>
+                    <Badge tone={hasTrackOrderOverrides ? 'accent' : 'neutral'}>
+                      {hasTrackOrderOverrides ? '已自定义' : '继承全局'}
+                    </Badge>
+                  </button>
+
+                  {advancedTracksOpen && (
+                    <div className="border-t border-line px-4 py-4 space-y-4">
+                      <p className="text-xs leading-snug text-ink-muted">
+                        为此用户单独指定音轨与字幕语言优先级；留空或点击“重置为继承全局”并保存后，将恢复继承全服默认设置。
+                      </p>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[13px] font-medium text-ink">音轨语言优先级</label>
+                          {userAudioOrder.length > 0 && (
+                            <Button
+                              type="button"
+                              variant="link"
+                              size="sm"
+                              disabled={saving}
+                              onClick={() => setTrackOrderOverride('LinlangAudioLanguageOrder', null)}
+                            >
+                              重置为继承全局
+                            </Button>
+                          )}
+                        </div>
+                        <OrderedTrackTokenList
+                          value={userAudioOrder}
+                          onChange={next => setTrackOrderOverride('LinlangAudioLanguageOrder', next)}
+                          options={AUDIO_TRACK_OPTIONS}
+                          emptyHint="未自定义，继承全局默认"
+                          addPlaceholder="添加音轨语言..."
+                          disabled={saving}
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[13px] font-medium text-ink">字幕语言优先级</label>
+                          {userSubtitleOrder.length > 0 && (
+                            <Button
+                              type="button"
+                              variant="link"
+                              size="sm"
+                              disabled={saving}
+                              onClick={() => setTrackOrderOverride('LinlangSubtitleLanguageOrder', null)}
+                            >
+                              重置为继承全局
+                            </Button>
+                          )}
+                        </div>
+                        <OrderedTrackTokenList
+                          value={userSubtitleOrder}
+                          onChange={next => setTrackOrderOverride('LinlangSubtitleLanguageOrder', next)}
+                          options={SUBTITLE_TRACK_OPTIONS}
+                          emptyHint="未自定义，继承全局默认"
+                          addPlaceholder="添加字幕语言..."
+                          disabled={saving}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <DialogFooter>

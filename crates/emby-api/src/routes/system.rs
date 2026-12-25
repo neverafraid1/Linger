@@ -23,7 +23,9 @@ use emby_core::{
     },
     error::{AppError, AppResult},
     linlang_version,
-    state::non_empty_config_value,
+    state::{
+        PLAYBACK_TRACK_PREFERENCES_SETTING_KEY, PlaybackTrackPreferences, non_empty_config_value,
+    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -921,10 +923,16 @@ async fn get_configuration(
         .metadata_country_code
         .clone()
         .unwrap_or_else(|| "US".into());
+    let playback_track_preferences = rt.playback_track_preferences.clone();
     drop(rt);
 
     // 从数据库读取其他持久化配置
     let db_settings = emby_db::repo::settings::get_all(&state.db).await?;
+    let playback_track_preferences = db_settings
+        .get(PLAYBACK_TRACK_PREFERENCES_SETTING_KEY)
+        .map(String::as_str)
+        .map(PlaybackTrackPreferences::from_json_str)
+        .unwrap_or(playback_track_preferences);
 
     let bool_setting =
         |key: &str, default: bool| db_settings.get(key).map(|v| v == "true").unwrap_or(default);
@@ -1068,7 +1076,8 @@ async fn get_configuration(
         "EnableAutoUpdate": bool_setting("enable_auto_update", true),
         "LogFileRetentionDays": num_setting("log_file_retention_days", 3),
         "RunAtStartup": bool_setting("run_at_startup", true),
-        "IsStartupWizardCompleted": true
+        "IsStartupWizardCompleted": true,
+        "PlaybackTrackPreferences": playback_track_preferences
     })))
 }
 
@@ -1120,6 +1129,31 @@ fn stage_bounded_i64(
     }
     db_updates.push((key, Some(value.to_string())));
     Ok(Some(value))
+}
+
+fn stage_playback_track_preferences(
+    body: &Value,
+    db_updates: &mut Vec<(&'static str, Option<String>)>,
+) -> AppResult<Option<PlaybackTrackPreferences>> {
+    let Some(raw) = body.get("PlaybackTrackPreferences") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    if !raw.is_object() {
+        return Err(AppError::ValidationError(
+            "PlaybackTrackPreferences must be a JSON object".into(),
+        ));
+    }
+    let prefs = PlaybackTrackPreferences::from_json_value(raw);
+    let encoded = serde_json::to_string(&prefs).map_err(|error| {
+        AppError::InternalError(format!(
+            "Failed to serialize PlaybackTrackPreferences: {error}"
+        ))
+    })?;
+    db_updates.push((PLAYBACK_TRACK_PREFERENCES_SETTING_KEY, Some(encoded)));
+    Ok(Some(prefs))
 }
 
 #[expect(
@@ -1396,6 +1430,9 @@ async fn update_configuration(
     )?
     .map(|value| value as u8);
 
+    let playback_track_preferences_update =
+        stage_playback_track_preferences(&body, &mut db_updates)?;
+
     save_str!("ui_culture", "UICulture");
     save_str!("login_disclaimer", "LoginDisclaimer");
     save_str!("custom_css", "CustomCss");
@@ -1547,6 +1584,9 @@ async fn update_configuration(
         }
         if let Some(v) = scan_delete_protect_max_ratio_update {
             rt.scan_delete_protect_max_ratio_percent = v;
+        }
+        if let Some(prefs) = playback_track_preferences_update {
+            rt.playback_track_preferences = prefs;
         }
     }
 

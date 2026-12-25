@@ -59,3 +59,5 @@ mod emby_migration_test;
 mod user_data_decoupling_test;
 // PG18 index pruning, unified search_text superset, and has_subtitles trigger regressions
 mod search_and_index_regression_test;
+// Fine-grained playback audio/subtitle preferences & cross-episode semantic track memory
+mod playback_track_preferences_test;

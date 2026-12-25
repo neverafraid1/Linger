@@ -109,6 +109,15 @@ export function imageUrl(path: string): string {
   return `${path}${sep}api_key=${encodeURIComponent(token)}`
 }
 
+export interface PlaybackTrackPreferences {
+  AudioLanguageOrder: string[]
+  SubtitleLanguageOrder: string[]
+  SubtitleMode: string
+  PreferExternalSubtitles: boolean
+  PreferAssSubtitles: boolean
+  PreferTextSubtitles: boolean
+}
+
 export interface UserConfiguration {
   AudioLanguagePreference?: string
   PlayDefaultAudioTrack: boolean
@@ -124,6 +133,12 @@ export interface UserConfiguration {
   EnableLocalPassword: boolean
   OrderedViews?: string[]
   MyMediaExcludes?: string[]
+  LinlangAudioLanguageOrder?: string[] | null
+  LinlangSubtitleLanguageOrder?: string[] | null
+  LinlangPreferExternalSubtitles?: boolean | null
+  LinlangPreferAssSubtitles?: boolean | null
+  LinlangPreferTextSubtitles?: boolean | null
+  LinlangCustomSubtitleMode?: boolean | null
 }
 
 export interface UserPolicy {
@@ -553,6 +568,7 @@ export interface ServerConfiguration extends Partial<MetadataProviderSettings> {
   AllowHwTranscodeSoftwareFallback?: boolean
   EnableSubtitleExtraction?: boolean
   EnableOnTheFlyAttachmentExtraction?: boolean
+  PlaybackTrackPreferences?: PlaybackTrackPreferences
   EnableLanDiscovery?: boolean
   LanDiscoveryAdvertiseUrl?: string
   ScanDeleteProtectMinItems?: number
@@ -909,6 +925,10 @@ export const api = {
 
   async updateUserConfiguration(id: string, configuration: Partial<UserConfiguration>) {
     return request('POST', `/Users/${id}/Configuration/Partial`, configuration)
+  },
+
+  async clearUserTrackSelections(userId: string, trackType: 'audio' | 'subtitle' | 'all' = 'all'): Promise<void> {
+    return request('DELETE', `/Users/${encodeURIComponent(userId)}/TrackSelections/${encodeURIComponent(trackType)}`)
   },
 
   async getUserLibraryDisplayPreferences(id = currentUserId()): Promise<LibraryDisplayPreferences> {
