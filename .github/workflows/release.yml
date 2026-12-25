@@ -429,9 +429,10 @@ jobs:
           # a metadata-only ownership layer that duplicates the server binary.
           image_size="$(docker image inspect --format '{{.Size}}' "$PUBLISHED_IMAGE")"
           # Full NVENC/QSV/Intel/AMD VAAPI support includes Mesa's runtime
-          # driver stack. Keep headroom for those supported paths while still
-          # rejecting the previous accidental 800+ MiB runtime images.
-          maximum_size=$((700 * 1024 * 1024))
+          # driver stack plus ~47 MiB of bundled SIL OFL 1.1 cover generator
+          # fonts. Keep headroom for those supported paths while still
+          # rejecting accidental 800+ MiB runtime images.
+          maximum_size=$((760 * 1024 * 1024))
           echo "Uncompressed runtime image size: ${image_size} bytes"
           if (( image_size > maximum_size )); then
             echo "::error::Runtime image exceeds ${maximum_size} bytes."
