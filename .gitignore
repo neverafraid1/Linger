@@ -23,6 +23,7 @@ __pycache__/
 /test-media/
 /docs/roadmap.md
 /docs/releasing.md
+/docs/core-hardening-todo.md
 /docs/superpowers/
 # 根目录本地测试媒体
 /*.mkv
